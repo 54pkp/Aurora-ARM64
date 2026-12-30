@@ -2460,11 +2460,12 @@ fn qa84_gear_backdrop_key() -> Id {
 fn paint_qa84_detail_gear_backdrop(
     ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId,
 ) -> bool {
-    paint_qa84_detail_gear_backdrop_scoped(ui, drawer, scale, extent, app, false)
+    paint_qa84_detail_gear_backdrop_scoped(ui, drawer, scale, extent, app, false, None)
 }
 
 fn paint_qa84_detail_gear_backdrop_scoped(
     ui: &Ui, drawer: Rect, scale: f32, extent: f32, app: AppId, standard_text_scale: bool,
+    auto_root: Option<f32>,
 ) -> bool {
     let viewport = ui.max_rect();
     let p = ui.painter();
@@ -2483,7 +2484,9 @@ fn paint_qa84_detail_gear_backdrop_scoped(
     // (.85 / 3 CSS px blur) ModalOverlayBackground over the full viewport for
     // both Gear Root and its Manage side-submenu.
     super::modal_backdrop_gl::paint_dialog_backdrop(p, viewport, scale, extent);
-    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale);
+    // The backdrop and actual rows consume this exact same-pass scale;
+    // never infer Auto from the incoming (possibly capped) page scale.
+    let stamp = (ui.ctx().cumulative_pass_nr(), app, drawer, standard_text_scale, auto_root);
     ui.ctx().data_mut(|d| d.insert_temp(qa84_gear_backdrop_key(), Some(stamp)));
     true
 }
@@ -2493,13 +2496,13 @@ fn take_qa84_detail_gear_backdrop(ui: &Ui, drawer: Rect, app: AppId) -> bool {
     take_qa84_detail_gear_backdrop_scoped(ui, drawer, app).is_some()
 }
 
-fn take_qa84_detail_gear_backdrop_scoped(ui: &Ui, drawer: Rect, app: AppId) -> Option<bool> {
+fn take_qa84_detail_gear_backdrop_scoped(ui: &Ui, drawer: Rect, app: AppId) -> Option<(bool, Option<f32>)> {
     let pass = ui.ctx().cumulative_pass_nr();
     ui.ctx()
-        .data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect, bool)>>(qa84_gear_backdrop_key()).flatten())
-        .and_then(|(stamped_pass, stamped_app, stamped_drawer, standard_text)| {
+        .data_mut(|d| d.remove_temp::<Option<(u64, AppId, Rect, bool, Option<f32>)>>(qa84_gear_backdrop_key()).flatten())
+        .and_then(|(stamped_pass, stamped_app, stamped_drawer, standard_text, auto_root)| {
             (stamped_pass == pass && stamped_app == app && stamped_drawer == drawer)
-                .then_some(standard_text)
+                .then_some((standard_text, auto_root))
         })
 }
 
@@ -2511,9 +2514,17 @@ fn paint_launcher_detail_gear_header_if_eligible(
     let acc = bp.settings.ensure_accessibility_loaded();
     let high_contrast = acc.high_contrast;
     let standard_text_scale = acc.ui_text_scale_pct == 100;
-    let backdrop_scale = super::detail_body_paint::detail_reference_scale(
-        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
+    // Absent mode can only resolve to Manual, never guessed Auto.
+    let auto = super::super::system::display_ergonomics::view_scale_preference(acc, 1.0)
+        .is_some_and(|mode| mode.is_auto());
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        ui.ctx().content_rect(), screen, ui.ctx().pixels_per_point(),
+        steam_launcher && standard_text_scale && !high_contrast, auto,
+        super::chrome::root_launcher_geometry_scale(ui.ctx()),
     );
+    let backdrop_scale = root.unwrap_or_else(|| super::detail_body_paint::detail_reference_scale(
+        ui.max_rect(), screen, s, ui.ctx().pixels_per_point(), standard_text_scale,
+    ));
     if !steam_launcher
         || !primitives::rect_is_finite(screen)
         || screen.width() < 760.0 * backdrop_scale
@@ -2534,7 +2545,7 @@ fn paint_launcher_detail_gear_header_if_eligible(
     let body = gear_menu_bounds(screen, backdrop_scale);
     if body.height() >= 152.0 * backdrop_scale
         && paint_qa84_detail_gear_backdrop_scoped(
-            ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale,
+            ui, screen, backdrop_scale, extent, state.app_id, standard_text_scale, root,
         )
     {
         return;
@@ -2646,13 +2657,16 @@ pub(crate) fn draw_gear_menu(
     // When opened from Detail Gear at standard 100% text scale, lock to the
     // single 1.42x SteamOS CSS scale (280x48 CSS -> 398x68px) instead of
     // inheriting user_scale=1.3 double-inflation.
-    let s = super::detail_body_paint::detail_reference_scale(
+    let detail_eligible = model.detail_gear && !model.is_soundtrack;
+    let root = backdrop_stamp.and_then(|(standard, root)|
+        (detail_eligible && standard).then_some(root).flatten());
+    let s = root.unwrap_or_else(|| super::detail_body_paint::detail_reference_scale(
         ui.max_rect(),
         screen,
         frame_s,
         ui.ctx().pixels_per_point(),
-        model.detail_gear && !model.is_soundtrack && backdrop_stamp == Some(true),
-    );
+        detail_eligible && backdrop_stamp.is_some_and(|(standard, _)| standard),
+    ));
 
     if (model.is_soundtrack && state.view != GearMenuView::Root)
         || (state.view == GearMenuView::RemoveFromCollection && !can_open_remove_collections(model))
@@ -3341,6 +3355,18 @@ pub(crate) fn launcher_detail_panel_scale(
     detail_panel_reference_scale(view, scale, ppp, on_launcher)
 }
 
+fn properties_auto_root_scale(ui: &Ui, view: Rect, standard: bool, auto: bool) -> Option<f32> {
+    let screen = ui.ctx().content_rect();
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        screen, view, ui.ctx().pixels_per_point(), standard, auto,
+        super::chrome::root_launcher_geometry_scale(ui.ctx()),
+    );
+    // This body has already lost the real ROOT top band. If it did not
+    // reserve that band, keep the old layout rather than compensating twice.
+    root.filter(|_| super::detail_body_paint::reserved_root_top(screen, view, root)
+        .is_some_and(|reserved| reserved > 0.0))
+}
+
 fn properties_header_allows_substrate(steam_launcher: bool, inherited: bool, interface: Option<bool>) -> bool {
     if steam_launcher { interface == Some(false) } else { !inherited }
 }
@@ -3358,10 +3384,13 @@ pub(crate) fn properties_header_panel_scale(
     let interface = chrome::launcher_detail_high_contrast(bp, ui, steam_launcher);
     let acc = bp.settings.ensure_accessibility_loaded();
     let standard_props = steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast;
+    let auto = super::super::system::display_ergonomics::view_scale_preference(acc, 1.0)
+        .is_some_and(|mode| mode.is_auto());
     properties_header_allows_substrate(steam_launcher, inherited, interface).then(|| {
-        properties_reference_scale(
-            ui.ctx().content_rect(), view, s, ui.ctx().pixels_per_point(), standard_props,
-        )
+        properties_auto_root_scale(ui, view, standard_props, auto).unwrap_or_else(||
+            properties_reference_scale(
+                ui.ctx().content_rect(), view, s, ui.ctx().pixels_per_point(), standard_props,
+            ))
     })
 }
 
@@ -8262,17 +8291,29 @@ fn draw_properties_inner(
         || bp.page() != Page::GameManage(id) || f.app.state.properties_quota_read_status(id, quota_visit).is_none() {
         f.app.state.retire_properties_quota();
     }
-    let standard_props = {
+    let (standard_props, auto) = {
         let acc = bp.settings.ensure_accessibility_loaded();
-        steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast
+        (steam_launcher && acc.ui_text_scale_pct == 100 && !acc.high_contrast,
+            super::super::system::display_ergonomics::view_scale_preference(acc, f.app.prefs.bigpicture_scale)
+                .is_some_and(|mode| mode.is_auto()))
     };
-    let s = properties_reference_scale(screen, f.view, frame_s, ppp, standard_props);
+    let soundtrack = crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id);
+    // Local property sheets share their parent scale; independent covers
+    // (especially OSK / game / PIN / QAM) keep their original fallback.
+    let root = properties_auto_root_scale(ui, f.view,
+        standard_props && !soundtrack && bp.menu.is_none() && bp.quick_access.is_none()
+            && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+            && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+            && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.osk_open()
+            && !bp.launch_dialog && !bp.guide_chord_sheet && bp.shortcut_picker.is_none(),
+        auto);
+    let s = root.unwrap_or_else(|| properties_reference_scale(screen, f.view, frame_s, ppp, standard_props));
     bp.bg_want = Some(id);
     let reveal_key = Id::unique(("general-fold-reveal", id));
     ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(reveal_key));
 
     // 1. Strict read-only Soundtrack guard (ZERO Play/Uninstall/Compat/Controller controls).
-    if crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id) {
+    if soundtrack {
         bp.manage.clear_uninstall_review();
         let copy = crate::builtin::music_copy(&f.app.state, &f.app.local, id);
         let name = f
@@ -9213,7 +9254,9 @@ fn draw_properties_inner(
         bp.manage.property_tab,
         &tabs,
         private_beta_blocks_rail || has_inline_confirm || bp.manage.launch.is_some(),
-        (props_rail_scale, frame_s),
+        // At verified Auto the header was reserved at ROOT scale already;
+        // the legacy 40 * (rail-page) delta would add that height twice.
+        (props_rail_scale, root.unwrap_or(frame_s)),
         profile,
     ) {
         // When the selected tab is unchanged, the rail reports only actual
@@ -13328,6 +13371,41 @@ mod tests {
 
 
     #[test]
+    fn w52_detail_gear_auto_root_stamp_raises_actual_138_row_and_is_one_shot() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let drawer=Rect::from_min_max(screen.min,pos2(screen.right(),1021.0));
+        let mut model=sample_game_gear_model(false,true);
+        model.detail_gear=true;
+        let mut state=GameGearMenuState::new(model.app_id,0.0);
+        let manage=gear_row_id(model.app_id,GearMenuView::Root,"manage",0);
+        state.focus.current=Some(manage);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,
+                Some(ViewScalePreference::Auto{restore:1.3}),1.38);
+            let root=super::super::detail_body_paint::standard_auto_root_scale(
+                screen,drawer,ui.ctx().pixels_per_point(),true,true,
+                super::super::chrome::root_launcher_geometry_scale(ui.ctx())).unwrap();
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui,drawer,root,1.0,model.app_id,true,Some(root)));
+            assert_eq!(draw_gear_menu(&mut state,ui,drawer,1.38,1.0,0.0,&model),(None,false));
+            let row=ui.ctx().read_response(manage).expect("native Manage row").interact_rect;
+            assert!((row.width()-397.6).abs()<0.5 && (row.height()-68.16).abs()<0.5);
+            assert!(!row.contains(row.right_center()+vec2(1.0,0.0)));
+            assert!(take_qa84_detail_gear_backdrop_scoped(ui,drawer,model.app_id).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(out.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Rect(r)
+            if r.rect==screen && r.fill==Color32::from_black_alpha(217))).count(),1);
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(super::super::chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
+            assert!(take_qa84_detail_gear_backdrop_scoped(ui,drawer,model.app_id).is_none());
+        }).textures_delta.clear();
+    }
+
+    #[test]
     fn w89_gear_manage_overlay_shares_d01_backdrop_142_geometry_and_focused_chevron() {
         let ctx = egui::Context::default();
         paint::set_reduced_motion_ctx(&ctx, true);
@@ -13341,7 +13419,7 @@ mod tests {
         let manage_id = gear_row_id(model.app_id, GearMenuView::Root, "manage", 0);
         state.focus.current = Some(manage_id);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true, None));
             assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
             let r = ui.ctx().read_response(manage_id).unwrap().interact_rect;
             assert!((r.width() - 280.0 * 1.42).abs() < 0.5, "got w={}", r.width());
@@ -13360,7 +13438,7 @@ mod tests {
         //    and locks both parent & child to 1.42x geometry.
         state.push_submenu(GearMenuView::Manage, manage_id);
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
-            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true));
+            assert!(paint_qa84_detail_gear_backdrop_scoped(ui, drawer, 1.42, 1.0, model.app_id, true, None));
             assert_eq!(draw_gear_menu(&mut state, ui, drawer, 1.8, 1.0, 0.0, &model), (None, false));
             let hide = ui.ctx().read_response(gear_row_id(model.app_id, GearMenuView::Manage, "hide", 0)).unwrap().interact_rect;
             assert!((hide.width() - 280.0 * 1.42).abs() < 0.5);
@@ -16906,6 +16984,39 @@ mod tests {
             assert_eq!(tab.label(), *expected);
             assert!(ids.insert(tab.id()), "duplicate tab focus ID for {tab:?}");
         }
+    }
+
+    #[test]
+    fn w52_properties_auto_root_rail_uses_actual_reserved_top_not_double_delta() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let body=Rect::from_min_max(pos2(0.0,56.8),pos2(1920.0,1021.0));
+        let tabs=visible_property_tabs(false,false);
+        let mut focus=Focus::default();
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,
+                Some(ViewScalePreference::Auto{restore:1.3}),1.38);
+            let root=properties_auto_root_scale(ui,body,true,true).unwrap();
+            assert!(properties_auto_root_scale(ui,body,true,false).is_none());
+            assert!(properties_auto_root_scale(ui,body,false,true).is_none());
+            let layout=compute_properties_layout(body,root);
+            assert!((layout.nav_rect.width()-384.0).abs()<0.01);
+            focus.current=Some(GamePropertiesTab::General.id());
+            focus.begin(ui,None,false);
+            assert_eq!(paint_properties_left_rail(ui,&mut focus,layout,(42,"fixture"),
+                GamePropertiesTab::General,tabs,false,(root,root),RailProfile::OdinWide),None);
+            let row=ui.ctx().read_response(GamePropertiesTab::General.id()).expect("native rail row").interact_rect;
+            assert!((row.top()-92.0*1.42).abs()<0.05);
+            assert!((row.height()-42.0*1.42).abs()<0.05);
+            assert!(layout.nav_rect.contains_rect(row));
+            assert!(!row.contains(row.right_center()+vec2(1.0,0.0)));
+        });
+        out.textures_delta.clear();
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(properties_auto_root_scale(ui,body,true,true).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]

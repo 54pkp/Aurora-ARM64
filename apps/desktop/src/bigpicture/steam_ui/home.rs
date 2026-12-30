@@ -2127,6 +2127,18 @@ pub(crate) fn draw(
             ui_text_scale_pct,
         )
     }).flatten();
+    // The body viewport is already below ROOT's actual header. The
+    // old page multiplier (1.15 on Home) cannot reconstruct the 1.42 top.
+    let screen = ui.ctx().content_rect();
+    let auto = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
+        .is_some_and(|mode| mode.is_auto());
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        screen, f.view, ui.ctx().pixels_per_point(),
+        bp.is_steam_skin() && !bp.in_game() && !high_contrast && !covered
+            && ui_text_scale_pct == 100 && !bp.launch_dialog && bp.shortcut_picker.is_none(),
+        auto, super::chrome::root_launcher_geometry_scale(ui.ctx()),
+    );
+    let reserved_header = super::detail_body_paint::reserved_root_top(screen, f.view, root);
     let card_compat: Vec<(bool, bool)> = model.carousel.iter().map(|card| {
         f.app.state.apps.as_ref()
             .and_then(|apps| apps.get(&card.app_id))
@@ -2249,6 +2261,7 @@ pub(crate) fn draw(
         (!f.app.demo).then_some((f.app.state.steam_id, f.app.state.launch_epoch)),
         fresh_confirm,
         friend_online,
+        reserved_header,
     );
     if blocked || news_menu::blocking(ui.ctx()) {
         result.1 = news_menu::draw_menu(bp, ui, f, model);
@@ -2298,7 +2311,32 @@ fn draw_inner_calibrated(
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
-        calibrated_css, card_compat, other_pad_input, None, true, false)
+        calibrated_css, card_compat, other_pad_input, None, true, false, None)
+}
+
+fn home_backplate_header_height(view: Rect, scale: f32, reserved: Option<f32>) -> f32 {
+    reserved.unwrap_or_else(|| super::chrome::header_height(view, scale))
+}
+
+#[test]
+fn w52_home_auto_root_backplate_reaches_screen_top_without_moving_scrolled_cards() {
+    for ppp in [1.0,2.0] {
+        let screen=Rect::from_min_size(pos2(13.0,19.0),vec2(1920.0/ppp,1080.0/ppp));
+        let view=Rect::from_min_max(pos2(screen.left(),screen.top()+56.8/ppp),
+            pos2(screen.right(),screen.bottom()-59.0/ppp));
+        let root=super::detail_body_paint::standard_auto_root_scale(
+            screen,view,ppp,true,true,Some(1.42/ppp));
+        let reserved=super::detail_body_paint::reserved_root_top(screen,view,root);
+        let old=home_backplate_header_height(view,1.15/ppp,None);
+        let actual=home_backplate_header_height(view,1.15/ppp,reserved);
+        assert!(((view.top()-old-screen.top())*ppp-10.8).abs()<0.05);
+        assert!((view.top()-actual-screen.top()).abs()<0.05);
+        let scroll=83.0/ppp;
+        let card_top=view.top()-scroll;
+        assert!((card_top-actual-(screen.top()-scroll)).abs()<0.05);
+        assert_eq!(home_backplate_header_height(view,1.15/ppp,None),
+            super::chrome::header_height(view,1.15/ppp));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2316,6 +2354,7 @@ fn draw_inner_with_open_scope(
     account: Option<(SteamId, u64)>,
     fresh_confirm: bool,
     friend_online: bool,
+    reserved_header: Option<f32>,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -2344,7 +2383,7 @@ fn draw_inner_with_open_scope(
     // Base SteamOS canvas extending behind both the `40px` Top Bar and the
     // adjacent translucent Bottom Footer: official radial `#060A0E -> #0E141B`
     // gradient for calibrated SteamOS Home, retaining `#0E141B` on high-contrast/legacy paths.
-    let header_h = super::chrome::header_height(view, s);
+    let header_h = home_backplate_header_height(view, s, reserved_header);
     let footer_band = if input.odin_recents && home_visuals_enabled(bp, ui) {
         super::chrome::home_footer_art_band(bp, ui, s)
     } else {
@@ -6423,7 +6462,7 @@ mod tests {
                 (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
                     view, top, scale: 1.42, now, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false);
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             out.textures_delta.clear();
@@ -7203,7 +7242,7 @@ mod tests {
                     };
                     let (_, action) = draw_inner_with_open_scope(
                         &mut bp, ui, input, &model, HomeBackdropStyle::Off, None, None,
-                        None, &[], false, None, true, online,
+                        None, &[], false, None, true, online, None,
                     );
                     assert_eq!(action, None);
                     assert!(!bp.focus.exists(friend_id));
@@ -12171,7 +12210,7 @@ mod tests {
                         lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true, odin_recents: false,
                     }, &model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                    Some((live.owner, 1)), fresh, false,
+                    Some((live.owner, 1)), fresh, false, None,
                 );
             });
             out.textures_delta.clear();

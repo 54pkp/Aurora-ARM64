@@ -1217,6 +1217,8 @@ pub(crate) fn draw(
     let steam_surface = bp.is_steam_skin();
     let steam_launcher = steam_surface && !bp.in_game();
     let standard_text_scale = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct == 100;
+    let auto_view = bp.settings.cached_view_scale_preference(f.app.prefs.bigpicture_scale)
+        .is_some_and(|mode| mode.is_auto());
     let interface_high_contrast = super::chrome::launcher_detail_high_contrast(bp, ui, steam_surface);
     // The existing age-filtered store gallery is shown as store media only;
     // the account's typed UserNews stream belongs to the separate Activity tab.
@@ -1365,6 +1367,7 @@ pub(crate) fn draw(
         achievement,
         notes.as_ref().map(|notes| (notes, notes_interact)),
         navigation,
+        auto_view,
     );
 
     // Revoke the primary row receipt if its final presentation no longer owns input.
@@ -2763,7 +2766,7 @@ fn draw_inner(
     input: DetailDrawInput<'_>,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None, DetailNavView::default());
+    let (height, action, _) = draw_inner_observed(bp, ui, input, model, None, None, None, None, DetailNavView::default(), false);
     (height, action)
 }
 
@@ -2777,6 +2780,7 @@ fn draw_inner_observed(
     achievement: Option<AchievementView>,
     notes: Option<(&GameNotesSnapshot, bool)>,
     navigation: DetailNavView,
+    auto_view: bool,
 ) -> (f32, Option<GameDetailAction>, Option<DetailAuxiliary>) {
     // A disabled background still draws egui controls. Keep its logical opener
     // for Back, but never paint or consume the detail focus behind the Gear drawer.
@@ -2792,7 +2796,12 @@ fn draw_inner_observed(
         && primitives::rect_is_finite(view)
         && view.width() >= 760.0 * frame_scale.min(1.42)
         && view.height() >= 330.0 * frame_scale.min(1.42);
-    let s = detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142);
+    let root = super::detail_body_paint::standard_auto_root_scale(
+        screen, view, ui.ctx().pixels_per_point(), standard_142, auto_view,
+        super::chrome::root_launcher_geometry_scale(ui.ctx()),
+    );
+    let s = root.unwrap_or_else(||
+        detail_reference_scale(screen, view, frame_scale, ui.ctx().pixels_per_point(), standard_142));
     let style = DetailPaintStyle::for_frame(ui, s, input.interface_high_contrast)
         .with_odin_rail(input.steam_launcher, model.is_soundtrack, view, input.interface_high_contrast);
     let now_unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()
@@ -2823,7 +2832,8 @@ fn draw_inner_observed(
     // Anchor to the reserved header, leaving the existing page scroll offset
     // in input.top. The fallback keeps the old overlay/accessibility geometry.
     let calibrated = standard_142 && style.native_rail;
-    let header_h = detail_action_header_height(ui.max_rect(), view, frame_scale, calibrated);
+    let header_h = super::detail_body_paint::reserved_root_top(screen, view, root)
+        .unwrap_or_else(|| detail_action_header_height(ui.max_rect(), view, frame_scale, calibrated));
     let show_stop_square =
         !model.is_soundtrack && matches!(model.primary_cta, PrimaryCtaKind::Running { .. });
     let layout = if calibrated {
@@ -8185,7 +8195,7 @@ mod tests {
                         share: (active == tab).then_some(&mut share), family: None,
                         primary_scope: None, secondary_scope: None,
                     }, &model, None, None, None, None,
-                        DetailNavView { scope: Some(nav), interactive: true, ..Default::default() });
+                        DetailNavView { scope: Some(nav), interactive: true, ..Default::default() }, false);
                     assert!(bp.status_intent.is_none() && !share);
                     if active == tab {
                         let (rect, Place::Page) = bp.focus.focused().expect("real review row") else {
@@ -8248,6 +8258,44 @@ mod tests {
                 assert!(gesture.observe(6, Some(original), false, true, false, true, true, true));
             }
         }
+    }
+
+    #[test]
+    fn w52_detail_auto_root_real_frame_uses_142_for_action_hits_not_raw_138() {
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let view=Rect::from_min_max(pos2(0.0,56.8),pos2(1920.0,1021.0));
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut bp=BigPicture::default();
+        let model=sample_game_model(DetailTab::Activity);
+        let id=detail_gear_id(model.app_id);
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            super::super::chrome::publish_root_launcher_geometry(ui.ctx(),screen,
+                Some(ViewScalePreference::Auto{restore:1.3}),1.38);
+            ui.set_clip_rect(screen);
+            bp.focus.current=Some(id);
+            bp.focus.begin(ui,None,false);
+            let (_,action,_)=draw_inner_observed(&mut bp,ui,DetailDrawInput{
+                view,top:view.top(),scale:1.38,lb:false,rb:false,start:false,
+                glyph_family:GlyphFamily::SteamDeck,logo_anchor:None,
+                interface_high_contrast:Some(false),steam_launcher:true,
+                standard_text_scale:true,steam_art:None,store_shots:Vec::new(),social:None,
+                share:None,family:None,primary_scope:None,secondary_scope:None,
+            },&model,None,None,None,None,DetailNavView::default(),true);
+            assert!(action.is_none());
+            let expected=detail_hero_layout_golden(view,view.top(),56.8,false,false,1.42)
+                .icon_btn_rects[1].unwrap();
+            let actual=ui.ctx().read_response(id).expect("real gear target").interact_rect;
+            assert!((actual.width()-68.16).abs()<0.5 && (actual.height()-68.16).abs()<0.5);
+            assert!((actual.center()-expected.center()).length()<0.5);
+            assert!(actual.contains(expected.center()));
+            assert!(!actual.contains(actual.right_center()+vec2(1.0,0.0)));
+        });
+        out.textures_delta.clear();
+        ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            assert!(super::super::chrome::root_launcher_geometry_scale(ui.ctx()).is_none());
+        }).textures_delta.clear();
     }
 
     #[test]
@@ -11533,7 +11581,7 @@ mod tests {
                     interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
                     steam_art: None, store_shots: Vec::new(), social: None, share: None, family: Some(&evidence), primary_scope: None,
                     secondary_scope: Some(Id::new(("w10-family-secondary", model.app_id))),
-                }, &model, None, None, None, None, DetailNavView::default());
+                }, &model, None, None, None, None, DetailNavView::default(), false);
                 result = (action, auxiliary);
                 let blocked = remedy == Some(FamilyRemedy::NoAction)
                     || (remedy == Some(FamilyRemedy::ReviewCopies) && !available);
@@ -12938,7 +12986,7 @@ mod tests {
                         primary_scope: None, secondary_scope: None,
                     }, &model, None, None, None, None, DetailNavView {
                         scope, tab_scope: Some(Id::new(navigation)), interactive: true, ..Default::default()
-                    });
+                    }, false);
                     assert!(action.is_none() && auxiliary.is_none(), "movement or composing is not a news action");
                     assert_eq!(bp.focus.exists(composer), scope.is_some(), "only a scoped status field takes focus");
                     if bp.focus.current == Some(composer) && scope.is_some() {
