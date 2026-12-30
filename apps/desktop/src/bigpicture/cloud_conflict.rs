@@ -1256,6 +1256,21 @@ impl ReviewSession {
         }
     }
 
+    // Layout can hide a still-logically-enabled control without delivering a
+    // navigation press. Do not let it retain focus and silently reappear armed.
+    fn reconcile_painted_focus(&mut self, targets: &[ReviewTarget]) -> bool {
+        let current = self.focused_control();
+        if current == ReviewControl::Action(ConflictAction::Cancel)
+            || targets.iter().any(|&(control, _)| control == current) {
+            return false;
+        }
+        self.reset_focus();
+        // An in-flight pointer contact must not recover its old identity
+        // when the previous arrangement comes back.
+        self.source_revision = self.source_revision.wrapping_add(1);
+        true
+    }
+
     fn move_painted_focus(&mut self, dir: Dir, targets: &[ReviewTarget]) {
         use ConflictAction::*;
         use ReviewControl::*;
@@ -2083,6 +2098,31 @@ struct ReviewFooterButton {
     label_complete: bool,
 }
 
+// This pass's one set of enabled, fully painted targets drives focus, hits
+// and navigation. Compute it before painting either the source or footer.
+fn painted_review_targets(
+    session: &ReviewSession, sources: [(ConflictAction, Rect); 2], source_clip: Rect,
+    footer: &[ReviewFooterButton], footer_offset: egui::Vec2, footer_clip: Rect,
+    can_show_choice: bool,
+) -> Vec<ReviewTarget> {
+    let mut targets = Vec::with_capacity(sources.len() + footer.len());
+    for (action, rect) in sources {
+        let control = ReviewControl::Action(action);
+        if can_show_choice && session.control_enabled(control) && review_fully_visible(rect, source_clip) {
+            targets.push((control, rect));
+        }
+    }
+    for button in footer {
+        let rect = button.local.translate(footer_offset);
+        if (can_show_choice || button.control == ReviewControl::Action(ConflictAction::Cancel))
+            && button.label_complete && session.control_enabled(button.control)
+            && review_fully_visible(rect, footer_clip) {
+            targets.push((button.control, rect));
+        }
+    }
+    targets
+}
+
 fn review_footer_ink(galley: &egui::Galley) -> Rect {
     if galley.mesh_bounds.is_finite() && galley.mesh_bounds.is_positive() {
         galley.rect.union(galley.mesh_bounds)
@@ -2286,7 +2326,6 @@ pub(crate) fn show(
     let pointer_focus = window_focused && input_pass && armed && !hardware_activation
         && ui.input(|i| i.pointer.delta().length_sq() > 0.0);
     let mut clicked = None;
-    let mut visible_targets = Vec::new();
     let summary = session.summary();
     let app_id = session.app_id;
     let game_name = f
@@ -2602,9 +2641,19 @@ pub(crate) fn show(
         (ConflictAction::UseCloudWithBackup, cloud_rect, icons::CLOUD_CHECK, cloud_title, &cloud_rows, cloud_accent),
         (ConflictAction::KeepLocalUpload, local_rect, icons::DESKTOP, local_title, &local_rows, local_accent),
     ];
+    let footer_offset = vec2(inner.left(), buttons_top);
+    let footer_clip = inner.intersect(modal_clip);
+    let visible_targets = painted_review_targets(session,
+        [(ConflictAction::UseCloudWithBackup, cloud_rect), (ConflictAction::KeepLocalUpload, local_rect)],
+        source_clip, &footer_buttons, footer_offset, footer_clip, can_show_choice);
+    let painted = ReviewPresentation::Painted(&visible_targets);
+    let recovered = active && !ui.ctx().will_discard() && session.reconcile_painted_focus(&visible_targets);
+    if recovered { ui.ctx().request_repaint(); }
+    // This is a presentation change, not a user move to Cancel. Drain stale
+    // confirmation/click on this pass; fresh Back retains its explicit veto.
+    let ready = ready && !recovered;
     for (i, (action, rect, icon, title, rows, accent)) in source_cards.into_iter().enumerate() {
         let control = ReviewControl::Action(action);
-        let enabled = session.control_enabled(control);
         let radius = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 12.0 * s });
         if in_scroll_view {
             if steam_skin { zoo::paint_field_card(p, rect, false, s); }
@@ -2617,9 +2666,8 @@ pub(crate) fn show(
         } else {
             paint_meta_card(p, t, s, steam_skin, rect, icon, title, rows, accent);
         }
-        let visible = can_show_choice && review_fully_visible(rect, source_clip);
-        if enabled && visible { visible_targets.push((control, rect)); }
-        if ready && enabled && visible {
+        let visible = painted.contains(control);
+        if ready && visible {
             let response = ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click());
             if pointer_focus && response.hovered() {
                 session.focus_control_pointer(control, armed);
@@ -2629,7 +2677,7 @@ pub(crate) fn show(
         if session.selected_source() == Some(action) {
             p.rect_stroke(rect.shrink(2.0 * s), radius, Stroke::new(3.0 * s, accent), StrokeKind::Inside);
         }
-        if enabled && visible && session.focused_control() == control {
+        if visible && session.focused_control() == control {
             p.rect_stroke(rect, radius, Stroke::new(2.0 * s, t.text), StrokeKind::Inside);
         }
     }
@@ -2668,10 +2716,9 @@ pub(crate) fn show(
         let control = button.control;
         let cancel = control == ReviewControl::Action(ConflictAction::Cancel);
         let label = if cancel { session.cancel_label() } else { control.label() };
-        let enabled = session.control_enabled(control) && (cancel || can_show_choice) && button.label_complete;
-        let rect = button.local.translate(vec2(inner.left(), buttons_top));
-        if !review_fully_visible(rect, inner.intersect(modal_clip)) { continue; }
-        if enabled { visible_targets.push((control, rect)); }
+        let enabled = painted.contains(control);
+        let rect = button.local.translate(footer_offset);
+        if !review_fully_visible(rect, footer_clip) { continue; }
         let response = (ready && enabled).then(|| {
             ui.interact(rect, session.pointer_control_id(control_identity, control, rect), Sense::click())
         });
@@ -2740,7 +2787,7 @@ pub(crate) fn show(
     let ready = ready && !discarded;
     let hardware = if input_visible && input_pass && !discarded {
         session.route_review_press(presses, frame, ready && page == 0,
-            ReviewPresentation::Painted(&visible_targets), || {
+            painted, || {
                 nav_sound::play_with_policy(Cue::FocusMove, nav_sounds);
             })
     } else { None };
@@ -5831,6 +5878,124 @@ mod tests {
             assert!(!modal.begin_sync(13));
             assert!(!modal.is_open());
         }
+    }
+
+    #[test]
+    fn w52_cloud_reflow_retires_hidden_footer_focus_and_held_contact_before_paint() {
+        use ConflictAction::*;
+        use ReviewControl::*;
+        let cancel = Action(Cancel);
+        let offline = Action(PlayWithoutSyncing);
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 850.0));
+        let rows = w46_compare_fixture();
+        let mut modal = inert_launch_review();
+        let s = modal.session.as_mut().unwrap();
+        s.login_epoch = 7;
+        s.origin = Some(client::LaunchScope {
+            owner: s.owner, login_epoch: 7, app_id: s.app_id, turn: 9, phase: client::LaunchPhase::Cloud,
+        });
+        s.set_focus(offline);
+        assert!(s.control_enabled(offline) && s.selected_source().is_none());
+
+        struct Shot {
+            focus: ReviewControl, recovered: bool, result: Option<ConflictAction>,
+            offline: Option<Rect>, reading: Rect, revision: u64,
+        }
+        let mut pass = |frame: u64, scale: f32, collapse: bool, events, presses: &[(Press, bool)]| {
+            let mut shot = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), focused: true, time: Some(frame as f64 / 60.0),
+                events, ..Default::default()
+            }, |ui| {
+                let labels = [(Continue, "Continue"), (cancel, "Cancel"),
+                    (offline, "Launch without synchronizing the two very long synthetic device names")];
+                let width = 300.0 * scale;
+                let inner = Rect::from_min_size(pos2(32.0, 20.0), vec2(width, 790.0));
+                let (_, one_row) = measure_review_footer(ui, &labels[1..2], width, scale, true);
+                let budget = if collapse { one_row } else { inner.height() };
+                let (buttons, height, cancel_only) = fit_review_footer(ui, &labels, width, scale, true, budget);
+                assert_eq!(cancel_only, collapse);
+                let offset = vec2(inner.left(), inner.bottom() - height - 8.0);
+                let body = review_body(inner, 82.0, offset.y - 42.0 * scale, 12.0 * scale,
+                    1500.0 * scale, 48.0 * scale);
+                let strip = body.source_strip.unwrap();
+                let left = Rect::from_min_max(strip.min, pos2(strip.center().x - 4.0, strip.bottom()));
+                let right = Rect::from_min_max(pos2(strip.center().x + 4.0, strip.top()), strip.max);
+                let targets = painted_review_targets(s, [(UseCloudWithBackup, left), (KeepLocalUpload, right)],
+                    strip, &buttons, offset, inner, !cancel_only);
+                let recovered = s.reconcile_painted_focus(&targets);
+                let focus = s.focused_control();
+                let painted = ReviewPresentation::Painted(&targets);
+                let identity = s.presentation_identity(1, s.owner, s.login_epoch, inner, scale, true);
+                let mut clicked = None;
+                let mut offline_rect = None;
+                for button in &buttons {
+                    let rect = button.local.translate(offset);
+                    let enabled = painted.contains(button.control);
+                    if enabled && button.control == offline { offline_rect = Some(rect); }
+                    let state = if !enabled { zoo::ZooButtonState::Disabled }
+                        else if focus == button.control { zoo::ZooButtonState::Focused }
+                        else { zoo::ZooButtonState::Idle };
+                    paint_review_footer_button(ui.painter(), rect, button.steam_label.clone().unwrap(), state, scale);
+                    if enabled && !recovered && ui.interact(rect,
+                        s.pointer_control_id(identity, button.control, rect), Sense::click()).clicked() {
+                        clicked = Some(button.control);
+                    }
+                }
+                assert!(painted.contains(focus), "focus must be painted on the same pass, before any Move");
+                let reading_id = s.reading_id();
+                review_scroller(ui, body.reading, reading_id, 0, 0, scale, |ui| {
+                    s.reading.reflow(true, ui.available_width(), scale, 0.0);
+                    paint_conflict_content(ui, &rows, &mut s.reading, scale, Color32::WHITE, Color32::GRAY, Color32::BLUE);
+                });
+                let hardware = s.route_review_press(presses, frame, !recovered, painted, || {});
+                let result = apply_review_pointer(s, hardware, !presses.is_empty(), clicked, frame);
+                shot = Some(Shot { focus, recovered, result, offline: offline_rect,
+                    reading: body.reading, revision: s.source_revision });
+            });
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text().ends_with("Cancel"))));
+            output.textures_delta.clear();
+            shot.unwrap()
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        let touch = |pos, phase| egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None,
+        };
+        let initial = pass(11, 1.25, false, vec![], &[]);
+        let point = initial.offline.unwrap().center();
+        assert_eq!(initial.focus, offline);
+        assert!(!initial.recovered && initial.result.is_none());
+        assert!(pass(12, 1.25, false, vec![egui::Event::PointerMoved(point), pointer(point, true)], &[]).result.is_none());
+        let narrow = pass(13, 1.5, true, vec![], &[(Press::A, false)]);
+        assert!(narrow.recovered && narrow.offline.is_none() && narrow.result.is_none());
+        assert_eq!(narrow.focus, cancel);
+        assert_ne!(initial.revision, narrow.revision);
+        let restored = pass(14, 1.25, false, vec![pointer(point, false)], &[]);
+        assert_eq!(restored.offline, initial.offline, "same old release geometry");
+        assert_eq!(restored.focus, cancel);
+        assert!(!restored.recovered && restored.result.is_none());
+
+        // The reading viewport owns the touch; repeatedly changing the full
+        // footer does not navigate to an affirmative action or spend the release.
+        let p = restored.reading.center();
+        let q = p - vec2(0.0, 56.0);
+        for shot in [
+            pass(15, 1.25, false, vec![touch(p, egui::TouchPhase::Start),
+                egui::Event::PointerMoved(p), pointer(p, true)], &[]),
+            pass(16, 1.42, true, vec![touch(q, egui::TouchPhase::Move), egui::Event::PointerMoved(q)], &[]),
+            pass(17, 1.0, false, vec![touch(q, egui::TouchPhase::End), pointer(q, false), egui::Event::PointerGone], &[]),
+            pass(18, 1.5, true, vec![], &[]),
+        ] {
+            assert_eq!(shot.focus, cancel);
+            assert!(!shot.recovered && shot.result.is_none());
+        }
+        assert_eq!(pass(19, 1.25, false, vec![], &[(Press::A, false), (Press::B, false)]).result, Some(Cancel));
+        assert!(s.selected_source().is_none() && s.resolving.is_none());
     }
 
     #[test]
