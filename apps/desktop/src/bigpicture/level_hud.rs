@@ -1259,6 +1259,44 @@ mod tests {
 
 
     #[test]
+    fn m29e_qam_suppression_and_current_scaled_level_readback_do_not_own_focus() {
+        let ctx = Context::default();
+        let theme = ui::Theme::default();
+        let id = Id::unique("synthetic-game-input-owner");
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let mut h = LevelHud::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        for (i, (qam, percent, factor)) in [(false, 35, 1.0), (true, 40, 1.25),
+            (true, 100, 1.5), (false, 100, 1.5), (true, 99, 1.25)].into_iter().enumerate()
+        {
+            let now = i as f64 * 0.1;
+            h.show(volume(percent), now);
+            let mut slot = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                ui.ctx().memory_mut(|m| m.request_focus(id));
+                publish_native_passive_text_factor(ui.ctx(), factor);
+                h.paint_frame(ui.ctx(), &theme, now + 0.01, true, qam, true);
+                slot = crate::shell::level_hud_exclusion(ui.ctx());
+                assert_eq!(ui.ctx().memory(|m| m.focused()), Some(id));
+            });
+            assert_eq!(focus.current, Some(id));
+            if qam {
+                assert_eq!(slot, None);
+                assert!(!out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.text().ends_with('%'))));
+            } else {
+                let slot = slot.unwrap();
+                let value = format!("{percent}%");
+                assert!(screen.contains_rect(slot));
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.text() == value.as_str() && slot.expand(0.5).contains_rect(t.visual_bounding_rect()))));
+            }
+            out.textures_delta.clear();
+        }
+    }
+
+    #[test]
     fn both_skins_are_paint_only_and_leave_launcher_and_egui_focus_unchanged() {
         let ctx = Context::default();
         let theme = ui::Theme::default();
