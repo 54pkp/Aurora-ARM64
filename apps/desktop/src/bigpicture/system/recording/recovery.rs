@@ -161,6 +161,84 @@ mod local {
         Ok(())
     }
 
+    pub(super) fn retire_note(root: &Path, owner: u64, job: u64) -> io::Result<bool> {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        if owner == 0 || job == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if !existing_recording_directory(root)? {
+            return Ok(false);
+        }
+        let original = publication_root(root).map_err(io::Error::other)?;
+        let dir = match published_asset_dir(root, false) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let identity = fs::symlink_metadata(&dir)?;
+        let descriptor = OpenOptions::new().read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&dir)?;
+        let descriptor_meta = descriptor.metadata()?;
+        let euid = unsafe { libc::geteuid() };
+        if !descriptor_meta.is_dir() || descriptor_meta.mode() & 0o077 != 0
+            || descriptor_meta.uid() != euid
+            || (descriptor_meta.dev(), descriptor_meta.ino()) != (identity.dev(), identity.ino())
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let name = note_file(owner, job);
+        if note_job(owner, &name) != Some(job) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let c_name = std::ffi::CString::new(name.as_str()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        // Never follow symlinks or remove non-journal / foreign files.
+        let fd = unsafe {
+            libc::openat(
+                descriptor.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(err) };
+        }
+        // SAFETY: openat returned a unique live fd owned by this call.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != euid
+            || meta.mode() & 0o077 != 0 || meta.len() == 0 || meta.len() > NOTE_MAX
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let mut bytes = Vec::new();
+        file.take(NOTE_MAX + 1).read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > NOTE_MAX {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let note: Note = serde_json::from_slice(&bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+        if !note.binds(original.device_inode, owner, job) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let still_same = publication_root(root).ok().as_ref() == Some(&original)
+            && fs::symlink_metadata(&dir).is_ok_and(|m| {
+                m.is_dir() && !m.file_type().is_symlink()
+                    && m.uid() == euid && m.mode() & 0o077 == 0
+                    && (m.dev(), m.ino()) == (identity.dev(), identity.ino())
+            });
+        if !still_same {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // SAFETY: descriptor is a verified O_DIRECTORY fd and c_name is a single ASCII journal name.
+        if unsafe { libc::unlinkat(descriptor.as_raw_fd(), c_name.as_ptr(), 0) } < 0 {
+            let err = io::Error::last_os_error();
+            return if err.kind() == io::ErrorKind::NotFound { Ok(false) } else { Err(err) };
+        }
+        descriptor.sync_all()?;
+        Ok(true)
+    }
+
     fn read_note(dir: &File, name: &str) -> Option<Note> {
         use std::os::fd::{AsRawFd, FromRawFd};
         let name = std::ffi::CString::new(name).ok()?;
@@ -277,6 +355,11 @@ pub(super) fn persist_note(root: &std::path::Path, stage: &std::path::Path, stam
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn retire_note(root: &std::path::Path, owner: u64, job: u64) -> std::io::Result<bool> {
+    local::retire_note(root, owner, job)
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn preview(root: &std::path::Path, owner: u64, current: impl Fn() -> bool)
     -> std::io::Result<RecordingRecoveryPreview> {
     local::preview(root, owner, current)
@@ -340,6 +423,91 @@ mod tests {
         assert_eq!(summary.review, 6);
         assert_eq!(summary.details.map(|entry| entry.map(|detail| detail.job)),
             [Some(11), Some(9), Some(8), Some(7)]);
+
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let scope = RecordingScope {
+                account: 1,
+                app_id: 17,
+                session: 9,
+                output: "synthetic".into(),
+            };
+            let permit = super::super::PublicationPermit::new();
+
+            // 1. Committed & read-back clip retires its journal; deleting the
+            // published clip later leaves preview=(0, 0) instead of a ghost.
+            let work = root.join(".replay-Ab127");
+            std::fs::create_dir(&work).unwrap();
+            std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stage = work.join("tail.mp4");
+            std::fs::write(&stage, b"synthetic committed clip").unwrap();
+            std::fs::set_permissions(&stage, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let stamp = TrimSourceStamp::read(&stage).unwrap();
+            let target = root.join("aurora_replay_17_10_0.mp4");
+            let clip = super::super::publish_finished_clip(
+                root, &stage, stamp, &target, 12_000, &scope, 5, &permit,
+            ).unwrap();
+            let (saved, duration, recovery) = super::super::checked_saved_result(clip, Some(&scope), 5);
+            assert_eq!(saved, Ok(Some(target.clone())));
+            assert_eq!(duration, Some(12_000));
+            assert_eq!(recovery, None);
+            let note_committed = root.join(".assets-v1").join("recovery-1-5.json");
+            let manifest_committed = root.join(".assets-v1").join("1-5.json");
+            assert!(!note_committed.exists(), "committed save must retire its recovery journal");
+            assert!(target.exists() && manifest_committed.exists());
+            std::fs::remove_file(&target).unwrap();
+            std::fs::remove_file(&manifest_committed).unwrap();
+            assert_eq!(preview(root, 1, || true).unwrap(), RecordingRecoveryPreview::default());
+
+            // 2. Pre-link failure retires its newly written journal and leaves
+            // existing media untouched with preview=(0, 0).
+            let work2 = root.join(".replay-Cd348");
+            std::fs::create_dir(&work2).unwrap();
+            std::fs::set_permissions(&work2, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stage2 = work2.join("tail.mp4");
+            std::fs::write(&stage2, b"synthetic prelink candidate").unwrap();
+            std::fs::set_permissions(&stage2, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let stamp2 = TrimSourceStamp::read(&stage2).unwrap();
+            let occupied = root.join("aurora_replay_17_10_1.mp4");
+            std::fs::write(&occupied, b"existing-media-untouched").unwrap();
+            let err = super::super::publish_finished_clip(
+                root, &stage2, stamp2, &occupied, 12_000, &scope, 6, &permit,
+            ).unwrap_err();
+            assert_eq!(err, "Could not publish clip without overwriting media");
+            assert!(!root.join(".assets-v1").join("recovery-1-6.json").exists());
+            assert_eq!(std::fs::read(&occupied).unwrap(), b"existing-media-untouched");
+            assert_eq!(preview(root, 1, || true).unwrap(), RecordingRecoveryPreview::default());
+
+            // 3. Linked-without-index crash retains the journal; a cold preview
+            // reports review=1, unavailable=0 without mutating disk state.
+            let work3 = root.join(".replay-Ef569");
+            std::fs::create_dir(&work3).unwrap();
+            std::fs::set_permissions(&work3, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let stage3 = work3.join("tail.mp4");
+            std::fs::write(&stage3, b"synthetic unindexed crash clip").unwrap();
+            std::fs::set_permissions(&stage3, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let stamp3 = TrimSourceStamp::read(&stage3).unwrap();
+            let linked = root.join("aurora_replay_17_10_2.mp4");
+            persist_note(root, &stage3, stamp3, &linked, &scope, 7, 12_000).unwrap();
+            std::fs::hard_link(&stage3, &linked).unwrap();
+            std::fs::remove_file(&stage3).unwrap();
+            let crash_note_path = root.join(".assets-v1").join("recovery-1-7.json");
+            let mut cold_note: Note = serde_json::from_slice(&std::fs::read(&crash_note_path).unwrap()).unwrap();
+            cold_note.writer = Writer {
+                pid: std::process::id().wrapping_add(1).max(1),
+                started: SystemTime::UNIX_EPOCH,
+            };
+            std::fs::write(&crash_note_path, serde_json::to_vec(&cold_note).unwrap()).unwrap();
+            std::fs::set_permissions(&crash_note_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let cold = preview(root, 1, || true).unwrap();
+            assert_eq!((cold.review, cold.unavailable, cold.incomplete), (1, 0, false));
+            assert_eq!(cold.details[0].map(|d| (d.duration_ms, d.bytes)), Some((12_000, stamp3.len)));
+            assert!(crash_note_path.exists(), "preview must remain strictly read-only");
+        }
     }
 
     #[test]
@@ -412,5 +580,24 @@ mod tests {
         let other_target = root.join("aurora_replay_17_10_1.mp4");
         assert!(persist_note(root, &stage, stamp, &other_target, &scope, 5, 9_000).is_err());
         assert_eq!(std::fs::read(&note_path).unwrap(), original);
+
+        // Retiring validates owner/job, never deletes manifests or media, and refuses symlinks.
+        let main_manifest = root.join(".assets-v1").join("1-5.json");
+        std::fs::write(&main_manifest, b"{\"synthetic\":\"manifest\"}").unwrap();
+        std::fs::set_permissions(&main_manifest, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(retire_note(root, 0, 5).is_err());
+        assert!(retire_note(root, 1, 0).is_err());
+        assert_eq!(retire_note(root, 2, 5).unwrap(), false);
+        assert!(note_path.exists());
+        assert_eq!(retire_note(root, 1, 5).unwrap(), true);
+        assert!(!note_path.exists());
+        assert_eq!(retire_note(root, 1, 5).unwrap(), false);
+        assert!(main_manifest.exists() && stage.exists());
+
+        let symlink_note = root.join(".assets-v1").join("recovery-1-9.json");
+        std::os::unix::fs::symlink(&stage, &symlink_note).unwrap();
+        assert!(retire_note(root, 1, 9).is_err());
+        assert!(std::fs::symlink_metadata(&symlink_note).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read(&stage).unwrap(), b"synthetic staged bytes");
     }
 }

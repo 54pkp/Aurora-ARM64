@@ -3225,6 +3225,23 @@ fn new_group_message(
     notice.current(state).then_some(notice)
 }
 
+/// ROOT-only, trusted terminal categories. The primary copy is safe even
+/// without a subtitle and never accepts a game name, output path or error.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn root_shot_terminal_copy(feedback: crate::overlay::RootShotFeedback, lang: i18n::Lang) -> (ToastKind, &'static str) {
+    use crate::overlay::RootShotFeedback::*;
+    let key = match feedback {
+        Unavailable => "Capture unavailable.",
+        TimedOut => "Game screenshot timed out.",
+        Cancelled => "Cancelled",
+        // Lead with the retry warning because the launcher/HUD may present
+        // only the title or abbreviate its trailing text. An after-dispatch
+        // cancellation is not evidence that no screenshot was published.
+        CancelledAfterDispatch => "Check result before retrying: capture cancelled after dispatch.",
+    };
+    (ToastKind::Screenshot { saved: false }, i18n::tr_for_language(lang,key))
+}
+
 pub struct Toast {
     kind: ToastKind,
     replay_output: Option<String>,
@@ -3335,6 +3352,12 @@ impl Toast {
     #[cfg(test)]
     pub(crate) fn chat_for_test(title: impl Into<String>, body: impl Into<String>, until: f64) -> Self {
         Self { replay_output: None, account_popup: None, kind: ToastKind::Chat, title: title.into(), body: body.into(), until }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn root_shot_for_test(feedback: crate::overlay::RootShotFeedback, lang: i18n::Lang, now: f64) -> Self {
+        let (kind,title) = root_shot_terminal_copy(feedback,lang);
+        Self::preview(kind,now,false,|| (title.into(),String::new()))
     }
 
     #[cfg(test)]
@@ -4498,6 +4521,48 @@ mod popup_policy_tests {
             assert!(!hidden.keep(PopupPolicy::new(false, false, true), false));
             assert!(!hidden.keep(PopupPolicy::new(true, true, true), false));
             assert_eq!(hidden.keep(PopupPolicy::new(false, true, false), false), matches!(kind, ToastKind::Chat));
+        }
+    }
+
+    #[test]
+    fn w53_root_shot_terminal_copy_policy_privacy_and_repeat_are_safe() {
+        use crate::overlay::RootShotFeedback::*;
+        use super::NotificationEffect::Popup;
+        let warning_key = "Check result before retrying: capture cancelled after dispatch.";
+        assert_eq!(i18n::tr_for_code("unknown-fixture-locale",warning_key),warning_key);
+        for lang in i18n::Lang::ALL {
+            if lang != i18n::Lang::English {
+                assert_ne!(root_shot_terminal_copy(CancelledAfterDispatch,lang).1,warning_key);
+            }
+        }
+        for lang in [i18n::Lang::English,i18n::Lang::French,i18n::Lang::SimplifiedChinese] {
+            let mut queue = Vec::new();
+            let mut titles = std::collections::HashSet::new();
+            for feedback in [Unavailable,TimedOut,Cancelled,CancelledAfterDispatch] {
+                let (kind,title) = root_shot_terminal_copy(feedback,lang);
+                assert!(matches!(kind,ToastKind::Screenshot { saved:false }));
+                assert!(titles.insert(title));
+                assert_eq!(notification_effects(PopupPolicy::new(false,true,true),kind,audible_notification()),[Popup]);
+                let muted = crate::bigpicture::nav_sound::PlaybackPolicy { system_muted:true,..audible_notification() };
+                assert_eq!(notification_effects(PopupPolicy::new(true,true,true),kind,muted),[Popup]);
+                let toast = Toast::root_shot_for_test(feedback,lang,1.0);
+                assert_eq!(toast.display_parts(false),(title.to_owned(),String::new()));
+                assert_eq!(toast.display_parts(true),(title.to_owned(),String::new()));
+                // Same one-shot terminal category may not extend its existing
+                // feedback deadline or coalesce another distinct stage away.
+                queue.push(toast);
+                queue.push(Toast::root_shot_for_test(feedback,lang,1.1));
+            }
+            crate::shell::coalesce_feedback(&mut queue,2.0);
+            assert_eq!(queue.len(),4);
+            assert!(queue.iter().all(|t| t.until == 6.0));
+            let mut policy = PopupPolicy::new(false,true,true);
+            policy.hide_chat_previews = true;
+            Toast::refresh_visible(&mut queue,policy,true,true);
+            assert_eq!(queue.len(),4);
+            assert!(queue.iter().all(|t| titles.contains(t.title.as_str()) && t.body.is_empty()));
+            Toast::refresh_visible(&mut queue,policy,false,false);
+            assert!(queue.is_empty());
         }
     }
 
@@ -7289,6 +7354,16 @@ impl SteamApp {
     fn screenshot_feedback_allowed(&self) -> bool {
         !self.demo && !self.exiting && !self.login.cancelling && self.login.signing_in.is_none()
             && notification_owner(&self.state).is_some() && client::ingame::parent_screenshot_allowed()
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(crate) fn toast_root_shot_feedback(&mut self, now: f64, feedback: crate::overlay::RootShotFeedback) {
+        if !self.screenshot_feedback_allowed() { return; }
+        let policy = self.refresh_popups();
+        let (kind,title) = root_shot_terminal_copy(feedback,i18n::language());
+        // All four root outcomes remain non-success notification kinds and
+        // never pass private or raw backend details to either surface.
+        self.deliver_media_feedback(policy,kind,now,title,"");
     }
 
     pub(crate) fn toast_screenshot_result(&mut self, now: f64, saved: bool, detail: &str) {
