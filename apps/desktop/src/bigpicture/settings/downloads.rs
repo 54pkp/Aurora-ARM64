@@ -9,7 +9,7 @@ use crate::builtin::settings::{UpdateDefaultReview, automatic_gate_detail, autom
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[path = "../download_rate.rs"]
 mod download_rate;
-mod queue_readout;
+pub(super) mod queue_readout;
 
 pub(super) fn downloads_rows(f: &mut Frame, flags: AppFlags, steam_launcher: bool) -> Vec<Row> {
     let read_queue = steam_launcher && client::STANDALONE_ARM;

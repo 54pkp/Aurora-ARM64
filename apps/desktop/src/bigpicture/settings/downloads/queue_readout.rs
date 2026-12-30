@@ -10,6 +10,45 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use super::download_rate::{observed_wire_rate, qualify_transfer_rates};
 
+/// Bounded presentation classification of the existing StorageError wire
+/// text. Nothing here grants review, retry, a live mount or a file operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::bigpicture) enum StorageIssue {
+    Full,
+    Unavailable,
+    Insufficient { required: u64, available: u64 },
+}
+
+impl StorageIssue {
+    pub(in crate::bigpicture) fn from_receipt(raw: &str) -> Option<Self> {
+        // The typed disk producer emits StorageError::Display, sometimes
+        // inside the exact "disk error: " envelope. Never search paths,
+        // URLs, translated labels, or substrings for a storage reason.
+        let raw = raw.trim();
+        let raw = raw.strip_prefix("disk error: ").unwrap_or(raw);
+        match raw {
+            "No space available on the selected drive" => return Some(Self::Full),
+            "The selected library is unavailable" => return Some(Self::Unavailable),
+            _ => {}
+        }
+        let tail = raw.strip_prefix("Insufficient space: need ")?;
+        let (need, free) = tail.strip_suffix(" available")?.split_once(" bytes, ")?;
+        let required = need.parse::<u64>().ok()?;
+        let available = free.parse::<u64>().ok()?;
+        (required > available && required.to_string() == need && available.to_string() == free)
+            .then_some(Self::Insufficient { required, available })
+    }
+
+    pub(in crate::bigpicture) fn label(self) -> String {
+        match self {
+            Self::Full => t!("This drive is full").to_owned(),
+            Self::Unavailable => t!("This library is offline").to_owned(),
+            Self::Insufficient { required, available } => format!("{}   {} / {}",
+                t!("Not enough space for this installation"), ui::bytes(required), ui::bytes(available)),
+        }
+    }
+}
+
 /// Confirmed worker settings and real local policy readback are separate
 /// from transfer state and from successful disk persistence.
 pub(super) fn preferences(downloads: &Downloads, state: &client::State) -> Vec<Row> {
@@ -45,8 +84,15 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             frame.as_ref(),
             crate::builtin::downloads::held_ui::warning(held),
             || fold_holds(held.rows.iter().map(|row| (row.request.app_id, hold_tag(&row.reason)))),
-            |id| PauseHint::from_snapshot(held.paused_for_game(id),
-                held.paused.as_ref().is_some_and(|(app, _)| *app == id)),
+            |id| {
+                let error = held.paused.as_ref().filter(|(app, _)| *app == id);
+                let hint = PauseHint::from_snapshot(held.paused_for_game(id), error.is_some());
+                // The numeric worker, not just a matching AppID, must be
+                // the one in this exact native publication.
+                let issue = error.filter(|_| frame.as_ref().and_then(|f| f.worker) == held.worker())
+                    .and_then(|(_, error)| StorageIssue::from_receipt(&error.to_string()));
+                hint.with_issue(issue)
+            },
             |bytes| observed_wire_rate(bytes, show_bits, |n| downloads.tv_rate(n)),
             |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
             |app| downloads.native_queue_terminal_result(state, app),
@@ -111,7 +157,7 @@ fn read_snapshot_with_results(
     let worker = frame.worker.map(|(id, _)| WorkerView {
         id,
         sampled_this_job: sampled.is_some(),
-        pause: pause(id),
+        pause: pause(id).qualified(sampled),
     });
     let held = held_rows();
     let rows = project_with_terminal(state, &held, worker, mode, &frame.upcoming, |d| {
@@ -126,9 +172,11 @@ fn read_snapshot_with_results(
         // Render from the admitted typed outcome, not ambiguous raw text.
         use crate::builtin::downloads::NativeTransferOutcome as Outcome;
         Some(match r.outcome {
-            Outcome::Completed => t!("Completed"),
-            Outcome::Failed => t!("The last download did not finish."),
-            Outcome::Cancelled => t!("Download canceled."),
+            Outcome::Completed => t!("Completed").to_owned(),
+            Outcome::Failed => d.error.as_deref().and_then(StorageIssue::from_receipt)
+                .map_or_else(|| t!("The last download did not finish.").to_owned(), |issue|
+                    format!("{} · {}", t!("The last download did not finish."), issue.label())),
+            Outcome::Cancelled => t!("Download canceled.").to_owned(),
         })
     }, rate, sampled);
     disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
@@ -302,7 +350,8 @@ fn readout_title(id: AppId, name: Option<&str>) -> String {
 enum HoldTag {
     #[cfg(test)]
     Generic,
-    Waiting, Paused, PausedFailure, Failed, Storage, Legacy, NotReady, ReleaseChanged, Unknown,
+    Waiting, Paused, PausedFailure, PausedFailureStorage(StorageIssue), Failed, Storage,
+    StorageKnown(StorageIssue), Legacy, NotReady, ReleaseChanged, Unknown,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -311,10 +360,12 @@ fn hold_tag(reason: &client::download::held::Reason) -> HoldTag {
     match reason {
         Reason::Saved => HoldTag::Waiting,
         Reason::Paused => HoldTag::Paused,
-        Reason::PausedFailure(_) => HoldTag::PausedFailure,
+        Reason::PausedFailure(detail) => detail.as_deref().and_then(StorageIssue::from_receipt)
+            .map_or(HoldTag::PausedFailure, HoldTag::PausedFailureStorage),
         // Storage may be merely a not-yet-confirmed target or a rejected
         // review before dispatch. It does not establish a failed download.
-        Reason::Storage(_) => HoldTag::Storage,
+        Reason::Storage(raw) => StorageIssue::from_receipt(raw)
+            .map_or(HoldTag::Storage, HoldTag::StorageKnown),
         Reason::Transfer(_) => HoldTag::Failed,
         Reason::Legacy => HoldTag::Legacy,
         Reason::NotReady => HoldTag::NotReady,
@@ -331,8 +382,11 @@ impl HoldTag {
             Self::Waiting => t!("Waiting for the library or automatic downloads"),
             Self::Paused => t!("Paused"),
             Self::PausedFailure => t!("Download failed while paused. Review before resuming."),
+            Self::PausedFailureStorage(issue) => return format!("{} · {} · {}",
+                t!("On hold"), t!("Download failed while paused. Review before resuming."), issue.label()),
             Self::Failed => t!("The last download did not finish."),
             Self::Storage => return format!("{} · {} · {}", t!("On hold"), t!("Storage"), t!("Unknown")),
+            Self::StorageKnown(issue) => return format!("{} · {} · {}", t!("On hold"), t!("Storage"), issue.label()),
             // These are the provider's existing typed status texts, not
             // new controls; never return raw storage or transfer strings.
             Self::Legacy => t!("Original location unverified. Remove this task and choose a library again."),
@@ -357,7 +411,7 @@ fn fold_holds(rows: impl IntoIterator<Item = (AppId, HoldTag)>) -> BTreeMap<AppI
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PauseHint { None, Gameplay, Storage, Unknown }
+enum PauseHint { None, Gameplay, Storage, StorageKnown(StorageIssue), Unknown }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 impl PauseHint {
@@ -370,11 +424,22 @@ impl PauseHint {
         }
     }
 
+    fn with_issue(self, issue: Option<StorageIssue>) -> Self {
+        if self == Self::Storage { issue.map_or(self, Self::StorageKnown) } else { self }
+    }
+
+    fn qualified(self, sample: Option<TransferReadback>) -> Self {
+        if matches!(self, Self::StorageKnown(_))
+            && !sample.is_some_and(|s| s.phase == TransferActivity::Paused(TransferPause::Storage)) {
+            Self::Storage
+        } else { self }
+    }
+
     fn native(self) -> Option<TransferPause> {
         match self {
             Self::None => None,
             Self::Gameplay => Some(TransferPause::Gameplay),
-            Self::Storage => Some(TransferPause::Storage),
+            Self::Storage | Self::StorageKnown(_) => Some(TransferPause::Storage),
             // Both markers prove a pause, but do not identify one cause.
             Self::Unknown => Some(TransferPause::Unspecified),
         }
@@ -602,13 +667,13 @@ fn project_with_receipt(
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
 ) -> Vec<Row> {
     project_with_terminal(state, held, worker, mode, queue_order,
-        |d| trusts_terminal(d.app_id).then(|| terminal_label(d)), rate, sampled)
+        |d| trusts_terminal(d.app_id).then(|| terminal_label(d).to_owned()), rate, sampled)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn project_with_terminal(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
-    mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<&'static str>,
+    mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<String>,
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
 ) -> Vec<Row> {
     // Held wins the ordinary row's display precedence, not the authority to
@@ -636,7 +701,7 @@ fn project_with_terminal(
         snapshot_conflict |= conflict;
         // A transient queue/held/worker disagreement cannot prove which
         // operation owns these counters. Do not guess, and emit one row.
-        let value = if conflict {
+        let mut value = if conflict {
             t!("Unknown").to_owned()
         } else {
             // Worker identity may precede progress. An observed pause
@@ -647,6 +712,11 @@ fn project_with_terminal(
                 |d| sampled.map_or_else(|| active_observation(d, state.online(), pause, mode, &rate),
                     |sample| format_observation(d,without_residual_wire(d, sample), mode, &rate)))
         };
+        if !conflict && sampled_this_job
+            && let PauseHint::StorageKnown(issue) = pause.qualified(sampled)
+        {
+            value.push_str(&format!("\n{} · {}", t!("Storage"), issue.label()));
+        }
         out.push(app_readout(state, id, value));
     }
     // Reserve every id before truncating the display, so a ninth verifying
@@ -1069,6 +1139,75 @@ mod tests {
         assert_eq!(state.download_queue, vec![71, 72]);
     }
 
+
+    #[test]
+    fn w52_download_space_canonical_receipts_never_classify_paths_or_network() {
+        let issue = StorageIssue::Insufficient { required: 1024, available: 31 };
+        assert_eq!(StorageIssue::from_receipt("Insufficient space: need 1024 bytes, 31 available"), Some(issue));
+        assert_eq!(StorageIssue::from_receipt("disk error: Insufficient space: need 1024 bytes, 31 available"), Some(issue));
+        assert_eq!(StorageIssue::from_receipt("No space available on the selected drive"), Some(StorageIssue::Full));
+        assert_eq!(StorageIssue::from_receipt("The selected library is unavailable"), Some(StorageIssue::Unavailable));
+        for raw in ["private/path/No space available on the selected drive",
+            "No space available on the selected drive private/path", "download failed: request timed out",
+            "https://example.invalid/The selected library is unavailable",
+            "Insufficient space: need 31 bytes, 1024 available",
+            "Insufficient space: need 001024 bytes, 31 available",
+            "Insufficient space: need 18446744073709551616 bytes, 0 available"] {
+            assert_eq!(StorageIssue::from_receipt(raw), None, "{raw}");
+        }
+        let state = session();
+        let held = fold_holds([(1, HoldTag::StorageKnown(issue)),
+            (2, HoldTag::PausedFailureStorage(StorageIssue::Unavailable)),
+            (3, HoldTag::StorageKnown(StorageIssue::Full)), (3, HoldTag::StorageKnown(StorageIssue::Unavailable))]);
+        let rows = project_details(&state, &held, None, |_| unreachable!());
+        let rows = read(&rows);
+        assert!(rows[1].1.contains(&issue.label()));
+        assert!(rows[2].1.contains(t!("This library is offline")));
+        assert_eq!(rows[3].1, HoldTag::Unknown.label());
+        assert!(!rows.iter().any(|(_, value)| value.contains(t!("Completed"))));
+    }
+
+    #[test]
+    fn w52_download_space_readout_requires_exact_paused_worker_or_failed_terminal() {
+        use crate::builtin::downloads::{NativeQueueFrame, NativeTransfer, NativeTransferResult, NativeTransferOutcome as Outcome};
+        let mut state = session();
+        state.launch_epoch = 7;
+        state.link = client::Link::Online;
+        let raw = DownloadStatus { app_id: 17, phase: Phase::Downloading, downloaded: 10,
+            download_total: 100, speed: 12345, paused: true, ..Default::default() };
+        state.downloads.insert(17, raw.clone());
+        let worker = NativeTransfer { owner: state.steam_id, login_epoch: 7, app: 17, job: 9,
+            metrics: transfer_readback(&raw, true, Some(TransferPause::Storage)),
+            cancellable: true, pausable: false, resumable: true };
+        let mut frame = NativeQueueFrame { worker: Some((17,9)), current: Some(worker), upcoming: vec![],
+            queue_published: true, catalog_ready: true,last_result:None };
+        let read_worker = |state:&client::State, frame:&NativeQueueFrame| read_snapshot(
+            state,true,Some(frame),None,BTreeMap::new,
+            |_| PauseHint::StorageKnown(StorageIssue::Full), |_| panic!("paused wire"),
+            |_| panic!("paused rate"));
+        let rows = read_worker(&state,&frame);
+        assert!(read(&rows)[1].1.contains(t!("This drive is full")));
+        frame.worker = Some((17,10));
+        let rows = read_worker(&state,&frame);
+        assert!(!read(&rows).iter().any(|(_,value)|value.contains(t!("This drive is full"))));
+        frame.worker = None;
+        frame.current = None;
+        let failure = state.downloads.get_mut(&17).unwrap();
+        failure.phase = Phase::Failed;
+        failure.error = Some("The selected library is unavailable".into());
+        let mut receipt = NativeTransferResult { owner: state.steam_id, login_epoch: 7, app: 17, job: 10, outcome: Outcome::Failed };
+        frame.last_result = Some(receipt);
+        let read_result = |state:&client::State, frame:&NativeQueueFrame| read_snapshot(
+            state,true,Some(frame),None,BTreeMap::new,
+            |_| PauseHint::None, |_| panic!("terminal wire"), |_| panic!("terminal rate"));
+        let rows = read_result(&state,&frame);
+        assert!(read(&rows)[1].1.contains(t!("This library is offline")));
+        assert!(!read(&rows).iter().any(|(_,value)|value.contains(t!("Completed"))));
+        receipt.login_epoch = 6;
+        frame.last_result = Some(receipt);
+        let rows = read_result(&state,&frame);
+        assert!(!read(&rows).iter().any(|(_,value)|value.contains(t!("This library is offline"))));
+    }
 
     #[test]
     fn typed_held_rows_keep_pause_failure_and_conflict_without_raw_fields() {
