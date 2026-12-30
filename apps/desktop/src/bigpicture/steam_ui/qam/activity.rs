@@ -18,6 +18,42 @@ use super::super::primitives;
 // only complete visible rows paint/resolve media, every valid slot navigates.
 pub(crate) const MAX_NOTIFICATIONS: usize = 512;
 
+/// Select the newest service slots, not the first slots of an arbitrary
+/// snapshot. Equal timestamps retain source order; slots are never renumbered.
+pub(crate) fn notice_window_indices<T>(
+    items: &[T], limit: usize, time_of: impl Fn(&T) -> u64,
+) -> Vec<usize> {
+    let mut indices: Vec<_> = (0..items.len()).collect();
+    indices.sort_unstable_by(|&a, &b| time_of(&items[b]).cmp(&time_of(&items[a]))
+        .then_with(|| a.cmp(&b)));
+    indices.truncate(limit);
+    indices
+}
+
+/// Navigation and pictures must refer to the same bounded timeline as paint,
+/// in addition to the original exact slot and globally unique ID.
+pub(crate) fn matching_visible_notice(
+    actor_matches: bool, current: &[model::Notification], id: u64, index: usize,
+) -> Option<&model::Notification> {
+    let row = matching_notice(actor_matches, current, id, index, |n| n.id)?;
+    notice_window_indices(current, MAX_NOTIFICATIONS, |n| n.time)
+        .contains(&index).then_some(row)
+}
+
+/// Mark-all is a complete inbox operation, not a subset acknowledgement.
+/// Require every unread ID to be in the rendered window as well as the
+/// receiver's separate authenticated, frozen unread-cohort proof.
+pub(crate) fn unread_cohort_in_notice_window(data: &model::Notifications) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    if data.unread == 0 || data.items.iter().any(|n| n.id == 0 || !seen.insert(n.id)) {
+        return false;
+    }
+    let actual = data.items.iter().filter(|n| !n.read).count();
+    let visible = notice_window_indices(&data.items, MAX_NOTIFICATIONS, |n| n.time)
+        .into_iter().filter(|&i| !data.items[i].read).count();
+    u32::try_from(actual).ok() == Some(data.unread) && visible == actual
+}
+
 /// Accept only the exact original slot and ID from the current account snapshot.
 /// A refresh/reorder invalidates the old selection; do not search by ID.
 pub(crate) fn matching_notice<T>(
@@ -34,6 +70,40 @@ pub(crate) fn matching_notice<T>(
     // Steam IDs are expected to identify one notice. An ambiguous cache
     // cannot grant either a navigation or a read request.
     (current.iter().filter(|row| id_of(row) == id).take(2).count() == 1).then_some(item)
+}
+
+#[test]
+fn m27u_notice_window_matches_paint_order_and_rejects_hidden_or_ambiguous_ids() {
+    let mut data = model::Notifications {
+        unread: 1,
+        items: (0..MAX_NOTIFICATIONS + 3).map(|i| model::Notification {
+            id: i as u64 + 1, time: 2000 - i as u64, read: true, ..Default::default()
+        }).collect(), ..Default::default()
+    };
+    let late = data.items.len()-1;
+    data.items[late].time = 3000;
+    data.items[late].read = false;
+    let id = data.items[late].id;
+    let rows: Vec<_> = data.items.iter().enumerate().map(|(index,n)| NotificationRowItem {
+        id:n.id, index, time:n.time, read:n.read, is_chat:false, invite_identity:None,
+        preview_text:String::new(), age_label:String::new(),
+    }).collect();
+    let actual = notice_window_indices(&data.items, MAX_NOTIFICATIONS, |n| n.time);
+    let painted: Vec<_> = order_notice_rows(&rows, |_| None).iter().map(|(_,r)| r.index).collect();
+    assert_eq!(actual, painted);
+    assert_eq!(actual[0], late);
+    assert!(matching_visible_notice(true, &data.items, id, late).is_some());
+    assert!(matching_visible_notice(false, &data.items, id, late).is_none());
+    assert!(matching_visible_notice(true, &data.items, data.items[late-1].id, late-1).is_none());
+    assert!(unread_cohort_in_notice_window(&data));
+    data.items[late-1].read = false;
+    data.unread = 2;
+    assert!(!unread_cohort_in_notice_window(&data));
+    data.items[late-1].read = true;
+    data.unread = 1;
+    data.items[late-1].id = id;
+    assert!(matching_visible_notice(true, &data.items, id, late).is_none());
+    assert!(!unread_cohort_in_notice_window(&data));
 }
 
 /// Same account-specific permission as the legacy Mark-all receiver; use it
