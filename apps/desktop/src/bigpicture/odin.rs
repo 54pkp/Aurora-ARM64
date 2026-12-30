@@ -4842,6 +4842,34 @@ pub(crate) fn dismiss_game_keyboard_request(app: &mut SteamApp, key: &TextReques
     }
 }
 
+// A keyboard binding is useful only for the mode already authorized by
+// the recording manager. The worker stamps that publication, not whatever
+// application happens to be in front when Odin drains the event.
+fn armed_recording_key(app: &SteamApp) -> Option<(char, bool, u64)> {
+    use super::input::menu_chords::Which;
+    if app.demo || app.exiting || app.bigpicture.odin.paused || !app.bigpicture.active
+        || app.resume.as_ref().is_some_and(|m| m.has_pending()) {
+        return None;
+    }
+    let (publication, manual) = {
+        let owner = super::replay_queue_owner().lock().ok()?;
+        let publication = owner.guard_publication()?;
+        let target = owner.target.as_ref()?;
+        if app.state.launch_epoch != target.launch_epoch
+            || app.qam_identity_epochs() != (target.login_generation, target.game_instance)
+            || super::recording_identity(app) != Some(super::recording_scope_identity(&target.scope))
+        {
+            return None;
+        }
+        (publication, matches!(owner.intent, super::ReplayQueueIntent::Manual(_)))
+    };
+    let scope = crate::app::ScreenshotUiScope::current(&app.state)?;
+    let view = app.prefs.menu_chord_view(Some(scope));
+    if view.pending { return None; }
+    let which = if manual { Which::Manual } else { Which::Recent };
+    Some((view.pair.get(which)?.recording_symbol()?, manual, publication))
+}
+
 pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // These paths can exit before a drawer is painted or a new frame is
     // observed. Cut the existing grant at the lifecycle edge, not on return.
@@ -4850,6 +4878,8 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     {
         super::fence_recording_inactive(app);
     }
+    let requested = armed_recording_key(app);
+    let keyboard_clip = app.overlay.recording_keys.update(requested, &app._rt, main);
     // Resolve the real non-Steam launch independently from the Steam state.
     // No default AppId, input, recording, audio or stop target is inferred.
     let shortcut_lease = current_shortcut_hud_lease(app, main);
@@ -5031,7 +5061,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let playing = app.bigpicture.playback;
     let active = app.bigpicture.active && !app.demo && !app.exiting;
     let has_sway = app.overlay.has_sway_odin_presses();
-    let has_replay = !app.bigpicture.odin.replay_queue.is_empty()
+    let has_replay = keyboard_clip.is_some() || !app.bigpicture.odin.replay_queue.is_empty()
         || !app.bigpicture.odin.screenshot_queue.is_empty();
     let odin_session = odin_session_active();
     let probe = app.bigpicture.odin.test.is_some() && app.demo;
@@ -5332,6 +5362,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         return;
     }
     if buttons.is_empty()
+        && keyboard_clip.is_none()
         && screenshot_requests.is_empty()
         && state.drawer.is_none()
         && state.toast_layer.is_none()
@@ -5353,6 +5384,17 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     // The producer stamp survives the secondary Odin queue unchanged. An
     // opener/Back in either input source wins over all same-batch shots.
     let shot_cover_edge = buttons.iter().any(|(key, _, _, _, _)| matches!(*key, Press::B | Press::ForceQuitPrompt) || overlay_trigger(*key).is_some());
+    // Keep authenticated keyboard events separate from raw pad presses.
+    // Never forge a guard socket epoch, and never race a cover or pad action.
+    if let Some(stamp) = keyboard_clip {
+        let allowed = super::recording_batch_entry_allowed(
+            recording_visible && odin_session && !probe && !app.bigpicture.odin.paused
+                && buttons.is_empty() && screenshot_requests.is_empty()
+                && app.bigpicture.odin.drawer.is_none() && app.bigpicture.odin.toast_layer.is_none()
+                && requested == armed_recording_key(app),
+            shot_cover_edge, super::input::menu_chords::guide_owns_frame(main, app.bigpicture.guide_chord_sheet));
+        super::trigger_scoped_replay(app, main_now, allowed, stamp);
+    }
     if !shot_cover_edge && recording_visible && odin_session && !probe {
         for queued in screenshot_requests { app.overlay.request_stamped_screenshot(queued); }
     } else if !screenshot_requests.is_empty() {
