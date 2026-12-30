@@ -7616,6 +7616,7 @@ fn steam_library_fingerprint(bp: &BigPicture, f: &Frame, inputs: &SteamLibraryIn
     }
     for row in &f.app.state.achievements { row.hash(&mut h); }
     client::family::state_fingerprint(&f.app.state).hash(&mut h);
+    f.app.state.library_friend_playing_stamp().hash(&mut h);
     super::identity::viewer(&f.app.state).hash(&mut h);
     // The projected FilterScope carries these two generations; never
     // reuse an Arc from a retired visit. Drawer repaint alone changes neither.
@@ -8031,17 +8032,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     };
     let mut genre_counts = HashMap::new();
 
-    // Aggregate current friend presence once per view, not once per library row.
-    let mut friends_by_app = HashMap::<AppId,u32>::new();
-    let online = f.app.state.phase == client::state::Phase::LoggedIn;
-    if online {
-        for (id, relation) in &f.app.state.friends {
-            if *relation == model::Relationship::Friend
-                && let Some(app) = f.app.state.personas.get(id).and_then(|p| p.game_app_id) {
-                *friends_by_app.entry(app).or_default() += 1;
-            }
-        }
-    }
+    // Aggregate the same current authenticated CM presence as the detail
+    // cards once per view. No raw group-persona/phase-only or fabricated zero.
+    let friends_by_app = (!f.app.demo && !f.app.exiting)
+        .then(|| f.app.state.library_friend_playing_counts()).flatten();
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
     let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
@@ -8150,7 +8144,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         );
         raw_games.push(LibrarySortRow {
             meta: e.owned.map(|o| o.library_sort).unwrap_or_default(),
-            friends: online.then(|| friends_by_app.get(&e.app_id).copied().unwrap_or(0)),
+            friends: game.then(|| friends_by_app.as_ref().and_then(|counts| counts.count(e.app_id))).flatten(),
             achievements: f.app.state.achievements.get(&e.app_id).copied(),
             item: LibraryCapsuleItem {
                 app_id: e.app_id,
@@ -10043,6 +10037,23 @@ fn visible_friend(persona: &model::Persona) -> bool {
 }
 
 #[test]
+fn w52_library_friends_sort_preserves_real_zero_unknown_and_exact_stable_ties() {
+    use library_search::{LibrarySortKey, LibrarySortMode};
+    use std::cmp::Ordering;
+    fn key(app_id: AppId, title: &'static str, friends: Option<u32>) -> LibrarySortKey<'static> {
+        LibrarySortKey { app_id, title, friends, ..Default::default() }
+    }
+    let sort = LibrarySortMode::FriendsPlaying;
+    let more = key(3, "Z", Some(2));
+    let known_zero = key(4, "Z", Some(0));
+    let unknown = key(5, "A", None);
+    assert_eq!(sort.cmp_entries(&more, &known_zero), Ordering::Less);
+    assert_eq!(sort.cmp_entries(&known_zero, &unknown), Ordering::Less);
+    assert_eq!(sort.cmp_entries(&key(1,"Same",Some(2)), &key(2,"Same",Some(2))), Ordering::Less);
+    assert_eq!(sort.cmp_entries(&key(8,"A",None), &key(7,"B",None)), Ordering::Less);
+}
+
+#[test]
 fn social_presence_does_not_use_hidden_or_reconnecting_personas() {
     let mut state = client::State::default();
     state.apply(&client::Event::LoggedIn { steam_id: 1, account: "fixture".into() });
@@ -10400,11 +10411,16 @@ pub(crate) fn build_game_detail_model(
         }
     }
 
-    let friends_playing: Vec<DetailFriendPlaying> = if personal && live_social_snapshot(&f.app.state) {
+    let friends_playing: Vec<DetailFriendPlaying> = if personal && !f.app.exiting && live_social_snapshot(&f.app.state) {
         f.app.state.friends_playing(id).into_iter()
-            .filter(|p| visible_friend(p))
             .take(12)
-            .map(DetailFriendPlaying::from_cached)
+            .map(|p| {
+                // Name/avatar are display metadata. Playing is already
+                // attested by the same CM fact as the library count.
+                let mut row = DetailFriendPlaying::from_cached(p);
+                row.in_game_now = true;
+                row
+            })
             .collect()
     } else {
         Vec::new()

@@ -326,6 +326,57 @@ impl PersonaLogoffBatch {
     }
 }
 
+/// An explicit game observation for the Library's Steam AppID domain. The
+/// legacy Persona path is unchanged (it can also name non-Steam games).
+fn library_friend_game_delta(app: Option<AppId>, game: Option<u64>) -> crate::state::LibraryFriendGameDelta {
+    use crate::state::LibraryFriendGameDelta as G;
+    if let Some(game) = game {
+        if game == 0 {
+            return if app.is_some_and(|id| id != 0) { G::Unknown } else { G::Known(None) };
+        }
+        // CGameID type bits 24..31: only ordinary Steam app (type 0).
+        // A mod/shortcut/non-Steam ID must not donate its low bits to an AppID.
+        if ((game >> 24) & 0xff) != 0 { return G::Known(None); }
+        if game >> 32 != 0 { return G::Unknown; }
+        let id = (game & 0xff_ffff) as AppId;
+        if id == 0 || app.is_some_and(|other| other != 0 && other != id) { return G::Unknown; }
+        return G::Known(Some(id));
+    }
+    match app {
+        Some(id) => G::Known((id != 0).then_some(id)),
+        None => G::Unchanged,
+    }
+}
+
+// A real authenticated roster publication from the existing actor Book,
+// not a fabricated readiness field. Tests call only this in-memory fixture.
+#[cfg(test)]
+pub(crate) fn fixture_library_friend_roster(owner: SteamId, epoch: u64, revision: u64,
+    friends: &HashMap<SteamId, Relationship>) -> crate::FriendRequestRoster {
+    let mut book = friend_request::FriendRequestBook::default();
+    let scope = friend_request::FriendRequestScope::live(owner, epoch, 0, true);
+    let mut roster = None;
+    for _ in 0..revision {
+        roster = book.observe(scope, true, &HashSet::new(), friends, std::time::Instant::now());
+    }
+    roster.expect("fixture current full roster")
+}
+
+#[test]
+fn w52_library_friend_game_delta_uses_actual_type_and_explicit_fields() {
+    use crate::state::LibraryFriendGameDelta as G;
+    assert_eq!(library_friend_game_delta(None, None), G::Unchanged);
+    assert_eq!(library_friend_game_delta(Some(0), None), G::Known(None));
+    assert_eq!(library_friend_game_delta(None, Some(0)), G::Known(None));
+    assert_eq!(library_friend_game_delta(Some(9), None), G::Known(Some(9)));
+    assert_eq!(library_friend_game_delta(Some(0), Some(9)), G::Known(Some(9)));
+    assert_eq!(library_friend_game_delta(Some(8), Some(9)), G::Unknown);
+    assert_eq!(library_friend_game_delta(Some(9), Some(0)), G::Unknown);
+    assert_eq!(library_friend_game_delta(Some(9), Some((2 << 24) | 9)), G::Known(None));
+    assert_eq!(library_friend_game_delta(None, Some((1 << 24) | 9)), G::Known(None));
+    assert_eq!(library_friend_game_delta(None, Some((1u64 << 32) | 9)), G::Unknown);
+}
+
 fn publish_visible_personas(changed: Vec<Persona>, sink: &Sink) {
     if !changed.is_empty() {
         sink(Event::Personas(changed));
@@ -14590,8 +14641,18 @@ impl Online {
                 let mut changed = Vec::new();
                 let mut logoff = PersonaLogoffBatch::new(self.persona_logoff_scope());
                 let mut unknown_games = Vec::new();
+                let library_scope = self.friend_request_scope();
+                let mut library_presence = Vec::new();
                 for f in msg.friends {
                     let id = f.friendid();
+                    if library_scope.is_some() && id != 0 && id != self.me && is_individual(id) {
+                        let status = f.persona_state.map(|raw|
+                            (raw <= 7).then(|| PersonaState::from_u32(raw)));
+                        let game = library_friend_game_delta(f.game_played_app_id, f.gameid);
+                        if status.is_some() || game != crate::state::LibraryFriendGameDelta::Unchanged {
+                            library_presence.push(crate::state::LibraryFriendPresenceDelta { peer: id, status, game });
+                        }
+                    }
                     let had_persona = self.personas.contains_key(&id);
                     let relationship = self.friends.get(&id).copied();
                     let advertised_logoff = f.last_logoff;
@@ -14701,6 +14762,11 @@ impl Online {
                 }
                 logoff.finish(self.persona_logoff_scope(), &self.friends, &self.personas, &mut changed);
                 publish_visible_personas(changed, sink);
+                // This synchronous CM batch is the only evidence producer.
+                // Do not stamp a later raw group/search/nickname event.
+                if let Some(scope) = library_scope.filter(|_| !library_presence.is_empty()) {
+                    sink(Event::LibraryFriendPresence { owner: scope.owner, epoch: scope.login, deltas: library_presence });
+                }
                 self.cache_dirty = true;
                 // Names for games friends play that aren't in our library.
                 if !unknown_games.is_empty() {
