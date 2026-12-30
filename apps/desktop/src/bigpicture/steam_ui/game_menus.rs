@@ -9193,9 +9193,11 @@ fn draw_properties_inner(
             }
             let mut modal_ui = menu::clipped_child(ui, screen, screen);
             if !ready { modal_ui.disable(); }
-            let wheel = ui.ctx().input_mut(|i| std::mem::take(&mut i.smooth_scroll_delta.y));
+            // Wheel scrolling is consumed inside `draw_confirm_modal_frame`
+            // only when hovering `body_clip`, keeping wheel outside the
+            // disclosure inert and protecting `reading` anti-misclick state.
             let outcome = super::modals::draw_scoped_uninstall_confirm_modal(
-                &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll - wheel,
+                &mut modal_ui, &mut bp.focus, &mut scroll, screen, s, 1.0, f.stick_scroll,
                 ready, &spec, touch_review,
             );
             // Focus.item can activate offscreen rows. Do not dispatch until the
