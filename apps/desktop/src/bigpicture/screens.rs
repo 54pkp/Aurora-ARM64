@@ -18066,12 +18066,59 @@ fn offline_store_detail<T>(visible: Option<bool>, cached: impl FnOnce() -> Optio
     }
 }
 
+fn store_detail_action_focus_id(scope: impl std::hash::Hash, generation: u64, scale: f32, width: f32) -> Id {
+    Id::unique(("bp-sa-main", scope, generation, scale.to_bits(), width.to_bits()))
+}
+
+#[test]
+fn m28v_store_detail_focus_does_not_follow_replaced_payload_or_scale() {
+    let id_at = |generation, scale, width, package| {
+        store_detail_action_focus_id((42u32, package), generation, scale, width)
+    };
+    let initial = id_at(8, 1.0, 1920.0, 13u32);
+    assert_eq!(initial, id_at(8, 1.0, 1920.0, 13));
+    assert_ne!(initial, id_at(9, 1.0, 1920.0, 13));
+    assert_ne!(initial, id_at(8, 1.5, 1920.0, 13));
+    assert_ne!(initial, id_at(8, 1.0, 900.0, 13));
+    assert_ne!(initial.with("gift"), id_at(8, 1.0, 1920.0, 14).with("gift"));
+}
+
+// Product action identities are scoped to the exact accepted detail and
+// current paint. Crossing loading, refresh or resize retires the old press.
+fn retire_store_detail_input(bp: &mut BigPicture, ui: &Ui, app: AppId, action: Option<Id>) {
+    let key = Id::unique("bp-store-detail-action-paint");
+    let now = (bp.page_focus_epoch, app, action);
+    let previous = ui.ctx().data_mut(|d| {
+        let previous = d.get_temp::<(u64, AppId, Option<Id>)>(key);
+        if previous != Some(now) {
+            d.insert_temp(key, now);
+        }
+        previous
+    });
+    if previous != Some(now) {
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        if let Some(old) = previous.and_then(|p| p.2)
+            && [old, old.with("gift"), old.with("wish-reload"),
+                old.with(("wish", true)), old.with(("wish", false))].iter().any(|id| Some(*id) == bp.focus.current)
+        {
+            bp.focus.current = None;
+            bp.focus.by_pointer = false;
+        }
+    }
+    if action.is_none() && bp.store_handoff.is_some_and(|(handoff, _)| handoff.product() == Some(app)) {
+        bp.store_handoff = None;
+        bp.store_review_origin = None;
+    }
+}
+
 fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppId) -> f32 {
     use library_search_entry::{StoreLibraryProvenance as Source, store_library_provenance};
-    restore_store_origin(bp, &f.app.state);
+    use crate::builtin::store::{DetailOffer, FreeClaim, detail_demo_label};
     let s = f.s;
     let steam_skin = paint_steam_viewport_bg(ui, f, top);
     if !f.app.state.online() {
+        retire_store_detail_input(bp, ui, id, None);
         // Cached text only; neither art, trailer/reviews nor mutating controls
         // may mint a worker or imply a current license in an offline visit.
         let detail = with_store(f.app, f.actions, |store, cx| {
@@ -18103,112 +18150,122 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     match with_store(f.app, f.actions, |store, cx| store.big_picture_access(cx, id)).flatten() {
         Some(Ok(true)) => {}
         Some(Ok(false)) => {
+            retire_store_detail_input(bp, ui, id, None);
             if empty(bp, ui, f, top, icons::WARNING, t!("Mature content"), t!("This game contains content you chose to hide in your store preferences."), Some((icons::STORE, t!("View page")))) == Some(true) {
                 with_store(f.app, f.actions, |store, _| store.allow_big_picture_page(id));
             }
             return 500.0 * s;
         }
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
+        Some(Err(error)) => {
+            retire_store_detail_input(bp, ui, id, None);
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
         None => {
+            retire_store_detail_input(bp, ui, id, None);
             empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
             return 500.0 * s;
         }
     }
+    let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
+        Some(Ok(details)) => details,
+        Some(Err(error)) => {
+            retire_store_detail_input(bp, ui, id, None);
+            return store_details_error(bp, ui, f, top, id, &error);
+        }
+        None => {
+            retire_store_detail_input(bp, ui, id, None);
+            empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
+            return 500.0 * s;
+        }
+    };
+    let Some((generation, offer, pkg)) = with_store(f.app, f.actions, |st, cx| {
+        let generation = st.detail_action_generation(id)?;
+        let offer = st.detail_current_offer(cx, &details);
+        let pkg = st.detail_cart_package(cx, id, &details).map(|price| price.0);
+        Some((generation, offer, pkg))
+    }).flatten() else {
+        retire_store_detail_input(bp, ui, id, None);
+        empty(bp, ui, f, top, icons::STORE, t!("Loading…"), "", None);
+        return 500.0 * s;
+    };
+    // Compare source-proven versions before the existing action strip.
+    // The comparison never selects a package or changes purchase authority.
+    let turn = f.app.state.current_catalog_license.as_ref().map(|r| r.turn);
+    use super::steam_skin_store_extra::{CartPresence, cart_presence};
+    let free = matches!(offer, DetailOffer::Free | DetailOffer::FreeTrial);
+    let payable = offer == DetailOffer::Paid;
+    // The existing stay-local review remains usable for a proven paid App
+    // with no advertised package. An unverified raw package cannot fall into it.
+    let local_purchase_review = payable && details.package_id.is_none_or(|package| package == 0);
+    let ticket = (!f.app.demo && !bp.in_game())
+        .then(|| f.app.state.cart_ticket())
+        .flatten();
+    let presence = if unowned && payable {
+        pkg.map(|p| cart_presence(ticket.as_ref().and(f.app.state.cart.as_deref()), p))
+    } else {
+        None
+    };
+    let main_id = store_detail_action_focus_id(
+        (id, offer, ownership, f.app.state.steam_id, f.app.state.launch_epoch, turn,
+            pkg, presence, ticket.as_ref().map(|t| std::sync::Arc::as_ptr(t) as usize)),
+        generation,
+        s,
+        f.view.width(),
+    );
+    retire_store_detail_input(bp, ui, id, Some(main_id));
     if let Some((handoff, first)) = bp.store_handoff
-        && let Some(target) = handoff.product()
-        && target == id
+        && handoff.product() == Some(id)
     {
-        // A refreshed or withheld detail cannot keep an old paid handoff live.
-        // Inspect the accepted slot only; reviewing must not start another read.
-        let paid = with_store(f.app,f.actions,|st,_|st.cached_details(id)).flatten().filter(|d|!d.is_free);
-        let valid = match handoff {
-            StoreHandoff::StoreAppPurchase(_) => ownership == Source::NotInCurrentCatalog &&
-                paid.as_ref().is_some_and(|d|d.package_id.is_none_or(|package|package==0)),
-            StoreHandoff::StoreAppGift(_) => paid.is_some() && matches!(ownership, Source::CurrentLicense | Source::NotInCurrentCatalog),
-            _ => false,
+        let expected_source = match handoff {
+            StoreHandoff::StoreAppPurchase(_) if unowned && local_purchase_review => Some(main_id),
+            StoreHandoff::StoreAppGift(_) if payable && pkg.is_some() && (owned || unowned) => {
+                Some(main_id.with("gift"))
+            }
+            _ => None,
         };
-        if valid {
+        if expected_source.is_some() && bp.store_review_origin.as_ref().map(|origin| origin.source) == expected_source {
             return store_handoff_confirm(bp, ui, f, top, handoff, first);
         }
+        // No returning focus to a replaced product generation/offer or into
+        // a newly enabled control on the very input that invalidated review.
         bp.store_handoff = None;
-        restore_store_origin(bp, &f.app.state);
+        bp.store_review_origin = None;
+        bp.focus.current = None;
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        let _ = bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
     }
+    restore_store_origin(bp, &f.app.state);
     bp.bg_want = Some(id);
-    let details = match with_store(f.app, f.actions, |st, cx| st.big_picture_details(cx, id)).flatten() {
-        Some(Ok(details)) => Some(details),
-        Some(Err(error)) => return store_details_error(bp, ui, f, top, id, &error),
-        None => None,
-    };
     let mut y = top + 20.0 * s;
     let left = f.view.left() + f.pad;
     let header = Rect::from_min_size(pos2(left, y), vec2(640.0 * s, 300.0 * s));
     let (k, dy) = appear_motion(ui, bp, 0, f.app.prefs.bigpicture_instant_menus);
     let c = paint::faded(ui, header.expand(40.0 * s), k);
-    let header_url = details.as_ref().map(|d| d.header.clone()).unwrap_or_else(|| art::header(id));
+    let header_url = &details.header;
     let header_r = if steam_skin { 4.0 * s } else { 14.0 * s };
     paint::shadow(c.painter(), header, header_r, s, 0.8, Color32::from_black_alpha(220));
-    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), &header_url, paint::radius(header_r)) {
+    if !w::paint_cover(&c, header.translate(vec2(0.0, dy * s)), header_url, paint::radius(header_r)) {
         paint::skeleton(&c, &f.t, header, paint::radius(header_r));
     }
     let tx = header.right() + 48.0 * s;
     let tw = f.view.right() - f.pad - tx;
     let p = ui.painter().clone();
     let owned = ownership == Source::CurrentLicense;
-    let unowned = ownership == Source::NotInCurrentCatalog && details.is_some();
-    match &details {
-        Some(d) => {
-            let r = paint::wrapped(&p, pos2(tx, y), &d.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
-            let mut ty = r.bottom() + 16.0 * s;
-            let meta: Vec<String> = [d.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "), d.release_date.clone(), d.developers.first().cloned().unwrap_or_default()].into_iter().filter(|x| !x.is_empty()).collect();
-            paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(19.0 * s), f.t.text_faint, tw);
-            ty += 38.0 * s;
-            paint::wrapped(&p, pos2(tx, ty), &d.short_description, w::font(22.0 * s), f.t.text_dim, tw, 5);
-        }
-        None => {
-            let name = f.app.state.app_name(id).unwrap_or_default().to_string();
-            p.text(pos2(tx, y), Align2::LEFT_TOP, name, w::font_bold(44.0 * s), f.t.text);
-            paint::skeleton(ui, &f.t, Rect::from_min_size(pos2(tx, y + 80.0 * s), vec2(tw.min(700.0 * s), 120.0 * s)), paint::radius(8.0 * s));
-        }
-    }
+    let unowned = ownership == Source::NotInCurrentCatalog;
+    let r = paint::wrapped(&p, pos2(tx, y), &details.name, w::font_bold(44.0 * s), f.t.text, tw, 2);
+    let mut ty = r.bottom() + 16.0 * s;
+    let meta: Vec<String> = [details.genres.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+        details.release_date.clone(), details.developers.first().cloned().unwrap_or_default()]
+        .into_iter().filter(|x| !x.is_empty()).collect();
+    paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(19.0 * s), f.t.text_faint, tw);
+    ty += 38.0 * s;
+    paint::wrapped(&p, pos2(tx, ty), &details.short_description, w::font(22.0 * s), f.t.text_dim, tw, 5);
     y = header.bottom() + 44.0 * s;
 
-    // Compare source-proven versions before the existing action strip.
-    // The comparison never selects a package or changes purchase authority.
-    let turn = f.app.state.current_catalog_license.as_ref().map(|r| r.turn);
-    use super::steam_skin_store_extra::{CartPresence, cart_presence};
-    use crate::builtin::store::FreeClaim;
-    let identity = Id::unique((
-        "bp-sa-main",
-        id,
-        ownership,
-        f.app.state.steam_id,
-        f.app.state.launch_epoch,
-        turn,
-    ));
-    let free = details.as_ref().is_some_and(|d| d.is_free);
-    let pkg = details
-        .as_deref()
-        .and_then(|d| d.package_id)
-        .filter(|&p| p != 0);
-    let ticket = (!f.app.demo && !bp.in_game())
-        .then(|| f.app.state.cart_ticket())
-        .flatten();
-    let presence = if unowned && !free {
-        pkg.map(|p| cart_presence(ticket.as_ref().and(f.app.state.cart.as_deref()), p))
-    } else {
-        None
-    };
-    let main_id = if unowned && !free {
-        identity.with((
-            pkg,
-            presence,
-            ticket.as_ref().map(|t| std::sync::Arc::as_ptr(t) as usize),
-        ))
-    } else {
-        identity
-    };
     if steam_skin {
-        store_editions::show(bp, ui, f, &mut y, id, details.as_deref(), main_id);
+        store_editions::show(bp, ui, f, &mut y, id, payable.then_some(details.as_ref()), main_id);
     }
     let width = (f.view.right() - f.pad - left).max(1.0);
     let mut strip = CommerceStrip::new(left, y, width);
@@ -18217,9 +18274,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     } else {
         FreeClaim::Unknown
     };
-    let mut note: Option<&str> = None;
+    let mut note: Option<&str> = (offer == DetailOffer::FreeTrial).then(detail_demo_label);
     let mut self_gift = false;
-    if owned || unowned {
+    if owned || (unowned && (free || (payable && (pkg.is_some() || local_purchase_review)))) {
         bp.preferred = Some(main_id);
     }
     if (!free && owned) || (free && free_claim == FreeClaim::Owned) {
@@ -18257,6 +18314,13 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         }
     } else if !unowned {
         note = Some(t!("License not confirmed"));
+    } else if offer == DetailOffer::ComingSoon {
+        note = Some(t!("Coming soon"));
+    } else if offer == DetailOffer::TrialWithoutLicenseOffer {
+        note = Some(detail_demo_label());
+    } else if !payable || (pkg.is_none() && !local_purchase_review) {
+        // Missing terms are not an asserted geo restriction.
+        note = Some(t!("Unavailable"));
     } else {
         if !f.app.demo
             && let Some(load) = f.app.state.cart_load(false)
@@ -18264,7 +18328,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             f.app.client.send(load);
         }
         let purchase = StoreHandoff::StoreAppPurchase(id);
-        let can_review = !bp.in_game() && StoreReview::capture(&f.app.state, purchase).is_some();
+        let can_review = local_purchase_review && !bp.in_game()
+            && StoreReview::capture(&f.app.state, purchase).is_some();
         let (label, eligible) = match presence {
             Some(CartPresence::SelfItem) => (t!("In cart").to_string(), true),
             Some(CartPresence::Unknown) => (t!("Your cart").to_string(), true),
@@ -18318,6 +18383,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
             ui.ctx().request_repaint();
             return strip.bottom() - top + 20.0 * s;
         }
+    }
+    if unowned && !free && offer != DetailOffer::TrialWithoutLicenseOffer {
+        // Wishlist is independent of the regional purchase surface.
         let demo = f.app.demo;
         if !demo && let Some(load) = f.app.state.wishlist_load(false) {
             f.app.client.send(load);
@@ -18327,7 +18395,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-sa-wish-reload", id)),
+                main_id.with("wish-reload"),
                 0.0,
                 Some(icons::REFRESH),
                 t!("Reload wishlist"),
@@ -18351,7 +18419,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
                 bp,
                 ui,
                 f,
-                Id::unique(("bp-sa-wish", id, wished)),
+                main_id.with(("wish", wished)),
                 0.0,
                 Some(icons::HEART),
                 label,
@@ -18411,7 +18479,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .bottom()
             + 14.0 * s;
     }
-    if (owned || unowned) && details.as_ref().is_some_and(|d| !d.is_free) {
+    if (owned || unowned) && payable && pkg.is_some() {
         let gift = StoreHandoff::StoreAppGift(id);
         let source = main_id.with("gift");
         let eligible = !bp.in_game() && StoreReview::capture(&f.app.state, gift).is_some();
@@ -18432,13 +18500,9 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         }
         y = actions.bottom() + 24.0 * s;
     }
-    if let Some(d) = &details {
-        let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
-        paint_store_compat_badges(ui, f, left, &mut y, d, pics_deck);
-        y += 28.0 * s;
-    } else {
-        y += 26.0 * s;
-    }
+    let pics_deck = f.app.state.apps.as_ref().and_then(|apps| apps.get(&id)).map(|a| a.deck);
+    paint_store_compat_badges(ui, f, left, &mut y, &details, pics_deck);
+    y += 28.0 * s;
 
     // Trailers: play over the page (A pauses, left/right seek, B closes).
     let trailers = with_store(f.app, f.actions, |st, _| st.trailers_for(id)).unwrap_or_default();

@@ -115,13 +115,15 @@ impl WishView {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CartRegion {
     owner: SteamId,
+    launch_epoch: u64,
     country: String,
     currency: Option<i32>,
 }
 
 impl CartRegion {
     fn current(ctx: &Ctx, country: &str) -> Self {
-        Self { owner: ctx.state.steam_id, country: country.to_owned(), currency: ctx.state.wallet.map(|w| w.1) }
+        Self { owner: ctx.state.steam_id, launch_epoch: ctx.state.launch_epoch,
+            country: country.to_owned(), currency: ctx.state.wallet.map(|w| w.1) }
     }
 }
 
@@ -1582,51 +1584,101 @@ impl Store {
     /// "Add to Cart" (or "In Cart") button. Gifts are chosen in the cart.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn purchase_actions(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: AppId, package: Option<u32>, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
+        if self.view != View::App(id) { return; }
         let wished = self.is_wishlisted(ctx, id);
         if !owned && self.wishlist_editable(ctx) && w::heart_button(ui, t, wished, if wished { t!("On wishlist") } else { t!("Add to wishlist") }).clicked() {
             self.toggle_wishlist(ctx, id, wished);
         }
         if !self.cart_editable(ctx) { return; }
         let Some(pkg) = package else { return };
-        let copies = ctx.state.cart.as_ref().map(|c| c.iter().filter(|l| l.package_id == pkg).count()).unwrap_or(0);
+        let Some(generation) = self.detail_action_generation(id) else { return };
+        let copies = ctx.state.cart.as_deref().map_or(0, |c| c.iter().filter(|l| l.package_id == pkg).count());
         ui.add_space(6.0);
-        if copies > 0 {
-            let label = if copies > 1 { t!("In cart ({n})", n = copies).to_string() } else { t!("In cart").to_string() };
-            if w::button(ui, t, Some(icons::CART), &label, w::Kind::Play, w::Size::Lg).on_hover_text(t!("Add another copy, or make one a gift")).clicked() {
-                self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country), app: id, package: pkg, name: name.to_string(), price, owned });
-            }
-        } else if w::button(ui, t, Some(icons::CART), if owned { t!("Add gift to cart") } else { t!("Add to cart") }, w::Kind::Primary, w::Size::Lg).clicked() {
-            self.add_to_cart(ctx, id, pkg, name, price, owned);
+        let label = if copies > 1 {
+            t!("In cart ({n})", n = copies).to_string()
+        } else if copies == 1 {
+            t!("In cart").to_string()
+        } else if owned {
+            t!("Add gift to cart").to_string()
+        } else {
+            t!("Add to cart").to_string()
+        };
+        let kind = if copies == 0 { w::Kind::Primary } else { w::Kind::Play };
+        let response = ui.push_id(("store-detail-cart", id, pkg, generation, owned), |ui| {
+            w::button(ui, t, Some(icons::CART), &label, kind, w::Size::Lg)
+        }).inner;
+        let response = if copies != 0 {
+            response.on_hover_text(t!("Add another copy, or make one a gift"))
+        } else { response };
+        if !response.clicked() || purchase_review_interrupted(ui) { return; }
+        let origin = Some(CartPopupOrigin { focus: response.id, generation });
+        if copies != 0 {
+            self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country),
+                app: id, package: pkg, name: name.to_string(), price, owned, origin });
+        } else {
+            self.add_to_cart_open_popup(ctx, id, pkg, name, price, owned, origin);
         }
     }
 
     /// A repeated click on an existing item only shows its copies.
     pub(super) fn add_to_cart(&mut self, ctx: &mut Ctx, app: AppId, package: u32, name: &str, price: Option<(String, Option<String>, u8)>, owned: bool) {
+        self.add_to_cart_open_popup(ctx, app, package, name, price, owned, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_to_cart_open_popup(&mut self, ctx: &mut Ctx, app: AppId, package: u32, name: &str,
+        price: Option<(String, Option<String>, u8)>, owned: bool, origin: Option<CartPopupOrigin>) {
         if !self.cart_editable(ctx) { return; }
         if !ctx.state.cart.as_ref().is_some_and(|c| c.iter().any(|l| l.package_id == package)) {
             let Some(ticket) = self.begin_cart_edit(ctx) else { return };
             ctx.send(Command::CartAdd { package_id: package, gift: owned, gift_to: None, ticket });
         }
-        self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country), app, package, name: name.to_string(), price, owned });
+        self.cart_popup = Some(CartPopup { region: CartRegion::current(ctx, &ctx.state.country),
+            app, package, name: name.to_string(), price, owned, origin });
     }
 
     /// Steam's "Added to your cart!" window: every copy of this game in the
     /// cart, each for the account or a gift, with Add and Remove.
     pub(super) fn cart_popup_ui(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let Some(pop) = self.cart_popup.clone() else { return };
-        if !self.cart_editable(ctx) || self.gift.is_some() { return; }
+        if self.gift.is_some() { return; }
         if pop.region != CartRegion::current(ctx, &ctx.state.country) {
             self.cart_popup = None;
             ctx.toast(t!("Store region or currency changed. Review your cart again."));
             return;
         }
+        let return_focus = pop.origin.and_then(|origin| {
+            if super::desktop_detail_owned(ctx, pop.app) != pop.owned { return None; }
+            let details = self.cached_details(pop.app)?;
+            let current_package = self.detail_cart_package(ctx, pop.app, &details).map(|p| p.0);
+            origin.current(&self.view, pop.app, self.detail_action_generation(pop.app),
+                current_package, pop.package)
+        });
+        if pop.origin.is_some() && return_focus.is_none() {
+            // Replacement detail, route change or invalid regional terms.
+            self.cart_popup = None;
+            return;
+        }
+        let cancel = purchase_review_interrupted(ui);
+        if cancel {
+            self.cart_popup = None;
+            if let Some(source) = return_focus {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
+            return;
+        }
+        if !self.cart_editable(ctx) { return; }
         let all = ctx.state.cart.clone().unwrap_or_default();
         let lines: Vec<model::CartLine> = all.iter().filter(|l| l.package_id == pop.package).cloned().collect();
         if lines.is_empty() {
             self.cart_popup = None;
+            if let Some(source) = return_focus {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
             return;
         }
         let mut close = false;
+        let mut view_cart = false;
         let mut acts = Vec::new();
         let modal = ui::widgets::modal(ui.ctx(), egui::Id::unique(("cart-popup", ctx.state.steam_id, pop.package))).show(ui.ctx(), |ui| {
             ui.set_width(620.0);
@@ -1662,14 +1714,18 @@ impl Store {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if w::button(ui, t, Some(icons::CART), &t!("View my cart ({n})", n = all.len()), w::Kind::Primary, w::Size::Md).clicked() {
-                        close = true;
-                        self.open(View::Cart);
+                        view_cart = true;
                     }
                 });
             });
         });
         if close || modal.should_close() {
             self.cart_popup = None;
+            if let Some(source) = return_focus {
+                ui.memory_mut(|m| m.request_focus(source));
+            }
+        } else if view_cart {
+            self.open(View::Cart);
         } else if let Some(a) = acts.into_iter().next() {
             self.cart_act(ctx, a, pop.app, pop.package, &pop.name);
         }
@@ -1989,12 +2045,27 @@ fn gift_line(t: &Theme, c: &store::gift::GiftCheck, name: &str) -> (&'static str
 #[derive(Clone)]
 pub struct CartPopup {
     region: CartRegion,
+    origin: Option<CartPopupOrigin>,
     pub app: AppId,
     pub package: u32,
     pub name: String,
     /// (price, original price, discount %) as shown on the game page.
     pub price: Option<(String, Option<String>, u8)>,
     pub owned: bool,
+}
+
+#[derive(Clone, Copy)]
+struct CartPopupOrigin {
+    focus: egui::Id,
+    generation: u64,
+}
+
+impl CartPopupOrigin {
+    fn current(self, view: &View, app: AppId, generation: Option<u64>, package: Option<u32>,
+        expected_package: u32) -> Option<egui::Id> {
+        (*view == View::App(app) && generation == Some(self.generation)
+            && package == Some(expected_package)).then_some(self.focus)
+    }
 }
 
 /// Price display for a Browse / Wishlist row: `(label, original, discount)`.
@@ -2056,7 +2127,7 @@ impl StoreLink {
 }
 
 // Treat focus loss as cancellation even if focus returned in the same frame.
-fn purchase_review_interrupted(ui: &Ui) -> bool {
+pub(super) fn purchase_review_interrupted(ui: &Ui) -> bool {
     ui.input(|i| review_interrupted(i.key_pressed(egui::Key::Escape), i.raw.focused,
         i.viewport().focused, i.viewport().minimized,
         i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))))
@@ -2080,6 +2151,20 @@ fn confirm_cart_browser(
 mod cart_review_tests {
     use super::{Store, confirm_cart_browser};
     use std::sync::Arc;
+
+    #[test]
+    fn m28v_cancel_focus_follows_only_the_same_product_generation_and_package() {
+        let id = egui::Id::new("synthetic-package-opener");
+        let origin = super::CartPopupOrigin { focus: id, generation: 7 };
+        let here = super::View::App(42);
+        assert_eq!(origin.current(&here, 42, Some(7), Some(10), 10), Some(id));
+        for (generation, package) in [(None, Some(10)), (Some(8), Some(10)),
+            (Some(7), None), (Some(7), Some(20))] {
+            assert_eq!(origin.current(&here, 42, generation, package, 10), None);
+        }
+        assert_eq!(origin.current(&super::View::App(43), 42, Some(7), Some(10), 10), None);
+        assert_eq!(origin.current(&super::View::Cart, 42, Some(7), Some(10), 10), None);
+    }
 
     #[test]
     fn n02_store_more_gift_and_refund_cancel_leaves_cart_and_session_unmutated() {
