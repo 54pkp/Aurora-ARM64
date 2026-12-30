@@ -452,6 +452,10 @@ impl PttAwait {
     }
 }
 
+type SharedLeaveAttempt = (VoiceCallScope, Option<LeaveReceipt>, f64);
+
+fn shared_leave_attempt_id() -> Id { Id::new("bp-voice-shared-leave-attempt") }
+
 #[derive(Clone, Default, PartialEq)]
 struct VoiceRequests {
     session: Option<VoiceSessionScope>,
@@ -539,6 +543,58 @@ impl VoiceRequests {
         self.leaving = receipt.as_ref().map(|_| (scope, now));
         self.leave_rejected = receipt.is_none().then_some(scope);
         self.leave_receipt = receipt;
+    }
+
+    fn sync_shared_leave(&mut self, state: &State, shared: Option<SharedLeaveAttempt>) -> (bool, bool) {
+        let Some((scope, receipt, since)) = shared else { return (false, false); };
+        if self.session != Some(scope.session) {
+            return (false, true);
+        }
+        let current = call_scope(state);
+        if current.is_some_and(|now| now != scope) {
+            return (false, true);
+        }
+        if call_slot_empty(state) {
+            if self.leave_receipt.is_none()
+                && receipt.as_ref().and_then(|r| r.status_for(scope)).is_some()
+            {
+                self.leave_receipt = receipt;
+            }
+            return (false, true);
+        }
+        let same_call = current == Some(scope)
+            || state.voice_call_scope == Some(scope)
+            || state.voice.call.as_ref().is_some_and(|raw| raw.target == scope.target);
+        if !same_call {
+            return (false, true);
+        }
+        let adopt = match self.leaving {
+            None => true,
+            Some((old, old_since)) => old == scope && since > old_since,
+        };
+        if adopt {
+            let rejected = receipt.is_none();
+            self.submit_leave(scope, since, receipt);
+            return (true, rejected);
+        }
+        (false, false)
+    }
+
+    fn leave_status_label_for(status: Option<LeaveStatus>, now: f64, since: f64) -> &'static str {
+        match status {
+            Some(LeaveStatus::ProcessedLocally) =>
+                t!("Leave request processed locally. Remote departure not confirmed."),
+            Some(LeaveStatus::Unconfirmed) => t!("Not confirmed"),
+            _ => request_label(now, since),
+        }
+    }
+
+    fn leave_status_label(&self, scope: VoiceCallScope, now: f64, since: f64) -> &'static str {
+        Self::leave_status_label_for(
+            self.leave_receipt.as_ref().and_then(|r| r.status_for(scope)),
+            now,
+            since,
+        )
     }
 
     fn observe_leave(&mut self, scope: VoiceCallScope, status: LeaveStatus) {
@@ -2593,6 +2649,14 @@ impl Controls {
         let mut previous = requests.clone();
         let live_room = |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket);
         requests.reconcile_presentation(&f.app.state, live_room);
+        let shared_leave = ui.ctx().data(|d| d.get_temp::<SharedLeaveAttempt>(shared_leave_attempt_id()));
+        let (adopted_leave, clear_shared_leave) = requests.sync_shared_leave(&f.app.state, shared_leave);
+        if adopted_leave {
+            requests.reconcile_presentation(&f.app.state, live_room);
+        }
+        if clear_shared_leave {
+            ui.ctx().data_mut(|d| d.remove::<SharedLeaveAttempt>(shared_leave_attempt_id()));
+        }
         let ptt_changed = previous.ptt != requests.ptt;
         previous.ptt = requests.ptt;
         let transitioned = previous != requests;
@@ -2837,8 +2901,16 @@ impl Controls {
             // admission that was submitted before this panel finished.
             let request_key = voice_id("wire-requests");
             let mut requests = ui.ctx().data(|d| d.get_temp::<VoiceRequests>(request_key)).unwrap_or_default();
-            requests.reconcile_presentation(&f.app.state, |ticket|
-                current_room_ticket(&f.app.state, &f.app.client, ticket));
+            let live_room = |ticket| current_room_ticket(&f.app.state, &f.app.client, ticket);
+            requests.reconcile_presentation(&f.app.state, live_room);
+            let shared_leave = ui.ctx().data(|d| d.get_temp::<SharedLeaveAttempt>(shared_leave_attempt_id()));
+            let (adopted_leave, clear_shared_leave) = requests.sync_shared_leave(&f.app.state, shared_leave);
+            if adopted_leave {
+                requests.reconcile_presentation(&f.app.state, live_room);
+            }
+            if clear_shared_leave {
+                ui.ctx().data_mut(|d| d.remove::<SharedLeaveAttempt>(shared_leave_attempt_id()));
+            }
             if dispatched != Some(self.frame) && requests.allows_intent(&intent) {
                 let room_intent = match &intent {
                     Intent::JoinReviewed(ticket, roster) => Some((*ticket, !roster.current(&f.app.state, *ticket))),
@@ -2884,11 +2956,13 @@ impl Controls {
                                     .filter(|ticket| current_room_ticket(&f.app.state, &f.app.client, *ticket))?;
                                 Some((RoomLeaveFocus { place, call: scope, ticket, step: RoomLeaveStep::Wait }, receipt.clone()))
                             });
+                            let shared = (scope, receipt.clone(), f.now);
                             requests.submit_leave(scope, f.now, receipt);
                             ui.ctx().data_mut(|d| {
                                 let key = voice_id("room-leave-focus");
                                 if let Some(focus) = room_focus { d.insert_temp(key, focus); }
                                 else { d.remove::<RoomLeaveBookmark>(key); }
+                                d.insert_temp(shared_leave_attempt_id(), shared);
                                 d.insert_temp(request_key, requests);
                                 if let Some(requested) = requested {
                                     d.insert_temp(voice_id("call-feedback"), requested);
@@ -2970,7 +3044,7 @@ fn render_call_safety(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut P
     let output_problem = current && call_playback_readout(state, scope) == Some(CallPlaybackReadout::Unavailable);
     let leaving = controls.requests.leaving.filter(|(call, _)| *call == scope);
     let rejected = controls.requests.leave_rejected == Some(scope);
-    let leave_label = leaving.map(|(_, since)| request_label(f.now, since));
+    let leave_label = leaving.map(|(_, since)| controls.requests.leave_status_label(scope, f.now, since));
     let normal_scale = panel.scale;
     let leave = t!("Leave voice chat");
     let revoke = t!("Mute and revoke microphone permission");
@@ -3124,6 +3198,15 @@ impl MemberEditUnavailable {
     }
 }
 
+// A direct friend call only has the local account and that exact friend;
+// lingering participants from a prior room cannot retain volume or speech here.
+fn participant_belongs(scope: VoiceCallScope, steam_id: SteamId) -> bool {
+    steam_id != 0 && match scope.target {
+        CallTarget::Friend(peer) => steam_id == scope.session.account || steam_id == peer,
+        CallTarget::Room { .. } => true,
+    }
+}
+
 // Shared paint/dispatch eligibility. The actor still owns the member's exact
 // stream, engine and one in-flight edit; UI can only require its current
 // published output proof, never grant authority or infer it from a device list.
@@ -3131,7 +3214,7 @@ fn member_edit_route(state: &State, scope: VoiceCallScope, who: SteamId,
     revision: u64) -> Result<&str, MemberEditUnavailable> {
     use MemberEditUnavailable::*;
     let playback = call_playback_readout(state, scope).ok_or(Unverified)?;
-    if who == 0 || who == scope.session.account || revision == 0 {
+    if !participant_belongs(scope, who) || who == scope.session.account || revision == 0 {
         return Err(Stream);
     }
     let call = state.voice.call.as_ref().ok_or(Unverified)?;
@@ -3239,13 +3322,15 @@ fn speaking_input(state: &State, scope: VoiceCallScope, call: &Call, person: &mo
         && ptt_speech_current(state, scope, person, client::voice::ptt::activity_is_current)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ParticipantActivity { InCall, Muted, NoMic, Talking, Unverified, Reconnecting }
 
 fn participant_activity(state: &State, scope: VoiceCallScope, call: &Call,
     person: &model::voice::Participant) -> ParticipantActivity {
     use ParticipantActivity::*;
-    if call_scope(state) != Some(scope) { return Unverified; }
+    if call_scope(state) != Some(scope) || !participant_belongs(scope, person.steam_id) {
+        return Unverified;
+    }
     if call.phase == CallPhase::InCall && state.voice_settings.readback.session != Some(scope.session) {
         return Unverified;
     }
@@ -3484,7 +3569,7 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         for person in &call.people {
             if !seen.insert(person.steam_id) { ambiguous.insert(person.steam_id); }
         }
-        call.people.iter().filter(|p| p.steam_id != 0 && !ambiguous.contains(&p.steam_id)).collect()
+        call.people.iter().filter(|p| participant_belongs(scope, p.steam_id) && !ambiguous.contains(&p.steam_id)).collect()
     };
     let mut labels: Vec<_> = participants.iter().map(|person| {
         let id = person.steam_id;
@@ -4194,6 +4279,8 @@ fn settings(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut Panel, cont
     let baseline = SettingsBaseline::observed(state);
     panel.text(ui, t!("Voice settings"), true);
     if !in_view {
+        // Switching to a foreign voice view retires any prior local monitor.
+        client::voice::local_monitor::revoke_all();
         // Do not paint the previous/foreign channel's scoped device receipts,
         // microphone grants or participant settings on this pane.
         panel.text(ui, t!("Voice session is not ready. Please reconnect."), false);
@@ -4450,6 +4537,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
         }
     }
     if controls.pending.is_some() {
+        client::voice::local_monitor::revoke_all();
         controls.confirmation(&mut panel, bp, ui, f);
         controls.finish(&mut panel, ui, f);
         return (panel.y - top).max(f.view.height());
@@ -4525,6 +4613,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                 && other_call_route(&f.app.state, view, scope) == Some(route)
                 && bp.open_voice(&f.app.state, route, f.now, false)
             {
+                client::voice::local_monitor::revoke_all();
                 // Finish only the old paint; the new visit must get its own
                 // fresh input witness before any existing safety action.
                 controls.finish(&mut panel, ui, f);
@@ -4550,6 +4639,7 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             controls.enabled && controls.intent.is_none() && !controls.block_panel && ui.is_enabled());
         panel.y=next;
         if expanded {
+            client::voice::local_monitor::revoke_all();
             // Stay exclusive for admission, microphone grants and edits.
             // The separately scoped safety actions above never grant access.
             ui.ctx().data_mut(|d| d.remove::<RoomLeaveBookmark>(voice_id("room-leave-focus")));
@@ -8794,6 +8884,70 @@ mod tests {
         assert!(state.voice.call.is_none());
         state.personas.get_mut(&9).unwrap().state = model::PersonaState::Offline;
         assert_eq!(friend_presence(&state, 9), Some(t!("Offline")));
+    }
+
+    #[test]
+    fn m27u_voice_room_handoff_late_leave_old_member_volume_and_held_ptt() {
+        use model::voice::{Participant, VoicePttActivity};
+        use MemberEditUnavailable::Stream;
+
+        // 1. Old room member lingering with saved volume/talking cannot be active or editable in a friend call.
+        let (mut state, session, friend_scope, friend_view) = w52_member_direction_fixture(CallTarget::Friend(9));
+        let old_room_member = 77;
+        state.voice_settings.set_volume(old_room_member, 1.5);
+        state.voice.call.as_mut().unwrap().people.push(Participant {
+            steam_id: old_room_member, stream_revision: 8, talking: true, ..Default::default()
+        });
+        assert_eq!(member_edit_route(&state, friend_scope, old_room_member, 8), Err(Stream));
+        assert_eq!(participant_activity(&state, friend_scope, state.voice.call.as_ref().unwrap(),
+            &state.voice.call.as_ref().unwrap().people[1]), ParticipantActivity::Unverified);
+        assert_eq!(member_edit_route(&state, friend_scope, 9, 4), Ok("a"));
+        assert!(!settings_allowed(&state, &VoiceSettingsChange::PersonGain {
+            who: old_room_member, stream_revision: 8, gain: 0.5,
+        }));
+
+        // 2. Late leave status labels and shared QAM/full-page handoff.
+        assert_eq!(VoiceRequests::leave_status_label_for(Some(LeaveStatus::ProcessedLocally), 2.0, 1.0),
+            t!("Leave request processed locally. Remote departure not confirmed."));
+        assert_eq!(VoiceRequests::leave_status_label_for(Some(LeaveStatus::Unconfirmed), 2.0, 1.0),
+            t!("Not confirmed"));
+        assert_eq!(VoiceRequests::leave_status_label_for(Some(LeaveStatus::Queued), 2.0, 1.0),
+            t!("Waiting for confirmation"));
+        let mut requests = VoiceRequests { session: Some(session), ..Default::default() };
+        let (adopted, clear) = requests.sync_shared_leave(&state, Some((friend_scope, None, 3.0)));
+        assert!(adopted && clear);
+        assert_eq!(requests.leave_rejected, Some(friend_scope));
+        assert!(requests.leaving.is_none());
+        let room_scope = VoiceCallScope { generation: friend_scope.generation + 1, target: w36_room(), ..friend_scope };
+        let (adopted_stale, clear_stale) = requests.sync_shared_leave(&state, Some((room_scope, None, 4.0)));
+        assert!(!adopted_stale && clear_stale, "late leave from another call is discarded");
+
+        // 3. Held PTT from friend call does not survive leaving and entering a group room.
+        w52_current_rooms(&mut state);
+        state.voice_call_scope = Some(room_scope);
+        let call = state.voice.call.as_mut().unwrap();
+        call.target = room_scope.target;
+        call.muted = true;
+        call.people = vec![Participant {
+            steam_id: session.account, talking: true,
+            local_ptt_activity: Some(VoicePttActivity {
+                call: friend_scope, capture_revision: 5, key: "V", key_epoch: 11,
+            }),
+            ..Default::default()
+        }];
+        state.voice_settings.push_to_talk = true;
+        state.voice_settings.push_to_talk_key = "V".into();
+        state.voice_settings.input_volume = 1.0;
+        state.voice_settings.readback.capture = Some((room_scope, 6));
+        state.voice_settings.readback.input_device.verified_route = Some((room_scope, "a".into()));
+        assert!(!self_speaking(&state, room_scope, state.voice.call.as_ref().unwrap()));
+        state.voice.call.as_mut().unwrap().muted = false;
+        assert!(!ptt_speech_current(&state, room_scope, &state.voice.call.as_ref().unwrap().people[0],
+            |_, _, _| true), "held PTT from prior friend call cannot authenticate room speech");
+        assert!(!self_speaking(&state, room_scope, state.voice.call.as_ref().unwrap()));
+        assert!(route_visible(&state, friend_view, session,
+            Intent::Scoped(room_scope, VoiceOp::SetMuted(true)), |_| false).is_none(),
+            "friend view cannot dispatch scoped ops for an active group room");
     }
 
 }
