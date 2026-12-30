@@ -513,6 +513,8 @@ fn ordinary_replay(root: io::Result<Option<PathBuf>>) -> io::Result<()> {
 }
 
 /// Optional choices are explicit. An error is never evidence of no shader work.
+/// This read-only probe may recursively traverse a slow library. Odin calls it
+/// from a blocking preparation worker, not from its cancellable session actor.
 pub fn pending_checked(install_dir: &Path, app_id: model::AppId) -> io::Result<PendingState> {
     if !precompile() { return Ok(PendingState::Disabled); }
     if play_root(app_id)?.is_some() { return Ok(PendingState::PrivateScope); }
@@ -1054,6 +1056,23 @@ mod tests {
             assert_eq!(p.dbs.as_slice(), &[dbs.join("inner/pipelines.foz")]);
             assert_eq!(std::fs::read_to_string(&done).unwrap(), prior);
         }
+    }
+
+    #[test]
+    fn m29h_shader_probe_normal_absence_and_already_compiled_are_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let done = cache.join("42.done");
+        assert!(matches!(fixture(cache, &done, false), Ok(PendingState::NoDatabase)));
+        assert!(!done.exists());
+        let dbs = cache.join("fozpipelinesv6");
+        std::fs::create_dir(&dbs).unwrap();
+        let db = dbs.join("fixture.foz");
+        std::fs::write(&db, b"synthetic").unwrap();
+        std::fs::write(&done, "current").unwrap();
+        assert!(matches!(fixture(cache, &done, true), Ok(PendingState::AlreadyCompiled)));
+        assert_eq!(std::fs::read(&db).unwrap().as_slice(), b"synthetic");
+        assert_eq!(std::fs::read_to_string(&done).unwrap(), "current");
     }
 
     #[test]

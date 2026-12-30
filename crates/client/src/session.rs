@@ -4010,9 +4010,61 @@ struct OdinPreparationWorker {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 enum OdinPreparation {
     Install(OdinPreparationWorker, crate::installscript::RunOutcome),
+    ShaderProbe(OdinPreparationWorker, ShaderProbeOutcome<crate::shaders::PendingState>),
     ShaderProgress(crate::ShaderPreparationTicket, crate::shaders::CompileEvent),
     Shader(OdinPreparationWorker, Result<crate::shaders::CompileEnd, String>),
     ShaderReaped(crate::ShaderPreparationTicket),
+}
+
+// The probe never owns a compiler. Its worker carries the exact copy lease
+// until the actor consumes the result, including a stale/cancelled result.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+enum ShaderProbeOutcome<T> {
+    Retired,
+    CopyChanged,
+    Checked(std::io::Result<T>),
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn spawn_shader_probe<W: Send + 'static, T: Send + 'static>(
+    worker: W, queued: std::sync::Weak<()>,
+    probe: impl FnOnce(&W) -> ShaderProbeOutcome<T> + Send + 'static,
+    publish: impl FnOnce(W, ShaderProbeOutcome<T>) + Send + 'static,
+) {
+    tokio::task::spawn_blocking(move || {
+        // Do not upgrade/hold the launch lease across slow filesystem I/O.
+        // A started read may finish after cancellation; it is just evidence,
+        // never permission to start replay or advance the launch.
+        let result = if queued.upgrade().is_none() { ShaderProbeOutcome::Retired } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| probe(&worker)))
+                .unwrap_or_else(|_| ShaderProbeOutcome::Checked(Err(std::io::Error::other("Shader probe did not finish"))))
+        };
+        publish(worker, result);
+    });
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn admit_shader_probe(
+    probes: &mut HashMap<AppId, crate::ShaderPreparationTicket>,
+    preparations: &mut odin_stop::Preparations,
+    ticket: &crate::ShaderPreparationTicket, current_session: bool,
+) -> bool {
+    let id = ticket.scope.app_id;
+    let turn = ticket.scope.turn;
+    // Do not consume the replacement's record, even for the same AppID.
+    if probes.get(&id) != Some(ticket) { return false; }
+    probes.remove(&id);
+    if !current_session || preparations.turn(id) != Some(turn) || !preparations.owns_files(id, turn) {
+        // Only release this exact read's reservation; a replacement turn is
+        // never completed/retired by an earlier read.
+        if preparations.files_done(id, turn) {
+            preparations.finish(id);
+        }
+        return false;
+    }
+    // Keep the copy and preparation live through the eventual compiler or
+    // direct launch; there is no release/reclaim gap.
+    true
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -6254,6 +6306,90 @@ impl Handoffs {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn m29h_cancel_during_shader_probe_drops_late_ready() {
+    use crate::{LaunchPhase, LaunchScope, ShaderPreparationTicket};
+    // Drive the production spawn/admission helpers and actual cancellation
+    // reducer, without resolving any path or invoking the Vulkan replayer.
+    // Windows can run this exact actor-boundary test; the real probe states
+    // themselves have separate filesystem fixtures in shaders.rs on Linux.
+    #[derive(Debug, PartialEq, Eq)]
+    struct FixtureReady;
+    let ticket = ShaderPreparationTicket {
+        scope: LaunchScope { owner: 7, login_epoch: 11, app_id: 42, turn: 17, phase: LaunchPhase::Spawn },
+        worker: 1, connection: 2, canonical_copy: "synthetic-copy".into(),
+    };
+    let mut preparations = odin_stop::Preparations::default();
+    let mut handoffs = Handoffs::default();
+    preparations.begin(42, 17, 10);
+    preparations.wait_for_files(42, 17);
+    let queued = preparations.queued(42);
+    let mut probes = [(42, ticket.clone())].into_iter().collect();
+    let (started, entered) = tokio::sync::oneshot::channel();
+    let (release, blocked) = std::sync::mpsc::channel();
+    let (publish, mut receipt) = tokio::sync::oneshot::channel();
+    spawn_shader_probe(ticket.clone(), queued.clone(), move |_| {
+        started.send(()).unwrap();
+        blocked.recv_timeout(Duration::from_secs(15)).expect("injected probe release");
+        ShaderProbeOutcome::Checked(Ok(FixtureReady))
+    }, move |ticket, result| { let _ = publish.send((ticket, result)); });
+    tokio::time::timeout(Duration::from_secs(10), entered).await.unwrap().unwrap();
+    assert!(matches!(receipt.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    // While the injected read is still blocked, Cancel is processed.
+    assert_eq!(handoffs.cancel_launch(&mut preparations, ticket.scope, ticket.scope, false, 11), Some(17));
+    assert!(queued.upgrade().is_none());
+    assert!(preparations.busy(42), "an in-flight read still holds its exact copy reservation");
+    assert!(matches!(receipt.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+    release.send(()).unwrap();
+    let (returned, outcome) = tokio::time::timeout(Duration::from_secs(10), receipt).await.unwrap().unwrap();
+    assert!(matches!(outcome, ShaderProbeOutcome::Checked(Ok(FixtureReady))));
+    // A real Ready still cannot cross the cancelled preparation's actor gate.
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &returned, true));
+    assert!(!preparations.busy(42) && !probes.contains_key(&42));
+
+    let next = ShaderPreparationTicket {
+        scope: LaunchScope { turn: 18, ..ticket.scope }, worker: 2, ..ticket.clone()
+    };
+    preparations.begin(42, 18, 12);
+    preparations.wait_for_files(42, 18);
+    probes.insert(42, next.clone());
+    // Duplicate or old connection/turn receipts do not consume the new one.
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &returned, false));
+    let wrong_connection = ShaderPreparationTicket { connection: 3, ..next.clone() };
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &wrong_connection, true));
+    assert!(preparations.owns_files(42, 18));
+    assert!(admit_shader_probe(&mut probes, &mut preparations, &next, true));
+    assert!(preparations.owns_files(42, 18), "valid Ready hands the live gate to the compiler");
+    assert!(preparations.files_done(42, 18));
+
+    // Exact old session receipt retires its own gate but cannot launch.
+    preparations.begin(42, 19, 13);
+    preparations.wait_for_files(42, 19);
+    let stale = ShaderPreparationTicket { scope: LaunchScope { turn: 19, ..next.scope }, worker: 3, ..next };
+    probes.insert(42, stale.clone());
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &stale, false));
+    assert!(!preparations.busy(42) && !probes.contains_key(&42));
+    assert!(preparations.turn(42).is_none());
+
+    // If cancellation won even before the scheduled read began, no probe I/O
+    // is entered at all; only the exact retired receipt returns.
+    preparations.begin(42, 20, 14);
+    preparations.wait_for_files(42, 20);
+    let not_started = preparations.queued(42);
+    let cancelled = ShaderPreparationTicket { scope: LaunchScope { turn: 20, ..stale.scope }, worker: 4, ..stale };
+    probes.insert(42, cancelled.clone());
+    assert_eq!(handoffs.cancel_launch(&mut preparations, cancelled.scope, cancelled.scope, false, 15), Some(20));
+    let (publish, receipt) = tokio::sync::oneshot::channel();
+    spawn_shader_probe(cancelled, not_started,
+        |_| -> ShaderProbeOutcome<FixtureReady> { panic!("retired preparation entered the probe") },
+        move |ticket, result| { let _ = publish.send((ticket, result)); });
+    let (returned, outcome) = tokio::time::timeout(Duration::from_secs(10), receipt).await.unwrap().unwrap();
+    assert!(matches!(outcome, ShaderProbeOutcome::Retired));
+    assert!(!admit_shader_probe(&mut probes, &mut preparations, &returned, true));
+    assert!(!preparations.busy(42) && !probes.contains_key(&42));
+}
+
+#[cfg(test)]
 #[test]
 fn w20_handoff_cancel_rejects_stale_scope_and_order_without_mutation() {
     let mut q = Handoffs::default();
@@ -7866,6 +8002,8 @@ struct Online {
     shader_jobs: HashMap<AppId, std::sync::Arc<std::sync::atomic::AtomicBool>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin_shader_jobs: HashMap<AppId, OdinShaderJob>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    odin_shader_probes: HashMap<AppId, crate::ShaderPreparationTicket>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     odin_install_jobs: HashMap<AppId, crate::ShaderPreparationTicket>,
     /// A pending first-run setup owns the launch until the worker returns.
@@ -10422,6 +10560,8 @@ async fn online(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         odin_shader_jobs: Default::default(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        odin_shader_probes: Default::default(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         odin_install_jobs: Default::default(),
         prefix_setups: Default::default(),
         from_offline: false,
@@ -10826,80 +10966,42 @@ async fn online(
             } else {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
-                use crate::shaders::PendingState;
-                let pending = if !busy && starts_here && app.is_some() {
-                    crate::shaders::pending_checked(&install_dir, app_id)
-                } else { Ok(PendingState::Disabled) };
                 if st.shaders_busy(app_id) { continue; }
-                match pending {
-                    Ok(PendingState::Ready(p)) => {
-                        let Some(files) = st.claim_copy(app_id, &install_dir) else {
-                            preparations.finish(app_id);
-                            st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
-                            continue;
-                        };
+                if !busy && starts_here && app.is_some() {
+                    let Some(files) = st.claim_copy(app_id, &install_dir) else {
+                        preparations.finish(app_id);
+                        st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
+                        continue;
+                    };
+                    if crate::shaders::precompile() {
                         let ticket = st.preparation_ticket(app_id, files.key().path());
-                        let cancel = p.cancel_token();
-                        st.odin_shader_jobs.insert(app_id, OdinShaderJob { ticket: ticket.clone(),
-                            dir: install_dir.clone(), cancel: cancel.clone(), files: files.clone(), sequence: 1, skipping: false });
+                        let worker = OdinPreparationWorker { ticket: ticket.clone(), dir: install_dir, args, _files: files };
+                        st.odin_shader_probes.insert(app_id, ticket.clone());
                         preparations.wait_for_files(app_id, turn);
-                        preparation_receipt(sink, &ticket, &install_dir, 1,
-                            crate::LaunchPreparationStage::ShaderCompiling { done: 0, total: 0 }, true);
-                        let worker = OdinPreparationWorker { ticket, dir: install_dir, args, _files: files };
+                        // Reading the database inventory is preparation too, but there is
+                        // no replay process or valid skip ticket until a Ready receipt.
+                        preparation_receipt(sink, &ticket, &worker.dir, 1,
+                            crate::LaunchPreparationStage::ShaderCompiling { done: 0, total: 0 }, false);
                         let tx = prep_tx.clone();
-                        tokio::task::spawn_blocking(move || {
-                            use crate::shaders::CompileEnd;
-                            let outcome = if queued.upgrade().is_none()
-                                || worker.args.check_selected_copy(app_id, &worker.dir).is_err()
-                                || queued.upgrade().is_none() || !worker._files.matches(&worker.dir)
-                            { Ok(CompileEnd::NotStarted) } else {
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    crate::shaders::compile_checked(&p, &cancel, |e| {
-                                        let _ = tx.send(OdinPreparation::ShaderProgress(worker.ticket.clone(), e));
-                                    })
-                                })).unwrap_or_else(|_| Ok(CompileEnd::ReapFailed("Shader worker result is unconfirmed.".into())))
-                            };
-                            let recover = matches!(outcome, Ok(CompileEnd::ReapFailed(_)));
-                            let retained = recover.then(|| (worker.ticket.clone(), worker._files.clone()));
-                            let _ = tx.send(OdinPreparation::Shader(worker, outcome));
-                            if let Some((ticket, files)) = retained {
-                                loop {
-                                    match cancel.retry_reap() {
-                                        Ok(true) => {
-                                            let _ = tx.send(OdinPreparation::ShaderReaped(ticket));
-                                            break;
-                                        }
-                                        Ok(false) => {
-                                            // No recorded child is not proof of exit. Keep the file gate closed.
-                                            cloud_policy::retain_unknown_shader(files);
-                                            break;
-                                        }
-                                        Err(_) => std::thread::sleep(Duration::from_secs(2)),
-                                    }
-                                }
+                        let read_lease = queued.clone();
+                        spawn_shader_probe(worker, queued, move |worker| {
+                            if !worker._files.matches(&worker.dir)
+                                || worker.args.check_selected_copy(app_id, &worker.dir).is_err() {
+                                return ShaderProbeOutcome::CopyChanged;
                             }
-                        });
-                    }
-                    other => {
-                        if other.is_err() || matches!(other, Ok(PendingState::ToolUnavailable | PendingState::PreviouslyDegraded)) {
-                            if let Ok(key) = cloud_policy::CopyKey::new(&install_dir) {
-                                let ticket = st.preparation_ticket(app_id, key.path());
-                                preparation_receipt(sink, &ticket, &install_dir, 1,
-                                    crate::LaunchPreparationStage::ShaderDegraded, false);
-                            }
-                        }
-                        let files = if !busy && starts_here && app.is_some() {
-                            let Some(files) = st.claim_copy(app_id, &install_dir) else {
-                                preparations.finish(app_id);
-                                st.launch_failed(app_id, crate::LaunchPhase::Spawn, cloud_policy::COPY_BUSY.into(), sink);
-                                continue;
-                            };
-                            Some(files)
-                        } else { None };
+                            if read_lease.upgrade().is_none() { return ShaderProbeOutcome::Retired; }
+                            ShaderProbeOutcome::Checked(crate::shaders::pending_checked(&worker.dir, app_id))
+                        }, move |worker, outcome| { let _ = tx.send(OdinPreparation::ShaderProbe(worker, outcome)); });
+                    } else {
+                        // Disabled precompile still keeps the original copy gate
+                        // and direct launch behavior.
                         let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
                         drop(files);
                         if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                     }
+                } else {
+                    let _ = st.launch(app_id, &install_dir, &args, sink, &exit_tx, None).await;
+                    if store::qa_play_active() && !st.running.contains_key(&app_id) { preparations.finish(app_id); }
                 }
             }
             #[cfg(all(not(windows), not(all(target_os = "linux", target_arch = "aarch64"))))]
@@ -14196,6 +14298,101 @@ async fn online(
                                     "The selected installed copy is no longer available.".into(), sink);
                             } else {
                                 launch_now!(id, worker.dir, worker.args);
+                            }
+                        }
+                        OdinPreparation::ShaderProbe(worker, outcome) => {
+                            use crate::shaders::PendingState;
+                            let id = worker.ticket.scope.app_id;
+                            let turn = worker.ticket.scope.turn;
+                            let current = st.current_preparation(&worker.ticket);
+                            if !admit_shader_probe(&mut st.odin_shader_probes, &mut preparations, &worker.ticket, current) {
+                                continue;
+                            }
+                            let copy_ok = worker._files.matches(&worker.dir)
+                                && worker.args.check_selected_copy(id, &worker.dir).is_ok();
+                            if !copy_ok || matches!(&outcome, ShaderProbeOutcome::CopyChanged | ShaderProbeOutcome::Retired) {
+                                preparations.files_done(id, turn);
+                                preparations.finish(id);
+                                let reason = if matches!(&outcome, ShaderProbeOutcome::Retired) {
+                                    "Game launch cancelled."
+                                } else { "The selected installed copy is no longer available." };
+                                st.launch_failed(id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                                continue;
+                            }
+                            if let Some(reason) = st.family_play_block(id) {
+                                preparations.files_done(id, turn);
+                                preparations.finish(id);
+                                st.launch_failed(id, crate::LaunchPhase::Spawn, reason.into(), sink);
+                                continue;
+                            }
+                            // An intervening compatibility/route change cannot
+                            // authorize replay for an official-client launch.
+                            let replay_current = !st.running.contains_key(&id) && !st.pending_play.contains(&id)
+                                && st.playing != Some(id) && st.apps.get(&id).is_some_and(|app|
+                                    st.game_launch_mode(app, &worker.dir, &worker.args)
+                                        .is_ok_and(|mode| !matches!(mode, crate::LaunchMode::OfficialSteam { .. })));
+                            let ShaderProbeOutcome::Checked(pending) = outcome else { unreachable!("retired probe handled") };
+                            match pending {
+                                Ok(PendingState::Ready(p)) if replay_current && crate::shaders::precompile() => {
+                                    let app_id = id;
+                                    let queued = preparations.queued(id);
+                                    let cancel = p.cancel_token();
+                                    st.odin_shader_jobs.insert(id, OdinShaderJob { ticket: worker.ticket.clone(),
+                                        dir: worker.dir.clone(), cancel: cancel.clone(), files: worker._files.clone(),
+                                        sequence: 2, skipping: false });
+                                    preparation_receipt(sink, &worker.ticket, &worker.dir, 2,
+                                        Stage::ShaderCompiling { done: 0, total: 0 }, true);
+                                    let tx = prep_tx.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        use crate::shaders::CompileEnd;
+                                        let outcome = if queued.upgrade().is_none()
+                                            || worker.args.check_selected_copy(app_id, &worker.dir).is_err()
+                                            || queued.upgrade().is_none() || !worker._files.matches(&worker.dir)
+                                        { Ok(CompileEnd::NotStarted) } else {
+                                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                                crate::shaders::compile_checked(&p, &cancel, |e| {
+                                                    let _ = tx.send(OdinPreparation::ShaderProgress(worker.ticket.clone(), e));
+                                                })
+                                            })).unwrap_or_else(|_| Ok(CompileEnd::ReapFailed("Shader worker result is unconfirmed.".into())))
+                                        };
+                                        let recover = matches!(outcome, Ok(CompileEnd::ReapFailed(_)));
+                                        let retained = recover.then(|| (worker.ticket.clone(), worker._files.clone()));
+                                        let _ = tx.send(OdinPreparation::Shader(worker, outcome));
+                                        if let Some((ticket, files)) = retained {
+                                            loop {
+                                                match cancel.retry_reap() {
+                                                    Ok(true) => {
+                                                        let _ = tx.send(OdinPreparation::ShaderReaped(ticket));
+                                                        break;
+                                                    }
+                                                    Ok(false) => {
+                                                        // No recorded child is not proof of exit. Keep the file gate closed.
+                                                        cloud_policy::retain_unknown_shader(files);
+                                                        break;
+                                                    }
+                                                    Err(_) => std::thread::sleep(Duration::from_secs(2)),
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                other => {
+                                    let stage = match other {
+                                        // A verified current stamp is normal completion,
+                                        // not a failed attempt to start a compiler.
+                                        Ok(PendingState::AlreadyCompiled) => Stage::ShaderCompiled,
+                                        Err(_) | Ok(PendingState::ToolUnavailable | PendingState::PreviouslyDegraded)
+                                            if replay_current && crate::shaders::precompile() => Stage::ShaderDegraded,
+                                        // NoDatabase, disabled/private routes and a
+                                        // retired replay preference are normal no-work.
+                                        _ => Stage::ShaderNotStarted,
+                                    };
+                                    preparation_receipt(sink, &worker.ticket, &worker.dir, 2, stage, false);
+                                    if !preparations.files_done(id, turn) { continue; }
+                                    let _ = st.launch(id, &worker.dir, &worker.args, sink, &exit_tx, None).await;
+                                    drop(worker._files);
+                                    if store::qa_play_active() && !st.running.contains_key(&id) { preparations.finish(id); }
+                                }
                             }
                         }
                         OdinPreparation::ShaderProgress(ticket, event) => {
@@ -19813,7 +20010,7 @@ impl Online {
 
     fn shaders_busy(&self, id: AppId) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if self.odin_shader_jobs.contains_key(&id) { return true; }
+        if self.odin_shader_jobs.contains_key(&id) || self.odin_shader_probes.contains_key(&id) { return true; }
         self.shader_jobs.contains_key(&id)
     }
 
