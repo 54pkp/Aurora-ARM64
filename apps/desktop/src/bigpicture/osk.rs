@@ -13,7 +13,8 @@ use super::steam_skin_osk::{self, OskSkinColors};
 use super::steam_ui::{glyphs::SteamGlyph, osk as steam_osk};
 pub(crate) use super::steam_ui::chrome::launcher_caret::ActivityCursor;
 use super::steam_ui::chrome::launcher_caret::{
-    launcher_caret_from_paint, osk_cluster, osk_cluster_spans, osk_snap_caret,
+    launcher_caret_from_paint, launcher_selection_bounds, osk_cluster, osk_cluster_spans,
+    osk_snap_caret, visible_single_line_origin,
 };
 // Production hookups into calibrated 1:1 `osk_wash_paint` (`steam_osk::wash`)
 // and `osk_extra_paint` (`steam_osk`) painters.
@@ -1008,6 +1009,58 @@ mod w33_launcher_caret_tests {
                 assert!(points.iter().all(|point| inner.shrink(stroke.width * 0.5).expand(0.001).contains(*point)));
             }
             out.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn m28w_clipped_preedit_ink_tap_and_ime_share_the_shaped_column() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let theme = Theme::default();
+        let before = "synthetic preedit ".repeat(18);
+        let text = format!("{before}W\u{4f60}\u{597d}\u{1f469}\u{200d}\u{1f680}X");
+        let caret = before.chars().count() + 1;
+        let inside_emoji = caret + 3;
+        let selected = inside_emoji..caret; // backward selection into the ZWJ sequence
+        let ink = theme.accent.gamma_multiply(0.35);
+        for (scale, dpr) in [(1.0, 1.0), (1.25, 1.42), (1.5, 1.5), (2.0, 2.0)] {
+            ctx.set_pixels_per_point(dpr);
+            let inner = Rect::from_min_size(pos2(40.0, 56.0), vec2(200.0, 38.0) * scale);
+            let narrow = Rect::from_min_max(pos2(inner.right() - 26.0 * scale, inner.top()),
+                inner.max);
+            for visible in [inner, narrow, inner] {
+                let mut expected_x = None;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let painter = ui.painter().with_clip_rect(visible);
+                    let font = FontId::proportional(18.0 * scale);
+                    let (galley, origin, local) =
+                        single_line_ink(&painter, inner, &text, font.clone(), theme.text, caret);
+                    assert_eq!(galley.rows.len(), 1);
+                    let x = origin.x + local;
+                    assert!(visible.shrink(1.25).expand(0.01).contains(pos2(x, inner.center().y)));
+                    let at = pos2(x, inner.center().y);
+                    assert_eq!(library_launcher_caret_at(
+                        &painter, inner, &text, font.clone(), theme.text, caret, at,
+                    ), caret);
+                    let ime = single_line_ime_cursor_rect(
+                        &painter, inner, &text, font.clone(), theme.text, caret,
+                    );
+                    assert!((ime.center().x - x).abs() < 0.01);
+                    assert!(visible.contains_rect(ime));
+                    paint_single_line_selection(&painter, inner, &text, "", font, &theme, 0.0,
+                        true, caret, Some(selected.clone()));
+                    expected_x = Some(x);
+                });
+                out.textures_delta.clear();
+                let x = expected_x.unwrap();
+                assert!(out.shapes.iter().any(|shape| shape.clip_rect == visible
+                    && matches!(&shape.shape, egui::Shape::LineSegment { points, stroke }
+                        if stroke.width == SINGLE_LINE_CARET_WIDTH
+                        && points.iter().all(|point| (point.x - x).abs() < 0.01))));
+                assert!(out.shapes.iter().any(|shape| shape.clip_rect == visible
+                    && matches!(&shape.shape, egui::Shape::Rect(rect)
+                        if rect.fill == ink && rect.rect.is_positive())));
+            }
         }
     }
 
@@ -4355,15 +4408,22 @@ pub fn paint_single_line_field(
     paint_single_line_selection(p, inner, text, placeholder, font, t, now, active, caret, selection);
 }
 
+const SINGLE_LINE_CARET_WIDTH: f32 = 2.5;
+
 fn single_line_ink(
     p: &Painter, inner: Rect, text: &str, font: FontId, color: Color32, caret: usize,
 ) -> (std::sync::Arc<egui::Galley>, Pos2, f32) {
     let galley = p.layout_no_wrap(text.to_owned(), font, color);
-    let caret = egui::text::CCursor::new(caret.min(text.chars().count()));
+    let caret = egui::text::CCursor::new(osk_snap_caret(text, caret));
     let local_x = galley.pos_from_cursor(caret).min.x.max(0.0);
     let overflow = (galley.size().x - inner.width() + 6.0).max(0.0);
     let scroll_x = (local_x - inner.width() * 0.7).clamp(0.0, overflow);
-    let origin = pos2(inner.left() - scroll_x, inner.center().y - galley.size().y * 0.5);
+    let visible = inner.intersect(p.clip_rect());
+    // Move the whole shaped line when the owner is partially clipped. A
+    // clamped caret alone would draw at a different tap/insertion boundary.
+    let x = visible_single_line_origin(inner.left() - scroll_x, local_x, visible,
+        SINGLE_LINE_CARET_WIDTH, SINGLE_LINE_CARET_WIDTH * 0.5);
+    let origin = pos2(x, inner.center().y - galley.size().y * 0.5);
     (galley, origin, local_x)
 }
 
@@ -4373,6 +4433,19 @@ pub(super) fn library_launcher_caret_at(
     if text.is_empty() { return 0; }
     let (galley, origin, _) = single_line_ink(p, inner, text, font, color, caret);
     launcher_caret_from_paint(text, &galley, origin, at)
+}
+
+/// Native IME candidates use the same clipped insertion column as the ink.
+pub(super) fn single_line_ime_cursor_rect(
+    p: &Painter, inner: Rect, text: &str, font: FontId, color: Color32, caret: usize,
+) -> Rect {
+    let field = inner.intersect(p.clip_rect());
+    if !field.is_finite() || !field.is_positive() {
+        return Rect::from_center_size(inner.center(), egui::Vec2::ZERO);
+    }
+    let (galley, origin, local_x) = single_line_ink(p, inner, text, font, color, caret);
+    let height = galley.size().y.max(1.0).min(field.height());
+    Rect::from_center_size(pos2(origin.x + local_x, field.center().y), vec2(0.0, height))
 }
 
 /// The caret and selection use Unicode scalar offsets, as in the OSK editor.
@@ -4389,22 +4462,24 @@ pub(super) fn paint_single_line_selection(
     caret: usize,
     selection: Option<std::ops::Range<usize>>,
 ) {
-    if inner.width() < 4.0 || inner.height() < 4.0 {
+    let field_clip = p.clip_rect().intersect(inner);
+    if !field_clip.is_finite() || field_clip.width() < 4.0 || field_clip.height() < 4.0 {
         return;
     }
-    let clip = p.with_clip_rect(inner.expand2(vec2(4.0, 2.0)));
+    let clip = p.with_clip_rect(field_clip);
     let caret_x = if text.is_empty() {
         clip.text(pos2(inner.left(), inner.center().y), Align2::LEFT_CENTER, placeholder, font.clone(), t.text_faint);
-        inner.left()
+        visible_single_line_origin(inner.left(), 0.0, field_clip, SINGLE_LINE_CARET_WIDTH,
+            SINGLE_LINE_CARET_WIDTH * 0.5)
     } else {
-        let (galley, pos, local_x) = single_line_ink(p, inner, text, font, t.text, caret);
-        if let Some(range) = selection {
+        let (galley, pos, local_x) = single_line_ink(&clip, inner, text, font, t.text, caret);
+        if let Some(range) = selection.and_then(|range| launcher_selection_bounds(text, range)) {
             let x = |i| pos.x + galley.pos_from_cursor(egui::text::CCursor::new(i)).min.x;
             let sel = Rect::from_min_max(pos2(x(range.start), pos.y - 2.0), pos2(x(range.end), pos.y + galley.size().y + 2.0));
             clip.rect_filled(sel, paint::radius(4.0), t.accent.gamma_multiply(0.35));
         }
         clip.galley(pos, galley, t.text);
-        (pos.x + local_x).clamp(inner.left(), inner.right())
+        pos.x + local_x
     };
     if active {
         let blink = if paint::is_reduced_motion_ctx(p.ctx()) || ((now * 2.0) as u64).is_multiple_of(2) {
@@ -4415,11 +4490,8 @@ pub(super) fn paint_single_line_selection(
         // The field may be a very short, clipped preview inside a larger
         // parent (e.g. Decky drawer or scaled game draft). Never paint the
         // caret into a neighbouring row, even at a right/left edge.
-        let field_clip = p.clip_rect().intersect(inner);
-        if field_clip.is_positive()
-            && let Some((x, y, width)) = single_line_caret_stroke(inner, caret_x)
-        {
-            p.with_clip_rect(field_clip).vline(x, y, Stroke::new(width, t.accent.gamma_multiply(blink)));
+        if let Some((x, y, width)) = single_line_caret_stroke(field_clip, caret_x) {
+            clip.vline(x, y, Stroke::new(width, t.accent.gamma_multiply(blink)));
         }
     }
 }
@@ -4430,9 +4502,9 @@ fn single_line_caret_stroke(inner: Rect, caret_x: f32) -> Option<(f32, std::ops:
     if !inner.is_finite() || inner.width() < 4.0 || inner.height() < 4.0 || !caret_x.is_finite() {
         return None;
     }
-    let width = 2.5_f32;
+    let width = SINGLE_LINE_CARET_WIDTH;
     let radius = width * 0.5;
-    let x = (caret_x + 1.0).clamp(inner.left() + radius, inner.right() - radius);
+    let x = caret_x.clamp(inner.left() + radius, inner.right() - radius);
     let half = (inner.height() * 0.36).max(8.0).min(inner.height() * 0.5 - radius);
     Some((x, (inner.center().y - half)..=(inner.center().y + half), width))
 }
