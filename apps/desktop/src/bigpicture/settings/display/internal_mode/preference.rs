@@ -22,7 +22,8 @@ pub(super) fn confirmed(r:&ReviewUi,s:&Readback)->Option<Receipt> {
         || s.ticket!=Some(r.ticket) || s.generation==0 || s.generation==r.generation
         || s.phase!=Phase::Confirmed || s.remaining_ms!=0 || !s.ready()
         || s.identity!=Some(r.identity) || s.rotation!=r.rotation
-        || s.current!=Some(r.target) || s.choice!=Some(r.choice) {return None;}
+        || s.current!=Some(r.target) || s.choice!=Some(r.choice)
+        || s.target_for(r.choice)!=Some(r.target) {return None;}
     Some(Receipt{version:1,output:r.identity,choice:r.choice,confirmed:r.target,rotation:r.rotation.into()})
 }
 
@@ -89,6 +90,8 @@ mod tests {
         s=final_state(&r);s.current.as_mut().unwrap().mhz=60000;assert!(confirmed(&r,&s).is_none());
         s=final_state(&r);s.phase=Phase::Preview;assert!(confirmed(&r,&s).is_none());
         s=final_state(&r);s.rotation="270".into();assert!(confirmed(&r,&s).is_none());
+        s=final_state(&r);s.preferred=Some(Resolution {width:1920,height:1080});
+        assert!(confirmed(&r,&s).is_none());
         assert!(confirmed(&ReviewUi{decision:Some(false),..r},&final_state(&r)).is_none());
     }
     #[test]

@@ -31,6 +31,8 @@ impl ReviewUi {
     fn matches(&self, scope: Option<Scope>, source: &Readback, frame: u64) -> bool {
         scope == Some(self.scope) && frame.saturating_sub(self.last_frame) <= 1
             && source.generation == self.generation && source.ticket == Some(self.ticket) && source.armed()
+            && source.identity == Some(self.identity) && source.rotation == self.rotation
+            && (source.phase != Phase::Preview || source.current == Some(self.target))
     }
     fn deliberate(&self, scope: Option<Scope>, source: &Readback, frame: u64) -> bool {
         self.matches(scope, source, frame) && self.decision.is_none()
@@ -52,22 +54,23 @@ fn focus_row(bp: &mut BigPicture, key: &str) {
     bp.settings.last_focus = Some(row);
     bp.settings.rows_paused = None;
 }
-fn known_rotation(s:&str)->Option<&'static str> {
-    match s {"normal"=>Some("normal"),"90"=>Some("90"),"180"=>Some("180"),"270"=>Some("270"),
-        "flipped"=>Some("flipped"),"flipped-90"=>Some("flipped-90"),"flipped-180"=>Some("flipped-180"),
-        "flipped-270"=>Some("flipped-270"),_=>None}
-}
 // This is timing evidence, not a policy receipt or an input capability.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PanelMode {
     physical: Mode,
     rotation: &'static str,
+    pixels: (u32, u32),
 }
 impl PanelMode {
     fn new(physical: Mode, rotation: &str) -> Option<Self> {
-        valid_exact_output_mode(dock_profile::OutputMode {
+        if !valid_exact_output_mode(dock_profile::OutputMode {
             width: physical.width, height: physical.height, mhz: physical.mhz,
-        }).then_some(Self { physical, rotation: known_rotation(rotation)? })
+        }) {
+            return None;
+        }
+        let rotation = panel_refresh::known_panel_rotation(rotation)?;
+        let pixels = panel_refresh::oriented_panel_pixels((physical.width, physical.height), rotation)?;
+        Some(Self { physical, rotation, pixels })
     }
 
     fn guardian(s: &Readback) -> Option<Self> {
@@ -75,25 +78,19 @@ impl PanelMode {
         Self::new(s.current?, &s.rotation)
     }
 
-    fn oriented(self) -> (u32, u32) {
-        let Mode { width, height, .. } = self.physical;
-        match self.rotation {
-            "90" | "270" | "flipped-90" | "flipped-270" => (height, width),
-            _ => (width, height),
-        }
-    }
-
     fn label(self) -> String {
-        let (width, height) = self.oriented();
+        let (width, height) = self.pixels;
         exact_output_mode_label(dock_profile::OutputMode { width, height, mhz: self.physical.mhz })
     }
 
     fn note(self, status: &str) -> String {
         let mut note = status.to_owned();
         let Mode { width, height, .. } = self.physical;
-        // Only add the raw panel geometry when its axes differ from the
-        // oriented visible resolution. Refresh is identical in both views.
-        if self.oriented() != (width, height) {
+        // Only the verified native raster may be labelled "Native".
+        // An alternate admitted physical mode retains its own visible size.
+        if self.pixels != (width, height)
+            && (width, height) == (panel_refresh::ODIN3_NATIVE_WIDTH, panel_refresh::ODIN3_NATIVE_HEIGHT)
+        {
             if !note.is_empty() { note.push_str(" · "); }
             note.push_str(&format!("{}: {width} × {height}", t!("Native display resolution")));
         }
@@ -114,13 +111,6 @@ fn current_label(s: &Readback) -> String {
     PanelMode::guardian(s).map(PanelMode::label).unwrap_or_else(|| t!("Unknown").into())
 }
 
-fn choice_target(s: &Readback, choice: ModeChoice) -> Option<Mode> {
-    let resolution = match choice {
-        ModeChoice::Auto => s.preferred?,
-        ModeChoice::Override(r) => r,
-    };
-    Some(Mode { width: resolution.width, height: resolution.height, mhz: s.current?.mhz })
-}
 fn choices(s: &Readback, auto: bool) -> Vec<ModeChoice> {
     let mut out = Vec::new();
     if auto && s.admits(ModeChoice::Auto) { out.push(ModeChoice::Auto); }
@@ -129,7 +119,7 @@ fn choices(s: &Readback, auto: bool) -> Vec<ModeChoice> {
 }
 fn state_key(s: &Readback, choice: ModeChoice) -> String {
     format!("internal:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{choice:?}:{:?}",
-        s.generation,s.ticket,s.phase,s.current,s.rotation,s.choice,choice_target(s,choice))
+        s.generation,s.ticket,s.phase,s.current,s.rotation,s.choice,s.target_for(choice))
 }
 fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     scope: Scope, source: &Readback, choice: ModeChoice) {
@@ -137,8 +127,8 @@ fn start(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
         || Scope::current(bp,f,ctx,launcher_output_scope(ctx)) != Some(scope)
         || !source.admits(choice) || source.choice == Some(choice) { return; }
     let Some(identity)=source.identity else {return;};
-    let Some(target)=choice_target(source,choice) else {return;};
-    let Some(rotation)=known_rotation(&source.rotation) else {return;};
+    let Some(target)=source.target_for(choice) else {return;};
+    let Some(rotation)=panel_refresh::known_panel_rotation(&source.rotation) else {return;};
     if let Ok(ticket) = backend::begin(source,choice) {
         store_review(ctx, ReviewUi { scope,generation:source.generation,ticket,choice,identity,target,rotation,
             last_frame:ctx.cumulative_frame_nr(),preview_frame:None,
@@ -152,7 +142,7 @@ fn step(s: &Readback, scope: Scope, include_auto: bool) -> StepAct {
     let items = choices(s,include_auto);
     let chosen = items.iter().position(|c| Some(*c)==s.choice);
     let labels: Vec<_> = items.iter().map(|&c| {
-        let target = choice_target(s,c).and_then(|mode| PanelMode::new(mode,&s.rotation))
+        let target = s.target_for(c).and_then(|mode| PanelMode::new(mode,&s.rotation))
             .map(PanelMode::label).unwrap_or_else(|| t!("Unknown").into());
         let label = match c {
             ModeChoice::Auto => format!("{}: {target}", t!("Automatic (preferred mode)")),
@@ -197,12 +187,19 @@ fn locked_rows(reason: &str, mode: Option<PanelMode>) -> Vec<Row> {
     rows
 }
 fn guarded_rows(view: &GuardView, scope: Scope, passive: Option<PanelMode>) -> Vec<Row> {
-    if view.access == GuardAccess::Observed && view.readback.ready() { return idle_rows(&view.readback, scope); }
+    if view.access == GuardAccess::Observed && view.readback.ready() {
+        // Independent same-scope readback can contradict a still-fresh guardian
+        // receipt during transform, mode or output re-enumeration. Keep the
+        // timing read-only until both agree; a passive mode confers no control.
+        if passive.is_some_and(|mode| Some(mode) != PanelMode::guardian(&view.readback)) {
+            return locked_rows(unavailable_reason(GuardAccess::ReadbackUnavailable), passive);
+        }
+        return idle_rows(&view.readback, scope);
+    }
     // During a pending or competing review the guardian can hold a raw old
-    // receipt; do not present that as current timing. A fresh passive
-    // observation never enables a selector, synthesizes Auto, or saves.
+    // receipt. Prefer fresh passive timing, never its policy or authority.
     let mode = if view.access == GuardAccess::ReadbackUnavailable {
-        PanelMode::guardian(&view.readback).or(passive)
+        passive.or_else(|| PanelMode::guardian(&view.readback))
     } else { passive };
     locked_rows(unavailable_reason(view.access), mode)
 }
@@ -224,7 +221,7 @@ fn idle_rows(s: &Readback, scope: Scope) -> Vec<Row> {
         }
         Some(ModeChoice::Override(_)) => {
             let source=s.clone();
-            toggle_enabled(AUTO,t!("Automatically Set Resolution"),note,false,s.preferred.is_some(),
+            toggle_enabled(AUTO,t!("Automatically Set Resolution"),note,false,s.admits(ModeChoice::Auto),
                 act(move |bp,f,ctx| start(bp,f,ctx,scope,&source,ModeChoice::Auto)))
         }
         // The genuine owner has not observed an explicit policy yet. Do not
@@ -550,6 +547,45 @@ mod tests {
     }
 
     #[test]
+    fn w52_m27i_managed_resolution_readback_fences_conflicting_rotation_and_generation() {
+        let mut old = fixture();
+        let physical = old.current.unwrap();
+        let smaller = Resolution { width: 720, height: 1280 };
+        old.resolutions.push(smaller);
+        old.choice = Some(ModeChoice::Auto);
+        let rotated = PanelMode::new(physical, "90").unwrap();
+        let unrotated = PanelMode::new(physical, "normal").unwrap();
+        assert_eq!(rotated.label(), "1920 × 1080 @ 120.000 Hz");
+        assert_eq!(unrotated.label(), "1080 × 1920 @ 120.000 Hz");
+        assert!(!PanelMode::new(Mode {width: 720, height: 1280, mhz: 120_000}, "90")
+            .unwrap().note("").contains(t!("Native display resolution")));
+        let view = |s: Readback| GuardView {access: GuardAccess::Observed, readback: s};
+        let rows = guarded_rows(&view(old.clone()), scope(), Some(rotated));
+        assert!(matches!(&rows[0], Row::Toggle {key, on: true, enabled: true,..} if key == AUTO));
+        assert!(matches!(&rows[1], Row::Choice {step,..} if step.menu.as_ref()
+            .is_some_and(|menu| menu.entries.iter().any(|item| item.1 == "1280 × 720 @ 120.000 Hz"))));
+
+        let mut rows = guarded_rows(&view(old.clone()), scope(), Some(unrotated));
+        assert_locked_auto(rows.remove(0), t!("Readback unavailable"), true);
+        assert!(matches!(&rows[..], [Row::Choice {value, at_start: true, at_end: true, step,..}]
+            if value == "1080 × 1920 @ 120.000 Hz" && step.menu.is_none()));
+
+        // A re-enumerated head can present different rotation and choices.
+        // An old Auto preference cannot appear active without a new receipt.
+        let mut new = old.clone();
+        new.generation += 1;
+        new.choice = None;
+        new.rotation = "normal".into();
+        new.identity = Some([4;32]);
+        new.resolutions = vec![physical.into()];
+        assert_ne!(state_key(&old, ModeChoice::Auto), state_key(&new, ModeChoice::Auto));
+        let rows = guarded_rows(&view(new), scope(), Some(unrotated));
+        assert!(matches!(&rows[0], Row::Choice {key, value, step,..}
+            if key == AUTO && value == t!("Not selected") && step.menu.as_ref()
+                .is_some_and(|menu| menu.selected.is_none() && menu.entries.len() == 2)));
+    }
+
+    #[test]
     fn w52_internal_auto_locked_card_uses_actual_display_scope_projection() {
         for output in [LauncherOutputScope::InternalOnly,LauncherOutputScope::External,LauncherOutputScope::Unknown] {
             let view=GuardView{access:GuardAccess::NoChannel,readback:Readback::unavailable("synthetic")};
@@ -607,5 +643,9 @@ mod tests {
         assert!(!r.deliberate(Some(scope()),&s,12));
         s.generation=8;assert!(!r.deliberate(Some(scope()),&s,11));
         s.generation=7;s.ticket=Some(12);assert!(!r.deliberate(Some(scope()),&s,11));
+        s.ticket=Some(11);s.rotation="270".into();assert!(!r.deliberate(Some(scope()),&s,11));
+        s.rotation="90".into();s.identity=Some([4;32]);assert!(!r.deliberate(Some(scope()),&s,11));
+        s.identity=Some([3;32]);s.current.as_mut().unwrap().width=720;
+        assert!(!r.deliberate(Some(scope()),&s,11));
     }
 }
