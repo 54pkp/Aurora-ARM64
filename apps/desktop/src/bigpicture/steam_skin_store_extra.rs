@@ -453,12 +453,13 @@ pub(crate) struct DiscoveryQueueCardSpec<'a> {
 }
 
 impl<'a> DiscoveryQueueCardSpec<'a> {
-    fn action_label(&self, action: DiscoveryAction) -> &str {
+    fn action_label(&self, action: DiscoveryAction) -> std::borrow::Cow<'_, str> {
+        use std::borrow::Cow;
         match (action, self.wished) {
-            (DiscoveryAction::Next, _) => self.next_label,
-            (DiscoveryAction::AddToWishlist, None) => i18n::t!("Wishlist unavailable"),
-            (DiscoveryAction::AddToWishlist, Some(true)) => i18n::t!("On your wishlist"),
-            _ => action.label(),
+            (DiscoveryAction::Next, _) => Cow::Borrowed(self.next_label),
+            (DiscoveryAction::AddToWishlist, None) => Cow::Owned(format!("{} · {}", i18n::t!("Wishlist"), i18n::t!("Unavailable"))),
+            (DiscoveryAction::AddToWishlist, Some(true)) => Cow::Borrowed(i18n::t!("On your wishlist")),
+            _ => Cow::Borrowed(action.label()),
         }
     }
 
@@ -899,7 +900,7 @@ pub(crate) fn paint_discovery_card(
             let label_rect = rect.shrink2(vec2((6.0 * s).min(rect.width() * 0.20), 0.0));
             super::steam_skin_views::fit_label(
                 &p.with_clip_rect(action_clip), label_rect, Align2::CENTER_CENTER,
-                label, discovery_font(w::font_semibold(15.0 * s), label_rect), ink,
+                label.as_ref(), discovery_font(w::font_semibold(15.0 * s), label_rect), ink,
             );
         }
     }
@@ -2331,7 +2332,7 @@ mod tests {
         let mut last = DiscoveryQueueCardSpec { next_label: i18n::t!("Finish queue"), wished: None, ..spec };
         assert_eq!(last.action_label(DiscoveryAction::Next), i18n::t!("Finish queue"));
         assert!(!DiscoveryAction::AddToWishlist.enabled(false, last.wished));
-        assert_eq!(last.action_label(DiscoveryAction::AddToWishlist), i18n::t!("Wishlist unavailable"));
+        assert_eq!(last.action_label(DiscoveryAction::AddToWishlist), format!("{} · {}", i18n::t!("Wishlist"), i18n::t!("Unavailable")));
         last.next_label = i18n::t!("Saving…");
         last.advancing = true;
         assert_eq!(last.action_label(DiscoveryAction::Next), i18n::t!("Saving…"));

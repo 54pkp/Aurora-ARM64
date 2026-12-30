@@ -4386,8 +4386,8 @@ impl Entry {
                     SearchTab::Store => {
                         if let Some(text) = store_reason {
                             notice(ui, left, s, &mut y, text, false);
-                        } else if query_empty {
-                            notice(ui, left, s, &mut y, t!("Type a game's name"), false);
+                        } else if let Some(hint) = store_empty_query_hint(query_empty) {
+                            notice(ui, left, s, &mut y, hint, false);
                         } else if let Some(status) = store_rows.as_ref() {
                             match status {
                                 Projection::Error(_) => {
@@ -6961,4 +6961,15 @@ mod re6_search_hidden_tests {
         assert!(hidden_library_rows(&state, &local, &LibraryVisibility::new(7,1,Default::default()), "portal", false).unwrap().is_empty());
         assert!(hidden_library_rows(&state, &local, &LibraryVisibility::new(8,1,[22].into_iter().collect()), "portal", false).is_none());
     }
+}
+
+// Guidance only: no row, activation ID or store request for a blank query.
+fn store_empty_query_hint(empty: bool) -> Option<&'static str> {
+    empty.then(|| t!("Type a game's name"))
+}
+
+#[test]
+fn m29c_store_query_guidance_is_read_only_and_only_for_blank_queries() {
+    assert_eq!(store_empty_query_hint(true), Some(t!("Type a game's name")));
+    assert_eq!(store_empty_query_hint(false), None);
 }

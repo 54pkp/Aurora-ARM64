@@ -6475,6 +6475,56 @@ mod tests {
         (f(&mut ctx), actions)
     }
 
+    // Use the real Store/Ctx and cache generations. Its current-thread executor is
+    // never driven: scheduling is observable as the Loading destination, not an HTTP request.
+    #[test]
+    fn m29c_store_front_and_search_retry_single_current_slot_without_transport() {
+        use std::sync::{Arc, Mutex};
+        let (_rt, mut store) = offline_store();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        with_ctx(&state, &tx, |cx| assert!(store.sync_locale(cx)));
+        let front = Arc::new(Mutex::new(super::Load::Failed("fixture error".into())));
+        store.front = Some(front.clone());
+        assert!(with_ctx(&state, &tx, |cx| store.front_for(cx)).unwrap().is_err());
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        let started = store.front.clone().unwrap();
+        assert!(!Arc::ptr_eq(&started, &front));
+        assert!(matches!(&*started.lock().unwrap(), super::Load::Loading));
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        assert!(Arc::ptr_eq(store.front.as_ref().unwrap(), &started));
+        let results = Arc::new(Mutex::new(super::Load::Failed("fixture search".into())));
+        store.tv_search = Some(("a".into(), results.clone()));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "b"));
+        assert!(Arc::ptr_eq(&store.tv_search.as_ref().unwrap().1, &results));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        let search = store.tv_search.as_ref().unwrap().1.clone();
+        assert!(!Arc::ptr_eq(&search, &results));
+        assert!(matches!(&*search.lock().unwrap(), super::Load::Loading));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        assert!(Arc::ptr_eq(&store.tv_search.as_ref().unwrap().1, &search));
+        state.apply(&client::Event::Link(client::Link::Offline));
+        store.front = Some(front.clone());
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        assert!(Arc::ptr_eq(&front, store.front.as_ref().unwrap()));
+        with_ctx(&state, &tx, |cx| assert!(store.search_for(cx, "a").is_none()));
+        assert!(store.tv_search.is_none());
+        // A same query in the next login cannot revive the previous failed workers.
+        state.apply(&client::Event::LoggedIn { steam_id: 8, account: "fixture-b".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: 8, epoch: 12 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.country = "US".into();
+        store.tv_search = Some(("a".into(), results));
+        with_ctx(&state, &tx, |cx| store.retry_front(cx));
+        with_ctx(&state, &tx, |cx| store.retry_search(cx, "a"));
+        assert!(store.front.is_none() && store.tv_search.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn big_picture_discovery_queue_survives_multi_frame_ticks_and_advances() {
         let (_rt, mut store) = offline_store();

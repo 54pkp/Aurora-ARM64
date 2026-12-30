@@ -1514,6 +1514,11 @@ fn compact_row_with_theme(bp: &mut BigPicture, ui: &Ui, t: &ui::Theme, s: f32, i
 
 /// A big empty-state message with one way forward.
 pub(super) fn empty(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: f32, icon: &str, title: &str, body: &str, action: Option<(&str, &str)>) -> Option<bool> {
+    empty_with_id(bp, ui, f, y, icon, title, body, action, Id::unique(("bp-empty", title)))
+}
+
+fn empty_with_id(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: f32, icon: &str, title: &str,
+    body: &str, action: Option<(&str, &str)>, action_id: Id) -> Option<bool> {
     let steam_skin = is_steam_skin(ui.ctx());
     let c = pos2(f.view.center().x, y + 150.0 * f.s);
     let p = ui.painter();
@@ -1528,7 +1533,7 @@ pub(super) fn empty(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: f32, icon: &str,
     p.text(c + vec2(0.0, 136.0 * f.s), Align2::CENTER_CENTER, body, w::font((if steam_skin { 18.0 } else { 21.0 }) * f.s), body_col);
     let (icon2, label) = action?;
     let wdt = paint::pill_width(ui, true, label, f.s);
-    let (_, hit) = button(bp, ui, f, Id::unique(("bp-empty", title)), c + vec2(-wdt / 2.0, 186.0 * f.s), wdt, Some(icon2), label, if steam_skin { Kind::Secondary } else { Kind::Primary }, None);
+    let (_, hit) = button(bp, ui, f, action_id, c + vec2(-wdt / 2.0, 186.0 * f.s), wdt, Some(icon2), label, if steam_skin { Kind::Secondary } else { Kind::Primary }, None);
     Some(hit.activated)
 }
 
@@ -16224,6 +16229,19 @@ impl CommerceStrip {
     fn bottom(&self) -> f32 {
         self.y + self.height
     }
+    fn next_position(&mut self, natural: f32, s: f32) -> (egui::Pos2, f32) {
+        let width = natural.min(self.right - self.left);
+        if self.x > self.left && self.x + width > self.right {
+            self.x = self.left;
+            self.y += self.height + 12.0 * s;
+            self.height = 0.0;
+        }
+        (pos2(self.x, self.y), width)
+    }
+    fn record_rect(&mut self, rect: Rect, s: f32) {
+        self.x = rect.right() + 14.0 * s;
+        self.height = self.height.max(rect.height());
+    }
     fn action(
         &mut self,
         bp: &mut BigPicture,
@@ -16239,13 +16257,7 @@ impl CommerceStrip {
         let s = f.s;
         let available = self.right - self.left;
         let natural = paint::pill_width(ui, icon.is_some(), label, s);
-        let width = natural.max(min_w).min(available);
-        if self.x > self.left && self.x + width > self.right {
-            self.x = self.left;
-            self.y += self.height + 12.0 * s;
-            self.height = 0.0;
-        }
-        let at = pos2(self.x, self.y);
+        let (at, width) = self.next_position(natural.max(min_w), s);
         let (rect, click) = if enabled && natural <= available {
             let (outer, hit) = button(
                 bp,
@@ -16292,11 +16304,29 @@ impl CommerceStrip {
             p.galley(rect.center() - galley.size() * 0.5, galley, fg);
             (rect, hit.is_some_and(|h| h.activated))
         };
-        self.x = rect.right() + 14.0 * s;
-        self.height = self.height.max(rect.height());
+        self.record_rect(rect, s);
         // Focus can scroll to a logical target before it is fully in view;
         // an activation on its clipped edge must not edit or open anything.
         click && ui.clip_rect().expand(1.0).contains_rect(rect)
+    }
+}
+
+#[test]
+fn m29c_discovery_secondary_row_wraps_long_localized_actions() {
+    for viewport in [800.0, 1280.0, 1920.0] {
+        for scale in [1.0, 1.42, 1.5] {
+            let pad = 48.0 * scale;
+            let mut strip = CommerceStrip::new(pad, 12.0, viewport - 2.0 * pad);
+            let mut previous: Option<Rect> = None;
+            for label_width in [260.0, 570.0, 840.0, 1480.0] {
+                let (pos, width) = strip.next_position(label_width * scale, scale);
+                let r = Rect::from_min_size(pos, vec2(width, 54.0 * scale));
+                assert!(r.left() >= pad && r.right() <= viewport - pad + 0.01);
+                if let Some(old) = previous { assert!(r.left() >= old.right() || r.top() > old.bottom()); }
+                strip.record_rect(r, scale);
+                previous = Some(r);
+            }
+        }
     }
 }
 
@@ -17698,6 +17728,39 @@ fn store_link_notice(ui: &Ui, f: &Frame, y: f32) {
     store_status_readout(ui, f, y, icons::STORE, title, t!("Connect to Steam to view this page."));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoreEmptyCards { Empty, Filtered, Loading }
+
+/// A missing descriptor has no permission to publish an empty or filtered result.
+fn store_empty_cards(rows: impl IntoIterator<Item = Option<bool>>) -> Option<StoreEmptyCards> {
+    let mut result = StoreEmptyCards::Empty;
+    for row in rows {
+        match row {
+            Some(true) => return None,
+            None => result = StoreEmptyCards::Loading,
+            Some(false) if result == StoreEmptyCards::Empty => result = StoreEmptyCards::Filtered,
+            Some(false) => {}
+        }
+    }
+    Some(result)
+}
+
+#[test]
+fn m29c_home_and_search_pending_filtered_and_empty_do_not_alias() {
+    use StoreEmptyCards::{Empty, Filtered, Loading};
+    assert_eq!(store_empty_cards([]), Some(Empty));
+    assert_eq!(store_empty_cards([Some(false), Some(false)]), Some(Filtered));
+    assert_eq!(store_empty_cards([None, Some(false)]), Some(Loading));
+    assert_eq!(store_empty_cards([Some(false), None]), Some(Loading));
+    assert_eq!(store_empty_cards([None, Some(true)]), None);
+}
+
+fn store_retry_id(f: &Frame, visit: u64, query: Option<&str>) -> Id {
+    let state = &f.app.state;
+    Id::unique(("bp-store-retry", state.steam_id, state.launch_epoch, visit,
+        state.country.as_str(), state.wallet.map(|w| w.1), i18n::language().steam_name(), query))
+}
+
 fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
     let s = f.s;
     let mut y = top + 16.0 * s;
@@ -17795,8 +17858,9 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
         Some(Err(e)) => {
             store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),None,true);
-            if empty(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e),
-                online.then(|| (icons::REFRESH, t!("Try again")))) == Some(true) {
+            let retry_id = store_retry_id(f, bp.page_focus_epoch, None);
+            if empty_with_id(bp, ui, f, y, icons::WARNING, t!("The store couldn't load"), &i18n::tr_dyn(&e),
+                online.then(|| (icons::REFRESH, t!("Try again"))), retry_id) == Some(true) {
                 with_store(f.app, f.actions, |st, cx| st.retry_front(cx));
             }
             y += 400.0 * s;
@@ -17836,11 +17900,13 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             if let Some(target) = store_filtered_focus(bp.focus.current, &previous, &visible_focus, search_id) {
                 store_editions::reveal_browse_focus(bp, ui, target);
             }
-            if !shown.values().any(|&visibility| visibility == Some(true)) {
+            if let Some(status) = store_empty_cards(ids.iter().map(|id| shown.get(id).copied().flatten())) {
                 if online {
-                    let label = if shown.values().any(Option::is_none) { t!("Loading…") }
-                        else if shown.is_empty() { t!("No recommendations right now.") }
-                        else { t!("No results match your preferences.") };
+                    let label = match status {
+                        StoreEmptyCards::Loading => t!("Loading…"),
+                        StoreEmptyCards::Empty => t!("No recommendations right now."),
+                        StoreEmptyCards::Filtered => t!("No items match your filters."),
+                    };
                     store_status_readout(ui, f, y, icons::STORE, label, "");
                     y += 400.0 * s;
                 }
@@ -18121,16 +18187,20 @@ fn store_detail_header_layout(left: f32, top: f32, width: f32, s: f32) -> (Rect,
     (art, text, (left + width - text.x).max(1.0))
 }
 
-fn store_detail_sections(d: &store::Details) -> Vec<(&'static str, String)> {
+fn store_detail_following_y(art: Rect, desc: Rect, s: f32) -> f32 {
+    art.bottom().max(desc.bottom()) + 44.0 * s
+}
+
+fn store_detail_sections(d: &store::Details) -> Vec<(bool, &'static str, String)> {
     let blocks = |bs: &[store::html::Block]| bs.iter().filter_map(store_detail_block_text).collect::<Vec<_>>().join("\n");
     [
-        (t!("About this game"), blocks(&d.about)),
-        (t!("Minimum"), blocks(&d.requirements_min)),
-        (t!("Recommended"), blocks(&d.requirements_rec)),
-        (t!("Features"), d.categories.join(" · ")),
-        (t!("Languages"), d.languages.clone()),
-        (t!("Content notes"), d.content_notes.clone().unwrap_or_default()),
-    ].into_iter().filter(|(_, body)| !body.trim().is_empty()).collect()
+        (false, t!("About this game"), blocks(&d.about)),
+        (true, t!("Minimum"), blocks(&d.requirements_min)),
+        (true, t!("Recommended"), blocks(&d.requirements_rec)),
+        (false, t!("Features"), d.categories.join(" · ")),
+        (false, t!("Languages"), d.languages.clone()),
+        (false, t!("Mature content"), d.content_notes.clone().unwrap_or_default()),
+    ].into_iter().filter(|(_, _, body)| !body.trim().is_empty()).collect()
 }
 
 fn store_detail_trailer_id(id: AppId, ordinal: usize) -> Id { Id::unique(("bp-trailer", id, ordinal)) }
@@ -18142,6 +18212,11 @@ fn m29c_detail_narrow_header_read_only_sections_and_trailer_identity() {
             let (art, at, tw) = store_detail_header_layout(13.0, 27.0, width, s);
             assert!(tw > 0.0 && at.x + tw <= 13.0 + width + 0.01);
             assert!(at.x > art.right() || at.y > art.bottom());
+            for lines in [1.0, 4.0, 9.0] {
+                let desc = Rect::from_min_size(at + vec2(0.0, 120.0*s), vec2(tw, lines * 28.0*s));
+                let first_control = store_detail_following_y(art, desc, s);
+                assert!(first_control > art.bottom() && first_control > desc.bottom());
+            }
         }
     }
     let mut d = store::Details::default();
@@ -18152,8 +18227,11 @@ fn m29c_detail_narrow_header_read_only_sections_and_trailer_identity() {
     d.categories.push("Controller".into());
     d.languages = "English".into();
     d.content_notes = Some("Note".into());
-    assert_eq!(store_detail_sections(&d).iter().map(|(_, value)| value.as_str()).collect::<Vec<_>>(),
+    assert_eq!(store_detail_sections(&d).iter().map(|(_, _, value)| value.as_str()).collect::<Vec<_>>(),
         ["About fixture", "Linux", "Controller", "English", "Note"]);
+    let free = store_detail_sections(&d);
+    d.is_free = false;
+    assert_eq!(store_detail_sections(&d), free, "read-only text is not transaction-gated");
     assert_ne!(store_detail_trailer_id(10, 0), store_detail_trailer_id(11, 0));
 }
 
@@ -18307,7 +18385,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     paint::line(&p, pos2(tx, ty), Align2::LEFT_TOP, &meta.join("   ·   "), w::font_medium(19.0 * s), f.t.text_faint, tw);
     ty += 38.0 * s;
     let description = paint::wrapped(&p, pos2(tx, ty), &details.short_description, w::font(22.0 * s), f.t.text_dim, tw, 5);
-    y = header.bottom().max(description.bottom()) + 44.0 * s;
+    y = store_detail_following_y(header, description, s);
 
     if steam_skin {
         store_editions::show(bp, ui, f, &mut y, id, payable.then_some(details.as_ref()), main_id);
@@ -18613,8 +18691,8 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     }
 
     let mut specs_title = false;
-    for (label, body) in store_detail_sections(&details) {
-        if (label == t!("Minimum") || label == t!("Recommended")) && !specs_title {
+    for (requirements, label, body) in store_detail_sections(&details) {
+        if requirements && !specs_title {
             heading(ui, f, &mut y, t!("System requirements"));
             specs_title = true;
         }
@@ -18627,7 +18705,7 @@ fn store_app(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     let mut seen = std::collections::HashSet::new();
     let mut dlc = details.dlc.iter().copied().filter(|child| *child != 0 && *child != id && seen.insert(*child)).peekable();
     if dlc.peek().is_some() {
-        heading(ui, f, &mut y, t!("Downloadable content"));
+        heading(ui, f, &mut y, t!("DLC"));
         let mut entries = CommerceStrip::new(left, y, width);
         for child in dlc {
             let label = format!("{} {child}", t!("DLC"));
@@ -20709,7 +20787,8 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         Some(Err(e)) => {
             // A modal owns input: draw its covered result without registering an active retry.
             let retry = (browse_hits && f.app.state.online()).then(|| (icons::REFRESH, t!("Try again")));
-            if empty(bp, ui, f, y, icons::WARNING, t!("Search failed"), &i18n::tr_dyn(&e), retry) == Some(true)
+            let retry_id = store_retry_id(f, bp.page_focus_epoch, Some(&query));
+            if empty_with_id(bp, ui, f, y, icons::WARNING, t!("Search failed"), &i18n::tr_dyn(&e), retry, retry_id) == Some(true)
                 && bp.query.trim() == query && bp.submitted == query {
                 with_store(f.app, f.actions, |st, cx| st.retry_search(cx, &query));
             }
@@ -20721,8 +20800,11 @@ fn search(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let items = visible_search_rows(&items, |i| shown.get(&i.app_id).copied().flatten());
             // This includes a nonempty remote response with no visible titles.
             if items.is_empty() {
-                let label = if ids.iter().any(|id| shown.get(id).copied().flatten().is_none()) { t!("Loading…") }
-                    else if !ids.is_empty() { t!("No results match your preferences.") } else { t!("No games found") };
+                let label = match store_empty_cards(ids.iter().map(|id| shown.get(id).copied().flatten())) {
+                    Some(StoreEmptyCards::Filtered) => t!("No items match your filters."),
+                    Some(StoreEmptyCards::Empty) => t!("No games found"),
+                    _ => t!("Loading…"),
+                };
                 p.text(pos2(left, y), Align2::LEFT_TOP, label, w::font(22.0 * s), f.t.text_dim);
                 return y - top + 60.0 * s;
             }
