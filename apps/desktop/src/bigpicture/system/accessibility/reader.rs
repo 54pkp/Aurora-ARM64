@@ -11,8 +11,9 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 const MAX_LABEL_BYTES: usize = 512;
-// Coalesce when replacing pending/active speech; an idle first focus
-// is still ready immediately. Active speech is revoked at once.
+// Coalesce rapid replacements, including a short utterance that has
+// already drained. The first focus after a real boundary is still ready
+// immediately, and active speech is revoked at once.
 const FOCUS_SETTLE: Duration = Duration::from_millis(75);
 // A focus announcement is transient. A blocked probe, old child drain or
 // slow backend launch must not start speaking that same label much later.
@@ -73,6 +74,7 @@ struct Mailbox {
     language: i18n::Lang,
     generation: u64,
     scalar_settle_until: Option<Instant>,
+    recent_handoff: Option<Instant>,
     pending: Option<Utterance>,
     active: Option<u64>,
     active_unhanded: Option<OfferTiming>,
@@ -97,6 +99,7 @@ impl Default for Mailbox {
             language: i18n::Lang::English,
             generation: 0,
             scalar_settle_until: None,
+            recent_handoff: None,
             pending: None,
             active: None,
             active_unhanded: None,
@@ -126,6 +129,9 @@ impl Mailbox {
     // only when a pending or still-current active ticket actually exists.
     fn revoke_if_live(&mut self) -> bool {
         self.clipped_offer = None;
+        // A cover, lost owner or other true boundary must not carry even
+        // the old visit's quiet-window timing into a new public focus.
+        self.recent_handoff = None;
         if self.pending.is_none() && self.active != Some(self.generation) {
             return false;
         }
@@ -199,6 +205,7 @@ impl Mailbox {
             && self.settings.volume > 0 && settings.volume > 0
             && self.settings.language == settings.language && self.language == language;
         self.scalar_settle_until = scalar_only.then_some(now + FOCUS_SETTLE);
+        self.recent_handoff = None;
         self.retire();
         self.settings = settings;
         self.language = language;
@@ -299,7 +306,12 @@ impl Mailbox {
             }
             return SpeechAdmission::Unchanged;
         }
-        let replacing = self.pending.is_some() || self.active.is_some();
+        // A short phrase may have finished before the next retained pass,
+        // leaving both slots empty even though the user is still navigating.
+        // Keep only the time of an actual handoff, never the previous label.
+        let replacing = self.pending.is_some() || self.active.is_some()
+            || self.recent_handoff.is_some_and(|at|
+                now.saturating_duration_since(at) < FOCUS_SETTLE);
         let ready_at = if replacing { now + FOCUS_SETTLE } else { now };
         let ready_at = self.scalar_settle_until.map_or(ready_at, |settle| ready_at.max(settle));
         self.retire();
@@ -404,8 +416,14 @@ impl Mailbox {
     }
 
     fn mark_handoff(&mut self, generation: u64) {
-        if self.active == Some(generation) {
-            self.active_unhanded = None;
+        self.mark_handoff_at(generation, Instant::now());
+    }
+
+    fn mark_handoff_at(&mut self, generation: u64, now: Instant) {
+        if self.active == Some(generation) && self.current(generation)
+            && self.active_unhanded.take().is_some()
+        {
+            self.recent_handoff = Some(now);
         }
     }
 
@@ -1644,6 +1662,131 @@ mod tests {
         assert!(matches!(state.next_work(newest_ready, en), Work::Idle));
         assert_eq!(output.0, [("Public first".to_owned(), en), ("Public menu current".to_owned(), en)]);
     }
+
+    #[test]
+    fn m27e_reader_rapid_focus_after_short_output_drain_coalesces_until_quiet() {
+        let ctx = egui::Context::default();
+        let mut state = Mailbox::default();
+        let mut sink = FakeOutput::default();
+        let en = i18n::Lang::English;
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        state.configure_at(on(), en, at(0));
+        accept_probe(&mut state, at(0), en);
+
+        let one = (page, "volume", "Public volume");
+        retained_focus(&ctx, &mut state, at(0), Some(one));
+        let first = ready(&mut state, at(0), en);
+        assert!(sink.handoff(&state, &first, en));
+        state.mark_handoff_at(first.generation, at(0));
+        state.mark_handoff_at(first.generation, at(1)); // one actual handoff
+        assert_eq!(state.recent_handoff, Some(at(0)));
+        state.finish_drained(first.generation, en, Some(true), true);
+        assert!(state.active.is_none() && state.pending.is_none());
+
+        // A repaint does not renew the original timing or duplicate speech.
+        retained_focus(&ctx, &mut state, at(10), Some(one));
+        assert!(state.pending.is_none());
+        retained_focus(&ctx, &mut state, at(20), Some((page, "rate", "Public rate")));
+        assert!(matches!(state.next_work(at(20), en), Work::WaitUntil(until)
+            if until == at(20) + FOCUS_SETTLE));
+        retained_focus(&ctx, &mut state, at(40), Some((page, "pitch", "Public pitch")));
+        assert!(matches!(state.next_work(at(114), en), Work::WaitUntil(until) if until == at(115)));
+        let last = ready(&mut state, at(115), en);
+        assert!(sink.handoff(&state, &last, en));
+        assert_eq!(sink.0, [("Public volume".to_owned(), en), ("Public pitch".to_owned(), en)]);
+    }
+
+    #[test]
+    fn m27e_reader_clears_rapid_focus_window_on_cover_disable_and_language_change() {
+        let en = i18n::Lang::English;
+        let fr = i18n::Lang::French;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let new_owner = focus::Scope { owner: 4, login: 5, visit: 6, ..page };
+        for boundary in 0..3 {
+            let ctx = egui::Context::default();
+            let mut state = Mailbox::default();
+            let mut sink = FakeOutput::default();
+            state.configure_at(on(), en, at(0));
+            accept_probe(&mut state, at(0), en);
+            retained_focus(&ctx, &mut state, at(0), Some((page, "before", "Previous public row")));
+            let first = ready(&mut state, at(0), en);
+            state.mark_handoff_at(first.generation, at(0));
+            state.finish_drained(first.generation, en, Some(true), true);
+            retained_focus(&ctx, &mut state, at(10), Some((page, "pending", "Queued old row")));
+
+            // No private input is offered: e.g. owner switched, Settings
+            // closed or a password/keyboard layer acquired the surface.
+            retained_focus(&ctx, &mut state, at(15), None);
+            let lang = match boundary {
+                1 => {
+                    state.configure_at(ReaderSettings::default(), en, at(15));
+                    assert_eq!(state.admit("Synthetic off-state row", at(15), en), SpeechAdmission::Unchanged);
+                    state.configure_at(on(), en, at(16));
+                    accept_probe(&mut state, at(16), en);
+                    en
+                }
+                2 => {
+                    state.configure_at(on(), fr, at(15));
+                    accept_probe(&mut state, at(15), fr);
+                    fr
+                }
+                _ => en,
+            };
+            assert!(state.pending.is_none() && state.recent_handoff.is_none());
+            assert!(matches!(state.next_work(at(18), lang), Work::Idle));
+            state.finish_output(first.generation, lang, Some(false));
+            assert!(!state.failed);
+            state.admit("Current public action", at(20), lang);
+            let fresh = ready(&mut state, at(20), lang);
+            assert!(sink.handoff(&state, &fresh, lang));
+            assert_eq!(sink.0, [("Current public action".to_owned(), lang)]);
+            // The next owner's genuine retained row is independently eligible.
+            retained_focus(&ctx, &mut state, at(30), Some((new_owner, "same-name", "Public return")));
+            assert_eq!(state.pending.as_ref().map(|job| job.text.as_str()), Some("Public return"));
+        }
+    }
+
+    #[test]
+    fn m27e_reader_idle_boundary_and_elapsed_quiet_window_do_not_delay_fresh_focus() {
+        let en = i18n::Lang::English;
+        let start = Instant::now();
+        let page = focus::Scope { owner: 1, login: 2, visit: 3, layer: focus::Layer::Page };
+        let next = focus::Scope { owner: 9, login: 10, visit: 11, ..page };
+        for cover in [false, true] {
+            let ctx = egui::Context::default();
+            let mut state = Mailbox::default();
+            let mut sink = FakeOutput::default();
+            state.configure_at(on(), en, start);
+            accept_probe(&mut state, start, en);
+            retained_focus(&ctx, &mut state, start, Some((page, "old", "Public old row")));
+            let old = ready(&mut state, start, en);
+            assert!(sink.handoff(&state, &old, en));
+            state.mark_handoff_at(old.generation, start);
+            state.finish_drained(old.generation, en, Some(true), true);
+            assert!(state.active.is_none() && state.pending.is_none());
+
+            let at = if cover {
+                // The queue is empty, but a real owner loss must still clear the timing witness.
+                retained_focus(&ctx, &mut state, start + Duration::from_millis(5), None);
+                assert!(state.recent_handoff.is_none());
+                start + Duration::from_millis(10)
+            } else {
+                // At the exact quiet-window boundary, no needless delay.
+                start + FOCUS_SETTLE
+            };
+            state.mark_handoff_at(old.generation, at); // drained ticket cannot renew timing
+            let scope = if cover { next } else { page };
+            retained_focus(&ctx, &mut state, at, Some((scope, "fresh", "Public current row")));
+            let fresh = ready(&mut state, at, en);
+            assert!(sink.handoff(&state, &fresh, en));
+            assert_eq!(sink.0, [("Public old row".to_owned(), en), ("Public current row".to_owned(), en)]);
+        }
+    }
+
 
     #[test]
     fn w52_reader_cover_locale_and_disable_fence_handoff_and_backend_receipts() {
