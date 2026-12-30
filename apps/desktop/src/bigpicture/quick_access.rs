@@ -7731,9 +7731,10 @@ fn show_with_geometry(
                                     .and_then(|scope| painted_scope.and_then(|paint|
                                         hud_state::CoveredHudVisit::from_context(scope, paint, rows.ui.ctx())));
                                 let level = profile.current_qam_hud_level(witness.session());
-                                if hud_state::should_observe_after_collapsing(current, Some(witness), level)
+                                if let Some(level) = hud_state::preview_level(current, Some(witness), level)
                                     && !rows.ui.ctx().will_discard()
                                 {
+                                    hud_state::paint_preview(rows, level, ui_text_scale_pct);
                                     rows.note(t!("Close Quick Access to observe the HUD."));
                                 }
                             }
