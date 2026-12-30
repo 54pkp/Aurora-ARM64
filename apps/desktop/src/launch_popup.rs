@@ -4002,7 +4002,6 @@ fn scoped_launch_preparation_detail(
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        if scope.phase != LaunchPhase::Prepare { return None; }
         let (copy, _) = popup.copy_origin.as_ref()?;
         // Existing in-memory selected rows only. The exact accepted copy
         // and actor receipt carry path/turn identity; never probe the disk
@@ -4010,18 +4009,34 @@ fn scoped_launch_preparation_detail(
         let mut rows = installations.iter().filter(|row| copy.matches_row(row));
         let row = rows.next()?;
         if rows.next().is_some() { return None; }
-        install_preparation_detail(state.launch_preparation_for(scope.app_id, &row.install_dir)?.stage)
+        scoped_preparation_worker_detail(state, scope, &row.install_dir)
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     { let _ = installations; None }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-fn install_preparation_detail(stage: client::LaunchPreparationStage) -> Option<String> {
-    // Terminal/partial install receipts are not success or a continuing
-    // worker. The existing launch outcome/failure card remains authoritative.
-    matches!(stage, client::LaunchPreparationStage::InstallPreparing)
-        .then(|| t!("Running install script…").to_owned())
+fn scoped_preparation_worker_detail(
+    state: &client::State, scope: client::LaunchScope, dir: &std::path::Path,
+) -> Option<String> {
+    let current = state.pending_launch_cancel_scope(scope.app_id)?;
+    if !current.same_turn(&scope) { return None; }
+    let receipt = state.launch_preparation_for(scope.app_id, dir)?;
+    preparation_worker_caption(current.phase, receipt.stage).map(str::to_owned)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn preparation_worker_caption(
+    phase: client::LaunchPhase, stage: client::LaunchPreparationStage,
+) -> Option<&'static str> {
+    // A terminal receipt is not a successful launch or proof of cleanup.
+    // The launch outcome/failure card remains authoritative.
+    Some(match (phase, stage) {
+        (client::LaunchPhase::Prepare, client::LaunchPreparationStage::InstallPreparing) =>
+            t!("Running install script…"),
+        (_, client::LaunchPreparationStage::RuntimePreparing) => t!("Preparing Proton runtime…"),
+        _ => return None,
+    })
 }
 
 // Project the shared submission only into the exact bound popup, never a
@@ -5788,12 +5803,19 @@ mod tests {
 
     #[test]
     fn w47_install_preparation_is_only_live_worker_not_completion_or_failure() {
+        use client::LaunchPhase::*;
         use client::LaunchPreparationStage::*;
-        assert_eq!(install_preparation_detail(InstallPreparing).as_deref(),
+        assert_eq!(preparation_worker_caption(Prepare, InstallPreparing),
             Some(t!("Running install script…")));
-        for stage in [InstallFailed, InstallCompleted, InstallPartial { completed: 1 },
-            InstallExecutedUnconfirmed { completed: 1 }, ShaderCompiled] {
-            assert!(install_preparation_detail(stage).is_none());
+        assert!(preparation_worker_caption(Cloud, InstallPreparing).is_none());
+        for phase in [Prepare, Cloud, Spawn] {
+            assert_eq!(preparation_worker_caption(phase, RuntimePreparing),
+                Some(t!("Preparing Proton runtime…")));
+            for stage in [RuntimePreparationEnded, InstallFailed, InstallCompleted,
+                InstallPartial { completed: 1 }, InstallExecutedUnconfirmed { completed: 1 },
+                ShaderCompiled] {
+                assert!(preparation_worker_caption(phase, stage).is_none());
+            }
         }
     }
 
