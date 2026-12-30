@@ -599,6 +599,8 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     }else if let Some(readback)=readback{
         edit_rows(&mut rows,turn,readback);
     }
+    rows.push(Row::Info{label:t!("Text filtering only").into(),
+        value:t!("Does not block or unblock anyone.").into()});
     rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
         if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
     })));

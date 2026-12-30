@@ -85,9 +85,61 @@ pub(crate) fn may_invite(me: u64, owner: u64, friend: u64, relation: Option<mode
     owner != 0 && owner == me && friend != 0 && friend != owner && relation == Some(model::Relationship::Friend)
 }
 
+/// Relationship restrictions for peer-facing UI, separate from content filtering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerRestriction {
+    WrongSession,
+    Offline,
+    UnknownRelationship,
+    Blocked,
+    Ignored,
+}
+
+impl PeerRestriction {
+    /// A short, public-safe reason. Never include an ID or the roster.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WrongSession => i18n::t!("Current account unavailable"),
+            Self::Offline => i18n::t!("Unavailable offline"),
+            Self::UnknownRelationship => i18n::t!("Relationship not verified"),
+            Self::Blocked => i18n::t!("Blocked by you"),
+            Self::Ignored => i18n::t!("Ignored by you"),
+        }
+    }
+}
+
+/// Require the current authenticated Friends observation before consulting
+/// its rows. Raw Friends can outlive a disconnect or precede typed readback.
+/// A successful relationship lookup does not grant any action's permissions.
+pub fn current_peer_relationship(
+    state: &crate::State,
+    owner: model::SteamId,
+    peer: model::SteamId,
+) -> Result<model::Relationship, PeerRestriction> {
+    use model::Relationship;
+    if crate::family::viewer(state) != Some(owner) || peer == 0 || peer == owner {
+        return Err(PeerRestriction::WrongSession);
+    }
+    if !state.online() {
+        return Err(PeerRestriction::Offline);
+    }
+    if !state.friend_request_roster_ready() {
+        return Err(PeerRestriction::UnknownRelationship);
+    }
+    match state.friends.get(&peer).copied() {
+        Some(Relationship::Blocked) => Err(PeerRestriction::Blocked),
+        Some(Relationship::Ignored) => Err(PeerRestriction::Ignored),
+        Some(Relationship::Other(_)) | None => Err(PeerRestriction::UnknownRelationship),
+        Some(relation) => Ok(relation),
+    }
+}
+
 /// Local admission only. Queued is not a transport or delivery acknowledgment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PeerReceipt { Queued, WrongSession, NotFriend, PeerUnavailable, Unsupported, QueueClosed }
+pub enum PeerReceipt {
+    Queued, WrongSession, RelationshipRestricted(PeerRestriction), NotFriend,
+    PeerUnavailable, Unsupported, QueueClosed,
+}
 
 impl Client {
     /// Submit a direct message or invite only against a verified UI snapshot.
@@ -99,10 +151,12 @@ impl Client {
             Command::InviteToChatGroup { owner: sender, friend, group_id, .. } if *sender == owner && *group_id != 0 => *friend,
             _ => return PeerReceipt::Unsupported,
         };
-        if !state.online() || crate::family::viewer(state) != Some(owner) {
-            return PeerReceipt::WrongSession;
-        }
-        if !may_invite(state.steam_id, owner, peer, state.friends.get(&peer).copied()) {
+        let relationship = match current_peer_relationship(state, owner, peer) {
+            Ok(relationship) => relationship,
+            Err(PeerRestriction::WrongSession | PeerRestriction::Offline) => return PeerReceipt::WrongSession,
+            Err(reason) => return PeerReceipt::RelationshipRestricted(reason),
+        };
+        if !may_invite(state.steam_id, owner, peer, Some(relationship)) {
             return PeerReceipt::NotFriend;
         }
         if !state.personas.get(&peer).is_some_and(|p| p.steam_id == peer &&
@@ -293,12 +347,19 @@ mod tests {
         let client = Client::from_sender(tx);
         let mut state = crate::state::State::default();
         state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
-        for (relation, presence, receipt) in [
-            (Relationship::Blocked, PersonaState::Online, PeerReceipt::NotFriend),
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&Event::Link(crate::Link::Online));
+        for (revision, (relation, presence, receipt)) in [
+            (Relationship::Blocked, PersonaState::Online,
+                PeerReceipt::RelationshipRestricted(PeerRestriction::Blocked)),
+            (Relationship::Ignored, PersonaState::Online,
+                PeerReceipt::RelationshipRestricted(PeerRestriction::Ignored)),
             (Relationship::Friend, PersonaState::Invisible, PeerReceipt::PeerUnavailable),
             (Relationship::Friend, PersonaState::Offline, PeerReceipt::PeerUnavailable),
-        ] {
-            state.friends.insert(8, relation);
+        ].into_iter().enumerate() {
+            state.apply(&Event::Friends(vec![(8, relation)]));
+            let roster = session::fixture_library_friend_roster(7, 11, revision as u64 + 1, &state.friends);
+            state.apply(&Event::FriendRequestRoster(roster));
             state.personas.insert(8, Persona { steam_id: 8, state: presence, ..Default::default() });
             for command in [Command::SendMessage { to: 8, text: String::new() },
                 Command::InviteToLobby { owner: 7, friend: 8, app_id: 1, lobby: 2 }] {
@@ -306,6 +367,45 @@ mod tests {
                 assert!(rx.try_recv().is_err());
             }
         }
+    }
+
+    #[test]
+    fn m26l_peer_relationship_retires_on_offline_switch_and_raw_refresh() {
+        use model::Relationship;
+        use PeerRestriction::*;
+        let mut state = crate::State::default();
+        let publish = |state: &mut crate::State, owner, epoch, revision, relation| {
+            state.apply(&Event::Friends(vec![(8, relation)]));
+            assert_eq!(current_peer_relationship(state, owner, 8), Err(UnknownRelationship));
+            let roster = session::fixture_library_friend_roster(owner, epoch, revision, &state.friends);
+            state.apply(&Event::FriendRequestRoster(roster.clone()));
+            roster
+        };
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture-one".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 11 });
+        state.apply(&Event::Link(crate::Link::Online));
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(UnknownRelationship));
+
+        let blocked = publish(&mut state, 7, 11, 1, Relationship::Blocked);
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(Blocked));
+        publish(&mut state, 7, 11, 2, Relationship::Ignored);
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(Ignored));
+        publish(&mut state, 7, 11, 3, Relationship::Friend);
+        assert_eq!(current_peer_relationship(&state, 7, 8), Ok(Relationship::Friend));
+        assert_eq!(current_peer_relationship(&state, 7, 9), Err(UnknownRelationship));
+        publish(&mut state, 7, 11, 4, Relationship::Other(99));
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(UnknownRelationship));
+
+        state.apply(&Event::Link(crate::Link::Offline));
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(Offline));
+        state.apply(&Event::LoggedIn { steam_id: 9, account: "fixture-two".into() });
+        state.apply(&Event::LaunchEpoch { owner: 9, epoch: 12 });
+        state.apply(&Event::Link(crate::Link::Online));
+        state.apply(&Event::FriendRequestRoster(blocked));
+        assert_eq!(current_peer_relationship(&state, 7, 8), Err(WrongSession));
+        assert_eq!(current_peer_relationship(&state, 9, 8), Err(UnknownRelationship));
+        publish(&mut state, 9, 12, 1, Relationship::Friend);
+        assert_eq!(current_peer_relationship(&state, 9, 8), Ok(Relationship::Friend));
     }
 
     #[test]

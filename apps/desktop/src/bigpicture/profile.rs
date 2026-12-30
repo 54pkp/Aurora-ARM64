@@ -9,7 +9,7 @@ use super::steam_skin::{SpPalette, SpTypography};
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, ChatTarget, Frame, Page, Tab};
 use crate::builtin::profile::{
-    card_set_of, edit::community_badge_id, profile_can_open_chat, profile_persona, project_profile_presence, themes,
+    card_set_of, edit::community_badge_id, profile_persona, project_profile_presence, themes,
 };
 use crate::builtin::profile::edit::{SaveBatch, cancel_general, refresh_draft, restrict_children};
 use client::{Command, Event};
@@ -1536,7 +1536,8 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
     // ---- Action buttons row ----
     let mut bx = left;
     let mut row_bottom = y;
-    let can_message = profile_can_open_chat(&f.app.state, id);
+    let relationship = client::chat_delivery::current_peer_relationship(&f.app.state, f.app.state.steam_id, id);
+    let can_message = relationship.is_ok();
     let first_id = if mine {
         Id::unique(("bp-prof-edit", id))
     } else if can_message {
@@ -1593,6 +1594,12 @@ pub(super) fn profile_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top:
         f.actions.push(Action::Toast(t!("SteamID copied").into()));
     }
     y = row_bottom.max(r.bottom()) + 24.0 * s;
+    if !mine && let Err(reason) = relationship {
+        paint::line(ui.painter(), pos2(left, y - 12.0 * s), Align2::LEFT_TOP,
+            &t!("Messaging unavailable: {reason}", reason = reason.label()),
+            w::font(16.0 * s), skin_t.as_ref().unwrap_or(&f.t).text_dim, width);
+        y += 24.0 * s;
+    }
 
     // ---- Currently in game banner ----
     if persona.in_game() {
@@ -4961,7 +4968,7 @@ mod tests {
         assert!(matches!(resolve_profile_games(&state, &local, friend, false),
             ProfileGamesData::Loaded(games) if games.len() == 1));
         state.friends.insert(friend, Relationship::Blocked);
-        assert!(!profile_can_open_chat(&state, friend));
+        assert!(client::chat_delivery::current_peer_relationship(&state, state.steam_id, friend).is_err());
         assert!(matches!(resolve_profile_games(&state, &local, friend, false),
             ProfileGamesData::Error(reason) if reason == "private"));
         state.friends.insert(friend, Relationship::Friend);

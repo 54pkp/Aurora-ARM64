@@ -250,6 +250,14 @@ pub(crate) enum ChatTarget {
     Group(GroupChatId, ChatRoomId),
 }
 
+fn chat_peer_send_allowed(state: &client::State, target: ChatTarget) -> bool {
+    match target {
+        ChatTarget::Friend(peer) =>
+            client::chat_delivery::current_peer_relationship(state, state.steam_id, peer).is_ok(),
+        ChatTarget::Group(..) => true,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MarketTab {
     BuyOrders,
@@ -12257,10 +12265,12 @@ impl BigPicture {
                     Press::Move(d) => dir = Some(d),
                     // Typing on a real keyboard with OSK closed: Enter submits cleanly.
                     Press::A if typing && from_keys && chat && field_focused && !self.drafts.text.trim().is_empty() => {
-                        if let Page::Chat(target) = page {
+                        if let Page::Chat(target) = page
+                            && chat_peer_send_allowed(&f.app.state, target)
+                        {
                             self.drafts.request(target);
+                            nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                         }
-                        nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
                     }
                     Press::A if typing && from_keys && lib_typing => {
                         self.library_search_open = false;
@@ -13610,6 +13620,9 @@ impl BigPicture {
                 );
             }
             let nickname_keyboard=!self.activate_product.is_open() && self.friend_nickname.as_ref().is_some_and(|e|e.keyboard(self));
+            let chat_submit_unavailable = !self.activate_product.is_open()
+                && overlay_page.chat_target().is_some_and(|target|
+                    !chat_peer_send_allowed(&f.app.state, target));
             let go_label = if self.activate_product.is_open() {
                 t!("Done")
             } else if self.launcher_achievement_edit.is_some() {
@@ -13619,6 +13632,7 @@ impl BigPicture {
             } else {
                 match self.page() {
                     Page::Search | Page::ProfileGames(_) => t!("Search"),
+                    Page::Chat(_) if chat_submit_unavailable => t!("Unavailable"),
                     Page::Chat(_) => t!("Send"),
                     Page::GameManage(_) => t!("Save"),
                     Page::Game(_) => t!("Send"),
@@ -13760,6 +13774,9 @@ impl BigPicture {
                     || self.page()!=page || self.page_focus_epoch!=input_page_epoch
                     || !handoff::focused(&ctx) || ctx.will_discard() || ctx.current_pass_index()!=0
                     || !launch_draft_overlay_action_allowed(action,true,self.osk.physical_draft_frame(&ctx))) {continue;}
+                if chat_submit_unavailable && action == osk::OverlayAction::Submit {
+                    continue;
+                }
                 self.osk.queue_function_key(action);
                 if let Some(outcome) = apply_field_overlay_action(self, &page, action, &ctx, f.app.state.steam_id, &f.app.client, visible_h) {
                     if outcome.request_paste {
@@ -13890,7 +13907,10 @@ impl BigPicture {
         }
         // Resolve all input paths after navigation, including OSK actions from this frame.
         if let Some(target) = self.stack.last().and_then(Page::chat_target) {
-            let unblocked = !f.app.demo && page.chat_target() == Some(target)
+            // A Send activation can come from the footer or OSK without
+            // touching the composer button. Revalidate at local admission.
+            let unblocked = !f.app.demo && chat_peer_send_allowed(&f.app.state, target)
+                && page.chat_target() == Some(target)
                 && !was_composing && self.chat_visible(target, &ctx)
                 && f.app.state.phase == client::state::Phase::LoggedIn
                 && !ime_changed && !Self::chat_back_frame(&ctx);
