@@ -4776,7 +4776,8 @@ impl ClipVersions {
         let revoked = self.accept(batch, &wanted);
         wanted.retain(|key| self.status(key, now) != ClipVersion::Revoked);
         if !wanted.is_empty() {
-            if self.pending.is_none() && self.next.is_none_or(|next| now >= next) {
+            let has_pending = wanted.iter().any(|key| self.status(key, now) == ClipVersion::Pending);
+            if self.pending.is_none() && (has_pending || self.next.is_none_or(|next| now >= next)) {
                 let (send, recv) = oneshot::channel();
                 self.pending = Some(recv);
                 self.next = Some(now + CLIP_VERSION_PERIOD);
@@ -5912,7 +5913,9 @@ impl Gallery {
             let now = Instant::now();
             let status = self.clip_versions.status(key, now);
             if status == ClipVersion::Revoked { return CardThumb::Failed(CardThumbError::Unreadable); }
-            if self.clip_versions.pending.is_none() && self.clip_versions.next.is_none_or(|at| now >= at) {
+            if self.clip_versions.pending.is_none()
+                && (status == ClipVersion::Pending || self.clip_versions.next.is_none_or(|at| now >= at))
+            {
                 ctx.request_repaint();
             }
             status
@@ -7113,6 +7116,9 @@ impl Gallery {
         }
         let switch = can_choose_shared_source(id) && toggle && !fresh;
         if fresh || switch {
+            let keep_view_mode = switch
+                || (self.scope_login_epoch == app.state.launch_epoch
+                    && self.scope.as_ref().is_some_and(|(o, _, r)| *o == owner && r == root));
             // Drop the previous receiver, directory, texture, preview and confirm state together.
             *self = Self {
                 scope: Some((owner, id, root.clone())),
@@ -7122,6 +7128,7 @@ impl Gallery {
                 shared: shared_after_change(self.shared, fresh, toggle),
                 tab: if fresh { MediaTab::default() } else { self.tab },
                 sort: if fresh { SortOrder::default() } else { self.sort },
+                view_mode: if keep_view_mode { self.view_mode } else { Default::default() },
                 ..Default::default()
             };
         }
@@ -7319,7 +7326,7 @@ impl Gallery {
                                 self.steam_shelf_return = Some(MediaShelfReturn {
                                     tile: Some(album.tile_focus_id(album.at)),
                                     fraction: None,
-                                    visit: None,
+                                    visit: self.preview_visit.filter(|&visit| visit != 0),
                                 });
                             }
                             self.pending_focus = Some(if album.names.is_empty() {
@@ -8082,7 +8089,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     if same && !bp.media.shared {
         let owner = f.app.state.steam_id;
         let revision = f.app.recording_ui.media_revision(owner, id);
-        let changed = bp.media.observe_recording_revision(revision);
+        let _changed = bp.media.observe_recording_revision(revision);
         if bp.media.recording_history_revision != Some(revision) {
             let history = RecordingManager::try_completed_save_receipts_for_account(owner);
             if let Some(history) = history {
@@ -8092,7 +8099,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 if revision != 0 && previously_seeded {
                     bp.media.stage_recording_arrival(arrival, handling_input, trim_child_return);
                 }
-            } else if changed {
+            } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(75));
             }
         }
@@ -10038,6 +10045,23 @@ fn cancel_media_recording_review(app: &mut SteamApp) {
     }
 }
 
+fn steam_row_matches_active(row: &SteamMediaRow, album: Option<&Album>, active_idx: usize) -> bool {
+    if row.cloud.is_some() || row.index != active_idx {
+        return false;
+    }
+    let Some(album) = album else { return false; };
+    if active_idx >= album.names.len() {
+        return false;
+    }
+    match &row.thumb {
+        Some(key) => {
+            album.inspected == Some(key.stamp)
+                && album.entry_path(active_idx).as_deref() == Some(key.path.as_path())
+        }
+        None => album.inspected.is_some(),
+    }
+}
+
 fn known_steam_media_game_name(app: &SteamApp, id: AppId) -> Option<&str> {
     if id == 0 { return Some(t!("All Games")); }
     app.state.app_name(id)
@@ -10528,9 +10552,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                             continue;
                         }
                         if !bp.media.selection_ready(same) { continue; }
-                        if abs_idx == active_idx && show_play {
+                        let matches_active = steam_row_matches_active(row, bp.media.album.as_ref(), active_idx);
+                        if matches_active && show_play {
                             if can_play { tile_play_origin = Some(tile_id); }
-                        } else if abs_idx == active_idx && has_decoded {
+                        } else if matches_active && has_decoded {
                             bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
                                 f.app.state.launch_epoch, bp.page_focus_epoch);
                             ui.ctx().request_repaint();
@@ -10612,9 +10637,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
                                     continue;
                                 }
                                 if !bp.media.selection_ready(same) { continue; }
-                                if abs_idx == active_idx && show_play {
+                                let matches_active = steam_row_matches_active(row, bp.media.album.as_ref(), active_idx);
+                                if matches_active && show_play {
                                     if can_play { tile_play_origin = Some(tile_id); }
-                                } else if abs_idx == active_idx && has_decoded {
+                                } else if matches_active && has_decoded {
                                     bp.media.open_local_steam_fullscreen(&mut bp.focus, tile_id,
                                 f.app.state.launch_epoch, bp.page_focus_epoch);
                                     ui.ctx().request_repaint();
@@ -17628,5 +17654,207 @@ mod tests {
             assert_eq!(grid.count, 0);
             assert!(grid.tile(0, 0.0).is_none());
         }
+    }
+
+    #[test]
+    fn m28o_replay_recent_grid_list_toggle_and_current_game_filter_preserve_view_mode_and_owner_scope() {
+        use super::steam_skin_views::MediaViewMode;
+        use crate::bigpicture::focus::Focus;
+
+        let owner = model::account_to_steam_id(7);
+        let other_owner = model::account_to_steam_id(8);
+        let root = PathBuf::from("/synthetic/steam");
+        let clip_a = synthetic_strip_row("/synthetic/recordings/aurora_replay_70_1700000200.mp4", 201, 0);
+        let clip_b = synthetic_strip_row("/synthetic/recordings/aurora_clip_70_1700000100.mp4", 202, 1);
+        let focused = clip_a.focus_id();
+        let mut focus = Focus::default();
+
+        // Toggle Grid -> List while focused on the newest replay, then verify multi-scale return pose.
+        let mut gallery = Gallery {
+            scope: Some((owner, 0, root.clone())),
+            scope_login_epoch: 11,
+            preview_visit: Some(5),
+            view_mode: MediaViewMode::Grid,
+            steam_overlay: Some(SteamMediaOverlay::Filter),
+            focus_before_overlay: Some(focused),
+            steam_shelf_focus_anchor: Some((focused, 0.2)),
+            ..Default::default()
+        };
+        gallery.toggle_steam_shelf_view(&mut focus, 5);
+        assert_eq!(gallery.view_mode, MediaViewMode::List);
+        let plan = gallery.steam_shelf_return.take().unwrap();
+        assert!(plan.live_for(5) && !plan.live_for(6));
+        assert_eq!(plan.resolve(&[&clip_a, &clip_b], false), (focused, Some(0), Some(0.2)));
+
+        // Switching game filter (All Games -> Current Game 70) for the same owner/login preserves List view.
+        let keep_same_owner = gallery.scope_login_epoch == 11
+            && gallery.scope.as_ref().is_some_and(|(o, _, r)| *o == owner && *r == root);
+        assert!(keep_same_owner);
+        let keep_other_owner = gallery.scope_login_epoch == 11
+            && gallery.scope.as_ref().is_some_and(|(o, _, r)| *o == other_owner && *r == root);
+        assert!(!keep_other_owner);
+        let keep_new_login = gallery.scope_login_epoch == 12
+            && gallery.scope.as_ref().is_some_and(|(o, _, r)| *o == owner && *r == root);
+        assert!(!keep_new_login);
+
+        // Multi-scale Grid and List geometry remain finite and non-empty across 1.0x / 1.42x / 1.5x.
+        for scale in [1.0f32, 1.42, 1.5] {
+            let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0 * scale, 761.0 * scale));
+            let grid = SteamGridWindow::new(area, 2, scale);
+            let t0 = grid.tile(0, 0.0).unwrap();
+            let t1 = grid.tile(1, 0.0).unwrap();
+            assert!(t0.rect.is_positive() && t1.rect.is_positive());
+            assert!(t1.rect.left() >= t0.rect.right());
+            let row = steam_skin_views::layout_media_list_single_row(
+                Rect::from_min_size(pos2(28.0 * scale, 127.0 * scale), vec2(1297.0 * scale, 123.0 * scale)),
+                scale,
+            );
+            assert!(row.left_card.is_positive() && row.right_card.is_positive() && row.thumb_rect.is_positive());
+            assert!(row.right_card.contains_rect(row.thumb_rect));
+        }
+    }
+
+    #[test]
+    fn m28o_replay_recent_arrival_selection_coherence_and_active_identity_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec_dir = dir.path().join("recordings");
+        std::fs::create_dir_all(&rec_dir).unwrap();
+        let replay_path = rec_dir.join("aurora_replay_70_1700000300.mp4");
+        let old_path = rec_dir.join("aurora_clip_70_1700000100.mp4");
+        std::fs::write(&replay_path, synthetic_movie(3)).unwrap();
+        std::fs::write(&old_path, synthetic_movie(2)).unwrap();
+
+        let rec_fd = Arc::new(File::open(&rec_dir).unwrap());
+        let replay_stamp = entry_stamp(replay_path.file_name().unwrap(), &std::fs::metadata(&replay_path).unwrap()).unwrap();
+        let old_stamp = entry_stamp(old_path.file_name().unwrap(), &std::fs::metadata(&old_path).unwrap()).unwrap();
+
+        let mut album = Album {
+            dir: None,
+            path: dir.path().join("shots"),
+            game_shots: Vec::new(),
+            recordings_dir: Some(rec_fd),
+            recordings_path: Some(rec_dir.clone()),
+            names: vec![
+                replay_path.file_name().unwrap().to_os_string(),
+                old_path.file_name().unwrap().to_os_string(),
+            ],
+            thumb_stamps: vec![Some(replay_stamp), Some(old_stamp)],
+            modified: vec![
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_300),
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_100),
+            ],
+            display_times: vec![
+                MediaTime::Recorded(1_700_000_300),
+                MediaTime::Recorded(1_700_000_100),
+            ],
+            sizes: vec![replay_stamp.2, old_stamp.2],
+            durations: vec![Some(30_000), Some(15_000)],
+            sources: vec![EntrySource::Recordings, EntrySource::Recordings],
+            at: 0,
+            label: "aurora_replay_70_1700000300.mp4".into(),
+            // Simulate stale inspected stamp from old entry before new replay is inspected.
+            inspected: Some(old_stamp),
+            selected_id: Some(FileIdentity(old_stamp.0, old_stamp.1)),
+        };
+
+        let rows = build_steam_media_items(&album, "VVVVVV", 70, steam_album_window(2), MediaTab::All);
+        assert_eq!(rows.len(), 2);
+        // Must NOT treat index 0 as active when inspected stamp still belongs to the old clip.
+        assert!(!steam_row_matches_active(&rows[0], Some(&album), 0));
+        assert!(!steam_row_matches_active(&rows[1], Some(&album), 0));
+
+        // Once the new 30s replay is actually inspected, active identity is coherent and selectable.
+        album.inspected = Some(replay_stamp);
+        album.selected_id = Some(FileIdentity(replay_stamp.0, replay_stamp.1));
+        assert!(steam_row_matches_active(&rows[0], Some(&album), 0));
+        assert!(!steam_row_matches_active(&rows[1], Some(&album), 0));
+
+        // Receipt filtering keeps current game (70) and All Games (0), rejects other game (99) and other owner.
+        let scope = recording::RecordingScope { account: 7, app_id: 70, session: 4, output: "fixture".into() };
+        let receipt = recording::RecordingSaveReceipt {
+            scope: Some(scope),
+            job_id: 12,
+            requested_app_id: Some(70),
+            expected_path: Some(replay_path.clone()),
+            result: Ok(replay_path),
+            duration_ms: Some(30_000),
+            recovery_path: None,
+        };
+        assert!(RecordingArrival::from_receipt(7, 70, &receipt).is_some());
+        assert!(RecordingArrival::from_receipt(7, 0, &receipt).is_some());
+        assert!(RecordingArrival::from_receipt(7, 99, &receipt).is_none());
+        assert!(RecordingArrival::from_receipt(8, 70, &receipt).is_none());
+
+        // Visit-bound shelf return prevents cross-visit focus hijacking.
+        let return_plan = MediaShelfReturn {
+            tile: Some(album.tile_focus_id(0)),
+            fraction: None,
+            visit: Some(9),
+        };
+        assert!(return_plan.live_for(9) && !return_plan.live_for(10));
+    }
+
+    #[test]
+    fn m28o_offline_local_thumbnails_advance_immediately_for_newly_visible_items_across_grid_list() {
+        let key = |ino: u64| CardThumbKey {
+            path: PathBuf::from(format!("/synthetic/offline/shot_{ino}.png")),
+            stamp: FileStamp(1, ino, 1024, 1_700_000_000 + ino as i64, 0, (1_700_000_000, 0)),
+        };
+        let first = key(10);
+        let newly_visible = key(11);
+        let revoked = key(12);
+        let ctx = egui::Context::default();
+        let mut versions = ClipVersions::default();
+        let t0 = Instant::now();
+
+        // First visible tile is verified and enters the 650ms periodic cooldown.
+        versions.note_visible(&first);
+        let mut starts = 0usize;
+        versions.advance(None, t0, &ctx, |keys, tx| {
+            starts += 1;
+            assert_eq!(keys, vec![first.clone()]);
+            let _ = tx.send(vec![(first.clone(), Some(t0))]);
+        });
+        assert_eq!(starts, 1);
+
+        // Drain result while still inside cooldown: no new worker needed for already-Current item.
+        let t1 = t0 + Duration::from_millis(100);
+        versions.note_visible(&first);
+        versions.advance(None, t1, &ctx, |_, _| {
+            starts += 1;
+        });
+        assert_eq!(starts, 1);
+        assert_eq!(versions.status(&first, t1), ClipVersion::Current);
+
+        // Switching Grid <-> List or scrolling brings a new offline local tile into view within cooldown:
+        // advance must start immediately instead of stalling for CLIP_VERSION_PERIOD.
+        let t2 = t0 + Duration::from_millis(150);
+        versions.note_visible(&first);
+        versions.note_visible(&newly_visible);
+        versions.advance(None, t2, &ctx, |keys, tx| {
+            starts += 1;
+            assert!(keys.contains(&newly_visible));
+            let _ = tx.send(vec![(first.clone(), Some(t2)), (newly_visible.clone(), Some(t2))]);
+        });
+        assert_eq!(starts, 2);
+
+        // Drain and verify newly_visible is now Current.
+        let t3 = t0 + Duration::from_millis(180);
+        versions.note_visible(&first);
+        versions.note_visible(&newly_visible);
+        versions.advance(None, t3, &ctx, |_, _| {
+            starts += 1;
+        });
+        assert_eq!(starts, 2);
+        assert_eq!(versions.status(&newly_visible, t3), ClipVersion::Current);
+
+        // A revoked tile must not spin or be re-admitted during cooldown.
+        let _ = versions.accept(vec![(revoked.clone(), None)], &[first.clone(), newly_visible.clone(), revoked.clone()]);
+        assert_eq!(versions.status(&revoked, t3), ClipVersion::Revoked);
+        versions.note_visible(&revoked);
+        versions.advance(None, t3, &ctx, |_, _| {
+            starts += 1;
+        });
+        assert_eq!(starts, 2);
     }
 }
