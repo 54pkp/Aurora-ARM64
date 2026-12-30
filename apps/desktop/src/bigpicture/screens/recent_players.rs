@@ -166,7 +166,8 @@ fn load_scope_key(bp: &BigPicture, ctx: &egui::Context) -> Id {
 
 pub(super) fn retire_return_elsewhere(bp: &BigPicture, ctx: &egui::Context) {
     if bp.tab != Tab::Friends {
-        ctx.data_mut(|d| d.remove::<ReturnOrigin>(return_key(bp, ctx)));
+        let key = return_key(bp, ctx);
+        ctx.data_mut(|d| d.remove::<ReturnOrigin>(key));
     }
 }
 
@@ -625,6 +626,64 @@ pub(super) fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_recent_players_retire_return_on_tab_exit() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let owner = Some(76561198000000001);
+        let steam_id = 76561198000000101;
+
+        bp.switch_tab(Tab::Friends, 0.1, true);
+        bp.focus.current = Some(row_id(steam_id));
+        open_profile(&mut bp, &ctx, 1.0, owner, 3, steam_id, vec![steam_id]);
+        assert_eq!(bp.page(), Page::Profile(steam_id));
+        bp.back(2.0);
+        assert_eq!(bp.page(), Page::Tab(Tab::Friends));
+
+        let key = return_key(&bp, &ctx);
+        let other_surface_key = Id::unique((
+            "bp-recent-players-return",
+            !bp.in_game(),
+            ctx.viewport_id(),
+        ));
+        let saved = ctx.data_mut(|d| d.get_temp::<ReturnOrigin>(key)).unwrap();
+        ctx.data_mut(|d| d.insert_temp(other_surface_key, saved));
+
+        for (tab, now, retained) in [
+            (Tab::Friends, 2.1, true),
+            (Tab::Library, 3.0, false),
+            (Tab::Friends, 4.0, false),
+        ] {
+            if bp.tab != tab {
+                bp.switch_tab(tab, now, true);
+            }
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    ..Default::default()
+                },
+                |ui| {
+                    retire_return_elsewhere(&bp, ui.ctx());
+                    assert_eq!(
+                        ui.data_mut(|d| d.get_temp::<ReturnOrigin>(key))
+                            .map(|origin| origin.steam_id),
+                        retained.then_some(steam_id),
+                    );
+                    assert!(
+                        ui.data_mut(|d| d.get_temp::<ReturnOrigin>(other_surface_key))
+                            .is_some(),
+                    );
+                    if tab == Tab::Friends && !retained {
+                        assert!(!restore_return(&mut bp, ui, owner, 3, &[steam_id]));
+                    }
+                },
+            );
+            textures.finish(&mut out);
+        }
+    }
 
     #[test]
     fn w53_recent_players_native_entry_profile_b_round_trip() {
