@@ -1773,6 +1773,8 @@ enum StageBackend {
     Isolated(Option<Arc<tests::D0411Fixture>>),
     #[cfg(test)]
     LoaderLoopback(Arc<tests::LiveLoaderFixture>),
+    #[cfg(test)]
+    PreviewOnly(PathBuf),
 }
 
 impl StageBackend {
@@ -1780,7 +1782,7 @@ impl StageBackend {
         match self {
             Self::Live => true,
             #[cfg(test)]
-            Self::Isolated(_) => false,
+            Self::Isolated(_) | Self::PreviewOnly(_) => false,
             #[cfg(test)]
             Self::LoaderLoopback(_) => true,
         }
@@ -1792,7 +1794,7 @@ impl StageBackend {
             #[cfg(test)]
             Self::Isolated(fixture) => fixture.is_some(),
             #[cfg(test)]
-            Self::LoaderLoopback(_) => true,
+            Self::LoaderLoopback(_) | Self::PreviewOnly(_) => true,
         }
     }
 
@@ -1806,6 +1808,8 @@ impl StageBackend {
             }
             #[cfg(test)]
             Self::LoaderLoopback(fixture) => fixture.accepts_zip(_zip).then(|| fixture.lifecycle()),
+            #[cfg(test)]
+            Self::PreviewOnly(homebrew) => Some(staging::PluginLifecycle::for_homebrew(homebrew)),
         }
     }
 
@@ -1816,6 +1820,8 @@ impl StageBackend {
             Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
             #[cfg(test)]
             Self::LoaderLoopback(fixture) => Some(fixture.lifecycle()),
+            #[cfg(test)]
+            Self::PreviewOnly(homebrew) => Some(staging::PluginLifecycle::for_homebrew(homebrew)),
         }
     }
 
@@ -1834,7 +1840,7 @@ impl StageBackend {
             #[cfg(test)]
             Self::LoaderLoopback(fixture) => fixture.loader_install(artifact, view_active).await,
             #[cfg(test)]
-            Self::Isolated(_) => Err(manage::LoaderDispatchError {
+            Self::Isolated(_) | Self::PreviewOnly(_) => Err(manage::LoaderDispatchError {
                 failure: Failure::Session,
                 dispatched: false,
                 loader_error_name: None,
@@ -1860,7 +1866,7 @@ impl StageBackend {
                     .await
             }
             #[cfg(test)]
-            Self::Isolated(_) => Err(manage::LoaderDispatchError {
+            Self::Isolated(_) | Self::PreviewOnly(_) => Err(manage::LoaderDispatchError {
                 failure: Failure::Session,
                 dispatched: false,
                 loader_error_name: None,
@@ -1878,7 +1884,7 @@ impl StageBackend {
             #[cfg(test)]
             Self::LoaderLoopback(fixture) => fixture.finalize_loader_tx(prepared, owner),
             #[cfg(test)]
-            Self::Isolated(_) => Err(staging::StageError::PreconditionChanged),
+            Self::Isolated(_) | Self::PreviewOnly(_) => Err(staging::StageError::PreconditionChanged),
         }
     }
 
@@ -1903,7 +1909,7 @@ impl StageBackend {
             #[cfg(test)]
             Self::LoaderLoopback(fixture) => Ok((fixture.catalog_with_snapshot(state, saved_order), false)),
             #[cfg(test)]
-            Self::Isolated(_) => Err(Failure::Session),
+            Self::Isolated(_) | Self::PreviewOnly(_) => Err(Failure::Session),
         }
     }
 
@@ -1914,7 +1920,9 @@ impl StageBackend {
         match self {
             Self::Isolated(fixture) => fixture.as_ref()
                 .ok_or(staging::StageError::PreconditionChanged)?.commit(plan, owner),
-            Self::Live | Self::LoaderLoopback(_) => Err(staging::StageError::PreconditionChanged),
+            Self::Live | Self::LoaderLoopback(_) | Self::PreviewOnly(_) => {
+                Err(staging::StageError::PreconditionChanged)
+            }
         }
     }
 
@@ -1952,7 +1960,7 @@ impl StageBackend {
         match self {
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?
                 .reload(receipt, witness, source, verify_published, view_active).await,
-            Self::Live | Self::LoaderLoopback(_) => Err(Failure::Session),
+            Self::Live | Self::LoaderLoopback(_) | Self::PreviewOnly(_) => Err(Failure::Session),
         }
     }
 
@@ -1972,7 +1980,9 @@ impl StageBackend {
             Self::Isolated(fixture) => fixture.as_ref()
                 .ok_or(staging::StageError::PreconditionChanged)?
                 .restore(lifecycle, receipt, witness, owner),
-            Self::Live | Self::LoaderLoopback(_) => Err(staging::StageError::PreconditionChanged),
+            Self::Live | Self::LoaderLoopback(_) | Self::PreviewOnly(_) => {
+                Err(staging::StageError::PreconditionChanged)
+            }
         }
     }
 
@@ -1980,7 +1990,7 @@ impl StageBackend {
     async fn inspect_upgrade_source(&self) -> Result<manage::Snapshot, Failure> {
         match self {
             Self::Isolated(fixture) => fixture.as_ref().ok_or(Failure::Session)?.upgrade_source().await,
-            Self::Live | Self::LoaderLoopback(_) => Err(Failure::Session),
+            Self::Live | Self::LoaderLoopback(_) | Self::PreviewOnly(_) => Err(Failure::Session),
         }
     }
 
@@ -1996,6 +2006,8 @@ impl StageBackend {
                 Self::Isolated(fixture) => fixture.as_ref().map(|fixture| fixture.lifecycle()),
                 #[cfg(test)]
                 Self::LoaderLoopback(fixture) => Some(fixture.lifecycle()),
+                #[cfg(test)]
+                Self::PreviewOnly(homebrew) => Some(staging::PluginLifecycle::for_homebrew(homebrew)),
             }.ok_or(Failure::Unavailable)?;
             let record = record.clone();
             let check = tokio::task::spawn_blocking(move || lifecycle.verify_active_record(&record));
@@ -2029,6 +2041,8 @@ impl StageBackend {
                 .await
                 .map(|catalog| (catalog, false))
                 .ok_or(Failure::Unavailable),
+            #[cfg(test)]
+            Self::PreviewOnly(_) => Err(Failure::Session),
         }
     }
 }
@@ -2878,6 +2892,8 @@ impl Management {
         self.store_return = None;
         self.catalog = None;
         self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.suppress = true;
         if !matches!(self.notice, Notice::Unknown | Notice::Queued) && !self.has_upgrade_disk_receipt() {
             self.notice = Notice::Start;
@@ -2914,6 +2930,7 @@ impl Management {
         };
         self.stage_review = None;
         self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.store.close();
         *section = SectionState::default();
         if let Some(installed_version) = origin.checked_installed_version {
@@ -3057,6 +3074,10 @@ impl Management {
             .then(|| controls::message(error.notice)).flatten()
     }
 
+    fn detail_owner(&self) -> Option<u64> {
+        self.detail_stage_scope.map(|scope| scope.owner).or(self.grants.owner)
+    }
+
     // This is the same content renderer for the live detail and synthetic
     // painter tests. The status card advances the actual rows.y; it cannot
     // obscure or replace the real Refresh/plugin actions.
@@ -3069,7 +3090,7 @@ impl Management {
         {
             mgmt_status_card(body, message, SpPalette::DESTRUCTIVE_RED);
         }
-        catalog.details(body, selected, diagnostic)
+        catalog.details_for(body, selected, diagnostic, self.detail_owner())
     }
 
     fn review_origin_current(&self) -> bool {
@@ -3117,11 +3138,7 @@ impl Management {
         }
         *section = origin.section;
         let target = section.focus.current.unwrap_or_else(|| qa_id(BACK));
-        section.focus = Default::default();
-        section.focus.current = Some(target);
-        section.steam_manual_row = None;
-        section.scroll.target = section.scroll.pos;
-        let _ = section.scroll.cancel_drawer_gesture();
+        Self::restore_landing(section, target);
     }
 
     fn catalog_opener_target(&self) -> Id {
@@ -3240,15 +3257,18 @@ impl Management {
         }
         if self.uninstall_origin.is_some() {
             self.stage_review = None;
+            self.zip_picker = None;
             self.uninstall_return_pending = false;
             self.restore_uninstall_origin(section);
         } else if self.review.take().is_some() {
             self.restore_review_parent(section);
         } else if self.stage_review.take().is_some() {
+            self.uninstall_return_pending = false;
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
             section.focus.by_pointer = false;
         } else if self.zip_picker.take().is_some() {
+            self.uninstall_return_pending = false;
             *section = SectionState::default();
             section.focus.current = Some(qa_id(BACK));
             section.focus.by_pointer = false;
@@ -3591,6 +3611,8 @@ impl Management {
         self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.wine_cellar_default = None;
         self.update_dot=None;
         self.dot_catalog_read=None;
@@ -3637,6 +3659,8 @@ impl Management {
         self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.selected = None;
         self.verified_entry = None;
         self.refresh_error = None;
@@ -3719,6 +3743,7 @@ impl Management {
         self.begin_detail_stage();
         self.review = None;
         self.stage_review = None;
+        self.zip_picker = None;
         self.refresh_error = None;
         self.suppress = true;
         let (tx, rx) = mpsc::channel();
@@ -3747,6 +3772,10 @@ impl Management {
             writing: false,
             downloading: false,
         });
+        // Panel::navigate takes the just-painted detail section before resetting
+        // to the verification screen. Its later review must not replace this origin.
+        self.uninstall_origin = None;
+        self.uninstall_return_pending = true;
     }
 
     fn trigger_stage_rollback(
@@ -3845,6 +3874,8 @@ impl Management {
         self.retire_detail_stage();
         self.review = None;
         self.stage_review = None;
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.zip_picker = None;
         self.remember_store_preview_origin(&entry, checked_installed_version);
         self.store.close();
@@ -3955,6 +3986,7 @@ impl Management {
         });
         // Panel::navigate takes the just-painted detail section before resetting
         // to the verification screen. Its later review must not replace this origin.
+        self.uninstall_origin = None;
         self.uninstall_return_pending = true;
     }
 
@@ -3983,6 +4015,8 @@ impl Management {
         };
         if locked {
             drop(plan);
+            self.uninstall_return_pending = false;
+            self.uninstall_origin = None;
             self.notice = Notice::ReadOnlyLocked;
             return;
         }
@@ -4422,6 +4456,7 @@ impl Management {
     ) -> FrameAction {
         let previous_owner = self.grants.owner;
         if self.grants.sync_owner(owner) {
+            super::inventory::Plugin::sync_wine_cellar_selection_owner(owner);
             self.catalog_search.clear();
             self.store.search.clear();
             self.store.invalidate_projection();
@@ -4615,6 +4650,9 @@ impl Management {
         backend: StageBackend,
         rt: &tokio::runtime::Handle,
     ) -> Option<Navigation> {
+        if !self.uninstall_origin_current() {
+            return (!protected).then_some(Navigation::Back);
+        }
         let blocked = protected || std::mem::take(&mut self.suppress) || ctx.current_pass_index() != 0;
         let mut next_dir: Option<PathBuf> = None;
         let mut picked: Option<(PathBuf, ZipPickerMode)> = None;
@@ -4673,15 +4711,20 @@ impl Management {
                     {
                         next_dir = Some(parent.to_path_buf());
                     }
-                    for (idx, entry) in picker.entries.iter().enumerate() {
-                        let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
-                        if mgmt_button(body, qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
-                            && !blocked
-                        {
-                            if entry.is_dir {
-                                next_dir = Some(entry.path.clone());
-                            } else if let Some(selection) = picker.select_file(entry) {
-                                picked = Some(selection);
+                    if picker.entries.is_empty() {
+                        mgmt_note(body, t!("No items here"));
+                        mgmt_note(body, t!("Choose a different local folder and a matching file extension"));
+                    } else {
+                        for (idx, entry) in picker.entries.iter().enumerate() {
+                            let icon = if entry.is_dir { icons::FOLDER } else { icons::PACKAGE };
+                            if mgmt_button(body, qa_id("decky-zip-picker-entry").with(idx), icon, &entry.name, "", false)
+                                && !blocked
+                            {
+                                if entry.is_dir {
+                                    next_dir = Some(entry.path.clone());
+                                } else if let Some(selection) = picker.select_file(entry) {
+                                    picked = Some(selection);
+                                }
                             }
                         }
                     }
@@ -4696,11 +4739,13 @@ impl Management {
             && let Some(picker) = &mut self.zip_picker
         {
             picker.navigate_to(dir);
+            self.uninstall_return_pending = false;
             self.suppress = true;
             ctx.request_repaint();
             return Some(Navigation::Focus(BACK));
         }
         if let Some((zip_path, mode)) = picked {
+            self.uninstall_return_pending = false;
             self.launch_stage_zip(rt, ctx, zip_path, mode, backend);
             return Some(Navigation::Focus(BACK));
         }
@@ -4709,6 +4754,8 @@ impl Management {
 
     fn select_management_item(&mut self, selected: Selection) -> Navigation {
         self.retire_detail_stage();
+        self.uninstall_return_pending = false;
+        self.uninstall_origin = None;
         self.wine_cellar_default = None;
         self.catalog_opener = self.catalog.as_ref().and_then(|catalog| {
             CatalogOpener::capture(catalog, selected, &self.catalog_search.filter())
@@ -4728,6 +4775,8 @@ impl Management {
             Ok((plugin_name, expected_version)) => {
                 if let Some(picker) = open(ZipPickerMode::Upgrade { plugin_name, expected_version }) {
                     self.zip_picker = Some(picker);
+                    self.uninstall_origin = None;
+                    self.uninstall_return_pending = true;
                     self.suppress = true;
                 } else {
                     self.report_detail_stage_failure(Notice::StageFailed(StageFailure::Other));
@@ -4836,7 +4885,7 @@ impl Management {
             return self.show_unconfirmed_stage(rows, &ctx, protected);
         }
         if !protected {
-            if !self.store.open && self.store.updates_checked
+            if !self.store.open && self.catalog.is_some() && self.store.updates_checked
                 && self.store.last_checked_update.is_some()
                 && self.store.entries.is_none() && !self.store.failed && self.store.pending.is_none()
             {
@@ -5414,15 +5463,16 @@ impl Management {
                         }
                     }
                 }
+                let has_catalog = self.catalog.is_some();
                 let installed_versions = installed_plugin_versions(self.catalog.as_ref());
-                let computed_updates = if self.store.updates_checked {
+                let computed_updates = if has_catalog && self.store.updates_checked {
                     self.store.current_updates(&installed_versions)
                 } else {
                     None
                 };
                 let update_view = controls::UpdateCheckView {
-                    checking: self.store.updates_checked && self.store.pending.is_some(),
-                    failed: self.store.updates_checked && self.store.failed,
+                    checking: has_catalog && self.store.updates_checked && self.store.pending.is_some(),
+                    failed: has_catalog && self.store.updates_checked && self.store.failed,
                     candidates: computed_updates.as_deref(),
                 };
                 let active_app = active_app_for(f, &ctx);
@@ -5538,6 +5588,9 @@ impl Management {
                 Some(Navigation::Focus(BACK))
             }
             controls::Intent::CheckUpdates => {
+                if self.catalog.is_none() {
+                    return None;
+                }
                 self.store.launch_update_check(f, ctx);
                 self.suppress = true;
                 Some(Navigation::Focus(BACK))
@@ -7924,5 +7977,471 @@ mod health_and_rollback_tests {
                 assert_eq!(root_section.focus.current, Some(qa_id("decky-manage")));
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod m29c_stage_cancel_and_gating_tests {
+    use super::*;
+    use crate::bigpicture::{
+        focus::{Focus, Place},
+        steam_skin_switch::ActiveSkin,
+    };
+
+    struct NoopGrantStore;
+
+    impl staging::GrantStore for NoopGrantStore {
+        fn list(&self, _owner: u64) -> Option<Vec<grants::Entry>> {
+            Some(Vec::new())
+        }
+
+        fn revoke_outcome(&self, _owner: u64, _id: &str) -> grants::RevokeOutcome {
+            grants::RevokeOutcome::NotFound
+        }
+    }
+
+    fn test_ui_context(skin: ActiveSkin) -> egui::Context {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), skin);
+        });
+        ctx
+    }
+
+    fn write_synthetic_plugin(dir: &Path, name: &str, version: &str) {
+        std::fs::create_dir_all(dir.join("dist")).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            serde_json::json!({
+                "name": name,
+                "api_version": 2,
+                "flags": [],
+                "author": "Synthetic"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            serde_json::json!({ "version": version }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dist/index.js"),
+            format!("export default \"{version}\";"),
+        )
+        .unwrap();
+    }
+
+    fn draw_stage_review_cancel(
+        page: &mut Management,
+        ctx: &egui::Context,
+        backend: StageBackend,
+    ) -> Option<Navigation> {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 820.0));
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id(CANCEL));
+        let mut nav = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin_drawer(ui, None, true, |_| false, true);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(16.0),
+                    y: 20.0,
+                    s: 1.0,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let rt = tokio::runtime::Handle::current();
+                let result = page.show_stage_review(
+                    &mut rows,
+                    ctx.clone(),
+                    Some(91),
+                    false,
+                    backend.clone(),
+                    move |_| (rt, None, Vec::new()),
+                );
+                if ctx.current_pass_index() == 0 {
+                    nav = result;
+                }
+            },
+        );
+        out.textures_delta.clear();
+        nav
+    }
+
+    fn draw_zip_picker_frame(
+        page: &mut Management,
+        ctx: &egui::Context,
+        backend: StageBackend,
+        scale: f32,
+        press_cancel: bool,
+    ) -> (Option<Navigation>, Vec<String>) {
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 820.0));
+        let theme = ui::Theme::default();
+        let mut focus = Focus::default();
+        focus.current = Some(qa_id(BACK));
+        let mut nav = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                focus.begin_drawer(ui, None, press_cancel, |_| false, press_cancel);
+                let mut rows = DrawerRows {
+                    ui,
+                    theme: &theme,
+                    focus: &mut focus,
+                    clip: viewport,
+                    span: viewport.x_range().shrink(16.0),
+                    y: 20.0,
+                    s: scale,
+                    active: true,
+                    place: Place::Page,
+                    open_style: true,
+                };
+                let rt = tokio::runtime::Handle::current();
+                let result = page.show_stage_zip_picker(
+                    &mut rows,
+                    ctx.clone(),
+                    false,
+                    backend.clone(),
+                    &rt,
+                );
+                if ctx.current_pass_index() == 0 {
+                    nav = result;
+                }
+            },
+        );
+        let texts = out
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+        (nav, texts)
+    }
+
+    async fn wait_stage_pending_done(page: &Management) {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            while !page.stage_pending.as_ref().unwrap().task.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stage preview task did not finish");
+    }
+
+    #[tokio::test]
+    async fn m29c_detail_stage_cancel_and_b_restore_scroll_and_redirect_focus_for_uninstall_rollback_and_upgrade() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let homebrew = home.join("homebrew");
+        std::fs::create_dir_all(homebrew.join("plugins")).unwrap();
+        std::fs::create_dir_all(homebrew.join("services")).unwrap();
+        std::fs::write(homebrew.join("services/.loader.version"), "v3.3.1").unwrap();
+
+        let src_v1 = home.join("src-v1");
+        let src_v2 = home.join("src-v2");
+        let src_v3 = home.join("src-v3");
+        let src_peer = home.join("src-peer");
+        write_synthetic_plugin(&src_v1, "Stage Target", "1.0.0");
+        write_synthetic_plugin(&src_v2, "Stage Target", "2.0.0");
+        write_synthetic_plugin(&src_v3, "Stage Target", "3.0.0");
+        write_synthetic_plugin(&src_peer, "Peer Plugin", "1.0.0");
+
+        let lifecycle = staging::PluginLifecycle::for_homebrew(&homebrew);
+        let v1_sha = staging::compute_package_digest(&src_v1).unwrap();
+        let v2_sha = staging::compute_package_digest(&src_v2).unwrap();
+        let v3_sha = staging::compute_package_digest(&src_v3).unwrap();
+        let peer_sha = staging::compute_package_digest(&src_peer).unwrap();
+
+        lifecycle
+            .preview_install(&src_v1, "stage-target", &v1_sha)
+            .unwrap()
+            .commit_with_grants(Some(91), &NoopGrantStore)
+            .unwrap();
+        lifecycle
+            .preview_upgrade(&src_v2, "stage-target", &v2_sha)
+            .unwrap()
+            .commit_with_grants(Some(91), &NoopGrantStore)
+            .unwrap();
+        lifecycle
+            .preview_install(&src_peer, "peer-plugin", &peer_sha)
+            .unwrap()
+            .commit_with_grants(Some(91), &NoopGrantStore)
+            .unwrap();
+
+        let picker_root = std::fs::canonicalize(home).unwrap();
+        let picker_sub = picker_root.join("nested");
+        std::fs::create_dir_all(&picker_sub).unwrap();
+        std::fs::write(picker_sub.join("candidate.zip"), b"PK\x03\x04dummy").unwrap();
+
+        let local = Inventory::scan_at(home);
+        let entries: Vec<manage::Entry> = local
+            .plugins
+            .iter()
+            .map(|p| manage::Entry {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                hidden: false,
+                disabled: false,
+            })
+            .collect();
+        let state = lifecycle.load_state().unwrap();
+        let catalog = Catalog::new(
+            local,
+            manage::Snapshot::test_snapshot("v3.3.1", entries, false),
+            Some(state),
+            &[],
+        );
+        let target_idx = catalog
+            .entries()
+            .iter()
+            .position(|e| e.name == "Stage Target")
+            .unwrap();
+        let selected = Selection::Loader(target_idx);
+        let row = selected.id(&catalog).unwrap();
+        let uninstall_btn = row.with("uninstall");
+        let rollback_btn = row.with("rollback");
+        let update_btn = row.with("update");
+
+        let ctx = test_ui_context(ActiveSkin::SteamGameMode);
+        let backend = StageBackend::PreviewOnly(homebrew.clone());
+        let rt = tokio::runtime::Handle::current();
+
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.catalog = Some(catalog);
+        page.notice = Notice::Ready;
+        section.focus.current = Some(row);
+        section.scroll.pos = 110.0;
+        assert!(matches!(page.select_management_item(selected), Navigation::Focus(BACK)));
+        page.remember_list(&mut section);
+
+        // 1. Uninstall: Cancel and B both restore detail scroll and redirect_direction(uninstall_btn).
+        for use_visible_cancel in [false, true] {
+            section.focus = Default::default();
+            section.focus.current = Some(uninstall_btn);
+            section.focus.by_pointer = true;
+            section.scroll.pos = 188.0;
+            section.scroll.target = 260.0;
+            section.steam_manual_row = Some(uninstall_btn);
+
+            page.launch_stage_uninstall_with_backend(&rt, ctx.clone(), "Stage Target".into(), backend.clone());
+            assert!(page.uninstall_return_pending && page.has_unconfirmed_stage());
+            page.remember_list(&mut section);
+            assert!(page.uninstall_origin.is_some() && !page.uninstall_return_pending);
+            wait_stage_pending_done(&page).await;
+            assert_eq!(page.collect_stage(10), Some(CANCEL));
+            assert!(page.stage_review.is_some());
+            if use_visible_cancel {
+                assert!(matches!(
+                    draw_stage_review_cancel(&mut page, &ctx, backend.clone()),
+                    Some(Navigation::Back)
+                ));
+            }
+            assert!(page.back(&mut section));
+            assert_eq!(page.selected, Some(selected));
+            assert_eq!(section.focus.current, Some(uninstall_btn));
+            assert!(section.focus.moved, "redirect_direction must re-anchor scroll and directional focus");
+            assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+            assert_eq!((section.scroll.pos, section.scroll.target), (188.0, 188.0));
+            assert!(page.stage_review.is_none() && page.uninstall_origin.is_none());
+        }
+
+        // 2. Rollback: B during verify, visible Cancel in StageReview, and B in StageReview all restore rollback_btn.
+        for mode in ["verify_b", "review_cancel", "review_b"] {
+            section.focus = Default::default();
+            section.focus.current = Some(rollback_btn);
+            section.focus.by_pointer = true;
+            section.scroll.pos = 214.0;
+            section.scroll.target = 300.0;
+            section.steam_manual_row = Some(rollback_btn);
+
+            assert!(matches!(
+                page.trigger_stage_rollback(&rt, ctx.clone(), backend.clone()),
+                Some(Navigation::Focus(BACK))
+            ));
+            assert!(page.uninstall_return_pending && page.has_unconfirmed_stage());
+            page.remember_list(&mut section);
+            assert!(page.uninstall_origin.is_some() && !page.uninstall_return_pending);
+            if mode != "verify_b" {
+                wait_stage_pending_done(&page).await;
+                assert_eq!(page.collect_stage(11), Some(CANCEL));
+                assert!(page.stage_review.is_some());
+                if mode == "review_cancel" {
+                    assert!(matches!(
+                        draw_stage_review_cancel(&mut page, &ctx, backend.clone()),
+                        Some(Navigation::Back)
+                    ));
+                }
+            }
+            assert!(page.back(&mut section));
+            assert_eq!(page.selected, Some(selected));
+            assert_eq!(section.focus.current, Some(rollback_btn));
+            assert!(section.focus.moved, "rollback {mode} must re-anchor via redirect_direction");
+            assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+            assert_eq!((section.scroll.pos, section.scroll.target), (214.0, 214.0));
+            assert!(page.stage_pending.is_none() && page.stage_review.is_none() && page.uninstall_origin.is_none());
+        }
+
+        // 3. ZIP Upgrade: Cancel/B from zip_picker (even after subdir navigation) and from StageReview restore update_btn.
+        for mode in ["picker_cancel", "picker_b", "review_cancel", "review_b"] {
+            section.focus = Default::default();
+            section.focus.current = Some(update_btn);
+            section.focus.by_pointer = true;
+            section.scroll.pos = 164.0;
+            section.scroll.target = 250.0;
+            section.steam_manual_row = Some(update_btn);
+
+            assert!(matches!(
+                page.open_upgrade_picker(|m| Some(ZipPicker::open_at(m, picker_root.clone()))),
+                Some(Navigation::Focus(BACK))
+            ));
+            assert!(page.uninstall_return_pending && page.zip_picker.is_some());
+            page.remember_list(&mut section);
+            assert!(page.uninstall_origin.is_some() && !page.uninstall_return_pending);
+
+            // Navigating into a subdirectory inside zip_picker must not overwrite detail origin.
+            page.zip_picker.as_mut().unwrap().navigate_to(picker_sub.clone());
+            section.focus.current = Some(qa_id(BACK));
+            section.scroll.pos = 0.0;
+            page.remember_list(&mut section);
+
+            if mode == "picker_cancel" {
+                page.suppress = false;
+                let (nav, _) = draw_zip_picker_frame(&mut page, &ctx, backend.clone(), 1.0, true);
+                assert!(matches!(nav, Some(Navigation::Back)));
+            } else if mode == "review_cancel" || mode == "review_b" {
+                let plan = lifecycle.preview_upgrade(&src_v3, "stage-target", &v3_sha).unwrap();
+                page.zip_picker = None;
+                assert_eq!(page.accept_staged_plan(plan, 12), CANCEL);
+                assert!(page.stage_review.is_some());
+                if mode == "review_cancel" {
+                    assert!(matches!(
+                        draw_stage_review_cancel(&mut page, &ctx, backend.clone()),
+                        Some(Navigation::Back)
+                    ));
+                }
+            }
+            assert!(page.back(&mut section));
+            assert_eq!(page.selected, Some(selected));
+            assert_eq!(section.focus.current, Some(update_btn));
+            assert!(section.focus.moved, "upgrade {mode} must re-anchor via redirect_direction");
+            assert!(!section.focus.by_pointer && section.steam_manual_row.is_none());
+            assert_eq!((section.scroll.pos, section.scroll.target), (164.0, 164.0));
+            assert!(page.zip_picker.is_none() && page.stage_review.is_none() && page.uninstall_origin.is_none());
+        }
+
+        // 4. Plugin changed/reordered while in zip_picker falls back safely to moved catalog row, then list_refresh_id if catalog disappears.
+        section.focus.current = Some(update_btn);
+        section.scroll.pos = 164.0;
+        assert!(matches!(
+            page.open_upgrade_picker(|m| Some(ZipPicker::open_at(m, picker_root.clone()))),
+            Some(Navigation::Focus(BACK))
+        ));
+        page.remember_list(&mut section);
+        page.catalog.as_mut().unwrap().entries.swap(0, 1);
+        page.suppress = false;
+        let (stale_nav, _) = draw_zip_picker_frame(&mut page, &ctx, backend.clone(), 1.0, false);
+        assert!(matches!(stale_nav, Some(Navigation::Back)));
+        assert!(page.back(&mut section));
+        assert!(page.selected.is_none() && page.zip_picker.is_none() && page.uninstall_origin.is_none());
+        assert_eq!(section.focus.current, Some(row));
+        assert!(section.focus.moved);
+        assert_eq!((section.scroll.pos, section.scroll.target), (110.0, 110.0));
+
+        // Re-select and lose catalog while staged -> falls back to list_refresh_id.
+        let moved_idx = page
+            .catalog
+            .as_ref()
+            .unwrap()
+            .entries()
+            .iter()
+            .position(|e| e.name == "Stage Target")
+            .unwrap();
+        assert!(matches!(
+            page.select_management_item(Selection::Loader(moved_idx)),
+            Navigation::Focus(BACK)
+        ));
+        page.remember_list(&mut section);
+        section.focus.current = Some(update_btn);
+        assert!(matches!(
+            page.open_upgrade_picker(|m| Some(ZipPicker::open_at(m, picker_root))),
+            Some(Navigation::Focus(BACK))
+        ));
+        page.remember_list(&mut section);
+        page.catalog = None;
+        assert!(page.back(&mut section));
+        assert!(page.selected.is_none() && page.zip_picker.is_none());
+        assert_eq!(section.focus.current, Some(controls::list_refresh_id()));
+        assert!(section.focus.moved);
+    }
+
+    #[tokio::test]
+    async fn m29c_empty_zip_picker_renders_explicit_empty_folder_hint_and_still_cancels_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_root = std::fs::canonicalize(tmp.path()).unwrap();
+        let backend = StageBackend::Isolated(None);
+
+        for (skin, scale) in [
+            (ActiveSkin::SteamGameMode, 1.0_f32),
+            (ActiveSkin::SteamGameMode, 1.42_f32),
+            (ActiveSkin::AuroraDefault, 1.0_f32),
+        ] {
+            let ctx = test_ui_context(skin);
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            page.open(&mut section);
+            page.zip_picker = Some(ZipPicker::open_at(ZipPickerMode::Install, empty_root.clone()));
+            assert!(page.zip_picker.as_ref().unwrap().entries.is_empty());
+            page.suppress = false;
+
+            let (nav, texts) = draw_zip_picker_frame(&mut page, &ctx, backend.clone(), scale, false);
+            assert!(nav.is_none());
+            assert!(
+                texts.iter().any(|text| text == t!("No items here")),
+                "empty ZIP folder must paint explicit empty-state note ({skin:?}@{scale}): {texts:?}"
+            );
+            assert!(
+                texts.iter().any(|text| text == t!("Choose a different local folder and a matching file extension")),
+                "empty ZIP folder must paint folder/extension guidance ({skin:?}@{scale}): {texts:?}"
+            );
+
+            // Pressing Cancel still returns Navigation::Back cleanly.
+            let (cancel_nav, _) = draw_zip_picker_frame(&mut page, &ctx, backend.clone(), scale, true);
+            assert!(matches!(cancel_nav, Some(Navigation::Back)));
+        }
+
+        // Once a .zip file exists in the folder, the empty-directory hint disappears.
+        std::fs::write(empty_root.join("plugin.zip"), b"PK\x03\x04dummy").unwrap();
+        let ctx = test_ui_context(ActiveSkin::SteamGameMode);
+        let mut page = Management::default();
+        let mut section = SectionState::default();
+        page.open(&mut section);
+        page.zip_picker = Some(ZipPicker::open_at(ZipPickerMode::Install, empty_root));
+        assert_eq!(page.zip_picker.as_ref().unwrap().entries.len(), 1);
+        page.suppress = false;
+        let (_, texts) = draw_zip_picker_frame(&mut page, &ctx, backend, 1.0, false);
+        assert!(texts.iter().any(|text| text == "plugin.zip"));
+        assert!(!texts.iter().any(|text| text == t!("No items here")));
+        assert!(!texts.iter().any(|text| text == t!("Choose a different local folder and a matching file extension")));
     }
 }

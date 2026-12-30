@@ -17,6 +17,7 @@
 
 use super::BridgeStatus;
 use super::declaration::{self, Declaration};
+use super::procfs::BackendIdentity;
 use super::protocol;
 use crate::bigpicture::system::accessibility::fixed_label;
 use client::compat::{
@@ -143,10 +144,17 @@ impl super::super::inventory::Plugin {
 
     /// Navigation help only; seeing this hint never proves a live connection
     /// or grants access to the endpoint.
+    #[allow(dead_code)]
     pub(in super::super) fn wine_cellar_retry_hint(&self) -> Option<String> {
+        self.wine_cellar_retry_hint_for(None)
+    }
+
+    /// Owner-scoped navigation help; never displays a native selection
+    /// diagnostic recorded under another native owner or a retired visit.
+    pub(in super::super) fn wine_cellar_retry_hint_for(&self, owner: Option<u64>) -> Option<String> {
         declaration::candidate(self)?;
         let recovery = t!("If the verified backend at {endpoint} is offline, close this panel normally. Reopen Wine Cellar after it restarts to retry.", endpoint = BACKEND_ADDR);
-        match native_selection_readback(Instant::now()) {
+        match native_selection_readback_for(owner, Instant::now()) {
             Some((scope, matches)) => {
                 let state = if matches {
                     t!("Session selection matches the request. This does not verify a new save.")
@@ -157,6 +165,12 @@ impl super::super::inventory::Plugin {
             }
             None => Some(recovery),
         }
+    }
+
+    /// Retire any selection diagnostic belonging to a different native owner
+    /// without touching the selected compatibility preference.
+    pub(in super::super) fn sync_wine_cellar_selection_owner(owner: Option<u64>) {
+        sync_selection_owner(owner);
     }
 }
 
@@ -203,52 +217,331 @@ impl SelectionTarget {
     }
 }
 
+/// Native owner + monotonic view generation of one Wine Cellar bridge visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SelectionVisit {
+    pub owner: Option<u64>,
+    pub view: u64,
+}
+
+/// Verified handle + backend identity for one reviewed selection attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectionBackend {
+    pub handle_id: u64,
+    pub identity: BackendIdentity,
+}
+
+/// One-shot publication token bound to the original reviewed native owner,
+/// view visit, verified backend/handle, and monotonic selection attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SelectionTicket {
+    pub visit: SelectionVisit,
+    pub backend: SelectionBackend,
+    pub attempt: u64,
+}
+
 struct RecentSelection {
+    ticket: SelectionTicket,
     target: SelectionTarget,
     source: LocalSelectionReadback,
     requested: Instant,
     last: Option<(Instant, bool)>,
 }
 
-// Native panel only. Never put host setting comparisons into pre-approval
-// plugin notifications. Retain only the latest bounded local execution result,
-// not a page-supplied or merely validated request. This is not a save receipt.
-static LAST_SELECTION: std::sync::Mutex<Option<RecentSelection>> = std::sync::Mutex::new(None);
+struct SelectionReadbackBook {
+    next_view: u64,
+    next_attempt: u64,
+    active_visit: Option<SelectionVisit>,
+    active_backend: Option<SelectionBackend>,
+    latest_view: u64,
+    latest_attempt: u64,
+    latest: Option<RecentSelection>,
+}
 
-/// Record only after an explicitly reviewed local selection has returned Ok.
-/// The existing write policy and approval gate are unchanged. If the private
-/// generation cannot be bound, do not retain an older matching diagnostic.
-pub(super) fn remember_applied_selection(action: &CompatWriteAction) {
-    if let Ok(mut cell) = LAST_SELECTION.lock() {
-        *cell = SelectionTarget::from_action(action).and_then(|target| {
-            let source = LocalSelectionReadback::bind(action).ok()?;
-            Some(RecentSelection { target, source, requested: Instant::now(), last: None })
+impl SelectionReadbackBook {
+    const fn new() -> Self {
+        Self {
+            next_view: 0,
+            next_attempt: 0,
+            active_visit: None,
+            active_backend: None,
+            latest_view: 0,
+            latest_attempt: 0,
+            latest: None,
+        }
+    }
+
+    fn normalize_owner(owner: Option<u64>) -> Option<u64> {
+        owner.filter(|&id| id != 0)
+    }
+
+    /// Open a new Wine Cellar view visit. Reopening supersedes any older view
+    /// and clears its diagnostic without touching any compatibility preference.
+    fn begin_visit(&mut self, owner: Option<u64>) -> SelectionVisit {
+        let owner = Self::normalize_owner(owner);
+        self.next_view = self.next_view.saturating_add(1).max(1);
+        let visit = SelectionVisit { owner, view: self.next_view };
+        self.latest_view = visit.view;
+        self.active_visit = Some(visit);
+        self.active_backend = None;
+        self.latest = None;
+        visit
+    }
+
+    /// Mark this view visit closed for future result publication. Does not
+    /// disturb a newer view or clear a completed readback until reopen, abort,
+    /// owner change, new attempt, or expiry.
+    fn close_visit(&mut self, visit: SelectionVisit) {
+        if self.active_visit == Some(visit) {
+            self.active_visit = None;
+            self.active_backend = None;
+        }
+    }
+
+    /// Retire a specific visit (e.g. backend change, revocation, denial) and
+    /// clear readback ONLY if it belongs to this exact retired visit.
+    fn retire_visit(&mut self, visit: SelectionVisit) {
+        if self.active_visit == Some(visit) {
+            self.active_visit = None;
+            self.active_backend = None;
+        }
+        if self.latest.as_ref().is_some_and(|entry| entry.ticket.visit == visit) {
+            self.latest = None;
+        }
+    }
+
+    /// Retire a closed handle on this visit so a delayed completion bound to
+    /// that handle/backend cannot publish after the handle closes.
+    fn retire_handle(&mut self, visit: SelectionVisit, handle_id: u64) {
+        if self.active_visit == Some(visit)
+            && self.active_backend.as_ref().is_some_and(|backend| backend.handle_id == handle_id)
+        {
+            self.active_backend = None;
+        }
+    }
+
+    /// Clear readback ONLY for the exact visit, never a newer visit and never
+    /// the selected compatibility preference.
+    fn clear_for_visit(&mut self, visit: SelectionVisit) {
+        if self.latest.as_ref().is_some_and(|entry| entry.ticket.visit == visit) {
+            self.latest = None;
+        }
+    }
+
+    /// Retire any active visit and clear any readback belonging to a different
+    /// native owner without touching the selected compatibility preference.
+    fn sync_owner(&mut self, owner: Option<u64>) {
+        let owner = Self::normalize_owner(owner);
+        if self.active_visit.is_some_and(|visit| visit.owner != owner) {
+            self.next_view = self.next_view.saturating_add(1).max(1);
+            self.latest_view = self.next_view;
+            self.active_visit = None;
+            self.active_backend = None;
+        }
+        if self.latest.as_ref().is_some_and(|entry| entry.ticket.visit.owner != owner) {
+            self.latest = None;
+        }
+    }
+
+    /// Advance the selection attempt generation for a new selection task
+    /// (including rejected attempts) and clear only this visit's prior readback.
+    fn begin_attempt(&mut self, visit: SelectionVisit) -> Option<u64> {
+        if visit.view == 0 || self.active_visit != Some(visit) || self.latest_view != visit.view {
+            return None;
+        }
+        self.next_attempt = self.next_attempt.saturating_add(1).max(1);
+        self.latest_attempt = self.next_attempt;
+        self.active_backend = None;
+        if self.latest.as_ref().is_some_and(|entry| entry.ticket.visit == visit) {
+            self.latest = None;
+        }
+        Some(self.latest_attempt)
+    }
+
+    /// Bind the reviewed handle + verified backend identity to this active
+    /// visit and attempt generation immediately before local execution.
+    fn arm_ticket(
+        &mut self,
+        visit: SelectionVisit,
+        backend: SelectionBackend,
+        attempt: u64,
+    ) -> Option<SelectionTicket> {
+        if visit.view == 0
+            || attempt == 0
+            || self.active_visit != Some(visit)
+            || self.latest_view != visit.view
+            || self.latest_attempt != attempt
+        {
+            return None;
+        }
+        self.active_backend = Some(backend.clone());
+        Some(SelectionTicket { visit, backend, attempt })
+    }
+
+    fn accepts_ticket(&self, ticket: &SelectionTicket) -> bool {
+        ticket.visit.view != 0
+            && ticket.attempt != 0
+            && self.active_visit == Some(ticket.visit)
+            && self.latest_view == ticket.visit.view
+            && self.latest_attempt == ticket.attempt
+            && self.active_backend.as_ref() == Some(&ticket.backend)
+    }
+
+    fn publish_with(
+        &mut self,
+        ticket: &SelectionTicket,
+        action: &CompatWriteAction,
+        now: Instant,
+        bind: impl FnOnce(&CompatWriteAction) -> std::io::Result<LocalSelectionReadback>,
+    ) -> bool {
+        if !self.accepts_ticket(ticket) {
+            return false;
+        }
+        let next = SelectionTarget::from_action(action).and_then(|target| {
+            let source = bind(action).ok()?;
+            Some(RecentSelection {
+                ticket: ticket.clone(),
+                target,
+                source,
+                requested: now,
+                last: None,
+            })
         });
+        let published = next.is_some();
+        // If binding the private generation failed for this current ticket,
+        // do not retain an older matching diagnostic.
+        self.latest = next;
+        published
+    }
+
+    fn readback_with(
+        &mut self,
+        owner: Option<u64>,
+        now: Instant,
+        mut read_source: impl FnMut(&LocalSelectionReadback) -> std::io::Result<Option<String>>,
+        mut allows_cache: impl FnMut(&LocalSelectionReadback) -> bool,
+    ) -> Option<(String, bool)> {
+        let owner = Self::normalize_owner(owner);
+        let latest = self.latest.as_mut()?;
+        if latest.ticket.visit.owner != owner {
+            return None;
+        }
+        if !selection_is_fresh(latest.requested, now) {
+            self.latest = None;
+            return None;
+        }
+        let cacheable = allows_cache(&latest.source);
+        let matched = match selection_match(
+            &latest.target,
+            &mut latest.last,
+            now,
+            cacheable,
+            || read_source(&latest.source),
+        ) {
+            Ok(value) => value,
+            Err(_) => {
+                self.latest = None;
+                return None;
+            }
+        };
+        if cacheable && !allows_cache(&latest.source) {
+            self.latest = None;
+            return None;
+        }
+        let scope = match &latest.target {
+            SelectionTarget::Global(_) => t!("Global default").to_owned(),
+            SelectionTarget::App(id, _) => t!("App {id}", id = id),
+        };
+        Some((scope, matched))
     }
 }
 
-/// Clear only the native diagnostic, not the selected compatibility preference.
-pub(super) fn clear_applied_selection() {
-    if let Ok(mut cell) = LAST_SELECTION.lock() {
-        *cell = None;
+// Native panel only. Never put host setting comparisons into pre-approval
+// plugin notifications. Retain only the latest bounded local execution result
+// bound to its original native owner/view/backend+attempt generation, not a
+// page-supplied or merely validated request. This is not a save receipt.
+static LAST_SELECTION: std::sync::Mutex<SelectionReadbackBook> =
+    std::sync::Mutex::new(SelectionReadbackBook::new());
+
+pub(super) fn begin_selection_visit(owner: Option<u64>) -> SelectionVisit {
+    match LAST_SELECTION.lock() {
+        Ok(mut book) => book.begin_visit(owner),
+        Err(_) => SelectionVisit { owner: SelectionReadbackBook::normalize_owner(owner), view: 0 },
     }
 }
 
-/// A new selection attempt supersedes the old native diagnostic, including
-/// invalid arguments or a rejected permission/backend receipt. Input is only
-/// classified by task kind here; it grants no permission and reads no settings.
-pub(super) fn clear_selection_before_task(data: &str) {
+pub(super) fn close_selection_visit(visit: SelectionVisit) {
+    if let Ok(mut book) = LAST_SELECTION.lock() {
+        book.close_visit(visit);
+    }
+}
+
+pub(super) fn retire_selection_visit(visit: SelectionVisit) {
+    if let Ok(mut book) = LAST_SELECTION.lock() {
+        book.retire_visit(visit);
+    }
+}
+
+pub(super) fn retire_selection_handle(visit: SelectionVisit, handle_id: u64) {
+    if let Ok(mut book) = LAST_SELECTION.lock() {
+        book.retire_handle(visit, handle_id);
+    }
+}
+
+/// Clear only the native diagnostic for the exact retired visit, never a newer
+/// visit and never the selected compatibility preference.
+pub(super) fn clear_selection_for_visit(visit: SelectionVisit) {
+    if let Ok(mut book) = LAST_SELECTION.lock() {
+        book.clear_for_visit(visit);
+    }
+}
+
+pub(super) fn sync_selection_owner(owner: Option<u64>) {
+    if let Ok(mut book) = LAST_SELECTION.lock() {
+        book.sync_owner(owner);
+    }
+}
+
+pub(super) fn arm_selection_ticket(
+    visit: SelectionVisit,
+    backend: SelectionBackend,
+    attempt: u64,
+) -> Option<SelectionTicket> {
+    LAST_SELECTION.lock().ok()?.arm_ticket(visit, backend, attempt)
+}
+
+/// Record only after an explicitly reviewed local selection has returned Ok
+/// and its original owner/view/backend+attempt ticket is still current.
+/// The existing write policy and approval gate are unchanged.
+pub(super) fn remember_applied_selection(ticket: &SelectionTicket, action: &CompatWriteAction) -> bool {
+    LAST_SELECTION.lock().ok().is_some_and(|mut book| {
+        book.publish_with(ticket, action, Instant::now(), LocalSelectionReadback::bind)
+    })
+}
+
+/// Classify whether a client Task frame is a compatibility-tool selection
+/// attempt. Input is only classified by task kind here; it grants no
+/// permission and reads no settings.
+pub(super) fn is_selection_task(data: &str) -> bool {
     if data.len() > protocol::MAX_CLIENT_FRAME {
-        return;
+        return false;
     }
-    let is_selection = serde_json::from_str::<Value>(data).ok().is_some_and(|value| {
+    serde_json::from_str::<Value>(data).ok().is_some_and(|value| {
         value.get("type").and_then(Value::as_str) == Some("Task")
-            && matches!(value.get("task").and_then(|task| task.get("type")).and_then(Value::as_str),
-                Some("SelectAppCompatibilityTool" | "SetGlobalDefaultCompatibilityTool"))
-    });
-    if is_selection {
-        clear_applied_selection();
+            && matches!(
+                value.get("task").and_then(|task| task.get("type")).and_then(Value::as_str),
+                Some("SelectAppCompatibilityTool" | "SetGlobalDefaultCompatibilityTool")
+            )
+    })
+}
+
+/// A new selection attempt supersedes the visit's old native diagnostic,
+/// including invalid arguments or a rejected permission/backend receipt.
+pub(super) fn begin_selection_attempt_before_task(visit: SelectionVisit, data: &str) -> Option<u64> {
+    if !is_selection_task(data) {
+        return None;
     }
+    LAST_SELECTION.lock().ok()?.begin_attempt(visit)
 }
 
 /// AppID from the trusted host runtime snapshot, not the tool from page data.
@@ -284,38 +577,19 @@ fn selection_is_fresh(requested: Instant, now: Instant) -> bool {
         .is_some_and(|age| age <= Duration::from_secs(60))
 }
 
-fn native_selection_readback(now: Instant) -> Option<(String, bool)> {
-    let mut cell = LAST_SELECTION.lock().ok()?;
-    let latest = cell.as_mut()?;
-    if !selection_is_fresh(latest.requested, now) {
-        *cell = None;
-        return None;
-    }
-    let source = &latest.source;
-    let cacheable = source.allows_ordinary_cache();
-    let matched = match selection_match(
-        &latest.target, &mut latest.last, now, cacheable, || source.read(),
-    ) {
-        Ok(value) => value,
-        Err(_) => {
-            *cell = None;
-            return None;
-        }
-    };
-    if cacheable && !source.allows_ordinary_cache() {
-        *cell = None;
-        return None;
-    }
-    let scope = match &latest.target {
-        SelectionTarget::Global(_) => t!("Global default").to_owned(),
-        SelectionTarget::App(id, _) => t!("App {id}", id = id),
-    };
-    Some((scope, matched))
+fn native_selection_readback_for(owner: Option<u64>, now: Instant) -> Option<(String, bool)> {
+    let mut book = LAST_SELECTION.lock().ok()?;
+    book.readback_with(
+        owner,
+        now,
+        LocalSelectionReadback::read,
+        LocalSelectionReadback::allows_ordinary_cache,
+    )
 }
 
 #[cfg(test)]
-pub(super) fn test_has_selection_readback() -> bool {
-    native_selection_readback(Instant::now()).is_some()
+pub(super) fn test_has_selection_readback_for(owner: Option<u64>) -> bool {
+    native_selection_readback_for(owner, Instant::now()).is_some()
 }
 
 /// Initial reconnect backoff when the local Wine Cellar FEX backend is restarting.
@@ -3429,5 +3703,173 @@ mod wave25_backoff {
         assert!(matches!(h.on_disconnect(BackendDisconnectReason::Disconnected,b+MAX_RETRY_BACKOFF),BackendConnectionState::RecoverableOffline{attempts:1,..}));
         h.on_disconnect(BackendDisconnectReason::BackendChanged,b+MAX_RETRY_BACKOFF);
         assert!(!h.is_retryable());assert!(!h.reset_for_manual_retry());
+    }
+}
+
+#[cfg(test)]
+mod m29c_readback_visit_tests {
+    use super::*;
+
+    fn app_action(app_id: u32, tool: Option<&str>) -> CompatWriteAction {
+        CompatWriteAction::SelectAppTool {
+            app_id,
+            choice: match tool {
+                None => ToolChoice::Default,
+                Some(name) => ToolChoice::Named(name.to_owned()),
+            },
+        }
+    }
+
+    fn backend(handle_id: u64, pid: u32, inode: u64) -> SelectionBackend {
+        SelectionBackend {
+            handle_id,
+            identity: BackendIdentity::fixture(pid, inode),
+        }
+    }
+
+    #[test]
+    fn m29c_selection_readback_book_binds_owner_view_backend_attempt_and_rejects_stale_delayed_results() {
+        let mut book = SelectionReadbackBook::new();
+        let now = Instant::now();
+        let action_42 = app_action(42, Some("GE-Proton10-34"));
+        let action_99 = app_action(99, Some("GE-Proton10-34"));
+
+        // 1. New rejected attempt supersedes an earlier in-flight attempt so a
+        //    delayed completion cannot repopulate the cleared diagnostic.
+        let v1 = book.begin_visit(Some(101));
+        let a1 = book.begin_attempt(v1).expect("first attempt");
+        let t1 = book
+            .arm_ticket(v1, backend(1, 2001, 5001), a1)
+            .expect("first ticket");
+        // Newer attempt arrives (and is rejected without publishing).
+        let a2 = book.begin_attempt(v1).expect("second attempt");
+        assert!(a2 > a1);
+        assert!(
+            !book.publish_with(&t1, &action_42, now, LocalSelectionReadback::bind),
+            "delayed completion from superseded attempt must not publish"
+        );
+        assert_eq!(
+            book.readback_with(Some(101), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            None
+        );
+
+        // 2. Retired handle or changed backend identity blocks delayed publication.
+        let t2 = book
+            .arm_ticket(v1, backend(1, 2001, 5001), a2)
+            .expect("second ticket");
+        let wrong_backend = SelectionTicket {
+            backend: backend(1, 2002, 5002),
+            ..t2.clone()
+        };
+        assert!(!book.publish_with(&wrong_backend, &action_42, now, LocalSelectionReadback::bind));
+        book.retire_handle(v1, 1);
+        assert!(
+            !book.publish_with(&t2, &action_42, now, LocalSelectionReadback::bind),
+            "delayed completion after handle close must not publish"
+        );
+
+        // 3. Closed visit blocks delayed publication; close-reopen clears old
+        //    diagnostic and exact retired-visit clear preserves the newer visit.
+        let a3 = book.begin_attempt(v1).expect("third attempt");
+        let t3 = book
+            .arm_ticket(v1, backend(2, 2001, 5001), a3)
+            .expect("third ticket");
+        assert!(book.publish_with(&t3, &action_42, now, LocalSelectionReadback::bind));
+        assert_eq!(
+            book.readback_with(Some(101), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            Some((t!("App {id}", id = 42), true))
+        );
+        // Normal close ends future publication for v1.
+        book.close_visit(v1);
+        assert!(!book.publish_with(&t3, &action_42, now, LocalSelectionReadback::bind));
+        // Reopening Wine Cellar starts v2 and clears v1's readback immediately.
+        let v2 = book.begin_visit(Some(101));
+        assert_ne!(v1.view, v2.view);
+        assert_eq!(
+            book.readback_with(Some(101), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            None
+        );
+        assert!(
+            !book.publish_with(&t3, &action_42, now, LocalSelectionReadback::bind),
+            "old visit completion cannot repopulate after close-reopen"
+        );
+
+        // Publish on v2; retiring/clearing exact old visit v1 must NOT clear v2!
+        let a4 = book.begin_attempt(v2).expect("v2 attempt");
+        let t4 = book
+            .arm_ticket(v2, backend(1, 3001, 6001), a4)
+            .expect("v2 ticket");
+        assert!(book.publish_with(&t4, &action_99, now, LocalSelectionReadback::bind));
+        book.clear_for_visit(v1);
+        book.retire_visit(v1);
+        assert_eq!(
+            book.readback_with(Some(101), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            Some((t!("App {id}", id = 99), true)),
+            "clearing retired v1 must preserve newer visit v2 readback"
+        );
+
+        // 4. Foreign owner cannot read v2's diagnostic; owner switch retires v2
+        //    and blocks v2's delayed result even if original owner returns.
+        assert_eq!(
+            book.readback_with(Some(202), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            None
+        );
+        assert_eq!(
+            book.readback_with(None, now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            None
+        );
+        book.sync_owner(Some(202));
+        assert_eq!(
+            book.readback_with(Some(101), now, |_| Ok(Some("GE-Proton10-34".into())), |_| true),
+            None
+        );
+        assert!(
+            !book.publish_with(&t4, &action_99, now, LocalSelectionReadback::bind),
+            "delayed completion cannot repopulate after owner change"
+        );
+
+        // 5. Private non-cacheable readback re-reads every time and clears on Err.
+        let v3 = book.begin_visit(Some(202));
+        let a5 = book.begin_attempt(v3).expect("v3 attempt");
+        let t5 = book
+            .arm_ticket(v3, backend(1, 4001, 7001), a5)
+            .expect("v3 ticket");
+        assert!(book.publish_with(&t5, &action_42, now, LocalSelectionReadback::bind));
+        let mut calls = 0usize;
+        assert_eq!(
+            book.readback_with(
+                Some(202),
+                now,
+                |_| {
+                    calls += 1;
+                    Ok(Some("GE-Proton10-34".into()))
+                },
+                |_| false,
+            ),
+            Some((t!("App {id}", id = 42), true))
+        );
+        assert_eq!(
+            book.readback_with(
+                Some(202),
+                now + Duration::from_millis(100),
+                |_| {
+                    calls += 1;
+                    Ok(None)
+                },
+                |_| false,
+            ),
+            Some((t!("App {id}", id = 42), false))
+        );
+        assert_eq!(calls, 2, "private readback must never reuse the ordinary cache");
+        assert_eq!(
+            book.readback_with(
+                Some(202),
+                now + Duration::from_millis(200),
+                |_| Err(std::io::ErrorKind::PermissionDenied.into()),
+                |_| false,
+            ),
+            None
+        );
+        assert!(book.latest.is_none(), "readback error must clear diagnostic");
     }
 }
