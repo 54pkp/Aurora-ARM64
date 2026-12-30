@@ -66,8 +66,50 @@ enum GameSort {
     Name,
 }
 
+/// A cached successful profile page or list is not proof of current access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProfileContentAccess { Open, Unconfirmed, FriendsOnly, Private, Offline }
+
+fn profile_content_access(
+    viewer: Option<SteamId>, subject: SteamId, live: bool, visibility: Visibility, friend: bool,
+) -> ProfileContentAccess {
+    use ProfileContentAccess::*;
+    if subject != 0 && viewer == Some(subject) { return Open; }
+    if subject == 0 || viewer.is_none() || !live { return Offline; }
+    match visibility {
+        Visibility::Public => Open,
+        Visibility::FriendsOnly if friend => Open,
+        Visibility::FriendsOnly => FriendsOnly,
+        Visibility::Private => Private,
+        Visibility::Unknown => Unconfirmed,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ProfileSurface {
+    viewer: Option<SteamId>,
+    epoch: u64,
+    subject: SteamId,
+    access: ProfileContentAccess,
+    steam_layout: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ProfileListReturn { generation: u64, destination: Section, source: egui::Id }
+
+impl ProfileListReturn {
+    fn matches(self, generation: u64, destination: Section, source: egui::Id) -> bool {
+        self.generation == generation && self.destination == destination && self.source == source
+    }
+}
+
 #[derive(Default)]
 pub struct Profile {
+    surface: Option<ProfileSurface>,
+    surface_generation: u64,
+    list_return: Option<ProfileListReturn>,
+    returning_to_profile: bool,
+    restricted_section: Option<Section>,
     owner: Option<SteamId>,
     edit_epoch: u64,
     flags: super::settings::SharedFlags,
@@ -101,7 +143,8 @@ pub struct Profile {
     confirm_clear_aliases: bool,
     alias_menu_epoch: u64,
     social_requested: HashSet<SteamId>,
-    comment_draft: String,
+    /// Draft text belongs to both the current viewer and the profile it targets.
+    comment_drafts: HashMap<(SteamId, SteamId), String>,
     /// Which page of comments shows (first comment's index), per profile.
     comment_start: std::collections::HashMap<SteamId, u32>,
     /// Editing your profile ("Edit profile" pages).
@@ -111,6 +154,92 @@ pub struct Profile {
 impl Profile {
     pub fn new(flags: super::settings::SharedFlags) -> Self {
         Self { flags, ..Self::default() }
+    }
+
+    fn bind_surface(&mut self, surface: ProfileSurface) -> bool {
+        if self.surface == Some(surface) { return false; }
+        self.surface = Some(surface);
+        self.surface_generation = self.surface_generation.wrapping_add(1);
+        self.list_return = None;
+        self.returning_to_profile = false;
+        true
+    }
+
+    fn press_profile_list_link(&mut self, response: &egui::Response, section: Section) -> bool {
+        if self.returning_to_profile && self.list_return.is_some_and(|saved|
+            saved.matches(self.surface_generation, section, response.id))
+            && response.enabled()
+        {
+            response.request_focus();
+            response.scroll_to_me(Some(Align::Center));
+            self.list_return = None;
+        }
+        if !response.clicked() { return false; }
+        self.list_return = Some(ProfileListReturn {
+            generation: self.surface_generation, destination: section, source: response.id,
+        });
+        true
+    }
+
+    fn restricted_page(
+        &mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId,
+        access: ProfileContentAccess, changed: bool,
+    ) {
+        use ProfileContentAccess::*;
+        ui.add_space(40.0);
+        w::centered(ui, PAGE_W, 0.0, |ui| {
+            panel(ui, t, |ui| {
+                if self.section != Section::Profile {
+                    let back = w::button(ui, t, Some(icons::ARROW_LEFT),
+                        t!("Back to profile"), w::Kind::Ghost, w::Size::Sm);
+                    if back.clicked() && !changed {
+                        ctx.navigate("profile", Some(id.to_string()));
+                    }
+                    if changed && back.enabled() { back.request_focus(); }
+                    ui.add_space(8.0);
+                }
+                let name = profile_persona(ctx.state, id).name;
+                if !name.is_empty() {
+                    ui.add(egui::Label::new(w::text_bold(name, 24.0, t.text)).wrap());
+                }
+                let title = match access {
+                    FriendsOnly => t!("This profile is visible to friends only"),
+                    Private => t!("This profile is private"),
+                    Unconfirmed => t!("Couldn't open this profile"),
+                    Offline => t!("This page needs a connection to Steam."),
+                    Open => return,
+                };
+                ui.add(egui::Label::new(w::text_bold(title, 16.0, t.text)).wrap());
+                if matches!(access, FriendsOnly | Private) {
+                    ui.add(egui::Label::new(w::text(t!("Games, inventory and friends are hidden by its owner."), 13.0, t.text_dim)).wrap());
+                }
+                if access == Unconfirmed {
+                    if self.requested.contains(&id) {
+                        ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+                    } else if w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                        && self.requested.insert(id)
+                    {
+                        ctx.send(Command::LoadProfile { steam_id: id });
+                    }
+                }
+                if self.section == Section::Profile {
+                    ui.horizontal_wrapped(|ui| {
+                        if profile_can_open_chat(ctx.state, id)
+                            && w::button(ui, t, Some(icons::CHAT), t!("Send a message"), w::Kind::Primary, w::Size::Sm).clicked()
+                        {
+                            ctx.act(extensions::Action::OpenChat(id));
+                        }
+                        if w::button(ui, t, Some(icons::EXTERNAL), t!("View on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
+                            crate::links::open_page(ui.ctx(), &format!("https://steamcommunity.com/profiles/{id}"));
+                        }
+                        if w::button(ui, t, Some(icons::COPY), t!("Copy SteamID"), w::Kind::Ghost, w::Size::Sm).clicked() {
+                            ui.ctx().copy_text(id.to_string());
+                            ctx.toast(t!("SteamID copied"));
+                        }
+                    });
+                }
+            });
+        });
     }
 
     fn retire_alias_menu(&mut self) {
@@ -136,6 +265,7 @@ impl Extension for Profile {
                 owner: self.owner,
                 edit_epoch: self.edit_epoch.wrapping_add(1),
                 alias_menu_epoch: self.alias_menu_epoch.wrapping_add(1),
+                surface_generation: self.surface_generation.wrapping_add(1),
                 flags: self.flags.clone(),
                 ..Default::default()
             };
@@ -171,10 +301,12 @@ impl Extension for Profile {
                 Err(e) => ctx.toast(t!("Couldn't clear the name history: {error}", error = i18n::tr_dyn(e))),
             }
         }
-        if let client::Event::CommentPosted { result, .. } = event {
+        if let client::Event::CommentPosted { steam_id, result } = event {
             match result {
                 Ok(()) => {
-                    self.comment_draft.clear();
+                    if let Some(viewer) = crate::offline_ui::session_owner(ctx.state) {
+                        self.comment_drafts.remove(&(viewer, *steam_id));
+                    }
                     ctx.toast(t!("Comment posted"));
                 }
                 Err(e) => ctx.toast(t!("Couldn't post the comment: {error}", error = i18n::tr_dyn(e))),
@@ -185,12 +317,16 @@ impl Extension for Profile {
     fn on_navigate(&mut self, _page: &str, arg: Option<&str>) {
         // Modal consent belongs to the profile route that opened it.
         self.retire_alias_menu();
+        let previous_subject = self.viewing;
+        let previous_section = self.section;
+        self.returning_to_profile = false;
         // "edit" or "edit/<section>": your profile's settings.
         if let Some(rest) = arg.and_then(|a| a.strip_prefix("edit")) {
             if rest.is_empty() || rest.starts_with('/') {
                 self.viewing = None;
                 self.vanity = None;
                 self.section = Section::Edit;
+                self.list_return = None;
                 self.edit.section = edit::Section::from_arg(rest.trim_start_matches('/'));
                 return;
             }
@@ -204,6 +340,15 @@ impl Extension for Profile {
             parts.next();
         }
         self.section = Section::from_slug(parts.next());
+        self.returning_to_profile = self.section == Section::Profile
+            && self.vanity.is_none() && previous_subject == self.viewing
+            && self.list_return.is_some_and(|saved| saved.destination == previous_section);
+        if !self.returning_to_profile
+            && (!self.list_return.is_some_and(|saved| saved.destination == self.section)
+                || previous_subject != self.viewing && previous_subject.is_some())
+        {
+            self.list_return = None;
+        }
         self.review_page = 1;
         if self.section == Section::Cards {
             self.cards = (parts.next().and_then(|a| a.parse().ok()).unwrap_or(0), parts.next() == Some("foil"));
@@ -249,7 +394,8 @@ impl Extension for Profile {
             }
         }
         let id = self.viewing.filter(|id| *id != ctx.state.steam_id).unwrap_or(ctx.state.steam_id);
-        let mine = id != 0 && id == ctx.state.steam_id;
+        let viewer = crate::offline_ui::session_owner(ctx.state);
+        let mine = id != 0 && viewer == Some(id);
         let online = profile_session_live(ctx.state);
         if !mine || !online {
             self.confirm_clear_aliases = false;
@@ -263,13 +409,21 @@ impl Extension for Profile {
         }
         let friend = ctx.state.friends.get(&id) == Some(&Relationship::Friend);
         let visibility = ctx.state.profiles.get(&id).map(|i| i.visibility).unwrap_or_default();
-        // Whether Steam will show us this profile's games, inventory and friends.
-        let open = mine
-            || match visibility {
-                Visibility::Public | Visibility::Unknown => true,
-                Visibility::FriendsOnly => friend,
-                Visibility::Private => false,
-            };
+        let access = profile_content_access(viewer, id, online, visibility, friend);
+        let changed = self.bind_surface(ProfileSurface {
+            viewer, epoch: ctx.state.launch_epoch, subject: id, access, steam_layout: steam_profile_ui,
+        });
+        // Gate both presentations before direct subpage routing, decoration or sidebar reads.
+        if access != ProfileContentAccess::Open {
+            let new_restricted_route = changed || self.restricted_section != Some(self.section);
+            self.restricted_section = Some(self.section);
+            ui.push_id(("profile-restricted", self.surface_generation, self.section), |ui| {
+                self.restricted_page(ui, &t, ctx, id, access, new_restricted_route);
+            });
+            return;
+        }
+        self.restricted_section = None;
+        let open = true;
         if online && id != 0 && open && !ctx.state.player_games.contains_key(&id) && self.games_requested.insert(id) {
             ctx.send(Command::LoadPlayerGames { steam_id: id, language: i18n::language().steam_name().into() });
         }
@@ -287,7 +441,13 @@ impl Extension for Profile {
         crate::links::page_url_menu(ui, &format!("https://steamcommunity.com/profiles/{id}/{path}"));
 
         if !steam_profile_ui {
-            self.classic_page(ui, &t, ctx, id, open);
+            ui.push_id(("profile-classic", self.surface_generation, self.section), |ui| {
+                self.classic_page(ui, &t, ctx, id, open);
+            });
+            if self.returning_to_profile {
+                self.list_return = None;
+                self.returning_to_profile = false;
+            }
             return;
         }
         let persona = profile_persona(ctx.state, id);
@@ -319,7 +479,9 @@ impl Extension for Profile {
         let is_game_profile = matches!(self.cached_profile_page(ctx.state, id), Some(Ok(p)) if p.theme == "GameProfile");
         let bg_full = info.as_ref().is_some_and(|i| i.background_full);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        egui::ScrollArea::vertical()
+            .id_salt(("profile", self.surface_generation, self.section, (self.section == Section::Cards).then_some(self.cards)))
+            .auto_shrink([false, false]).show(ui, |ui| {
             // As on Steam, the background belongs to the page: its own size,
             // centered at the top ("Full Screen": as wide as the window), and
             // it scrolls away with the content.
@@ -471,7 +633,7 @@ impl Extension for Profile {
                                 match info.as_ref().map(|i| i.summary.trim_end().trim_start_matches(|c: char| c.is_ascii_whitespace()).to_string()) {
                                     Some(s) if !s.trim().is_empty() => {
                                         // Steam's BBCode, emoticons and emoji, like the real profile.
-                                        summary(ui, &t, ctx, id, &s);
+                                        summary(ui, &t, ctx, id, self.surface_generation, self.alias_menu_epoch, &s);
                                     }
                                     Some(_) => {
                                         ui.label(w::text(t!("No profile summary yet."), 13.5, t.text_faint));
@@ -501,25 +663,10 @@ impl Extension for Profile {
                 left_ui.set_width(left_w);
                 {
                     let ui = &mut left_ui;
-                        // The in-game status is only in the right column, as on Steam.
-                        if open {
-                            // Like Steam: showcases, recent activity, comments.
-                            self.showcases(ui, &t, ctx, id);
-                            self.recent_activity(ui, &t, ctx, id);
-                            self.comments(ui, &t, ctx, id, mine);
-                        } else {
-                            panel(ui, &t, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(w::text(icons::LOCK_SIMPLE, 26.0, t.text_dim));
-                                    ui.add_space(6.0);
-                                    ui.vertical(|ui| {
-                                        let title = if visibility == Visibility::FriendsOnly { t!("This profile is visible to friends only") } else { t!("This profile is private") };
-                                        ui.label(w::text_bold(title, 16.0, t.text));
-                                        ui.label(w::text(t!("Games, inventory and friends are hidden by its owner."), 13.0, t.text_dim));
-                                    });
-                                });
-                            });
-                        }
+                    // Access was proved before any of the companion views are drawn.
+                    self.showcases(ui, &t, ctx, id);
+                    self.recent_activity(ui, &t, ctx, id);
+                    self.comments(ui, &t, ctx, id, mine);
                 }
                 // Steam's right column is its own box with its content 10 px
                 // in, 12 px away from the left column.
@@ -558,6 +705,11 @@ impl Extension for Profile {
             });
             ui.add_space(40.0);
         });
+        if self.returning_to_profile {
+            // Never restore to a different row or steal focus on a later repaint.
+            self.list_return = None;
+            self.returning_to_profile = false;
+        }
         if mine && online {
             self.clear_aliases_dialog(ui, &t, ctx);
         }
@@ -615,29 +767,30 @@ impl Profile {
         ];
         panel(ui, t, |ui| {
             for (icon, label, count, link) in links {
-                let external = matches!(link, Link::Web(_));
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-                let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
-                let p = ui.painter();
-                p.rect_filled(r, t.corner_small(), w::mix(Color32::TRANSPARENT, t.surface_hover, hover));
-                p.text(pos2(r.left() + 14.0, r.center().y), Align2::CENTER_CENTER, icon, w::font(16.0), t.accent);
-                p.text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, label, w::font_medium(14.0), w::mix(t.text_dim, t.text, hover));
-                if !count.is_empty() {
-                    p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, &count, w::font_bold(14.0), t.text);
-                } else if external {
-                    p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(12.0), t.text_faint);
-                }
-                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                let resp = if external { resp.on_hover_text(t!("Opens in your browser")) } else { resp };
-                if resp.clicked() {
-                    match link {
-                        Link::Page(page, arg) => ctx.navigate(page, arg),
-                        Link::Section(s) => ctx.navigate("profile", Some(format!("{id}/{}", s.slug()))),
-                        Link::Web(url) => {
-                            crate::links::open_page(ui.ctx(), &url);
-                        }
+                ui.push_id(("profile-side-link", id, label), |ui| {
+                    let external = matches!(link, Link::Web(_));
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+                    let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
+                    let p = ui.painter();
+                    p.rect_filled(r, t.corner_small(), w::mix(Color32::TRANSPARENT, t.surface_hover, hover));
+                    p.text(pos2(r.left() + 14.0, r.center().y), Align2::CENTER_CENTER, icon, w::font(16.0), t.accent);
+                    p.text(pos2(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, label, w::font_medium(14.0), w::mix(t.text_dim, t.text, hover));
+                    if !count.is_empty() {
+                        p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, &count, w::font_bold(14.0), t.text);
+                    } else if external {
+                        p.text(pos2(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, icons::EXTERNAL, w::font(12.0), t.text_faint);
                     }
-                }
+                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = if external { resp.on_hover_text(t!("Opens in your browser")) } else { resp };
+                    match link {
+                        Link::Section(s) if self.press_profile_list_link(&resp, s) => {
+                            ctx.navigate("profile", Some(format!("{id}/{}", s.slug())));
+                        }
+                        Link::Page(page, arg) if resp.clicked() => ctx.navigate(page, arg),
+                        Link::Web(url) if resp.clicked() => crate::links::open_page(ui.ctx(), &url),
+                        _ => {}
+                    }
+                });
             }
         });
         if mine {
@@ -748,19 +901,20 @@ impl Profile {
                 }
                 Some(Ok(c)) => c.clone(),
             };
-            if online {
+            if online && let Some(viewer) = crate::offline_ui::session_owner(ctx.state) {
                 // Composer.
+                let draft = self.comment_drafts.entry((viewer, id)).or_default();
                 let hint = if mine { t!("Write a comment on your profile…") } else { t!("Add a comment…") };
-                ui.add(egui::TextEdit::multiline(&mut self.comment_draft).id_salt(("profile-comment", self.edit_epoch)).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
+                ui.add(egui::TextEdit::multiline(draft).id_salt(("profile-comment", self.surface_generation)).hint_text(hint).desired_rows(2).desired_width(f32::INFINITY).margin(vec2(10.0, 8.0))).with_edit_menu();
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    let text = self.comment_draft.trim().to_string();
+                    let text = draft.trim().to_string();
                     ui.add_enabled_ui(!text.is_empty() && text.chars().count() <= 1000, |ui| {
                         if w::button(ui, t, Some(icons::SEND), t!("Post comment"), w::Kind::Primary, w::Size::Sm).clicked() {
                             ctx.send(Command::PostComment { steam_id: id, text });
                         }
                     });
-                    ui.label(w::text(format!("{}/1000", self.comment_draft.chars().count()), 11.5, t.text_faint));
+                    ui.label(w::text(format!("{}/1000", draft.chars().count()), 11.5, t.text_faint));
                 });
                 ui.add_space(8.0);
             }
@@ -1075,14 +1229,18 @@ const SUMMARY_CLIPPED: f32 = 57.0;
 
 /// The profile summary, cut to Steam's height. When it runs longer,
 /// "View more info" opens the whole of it in an "Info" dialog, like Steam.
-fn summary(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, text: &str) {
-    let open_id = egui::Id::unique(("aurora-profile-summary-open", id));
+fn profile_summary_bounds(width: f32, height: f32) -> (f32, f32) {
+    ((width - 48.0).clamp(1.0, 620.0), (height - 92.0).clamp(1.0, 480.0))
+}
+
+fn summary(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, generation: u64, visit: u64, text: &str) {
+    let open_id = egui::Id::unique(("aurora-profile-summary-open", id, generation, visit));
     let top = ui.cursor().min;
     let width = ui.available_width();
     // Steam's 76 px / 57 px on its fixed 18 px lines are 4 and 3 lines. Our
     // rows vary with the font and inline pictures, so lines are counted:
     // the text's own lines, or (when it wraps) last frame's height in rows.
-    let height_id = egui::Id::unique(("aurora-profile-summary-height", id));
+    let height_id = egui::Id::unique(("aurora-profile-summary-height", id, generation, width.to_bits(), ui.ctx().pixels_per_point().to_bits()));
     let measured = ui.ctx().data(|d| d.get_temp::<f32>(height_id)).unwrap_or(0.0);
     let lines = ui::steam_text::line_count(&ui::steam_text::parse(text, ui::steam_text::Mode::Markup)).max(1);
     let row = ui.text_style_height(&egui::TextStyle::Body).max(SUMMARY_TEXT * 1.35) + 2.0;
@@ -1110,8 +1268,10 @@ fn summary(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, text: &str) {
     }
     let mut close = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let mut follow = None;
-    let modal = w::modal(ui.ctx(), egui::Id::unique(("aurora-profile-summary-modal", id))).show(ui.ctx(), |ui| {
-        ui.set_width(620.0);
+    let screen = ui.ctx().content_rect();
+    let (body_width, body_height) = profile_summary_bounds(screen.width(), screen.height());
+    let modal = w::modal(ui.ctx(), open_id.with("modal")).show(ui.ctx(), |ui| {
+        ui.set_width(body_width);
         ui.horizontal(|ui| {
             ui.label(w::text_bold(t!("Info"), 20.0, t.text));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1121,7 +1281,7 @@ fn summary(ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, text: &str) {
             });
         });
         ui.add_space(10.0);
-        egui::ScrollArea::vertical().max_height(480.0).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height(body_height).auto_shrink([false, true]).show(ui, |ui| {
             follow = ui::steam_text::show(ui, t, text, ui::steam_text::Mode::Markup, 15.0, t.text);
         });
     });
@@ -1253,6 +1413,51 @@ fn badge_icon(ui: &mut Ui, t: &Theme, badge: &model::Badge, size: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn denied_profile_content_does_not_trust_cached_success_or_old_friend_status() {
+        use super::{ProfileContentAccess::*, profile_content_access};
+        use model::Visibility;
+        assert_eq!(profile_content_access(Some(7), 9, true, Visibility::Public, false), Open);
+        assert_eq!(profile_content_access(Some(7), 9, true, Visibility::FriendsOnly, true), Open);
+        assert_eq!(profile_content_access(Some(7), 9, true, Visibility::FriendsOnly, false), FriendsOnly);
+        assert_eq!(profile_content_access(Some(7), 9, true, Visibility::Private, true), Private);
+        assert_eq!(profile_content_access(Some(7), 9, true, Visibility::Unknown, true), Unconfirmed);
+        assert_eq!(profile_content_access(Some(7), 9, false, Visibility::FriendsOnly, true), Offline);
+        assert_eq!(profile_content_access(None, 9, true, Visibility::Public, true), Offline);
+        assert_eq!(profile_content_access(Some(7), 7, false, Visibility::Private, false), Open);
+        assert_eq!(profile_content_access(None, 0, false, Visibility::Unknown, false), Offline);
+    }
+
+    #[test]
+    fn profile_sidebar_return_cannot_retarget_a_different_row_or_scope() {
+        use super::{Profile, ProfileContentAccess, ProfileListReturn, ProfileSurface, Section};
+        let mut profile = Profile::default();
+        let scope = ProfileSurface { viewer: Some(7), epoch: 1, subject: 9,
+            access: ProfileContentAccess::Open, steam_layout: true };
+        assert!(profile.bind_surface(scope));
+        let row = egui::Id::new("games");
+        let saved = ProfileListReturn { generation: profile.surface_generation,
+            destination: Section::Games, source: row };
+        profile.list_return = Some(saved);
+        assert!(!profile.bind_surface(scope));
+        assert!(saved.matches(profile.surface_generation, Section::Games, row));
+        assert!(!saved.matches(profile.surface_generation, Section::Reviews, row));
+        assert!(!saved.matches(profile.surface_generation, Section::Games, egui::Id::new("other games")));
+        assert!(profile.bind_surface(ProfileSurface { access: ProfileContentAccess::Private, ..scope }));
+        assert!(profile.list_return.is_none());
+        assert!(!saved.matches(profile.surface_generation, Section::Games, row));
+        assert!(profile.bind_surface(ProfileSurface { subject: 10, ..scope }));
+        assert!(profile.bind_surface(ProfileSurface { subject: 10, epoch: 2, ..scope }));
+        assert!(profile.bind_surface(ProfileSurface { viewer: Some(8), subject: 10, epoch: 2, ..scope }));
+    }
+
+    #[test]
+    fn long_summary_body_is_bounded_on_short_and_narrow_surfaces() {
+        use super::profile_summary_bounds;
+        assert_eq!(profile_summary_bounds(320.0, 240.0), (272.0, 148.0));
+        assert_eq!(profile_summary_bounds(1440.0, 960.0), (620.0, 480.0));
+        assert_eq!(profile_summary_bounds(10.0, 20.0), (1.0, 1.0));
+    }
     use super::{Profile, profile_can_open_chat, profile_persona, project_profile_presence};
     use extensions::Extension;
     use model::Relationship;
