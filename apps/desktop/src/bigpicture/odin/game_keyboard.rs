@@ -8,7 +8,7 @@
 use super::super::{
     Press, is_steam_skin_ctx,
     osk::{self, OskInput, OskState},
-    osk_draft_text::DraftTextInput,
+    osk_draft_text::{DraftEdit, DraftTextInput},
     osk_prefs::{OskInputLanguage, OskPositionSurface, OskPreferences, OskThemePreset},
     paint,
     steam_skin_osk::OskSkinColors,
@@ -357,10 +357,9 @@ fn paint_multiline_field(
     active: bool,
     caret: usize,
     selected_all: bool,
-) {
-    if inner.width() < 4.0 || inner.height() < 4.0 {
-        return;
-    }
+) -> Option<(std::sync::Arc<egui::Galley>, egui::Pos2)> {
+    if inner.width() < 4.0 || inner.height() < 4.0 { return None; }
+    let mut ink = None;
     let clip = p.with_clip_rect(inner.expand2(vec2(4.0, 2.0)));
     let (caret_pos, line_h) = if text.is_empty() {
         let g = p.layout(placeholder.to_string(), font.clone(), t.text_faint, inner.width());
@@ -387,6 +386,7 @@ fn paint_multiline_field(
             );
             clip.rect_filled(sel, paint::radius(4.0), t.accent.gamma_multiply(0.35));
         }
+        ink = Some((std::sync::Arc::clone(&galley), origin));
         clip.galley(origin, galley, t.text);
         (
             pos2(
@@ -405,6 +405,7 @@ fn paint_multiline_field(
             Stroke::new(2.5, t.accent.gamma_multiply(blink)),
         );
     }
+    ink
 }
 
 // The game-layer owner retains the concrete Cancel cap that actually
@@ -458,6 +459,12 @@ fn game_cancel_touch_interrupted(events: &[egui::Event]) -> bool {
 pub(super) struct Editor {
     osk: OskState,
     cancel_touch: Option<GameCancelTouch>,
+    // Only an actual down on this editor's painted text can select a caret.
+    // The viewport handoff fence below retains no request, text or position.
+    draft_touch: Option<(Id, GameCancelTouch)>,
+    draft_touch_frame: Option<u64>,
+    // A coalesced down+up needs evidence this same editor owned the prior paint.
+    draft_surface: Option<(u64, Id, GameCancelCap)>,
     cancel_touch_frame: Option<f64>,
     prefs_cache: OskPrefsCache,
     physical: DraftTextInput,
@@ -501,6 +508,9 @@ impl Editor {
         Self {
             osk: OskState::game_draft(),
             cancel_touch: None,
+            draft_touch: None,
+            draft_touch_frame: None,
+            draft_surface: None,
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
@@ -562,6 +572,9 @@ impl Editor {
         Self {
             osk,
             cancel_touch: None,
+            draft_touch: None,
+            draft_touch_frame: None,
+            draft_surface: None,
             cancel_touch_frame: None,
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
@@ -718,6 +731,9 @@ impl Editor {
     // A close can precede dispatch of a Steamworks reply. Freeze text but
     // retire all physical/pointer state immediately, not when it is consumed.
     fn release_input(&mut self) {
+        self.draft_touch = None;
+        self.draft_touch_frame = None;
+        self.draft_surface = None;
         self.cancel_touch = None;
         self.cancel_touch_frame = None;
         self.osk.clear_emoji_recent();
@@ -743,6 +759,9 @@ impl Editor {
     }
 
     fn discard_draft(&mut self) {
+        self.draft_touch = None;
+        self.draft_touch_frame = None;
+        self.draft_surface = None;
         self.cancel_touch = None;
         self.cancel_touch_frame = None;
         wipe_draft(&mut self.draft);
@@ -859,6 +878,9 @@ impl Editor {
         if !allow_pinyin { self.osk.allow_pinyin(false); }
         if self.prefs_cache.last_applied.as_ref() != Some(&prefs) {
             // Layout/pref transitions retire the predecessor's captured cap.
+            self.draft_touch = None;
+            self.draft_touch_frame = None;
+            self.draft_surface = None;
             self.cancel_touch = None;
             self.cancel_touch_frame = None;
             self.prefs_cache.last_applied = Some(prefs.clone());
@@ -1390,15 +1412,7 @@ impl Editor {
         let escape = ui.input(|i| i.events.iter().any(osk::draft_escape_edge));
         let accept_physical = !retired && !self.is_password() && !input.back && !escape
             && ui.is_enabled() && ui.is_visible() && self.osk.accepts_input(ui.ctx());
-        let (physical_text, mut physical_typing) = self.physical.take_frame(ui.ctx(), accept_physical);
-        let physical_backspace = accept_physical && ui.ctx().input_mut(|i| {
-            let hit = i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
-            if hit {
-                i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
-            }
-            hit
-        });
-        physical_typing |= physical_backspace;
+        let (physical_edits, physical_typing) = self.physical.take_edits(ui.ctx(), accept_physical);
         if physical_typing {
             self.osk.reserve_physical_draft_frame(ui.ctx());
         }
@@ -1443,6 +1457,18 @@ impl Editor {
             92.0 * draft_s
         };
         let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
+        let mut draft_hit = None;
+        let game_layer = self.osk.game_layer_back_cancels();
+        let caret_allowed = game_layer && !self.is_password() && !self.fallback && self.exercise.is_none()
+            && matches!(self.status, Status::Active | Status::Waiting)
+            && (self.status == Status::Active || self.is_steamworks_modal())
+            && accept_physical && !physical_typing && !shift_enter && !self.osk.composing()
+            && !self.osk.has_extended_popup() && !ui.ctx().will_discard();
+        let (pressed, down, released, clicked, pointer_pos) = ui.input(|i| {
+            let pointer = &i.pointer;
+            (pointer.primary_pressed(), pointer.primary_down(), pointer.primary_released(),
+                pointer.button_clicked(egui::PointerButton::Primary), pointer.interact_pos())
+        });
         if let Some(box_) = draft_band(screen, osk_h, box_h, dock_top, self.osk.avoid_rect, draft_s) {
             let clipped = p.with_clip_rect(p.clip_rect().intersect(box_));
             let p = &clipped;
@@ -1517,44 +1543,115 @@ impl Editor {
             } else {
                 self.draft.as_str()
             };
-            if multiline {
+            let inner = field.shrink2(vec2(18.0 * draft_s, metrics.inner_pad_y));
+            let font = w::font(metrics.field_font);
+            let multiline_ink = if multiline {
                 paint_multiline_field(
-                    p,
-                    field.shrink2(vec2(18.0 * draft_s, metrics.inner_pad_y)),
-                    visible_draft,
-                    t!("Enter text to insert into the game"),
-                    w::font(metrics.field_font),
-                    &field_theme,
-                    now,
-                    true,
-                    self.osk.caret,
-                    self.osk.selected_all,
-                );
+                    p, inner, visible_draft, t!("Enter text to insert into the game"),
+                    font.clone(), &field_theme, now, true, self.osk.caret, self.osk.selected_all,
+                )
             } else {
                 osk::paint_single_line_field(
-                    p,
-                    field.shrink2(vec2(18.0 * draft_s, metrics.inner_pad_y)),
-                    visible_draft,
-                    t!("Enter text to insert into the game"),
-                    w::font(metrics.field_font),
-                    &field_theme,
-                    now,
-                    true,
-                    self.osk.caret,
-                    self.osk.selected_all,
+                    p, inner, visible_draft, t!("Enter text to insert into the game"),
+                    font.clone(), &field_theme, now, true, self.osk.caret, self.osk.selected_all,
                 );
+                None
+            };
+            let rect = inner.intersect(p.clip_rect()).intersect(screen);
+            if caret_allowed && !visible_draft.is_empty() && rect.is_finite() && rect.is_positive()
+                && inner.width() >= 4.0 && inner.height() >= 4.0
+            {
+                let response = ui.interact(rect, ui.id().with("game-draft-ink"), egui::Sense::CLICK);
+                let caret = pointer_pos.filter(|&at| rect.contains(at) && response.contains_pointer()
+                    && ui.ctx().memory(|m| m.allows_interaction(ui.layer_id())
+                        && m.layer_id_at(at).is_none_or(|top| top == ui.layer_id()))).and_then(|at| {
+                    if multiline {
+                        multiline_ink.as_ref().map(|(galley, origin)| {
+                            super::super::steam_ui::chrome::launcher_caret::launcher_caret_from_paint(
+                                visible_draft, galley, *origin, at,
+                            )
+                        })
+                    } else {
+                        Some(osk::library_launcher_caret_at(p, inner, visible_draft, font,
+                            field_theme.text, self.osk.caret, at))
+                    }
+                });
+                // Only compare geometry and draft revision within this edit owner.
+                let revision = Id::new((visible_draft, self.osk.caret, self.osk.selected_all,
+                    ui.layer_id(), [inner.min.x, inner.min.y, inner.max.x, inner.max.y].map(f32::to_bits)));
+                let cap = GameCancelCap { rect, screen, scale: draft_s,
+                    pixels_per_point: ui.ctx().pixels_per_point(), steam_skin };
+                draft_hit = Some((revision, cap, response, caret));
             }
         }
         let spelling = self.osk.draft_spelling();
-        // Sample the actual primary pointer stream before drawing. The game
-        // layer's Cancel cap has the same semantic ID on the base layouts,
-        // emoji and symbols; it is not the launcher's Back-to-tab button.
-        let game_layer = self.osk.game_layer_back_cancels();
-        let (pressed, down, released, clicked, pointer_pos) = ui.input(|i| {
-            let pointer = &i.pointer;
-            (pointer.primary_pressed(), pointer.primary_down(), pointer.primary_released(),
-                pointer.button_clicked(egui::PointerButton::Primary), pointer.interact_pos())
-        });
+        // No text or target crosses a handoff. The one-frame ownership bit
+        // only drains a held gesture's release/RT in a replacement editor.
+        let fence = Id::new(("game-draft-tap-held", ui.ctx().viewport_id()));
+        let last_held = ui.ctx().data(|d| d.get_temp::<u64>(fence));
+        let inherited = game_layer && !pressed && (down || released)
+            && last_held.is_some_and(|f| frame.saturating_sub(f) <= 1);
+        let prior = self.draft_touch;
+        let mut draft_owned = self.draft_touch_frame == Some(frame) || inherited || prior.is_some();
+        let mut picked = None;
+        if self.draft_touch_frame != Some(frame) {
+            let interrupted = ui.input(|i| game_cancel_touch_interrupted(&i.raw.events)
+                || (prior.is_some() && i.raw.events.iter().any(|e| matches!(e,
+                    egui::Event::Touch { phase: egui::TouchPhase::Start, .. })))
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)
+                    | egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)))
+                || i.multi_touch().is_some());
+            self.draft_touch = None;
+            if !interrupted && let Some((revision, cap, response, caret)) = draft_hit.as_ref() {
+                if let Some((old_revision, mut tap)) = prior {
+                    tap.valid &= old_revision == *revision && caret.is_some()
+                        && tap.still_on(Some(*cap), pointer_pos);
+                    if released && response.clicked_by(egui::PointerButton::Primary)
+                        && tap.clicked(Some(*cap), pointer_pos, pressed, released, clicked)
+                    {
+                        picked = *caret;
+                    } else if down && !pressed && !released {
+                        self.draft_touch = Some((old_revision, tap));
+                    }
+                } else if pressed && released && clicked && caret.is_some()
+                    && response.clicked_by(egui::PointerButton::Primary)
+                {
+                    // A whole click can arrive within one frame. A single
+                    // projected UP, or an old/new pair in a fresh editor,
+                    // never proves that this editor owned its DOWN.
+                    draft_owned = true;
+                    let same = self.draft_surface.is_some_and(|(f, id, old)| {
+                        f.checked_add(1) == Some(frame) && id == *revision && old == *cap
+                    });
+                    let complete = ui.input(|i| {
+                        let mut edges = i.raw.events.iter().filter_map(|e| match e {
+                            egui::Event::PointerButton { button: egui::PointerButton::Primary,
+                                pressed, pos, .. } => Some((*pressed, *pos)),
+                            _ => None,
+                        });
+                        matches!((edges.next(), edges.next(), edges.next()),
+                            (Some((true, start)), Some((false, end)), None)
+                            if cap.rect.contains(start) && cap.rect.contains(end))
+                    });
+                    if same && complete { picked = *caret; }
+                } else if pressed && down && !released && caret.is_some()
+                    && response.is_pointer_button_down_on()
+                {
+                    self.draft_touch = Some((*revision, GameCancelTouch { cap: *cap, valid: true }));
+                    draft_owned = true;
+                }
+            }
+        }
+        if draft_owned {
+            self.draft_touch_frame = Some(frame);
+            if down && !released {
+                ui.ctx().data_mut(|d| d.insert_temp(fence, frame));
+            } else {
+                ui.ctx().data_mut(|d| d.remove::<u64>(fence));
+            }
+            input = OskInput::default();
+            self.osk.reserve_physical_draft_frame(ui.ctx());
+        }
         let previous_touch = self.cancel_touch;
         let explicit_cancel = input.back || escape;
         let interrupted_touch = game_layer
@@ -1629,24 +1726,49 @@ impl Editor {
                     && matches!(a, osk::OverlayAction::Hide | osk::OverlayAction::Escape)
             });
         }
-        if physical_typing && !cancel_owned_frame {
+        // Recheck the actual, armed keyboard and clip after this pass painted.
+        // A partially clipped dock need not expose its Cancel cap. At least
+        // one *current*, interactive keyboard target must still be registered.
+        let live_panel = self.osk.focus.first_drawer_page_item()
+            .is_some_and(|id| self.osk.focus.exists(id));
+        let unobscured = live_panel && !self.osk.has_extended_popup() && !self.osk.composing()
+            && draft_hit.as_ref().is_some_and(|(_, cap, _, _)| {
+                osk::painted_keyboard_rect(ui.ctx())
+                    .is_some_and(|dock| !dock.intersect(cap.rect).is_positive())
+            });
+        self.draft_surface = draft_hit.as_ref().filter(|_| unobscured)
+            .map(|(id, cap, _, _)| (frame, *id, *cap));
+        if draft_owned {
+            // A caret tap is not an edit, confirm, focus change or callback.
+            if !unobscured { self.draft_touch = None; }
+            if unobscured && !cancel_owned_frame && let Some(caret) = picked {
+                self.osk.apply_launcher_caret(ui.ctx(), caret);
+            }
+            actions.clear();
+        } else if physical_typing && !cancel_owned_frame {
             if self.osk.physical_draft_frame(ui.ctx()) && actions.is_empty() {
-                if !physical_text.is_empty() {
-                    self.osk.retire_for_physical_text();
-                    let max_chars = self.effective_max_chars();
-                    let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
-                    if used + physical_text.chars().count() > max_chars {
-                        self.too_long = true;
-                    } else if osk::insert_text_at_caret(
-                        &mut self.osk, &mut self.draft, &physical_text, Some(max_chars), false,
-                    ) {
-                        self.delivery_rejected = false;
-                        self.too_long = false;
+                for edit in physical_edits {
+                    match edit {
+                        DraftEdit::Literal(text) => {
+                            self.osk.retire_for_physical_text();
+                            let max_chars = self.effective_max_chars();
+                            let used = if self.osk.selected_all { 0 } else { self.draft.chars().count() };
+                            if used + text.chars().count() > max_chars {
+                                self.too_long = true;
+                            } else if osk::insert_text_at_caret(
+                                &mut self.osk, &mut self.draft, &text, Some(max_chars), false,
+                            ) {
+                                self.delivery_rejected = false;
+                                self.too_long = false;
+                            }
+                        }
+                        DraftEdit::Backspace => {
+                            let before = self.osk.draft_spelling();
+                            let deletion = self.osk.physical_draft_backspace();
+                            self.finish_frame(before, &deletion);
+                        }
                     }
                     ui.ctx().request_repaint();
-                }
-                if physical_backspace {
-                    actions.extend(self.osk.physical_draft_backspace());
                 }
             }
         } else if newline && !cancel_owned_frame {
@@ -4512,6 +4634,163 @@ mod tests {
 
         assert!(!e.closed);
         assert_eq!(e.osk.theme_preset, OskThemePreset::HighContrast);
+    }
+
+    /// Synthetic game requests only. Drive the production painter and input
+    /// gates; no game, Wayland endpoint, external focus or RPC is constructed.
+    fn m29d_modal(text: &str, multiline: bool, password: bool, request_id: u64) -> Editor {
+        let mut ed = Editor::for_steamworks(SteamworksTextInputRequest {
+            app_id: 1, token: "fixture".into(), pid: 1, request_id,
+            floating: false, password, multiline, description: String::new(),
+            char_max: 512, existing_text: text.into(), rect: None,
+        });
+        ed.osk.instant_menus = true;
+        ed.osk.nav_sounds = false;
+        ed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn m29d_frame(ctx: &egui::Context, ed: &mut Editor, scale: f32, now: f64,
+        mut keys: Vec<Press>, events: Vec<egui::Event>, clip: Option<Rect>) -> egui::FullOutput {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"),
+                crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+            // A supported nondefault scale uses the supplied host scale; the
+            // production Steam skin and its actual dock remain active.
+            d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY),
+                OskPreferences { scale_pct: 110, ..OskPreferences::default() });
+        });
+        ctx.run_unrendered(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+            focused: true, events, ..Default::default() }, |ui| {
+            if let Some(clip) = clip { ui.set_clip_rect(clip); }
+            ed.frame(ui, screen, scale, &Theme::default(), now, &mut keys);
+        })
+    }
+
+    // Ask the primitive actually painted, not a reconstruction using scale,
+    // panel size, assumed glyph width, or an independent wrap algorithm.
+    fn m29d_previous_stop(out: &egui::FullOutput, text: &str, previous_row: bool)
+        -> (usize, egui::Pos2, usize)
+    {
+        let (shape, clip) = out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text == text => Some((t, s.clip_rect.shrink(5.0))),
+            _ => None,
+        }).expect("painted ordinary draft");
+        let total = text.chars().count();
+        let pos = |index| shape.pos + shape.galley.pos_from_cursor(
+            egui::text::CCursor::new(index)).center().to_vec2();
+        // Avoid selecting a point shared by two stops at a wrap, or an
+        // interior scalar of a combined grapheme. The expected scalar comes
+        // independently from pos_from_cursor, not from the hit-testing code.
+        let (i, at) = (1..total).filter_map(|i| {
+            let at = pos(i);
+            let next = pos(i + 1);
+            let prev = pos(i - 1);
+            let distinct = (next.y - at.y).abs() < 0.01 && next.x > at.x + 0.1;
+            let before = (prev.y - at.y).abs() < 0.01 && at.x > prev.x + 0.1;
+            (distinct && before && clip.contains(at) && (!previous_row || at.y < pos(total).y - 1.0))
+                .then_some((i, at))
+        }).next().expect("visible earlier shaped stop");
+        (i, at, shape.galley.rows.len())
+    }
+
+    #[test]
+    fn m29d_real_paint_taps_select_earlier_visible_rows_and_scrolled_single_line_without_submit() {
+        // The same long source row is wrapped at two different effective scales.
+        let long = "mix abc ".repeat(25);
+        let mut row_counts = Vec::new();
+        for (text, multi, scale) in [
+            ("Cafe\u{301}\nsecond", true, 1.0), (long.as_str(), true, 0.76),
+            (long.as_str(), true, 1.30), (long.as_str(), false, 1.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut ed = m29d_modal(text, multi, false, 1);
+            m29d_frame(&ctx, &mut ed, scale, 1.0, vec![], vec![], None);
+            let out = m29d_frame(&ctx, &mut ed, scale, 1.3, vec![], vec![], None);
+            let (i, at, rows) = m29d_previous_stop(&out, text, multi);
+            if multi && text == long { row_counts.push(rows); }
+            if !multi { assert!(i > 1, "long single line must actually scroll"); }
+            let end = ed.osk.caret;
+            m29d_frame(&ctx, &mut ed, scale, 1.4, vec![Press::Rt], g11_touch(at, true), None);
+            assert_eq!(ed.osk.caret, end);
+            assert!(!ed.closed && ed.take_submission().is_none());
+            m29d_frame(&ctx, &mut ed, scale, 1.5, vec![Press::Rt], g11_touch(at, false), None);
+            assert_eq!((ed.draft.as_str(), ed.osk.caret), (text, i));
+            assert!(!ed.closed && ed.take_submission().is_none());
+            // Subsequent physical text uses that exact caret; tap itself didn't edit.
+            m29d_frame(&ctx, &mut ed, scale, 1.6, vec![], vec![egui::Event::Text("!".into())], None);
+            let mut expected = text.to_owned();
+            let byte = text.char_indices().nth(i).map_or(text.len(), |(at, _)| at);
+            expected.insert(byte, '!');
+            assert_eq!(ed.draft, expected);
+        }
+        assert_eq!(row_counts.len(), 2);
+        assert!(row_counts[0] < row_counts[1], "the scales must exercise different wrapping");
+    }
+
+    #[test]
+    fn m29d_occlusion_replacement_and_b_cancel_retire_caret_and_rt() {
+        for mode in 0..3 {
+            let ctx = egui::Context::default();
+            let text = "fixture only";
+            let mut ed = m29d_modal(text, false, false, 1);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.0, vec![], vec![], None);
+            let out = m29d_frame(&ctx, &mut ed, 1.0, 1.3, vec![], vec![], None);
+            let (_, at, _) = m29d_previous_stop(&out, text, false);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.4, vec![], g11_touch(at, true), None);
+            assert!(ed.draft_touch.is_some());
+            if mode == 1 {
+                ed.dismiss_from_game();
+                ed = m29d_modal(text, false, false, 2);
+            }
+            // Clip out the old field for one release, or replace the request
+            // with identical text/geometry. Neither can transfer input.
+            let clip = (mode == 0).then(|| Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 30.0)));
+            let keys = if mode == 2 { vec![Press::Rt, Press::B] } else { vec![Press::Rt] };
+            m29d_frame(&ctx, &mut ed, 1.0, 1.5, keys, g11_touch(at, false), clip);
+            if mode == 2 {
+                assert!(ed.closed);
+                let reply = ed.take_submission().unwrap().steamworks_reply.unwrap();
+                assert!(!reply.submitted && reply.text == text);
+            } else {
+                assert!(!ed.closed && ed.take_submission().is_none());
+                assert_eq!(ed.draft, text);
+                assert_eq!(ed.osk.caret, text.chars().count());
+            }
+        }
+    }
+
+    #[test]
+    fn m29d_physical_order_in_editor_frames_and_private_ime_fences() {
+        use super::super::super::osk_draft_text::tests::{backspace, enter, preedit};
+        use egui::{Event, ImeEvent};
+        for reverse in [false, true] {
+            let ctx = egui::Context::default();
+            let mut ed = m29d_modal("ab", false, false, 1);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.0, vec![], vec![], None);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.3, vec![], vec![], None);
+            let mut edits = vec![backspace(true, false), Event::Text("c".into())];
+            if reverse { edits.reverse(); }
+            edits.extend([enter(), backspace(false, false)]);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.4, vec![Press::Rt], edits, None);
+            let expected = if reverse { "ab" } else { "ac" };
+            assert_eq!(ed.draft, expected);
+            assert!(!ed.closed && ed.take_submission().is_none());
+            m29d_frame(&ctx, &mut ed, 1.0, 1.5, vec![], vec![preedit("x")], None);
+            m29d_frame(&ctx, &mut ed, 1.0, 1.6, vec![Press::Rt], vec![backspace(true, false),
+                Event::Ime(ImeEvent::Commit("z".into())), Event::Text("z".into()), enter()], None);
+            assert_eq!(ed.draft, format!("{expected}z"));
+            assert!(!ed.closed && ed.take_submission().is_none());
+        }
+        let ctx = egui::Context::default();
+        let mut ed = m29d_modal("private fixture", false, true, 1);
+        m29d_frame(&ctx, &mut ed, 1.0, 1.0, vec![], vec![], None);
+        let before = ed.draft.clone();
+        m29d_frame(&ctx, &mut ed, 1.0, 1.3, vec![], vec![
+            backspace(true, false), Event::Text("c".into()), enter()], None);
+        assert_eq!(ed.draft, before);
+        assert!(!ed.closed && ed.take_submission().is_none());
     }
 
     #[test]

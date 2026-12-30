@@ -4,6 +4,12 @@
 
 use egui::{Context, Event, Id, ImeEvent, Key};
 
+/// Admitted edits from one physical frame; never cached across owners or frames.
+pub(super) enum DraftEdit {
+    Literal(String),
+    Backspace,
+}
+
 #[derive(Default)]
 pub(super) struct DraftTextInput {
     frame: Option<u64>,
@@ -49,6 +55,19 @@ impl DraftTextInput {
     /// Consume this owner's text while it owns the keyboard, even when the
     /// opening edge, a blur or a protected field must discard the text.
     pub(super) fn take_frame(&mut self, ctx: &Context, accept: bool) -> (String, bool) {
+        let (edits, blocked) = self.read_frame(ctx, accept, false);
+        let mut text = String::new();
+        for edit in edits {
+            if let DraftEdit::Literal(part) = edit { text.push_str(&part); }
+        }
+        (text, blocked)
+    }
+
+    pub(super) fn take_edits(&mut self, ctx: &Context, accept: bool) -> (Vec<DraftEdit>, bool) {
+        self.read_frame(ctx, accept, true)
+    }
+
+    fn read_frame(&mut self, ctx: &Context, accept: bool, take_backspace: bool) -> (Vec<DraftEdit>, bool) {
         let frame = ctx.cumulative_frame_nr();
         // Keep only a Boolean ownership fence in the same viewport. A new
         // draft can replace this struct on close before the platform's
@@ -74,7 +93,7 @@ impl DraftTextInput {
         let can_rearm = accept && !replay && self.retired_boundary;
         let mut boundary_seen = false;
         let mut drained_terminal = false;
-        let mut text = String::new();
+        let mut ordered = Vec::new();
         ctx.input_mut(|input| {
             let mut echoes = adjacent_commit_echoes(&input.events).into_iter().peekable();
             // Without surrounding text this draft cannot safely perform the
@@ -83,6 +102,9 @@ impl DraftTextInput {
                 .events
                 .iter()
                 .any(|event| matches!(event, Event::Ime(ImeEvent::DeleteSurrounding { .. })));
+            // Backspace is admitted only after the *whole* IME batch is known.
+            // Carry its original ordinal through the two filtering passes.
+            let mut backspace_ordinals = std::collections::VecDeque::new();
             let mut index = 0;
             input.events.retain(|event| {
                 let at = index;
@@ -168,13 +190,18 @@ impl DraftTextInput {
                         self.inhibits_confirmation = true;
                         return false;
                     }
+                    Event::Key { key: Key::Backspace, .. } if take_backspace => {
+                        backspace_ordinals.push_back(at);
+                        return true;
+                    }
                     _ => return true,
                 };
                 self.inhibits_confirmation = true;
                 if accept && !replay {
-                    text.extend(committed.chars().filter(|c| {
+                    let literal: String = committed.chars().filter(|c| {
                         !c.is_control() && !matches!(*c, '\u{2028}' | '\u{2029}')
-                    }));
+                    }).collect();
+                    if !literal.is_empty() { ordered.push((at, DraftEdit::Literal(literal))); }
                 }
                 false
             });
@@ -187,18 +214,29 @@ impl DraftTextInput {
             }
             input.events.retain(|event| match event {
                 Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
-                Event::Key { key: Key::Backspace, pressed, repeat, .. } => {
-                    if !editable || replay {
+                Event::Key { key: Key::Backspace, pressed, repeat, modifiers, .. } => {
+                    let at = backspace_ordinals.pop_front();
+                    if !editable || replay { return false; }
+                    if *pressed && *repeat {
+                        if !self.draft_backspace_down { return false; }
+                    } else {
+                        self.draft_backspace_down = *pressed;
+                    }
+                    if let Some(at) = at
+                        && *pressed && modifiers.matches_logically(egui::Modifiers::NONE)
+                    {
+                        ordered.push((at, DraftEdit::Backspace));
+                        self.inhibits_confirmation = true;
                         return false;
                     }
-                    if *pressed && *repeat {
-                        return self.draft_backspace_down;
-                    }
-                    self.draft_backspace_down = *pressed;
                     true
                 }
                 _ => true,
             });
+            // A Backspace after Enter owns confirmation in either order.
+            if take_backspace && self.inhibits_confirmation {
+                input.events.retain(|e| !matches!(e, Event::Key { key: Key::Enter, .. }));
+            }
         });
         // A marker alone is not a terminal packet. Resume only after draining
         // the old batch, or after a nonempty preedit following an owner-local
@@ -212,7 +250,19 @@ impl DraftTextInput {
             }
         }
         ctx.data_mut(|data| data.insert_temp(pending,self.platform_preedit || self.retired_preedit));
-        (text, self.inhibits_confirmation)
+        ordered.sort_unstable_by_key(|(at, _)| *at);
+        let mut edits = Vec::new();
+        for (_, edit) in ordered {
+            // Preserve the original atomic length check for contiguous text.
+            if let DraftEdit::Literal(part) = &edit
+                && let Some(DraftEdit::Literal(previous)) = edits.last_mut()
+            {
+                previous.push_str(part);
+            } else {
+                edits.push(edit);
+            }
+        }
+        (edits, self.inhibits_confirmation)
     }
 }
 
@@ -339,6 +389,42 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m29d_admitted_stream_keeps_each_backspace_in_place_and_rejects_replacements() {
+        // This module also builds under the ordinary Windows test cfg; the
+        // full game frame regressions live with its ARM64 production owner.
+        let ctx = Context::default();
+        let mut input = DraftTextInput::default();
+        let mut batch = |events: Vec<Event>, accept| {
+            let mut out = None;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if out.is_none() {
+                    let (edits, reserved) = input.take_edits(ui.ctx(), accept);
+                    let ops = edits.into_iter().map(|e| match e {
+                        DraftEdit::Literal(s) => Some(s),
+                        DraftEdit::Backspace => None,
+                    }).collect::<Vec<_>>();
+                    let enter_left = ui.input(|i| i.events.iter().any(|event| matches!(
+                        event, Event::Key { key: Key::Enter, .. }
+                    )));
+                    out = Some((ops, reserved, enter_left));
+                }
+            }).textures_delta.clear();
+            out.unwrap()
+        };
+        let txt = |s: &str| Event::Text(s.into());
+        assert_eq!(batch(vec![enter(), backspace(true, false), txt("a"), txt("b"),
+            backspace(false, false), backspace(true, false), txt("c"), backspace(false, false)], true),
+            (vec![None, Some("ab".into()), None, Some("c".into())], true, false));
+        let deletion = Event::Ime(ImeEvent::DeleteSurrounding { before_chars: 1, after_chars: 0 });
+        assert_eq!(batch(vec![backspace(true, false), txt("x"), Event::Ime(ImeEvent::Commit("x".into())),
+            deletion, enter(), backspace(false, false)], true), (vec![], true, false));
+        assert_eq!(batch(vec![preedit("old")], false), (vec![], true, false));
+        assert_eq!(batch(vec![txt("old"), Event::Ime(ImeEvent::Commit("old".into())),
+            backspace(true, false), enter(), backspace(false, false)], true), (vec![], true, false));
+        assert_eq!(batch(vec![txt("fresh")], true), (vec![Some("fresh".into())], true, false));
     }
 
     #[test]
