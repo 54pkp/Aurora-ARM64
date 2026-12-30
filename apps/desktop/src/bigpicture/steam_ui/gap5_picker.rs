@@ -590,6 +590,12 @@ fn show_catalog_impl(
     if access.contrast {
         chrome.rect_stroke(card, 0, Stroke::new(1.0, colors.edge), StrokeKind::Inside);
     }
+    // This native Settings sheet has its own current focus and Cancel; the
+    // launcher's background focus receipt cannot describe either. Protect
+    // the real clipped list, including the pass that still paints on close.
+    if settings && ui.is_visible() && ui.is_enabled() {
+        crate::shell::protect_visible_settings_popup(ui.ctx(), card.intersect(screen).intersect(chrome.clip_rect()));
+    }
     let closed = (new_frame && !reflow && !retired && !scrolling && !wheel_reflow && dismissed_outside)
         || (new_frame && escape);
     if closed || picked.is_some() {
