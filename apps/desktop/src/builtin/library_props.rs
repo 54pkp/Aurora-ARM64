@@ -374,7 +374,9 @@ mod art_pick_gate {
                 None => Poll::Waiting,
                 Some(Err(e)) => Poll::Failed(e),
                 Some(Ok(None)) => Poll::Cancelled,
-                Some(Ok(Some((path, at)))) if at >= self.opened && at < self.opened + LIMIT
+                // Some platforms tolerate a tiny negative checked_duration_since
+                // as zero. A reply still cannot claim a time later than this observation.
+                Some(Ok(Some((path, at)))) if at >= self.opened && at <= now && at < self.opened + LIMIT
                     && now.checked_duration_since(at).is_some_and(|age| age <= FRESH) => Poll::Selected(path),
                 Some(Ok(Some(_))) => Poll::Expired,
             }
