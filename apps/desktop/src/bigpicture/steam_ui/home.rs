@@ -2278,6 +2278,8 @@ pub(crate) fn draw(
             d.remove::<HomePaneVisit>(key);
         }
     });
+    let warm_home_art = ui.ctx().viewport_id() == egui::ViewportId::ROOT
+        && f.app.may_warm_startup_home_art();
     let blocked = news_menu::blocking(ui.ctx());
     let mut disabled;
     let draw_ui = if blocked {
@@ -2316,6 +2318,7 @@ pub(crate) fn draw(
         friend_online,
         reserved_header,
         favorite_view,
+        warm_home_art,
     );
     if blocked || news_menu::blocking(ui.ctx()) {
         result.1 = news_menu::draw_menu(bp, ui, f, model);
@@ -2365,7 +2368,7 @@ fn draw_inner_calibrated(
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
-        calibrated_css, card_compat, other_pad_input, None, true, false, None, FavoriteRailView::default())
+        calibrated_css, card_compat, other_pad_input, None, true, false, None, FavoriteRailView::default(), true)
 }
 
 fn home_backplate_header_height(view: Rect, scale: f32, reserved: Option<f32>) -> f32 {
@@ -2410,6 +2413,7 @@ fn draw_inner_with_open_scope(
     friend_online: bool,
     reserved_header: Option<f32>,
     favorite_view: FavoriteRailView,
+    warm_home_art: bool,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -2976,7 +2980,11 @@ fn draw_inner_with_open_scope(
         }
     }
     let art_interactive = home_art_interaction_allowed(bp, ui);
-    if art_interactive && primitives::rect_is_finite(rail) {
+    if warm_home_art && real_pass && action != Some(HomeAction::OpenLibrary)
+        && art_interactive && primitives::rect_is_finite(rail)
+    {
+        // Visible card paint above is unchanged. Do not warm offscreen work on
+        // the first root frame, a re-layout pass, or the switch to Library.
         // The rail was laid out at carousel_scroll_x. Translate that exact
         // sample to the clamped target the existing scroller is easing toward.
         let target_shift = carousel_scroll_x - bp.scroller("steam-home-carousel").target;
@@ -6671,7 +6679,7 @@ mod tests {
                 (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
                     view, top, scale: 1.42, now, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default());
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             out.textures_delta.clear();
@@ -6803,7 +6811,7 @@ mod tests {
                     view, top, scale, now: time, lb: false, rb: false, start: options,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
                 }, model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                   Some((7, 3)), fresh, false, None, FavoriteRailView::default());
+                   Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             }).textures_delta.clear();
             intent
@@ -7581,7 +7589,7 @@ mod tests {
                     };
                     let (_, action) = draw_inner_with_open_scope(
                         &mut bp, ui, input, &model, HomeBackdropStyle::Off, None, None,
-                        None, &[], false, None, true, online, None, FavoriteRailView::default(),
+                        None, &[], false, None, true, online, None, FavoriteRailView::default(), true,
                     );
                     assert_eq!(action, None);
                     assert!(!bp.focus.exists(friend_id));
@@ -10667,6 +10675,63 @@ mod tests {
     }
 
     #[test]
+    fn cold_home_prioritizes_visible_portrait_before_optional_header_warm() {
+        use crate::bigpicture::startup_scheduler::StartupScheduler;
+
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1920.0, 1020.0));
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[1];
+        card.app_id = 982_704;
+        let focus = card.focus_id;
+        let loader = Arc::new(W24PortraitLoader::new(card.app_id, 1));
+        ctx.add_texture_loader(loader.clone());
+        let mut bp = BigPicture::default();
+        let mut scheduler = StartupScheduler::new();
+        for id in scheduler.poll_due_tasks(0) {
+            assert!(scheduler.complete_task(id, 0));
+        }
+
+        // First paint, an offline return, and the visible draw on reconnect.
+        // The only texture source is the fixture loader.
+        let mut counts = Vec::new();
+        for (ms, online) in [(10u32, true), (20, false), (30, true)] {
+            let warm = scheduler.may_warm_home_art(online, true);
+            let now = f64::from(ms) / 1_000.0;
+            loader.calls.lock().unwrap().clear();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.current = Some(focus);
+                bp.focus.begin(ui, None, false);
+                let _ = draw_inner_with_open_scope(
+                    &mut bp, ui, HomeDrawInput {
+                        view, top: view.top(), scale: 1.0, now,
+                        lb: false, rb: false, start: false, glyph_family: GlyphFamily::Xbox,
+                        reduced_motion: true, odin_recents: false,
+                    },
+                    &model, HomeBackdropStyle::Off, None, None, None, &[], false,
+                    None, true, online, None, FavoriteRailView::default(), warm,
+                );
+            });
+            output.textures_delta.clear();
+            let calls = loader.calls.lock().unwrap();
+            let portraits = calls.iter().filter(|uri| uri.starts_with(&loader.portrait)).count();
+            let headers = calls.iter().filter(|uri| uri.starts_with(&loader.header)).count();
+            counts.push((portraits, headers));
+            scheduler.observe_first_root_paint(u64::from(ms), true);
+        }
+
+        assert!(counts.iter().all(|(visible, _)| *visible > 0), "{counts:?}");
+        assert_eq!((counts[0].1, counts[1].1), (0, 0), "{counts:?}");
+        assert!(counts[2].1 > 0, "{counts:?}");
+    }
+
+    #[test]
     fn tb0_home_portrait_selects_density_without_a_wide_fallback() {
         let mut card = sample_home_model(HomeTab::WhatsNew).carousel.remove(1);
         card.app_id = 983_705;
@@ -12549,7 +12614,7 @@ mod tests {
                         lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true, odin_recents: false,
                     }, &model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                    Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(),
+                    Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(), true,
                 );
             });
             out.textures_delta.clear();
