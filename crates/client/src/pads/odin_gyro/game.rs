@@ -440,6 +440,10 @@ impl OwnedAnalogConsumer {
             .is_some_and(|age| age < Self::MAX_AGE)) else { self.revoke(); return None; };
         let original = frame.axes;
         let observed_at = frame.observed_at;
+        if !super::analog_consumer::may_take(self.retired, self.last_poll, now) {
+            self.revoke();
+            return Some(original);
+        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let value = current.filter(|t| *t == &self.ticket && frame.ticket == *t).and_then(|ticket| {
             let matched = ticket.reader_match.as_ref()?;

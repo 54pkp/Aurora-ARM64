@@ -9,6 +9,12 @@ pub(super) fn packet_right(bytes: &[u8]) -> Option<[i16; 2]> {
     (!axes.contains(&i16::MIN)).then_some(axes)
 }
 
+/// Revocation is terminal. Check this before even taking the one-shot packet
+/// so an old consumer cannot starve its replacement while returning manual axes.
+pub(super) fn may_take(retired: bool, last_poll: Instant, now: Instant) -> bool {
+    !retired && now >= last_poll
+}
+
 /// Never follow a new reader, source focus grant, or calibration revision on an old arm.
 pub(super) fn same_source_arm(
     bound: &mut Option<(u64, u64, u64)>,
@@ -59,6 +65,17 @@ mod tests {
         assert_eq!(packet_right(&packet[..55]),None);
         packet[54..56].copy_from_slice(&i16::MIN.to_le_bytes());
         assert_eq!(packet_right(&packet),None);
+    }
+    #[test]
+    fn retired_or_backdated_reader_does_not_take_the_successors_packet() {
+        let now = Instant::now();
+        let mut packet = Some([73,-19]);
+        for (retired, at) in [(true,now),(false,now-Duration::from_millis(1))] {
+            assert_eq!(may_take(retired,now,at).then(||packet.take()).flatten(), None);
+            assert!(packet.is_some());
+        }
+        assert_eq!(may_take(false,now,now).then(||packet.take()).flatten(),Some([73,-19]));
+        assert!(packet.is_none());
     }
     #[test]
     fn source_generation_grant_and_calibration_cannot_be_relabelled() {
