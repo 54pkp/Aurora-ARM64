@@ -7673,3 +7673,5 @@
 "{n} file" = "{n} 个文件"
 "and {n} more file" = "另有 {n} 个文件"
 "{n} conflicting file · Review before syncing" = "{n} 个冲突文件 · 同步前请先查看"
+"Rename not confirmed. Review the current collection to try again." = "未确认重命名。请检查当前收藏夹后再试。"
+"Rename not confirmed. The original collection was removed." = "未确认重命名。原收藏夹已移除。"

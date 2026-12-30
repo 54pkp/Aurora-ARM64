@@ -7802,3 +7802,5 @@
 "and {n} more files|few" = "и ещё {n} файла"
 "{n} conflicting file · Review before syncing" = "{n} файл с конфликтом · Проверьте перед синхронизацией"
 "{n} conflicting files · Review before syncing|few" = "{n} файла с конфликтом · Проверьте перед синхронизацией"
+"Rename not confirmed. Review the current collection to try again." = "Переименование не подтверждено. Проверьте текущую коллекцию перед новой попыткой."
+"Rename not confirmed. The original collection was removed." = "Переименование не подтверждено. Исходная коллекция удалена."

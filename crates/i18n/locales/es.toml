@@ -7679,3 +7679,5 @@
 "{n} file" = "{n} archivo"
 "and {n} more file" = "y {n} archivo más"
 "{n} conflicting file · Review before syncing" = "{n} archivo en conflicto · Revisar antes de sincronizar"
+"Rename not confirmed. Review the current collection to try again." = "No se confirmó el cambio de nombre. Revisa la colección actual antes de volver a intentarlo."
+"Rename not confirmed. The original collection was removed." = "No se confirmó el cambio de nombre. Se eliminó la colección original."
