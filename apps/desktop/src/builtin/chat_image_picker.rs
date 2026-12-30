@@ -80,8 +80,14 @@ pub(super) enum AttachmentSurface {
 #[derive(Clone, Copy)]
 pub(super) struct AttachmentPaint(AttachmentSurface, u64);
 
+pub(super) fn review_error_id_for(viewport: egui::ViewportId) -> Id {
+    Id::unique(("chat-image-review-error", viewport))
+}
+
+/// Call before borrowing `ctx.data` / `ctx.data_mut`; `viewport_id()` acquires
+/// `egui::Context`'s `RwLock` read guard and must never be re-entered under a lock.
 pub(super) fn review_error_id(ctx: &egui::Context) -> Id {
-    Id::unique(("chat-image-review-error", ctx.viewport_id()))
+    review_error_id_for(ctx.viewport_id())
 }
 
 pub(super) fn clear_review_error(ctx: &egui::Context) {
@@ -92,9 +98,10 @@ pub(super) fn clear_review_error(ctx: &egui::Context) {
 /// A direct composer may be replaced by a room (or another peer) without a
 /// frame number gap. Retire the old modal separately from its local draft.
 pub(super) fn observe_attachment_surface(ctx: &egui::Context, surface: AttachmentSurface) -> bool {
-    let key = Id::unique(("chat-attachment-surface", ctx.viewport_id()));
-    let error_key = review_error_id(ctx);
-    let frame = ctx.cumulative_frame_nr();
+    let viewport = ctx.viewport_id();
+    let key = Id::unique(("chat-attachment-surface", viewport));
+    let error_key = review_error_id_for(viewport);
+    let frame = ctx.cumulative_frame_nr_for(viewport);
     ctx.data_mut(|data| {
         let previous = data.get_temp::<AttachmentPaint>(key);
         let continuous = previous.is_some_and(|AttachmentPaint(old, seen)| {
@@ -410,6 +417,8 @@ mod tests {
         let id = Id::unique("synthetic-direct-attachment");
         let recipient = ChatRecipient::Friend(2);
         let p = PathBuf::from("synthetic.png");
+        let error_id = review_error_id(&ctx);
+        let other_error_id = review_error_id_for(egui::ViewportId::from_hash_of("synthetic-detached-chat"));
         assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
         assert!(observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
         replace_image_draft(&ctx, 1, 4, recipient, Some(p.clone()));
@@ -417,14 +426,16 @@ mod tests {
             data.insert_temp(id, client::ChatAttachment::Image(p.clone()));
             data.insert_temp(id.with("image-picker"), ImagePicker::default());
             data.insert_temp(id.with("selected-frame"), 0_u64);
-            data.insert_temp(review_error_id(&ctx), id);
+            data.insert_temp(error_id, id);
+            data.insert_temp(other_error_id, id);
         });
         assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Group));
         assert!(!observe_attachment_surface(&ctx, AttachmentSurface::Direct(id)));
         assert!(ctx.data(|data| data.get_temp::<client::ChatAttachment>(id)).is_none());
         assert!(ctx.data(|data| data.get_temp::<ImagePicker>(id.with("image-picker"))).is_none());
         assert!(ctx.data(|data| data.get_temp::<u64>(id.with("selected-frame"))).is_none());
-        assert!(ctx.data(|data| data.get_temp::<Id>(review_error_id(&ctx))).is_none());
+        assert!(ctx.data(|data| data.get_temp::<Id>(error_id)).is_none());
+        assert_eq!(ctx.data(|data| data.get_temp::<Id>(other_error_id)), Some(id));
         assert_eq!(image_draft(&ctx, 1, 4, recipient), Some(p));
     }
 

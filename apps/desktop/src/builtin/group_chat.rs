@@ -2918,8 +2918,18 @@ mod tests {
         crate::test_textures::finish_frame(&ctx, &mut out);
         assert_eq!(ui_state.input.select(me, (42, 1)).as_str(), "hi!");
 
-        // 3. Stale image Send fails validation: clears ImageDrafts immediately, and switching rooms
-        //    clears chat-image-review-error so returning has neither stale draft nor stale error.
+        // 3. Stale image Send fails validation: clears ImageDrafts immediately, never sends an
+        //    attachment command, and switching rooms clears chat-image-review-error so returning
+        //    has neither stale draft nor stale error.
+        struct RejectAttachmentSend(std::cell::Cell<usize>);
+        impl Sender for RejectAttachmentSend {
+            fn send(&self, cmd: Command) {
+                if matches!(cmd, Command::SendChatAttachment { .. }) {
+                    self.0.set(self.0.get() + 1);
+                }
+            }
+        }
+        let sender = RejectAttachmentSend(std::cell::Cell::new(0));
         let visit = ui_state.attachments.visit.unwrap();
         let stage_frame = ui_state.attachments.frame.unwrap();
         assert!(ui_state.attachments.stage_preview(visit, stage_frame, ChatAttachment::Image(stale_path.clone())));
@@ -2927,9 +2937,20 @@ mod tests {
 
         let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
             let mut actions = Vec::new();
-            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+            group_view(ui, &t, &state, &sender, 42, &mut ui_state, &mut actions, false, 400.0);
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(ui_state.attachments.opened());
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // egui::Modal uses an anchored Area whose first pass is an invisible sizing pass;
+        // paint the scheduled next frame so the modal and its Send button are visible and hit-testable.
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &sender, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(ui_state.attachments.opened());
         let send_label = format!("{}  {}", icons::SEND, t!("Send"));
         let send_pos = find_text_center(&out.shapes, &send_label).expect("Send button in group review modal");
 
@@ -2944,7 +2965,7 @@ mod tests {
         ];
         let mut out = ctx.run_ui(raw(press), |ui| {
             let mut actions = Vec::new();
-            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+            group_view(ui, &t, &state, &sender, 42, &mut ui_state, &mut actions, false, 400.0);
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
 
@@ -2959,25 +2980,29 @@ mod tests {
         ];
         let mut out = ctx.run_ui(raw(release), |ui| {
             let mut actions = Vec::new();
-            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+            group_view(ui, &t, &state, &sender, 42, &mut ui_state, &mut actions, false, 400.0);
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(sender.0.get(), 0);
         assert!(ui_state.attachments.opened());
         assert!(image_draft(&ctx, me, 4, recipient).is_none());
-        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_some()));
+        let error_id = review_error_id(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(error_id).is_some()));
 
         // Switch to room 2 and back to room 1.
         for room in [2, 1] {
             ui_state.chat_id = Some(room);
             let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
                 let mut actions = Vec::new();
-                group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+                group_view(ui, &t, &state, &sender, 42, &mut ui_state, &mut actions, false, 400.0);
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
         }
+        assert_eq!(sender.0.get(), 0);
+        assert_eq!(ui_state.input.select(me, (42, 1)).as_str(), "hi!");
         assert!(!ui_state.attachments.opened());
         assert!(image_draft(&ctx, me, 4, recipient).is_none());
-        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_none()));
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(error_id).is_none()));
     }
 
     #[test]
