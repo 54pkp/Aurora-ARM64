@@ -712,6 +712,9 @@ pub(crate) struct ChoiceWatch {
     since: std::time::Instant,
     cancelling: Option<std::time::Instant>,
     cancel_not_sent: bool,
+    // State retains only the last receipt, not an attempt ID. Once a cancellation
+    // is rejected, another one on this ticket cannot be tracked unambiguously.
+    cancel_rejected: bool,
     irrevocable: bool,
     admitted:bool,
     bypass:bool,
@@ -721,7 +724,7 @@ pub(crate) struct ChoiceWatch {
 impl ChoiceWatch {
     pub(crate) fn new(ticket: client::CloudChoiceTicket) -> Self {
         Self { ticket, status: None, since: std::time::Instant::now(), cancelling: None,
-            cancel_not_sent: false, irrevocable: false,admitted:false,bypass:false,
+            cancel_not_sent: false, cancel_rejected: false, irrevocable: false,admitted:false,bypass:false,
             backgrounded: false, held_retry: None }
     }
     pub(crate) fn current(&self, state: &client::State) -> bool {
@@ -750,6 +753,7 @@ impl ChoiceWatch {
             if self.irrevocable&&matches!(status,Accepted{..}|CancelRejected(_)|Cancelled){return;}
             if matches!(status,Accepted{..}|Irrevocable|Completed{..}|Cancelled){self.admitted=true;}
             if matches!(status, Irrevocable) { self.irrevocable = true; }
+            if matches!(status, CancelRejected(_)) { self.cancel_rejected = true; }
             if matches!(status, CancelRejected(_) | Irrevocable | Rejected(_) | Failed(_) | Completed { .. } | Cancelled) {
                 self.cancelling = None;
             }
@@ -763,7 +767,24 @@ impl ChoiceWatch {
     pub(crate) fn failed(&self) -> bool {
         matches!(self.status, Some(client::CloudChoiceStatus::Rejected(_) | client::CloudChoiceStatus::Failed(_)))
     }
-    pub(crate) fn close_only(&self) -> bool { self.irrevocable || self.failed() }
+    pub(crate) fn close_only(&self) -> bool { self.cancel_rejected || self.irrevocable || self.failed() }
+
+    // A shared presentation can see the refusal first. Import only cancellation
+    // state on this exact capability, never replace a newer local receipt or
+    // reintroduce pending cancellation after the first definite refusal.
+    fn sync_cancel_from(&mut self, shared: &Self) -> bool {
+        if self.ticket != shared.ticket || self.terminal() || self.close_only() { return false; }
+        if shared.cancel_rejected {
+            self.cancel_rejected = true;
+            self.cancelling = None;
+        } else if self.cancelling.is_none() && shared.cancelling.is_some() {
+            self.cancelling = shared.cancelling;
+        } else {
+            return false;
+        }
+        self.cancel_not_sent = false;
+        true
+    }
 
     pub(crate) fn dismiss_presentation(&mut self) {
         if self.close_only() { self.backgrounded = true; }
@@ -786,9 +807,20 @@ impl ChoiceWatch {
         self.cancel_not_sent = !sent;
         if sent { self.cancelling = Some(std::time::Instant::now()); }
     }
+    /// Return true to dismiss only the presentation. The real sender is lazy:
+    /// close and pending paths can never enqueue a second cancellation.
+    fn close_or_request_cancel(&mut self, send: impl FnOnce(&client::CloudChoiceTicket) -> bool) -> bool {
+        if self.close_only() { return true; }
+        if self.can_cancel() {
+            let sent = send(&self.ticket);
+            self.requested_cancel(sent);
+        }
+        false
+    }
+
     pub(crate) fn cancel_label(&self) -> &'static str {
         if self.failed() { t!("Close") }
-        else if self.irrevocable { t!("Close, continue in background") }
+        else if self.close_only() { t!("Close, continue in background") }
         else if self.cancelling.is_some() { t!("Cancelling…") }
         else { t!("Cancel") }
     }
@@ -800,6 +832,8 @@ impl ChoiceWatch {
             if at.elapsed() >= std::time::Duration::from_secs(15) {
                 t!("Cancellation has not been confirmed. The operation may still be running.")
             } else { t!("Waiting for cancellation confirmation…") }
+        } else if self.cancel_rejected && !self.terminal() && !self.irrevocable {
+            t!("Cancellation was rejected. Waiting for the operation result.")
         } else {
             match &self.status {
                 Some(Rejected(_)) => t!("The request was rejected. Review the latest saves before choosing again."),
@@ -1958,9 +1992,9 @@ pub(crate) fn sync_state(
             // The same token may have been submitted/cancelled in desktop mode.
             let mut control_changed = false;
             if let Some(watch) = shared_watch {
-                if session.watch.is_none() || session.watch.as_ref().is_some_and(|local|
-                    local.ticket == watch.ticket && local.cancelling.is_none() && watch.cancelling.is_some())
-                {
+                if let Some(local) = session.watch.as_mut() {
+                    control_changed |= local.sync_cancel_from(watch);
+                } else {
                     session.watch = Some(watch.clone());
                     control_changed = true;
                 }
@@ -3130,11 +3164,7 @@ pub(crate) fn show(
                             if sent{session.hold_cancel=Some(std::time::Instant::now());}
                         }else{close=true;}
                     } else if let Some(watch) = session.watch.as_mut() {
-                        if watch.close_only() { close = true; }
-                        else if watch.can_cancel() {
-                            let sent = f.app.client.try_cancel_cloud_choice(&watch.ticket);
-                            watch.requested_cancel(sent);
-                        }
+                        close = watch.close_or_request_cancel(|ticket| f.app.client.try_cancel_cloud_choice(ticket));
                     } else if let Some(scope) = session.held_cancel_scope(&f.app.state) {
                         f.app.state.clear_cloud_hold_cancel_rejected(&scope);
                         session.hold_cancel_rejected = false;
@@ -5958,14 +5988,86 @@ mod tests {
         assert!(!watch.finished());
         state.cloud_choice_receipts.insert(reopened.request_id(), (reopened.clone(), S::CancelRejected("fixture".into())));
         watch.observe(&state);
-        assert!(watch.can_cancel());
-        assert!(!watch.failed());
+        assert!(watch.close_only() && !watch.can_cancel());
+        assert!(!watch.failed() && !watch.finished());
+        assert!(watch.close_or_request_cancel(|_| panic!("rejected ticket must not be cancelled twice")));
         state.cloud_choice_receipts.insert(reopened.request_id(), (reopened.clone(), S::Irrevocable));
         watch.observe(&state);
         assert!(watch.close_only() && !watch.can_cancel() && !watch.finished());
         state.cloud_choice_receipts.insert(reopened.request_id(), (reopened, S::Completed { continued_launch: false }));
         watch.observe(&state);
         assert!(watch.finished());
+    }
+
+    #[test]
+    fn m29h_double_cancel_rejection_keeps_safe_back() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, Event, LaunchOutcome, LaunchPhase, LaunchScope};
+        let origin = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 12, ..origin };
+        let report = sample_report(true);
+        let ticket = CloudChoiceTicket::prepare(7, 9, Some(origin), &report).unwrap();
+        let other = CloudChoiceTicket::prepare(7, 9, Some(next), &sample_report(true)).unwrap();
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(client::Link::Online));
+        let receipt = |status| Event::CloudChoiceReceipt { ticket: ticket.clone(), status };
+        let mut session = ReviewSession::open(7, 440, "fixture/game".into(), report,
+            Some(client::LaunchArgs::user(String::new())), DriveLocation::Internal, 10);
+        session.origin = Some(origin);
+        session.login_epoch = 9;
+        session.watch = Some(ChoiceWatch::new(ticket.clone()));
+        let back = |s: &mut ReviewSession, frame| s.choose_presented_frame_press(
+            &[(Press::B, false)], frame, true, None, || {});
+        let mut sends = 0;
+        assert_eq!(back(&mut session, 11), Some(ConflictAction::Cancel));
+        assert!(!session.watch.as_mut().unwrap().close_or_request_cancel(|t| {
+            assert_eq!(t, &ticket); sends += 1; true
+        }));
+        assert_eq!(back(&mut session, 12), None, "still waiting for admission of cancellation");
+        let stale_pending = session.watch.clone().unwrap();
+
+        // A refusal observed in the other UI first must survive both a newer
+        // genuine acceptance and an old in-flight clone on mode switch.
+        let mut shared = stale_pending.clone();
+        let rejected = || receipt(S::CancelRejected("same reason".into()));
+        state.apply(&rejected());
+        shared.observe(&state);
+        let local = session.watch.as_mut().unwrap();
+        assert!(local.sync_cancel_from(&shared));
+        assert!(!local.sync_cancel_from(&stale_pending));
+        state.apply(&Event::LaunchScoped { scope: next, outcome: LaunchOutcome::Begun });
+        state.apply(&receipt(S::Accepted { scope: Some(next) }));
+        local.observe(&state);
+        assert!(local.admitted() && local.close_only() && !local.can_cancel() && !local.terminal());
+        for _ in 0..2 {
+            state.apply(&rejected());
+            local.observe(&state);
+            assert!(local.close_only() && !local.can_cancel() && !local.terminal());
+            assert_eq!(local.cancel_label(), t!("Close, continue in background"));
+            assert_eq!(local.note(), t!("Cancellation was rejected. Waiting for the operation result."));
+        }
+
+        session.reset_controls(13); // fresh Back after the receipt changed the footer
+        assert_eq!(back(&mut session, 13), None);
+        assert_eq!(back(&mut session, 14), Some(ConflictAction::Cancel));
+        assert!(!session.can_apply(ConflictAction::KeepLocalUpload));
+        assert!(!session.can_apply(ConflictAction::UseCloudWithBackup));
+        let local = session.watch.as_mut().unwrap();
+        assert!(local.close_or_request_cancel(|_| { sends += 1; true }));
+        assert_eq!(sends, 1, "closing is local; no second cancel command");
+        local.dismiss_presentation();
+        assert!(local.is_backgrounded() && !local.terminal());
+        let mut fresh = ChoiceWatch::new(other);
+        assert!(!fresh.sync_cancel_from(local), "same AppID is not the same ticket");
+        state.apply(&receipt(S::Irrevocable));
+        local.observe(&state);
+        assert!(local.is_backgrounded() && !local.finished());
+        state.apply(&receipt(S::Completed { continued_launch: false }));
+        local.observe(&state);
+        fresh.observe(&state);
+        assert!(local.finished() && local.is_backgrounded());
+        assert!(fresh.can_cancel() && !fresh.terminal() && !fresh.is_backgrounded());
     }
 
     #[test]
