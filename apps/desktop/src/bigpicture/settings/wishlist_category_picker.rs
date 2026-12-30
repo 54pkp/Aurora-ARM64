@@ -787,6 +787,7 @@ mod tests {
         }
         assert_eq!(Choice::Refresh.edit(),None);
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let opened=ctx.cumulative_frame_nr();
         let mut surface=Surface::default();
         let mut tick=0.0;
@@ -802,7 +803,7 @@ mod tests {
                     choice:Choice::Refresh,checked:false,count:0,
                 }], |_| None, &input, "The synthetic write could not be confirmed.", true);
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             picked
         };
         assert_eq!(paint(&mut surface,460.0,&[(Press::A,false)]),None);
@@ -876,6 +877,7 @@ mod tests {
     #[test]
     fn w52_wish_category_picker_narrow_large_label_count_check_paint_separate() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(240.0,360.0));
         let opened=ctx.cumulative_frame_nr();
         let row=RowModel{choice:Choice::Category(7),checked:true,count:u32::MAX};
@@ -890,7 +892,7 @@ mod tests {
         });
         // Actual visible row, text and vector check shapes (no fabricated
         // pointer geometry, and none of the label text exported in metadata).
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(!format!("{:?}",out.platform_output.events).contains("PRIVATE-SYNTHETIC-CATEGORY"));
         let actual=surface.visible_rows.iter().find(|(choice,_)|*choice==row.choice).unwrap().1;
         let mut label=None;
@@ -930,6 +932,7 @@ mod tests {
         // Include a short surface on which only one whole row fits.
         for size in [vec2(360.0,360.0),vec2(240.0,180.0)] {
             let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
             let screen=Rect::from_min_size(egui::Pos2::ZERO,size);
             let opened=ctx.cumulative_frame_nr();
             let root_id=opener().with(("wishlist-checklist",opened));
@@ -946,7 +949,7 @@ mod tests {
                     picked=draw_list(surface,ui,screen,1.5,opened,1,items.clone(),
                         |_|Some("Anonymous synthetic category"),&input);
                 });
-                out.textures_delta.clear();
+                textures.finish(&mut out);
                 picked
             };
             assert_eq!(pass(&mut surface,&[],vec![]),None);
@@ -975,6 +978,7 @@ mod tests {
     #[test]
     fn m24t_merged_reordered_ready_after_empty_preserves_identity_and_rejects_mixed_tap() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,420.0));
         let opened=ctx.cumulative_frame_nr();
         let root_id=opener().with(("wishlist-checklist",opened));
@@ -997,7 +1001,7 @@ mod tests {
                     message(surface,ui,screen,1.5,"Synthetic loading");
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             result
         };
         assert_eq!(pass(&mut surface,1,Some(vec![a,b]),&[],vec![]),None);
@@ -1051,9 +1055,9 @@ mod tests {
         let duplicate="合成测试同名愿望单分类长标签".repeat(20);
         let first_visible=std::cell::Cell::new(None);
         let mut time=0.0;
-        // Headless frames own a renderer's texture lifetime across frames,
+        // Headless frames share the common test texture store across frames,
         // including first-frame font atlas upload, CJK patches, and drop cleanup.
-        let mut textures=std::collections::HashMap::<egui::TextureId,std::sync::Arc<egui::ColorImage>>::new();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let mut frames=0usize;
         let mut pass=|version:u64, ids:&[u64], presses:&[(Press,bool)], events:Vec<egui::Event>| {
             time+=1.0/120.0;
@@ -1070,44 +1074,25 @@ mod tests {
                     first_visible.set(surface.visible_rows.first().map(|(_,rect)|rect.center()));
                 }
             });
-            assert!(!format!("{:?}",out.platform_output.events).contains(duplicate.as_str()));
-            let sets=std::mem::take(&mut out.textures_delta.set);
-            let frees=std::mem::take(&mut out.textures_delta.free);
-            let uploaded=sets.len();
-            for (id, patches) in sets {
-                for patch in patches {
-                    let egui::ImageData::Color(image)=patch.image;
-                    if let Some([x, y])=patch.pos {
-                        let target=std::sync::Arc::make_mut(textures.get_mut(&id).expect("patch before upload"));
-                        let [w, h]=image.size;
-                        assert!(w>0 && x+w<=target.size[0] && y+h<=target.size[1]);
-                        for (row, src) in image.pixels.chunks_exact(w).enumerate() {
-                            let offset=(y+row)*target.size[0]+x;
-                            target.pixels[offset..offset+w].copy_from_slice(src);
-                        }
-                    } else {
-                        textures.insert(id,image);
+            let uploaded=out.textures_delta.set.len();
+            let meshes=textures.with_frame(&mut out,|frame,output|{
+                assert!(frame.image(egui::TextureId::default()).is_some());
+                let mut meshes=0usize;
+                for primitive in ctx.tessellate(output.shapes.clone(),output.pixels_per_point) {
+                    if let egui::epaint::Primitive::Mesh(mesh)=primitive.primitive {
+                        assert!(frame.image(mesh.texture_id).is_some(),"mesh used an unbound texture");
+                        meshes+=1;
                     }
                 }
-            }
-            let mut meshes=0usize;
-            for primitive in ctx.tessellate(out.shapes,out.pixels_per_point) {
-                if let egui::epaint::Primitive::Mesh(mesh)=primitive.primitive {
-                    assert!(textures.contains_key(&mesh.texture_id),"mesh used an unbound texture");
-                    meshes+=1;
-                }
-            }
+                meshes
+            });
+            assert!(!format!("{:?}",out.platform_output.events).contains(duplicate.as_str()));
             if !back {
                 assert!(meshes>0,"visible checklist frame must paint resident meshes");
             }
-            for id in frees {
-                assert!(textures.remove(&id).is_some(),"free before upload");
-            }
             frames+=1;
             if frames==1 {
-                assert!(uploaded>0 && textures.contains_key(&egui::TextureId::default()));
-            } else {
-                assert!(textures.contains_key(&egui::TextureId::default()));
+                assert!(uploaded>0);
             }
             assert!(out.textures_delta.is_empty());
             drop(out);
@@ -1152,6 +1137,7 @@ mod tests {
     #[test]
     fn w52_m28e_removed_wishlist_focus_reselects_near_the_scrolled_window() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
         let opened=ctx.cumulative_frame_nr();
         let root=opener().with(("wishlist-checklist",opened));
@@ -1174,7 +1160,7 @@ mod tests {
                     }
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
             edit
         };
 
@@ -1210,6 +1196,7 @@ mod tests {
     #[test]
     fn w52_wish_category_picker_256_long_names_150_scroll_and_reorder() {
         let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
         let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(640.0,360.0));
         let opened=ctx.cumulative_frame_nr();
         let mut surface=Surface::default();
@@ -1228,10 +1215,10 @@ mod tests {
                 if !back {result=draw_list(surface,ui,screen,scale,opened,version,rows.to_vec(),
                     |_|Some(private_name.as_str()),&input);}
             });
+            textures.finish(&mut out);
             // No private string in any outgoing widget event. Actual self-painted
             // text in shapes is permitted for this current synthetic visit.
             assert!(!format!("{:?}",out.platform_output.events).contains("PRIVATE-SYNTHETIC-CATEGORY"));
-            out.textures_delta.clear();
             result
         };
         assert_eq!(pass(&mut surface,1,&items,1.5,&[(Press::A,false)],vec![]),None);
