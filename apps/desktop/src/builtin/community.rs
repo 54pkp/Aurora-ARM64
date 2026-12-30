@@ -1,8 +1,8 @@
 //! Community: friends, 1:1 chat, and group chats.
 
 use super::chat_image_picker::{
-    AttachmentSurface, IMAGE_EXTENSIONS, ImagePicker, image_draft, observe_attachment_surface,
-    replace_image_draft,
+    AttachmentSurface, IMAGE_EXTENSIONS, ImagePicker, PickerResult, image_draft,
+    observe_attachment_surface, replace_image_draft, review_error_id,
 };
 use super::group_chat::{self, ChatTarget, GroupUiState};
 use ui::widgets::EditMenu;
@@ -532,6 +532,7 @@ pub(super) fn attachment_menu_choice(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AttachmentReview {
     Keep,
+    Unavailable,
     Cancel,
     Submit,
 }
@@ -557,7 +558,7 @@ pub(super) fn attachment_review(
         ChatAttachment::TradeOfferUrl => t!("Share your Steam trade offer URL with this chat?").to_string(),
     };
     let ctx = ui.ctx();
-    let error_id = egui::Id::unique(("chat-image-review-error", ctx.viewport_id()));
+    let error_id = review_error_id(ctx);
     let unavailable = ctx.data(|d| d.get_temp::<egui::Id>(error_id) == Some(id));
     let can_submit = can_submit && !unavailable;
     let mut send = false;
@@ -584,7 +585,7 @@ pub(super) fn attachment_review(
         // still performs the actual bounded read/validation before upload.
         ctx.data_mut(|d| d.insert_temp(error_id, id));
         ctx.request_repaint();
-        return AttachmentReview::Keep;
+        return AttachmentReview::Unavailable;
     }
     if unavailable && decision == AttachmentReview::Cancel {
         ctx.data_mut(|d| d.remove::<egui::Id>(error_id));
@@ -644,13 +645,19 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
         return true; // require a fresh confirmation frame after either selection path
     }
     if let Some(picker) = ctx.data_mut(|d| d.remove_temp::<ImagePicker>(picker_id)) {
-        if let Some(path) = picker.show(ui, t, picker_id) {
-            replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
-            ctx.data_mut(|d| {
-                d.insert_temp(draft_id, ChatAttachment::Image(path));
-                d.insert_temp(selected_id, frame);
-            });
-            ctx.request_repaint();
+        match picker.show(ui, t, picker_id) {
+            PickerResult::Pending => {}
+            PickerResult::Picked(path) => {
+                replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
+                ctx.data_mut(|d| {
+                    d.insert_temp(draft_id, ChatAttachment::Image(path));
+                    d.insert_temp(selected_id, frame);
+                });
+                ctx.request_repaint();
+            }
+            PickerResult::Canceled => {
+                ctx.request_repaint();
+            }
         }
         return true;
     }
@@ -664,11 +671,12 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
     if result == AttachmentReview::Submit {
         client.send(Command::SendChatAttachment { recipient, attachment });
     }
-    if result != AttachmentReview::Keep {
+    if matches!(result, AttachmentReview::Cancel | AttachmentReview::Submit) {
         ctx.data_mut(|d| {
             d.remove::<ChatAttachment>(draft_id);
             d.remove::<u64>(selected_id);
         });
+        ctx.request_repaint();
     }
     true // even a dismissed modal owns this frame's input
 }
@@ -786,6 +794,10 @@ pub(crate) fn chat_body_visible(ui: &mut Ui, t: &Theme, state: &State, client: &
                 }
                 let send = !attachment_was_open && r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                 let attachment_owns_frame = chat_attachment_menu(ui, t, state, client, recipient, in_overlay, attachment_id);
+                if attachment_was_open && !direct_attachment_open(ui, attachment_id) {
+                    r.request_focus();
+                    ui.ctx().request_repaint();
+                }
                 let text_enabled = !attachment_was_open && !attachment_owns_frame;
                 let clicked = ui.add_enabled_ui(text_enabled, |ui| {
                     w::icon_button(ui, t, icons::SEND, t!("Send"), false, 0).clicked()
@@ -1224,13 +1236,7 @@ impl Community {
         ui.add_space(8.0);
         w::search(ui, t, &mut self.search, &t!("Search friends by name or game"), 420.0);
         ui.add_space(14.0);
-        let q = self.search.trim().to_lowercase();
-        let all: Vec<model::Persona> = ctx
-            .state
-            .friend_list()
-            .into_iter()
-            .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q) || p.game_name.as_deref().unwrap_or_default().to_lowercase().contains(&q))
-            .collect();
+        let all = community_friends_filtered(ctx.state, &self.search);
         let in_game: Vec<_> = all.iter().filter(|p| p.in_game()).cloned().collect();
         let online: Vec<_> = all.iter().filter(|p| !p.in_game() && p.state != PersonaState::Offline).cloned().collect();
         let offline: Vec<_> = all.iter().filter(|p| !p.in_game() && p.state == PersonaState::Offline).cloned().collect();
@@ -1290,7 +1296,7 @@ impl Community {
             ui.painter().layout_job(job)
         };
         let name_color = if p.in_game() { t.in_game } else if offline { t.text_dim } else { t.accent };
-        let name = fit(p.name.clone(), w::font_semibold(14.0), name_color);
+        let name = fit(community_friend_display_name(p, false), w::font_semibold(14.0), name_color);
         let status = fit(crate::shell::status_text(ctx.state, p), w::font(12.0), if offline { t.text_faint } else { color });
         ui.painter().galley(pos2(x, r.top() + 10.0), name, name_color);
         ui.painter().galley(pos2(x, r.top() + 30.0), status, color);
@@ -1600,6 +1606,44 @@ fn parse_friend(input: &str) -> Option<SteamId> {
     }
 }
 
+fn community_friend_matches(p: &model::Persona, lowercase_query: &str) -> bool {
+    lowercase_query.is_empty()
+        || model::contains_ignore_case(&p.name, lowercase_query)
+        || p.nickname
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+            .is_some_and(|n| model::contains_ignore_case(n, lowercase_query))
+        || p.game_name
+            .as_deref()
+            .is_some_and(|g| model::contains_ignore_case(g, lowercase_query))
+}
+
+fn community_friends_filtered(state: &State, query: &str) -> Vec<model::Persona> {
+    let q = query.trim().to_lowercase();
+    state
+        .friend_list()
+        .into_iter()
+        .filter(|p| community_friend_matches(p, &q))
+        .collect()
+}
+
+fn community_friend_display_name(persona: &model::Persona, show_nickname_parens: bool) -> String {
+    let profile = Some(persona.name.as_str()).filter(|name| !name.trim().is_empty());
+    let nickname = persona
+        .nickname
+        .as_deref()
+        .filter(|name| !name.trim().is_empty());
+    match (profile, nickname) {
+        (Some(name), Some(alias)) if show_nickname_parens && name.trim() != alias.trim() => {
+            format!("{name} ({alias})")
+        }
+        (_, Some(alias)) => alias.to_owned(),
+        (Some(name), None) => name.to_owned(),
+        (None, None) => persona.steam_id.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1776,6 +1820,240 @@ mod tests {
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
         }
+    }
+
+    #[test]
+    fn w53_m29yg_direct_picker_and_review_cancel_repaint_focus_and_clear_stale_draft() {
+        fn find_text_center(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Pos2> {
+            fn visit(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == wanted => {
+                        Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center())
+                    }
+                    egui::Shape::Vec(items) => items.iter().find_map(|item| visit(item, wanted)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|clipped| visit(&clipped.shape, wanted))
+        }
+
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let mut state = State::default();
+        state.steam_id = 1;
+        state.launch_epoch = 4;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        let peer = ChatRecipient::Friend(2);
+        let mut input = String::new();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut step = 0_u64;
+        let mut raw = |events: Vec<egui::Event>| {
+            step += 1;
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(step as f64 * 0.05),
+                focused: true,
+                events,
+                ..Default::default()
+            }
+        };
+
+        // 1. Open ImagePicker and cancel via Escape: must repaint immediately and refocus composer.
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            ui.data_mut(|data| data.insert_temp(id.with("image-picker"), ImagePicker::default()));
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(raw(vec![esc.clone()]), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(!direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // Next frame: composer input must be editable and focused without clicking it.
+        let mut out = ctx.run_ui(raw(vec![egui::Event::Text("hi".into())]), |ui| {
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(input, "hi");
+
+        // 2. Stage attachment_review and cancel via Escape: must repaint immediately and refocus composer.
+        let stale_path = std::path::PathBuf::from("nonexistent-m29yg-direct.png");
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let frame = ui.ctx().cumulative_frame_nr();
+            replace_image_draft(ui.ctx(), 1, 4, peer, Some(stale_path.clone()));
+            ui.data_mut(|data| {
+                data.insert_temp(id, ChatAttachment::Image(stale_path.clone()));
+                data.insert_temp(id.with("selected-frame"), frame);
+            });
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+
+        let mut out = ctx.run_ui(raw(vec![esc]), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(!direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(image_draft(&ctx, 1, 4, peer).is_none());
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        let mut out = ctx.run_ui(raw(vec![egui::Event::Text("!".into())]), |ui| {
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(input, "hi!");
+
+        // 3. Stale image Send fails validation: clears ImageDrafts immediately, and switching chats
+        //    clears chat-image-review-error so returning has neither stale draft nor stale error.
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let frame = ui.ctx().cumulative_frame_nr();
+            replace_image_draft(ui.ctx(), 1, 4, peer, Some(stale_path.clone()));
+            ui.data_mut(|data| {
+                data.insert_temp(id, ChatAttachment::Image(stale_path.clone()));
+                data.insert_temp(id.with("selected-frame"), frame.saturating_sub(1));
+            });
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let send_label = format!("{}  {}", icons::SEND, t!("Send"));
+        let send_pos = find_text_center(&out.shapes, &send_label).expect("Send button in direct review modal");
+
+        let press = vec![
+            egui::Event::PointerMoved(send_pos),
+            egui::Event::PointerButton {
+                pos: send_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(raw(press), |ui| {
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+
+        let release = vec![
+            egui::Event::PointerMoved(send_pos),
+            egui::Event::PointerButton {
+                pos: send_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(raw(release), |ui| {
+            let id = direct_attachment_id(ui, &state, peer);
+            let _ = chat_body_visible(ui, &t, &state, &NoSend, 2, &mut input, 300.0, false);
+            assert!(direct_attachment_open(ui, id));
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(image_draft(&ctx, 1, 4, peer).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_some()));
+
+        for friend in [3, 2] {
+            let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+                let id = direct_attachment_id(ui, &state, peer);
+                let _ = chat_body_visible(ui, &t, &state, &NoSend, friend, &mut input, 300.0, false);
+                assert!(!direct_attachment_open(ui, id));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        assert!(image_draft(&ctx, 1, 4, peer).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_none()));
+    }
+
+    #[test]
+    fn w53_community_friend_filter_matches_current_local_nickname_and_not_removed_relationship() {
+        let mut state = State::default();
+        state.steam_id = 7;
+        state.account = "synthetic".into();
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 9;
+
+        let persona = |steam_id, name: &str, nickname: Option<&str>, game: Option<&str>, online| model::Persona {
+            steam_id,
+            name: name.into(),
+            nickname: nickname.map(str::to_owned),
+            game_name: game.map(str::to_owned),
+            state: if online { PersonaState::Online } else { PersonaState::Offline },
+            ..Default::default()
+        };
+
+        // Two friends with the exact same public name "X" but distinct SteamIds; only 101 has nickname "松果".
+        state.personas.insert(101, persona(101, "X", Some("松果"), Some("Dota 2"), true));
+        state.friends.insert(101, model::Relationship::Friend);
+        state.personas.insert(102, persona(102, "X", None, Some("Counter-Strike 2"), true));
+        state.friends.insert(102, model::Relationship::Friend);
+        state.personas.insert(103, persona(103, "Alpha", Some("PineCone"), None, false));
+        state.friends.insert(103, model::Relationship::Friend);
+        // Non-friend and blocked personas retain stale local nicknames in personas map but must never match.
+        state.personas.insert(104, persona(104, "Removed", Some("松果"), None, true));
+        state.personas.insert(105, persona(105, "Blocked", Some("松果"), None, true));
+        state.friends.insert(105, model::Relationship::Blocked);
+
+        let ids = |state: &State, query: &str| -> Vec<SteamId> {
+            community_friends_filtered(state, query).into_iter().map(|p| p.steam_id).collect()
+        };
+
+        // Chinese nickname matches only the current friend with that nickname.
+        assert_eq!(ids(&state, "松果"), vec![101]);
+        // Case-insensitive ASCII nickname matches offline friend.
+        assert_eq!(ids(&state, "pinecone"), vec![103]);
+        // Public name matches both same-name friends, never removed/blocked entries.
+        let mut x_matches = ids(&state, "x");
+        x_matches.sort_unstable();
+        assert_eq!(x_matches, vec![101, 102]);
+        // Existing game name matching still works.
+        assert_eq!(ids(&state, "dota"), vec![101]);
+        assert_eq!(ids(&state, "counter-strike"), vec![102]);
+
+        // Display label follows nickname policy without mutating real external profile name.
+        let friend_101 = state.persona(101);
+        assert_eq!(friend_101.name, "X");
+        assert_eq!(community_friend_display_name(&friend_101, false), "松果");
+        assert_eq!(community_friend_display_name(&friend_101, true), "X (松果)");
+
+        // Category hide/restore prefs on desktop friends list never hide current friends from Community search.
+        let mut prefs = crate::app::Prefs::default();
+        for hide_categorized in [true, false] {
+            let old = prefs.friend_category_prefs(Some(7));
+            let _ = prefs.set_friend_category_pref(7, false, old.hide_categorized_in_main, hide_categorized);
+            assert_eq!(ids(&state, "松果"), vec![101]);
+        }
+
+        // Removing the nickname stops nickname hits and restores public name display.
+        state.personas.get_mut(&101).unwrap().nickname = None;
+        assert!(ids(&state, "松果").is_empty());
+        let mut x_after_clear = ids(&state, "X");
+        x_after_clear.sort_unstable();
+        assert_eq!(x_after_clear, vec![101, 102]);
+        assert_eq!(community_friend_display_name(&state.persona(101), false), "X");
+
+        // Re-adding nickname then removing relationship excludes the ex-friend immediately.
+        state.personas.get_mut(&101).unwrap().nickname = Some("松果".into());
+        assert_eq!(ids(&state, "松果"), vec![101]);
+        state.friends.remove(&101);
+        assert!(ids(&state, "松果").is_empty());
+        assert_eq!(ids(&state, "X"), vec![102]);
     }
 
     /// The chat inside a resizable window (like the overlay's) must keep the

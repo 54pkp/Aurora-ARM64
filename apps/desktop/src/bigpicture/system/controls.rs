@@ -772,6 +772,78 @@ pub(in crate::bigpicture) struct SettingsAudioReads {
     pub(in crate::bigpicture) mixer_projection_current: bool,
 }
 
+/// Current confirmed playback output identity for navigation feedback only.
+/// Tracks only the active default output (target plus optional confirmed
+/// server/port identity), never unrelated outputs in the inventory, and grants
+/// no new write authority to QAM or Mono.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NavPlaybackEndpoint {
+    target: Target,
+    settings_identity: Option<(audio_mixer::SettingsAudioTarget, Option<String>, u64)>,
+    qam_identity: Option<(
+        String,
+        audio_mixer::SettingsAudioServer,
+        u64,
+        audio_mixer::SettingsAudioTarget,
+        Option<String>,
+    )>,
+}
+
+impl NavPlaybackEndpoint {
+    fn from_observation(
+        audio: &Audio,
+        settings_output: Option<&SettingsOutputWitness>,
+        qam_pulse: Option<&QamPulseRoute>,
+    ) -> Self {
+        let settings_identity = settings_output
+            .filter(|proof| proof.managed == audio.current.target)
+            .map(|proof| (proof.target.clone(), proof.port.clone(), proof.host_epoch));
+        let qam_identity = qam_pulse
+            .filter(|route| route.current == audio.current.target)
+            .and_then(|route| {
+                let sink = route.endpoint(&route.current)?;
+                Some((
+                    route.peer.clone(),
+                    route.server,
+                    route.epoch,
+                    sink.identity.clone(),
+                    sink.active_port.clone(),
+                ))
+            });
+        Self {
+            target: audio.current.target.clone(),
+            settings_identity,
+            qam_identity,
+        }
+    }
+
+    fn same_current_endpoint(&self, newer: &Self) -> bool {
+        if self.target != newer.target {
+            return false;
+        }
+        if let (Some(old), Some(new)) = (&self.settings_identity, &newer.settings_identity)
+            && old != new
+        {
+            return false;
+        }
+        if let (Some(old), Some(new)) = (&self.qam_identity, &newer.qam_identity)
+            && old != new
+        {
+            return false;
+        }
+        true
+    }
+
+    fn merge_from(&mut self, newer: Self) {
+        if newer.settings_identity.is_some() {
+            self.settings_identity = newer.settings_identity;
+        }
+        if newer.qam_identity.is_some() {
+            self.qam_identity = newer.qam_identity;
+        }
+    }
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Controls {
     pub current: Option<Output>,
@@ -817,6 +889,7 @@ pub struct Controls {
     track_loss_revisions: std::collections::BTreeMap<u32, u64>,
     qam_output_receipt: Option<QamOutputReceipt>,
     qam_route_generation: u64,
+    nav_output_route: Option<u64>,
     pub bt_audio_cards: Vec<BluetoothAudioCardInfo>,
     pub wifi_networks: Vec<WifiNetwork>,
     pub wifi_scan_epoch: u64,
@@ -865,6 +938,59 @@ fn w52_decky_observed_output_mute_never_uses_optimistic_or_expired_state() {
     }
     controls.current = None;
     assert_eq!(controls.decky_output_mute(now, None), None);
+}
+
+#[cfg(test)]
+#[test]
+fn m29ye_nav_output_route_tracks_current_endpoint_only_across_inventory_and_unknown() {
+    let now = Instant::now();
+    let out_a = Output {
+        target: Target::Wire { id: 10, serial: 101, name: "alsa_output.internal".into() },
+        label: "Internal Speakers".into(),
+    };
+    let out_b = Output {
+        target: Target::Wire { id: 20, serial: 202, name: "bluez_output.headset".into() },
+        label: "Synthetic Headset".into(),
+    };
+    let mut s = State::default();
+    s.refresh.last = Some(now);
+    let mut report = Report {
+        audio: Some(Audio { current: out_a.clone(), outputs: vec![out_a.clone(), out_b.clone()], volume: 50, muted: false }),
+        ..Default::default()
+    };
+    s.complete_job(Job { read_audio: true, ..Default::default() }, report, None);
+    let r_a = s.cached_at(now).controls.nav_output_route().unwrap();
+    let qam_before = s.qam_route_generation;
+
+    // Removing unrelated B while A remains current bumps QAM route generation,
+    // but keeps the independent nav playback output route stable.
+    report = Report {
+        audio: Some(Audio { current: out_a.clone(), outputs: vec![out_a.clone()], volume: 50, muted: false }),
+        ..Default::default()
+    };
+    s.complete_job(Job { read_audio: true, ..Default::default() }, report, None);
+    assert_ne!(s.qam_route_generation, qam_before);
+    assert_eq!(s.cached_at(now).controls.nav_output_route(), Some(r_a));
+
+    // Temporarily unknown / unavailable hides the confirmed route, and returning
+    // to the same A reuses A's route ID so A's failure cooldown cannot be reset.
+    s.complete_job(Job { read_audio: true, ..Default::default() }, Report::default(), None);
+    assert_eq!(s.cached_at(now).controls.nav_output_route(), None);
+    report = Report {
+        audio: Some(Audio { current: out_a.clone(), outputs: vec![out_a.clone(), out_b.clone()], volume: 50, muted: false }),
+        ..Default::default()
+    };
+    s.complete_job(Job { read_audio: true, ..Default::default() }, report, None);
+    assert_eq!(s.cached_at(now).controls.nav_output_route(), Some(r_a));
+
+    // Switching to confirmed B assigns a distinct route ID.
+    report = Report {
+        audio: Some(Audio { current: out_b.clone(), outputs: vec![out_a, out_b], volume: 50, muted: false }),
+        ..Default::default()
+    };
+    s.complete_job(Job { read_audio: true, ..Default::default() }, report, None);
+    let r_b = s.cached_at(now).controls.nav_output_route().unwrap();
+    assert_ne!(r_b, r_a);
 }
 
 impl Controls {
@@ -989,6 +1115,16 @@ impl Controls {
 
     pub(in crate::bigpicture) fn qam_output_generation(&self) -> u64 {
         self.qam_route_generation
+    }
+
+    /// Read-only playback output route identity for navigation feedback.
+    /// Stable across unrelated output inventory changes; `None` while unknown,
+    /// switching, loading, or in error. Grants no write authority.
+    pub(in crate::bigpicture) fn nav_output_route(&self) -> Option<u64> {
+        if self.unavailable || self.loading || self.switching || self.audio_error || self.current.is_none() {
+            return None;
+        }
+        self.nav_output_route
     }
 
     pub(in crate::bigpicture) fn qam_output_outcome(&self, key: &QamOutputKey) -> Option<QamOutputOutcome> {
@@ -3000,6 +3136,8 @@ struct State {
     qam_mixer_receipt: Option<QamMixerReceipt>,
     qam_audio_owner: Option<(AudioScope, Arc<std::sync::atomic::AtomicBool>)>,
     qam_route_generation: u64,
+    nav_output_endpoint: Option<NavPlaybackEndpoint>,
+    nav_output_route_id: u64,
     qam_pulse_attempt_at: Option<Instant>,
     qam_output_receipt: Option<QamOutputReceipt>,
     network_details_at: Option<Instant>,
@@ -4038,6 +4176,7 @@ impl State {
             // ordinary observation without serial/port cannot inherit it.
             self.report.settings_output = report.settings_output.take().filter(|proof|
                 self.report.audio.as_ref().is_some_and(|audio|audio.current.target==proof.managed));
+            self.observe_nav_output_route();
             if job.read_settings_output && self.report.settings_output.is_none() {
                 // A slow terminal failure is not a new observation. Keep
                 // a short scheduling cooldown so that its unavailable state
@@ -4828,6 +4967,26 @@ impl State {
         self.light_observation_revision = self.light_observation_revision.wrapping_add(1);
     }
 
+    fn observe_nav_output_route(&mut self) {
+        let Some(audio) = self.report.audio.as_ref() else {
+            return;
+        };
+        let next = NavPlaybackEndpoint::from_observation(
+            audio,
+            self.report.settings_output.as_ref(),
+            self.report.qam_pulse.as_ref(),
+        );
+        match &mut self.nav_output_endpoint {
+            Some(current) if current.same_current_endpoint(&next) => {
+                current.merge_from(next);
+            }
+            slot => {
+                self.nav_output_route_id = self.nav_output_route_id.wrapping_add(1).max(1);
+                *slot = Some(next);
+            }
+        }
+    }
+
     fn cached(&self) -> SystemStatus {
         self.cached_at(Instant::now())
     }
@@ -4884,6 +5043,7 @@ impl State {
             state.decky_audio_observed_at = self.audio_at;
             state.settings_output = self.report.settings_output.clone();
             state.settings_output_lease=self.settings_output_lease.clone();
+            state.nav_output_route = (self.nav_output_route_id != 0).then_some(self.nav_output_route_id);
             status.volume_percent = Some(a.volume.min(100) as u8);
             status.volume_muted = a.muted;
             status.can_set_volume = !state.switching && !self.unavailable;

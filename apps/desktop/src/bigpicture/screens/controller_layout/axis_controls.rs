@@ -123,7 +123,7 @@ impl TriggerField {
             Self::End(_) => t!("Analog deadzone end"),
         }
     }
-    fn right(self)->bool {match self {Self::Output(r)|Self::Start(r)|Self::End(r)=>r}}
+    pub(super) fn right(self)->bool {match self {Self::Output(r)|Self::Start(r)|Self::End(r)=>r}}
     pub(super) fn choice_title(self) -> String {
         // Qualify the physical source even when its output is swapped/off.
         format!("{}: {}", if self.right() { "RT" } else { "LT" }, self.title())
@@ -150,7 +150,7 @@ impl TriggerField {
         let mut push=|label:String,next:ScopedAxisTuning| {
             let changed=tuning.triggers().into_iter().zip(next.triggers()).zip(caps)
                 .all(|((prior,next),proved)|prior==next || proved);
-            if next.valid() && changed && !rows.iter().any(|(_,prior)|*prior==next) {rows.push((label,next));}
+            if next.valid() && changed && (self.range_field() || !rows.iter().any(|(_,prior)|*prior==next)) {rows.push((label,next));}
         };
         match self {
             Self::Output(_)=>{
@@ -174,6 +174,44 @@ impl TriggerField {
             }
         }
         rows
+    }
+    pub(super) fn range_field(self)->bool{!matches!(self,Self::Output(_))}
+    pub(super) fn pct(self,t:ScopedAxisTuning)->Option<u8>{
+        let o=t.triggers()[usize::from(self.right())];
+        match self {Self::Start(_)=>o.start_pct,Self::End(_)=>o.end_pct,_=>None}
+    }
+    /// The track and a one-percent D-pad nudge resolve against exactly the
+    /// same reviewed discrete domain. The inherited marker is a separate button.
+    pub(super) fn nearest(self,rows:&[(String,ScopedAxisTuning)],pct:u8)->Option<usize>{
+        rows.iter().enumerate().filter_map(|(i,(_,t))|Some((i,self.pct(*t)?.abs_diff(pct))))
+            .min_by_key(|(_,d)|*d).map(|(i,_)|i)
+    }
+    pub(super) fn at_x(self,rows:&[(String,ScopedAxisTuning)],lo:u8,hi:u8,left:f32,right:f32,x:f32)->Option<usize>{
+        if hi<lo || !x.is_finite() || !left.is_finite() || !right.is_finite() || right<=left {return None;}
+        let frac=((x-left)/(right-left)).clamp(0.0,1.0);
+        self.nearest(rows,lo+(frac*f32::from(hi-lo)).round() as u8)
+    }
+    pub(super) fn checked_choices(self,t:ScopedAxisTuning,proof:client::pads::NativeTriggerProof)->Vec<(String,ScopedAxisTuning)>{
+        let i=usize::from(self.right());
+        let mut rows=self.choices(t,proof.caps);
+        if self.range_field(){
+            let Some(range)=proof.ranges[i] else{return vec![];};
+            rows.retain(|(_,next)|{
+                let opt=next.triggers()[i];
+                range.effective(opt).is_some()
+                    && (!matches!(self,Self::Start(_)) || opt.start_pct.is_none_or(|p|range.valid_start(p)))
+            });
+        }
+        rows
+    }
+    pub(super) fn saved_effective(self,t:ScopedAxisTuning,proof:client::pads::NativeTriggerProof)->String{
+        let value=self.current(t);
+        if !self.range_field(){return value;}
+        let i=usize::from(self.right());
+        match proof.ranges[i].and_then(|r|r.effective(t.triggers()[i])){
+            Some((a,b))=>format!("{value} · {:.0}–{:.0}%",a*100.0,b*100.0),
+            None=>format!("{value} · {}",t!("Unavailable")),
+        }
     }
     pub(super) fn options(self,tuning:ScopedAxisTuning,caps:[bool;2])->(Vec<String>,usize) {
         let rows=self.choices(tuning,caps);
@@ -633,7 +671,7 @@ mod tests {
         for side in 0..2 {for field in 0..3{
             let origin=ReviewOrigin::Card(tab,"drop",20+side*3+field);
             assert!(ids.insert(origin.id(visit,9)));
-            let kind=ReviewKind::TriggerAnalog(TriggerField::fields(side==0)[field],[true;2]);
+            let kind=ReviewKind::TriggerAnalog(TriggerField::fields(side==0)[field],client::pads::NativeTriggerProof{caps:[true;2],ranges:[client::pads::NativeTriggerRange::from_readback(0.0,0.90);2]});
             let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
                 kind,origin,scope:visit,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
                 devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
@@ -721,4 +759,39 @@ mod tests {
                 egui::Shape::Rect(r) if r.rect == controls.standalone_dropdown)));
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m29ye_trigger_range_touch_and_pad_share_current_calibrated_domain(){
+    use client::pads::{NativeTriggerProof,NativeTriggerRange};
+    let range=NativeTriggerRange::from_readback(0.35,0.90).unwrap();
+    let proof=NativeTriggerProof {caps:[true;2],ranges:[Some(range);2]};
+    let prior=ScopedAxisTuning::default();
+    let right=TriggerField::End(true);
+    let rows=right.checked_choices(prior,proof);
+    let value=|pct| right.pct(rows[right.nearest(&rows,pct).unwrap()].1);
+    assert_eq!(value(20),Some(36));assert_eq!(value(35),Some(36));
+    for scale in [1.0,1.42,1.5] {
+        let (x0,x1)=(28.0*scale,508.0*scale);
+        assert_eq!(right.at_x(&rows,36,100,x0,x1,x0),right.nearest(&rows,36));
+        assert_eq!(right.at_x(&rows,36,100,x0,x1,x1),right.nearest(&rows,100));
+        assert_eq!(right.at_x(&rows,36,100,x0,x1,x0+(x1-x0)/64.0),right.nearest(&rows,37));
+        assert_eq!(right.at_x(&rows,36,100,x0,x0,x1),None);
+    }
+    let (_,v)=&rows[right.nearest(&rows,36).unwrap()];
+    assert_eq!(v.right_trigger.end_pct,Some(36));
+    assert_eq!(v.left_trigger,prior.left_trigger);
+    assert_eq!(range.effective(v.right_trigger),Some((0.35,0.36)));
+    let start=TriggerField::Start(true);
+    assert!(start.checked_choices(*v,proof).iter().all(|(_,v)|v.right_trigger.start_pct.is_none_or(|p|p==35)));
+    let mut inverted=prior;inverted.right_trigger.start_pct=Some(95);
+    assert!(range.effective(inverted.right_trigger).is_none());
+    let repairs=right.checked_choices(inverted,proof);
+    assert_eq!(right.pct(repairs[right.nearest(&repairs,20).unwrap()].1),Some(96));
+    let changed=NativeTriggerProof{ranges:[Some(range),NativeTriggerRange::from_readback(0.40,0.90)],..proof};
+    assert_ne!(proof,changed);
+    assert!(!right.checked_choices(prior,changed).iter().any(|(_,v)|right.pct(*v)==Some(36)));
+    assert!(right.checked_choices(prior,NativeTriggerProof{caps:[true,false],..proof}).is_empty());
+    assert_eq!(prior.right_trigger.end_pct,None);
 }

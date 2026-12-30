@@ -3,8 +3,8 @@
 //! Reused across Community, the undocked Friends & Chat window, and the overlay.
 
 use super::chat_image_picker::{
-    AttachmentSurface, ImagePicker, PickerOutcome, image_draft, observe_attachment_surface,
-    replace_image_draft,
+    AttachmentSurface, ImagePicker, PickerOutcome, clear_review_error, image_draft,
+    observe_attachment_surface, replace_image_draft,
 };
 use super::community::{AttachmentChoice, AttachmentReview, Sender, attachment_menu_choice, attachment_offline_reason, attachment_review, chat_message_continuation, chat_message_group, format_time, game_invite_card};
 use client::{ChatAttachment, ChatRecipient, Command, State};
@@ -126,9 +126,10 @@ struct GroupAttachments {
 }
 
 impl GroupAttachments {
-    fn observe(&mut self, scope: Option<AttachmentScope>, frame: u64) {
+    fn observe(&mut self, scope: Option<AttachmentScope>, frame: u64) -> bool {
         let continuous = self.frame.is_some_and(|old| old == frame || old.checked_add(1) == Some(frame));
-        if !continuous || self.visit.map(|visit| visit.scope) != scope || scope.is_none() {
+        let retained = continuous && self.visit.map(|visit| visit.scope) == scope && scope.is_some();
+        if !retained {
             self.stage = None;
             self.menu_frame = None;
             self.visit = None;
@@ -138,6 +139,7 @@ impl GroupAttachments {
             }
         }
         self.frame = Some(frame);
+        retained
     }
 
     fn current(&self, visit: AttachmentVisit, frame: u64) -> bool {
@@ -200,7 +202,9 @@ impl GroupAttachments {
                     }
                     ui.ctx().request_repaint();
                 }
-                PickerOutcome::Canceled => {}
+                PickerOutcome::Canceled => {
+                    ui.ctx().request_repaint();
+                }
             }
             return None;
         }
@@ -209,6 +213,9 @@ impl GroupAttachments {
             let review = attachment_review(ui, t, id.with(("preview", *selected_frame)), attachment, enabled, offline);
             if review != AttachmentReview::Keep && matches!(attachment, ChatAttachment::Image(_)) {
                 replace_image_draft(ui.ctx(), owner, login, recipient, None);
+            }
+            if matches!(review, AttachmentReview::Cancel | AttachmentReview::Submit) {
+                ui.ctx().request_repaint();
             }
             return self.confirm(visit, frame, enabled, review == AttachmentReview::Submit, review == AttachmentReview::Cancel);
         }
@@ -684,6 +691,7 @@ pub fn group_view(
         }
         ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
+        clear_review_error(ui.ctx());
         super::chat_render::observe_group_preview(ui.ctx(), None);
         w::empty(ui, t, icons::USERS_THREE, t!("Group chat closed"), t!("Pick a friend or group chat from the list."));
         return;
@@ -701,6 +709,7 @@ pub fn group_view(
         ui_state.reading_anchors.retain(|scope, _| scope.group != group_id);
         ui_state.observe_history_view(state, None, frame);
         ui_state.attachments.observe(None, frame);
+        clear_review_error(ui.ctx());
         super::chat_render::observe_group_preview(ui.ctx(), None);
         // A voice-only group is informational. Do not bind a text draft,
         // request history, or construct a composer for a voice destination.
@@ -727,6 +736,7 @@ pub fn group_view(
         // Selection changed earlier in this same UI pass. Do not paint or
         // dispatch from the old composer. The next pass selects its own draft.
         ui_state.attachments.observe(None, frame);
+        clear_review_error(ui.ctx());
         super::chat_render::observe_group_preview(ui.ctx(), None);
         ui.ctx().request_repaint();
         return;
@@ -737,7 +747,9 @@ pub fn group_view(
         (perms.can_view_history && group_online(state) && session_ready(state))
             .then(|| widget_scope(ui, state, group_id, active_chat_id)));
     let scope = perms.can_chat.then(|| AttachmentScope::current(state, group_id, active_chat_id, ui.ctx().viewport_id())).flatten();
-    ui_state.attachments.observe(scope, frame);
+    if !ui_state.attachments.observe(scope, frame) {
+        clear_review_error(ui.ctx());
+    }
     let channel = (group_id, active_chat_id);
     if group_online(state) && perms.can_view_history && active_chat_id != 0
         && (ui_state.loaded_channels.get(&channel).is_none_or(|at| {
@@ -1103,6 +1115,10 @@ fn message_feed(
                         client.send(Command::SendChatAttachment {
                             recipient: ChatRecipient::Group { group_id: g.id, chat_id }, attachment,
                         });
+                    }
+                    if attachment_was_open && !attachments.opened() && perms.can_chat && !awaiting_receipt {
+                        edit.request_focus();
+                        ui.ctx().request_repaint();
                     }
                     let frame = ui.ctx().cumulative_frame_nr();
                     let text_enabled = !awaiting_receipt && !attachment_was_open && !attachments.opened()
@@ -2777,6 +2793,191 @@ mod tests {
         // Online + permitted + text channel allows dispatch.
         state.link = client::Link::Online;
         assert_eq!(check_group_send(&state, true, true, "hello"), Ok(()));
+    }
+
+    #[test]
+    fn w53_m29yg_group_picker_and_review_cancel_repaint_focus_and_clear_stale_draft() {
+        use super::super::chat_image_picker::review_error_id;
+
+        fn find_text_center(shapes: &[egui::epaint::ClippedShape], wanted: &str) -> Option<egui::Pos2> {
+            fn visit(shape: &egui::Shape, wanted: &str) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text == wanted => {
+                        Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center())
+                    }
+                    egui::Shape::Vec(items) => items.iter().find_map(|item| visit(item, wanted)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|clipped| visit(&clipped.shape, wanted))
+        }
+
+        let ctx = egui::Context::default();
+        let t = Theme::default();
+        let mut state = State::default();
+        let me = 76561197960265729;
+        state.steam_id = me;
+        state.account = "synthetic".into();
+        state.launch_epoch = 4;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.apply(&client::Event::ChatGroups(vec![ChatGroup {
+            id: 42,
+            name: "Co-op Squad".into(),
+            default_chat_id: 1,
+            full_loaded: true,
+            my_rank: 50,
+            rooms: vec![
+                model::ChatRoomChannel { id: 1, name: "general".into(), ..Default::default() },
+                model::ChatRoomChannel { id: 2, name: "random".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        }]));
+        let mut ui_state = GroupUiState::default();
+        ui_state.chat_id = Some(1);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
+        let mut step = 0_u64;
+        let mut raw = |events: Vec<egui::Event>| {
+            step += 1;
+            egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(step as f64 * 0.05),
+                focused: true,
+                events,
+                ..Default::default()
+            }
+        };
+
+        // 1. Prime group view so attachment visit is established, then open ImagePicker.
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        ui_state.attachments.stage = Some(AttachmentStage::Picker(ImagePicker::default()));
+
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(ui_state.attachments.opened());
+
+        // Press Escape to cancel ImagePicker: must request immediate repaint and restore focus.
+        let esc = egui::Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut out = ctx.run_ui(raw(vec![esc.clone()]), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(!ui_state.attachments.opened());
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        // Next frame: composer input must be editable and focused without clicking it.
+        let mut out = ctx.run_ui(raw(vec![egui::Event::Text("hi".into())]), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(ui_state.input.select(me, (42, 1)).as_str(), "hi");
+
+        // 2. Stage attachment_review and dismiss with Escape: must repaint and restore focus.
+        let recipient = ChatRecipient::Group { group_id: 42, chat_id: 1 };
+        let stale_path = std::path::PathBuf::from("nonexistent-m29yg-group.png");
+        let visit = ui_state.attachments.visit.unwrap();
+        let stage_frame = ui_state.attachments.frame.unwrap();
+        assert!(ui_state.attachments.stage_preview(visit, stage_frame, ChatAttachment::Image(stale_path.clone())));
+        replace_image_draft(&ctx, me, 4, recipient, Some(stale_path.clone()));
+
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(ui_state.attachments.opened());
+
+        let mut out = ctx.run_ui(raw(vec![esc]), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(!ui_state.attachments.opened());
+        assert!(image_draft(&ctx, me, 4, recipient).is_none());
+        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+
+        let mut out = ctx.run_ui(raw(vec![egui::Event::Text("!".into())]), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(ui_state.input.select(me, (42, 1)).as_str(), "hi!");
+
+        // 3. Stale image Send fails validation: clears ImageDrafts immediately, and switching rooms
+        //    clears chat-image-review-error so returning has neither stale draft nor stale error.
+        let visit = ui_state.attachments.visit.unwrap();
+        let stage_frame = ui_state.attachments.frame.unwrap();
+        assert!(ui_state.attachments.stage_preview(visit, stage_frame, ChatAttachment::Image(stale_path.clone())));
+        replace_image_draft(&ctx, me, 4, recipient, Some(stale_path));
+
+        let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        let send_label = format!("{}  {}", icons::SEND, t!("Send"));
+        let send_pos = find_text_center(&out.shapes, &send_label).expect("Send button in group review modal");
+
+        let press = vec![
+            egui::Event::PointerMoved(send_pos),
+            egui::Event::PointerButton {
+                pos: send_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(raw(press), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+
+        let release = vec![
+            egui::Event::PointerMoved(send_pos),
+            egui::Event::PointerButton {
+                pos: send_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let mut out = ctx.run_ui(raw(release), |ui| {
+            let mut actions = Vec::new();
+            group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+        });
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert!(ui_state.attachments.opened());
+        assert!(image_draft(&ctx, me, 4, recipient).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_some()));
+
+        // Switch to room 2 and back to room 1.
+        for room in [2, 1] {
+            ui_state.chat_id = Some(room);
+            let mut out = ctx.run_ui(raw(Vec::new()), |ui| {
+                let mut actions = Vec::new();
+                group_view(ui, &t, &state, &NoSend, 42, &mut ui_state, &mut actions, false, 400.0);
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        assert!(!ui_state.attachments.opened());
+        assert!(image_draft(&ctx, me, 4, recipient).is_none());
+        assert!(ctx.data(|d| d.get_temp::<egui::Id>(review_error_id(&ctx)).is_none()));
     }
 
     #[test]
