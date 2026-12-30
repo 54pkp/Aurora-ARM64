@@ -964,6 +964,7 @@ fn calibration_details_show_only_the_selected_epochs_fresh_inputs() {
         assert!(detail.sample(at(1)).unwrap().0.raw_gyro.is_none());
     }
     let mut selected = pad("selected", 0x0200);
+    selected.live.pad_test.axes = [Some(true), None, Some(true), None, None, None];
     selected.live.raw_lx = -0.37;
     selected.live.raw_rx = 0.78;
     feed_calibration(&bp, [selected, pad("other", 0)], false, at(2));
