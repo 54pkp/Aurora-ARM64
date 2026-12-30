@@ -1359,6 +1359,7 @@ fn w52_feed_gallery_reflow_retains_control_region_and_true_tail() {
 #[test]
 fn w52_friend_reader_wraps_exact_comment_counts() {
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ui::install_fonts(&ctx);
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         for s in [1.0, 1.25, 1.42, 1.5, 2.0] {
@@ -1376,7 +1377,7 @@ fn w52_friend_reader_wraps_exact_comment_counts() {
             }
         }
     });
-    out.textures_delta.clear();
+    textures.finish(&mut out);
 }
 
 #[cfg(test)]
@@ -2106,6 +2107,7 @@ mod tests {
         };
         let mut article = View::article(12, 99, &news, 1, 2, "english");
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 400.0));
         let mut exercised = false;
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
@@ -2134,7 +2136,7 @@ mod tests {
             assert_eq!(hidden.reflow_scroll(&revealed, shown_end, shown_end), Some((old_end, old_end)));
             exercised = true;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(exercised);
     }
 
@@ -2176,6 +2178,7 @@ mod tests {
     #[test]
     fn w39_community_reader_keeps_long_text_inside_chrome_at_150_percent() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let ui_bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(280.0, 400.0));
         let viewport = Rect::from_min_max(pos2(0.0, 60.0), pos2(280.0, 338.0));
         let scroll = 324.0;
@@ -2193,7 +2196,7 @@ mod tests {
                 info = Some((col, p.clip_rect(), text_rect, layout.rows.len(), layout.elided));
             },
         );
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         let (col, clip, text_rect, rows, elided) = info.unwrap();
         assert!(viewport.contains_rect(col));
         assert!(viewport.contains_rect(clip));
@@ -2379,6 +2382,7 @@ mod tests {
     #[test]
     fn w47_article_reflow_retains_same_character_row_not_stale_pixel() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let viewport = Rect::from_min_size(pos2(0.0,0.0), vec2(440.0,420.0));
         let text = "中文ReadingNewsWithoutWordBreaks".repeat(24) + "尾段";
         let scope = Id::new("flow");
@@ -2407,13 +2411,14 @@ mod tests {
             assert_eq!(changed.delta(&old,anchor),None);
             result=Some(delta);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(result.is_some());
     }
 
     #[test]
     fn w52_community_long_article_preserves_true_end_only_across_its_own_reflow() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 450.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let scope = Id::new("synthetic-article-visit");
@@ -2453,7 +2458,7 @@ mod tests {
             old.set_view_end(250.0, view);
             assert_eq!(new.reflow_scroll(&old, 0.0, 0.0), None);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -2601,6 +2606,7 @@ mod tests {
     #[test]
     fn w52_home_news_reflow_keeps_long_link_and_final_unicode_rows() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut exercised = false;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let scope = Id::new("home-long-synthetic-news");
@@ -2630,13 +2636,14 @@ mod tests {
             assert!(new_start + tail.max_y() <= goal + 135.0);
             exercised = true;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(exercised);
     }
 
     #[test]
     fn w52_news_drawn_link_and_late_image_reflow_share_the_live_scroll() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let scope = Id::unique("synthetic-live-news-resize");
         let key = scope.with("paint");
         let body = format!("Linked paragraph https://example.invalid/{}\nLast paragraph", "ab".repeat(90));
@@ -2685,13 +2692,14 @@ mod tests {
                         "keep the text anchor independently, not a shared pixel delta");
                 }
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
     }
 
     #[test]
     fn w52_localized_news_maps_parallel_paragraphs_but_not_reordered_or_revised_bodies() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let scope = Id::new(("verified-story-revision", 11_u64, 99_u64, 910_u64));
             let build = |scope: Id, lang, frame, lines: [&str; 2], image: &str, scale| {
@@ -2721,12 +2729,13 @@ mod tests {
                 ["premiere partie", "paragraphe suivant"], "stable asset", 1.4);
             assert!(revision.reflow_scroll(&old, old_pos, old_pos).is_none());
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
     }
 
     #[test]
     fn w52_article_reflow_does_not_adopt_a_changed_heading_across_a_gap() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let scope = Id::new("article-flow-caption");
         let title = scope.with("title");
         let body = scope.with("body");
@@ -2752,7 +2761,7 @@ mod tests {
             assert_eq!(changed.delta(&old, previous_end + 15.0), None);
             exercised = true;
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(exercised);
     }
 
@@ -2903,6 +2912,7 @@ mod tests {
         assert_eq!(bp.scroller("page").pos, 73.0);
 
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(320.0, 220.0));
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
@@ -2914,7 +2924,7 @@ mod tests {
             assert!(!bp.focus.end(&[first], first));
             assert_eq!(bp.focus.current, Some(target));
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
 
         cache.apply(&Response::ScopedNews { ticket: refresh, result: Ok(vec![post(30), post(10)]) });
         let settled = cache.news_read(owner, app, language, NEWS_LIST, false);
@@ -3018,6 +3028,7 @@ mod tests {
 
         let count_ring_shapes = |steam_skin: bool, focused_target: bool| -> usize {
             let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             if steam_skin {
                 ctx.data_mut(|d| {
                     d.insert_temp(
@@ -3037,7 +3048,7 @@ mod tests {
                 suppress_outer_ring_if_steam(&mut bp, steam_skin, hit.focused && focused_target);
                 bp.focus.paint_ring(ui, &ui::Theme::default(), 1.0, 8.0, screen);
             });
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             output
                 .shapes
                 .iter()
