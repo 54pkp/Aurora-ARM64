@@ -493,7 +493,10 @@ mod w41_manual_control_tests {
         assert_eq!(cfg.configured_state_at(Some(daybreak)), Some(false));
         assert_eq!(cfg.toggle_manual_at(true, Some(daybreak), None), Ok(false));
         assert_eq!(cfg, saved, "wake or clock loss must not erase the confirmed interval");
-        assert_eq!(cfg.toggle_manual_at(true, Some(before), None), Ok(true));
+        // Previously this stale pre-expiry gesture could clear a resurrected
+        // interval. It now has no owner, and it cannot mutate the saved config.
+        assert_eq!(cfg.toggle_manual_at(true, Some(before), None), Ok(false));
+        assert_eq!(cfg, saved);
         assert_eq!(cfg.manual_active_at(None), Some(false));
     }
 }
@@ -501,12 +504,15 @@ mod w41_manual_control_tests {
 // An explicit override is stored with the schedule's private representation so
 // existing NightModeConfig struct literals and old display-color.json still
 // work. None means legacy semantics, not "consent to enable a schedule".
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum ManualNight {
     Automatic,
-    // A tuple is a single compare-and-replace value in merge_preference_fields.
+    // Legacy persisted value; continue reading without migration or clock rewrite.
     Until([i64; 2]),
+    // A fresh explicit activation is distinct even after a clock rollback to
+    // the exact same second. The complete lease remains one compare-and-replace value.
+    UntilInstance([i64; 2], u64),
 }
 
 const MANUAL_MORNING_HOUR: i32 = 6;
@@ -571,7 +577,7 @@ impl NightWallTime {
     /// No preference change, and no invented day or guessed UTC offset.
     pub(crate) fn interaction_morning() -> Option<(Self, i64)> {
         let observed = Self::activation()?;
-        ManualNight::from_activation(Some(observed))?;
+        ManualNight::activation_window(Some(observed))?;
         Some(observed)
     }
 
@@ -602,18 +608,50 @@ impl NightWallTime {
 }
 
 impl ManualNight {
-    fn from_activation(activation: Option<(NightWallTime, i64)>) -> Option<Self> {
+    fn activation_window(activation: Option<(NightWallTime, i64)>) -> Option<[i64; 2]> {
         let (opened, expires) = activation?;
         let duration = expires.checked_sub(opened.unix_seconds)?;
         (opened.valid() && (1..=MAX_MANUAL_WINDOW).contains(&duration))
-            .then_some(Self::Until([opened.unix_seconds, expires]))
+            .then_some([opened.unix_seconds, expires])
     }
 
+    fn from_activation(activation: Option<(NightWallTime, i64)>) -> Option<Self> {
+        Self::activation_window(activation).map(|window| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SERIAL: AtomicU64 = AtomicU64::new(1);
+            // A persisted serial from a previous process can equal the next
+            // counter. Skip any exact instance already retired by this process.
+            loop {
+                let next = Self::UntilInstance(window,
+                    SERIAL.fetch_add(1, Ordering::Relaxed));
+                if !next.retired() { break next; }
+            }
+        })
+    }
+
+    fn retirements() -> &'static std::sync::Mutex<std::collections::HashSet<ManualNight>> {
+        static RETIRED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<ManualNight>>> = std::sync::OnceLock::new();
+        RETIRED.get_or_init(Default::default)
+    }
+
+    fn retired(self) -> bool {
+        self.timed() && Self::retirements().lock().unwrap_or_else(|e| e.into_inner()).contains(&self)
+    }
+
+    fn timed(self) -> bool { !matches!(self, Self::Automatic) }
+
     fn active_at(self, sample: Option<NightWallTime>) -> bool {
-        let Self::Until([opened, expires]) = self else { return false; };
+        let [opened, expires] = match self {
+            Self::Automatic => return false,
+            Self::Until(window) | Self::UntilInstance(window, _) => window,
+        };
         let Some(now) = sample.filter(|s| s.valid()) else { return false; };
-        opened >= 0 && expires.checked_sub(opened).is_some_and(|d| (1..=MAX_MANUAL_WINDOW).contains(&d))
-            && (opened..expires).contains(&now.unix_seconds)
+        if opened < 0 || !expires.checked_sub(opened).is_some_and(|d| (1..=MAX_MANUAL_WINDOW).contains(&d)) { return false; }
+        // All Settings/QAM/color readers share process-local proof; neither a
+        // missing clock nor a stale copy of the config can resurrect a lease.
+        let mut retired=Self::retirements().lock().unwrap_or_else(|e| e.into_inner());
+        if now.unix_seconds >= expires { retired.insert(self); }
+        !retired.contains(&self) && (opened..expires).contains(&now.unix_seconds)
     }
 }
 
@@ -810,6 +848,7 @@ impl NightModeConfig {
         match self.schedule.manual {
             None => Some(self.enabled && !self.use_schedule),
             Some(ManualNight::Automatic) => Some(false),
+            Some(m) if m.retired() => Some(false),
             Some(m) => now.filter(|s| s.valid()).map(|s| m.active_at(Some(s))),
         }
     }
@@ -847,12 +886,13 @@ impl NightModeConfig {
 
     pub(crate) fn set_manual_until_morning_at(&mut self, on: bool, activation: Option<(NightWallTime, i64)>) -> Result<bool, NightClockUnavailable> {
         let next = if on {
-            let next = ManualNight::from_activation(activation).ok_or(NightClockUnavailable)?;
-            // A repeated intent must not extend the previously observed lease.
+            // Observe/retire the old lease before allocating a new instance,
+            // otherwise a previous-process exact serial could be reused.
+            ManualNight::activation_window(activation).ok_or(NightClockUnavailable)?;
             if self.schedule.manual.is_some_and(|m| m.active_at(activation.map(|a| a.0))) {
                 return Ok(false);
             }
-            next
+            ManualNight::from_activation(activation).ok_or(NightClockUnavailable)?
         } else {
             ManualNight::Automatic
         };
@@ -888,7 +928,7 @@ impl NightModeConfig {
     }
 
     pub(crate) fn requires_wall_clock(&self) -> bool {
-        self.schedule_enabled() || matches!(self.schedule.manual, Some(ManualNight::Until(_)))
+        self.schedule_enabled() || self.schedule.manual.is_some_and(|m| m.timed() && !m.retired())
     }
 
     /// No clock is not evidence that a timed override or schedule is off.
@@ -900,9 +940,10 @@ impl NightModeConfig {
         }
     }
 
-    /// Evaluating the persisted interval (rather than replaying toggle events)
-    /// means that a wake or restart after the deadline falls straight back to
-    /// the independently stored daily window.
+    /// Evaluate the persisted interval together with process-local expiry
+    /// proof. A restart normally uses the persisted deadline alone; a clock
+    /// rollback after observed expiry cannot revive this process's old lease.
+    /// The independently stored daily window still follows civil time.
     pub(crate) fn configured_active_at(&self, sample: Option<NightWallTime>) -> bool {
         let local = sample.filter(|s| s.valid());
         let Some(manual) = self.schedule.manual else {
@@ -1000,16 +1041,27 @@ mod w40_until_morning {
         assert_eq!(c.set_manual_until_morning_at(true, Some((at(22*H, 1320), 30*H))), Ok(true));
         let bytes = serde_json::to_vec(&c).unwrap();
         let reopened: NightModeConfig = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(reopened.manual_active_at(None), None);
+        assert_eq!(reopened.configured_state_at(None), None);
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, true).status, NightModeStatus::BypassedForHdr);
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), true, false).status, NightModeStatus::BypassedForHdr);
+        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, false).status, NightModeStatus::Active);
         for (t, m, on) in [(22*H,1320,true),(24*H,0,true),(30*H-1,359,true),
                            (30*H,360,false),(48*H+H,60,false),(21*H,1260,false)] {
             assert_eq!(reopened.configured_active_at(Some(at(t, m))), on);
             assert_eq!(reopened.manual_active_at(Some(at(t, m))), Some(on));
         }
-        assert_eq!(reopened.manual_active_at(None), None);
+        assert_eq!(reopened.manual_active_at(None), Some(false));
+        assert_eq!(reopened.configured_state_at(None), Some(false));
         assert!(!reopened.configured_active_at(None));
-        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, true).status, NightModeStatus::BypassedForHdr);
-        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), true, false).status, NightModeStatus::BypassedForHdr);
-        assert_eq!(reopened.evaluate_at(Some(at(24*H,0)), false, false).status, NightModeStatus::Active);
+        let rolled_back = at(30*H-600, 350);
+        assert_eq!(reopened.manual_active_at(Some(rolled_back)), Some(false));
+        assert!(!c.configured_active_at(Some(rolled_back)));
+        assert_eq!(reopened.evaluate_at(Some(rolled_back), false, false).status, NightModeStatus::Disabled);
+        // Explicit new activation must work even at the same original wall instant.
+        assert_eq!(c.set_manual_until_morning_at(true, Some((at(22*H,1320),30*H))), Ok(true));
+        assert!(c.configured_active_at(Some(rolled_back)));
+        assert!(!reopened.configured_active_at(Some(rolled_back)));
         assert_eq!(reopened.evaluate_at(Some(at(30*H,360)), true, true).status, NightModeStatus::Disabled);
         assert!(!reopened.schedule_enabled());
     }
@@ -1029,6 +1081,28 @@ mod w40_until_morning {
         assert!(c.configured_active_at(Some(at(45*H,1260))));
         assert_eq!(c.schedule.format_window(), before);
         assert!(c.schedule_enabled());
+    }
+
+    #[test]
+    fn m29k_legacy_night_expiry_is_shared_by_all_consumers_but_not_daily_plan() {
+        let mut c = config(false);
+        c.schedule.manual = Some(ManualNight::Until([100*H, 110*H]));
+        let remounted = c;
+        let rollback = at(109*H, 300);
+        assert_eq!(c.manual_active_at(None), None);
+        assert!(c.configured_active_at(Some(rollback)));
+        // Even a masked output observes expiry rather than reviving on SDR.
+        assert_eq!(c.evaluate_at(Some(at(110*H, 360)), true, true).status, NightModeStatus::Disabled);
+        assert_eq!(remounted.manual_active_at(Some(rollback)), Some(false));
+        assert_eq!(remounted.configured_state_at(None), Some(false));
+        assert!(!remounted.configured_active_at(Some(rollback)));
+        c.set_schedule_enabled_at(true, None).unwrap();
+        assert!(c.configured_active_at(Some(at(109*H, 240))));
+        assert_eq!(c.manual_active_at(Some(at(109*H, 240))), Some(false));
+        assert_eq!(c.configured_state_at(None), None); // daily plan still needs a clock
+        assert_eq!(c.set_manual_until_morning_at(true, Some((at(100*H, 1320), 110*H))), Ok(true));
+        assert!(c.manual_active_at(Some(rollback)).unwrap());
+        assert!(!remounted.manual_active_at(Some(rollback)).unwrap());
     }
 
     #[test]

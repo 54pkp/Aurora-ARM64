@@ -7659,6 +7659,22 @@ mod w27_night_mode_tests {
         assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, true, false, false, true), Hdr);
         assert_eq!(qam_night_runtime(confirmed, Some(midnight), true, false, false, false, true), ViewportTint);
         assert_eq!(qam_night_runtime(confirmed, Some(dawn), true, false, false, false, true), Off);
+        let rolled_back = NightWallTime::from_parts(30 * 3600 - 600, 350).unwrap();
+        // Real Settings preview and QAM runtime share the same expiry proof,
+        // including a stale pre-wake copy of the last confirmed preference.
+        assert_eq!(night_mode_strength_at(s.night_mode_config(), Some(rolled_back)), None);
+        assert_eq!(confirmed.manual_active_at(Some(rolled_back)), Some(false));
+        assert_eq!(qam_night_runtime(confirmed, Some(rolled_back), true, false, false, false, true), Off);
+        assert_eq!(qam_night_runtime(confirmed, None, true, false, false, false, true), Off);
+        // A genuinely new explicit activation still needs the same actual
+        // preference write/readback; the retired configuration remains off.
+        let mut next = confirmed;
+        assert!(next.set_manual_until_morning_at(true, Some((start, 30 * 3600))).unwrap());
+        assert_eq!(night_mode_strength_at(s.night_mode_config(), Some(rolled_back)), None);
+        assert!(commit_display_color_readback(&mut s, &ctx, |_, night| *night = next,
+            |_, desired| Ok(*desired)).unwrap());
+        assert!(night_mode_strength_at(s.night_mode_config(), Some(rolled_back)).is_some());
+        assert_eq!(qam_night_runtime(confirmed, Some(rolled_back), true, false, false, false, true), Off);
         COLOR_PREFERENCE_RECEIPT.set(None);
     }
 
