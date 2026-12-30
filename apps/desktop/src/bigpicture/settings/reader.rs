@@ -723,11 +723,12 @@ mod tests{
                     "official chord hint paints pure native vectors without invented caption text");
             }
         }
-        ctx.run_ui(egui::RawInput::default(),|ui|{
+        let mut out = ctx.run_ui(egui::RawInput::default(),|ui|{
             for (room,scale) in [(0.0,1.0),(-10.0,1.0),(f32::NAN,1.0),(100.0,0.0),(100.0,f32::INFINITY),(1.0,1.0)]{
                 assert!(layout_reader_view_hint(ui.painter(),room,scale,egui::FontId::proportional(14.0)).is_none());
             }
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]

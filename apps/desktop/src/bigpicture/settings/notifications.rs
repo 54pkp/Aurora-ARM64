@@ -4713,7 +4713,7 @@ mod w53_m29i_keyboard_visit_tests {
             let run_focused = |ctx: &egui::Context, focused: bool, body: &mut dyn FnMut(&egui::Context)| {
                 let raw = egui::RawInput { screen_rect: Some(view), focused, ..Default::default() };
                 let mut out = ctx.run_ui(raw, |ui| body(ui.ctx()));
-                out.textures_delta.clear();
+                crate::test_textures::finish_frame(ctx, &mut out);
             };
 
             // Demo mode: real provider exposes truthful disabled toggle and reason; no write.
@@ -4895,7 +4895,7 @@ mod w53_m29i_keyboard_visit_tests {
                         draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                         bp.focus.end(&[nav_id(KEYBOARD)], crate::bigpicture::top_search_id());
                     });
-                    out.textures_delta.clear();
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     actions
                 };
 

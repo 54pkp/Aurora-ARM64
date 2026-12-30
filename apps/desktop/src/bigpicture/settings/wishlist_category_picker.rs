@@ -866,7 +866,7 @@ mod tests {
                     message(&mut surface,ui,screen,1.5,"Synthetic pending");
                 }
             });
-            out.textures_delta.clear();
+            crate::test_textures::finish_frame(&ctx, &mut out);
             selected
         };
         let loaded = project_values([(71,0,false)]).unwrap();
