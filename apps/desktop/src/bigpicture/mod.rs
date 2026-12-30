@@ -9176,6 +9176,75 @@ fn picture_scale(screen: Rect, ppp: f32, zoom: f32, ppi: Option<f32>, user: f32,
     scale(native, ppp / zoom, ppi, user, deck) / zoom
 }
 
+/// Resolve physical PPI for Auto root scale from an exact current verified
+/// output identity/generation only. Never reuses stale startup internal EDID,
+/// static `AURORA_DISPLAY_PPI`, or Steam Deck estimates on external/replug,
+/// ambiguous topology, rotation mismatch, generation change, or missing provider.
+fn resolve_auto_root_scale_ppi(
+    density: &system::CurrentOutputDensityReadback,
+    expected_output: Option<&system::VerifiedOutputIdentity>,
+    screen: Rect,
+    pixels_per_point: f32,
+    zoom: f32,
+) -> Option<f32> {
+    let system::CurrentOutputDensityReadback::Verified(verified) = density else {
+        return None;
+    };
+    if !verified.is_valid() {
+        return None;
+    }
+    if let Some(expected) = expected_output
+        && (!expected.is_valid() || &verified.output != expected)
+    {
+        return None;
+    }
+    if !screen.width().is_finite()
+        || !screen.height().is_finite()
+        || screen.width() <= 0.0
+        || screen.height() <= 0.0
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+        || !zoom.is_finite()
+        || zoom <= 0.0
+    {
+        return None;
+    }
+    let native_w = native_points(screen.width(), zoom);
+    let native_h = native_points(screen.height(), zoom);
+    let native_ppp = pixels_per_point / zoom;
+    let phys_w = native_w * native_ppp;
+    let phys_h = native_h * native_ppp;
+    if !phys_w.is_finite() || !phys_h.is_finite() {
+        return None;
+    }
+    let (out_w, out_h) = verified.output.oriented_mode_px();
+    const VIEWPORT_TOLERANCE_PX: f32 = 2.0;
+    if (phys_w - out_w as f32).abs() > VIEWPORT_TOLERANCE_PX
+        || (phys_h - out_h as f32).abs() > VIEWPORT_TOLERANCE_PX
+    {
+        return None;
+    }
+    Some(verified.ppi)
+}
+
+/// Select physical PPI for root view scaling: Auto uses only verified current
+/// output density (else neutral/default `None`); Manual preserves its existing path.
+fn resolve_root_scale_ppi(
+    committed: Option<system::display_ergonomics::ViewScalePreference>,
+    manual_ppi: Option<f32>,
+    current_density: &system::CurrentOutputDensityReadback,
+    expected_output: Option<&system::VerifiedOutputIdentity>,
+    screen: Rect,
+    pixels_per_point: f32,
+    zoom: f32,
+) -> Option<f32> {
+    if committed.is_some_and(system::display_ergonomics::ViewScalePreference::is_auto) {
+        resolve_auto_root_scale_ppi(current_density, expected_output, screen, pixels_per_point, zoom)
+    } else {
+        manual_ppi
+    }
+}
+
 // A value from the actual launcher layout, not a second read of live settings.
 #[derive(Clone, Copy)]
 struct RootViewScalePaint {
@@ -10340,7 +10409,44 @@ impl BigPicture {
     }
 
     pub(crate) fn compute_scale(&self, ctx: &egui::Context, screen: Rect, user: f32) -> f32 {
-        picture_scale(screen, ctx.pixels_per_point(), layout_zoom(ctx), self.system.display_ppi(), user, self.deck_mode())
+        let ppp = ctx.pixels_per_point();
+        let zoom = layout_zoom(ctx);
+        let committed = self.settings.cached_view_scale_preference(user);
+        let current_density = self.system.current_output_density();
+        let ppi = resolve_root_scale_ppi(
+            committed,
+            self.system.display_ppi(),
+            &current_density,
+            None,
+            screen,
+            ppp,
+            zoom,
+        );
+        picture_scale(screen, ppp, zoom, ppi, user, self.deck_mode())
+    }
+
+    fn root_view_scale_paint_for_output(
+        &mut self,
+        screen: Rect,
+        pixels_per_point: f32,
+        zoom: f32,
+        legacy: f32,
+        current_density: &system::CurrentOutputDensityReadback,
+        expected_output: Option<&system::VerifiedOutputIdentity>,
+    ) -> RootViewScalePaint {
+        use system::display_ergonomics::view_scale_preference;
+
+        let committed = view_scale_preference(self.settings.ensure_accessibility_loaded(), legacy);
+        let ppi = resolve_root_scale_ppi(
+            committed,
+            self.system.display_ppi(),
+            current_density,
+            expected_output,
+            screen,
+            pixels_per_point,
+            zoom,
+        );
+        self.root_view_scale_paint(screen, pixels_per_point, zoom, ppi, legacy)
     }
 
     fn root_view_scale_paint(
@@ -11450,9 +11556,14 @@ impl BigPicture {
         let lens_start = if self.magnifier_active { magnifier::public_page(self, app, &ctx) } else { None };
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
-        let ppi = self.system.display_ppi();
-        let mut root_view_scale = self.root_view_scale_paint(
-            screen, ctx.pixels_per_point(), layout_zoom(&ctx), ppi, app.prefs.bigpicture_scale,
+        let current_density = self.system.current_output_density();
+        let mut root_view_scale = self.root_view_scale_paint_for_output(
+            screen,
+            ctx.pixels_per_point(),
+            layout_zoom(&ctx),
+            app.prefs.bigpicture_scale,
+            &current_density,
+            None,
         );
         let picture_scale = root_view_scale.picture;
         let s = root_view_scale.page;
@@ -22521,4 +22632,224 @@ mod w52_profile_visit_tests {
         assert_eq!(bp.scroll[&format!("{outer_key}/page")].pos, 63.0);
     }
 
+}
+
+#[cfg(test)]
+mod w53_m29i_touch_readback_tests {
+    use super::*;
+    use system::{
+        CurrentOutputDensityReadback as Density, OutputDensityUnavailableReason as DensityReason,
+        OutputRotation, VerifiedOutputDensity, VerifiedOutputIdentity,
+        accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V,
+    };
+
+    fn internal_dsi(generation: u64, rotation: OutputRotation) -> VerifiedOutputIdentity {
+        VerifiedOutputIdentity {
+            generation,
+            connector: "DSI-1".into(),
+            output_node: Some(10),
+            mode_px: (1080, 1920),
+            rotation,
+        }
+    }
+
+    fn external_hdmi(generation: u64, node: u64, rotation: OutputRotation) -> VerifiedOutputIdentity {
+        VerifiedOutputIdentity {
+            generation,
+            connector: "HDMI-A-1".into(),
+            output_node: Some(node),
+            mode_px: (1920, 1080),
+            rotation,
+        }
+    }
+
+    #[test]
+    fn m29i_auto_root_scale_separates_old_high_ppi_internal_from_new_external_same_viewport() {
+        let screen_1080p = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture { deck_preview: true, ..Default::default() };
+        let auto = V::Auto { restore: 1.25 };
+        bp.settings.publish_view_scale_config(AccessibilityConfig {
+            ui_view_scale: Some(auto),
+            ..Default::default()
+        });
+
+        // 1. Verified internal 6" 1080p OLED (367 PPI, gen=1, Rotate90 -> 1920x1080).
+        let int_id = internal_dsi(1, OutputRotation::Rotate90);
+        let int_density = Density::Verified(VerifiedOutputDensity { output: int_id.clone(), ppi: 367.0 });
+        let int_paint = bp.root_view_scale_paint_for_output(
+            screen_1080p, 1.0, 1.0, auto.effective_multiplier(), &int_density, Some(&int_id),
+        );
+        assert!((int_paint.picture - 1.38).abs() < 1e-4, "internal verified high-PPI should boost");
+
+        // 2. Same 1920x1080 viewport docked to a 27" external HDMI monitor (81 PPI, gen=2).
+        let ext_id = external_hdmi(2, 20, OutputRotation::Normal);
+        let ext_density = Density::Verified(VerifiedOutputDensity { output: ext_id.clone(), ppi: 81.0 });
+        let ext_paint = bp.root_view_scale_paint_for_output(
+            screen_1080p, 1.0, 1.0, auto.effective_multiplier(), &ext_density, Some(&ext_id),
+        );
+        assert!((ext_paint.picture - 1.0).abs() < 1e-4, "external 1080p must not inherit internal boost");
+
+        // 3. Stale internal gen=1 density supplied when current output is external gen=2 -> neutral 1.0.
+        let stale_on_ext = bp.root_view_scale_paint_for_output(
+            screen_1080p, 1.0, 1.0, auto.effective_multiplier(), &int_density, Some(&ext_id),
+        );
+        assert!((stale_on_ext.picture - 1.0).abs() < 1e-4, "stale internal EDID rejected on external");
+
+        // 4. External output with no verified EDID -> neutral 1.0 (not 1.38).
+        let no_edid = bp.root_view_scale_paint_for_output(
+            screen_1080p,
+            1.0,
+            1.0,
+            auto.effective_multiplier(),
+            &Density::Unavailable(DensityReason::NoVerifiedEdid),
+            Some(&ext_id),
+        );
+        assert!((no_edid.picture - 1.0).abs() < 1e-4);
+
+        // 5. Docked 4K without provider stays at neutral 2.0 (no +38% bloat),
+        //    while handheld 1280x800 keeps existing neutral handheld boost.
+        let screen_4k = Rect::from_min_size(egui::Pos2::ZERO, vec2(3840.0, 2160.0));
+        let docked_4k = bp.root_view_scale_paint_for_output(
+            screen_4k,
+            1.0,
+            1.0,
+            auto.effective_multiplier(),
+            &Density::Unavailable(DensityReason::MissingProvider),
+            None,
+        );
+        assert!((docked_4k.picture - 2.0).abs() < 1e-4);
+
+        let handheld = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        let neutral_handheld = bp.root_view_scale_paint_for_output(
+            handheld,
+            1.0,
+            1.0,
+            auto.effective_multiplier(),
+            &Density::Unavailable(DensityReason::MissingProvider),
+            None,
+        );
+        assert!((0.89..=0.94).contains(&neutral_handheld.picture));
+    }
+
+    #[test]
+    fn m29i_auto_root_scale_rejects_no_provider_ambiguity_rotation_and_generation_change() {
+        let landscape = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let portrait = Rect::from_min_size(egui::Pos2::ZERO, vec2(1080.0, 1920.0));
+        let auto = Some(V::Auto { restore: 1.0 });
+
+        // Missing provider, pending, ambiguous topology, mismatch, no EDID -> None (neutral/default),
+        // ignoring any stale startup manual_ppi (e.g. 367.0).
+        for reason in [
+            DensityReason::MissingProvider,
+            DensityReason::Pending,
+            DensityReason::AmbiguousTopology,
+            DensityReason::IdentityOrViewportMismatch,
+            DensityReason::NoVerifiedEdid,
+        ] {
+            let ppi = resolve_root_scale_ppi(
+                auto,
+                Some(367.0),
+                &Density::Unavailable(reason),
+                None,
+                landscape,
+                1.0,
+                1.0,
+            );
+            assert_eq!(ppi, None, "Auto must fall back to neutral on {reason:?}");
+        }
+
+        // Generation change or replugged output node on the same connector rejects old density.
+        let ext_gen2 = external_hdmi(2, 20, OutputRotation::Normal);
+        let ext_gen3 = external_hdmi(3, 20, OutputRotation::Normal);
+        let ext_replug_node = external_hdmi(2, 21, OutputRotation::Normal);
+        let high_ppi_ext_gen2 = Density::Verified(VerifiedOutputDensity {
+            output: ext_gen2.clone(),
+            ppi: 220.0,
+        });
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &high_ppi_ext_gen2, Some(&ext_gen2), landscape, 1.0, 1.0),
+            Some(220.0)
+        );
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &high_ppi_ext_gen2, Some(&ext_gen3), landscape, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &high_ppi_ext_gen2, Some(&ext_replug_node), landscape, 1.0, 1.0),
+            None
+        );
+
+        // Rotation change: Rotate90 density does not match Normal expectation or portrait viewport.
+        let rot90_id = internal_dsi(5, OutputRotation::Rotate90);
+        let rot0_id = internal_dsi(5, OutputRotation::Normal);
+        let rot90_density = Density::Verified(VerifiedOutputDensity { output: rot90_id.clone(), ppi: 367.0 });
+        let rot0_density = Density::Verified(VerifiedOutputDensity { output: rot0_id.clone(), ppi: 367.0 });
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &rot90_density, Some(&rot0_id), landscape, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &rot90_density, None, portrait, 1.0, 1.0),
+            None
+        );
+        assert_eq!(
+            resolve_root_scale_ppi(auto, Some(367.0), &rot0_density, Some(&rot0_id), portrait, 1.0, 1.0),
+            Some(367.0)
+        );
+
+        // Invalid generation or out-of-range PPI never passes verification.
+        let bad_gen = Density::Verified(VerifiedOutputDensity {
+            output: internal_dsi(0, OutputRotation::Rotate90),
+            ppi: 367.0,
+        });
+        assert_eq!(resolve_root_scale_ppi(auto, Some(367.0), &bad_gen, None, landscape, 1.0, 1.0), None);
+        let bad_ppi = Density::Verified(VerifiedOutputDensity {
+            output: rot90_id,
+            ppi: f32::NAN,
+        });
+        assert_eq!(resolve_root_scale_ppi(auto, Some(367.0), &bad_ppi, None, landscape, 1.0, 1.0), None);
+    }
+
+    #[test]
+    fn m29i_manual_root_scale_stays_unchanged_across_output_density_changes() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0, 1080.0));
+        let mut bp = BigPicture { deck_preview: true, ..Default::default() };
+        let int_id = internal_dsi(1, OutputRotation::Rotate90);
+        let ext_id = external_hdmi(2, 20, OutputRotation::Normal);
+        let int_density = Density::Verified(VerifiedOutputDensity { output: int_id.clone(), ppi: 367.0 });
+        let ext_density = Density::Verified(VerifiedOutputDensity { output: ext_id.clone(), ppi: 81.0 });
+
+        for manual_val in [0.85_f32, 1.0, 1.25, 1.5] {
+            let manual = V::Manual(manual_val);
+            bp.settings.publish_view_scale_config(AccessibilityConfig {
+                ui_view_scale: Some(manual),
+                ..Default::default()
+            });
+            let expected_picture = picture_scale(
+                screen, 1.0, 1.0, bp.system.display_ppi(), manual_val, bp.deck_mode(),
+            );
+            for (density, expected_out) in [
+                (&int_density, Some(&int_id)),
+                (&ext_density, Some(&ext_id)),
+                (&int_density, Some(&ext_id)),
+                (&Density::Unavailable(DensityReason::MissingProvider), None),
+                (&Density::Unavailable(DensityReason::AmbiguousTopology), None),
+                (&Density::Unavailable(DensityReason::NoVerifiedEdid), Some(&ext_id)),
+            ] {
+                let paint = bp.root_view_scale_paint_for_output(
+                    screen, 1.0, 1.0, manual_val, density, expected_out,
+                );
+                assert_eq!(paint.committed, Some(manual));
+                assert!(
+                    (paint.picture - expected_picture).abs() < 1e-6,
+                    "Manual({manual_val}) must remain unchanged across output density transitions"
+                );
+                // Direct resolver check with explicit static manual_ppi too.
+                assert_eq!(
+                    resolve_root_scale_ppi(Some(manual), Some(215.0), density, expected_out, screen, 1.0, 1.0),
+                    Some(215.0)
+                );
+            }
+        }
+    }
 }

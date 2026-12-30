@@ -1920,6 +1920,144 @@ fn steam_system_controls(
     rows
 }
 
+fn touchscreen_diagnostic_value_for(
+    lang: i18n::Lang,
+    readback: super::super::system::TouchscreenReadback,
+) -> String {
+    use super::super::system::{
+        TouchscreenAbsentSource as Absent, TouchscreenReadback as Readback,
+        TouchscreenSource as Source, TouchscreenUnavailableReason as Reason,
+    };
+    let detected = t!("Detected", @lang lang);
+    let not_detected = t!("Not detected", @lang lang);
+    let unavailable = t!("Unavailable", @lang lang);
+    let text = |en, fr, es, ru, zh| steam_system_text_for(lang, en, fr, es, ru, zh);
+    match readback {
+        Readback::Pending => text("Checking…", "Vérification…", "Comprobando…", "Проверка…", "正在检查…").to_owned(),
+        Readback::Detected(Source::SysfsInput) => format!(
+            "{detected} ({})",
+            text("sysfs input", "entrée sysfs", "entrada sysfs", "ввод sysfs", "sysfs 输入")
+        ),
+        Readback::Detected(Source::RuntimeTouch) => format!(
+            "{detected} ({})",
+            text("touch input observed", "tactile observé", "táctil observado", "зафиксировано касание", "已观察到触控输入")
+        ),
+        Readback::Detected(Source::EnvOverride) => format!(
+            "{detected} ({})",
+            text("override", "forcé", "forzado", "переопределение", "环境变量覆盖")
+        ),
+        Readback::Detected(Source::SteamDeckProfile) => format!(
+            "{detected} ({})",
+            text("Steam Deck profile", "profil Steam Deck", "perfil de Steam Deck", "профиль Steam Deck", "Steam Deck 预设")
+        ),
+        Readback::ConfirmedAbsent(Absent::SysfsInput) => format!(
+            "{not_detected} ({})",
+            text("sysfs input", "entrée sysfs", "entrada sysfs", "ввод sysfs", "sysfs 输入")
+        ),
+        Readback::ConfirmedAbsent(Absent::EnvOverride) => format!(
+            "{not_detected} ({})",
+            text("override", "forcé", "forzado", "переопределение", "环境变量覆盖")
+        ),
+        Readback::Unavailable(Reason::PermissionDenied) => format!(
+            "{unavailable} ({})",
+            text("permission denied", "autorisation refusée", "permiso denegado", "доступ запрещён", "权限被拒绝")
+        ),
+        Readback::Unavailable(Reason::EmptyInventory) => format!(
+            "{unavailable} ({})",
+            text("empty device inventory", "aucun périphérique d'entrée", "sin dispositivos de entrada", "список устройств пуст", "输入设备列表为空")
+        ),
+        Readback::Unavailable(Reason::UnreadableCapabilities) => format!(
+            "{unavailable} ({})",
+            text("unreadable capabilities", "capacités illisibles", "capacidades ilegibles", "нечитаемые возможности", "无法读取输入能力")
+        ),
+        Readback::Unavailable(Reason::NoProvider) => format!(
+            "{unavailable} ({})",
+            text("no probe available", "aucune sonde disponible", "sin sonda disponible", "нет источника проверки", "无可用探针")
+        ),
+        Readback::Unavailable(Reason::ProbeDisabled) => format!(
+            "{unavailable} ({})",
+            text("probe disabled", "sonde désactivée", "sonda desactivada", "опрос отключён", "硬件探针已禁用")
+        ),
+    }
+}
+
+fn display_diagnostic_value_for(
+    lang: i18n::Lang,
+    screen: egui::Vec2,
+    scale: f32,
+    density: &super::super::system::CurrentOutputDensityReadback,
+) -> String {
+    use super::super::system::{
+        CurrentOutputDensityReadback as Density, OutputDensityUnavailableReason as Reason,
+    };
+    let unavailable = t!("Unavailable", @lang lang);
+    let text = |en, fr, es, ru, zh| steam_system_text_for(lang, en, fr, es, ru, zh);
+    let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, scale * 100.0);
+    match density {
+        Density::Verified(v) if v.is_valid() => {
+            display.push_str(&format!(" · {:.0} PPI ({})", v.ppi, v.output.connector));
+        }
+        Density::Verified(_) => {
+            display.push_str(&format!(" · PPI {unavailable}"));
+        }
+        Density::Unavailable(Reason::MissingProvider) => {
+            display.push_str(&format!(
+                " · PPI {unavailable} ({})",
+                text(
+                    "no current output provider",
+                    "aucun fournisseur de sortie actif",
+                    "sin proveedor de salida activa",
+                    "нет источника текущего вывода",
+                    "无当前输出提供器",
+                )
+            ));
+        }
+        Density::Unavailable(Reason::Pending) => {
+            display.push_str(&format!(
+                " · PPI {}",
+                text("checking…", "vérification…", "comprobando…", "проверка…", "检查中…")
+            ));
+        }
+        Density::Unavailable(Reason::AmbiguousTopology) => {
+            display.push_str(&format!(
+                " · PPI {unavailable} ({})",
+                text(
+                    "ambiguous output",
+                    "sortie ambiguë",
+                    "salida ambigua",
+                    "неоднозначный вывод",
+                    "输出未唯一确定",
+                )
+            ));
+        }
+        Density::Unavailable(Reason::IdentityOrViewportMismatch) => {
+            display.push_str(&format!(
+                " · PPI {unavailable} ({})",
+                text(
+                    "output changed",
+                    "sortie modifiée",
+                    "salida modificada",
+                    "вывод изменился",
+                    "输出身份或旋转已变化",
+                )
+            ));
+        }
+        Density::Unavailable(Reason::NoVerifiedEdid) => {
+            display.push_str(&format!(
+                " · PPI {unavailable} ({})",
+                text(
+                    "no verified EDID",
+                    "EDID non vérifié",
+                    "sin EDID verificado",
+                    "нет подтверждённого EDID",
+                    "无已验证 EDID",
+                )
+            ));
+        }
+    }
+    display
+}
+
 pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     if let Some(rx) = &bp.settings.hw_rx {
@@ -1947,10 +2085,8 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     poll_clock_diag(bp, f, ctx);
 
     let mode = bp.system_mode_label(f.app.demo);
-    let mut display = format!("{:.0}×{:.0} · {:.0}%", screen.x, screen.y, f.s * 100.0);
-    if let Some(ppi) = bp.sys_status.display_ppi {
-        display.push_str(&format!(" · {ppi:.0} PPI"));
-    }
+    let lang = i18n::language();
+    let display = display_diagnostic_value_for(lang, screen, f.s, &bp.sys_status.current_output_density);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let [version, source, updates] = crate::updater::details().map(|(label, value)| Row::Info { label, value });
     let mut out = vec![
@@ -1970,7 +2106,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
         },
         Row::Info {
             label: t!("Touchscreen").into(),
-            value: if bp.system.has_touchscreen() { t!("Detected") } else { t!("Not detected") }.into(),
+            value: touchscreen_diagnostic_value_for(lang, bp.system.touchscreen_readback()),
         },
         Row::Info { label: t!("Controllers connected").into(), value: bp.pads.to_string() },
     ];
@@ -12729,4 +12865,106 @@ fn w09_a1_bluetooth_profile_does_not_choose_first_when_unknown_or_ambiguous() {
     assert_eq!(unique_bt_active_profile(&["a2dp", "hfp"], "off", |s| *s), None);
     assert_eq!(unique_bt_active_profile(&["a2dp", "a2dp"], "a2dp", |s| *s), None);
     assert_eq!(unique_bt_active_profile::<&str>(&[], "a2dp", |s| *s), None);
+}
+
+#[cfg(test)]
+#[test]
+fn m29i_system_diagnostic_rows_expose_touchscreen_and_display_ppi_provenance() {
+    use super::super::system::{
+        CurrentOutputDensityReadback as Density, OutputDensityUnavailableReason as DensityReason,
+        OutputRotation, TouchscreenAbsentSource as Absent, TouchscreenReadback as Touch,
+        TouchscreenSource as Source, TouchscreenUnavailableReason as TouchReason,
+        VerifiedOutputDensity, VerifiedOutputIdentity,
+    };
+
+    let all_touch = [
+        Touch::Pending,
+        Touch::Detected(Source::SysfsInput),
+        Touch::Detected(Source::RuntimeTouch),
+        Touch::Detected(Source::EnvOverride),
+        Touch::Detected(Source::SteamDeckProfile),
+        Touch::ConfirmedAbsent(Absent::SysfsInput),
+        Touch::ConfirmedAbsent(Absent::EnvOverride),
+        Touch::Unavailable(TouchReason::PermissionDenied),
+        Touch::Unavailable(TouchReason::EmptyInventory),
+        Touch::Unavailable(TouchReason::UnreadableCapabilities),
+        Touch::Unavailable(TouchReason::NoProvider),
+        Touch::Unavailable(TouchReason::ProbeDisabled),
+    ];
+
+    for lang in i18n::Lang::ALL {
+        let not_detected = i18n::tr_for_language(lang, "Not detected");
+        let unavailable = i18n::tr_for_language(lang, "Unavailable");
+        let labels: Vec<String> = all_touch
+            .iter()
+            .map(|&state| touchscreen_diagnostic_value_for(lang, state))
+            .collect();
+        assert!(labels.iter().all(|s| !s.trim().is_empty()));
+        // Every provenance state has a distinct diagnostic label.
+        assert_eq!(
+            labels.iter().collect::<std::collections::BTreeSet<_>>().len(),
+            all_touch.len(),
+            "duplicate touchscreen provenance labels for {lang:?}: {labels:?}"
+        );
+        // Pending and Unavailable variants must never collapse to Not detected.
+        for (&state, label) in all_touch.iter().zip(&labels) {
+            if matches!(state, Touch::Pending | Touch::Unavailable(_)) {
+                assert!(
+                    !label.starts_with(not_detected),
+                    "{state:?} collapsed to Not detected for {lang:?}: {label}"
+                );
+            }
+            if matches!(state, Touch::Unavailable(_)) {
+                assert!(
+                    label.starts_with(unavailable),
+                    "{state:?} missing Unavailable prefix for {lang:?}: {label}"
+                );
+            }
+        }
+    }
+
+    // Display diagnostic row uses only verified current output PPI, never stale startup PPI.
+    let screen = egui::vec2(1920.0, 1080.0);
+    let internal = Density::Verified(VerifiedOutputDensity {
+        output: VerifiedOutputIdentity {
+            generation: 1,
+            connector: "DSI-1".into(),
+            output_node: Some(10),
+            mode_px: (1080, 1920),
+            rotation: OutputRotation::Rotate90,
+        },
+        ppi: 367.0,
+    });
+    let external = Density::Verified(VerifiedOutputDensity {
+        output: VerifiedOutputIdentity {
+            generation: 2,
+            connector: "HDMI-A-1".into(),
+            output_node: Some(20),
+            mode_px: (1920, 1080),
+            rotation: OutputRotation::Normal,
+        },
+        ppi: 81.0,
+    });
+    let int_text = display_diagnostic_value_for(i18n::Lang::English, screen, 1.38, &internal);
+    assert!(int_text.contains("367 PPI (DSI-1)"), "{int_text}");
+    let ext_text = display_diagnostic_value_for(i18n::Lang::English, screen, 1.0, &external);
+    assert!(ext_text.contains("81 PPI (HDMI-A-1)"), "{ext_text}");
+
+    for reason in [
+        DensityReason::MissingProvider,
+        DensityReason::Pending,
+        DensityReason::AmbiguousTopology,
+        DensityReason::IdentityOrViewportMismatch,
+        DensityReason::NoVerifiedEdid,
+    ] {
+        let text = display_diagnostic_value_for(
+            i18n::Lang::English,
+            screen,
+            1.0,
+            &Density::Unavailable(reason),
+        );
+        assert!(text.starts_with("1920×1080 · 100%"), "{text}");
+        assert!(!text.contains("367"), "stale PPI leaked for {reason:?}: {text}");
+        assert!(!text.contains("210"), "Deck estimate leaked for {reason:?}: {text}");
+    }
 }

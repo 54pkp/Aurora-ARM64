@@ -5117,6 +5117,7 @@ impl SaverSnapshot {
 pub struct SystemMonitor {
     shared: Shared,
     started: bool,
+    hwinfo_unavailable: bool,
     shown_muted: bool,
     shown_volume: Option<u8>,
     shown_brightness: Option<u8>,
@@ -5124,7 +5125,14 @@ pub struct SystemMonitor {
 
 impl Default for SystemMonitor {
     fn default() -> Self {
-        Self { shared: Shared::default(), started: false, shown_muted: false, shown_volume: None, shown_brightness: None }
+        Self {
+            shared: Shared::default(),
+            started: false,
+            hwinfo_unavailable: false,
+            shown_muted: false,
+            shown_volume: None,
+            shown_brightness: None,
+        }
     }
 }
 
@@ -5155,11 +5163,23 @@ impl SystemMonitor {
     pub fn is_steam_deck(&self) -> bool {
         super::HARDWARE.get().map_or_else(super::initial_deck_mode, |h| h.is_steam_deck)
     }
+    pub fn touchscreen_readback(&self) -> super::TouchscreenReadback {
+        super::resolve_touchscreen_readback(
+            super::HARDWARE.get().map(|h| h.touchscreen),
+            RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed),
+            self.hwinfo_unavailable,
+        )
+    }
     pub fn has_touchscreen(&self) -> bool {
-        super::HARDWARE.get().is_some_and(|h| h.has_touchscreen) || RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed)
+        self.touchscreen_readback().is_detected()
     }
     pub fn display_ppi(&self) -> Option<f32> {
-        super::HARDWARE.get().and_then(|h| h.display_ppi)
+        super::HARDWARE.get().and_then(|h| h.display_ppi_readback.ppi())
+    }
+    pub fn current_output_density(&self) -> super::CurrentOutputDensityReadback {
+        super::CurrentOutputDensityReadback::Unavailable(
+            super::OutputDensityUnavailableReason::MissingProvider,
+        )
     }
     pub fn mark_touchscreen(&mut self) {
         RUNTIME_TOUCHSCREEN.store(true, Ordering::Relaxed);
@@ -5175,17 +5195,32 @@ impl SystemMonitor {
                 .iter()
                 .any(|k| std::env::var_os(k).is_some());
         if probe_or_demo {
+            self.hwinfo_unavailable = true;
             self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).unavailable = true;
             return;
         }
         // Defer DMI/input/EDID hardware discovery onto a one-shot async thread so
         // it never delays the first battery/audio/backlight snapshot (P-P1-1).
         if super::HARDWARE.get().is_none() {
-            let _ = std::thread::Builder::new()
+            let wake_shared = Arc::clone(&self.shared);
+            if std::thread::Builder::new()
                 .name("bp-sys-hwinfo".into())
-                .spawn(|| {
+                .spawn(move || {
                     let _ = host_hardware_info();
-                });
+                    let wake = wake_shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .wake
+                        .clone();
+                    for c in wake {
+                        c.request_repaint_of(egui::ViewportId::ROOT);
+                    }
+                })
+                .is_err()
+            {
+                self.hwinfo_unavailable = true;
+            }
         }
         let shared = Arc::clone(&self.shared);
         let failed = std::thread::Builder::new()
@@ -5597,8 +5632,12 @@ impl SystemMonitor {
                 state.network_recheck_at,
             ].into_iter().flatten().filter_map(|at| at.checked_duration_since(now).filter(|left| !left.is_zero())).min();
             let link_retry = state.snapshot_wifi_wakeup(actual,now);
+            let hwinfo_retry = (super::HARDWARE.get().is_none()
+                && !self.hwinfo_unavailable
+                && !RUNTIME_TOUCHSCREEN.load(Ordering::Relaxed))
+                .then_some(Duration::from_millis(200));
             let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry,
-                network_expiry, link_retry, clock_wait]
+                network_expiry, link_retry, clock_wait, hwinfo_retry]
                 .into_iter()
                 .flatten()
                 .min();
@@ -5609,8 +5648,10 @@ impl SystemMonitor {
         }
         if let Some(h) = super::HARDWARE.get() { status.session_label = h.session_label.clone(); }
         status.is_steam_deck = self.is_steam_deck();
-        status.has_touchscreen = self.has_touchscreen();
+        status.touchscreen = self.touchscreen_readback();
+        status.has_touchscreen = status.touchscreen.is_detected();
         status.display_ppi = self.display_ppi();
+        status.current_output_density = self.current_output_density();
         self.shown_muted = status.volume_muted;
         self.shown_volume = status.volume_percent;
         self.shown_brightness = status.brightness_percent;
@@ -8819,4 +8860,32 @@ fn w52_qam_radio_revocation_and_expiry_keep_exact_negative_receipts() {
     assert_eq!(state.cached_at(late).controls.qam_radio_result(next), Some(Err(RadioError::Unconfirmed)));
     state.finish_qam_radio(next, Ok(true), late);
     assert_eq!(state.cached_at(late).controls.qam_radio_result(next), Some(Err(RadioError::Unconfirmed)));
+}
+
+#[cfg(test)]
+#[test]
+fn m29i_native_monitor_separates_pending_disabled_and_missing_output_density_provider() {
+    use super::{
+        CurrentOutputDensityReadback, OutputDensityUnavailableReason, TouchscreenReadback,
+        TouchscreenSource, TouchscreenUnavailableReason, resolve_touchscreen_readback,
+    };
+
+    let monitor = SystemMonitor::default();
+    assert_eq!(
+        monitor.current_output_density(),
+        CurrentOutputDensityReadback::Unavailable(OutputDensityUnavailableReason::MissingProvider)
+    );
+    assert_eq!(monitor.has_touchscreen(), monitor.touchscreen_readback().is_detected());
+
+    // Before HARDWARE finishes, native monitor distinguishes Pending vs ProbeDisabled,
+    // while observed runtime touch immediately latches positive evidence.
+    assert_eq!(resolve_touchscreen_readback(None, false, false), TouchscreenReadback::Pending);
+    assert_eq!(
+        resolve_touchscreen_readback(None, false, true),
+        TouchscreenReadback::Unavailable(TouchscreenUnavailableReason::ProbeDisabled)
+    );
+    assert_eq!(
+        resolve_touchscreen_readback(None, true, true),
+        TouchscreenReadback::Detected(TouchscreenSource::RuntimeTouch)
+    );
 }
