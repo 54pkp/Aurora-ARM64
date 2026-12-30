@@ -564,3 +564,303 @@
  	pixman_region32_fini(&render_data.damage);
  
  	if (!wlr_render_pass_submit(render_pass)) {
+diff --git a/include/wlr/types/wlr_pointer_gestures_v1.h b/include/wlr/types/wlr_pointer_gestures_v1.h
+--- a/include/wlr/types/wlr_pointer_gestures_v1.h
++++ b/include/wlr/types/wlr_pointer_gestures_v1.h
+@@ -30,6 +30,22 @@
+ 		struct wl_listener display_destroy;
+ 	} WLR_PRIVATE;
+ };
++
++/* Isolated underscan API. Only resources which received begin can be visited
++ * thereafter. Keep one owning handle per physical gesture. End consumes it. */
++enum wlr_odin_gesture_kind {
++	WLR_ODIN_GESTURE_HOLD, WLR_ODIN_GESTURE_PINCH, WLR_ODIN_GESTURE_SWIPE,
++};
++struct wlr_odin_gesture_receipt;
++
++struct wlr_odin_gesture_receipt *wlr_odin_gesture_begin(
++	struct wlr_pointer_gestures_v1 *gestures, struct wlr_seat_client *owner,
++	struct wlr_surface *surface, enum wlr_odin_gesture_kind kind,
++	uint32_t time_msec, uint32_t fingers);
++void wlr_odin_gesture_update(struct wlr_odin_gesture_receipt *receipt,
++	uint32_t time_msec, double dx, double dy, double scale, double rotation);
++void wlr_odin_gesture_end(struct wlr_odin_gesture_receipt **slot,
++	uint32_t time_msec, bool cancelled);
+
+ struct wlr_pointer_gestures_v1 *wlr_pointer_gestures_v1_create(
+ 	struct wl_display *display);
+diff --git a/types/wlr_pointer_gestures_v1.c b/types/wlr_pointer_gestures_v1.c
+--- a/types/wlr_pointer_gestures_v1.c
++++ b/types/wlr_pointer_gestures_v1.c
+@@ -14,9 +14,65 @@
+ 	wl_resource_destroy(resource);
+ }
+
++/* ODIN_RECEIVER_BEGIN: one object per bound protocol resource. The second
++ * list link is the receipt itself, not a client ID or a resource ID. */
++struct odin_gesture_receiver {
++	struct wl_resource *resource;
++	struct wlr_seat_client *owner;
++	struct wl_listener owner_destroy;
++	struct wl_list member;
++};
++
++struct wlr_odin_gesture_receipt {
++	enum wlr_odin_gesture_kind kind;
++	struct wl_list members;
++};
++
++static void odin_receiver_detach(struct odin_gesture_receiver *r) {
++	wl_list_remove(&r->member);
++	wl_list_init(&r->member);
++}
++
++static void odin_owner_destroy(struct wl_listener *listener, void *data) {
++	(void)data;
++	struct odin_gesture_receiver *r = wl_container_of(listener, r, owner_destroy);
++	odin_receiver_detach(r);
++	wl_list_remove(&r->owner_destroy.link);
++	r->owner = NULL;
++}
++
+ static void resource_remove_from_list(struct wl_resource *resource) {
++	struct odin_gesture_receiver *r = wl_resource_get_user_data(resource);
++	if (r) {
++		odin_receiver_detach(r);
++		if (r->owner) {
++			wl_list_remove(&r->owner_destroy.link);
++		}
++		free(r);
++	}
+ 	wl_list_remove(wl_resource_get_link(resource));
+ }
++
++static void odin_bind_receiver(struct wl_client *client, struct wl_resource *resource,
++		const void *impl, struct wlr_seat_client *owner, struct wl_list *registry) {
++	struct odin_gesture_receiver *r = NULL;
++	if (owner) {
++		r = calloc(1, sizeof(*r));
++		if (!r) {
++			wl_resource_destroy(resource);
++			wl_client_post_no_memory(client);
++			return;
++		}
++		r->resource = resource;
++		r->owner = owner;
++		wl_list_init(&r->member);
++		r->owner_destroy.notify = odin_owner_destroy;
++		wl_signal_add(&owner->events.destroy, &r->owner_destroy);
++	}
++	wl_resource_set_implementation(resource, impl, r, resource_remove_from_list);
++	wl_list_insert(registry, wl_resource_get_link(resource));
++}
++/* ODIN_RECEIVER_END */
+
+ static const struct zwp_pointer_gestures_v1_interface gestures_impl;
+ static const struct zwp_pointer_gesture_swipe_v1_interface swipe_impl;
+@@ -38,8 +94,124 @@
+ 				&zwp_pointer_gesture_pinch_v1_interface, &pinch_impl) ||
+ 			wl_resource_instance_of(resource,
+ 				&zwp_pointer_gesture_hold_v1_interface, &hold_impl));
+-	return wl_resource_get_user_data(resource);
+-}
++	struct odin_gesture_receiver *r = wl_resource_get_user_data(resource);
++	return r && r->owner ? r->owner->seat : NULL;
++}
++
++/* ODIN_STREAM_BEGIN: all calls run on the Wayland event loop. New binds
++ * never enter an existing receipt; destruction unlinks the actual instance. */
++struct wlr_odin_gesture_receipt *wlr_odin_gesture_begin(
++		struct wlr_pointer_gestures_v1 *gestures, struct wlr_seat_client *owner,
++		struct wlr_surface *surface, enum wlr_odin_gesture_kind kind,
++		uint32_t time_msec, uint32_t fingers) {
++	if (!gestures || !owner || !surface || !fingers ||
++			owner->seat->pointer_state.focused_client != owner ||
++			owner->seat->pointer_state.focused_surface != surface ||
++			wl_resource_get_client(surface->resource) != owner->client) {
++		return NULL;
++	}
++	struct wl_list *registry;
++	switch (kind) {
++	case WLR_ODIN_GESTURE_HOLD: registry = &gestures->holds; break;
++	case WLR_ODIN_GESTURE_PINCH: registry = &gestures->pinches; break;
++	case WLR_ODIN_GESTURE_SWIPE: registry = &gestures->swipes; break;
++	default: return NULL;
++	}
++	/* Never steal an object from a concurrent sequence, or partially begin. */
++	bool any = false;
++	struct wl_resource *res;
++	wl_resource_for_each(res, registry) {
++		struct odin_gesture_receiver *r = wl_resource_get_user_data(res);
++		if (!r || r->owner != owner) {
++			continue;
++		}
++		if (!wl_list_empty(&r->member)) {
++			return NULL;
++		}
++		any = true;
++	}
++	if (!any) {
++		return NULL;
++	}
++	struct wlr_odin_gesture_receipt *receipt = calloc(1, sizeof(*receipt));
++	if (!receipt) {
++		return NULL;
++	}
++	receipt->kind = kind;
++	wl_list_init(&receipt->members);
++	uint32_t serial = wlr_seat_client_next_serial(owner);
++	wl_resource_for_each(res, registry) {
++		struct odin_gesture_receiver *r = wl_resource_get_user_data(res);
++		if (!r || r->owner != owner) {
++			continue;
++		}
++		wl_list_insert(&receipt->members, &r->member);
++		switch (kind) {
++		case WLR_ODIN_GESTURE_HOLD:
++			zwp_pointer_gesture_hold_v1_send_begin(res, serial, time_msec, surface->resource, fingers);
++			break;
++		case WLR_ODIN_GESTURE_PINCH:
++			zwp_pointer_gesture_pinch_v1_send_begin(res, serial, time_msec, surface->resource, fingers);
++			break;
++		case WLR_ODIN_GESTURE_SWIPE:
++			zwp_pointer_gesture_swipe_v1_send_begin(res, serial, time_msec, surface->resource, fingers);
++			break;
++		}
++	}
++	return receipt;
++}
++
++void wlr_odin_gesture_update(struct wlr_odin_gesture_receipt *receipt,
++		uint32_t time_msec, double dx, double dy, double scale, double rotation) {
++	if (!receipt) {
++		return;
++	}
++	struct odin_gesture_receiver *r;
++	wl_list_for_each(r, &receipt->members, member) {
++		switch (receipt->kind) {
++		case WLR_ODIN_GESTURE_HOLD: break; /* no update in the protocol */
++		case WLR_ODIN_GESTURE_SWIPE:
++			zwp_pointer_gesture_swipe_v1_send_update(r->resource, time_msec,
++				wl_fixed_from_double(dx), wl_fixed_from_double(dy));
++			break;
++		case WLR_ODIN_GESTURE_PINCH:
++			zwp_pointer_gesture_pinch_v1_send_update(r->resource, time_msec,
++				wl_fixed_from_double(dx), wl_fixed_from_double(dy),
++				wl_fixed_from_double(scale), wl_fixed_from_double(rotation));
++			break;
++		}
++	}
++}
++
++void wlr_odin_gesture_end(struct wlr_odin_gesture_receipt **slot,
++		uint32_t time_msec, bool cancelled) {
++	struct wlr_odin_gesture_receipt *receipt = *slot;
++	*slot = NULL;
++	if (!receipt) {
++		return;
++	}
++	if (!wl_list_empty(&receipt->members)) {
++		struct odin_gesture_receiver *r = wl_container_of(receipt->members.next, r, member);
++		uint32_t serial = wlr_seat_client_next_serial(r->owner);
++		while (!wl_list_empty(&receipt->members)) {
++			r = wl_container_of(receipt->members.next, r, member);
++			odin_receiver_detach(r);
++			switch (receipt->kind) {
++			case WLR_ODIN_GESTURE_HOLD:
++				zwp_pointer_gesture_hold_v1_send_end(r->resource, serial, time_msec, cancelled);
++				break;
++			case WLR_ODIN_GESTURE_PINCH:
++				zwp_pointer_gesture_pinch_v1_send_end(r->resource, serial, time_msec, cancelled);
++				break;
++			case WLR_ODIN_GESTURE_SWIPE:
++				zwp_pointer_gesture_swipe_v1_send_end(r->resource, serial, time_msec, cancelled);
++				break;
++			}
++		}
++	}
++	free(receipt);
++}
++/* ODIN_STREAM_END */
+
+ void wlr_pointer_gestures_v1_send_swipe_begin(
+ 		struct wlr_pointer_gestures_v1 *gestures,
+@@ -132,14 +304,6 @@
+ 		struct wl_resource *pointer_resource) {
+ 	struct wlr_seat_client *seat_client =
+ 		wlr_seat_client_from_pointer_resource(pointer_resource);
+-	struct wlr_seat *seat = NULL;
+-
+-	if (seat_client != NULL) {
+-		seat = seat_client->seat;
+-	}
+-	// Otherwise, the resource will be inert
+-	// (NULL seat, so all seat comparisons will fail)
+-
+ 	struct wlr_pointer_gestures_v1 *gestures =
+ 		pointer_gestures_from_resource(gestures_resource);
+
+@@ -152,9 +316,7 @@
+ 		return;
+ 	}
+
+-	wl_resource_set_implementation(gesture, &swipe_impl, seat,
+-			resource_remove_from_list);
+-	wl_list_insert(&gestures->swipes, wl_resource_get_link(gesture));
++	odin_bind_receiver(client, gesture, &swipe_impl, seat_client, &gestures->swipes);
+ }
+
+ void wlr_pointer_gestures_v1_send_pinch_begin(
+@@ -252,14 +414,6 @@
+ 		struct wl_resource *pointer_resource) {
+ 	struct wlr_seat_client *seat_client =
+ 		wlr_seat_client_from_pointer_resource(pointer_resource);
+-	struct wlr_seat *seat = NULL;
+-
+-	if (seat_client != NULL) {
+-		seat = seat_client->seat;
+-	}
+-	// Otherwise, the resource will be inert
+-	// (NULL seat, so all seat comparisons will fail)
+-
+ 	struct wlr_pointer_gestures_v1 *gestures =
+ 		pointer_gestures_from_resource(gestures_resource);
+
+@@ -272,9 +426,7 @@
+ 		return;
+ 	}
+
+-	wl_resource_set_implementation(gesture, &pinch_impl, seat,
+-			resource_remove_from_list);
+-	wl_list_insert(&gestures->pinches, wl_resource_get_link(gesture));
++	odin_bind_receiver(client, gesture, &pinch_impl, seat_client, &gestures->pinches);
+ }
+
+ static void pointer_gestures_release(struct wl_client *client,
+@@ -346,14 +498,6 @@
+ 		struct wl_resource *pointer_resource) {
+ 	struct wlr_seat_client *seat_client =
+ 		wlr_seat_client_from_pointer_resource(pointer_resource);
+-	struct wlr_seat *seat = NULL;
+-
+-	if (seat_client != NULL) {
+-		seat = seat_client->seat;
+-	}
+-	// Otherwise, the resource will be inert
+-	// (NULL seat, so all seat comparisons will fail)
+-
+ 	struct wlr_pointer_gestures_v1 *gestures =
+ 		pointer_gestures_from_resource(gestures_resource);
+
+@@ -366,9 +510,7 @@
+ 		return;
+ 	}
+
+-	wl_resource_set_implementation(gesture, &hold_impl, seat,
+-			resource_remove_from_list);
+-	wl_list_insert(&gestures->holds, wl_resource_get_link(gesture));
++	odin_bind_receiver(client, gesture, &hold_impl, seat_client, &gestures->holds);
+ }
+
+ static const struct zwp_pointer_gestures_v1_interface gestures_impl = {

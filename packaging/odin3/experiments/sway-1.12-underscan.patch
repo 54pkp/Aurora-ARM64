@@ -2925,3 +2925,229 @@ diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
  #include <wlr/types/wlr_damage_ring.h>
  #include <wlr/types/wlr_output.h>
  #include <wlr/types/wlr_output_layout.h>
+diff --git a/include/sway/odin_output_viewport.h b/include/sway/odin_output_viewport.h
+--- a/include/sway/odin_output_viewport.h
++++ b/include/sway/odin_output_viewport.h
+@@ -67,8 +67,7 @@
+ enum odin_viewport_edge_phase { ODIN_VIEWPORT_DOWN, ODIN_VIEWPORT_UPDATE, ODIN_VIEWPORT_UP };
+ bool odin_viewport_filter_edge(struct sway_seat *seat, struct wlr_input_device *device,
+     enum odin_viewport_edge_kind kind, uint32_t code, enum odin_viewport_edge_phase phase, bool discarded);
+-/* Physical gesture tracking is separate from contact/grab receipts. Client
+- * gesture forwarding remains closed pending exact begin-recipient cancellation. */
++/* Physical gesture tracking is separate from contact/grab receipts. */
+ enum odin_viewport_gesture_kind { ODIN_VIEWPORT_HOLD, ODIN_VIEWPORT_PINCH, ODIN_VIEWPORT_SWIPE };
+ bool odin_viewport_filter_gesture(struct sway_seat *seat, struct wlr_input_device *device,
+     enum odin_viewport_gesture_kind kind, enum odin_viewport_edge_phase phase,
+@@ -79,6 +78,13 @@
+     enum odin_viewport_gesture_kind kind);
+ void odin_viewport_gesture_finish_local(struct sway_seat *seat, struct wlr_input_device *device,
+     enum odin_viewport_gesture_kind kind);
++/* A mapped client path uses an object-level begin receipt, never the legacy
++ * per-event multicast. Return true from tail when no local binding may run. */
++void odin_viewport_gesture_client_begin(struct sway_seat *seat,
++    struct wlr_input_device *device, enum odin_viewport_gesture_kind kind, uint32_t time);
++bool odin_viewport_gesture_client_tail(struct sway_seat *seat,
++    struct wlr_input_device *device, enum odin_viewport_gesture_kind kind, uint32_t time,
++    bool end, bool cancelled, double dx, double dy, double scale, double rotation);
+ void odin_viewport_gesture_retire(struct sway_seat *seat);
+ void odin_viewport_cancel_local_gesture(struct sway_seat *seat);
+ void odin_viewport_finish_edge(struct sway_seat *seat, struct wlr_input_device *device,
+diff --git a/sway/odin_output_viewport.c b/sway/odin_output_viewport.c
+--- a/sway/odin_output_viewport.c
++++ b/sway/odin_output_viewport.c
+@@ -22,6 +22,7 @@
+ #include <wlr/types/wlr_damage_ring.h>
+ #include <wlr/types/wlr_output.h>
+ #include <wlr/types/wlr_output_layout.h>
++#include <wlr/types/wlr_pointer_gestures_v1.h>
+ #include <wlr/types/wlr_scene.h>
+ #include <wlr/types/wlr_security_context_v1.h>
+ #include "aurora-output-viewport-v1-protocol.h"
+@@ -205,8 +206,8 @@
+
+ /* The WLR gesture multicast helpers select TODAY's focus and resources on
+  * every send, not the begin recipient. Never use them for a mapped gesture.
+- * The proved subset is the existing compositor binding tracker; its
+- * cancellation is local (no protocol side effect on the new focus).
++ * A mapped stream owns either the local binding tracker or the exact
++ * resource receipt. Neither is transferable to a later focus or bind.
+  * Native observation is only a neutrality witness and preserves dispatch. */
+ #define VIEWPORT_GESTURE_CAP 64
+ struct viewport_gesture {
+@@ -218,7 +219,8 @@
+     struct wlr_seat_client *client;
+     const void *mode, *seatop;
+     uint32_t began, last, fingers;
+-    bool mapped, local, retired, closed, listening, prior_mapped;
++    struct wlr_odin_gesture_receipt *recipients;
++    bool mapped, local, retired, closed, listening, prior_mapped, ambiguous, terminal_seen;
+     struct wl_listener destroy, pointer_focus, keyboard_focus;
+ };
+ static struct viewport_gesture gestures[VIEWPORT_GESTURE_CAP];
+@@ -239,7 +241,9 @@
+     }
+ }
+ static void gesture_retire(struct viewport_gesture *g) {
++    if (g->terminal_seen) g->closed=true;
+     gesture_detach_focus(g);
++    wlr_odin_gesture_end(&g->recipients,g->last,true);
+     if (g->local && g->seat && g->seatop==g->seat->seatop_data)
+         odin_viewport_cancel_local_gesture(g->seat);
+     g->local=false;g->retired=true;g->surface=NULL;g->client=NULL;g->seatop=NULL;g->mode=NULL;
+@@ -317,11 +321,48 @@
+ bool odin_viewport_gesture_begin_local(struct sway_seat *seat,struct wlr_input_device *device,
+     enum odin_viewport_gesture_kind kind) {
+     struct viewport_gesture *g=gesture_find(device,kind);
+-    if (!g || g->seat!=seat || !g->mapped || !gesture_scope(g) ||
++    if (!g || g->seat!=seat || !g->mapped || g->closed || g->recipients || !gesture_scope(g) ||
+         !odin_viewport_default_neutral(seat)) return false;
+     g->local=true;
+     return true;
+ }
++void odin_viewport_gesture_client_begin(struct sway_seat *seat,
++    struct wlr_input_device *device, enum odin_viewport_gesture_kind kind, uint32_t time) {
++    struct viewport_gesture *g=gesture_find(device,kind);
++    if (!g || g->seat!=seat || !g->mapped || g->began!=time || g->local ||
++        g->closed || g->recipients || !gesture_scope(g) || !odin_viewport_default_neutral(seat))
++        return;
++    enum wlr_odin_gesture_kind protocol;
++    switch (kind) {
++    case ODIN_VIEWPORT_HOLD: protocol=WLR_ODIN_GESTURE_HOLD; break;
++    case ODIN_VIEWPORT_PINCH: protocol=WLR_ODIN_GESTURE_PINCH; break;
++    case ODIN_VIEWPORT_SWIPE: protocol=WLR_ODIN_GESTURE_SWIPE; break;
++    default: return;
++    }
++    g->recipients=wlr_odin_gesture_begin(server.input->pointer_gestures,g->client,
++        g->surface,protocol,time,g->fingers);
++    if (!g->recipients) gesture_retire(g); /* empty cohort stays empty */
++}
++
++bool odin_viewport_gesture_client_tail(struct sway_seat *seat,
++    struct wlr_input_device *device, enum odin_viewport_gesture_kind kind, uint32_t time,
++    bool end, bool cancelled, double dx, double dy, double scale, double rotation) {
++    struct viewport_gesture *g=gesture_find(device,kind);
++    if (!g || g->seat!=seat || !g->mapped || g->closed || g->retired) return true;
++    /* Recheck after cursor activity: it can synchronously change the seatop,
++     * focus, or viewport between physical admission and default dispatch. */
++    if (g->last!=time || !gesture_scope(g)) {gesture_retire(g);return true;}
++    if (g->local) return false;
++    if (end) {
++        g->closed=true;
++        wlr_odin_gesture_end(&g->recipients,time,cancelled);
++        gesture_retire(g);
++    } else {
++        wlr_odin_gesture_update(g->recipients,time,dx,dy,scale,rotation);
++    }
++    return true;
++}
++
+ void odin_viewport_gesture_finish_local(struct sway_seat *seat,struct wlr_input_device *device,
+     enum odin_viewport_gesture_kind kind) {
+     struct viewport_gesture *g=gesture_find(device,kind);
+@@ -337,8 +378,13 @@
+     struct odin_viewport_input_stamp stamp;
+     enum odin_viewport_map route=odin_viewport_input_stamp(seat,&stamp);
+     struct viewport_gesture *g=gesture_find(device,kind);
++    /* An overlapping begin has no sequence serial in this backend. Do not
++     * guess which terminal belongs to it; only device destruction retires
++     * this ambiguity. Other native devices retain their normal route. */
++    if (g && g->ambiguous) return true;
++    if (g && g->mapped && phase==ODIN_VIEWPORT_DOWN && (int32_t)(time-g->began)<0) return true;
+     if (phase==ODIN_VIEWPORT_DOWN) {
+-        if (g && !g->closed && g->mapped) {gesture_retire(g);return true;}
++        if (g && !g->closed && g->mapped) {g->ambiguous=true;gesture_retire(g);return true;}
+         if (g && !g->closed && route!=ODIN_VIEWPORT_NATIVE) {
+             /* A native begin without terminal is not convertible to mapped. */
+             g->mapped=true;gesture_retire(g);return true;
+@@ -403,12 +449,15 @@
+         gesture_retire(g);return true;
+     }
+     g->last=time;
+-    if (seat!=g->seat || discarded || !valid || !g->local ||
++    if (seat!=g->seat || discarded || !valid || (!g->local && !g->recipients) ||
+         (phase==ODIN_VIEWPORT_UPDATE && fingers!=g->fingers) || !gesture_scope(g)) {
+         gesture_retire(g);
+         if (phase==ODIN_VIEWPORT_UP) g->closed=true;
+         return true;
+     }
++    /* A synchronous focus/seatop change during cursor activity must not
++     * leave an admitted physical terminal open. */
++    g->terminal_seen=phase==ODIN_VIEWPORT_UP;
+     return false;
+ }
+ static bool contact_stamp(void) {
+diff --git a/sway/input/seatop_default.c b/sway/input/seatop_default.c
+--- a/sway/input/seatop_default.c
++++ b/sway/input/seatop_default.c
+@@ -970,12 +970,17 @@
+ 		wlr_pointer_gestures_v1_send_hold_begin(
+ 			server.input->pointer_gestures, cursor->seat->wlr_seat,
+ 			event->time_msec, event->fingers);
++	} else {
++		odin_viewport_gesture_client_begin(seat, &event->pointer->base,
++			ODIN_VIEWPORT_HOLD, event->time_msec);
+ 	}
+ }
+
+ static void handle_hold_end(struct sway_seat *seat,
+ 		struct wlr_pointer_hold_end_event *event) {
+ 	bool mapped = event->pointer && odin_viewport_gesture_mapped(seat,&event->pointer->base,ODIN_VIEWPORT_HOLD);
++	if (mapped && odin_viewport_gesture_client_tail(seat, &event->pointer->base,
++			ODIN_VIEWPORT_HOLD, event->time_msec, true, event->cancelled, 0, 0, 1, 0)) return;
+ 	// Ensure that gesture is being tracked and was not cancelled
+ 	struct seatop_default_event *seatop = seat->seatop_data;
+ 	if (!gesture_tracker_check(&seatop->gestures, GESTURE_TYPE_HOLD)) {
+@@ -1024,12 +1029,17 @@
+ 		wlr_pointer_gestures_v1_send_pinch_begin(
+ 			server.input->pointer_gestures, cursor->seat->wlr_seat,
+ 			event->time_msec, event->fingers);
++	} else {
++		odin_viewport_gesture_client_begin(seat, &event->pointer->base,
++			ODIN_VIEWPORT_PINCH, event->time_msec);
+ 	}
+ }
+
+ static void handle_pinch_update(struct sway_seat *seat,
+ 		struct wlr_pointer_pinch_update_event *event) {
+ 	bool mapped = event->pointer && odin_viewport_gesture_mapped(seat,&event->pointer->base,ODIN_VIEWPORT_PINCH);
++	if (mapped && odin_viewport_gesture_client_tail(seat, &event->pointer->base,
++			ODIN_VIEWPORT_PINCH, event->time_msec, false, false, event->dx, event->dy, event->scale, event->rotation)) return;
+ 	// Update any ongoing tracking ...
+ 	struct seatop_default_event *seatop = seat->seatop_data;
+ 	if (gesture_tracker_check(&seatop->gestures, GESTURE_TYPE_PINCH)) {
+@@ -1049,6 +1059,8 @@
+ static void handle_pinch_end(struct sway_seat *seat,
+ 		struct wlr_pointer_pinch_end_event *event) {
+ 	bool mapped = event->pointer && odin_viewport_gesture_mapped(seat,&event->pointer->base,ODIN_VIEWPORT_PINCH);
++	if (mapped && odin_viewport_gesture_client_tail(seat, &event->pointer->base,
++			ODIN_VIEWPORT_PINCH, event->time_msec, true, event->cancelled, 0, 0, 1, 0)) return;
+ 	// Ensure that gesture is being tracked and was not cancelled
+ 	struct seatop_default_event *seatop = seat->seatop_data;
+ 	if (!gesture_tracker_check(&seatop->gestures, GESTURE_TYPE_PINCH)) {
+@@ -1097,12 +1109,17 @@
+ 		wlr_pointer_gestures_v1_send_swipe_begin(
+ 			server.input->pointer_gestures, cursor->seat->wlr_seat,
+ 			event->time_msec, event->fingers);
++	} else {
++		odin_viewport_gesture_client_begin(seat, &event->pointer->base,
++			ODIN_VIEWPORT_SWIPE, event->time_msec);
+ 	}
+ }
+
+ static void handle_swipe_update(struct sway_seat *seat,
+ 		struct wlr_pointer_swipe_update_event *event) {
+ 	bool mapped = event->pointer && odin_viewport_gesture_mapped(seat,&event->pointer->base,ODIN_VIEWPORT_SWIPE);
++	if (mapped && odin_viewport_gesture_client_tail(seat, &event->pointer->base,
++			ODIN_VIEWPORT_SWIPE, event->time_msec, false, false, event->dx, event->dy, 1, 0)) return;
+
+ 	// Update any ongoing tracking ...
+ 	struct seatop_default_event *seatop = seat->seatop_data;
+@@ -1121,6 +1138,8 @@
+ static void handle_swipe_end(struct sway_seat *seat,
+ 		struct wlr_pointer_swipe_end_event *event) {
+ 	bool mapped = event->pointer && odin_viewport_gesture_mapped(seat,&event->pointer->base,ODIN_VIEWPORT_SWIPE);
++	if (mapped && odin_viewport_gesture_client_tail(seat, &event->pointer->base,
++			ODIN_VIEWPORT_SWIPE, event->time_msec, true, event->cancelled, 0, 0, 1, 0)) return;
+ 	// Ensure gesture is being tracked and was not cancelled
+ 	struct seatop_default_event *seatop = seat->seatop_data;
+ 	if (!gesture_tracker_check(&seatop->gestures, GESTURE_TYPE_SWIPE)) {

@@ -80,7 +80,7 @@ jobs:
             # Signed experimental third scene layer. The build below must use
             # these exact headers and library; the ordinary two-layer path is unchanged.
             wlr_underscan_patch="packaging/odin3/experiments/wlroots-0.20.2-underscan.patch"
-            echo "7a79223dfd0a5ad9b0f77df0af65a5d0e2b7afd08a2cda70dc6a1152ca71783e  $wlr_underscan_patch" | sha256sum -c -
+            echo "706bb6f28f0de29122bc04dca0b95a6e66f0a149d2de1831d369618aef0f0bbd  $wlr_underscan_patch" | sha256sum -c -
             patch --batch --forward --fuzz=0 --binary -p1 -d wlroots-0.20.2 < "$wlr_underscan_patch" | tee wlr-underscan-apply.log
             if grep -Eiq 'offset|fuzz|reversed|failed|skipping|saving rejects' wlr-underscan-apply.log; then exit 1; fi
           fi
@@ -146,7 +146,7 @@ jobs:
             # deliberately closed INPUT_NOT_INTEGRATED server admission.
             underscan_patch="packaging/odin3/experiments/sway-1.12-underscan.patch"
             underscan_xml="packaging/odin3/experiments/aurora-output-viewport-v1.xml"
-            echo "3b14417204d039ace990f80e2f9d22ed7f35b1b1008fa057962a48ee809cba66  $underscan_patch" | sha256sum -c -
+            echo "2374b04177b6e50c51cd8139cb9a1015933a083ce461e35fb694a225891a7014  $underscan_patch" | sha256sum -c -
             echo "32db838f99a7b701a93f9586cdbc7e8d41fee3d7d7420e8042f9f8ea84b44ed0  $underscan_xml" | sha256sum -c -
             export AURORA_QA_SWAY_ARCHIVE="$PWD/sway.tar.gz"
             python3 -B tools/test_odin3_underscan_scene.py
@@ -187,6 +187,13 @@ jobs:
             LD_LIBRARY_PATH="$prefix/lib64" ldd "$experimental_sway" > underscan-dependencies.log
             grep -F "libwlroots-0.20.so => $prefix/lib64/" underscan-dependencies.log
             if grep 'not found' underscan-dependencies.log; then exit 1; fi
+            # The private Sway binary must actually import the recipient API.
+            readelf --dyn-syms --wide "$experimental_sway" > underscan-sway-symbols.log
+            for fn in wlr_odin_gesture_begin wlr_odin_gesture_update wlr_odin_gesture_end; do
+              grep -E " UND[[:space:]]+${fn}([@[:space:]]|$)" underscan-sway-symbols.log
+              grep -E " GLOBAL +DEFAULT +[0-9]+ +${fn}([@[:space:]]|$)" underscan-symbols.log
+            done
+            python3 -B tools/test_odin3_underscan_input.py --native-recipients "$PWD/underscan-recipient-fixture" cc
             grep -aFq 'aurora_output_viewport_v1' "$experimental_sway"
             sha256sum "$experimental_sway" "$prefix/lib64/libwlroots-0.20.so"
             # Execute the pure geometry contract against this exact built

@@ -1,7 +1,8 @@
 """Offline verification of the staged, deliberately disabled input increment.
 
 Uses the exact pinned local Sway archive and already signed OWNER layer.
-No C compile, device, compositor, runtime input, or claims of complete routing.
+Default suites do not compile. Optional --native-recipients compiles only an
+isolated fixture against the exact replayed C; no compositor or device.
 """
 from dataclasses import dataclass, replace
 from fractions import Fraction as Q
@@ -374,6 +375,39 @@ class ActualInputPatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 gesture_contract(bad[OWNER],bad[CURSOR],bad[DEFAULT],bad[DRAG])
 
+    def test_recipient_scope_registration_and_dispatch(self):
+        # Own the actual upstream postimages, not just text in a diff. Preceding
+        # signed layers and the default gates must still replay unchanged.
+        from test_odin3_underscan_scene import chain, vendor_files, patch_bytes
+        raw=PATCH.read_bytes(); prior, _=patch_units(self.base,raw[:135292])
+        self.assertEqual(hashlib.sha256(raw[:135292]).hexdigest(),
+                         "3b14417204d039ace990f80e2f9d22ed7f35b1b1008fa057962a48ee809cba66")
+        result,paths=patch_units(prior,raw[135292:])
+        self.assertEqual(paths,{OWNER,HEADER,DEFAULT}); self.assertEqual(result,self.final)
+        self.assertEqual(hashlib.sha256(patch_bytes("underscan")[:23275]).hexdigest(),
+                         "7a79223dfd0a5ad9b0f77df0af65a5d0e2b7afd08a2cda70dc6a1152ca71783e")
+        wlr,_=chain(vendor_files()); c=wlr["types/wlr_pointer_gestures_v1.c"].decode()
+        owned=only_body(c,"void wlr_odin_gesture_update(", "/* ODIN_STREAM_END */")
+        self.assertNotIn("focused_",owned); self.assertNotIn("wl_resource_for_each",owned)
+        ordered(owned,"*slot = NULL","wlr_seat_client_next_serial(r->owner)","odin_receiver_detach(r)",
+                "zwp_pointer_gesture_hold_v1_send_end")
+        for kind in ("hold","pinch","swipe"):
+            branch=only_body(c,"static void get_"+kind+"_gesture(", "\n}")
+            ordered(branch,"wlr_seat_client_from_pointer_resource","wl_resource_create",
+                    "odin_bind_receiver(client, gesture, &"+kind+"_impl, seat_client")
+            for phase in (("begin","end") if kind=="hold" else ("begin","update","end")):
+                b=only_body(self.code[DEFAULT],f"static void handle_{kind}_{phase}(", "\n}")
+                if phase=="begin":
+                    ordered(b,"gesture_binding_check","gesture_tracker_begin",
+                            "else if (!mapped)","wlr_pointer_gestures_v1_send_"+kind+"_begin",
+                            "else {","odin_viewport_gesture_client_begin")
+                else:
+                    ordered(b,"odin_viewport_gesture_mapped","mapped && odin_viewport_gesture_client_tail",
+                            "return;", "gesture_tracker_check", "wlr_pointer_gestures_v1_send_"+kind+"_"+phase)
+        ordered(self.code[OWNER],"static void gesture_retire(", "gesture_detach_focus(g)",
+                "wlr_odin_gesture_end(&g->recipients,g->last,true)","g->retired=true")
+        point_contract(self.code[OWNER])
+
     def test_gesture_hit_test_uses_complete_wlr_cursor(self):
         # sway/input/cursor.h exposes a pointer, not the wlroots cursor definition.
         # Check the final patched translation unit, not the patch text or another TU.
@@ -564,17 +598,22 @@ class GestureOracle:
         self.emitted=[]
     def begin(self,key,scope,t,local):
         old=self.entries.get(key)
-        if old and (not old["closed"] or t<=old["last"]):
+        if old and (old.get("ambiguous") or t<old["began"]):return False
+        if old and not old["closed"]:
+            old["ambiguous"]=True
             old["live"]=False
             return False
+        if old and t<=old["last"]:return False
         self.entries[key]={"scope":scope,"began":t,"last":t,"live":local,"closed":False}
         return local
+    def device_destroy(self,key):
+        self.entries.pop(key,None)
     def revoke(self,scope):
         for e in self.entries.values():
             if e["scope"]==scope:e["live"]=False
     def tail(self,key,scope,t,terminal=False,cancel=False):
         e=self.entries.get(key)
-        if not e or e["closed"] or t<e["last"]:return False
+        if not e or e["closed"] or e.get("ambiguous") or t<e["last"]:return False
         if t<=e["began"]:
             e["live"]=False
             return False
@@ -611,6 +650,8 @@ class IndependentGestureOracle(unittest.TestCase):
             self.assertFalse(o.tail(key,a,11))
             self.assertFalse(o.begin(key,b,12,True))
             self.assertFalse(o.tail(key,b,13,True))
+            self.assertFalse(o.begin(key,b,20,True))
+            o.device_destroy(key)
             self.assertTrue(o.begin(key,b,20,True))
             self.assertFalse(o.tail(key,a,19,True))
             self.assertTrue(o.tail(key,b,21,True))
@@ -622,9 +663,51 @@ class IndependentGestureOracle(unittest.TestCase):
         self.assertFalse(o.tail(key,a,100,True))
         self.assertFalse(o.begin(key,a,101,True))
         self.assertFalse(o.tail(key,a,102,True))
+        self.assertFalse(o.begin(key,a,103,True))
+        o.device_destroy(key)
         self.assertTrue(o.begin(key,a,103,True))
         self.assertTrue(o.tail(key,a,104,True))
         self.assertEqual(o.emitted,[(key,a)])
 
 
-if __name__=="__main__": unittest.main()
+def native_recipients(out, compiler):
+    """Compile the *replayed* guarded WLR/Sway functions against synthetic sinks."""
+    from pathlib import Path
+    import os
+    import subprocess
+    import re
+    from test_odin3_underscan_scene import chain, vendor_files
+    out=Path(out).resolve()
+    out.mkdir(exist_ok=False)  # fresh evidence; never overwrite another run
+    wlr,_=chain(vendor_files())
+    sway,_=patch_units(post_chain(), PATCH.read_bytes())
+    c=wlr["types/wlr_pointer_gestures_v1.c"].decode()
+    h=wlr["include/wlr/types/wlr_pointer_gestures_v1.h"].decode()
+    owner=sway[OWNER].decode()
+    pieces = {
+        "odin-receipt-api.inc": only_body(h, "enum wlr_odin_gesture_kind {",
+            "struct wlr_pointer_gestures_v1 *wlr_pointer_gestures_v1_create("),
+        "odin-receiver.inc": only_body(c,"/* ODIN_RECEIVER_BEGIN:", "/* ODIN_RECEIVER_END */"),
+        "odin-stream.inc": only_body(c,"/* ODIN_STREAM_BEGIN:", "/* ODIN_STREAM_END */"),
+        "odin-physical.inc": only_body(owner,"#define VIEWPORT_GESTURE_CAP ", "static bool contact_stamp("),
+    }
+    for name,source in pieces.items():
+        (out/name).write_bytes(source.encode())
+    fixture=Path(__file__).with_name("test-odin3-gesture-recipients.c").resolve()
+    exe=out/("recipient-fixture.exe" if os.name=="nt" else "recipient-fixture")
+    cmd=[*compiler,"-std=gnu11","-Wall","-Wextra","-Werror","-O2","-I",str(out),
+         str(fixture),"-o",str(exe)]
+    subprocess.run(cmd,check=True)
+    result=subprocess.run([str(exe)],check=True,capture_output=True,text=True)
+    if not re.fullmatch(r"UNDERSCAN_RECIPIENT_C_PASS checks=[1-9][0-9]*\n",result.stdout):
+        raise RuntimeError("missing native receipt result: "+repr(result.stdout))
+    print(result.stdout.strip())
+    print("Synthetic in-memory protocol and input only; real compositor/device NOT_RUN.")
+
+
+if __name__=="__main__":
+    import sys
+    if len(sys.argv)>=4 and sys.argv[1]=="--native-recipients":
+        native_recipients(sys.argv[2],sys.argv[3:])
+    else:
+        unittest.main()

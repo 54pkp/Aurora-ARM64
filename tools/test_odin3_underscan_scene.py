@@ -130,6 +130,13 @@ def require_underscan_workflow_isolated(workflow):
             "private compile/load/actual runtime evidence order")
     require(native.index(native_steps[-1]) < native.index("exit 0"),
             "native test must finish before experimental exit")
+    wlr_pin = hashlib.sha256(patch_bytes("underscan")).hexdigest()
+    require(f'echo "{wlr_pin}  $wlr_underscan_patch" | sha256sum -c -' in wlr.group(1),
+            "wrong full WLR patch pin")
+    for cmd in ('python3 -B tools/test_odin3_underscan_input.py --native-recipients "$PWD/underscan-recipient-fixture" cc',
+                'for fn in wlr_odin_gesture_begin wlr_odin_gesture_update wlr_odin_gesture_end; do'):
+        require(native.count(cmd) == 1 and cmd not in outside and native.index(cmd) < native.index("exit 0"),
+                "recipient checks must remain in the manual matched build")
     upload = "      - uses: actions/upload-artifact@v7\n"
     require(workflow.count(upload) == 2 and workflow.count(upload + "        if: " + skip + "\n") == 2,
             "all artifact uploads must explicitly exclude the experiment")
@@ -314,11 +321,13 @@ class UnderscanPatchTests(unittest.TestCase):
         cls.scene=cls.final[SCENE].decode()
         cls.header=cls.final[HEADER].decode()
 
-    def test_actual_chain_only_scene_and_header(self):
-        self.assertEqual(self.touched[-1],{SCENE,HEADER})
+    def test_actual_chain_only_scene_and_recipient_files(self):
+        allowed = {SCENE, HEADER, "types/wlr_pointer_gestures_v1.c",
+                   "include/wlr/types/wlr_pointer_gestures_v1.h"}
+        self.assertEqual(self.touched[-1],allowed)
         two,_=apply_exact(self.vendor,patch_bytes("rotation"))
         two,_=apply_exact(two,patch_bytes("game-capture"))
-        self.assertEqual({p for p in self.final if self.final[p]!=two[p]}, {SCENE,HEADER})
+        self.assertEqual({p for p in self.final if self.final[p]!=two[p]}, allowed)
         self.assertIn(b"wlr_vk_game_frame_begin", self.final["render/vulkan/game_capture.c"])
         self.assertIn("odin_rotation",self.scene)
         workflow=(ROOT/".github/workflows/odin3-rotation.yml").read_text(encoding="utf-8")
