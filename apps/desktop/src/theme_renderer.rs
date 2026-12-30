@@ -1743,11 +1743,13 @@ fn render_lib_node(lctx: &mut LibRenderCtx<'_, '_>, ui: &mut Ui, node: &Node) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_textures::FrameTextures;
     use themes::ColorRef;
 
     #[test]
     fn account_avatar_does_not_steal_profile_button_click() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let theme = Theme::adwaita(true);
         let rect = Rect::from_min_size(pos2(10.0, 10.0), vec2(32.0, 32.0));
         let mut clicked = false;
@@ -1756,9 +1758,9 @@ mod tests {
             paint_account_avatar(ui, &theme, rect.shrink(2.0), "", CornerRadius::same(6));
             clicked = response.clicked();
         };
-        let _ = frame(&ctx, vec![], &mut draw);
+        let _ = frame(&ctx, &mut textures, vec![], &mut draw);
         for pressed in [true, false] {
-            let _ = frame(&ctx, vec![
+            let _ = frame(&ctx, &mut textures, vec![
                 egui::Event::PointerMoved(rect.center()),
                 egui::Event::PointerButton { pos: rect.center(), button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE },
             ], &mut draw);
@@ -1766,7 +1768,12 @@ mod tests {
         assert!(clicked, "the avatar image must not consume the enclosing profile action");
     }
 
-    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, mut render: impl FnMut(&mut Ui)) -> egui::FullOutput {
+    fn frame(
+        ctx: &egui::Context,
+        textures: &mut FrameTextures,
+        events: Vec<egui::Event>,
+        mut render: impl FnMut(&mut Ui),
+    ) -> egui::FullOutput {
         let mut output = ctx.run_ui(egui::RawInput {
             screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 300.0))),
             events,
@@ -1774,18 +1781,19 @@ mod tests {
         }, |ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| render(ui));
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         output
     }
 
     #[test]
     fn steam_centered_footer_regrows_after_window_resize() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let children = vec![Node::DownloadsBar { width: Some(420.0), style: NodeStyle::default() }];
         let mut footer_width = 0.0;
         for (room_width, expected) in [(140.0, 140.0), (500.0, 420.0)] {
             for _ in 0..3 {
-                let _ = frame(&ctx, vec![], |ui| {
+                let _ = frame(&ctx, &mut textures, vec![], |ui| {
                     let room = Rect::from_min_size(ui.cursor().min, vec2(room_width, 40.0));
                     render_centered_children(ui, room, room.center().x, Align::Center, 0.0, &children, &mut |ui, _| {
                         footer_width = render_downloads_bar(ui, &Theme::default(), Some(420.0), &NodeStyle::default(), None, "", &[]).rect.width();
@@ -1799,8 +1807,9 @@ mod tests {
     #[test]
     fn steam_download_footer_fits_its_room() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let mut rect = Rect::NOTHING;
-        let output = frame(&ctx, vec![], |ui| {
+        let output = frame(&ctx, &mut textures, vec![], |ui| {
             let room = Rect::from_min_size(ui.cursor().min, vec2(140.0, 40.0));
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(room));
             rect = render_downloads_bar(&mut child, &Theme::default(), Some(420.0), &NodeStyle::default(), None, "", &[]).rect;
@@ -1812,8 +1821,9 @@ mod tests {
     #[test]
     fn steam_download_name_reserves_percentage_space_and_uses_reported_progress() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let download = model::DownloadStatus { downloaded: 37, download_total: 100, disk_total: 100, ..Default::default() };
-        let output = frame(&ctx, vec![], |ui| {
+        let output = frame(&ctx, &mut textures, vec![], |ui| {
             render_downloads_bar(ui, &Theme::default(), Some(180.0), &NodeStyle::default(), Some(&download), "An exceptionally long game name that must be elided", &[]);
         });
         let texts: Vec<_> = output.shapes.iter().filter_map(|s| if let egui::Shape::Text(text) = &s.shape { Some(text) } else { None }).collect();
@@ -1826,6 +1836,7 @@ mod tests {
     #[test]
     fn styled_button_respects_size_constraints() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let style = NodeStyle {
             width: Some(SizeVal::Fill),
             min_width: Some(120.0),
@@ -1834,7 +1845,7 @@ mod tests {
             ..Default::default()
         };
         let mut rect = Rect::NOTHING;
-        let _ = frame(&ctx, vec![], |ui| {
+        let _ = frame(&ctx, &mut textures, vec![], |ui| {
             rect = render_styled_button(ui, &Theme::default(), "Button", None, &style).rect;
         });
         assert_eq!(rect.width(), 160.0);
@@ -1844,12 +1855,13 @@ mod tests {
     #[test]
     fn centered_row_centers_the_group_without_stretching_children() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let style = NodeStyle { width: Some(SizeVal::Px(400.0)), height: Some(SizeVal::Px(40.0)), gap: Some(8.0), ..Default::default() };
         let children = vec![Node::Box { style: NodeStyle::default(), children: vec![] }; 2];
         let mut bounds = vec![];
         for _ in 0..3 {
             bounds.clear();
-            let _ = frame(&ctx, vec![], |ui| {
+            let _ = frame(&ctx, &mut textures, vec![], |ui| {
                 render_row_generic(ui, &Theme::default(), Justify::Center, AlignMode::Center, false, &style, &children, &mut |ui, _| {
                     bounds.push(ui.allocate_exact_size(vec2(40.0, 20.0), Sense::hover()).0);
                 });
@@ -1862,6 +1874,7 @@ mod tests {
     #[test]
     fn header_center_is_clipped_between_side_groups() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let style = NodeStyle { width: Some(SizeVal::Px(400.0)), height: Some(SizeVal::Px(40.0)), gap: Some(8.0), ..Default::default() };
         let children = vec![
             Node::Text { value: "left".into(), style: NodeStyle::default() },
@@ -1872,7 +1885,7 @@ mod tests {
         ];
         let mut center_clip = Rect::NOTHING;
         for _ in 0..3 {
-            let _ = frame(&ctx, vec![], |ui| {
+            let _ = frame(&ctx, &mut textures, vec![], |ui| {
                 render_row_generic(ui, &Theme::default(), Justify::Start, AlignMode::Center, false, &style, &children, &mut |ui, node| {
                     if let Node::Text { value, .. } = node {
                         let width = match value.as_str() { "left" => 100.0, "right" => 120.0, _ => 80.0 };
@@ -1889,6 +1902,7 @@ mod tests {
     #[test]
     fn styled_button_paints_pressed_colors_and_keyboard_focus() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let style = NodeStyle {
             width: Some(SizeVal::Px(100.0)), height: Some(SizeVal::Px(40.0)),
             bg: Some(ColorRef::Literal(Color32::BLACK)),
@@ -1898,28 +1912,29 @@ mod tests {
         };
         let theme = Theme::default();
         let mut response = None;
-        let _ = frame(&ctx, vec![], |ui| { response = Some(render_styled_button(ui, &theme, "Press", None, &style)); });
+        let _ = frame(&ctx, &mut textures, vec![], |ui| { response = Some(render_styled_button(ui, &theme, "Press", None, &style)); });
         let response = response.unwrap();
         let pos = response.rect.center();
         let events = vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }];
-        let out = frame(&ctx, events, |ui| { render_styled_button(ui, &theme, "Press", None, &style); });
+        let out = frame(&ctx, &mut textures, events, |ui| { render_styled_button(ui, &theme, "Press", None, &style); });
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.fill == Color32::RED)), "pressed fill missing");
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.fallback_color == Color32::GREEN)), "pressed foreground missing");
         ctx.memory_mut(|m| m.request_focus(response.id));
-        let out = frame(&ctx, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], |ui| { render_styled_button(ui, &theme, "Press", None, &style); });
+        let out = frame(&ctx, &mut textures, vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], |ui| { render_styled_button(ui, &theme, "Press", None, &style); });
         assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r) if r.stroke.color == theme.accent && r.stroke.width > 0.0)), "focus ring missing");
     }
 
     #[test]
     fn column_honors_height_and_paints_gradient() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let style = NodeStyle {
             height: Some(SizeVal::Px(80.0)),
             bg_gradient: Some(GradientSpec { from: ColorRef::Literal(Color32::RED), to: ColorRef::Literal(Color32::BLUE), direction: Direction::Vertical }),
             ..Default::default()
         };
         let mut height = 0.0;
-        let out = frame(&ctx, vec![], |ui| {
+        let out = frame(&ctx, &mut textures, vec![], |ui| {
             let before = ui.cursor().top();
             render_col_generic(ui, &Theme::default(), AlignMode::Start, &style, &[], &mut |_, _| {});
             height = ui.cursor().top() - before - ui.spacing().item_spacing.y;
@@ -1931,9 +1946,10 @@ mod tests {
     #[test]
     fn horizontal_scroll_lays_out_children_horizontally() {
         let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
         let children = vec![Node::Text { value: String::new(), style: NodeStyle::default() }; 2];
         let mut bounds = vec![];
-        let _ = frame(&ctx, vec![], |ui| {
+        let _ = frame(&ctx, &mut textures, vec![], |ui| {
             render_scroll_generic(ui, &Theme::default(), Direction::Horizontal, &NodeStyle::default(), &children, &mut |ui, _| {
                 bounds.push(ui.allocate_exact_size(vec2(40.0, 20.0), Sense::hover()).0);
             });

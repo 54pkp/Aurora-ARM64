@@ -1585,6 +1585,7 @@ pub(super) mod native_drawer {
                     (Side::Qam, strip(1260.0, 1920.0)),
                 ] {
                     let ctx = Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(screen),
@@ -1612,6 +1613,7 @@ pub(super) mod native_drawer {
                             p.rect_filled(footer, CornerRadius::ZERO, mask);
                         },
                     );
+                    textures.finish(&mut output);
                     let meshes: Vec<_> = output
                         .shapes
                         .iter()
@@ -1653,7 +1655,6 @@ pub(super) mod native_drawer {
                         &output.shapes.last().unwrap().shape,
                         egui::Shape::Rect(r) if r.rect == footer && r.fill == mask
                     ));
-                    output.textures_delta.clear();
                 }
                 assert_eq!(colors[0], colors[1]);
             }
@@ -1700,6 +1701,7 @@ pub(super) mod native_drawer {
             ).expect("valid SDR night tint");
             for ppp in [1.0_f32, 1.25, 1.5] {
                 let ctx = Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
                 for (frame, (side, visible_width)) in [
                     (Side::Guide, 178.0), (Side::Qam, 44.0),
                     (Side::Qam, 68.5), (Side::Qam, 280.0), (Side::Guide, 68.0),
@@ -1745,6 +1747,7 @@ pub(super) mod native_drawer {
                         a.paint_checked(ui, tint);
                         duplicate.paint_checked(ui, tint);
                     });
+                    textures.finish(&mut output);
                     let meshes: Vec<_> = output.shapes.iter().filter_map(|entry| match &entry.shape {
                         egui::Shape::Mesh(mesh) => Some((entry.clip_rect, mesh)),
                         _ => None,
@@ -1755,7 +1758,6 @@ pub(super) mod native_drawer {
                     ).count();
                     assert_eq!(full_masks, 1);
                     assert!(meshes[0].1.vertices.iter().all(|v| v.color == tint));
-                    output.textures_delta.clear();
                 }
             }
         }
@@ -1763,6 +1765,7 @@ pub(super) mod native_drawer {
         #[test]
         fn w46_native_drawer_needs_same_pass_and_no_opaque_callback_guess() {
             let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let screen = band();
             let mut output = ctx.run_ui(
                 egui::RawInput {
@@ -1787,13 +1790,13 @@ pub(super) mod native_drawer {
                     assert!(start.finish(ui, screen).is_none());
                 },
             );
+            textures.finish(&mut output);
             assert!(
                 output
                     .shapes
                     .iter()
                     .all(|s| !matches!(s.shape, egui::Shape::Mesh(_)))
             );
-            output.textures_delta.clear();
         }
 
         #[test]
@@ -2070,6 +2073,7 @@ mod tests {
             saturation_hint: 1.0,
         };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1280.0, 720.0));
         let mut output = ctx.run_ui(
             egui::RawInput {
@@ -2080,7 +2084,7 @@ mod tests {
                 paint_tier2_color_pass(ui.ctx(), &forged);
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let filled: Vec<_> = output
             .shapes
             .iter()
@@ -2122,6 +2126,7 @@ mod tests {
     #[test]
     fn paint_tier2_is_noop_when_bypassed_or_identity() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0));
         for plan in [
             ColorPassPlan::Identity,
@@ -2139,7 +2144,7 @@ mod tests {
                     paint_tier2_color_pass(ui.ctx(), &plan);
                 },
             );
-            output.textures_delta.clear();
+            textures.finish(&mut output);
             assert!(output.shapes.is_empty(), "plan {plan:?} should emit zero shapes");
         }
     }
@@ -2161,6 +2166,7 @@ mod tests {
         let sdr = ScopedOutput { managed: true, hdr: Some(false), direct_scanout: Some(false), ..Default::default() };
         let expired = ScopedOutput { managed: true, hdr: None, direct_scanout: None, ..Default::default() };
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 480.0));
         for (output, hdr_latched, direct_latched, expected) in [
             (Some(sdr), false, false, Some(alpha)),
@@ -2183,7 +2189,7 @@ mod tests {
                     visible_alpha_for_output(a, MAX_TIER2_TINT_ALPHA, output, hdr_latched, direct_latched)
                 }),
             );
-            frame.textures_delta.clear();
+            textures.finish(&mut frame);
             let fills: Vec<_> = frame.shapes.iter().filter_map(|shape| match &shape.shape {
                 egui::Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT => {
                     assert_eq!(rect.rect, screen);
@@ -2209,6 +2215,7 @@ mod tests {
     #[test]
     fn paint_color_preview_swatches_emits_six_swatches() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 200.0));
         let strip = Rect::from_min_size(pos2(20.0, 20.0), vec2(300.0, 28.0));
         let params = DisplayColorParams {
@@ -2225,7 +2232,7 @@ mod tests {
                 paint_color_preview_swatches(ui, strip, &params, false);
             },
         );
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         let filled_count = output
             .shapes
             .iter()

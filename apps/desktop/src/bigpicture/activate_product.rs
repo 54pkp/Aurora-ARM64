@@ -1077,14 +1077,16 @@ mod tests {
         let point=target.center();
         let event=|pressed| egui::Event::PointerButton {pos:point,button:egui::PointerButton::Primary,
             pressed,modifiers:egui::Modifiers::NONE};
-        let run=|time,active,events| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut run=|time,active,events| {
             let mut accepted=false;
             let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()},|ui| {
                 let (shown,_,guard)=zoo::paint_d01_entrance_gated(ui,screen,card,1.0,active,Id::new("synthetic-activation"),true,1.0);
                 let hit=ui.interact(target,activate_btn_id(),Sense::click());
                 accepted=hit.clicked() && affirmative_visible(guard.confirmation_allowed(),target,shown.intersect(screen));
             });
-            out.textures_delta.clear(); accepted
+            textures.finish(&mut out);
+            accepted
         };
         assert!(!run(1.0,false,vec![]));
         assert!(!run(1.1,true,vec![egui::Event::PointerMoved(point),event(true)]));

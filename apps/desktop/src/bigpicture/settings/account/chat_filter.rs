@@ -642,6 +642,7 @@ mod tests {
     #[test]
     fn w52_chat_filter_explicit_gate_one_gesture_and_current_visit(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let o=origin();let turn=Turn{origin:o,ui_generation:1,visit:None};
         let first=observe(None,turn,1,true);assert!(!first.armed);
         let hold=observe(Some(first),turn,2,false);assert!(hold.armed);
@@ -656,7 +657,8 @@ mod tests {
             let ctx=ui.ctx();let frame=ctx.cumulative_frame_nr();let id=gesture_id(o.viewport);
             ctx.data_mut(|d|d.insert_temp(id,Gesture{frame,..fresh}));
             assert!(!consume(ctx,turn));assert!(consume(ctx,other));assert!(!consume(ctx,other));
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
     #[test]
     fn w52_chat_filter_read_only_projection_distinguishes_pending_missing_expiry_and_reported(){
@@ -695,6 +697,7 @@ mod tests {
     #[test]
     fn w52_chat_filter_manage_card_real_geometry_scale_and_narrow_wrap(){
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
             for u in [1.0,1.25,1.42,1.5]{
                 for width in [1429.9,370.0,180.0]{
@@ -711,7 +714,8 @@ mod tests {
                     assert_eq!(painted,button);
                 }
             }
-        });out.textures_delta.clear();
+        });
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -853,6 +857,7 @@ mod tests {
         // Independent real picker context avoids pretending a close/open in
         // the same frame is a fresh physical input.
         let ctx=egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut bp=BigPicture::default();
         bp.settings.chat_filter.current=Some(review(origin(),42));
         let mut output=ctx.run_ui(egui::RawInput::default(),|ui|{
@@ -862,7 +867,7 @@ mod tests {
             assert!(bp.settings.chat_filter.current.as_ref().unwrap().draft.is_none());
             assert_eq!(bp.settings.chat_filter.generation,0);
         });
-        output.textures_delta.clear();
+        textures.finish(&mut output);
         bp.settings.listed_dropdown.close(&ctx);
         assert!(!own_choice(&bp));
     }

@@ -733,18 +733,20 @@ fn official_osk_light_svg_masks_cover_all_five_named_assets_and_keep_family_sema
     assert!(official_osk_svgs(SteamGlyph::FaceX, GlyphFamily::Nintendo).is_none());
     assert!(official_osk_svgs(SteamGlyph::FaceY, GlyphFamily::Xbox).is_some());
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     let r = Rect::from_center_size(pos2(40.,40.), vec2(28.,28.));
     let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
         assert!(paint_official_osk_badge(ui.painter(), r, SteamGlyph::Rt, family, false));
     });
-    out.textures_delta.clear();
-    let meshes = out.shapes.iter().filter_map(|s| match &s.shape {
-        Shape::Mesh(mesh) if mesh.vertices.iter().all(|v| r.contains(v.pos)) => Some(mesh),
-        _ => None
-    }).collect::<Vec<_>>();
-    assert_eq!(meshes.len(), 2);
-    assert!(meshes[0].vertices.iter().any(|v| v.color == Color32::WHITE));
-    assert!(meshes[1].vertices.iter().any(|v| v.color == Color32::from_rgb(0x0e,0x14,0x1b)));
+    textures.with_frame(&mut out, |_, out| {
+        let meshes = out.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if mesh.vertices.iter().all(|v| r.contains(v.pos)) => Some(mesh),
+            _ => None
+        }).collect::<Vec<_>>();
+        assert_eq!(meshes.len(), 2);
+        assert!(meshes[0].vertices.iter().any(|v| v.color == Color32::WHITE));
+        assert!(meshes[1].vertices.iter().any(|v| v.color == Color32::from_rgb(0x0e,0x14,0x1b)));
+    });
 }
 
 /// Paint `glyph` strictly inside `rect` using vector `egui::Painter` primitives.

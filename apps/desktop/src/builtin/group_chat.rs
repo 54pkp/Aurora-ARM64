@@ -2085,6 +2085,7 @@ mod tests {
         state.group_text_roster.entry(42).or_default().insert(2);
         state.group_messages.insert((42, 2), Vec::new());
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let client = BanRecorder::default();
         let mut view = GroupUiState { show_members: false, ..Default::default() };
@@ -2096,10 +2097,11 @@ mod tests {
         };
         raw.viewports.insert(viewport, egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() });
         let mut visit = 0;
-        ctx.run_ui(raw.clone(), |ui| {
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
             visit = ui.ctx().cumulative_frame_nr();
             group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, false, 400.0);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
         assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 3), viewport, visit, true));
         assert!(view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
@@ -2108,10 +2110,11 @@ mod tests {
         view.chat_id = Some(2);
         assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
         state.chat_groups.get_mut(&42).unwrap().role_actions[0].can_view_history = false;
-        ctx.run_ui(raw, |ui| {
+        let mut out = ctx.run_ui(raw, |ui| {
             visit = ui.ctx().cumulative_frame_nr();
             group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, false, 400.0);
-        }).textures_delta.clear();
+        });
+        textures.finish(&mut out);
         assert!(!view.notice_visible(&state, &ctx, 42, Target::Group(42, 2), viewport, visit, true));
         assert!(!actions.iter().any(|a| matches!(a, Action::MarkGroupRead { .. })));
     }
@@ -2129,6 +2132,7 @@ mod tests {
         let perms = group_permissions(&state, state.chat_groups.get(&42).unwrap());
         assert!(perms.can_chat && !perms.can_view_history);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let client = BanRecorder::default();
         let mut view = GroupUiState { show_members: false, ..Default::default() };
@@ -2136,7 +2140,7 @@ mod tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, true, 300.);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(view.loaded_channels.is_empty());
         assert!(!client.0.borrow().iter().any(|c| matches!(c, Command::LoadGroupHistory { .. })));
         assert!(!actions.iter().any(|a| matches!(a, Action::MarkGroupRead { .. })));
@@ -2146,7 +2150,7 @@ mod tests {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             group_view(ui, &t, &state, &client, 42, &mut view, &mut actions, true, 300.);
         });
-        out.textures_delta.clear();
+        textures.finish(&mut out);
         assert!(view.loaded_channels.contains_key(&(42, 2)));
         assert!(client.0.borrow().iter().any(|c| matches!(c, Command::LoadGroupHistory { group_id: 42, chat_id: 2, .. })));
     }
@@ -2389,6 +2393,7 @@ mod tests {
     #[test]
     fn group_view_keeps_window_size() {
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let t = Theme::default();
         let mut state = State::default();
         let me = 76561197960265729;
@@ -2443,7 +2448,7 @@ mod tests {
                     });
                 heights.push(r.map(|r| r.response.rect.height()).unwrap_or(0.0));
             });
-            out.textures_delta.clear();
+            textures.finish(&mut out);
         }
         let last = heights[heights.len() - 1];
         assert!((last - heights[5]).abs() < 0.5, "group window grew: {:?}", &heights[..]);
