@@ -16,7 +16,7 @@ use crate::ifaces::{This, text};
 use crate::pads::{LegacySeat, Pad, SteamInputPad};
 use crate::pads_shm::{self, PadCalibration};
 use crate::protocol::{CursorSetExchange, CursorSetPolicy, InputActionApi, InputActionObservation, Reply, Request};
-use vdf::controller::{Control, CursorVisibility, LayoutDocument, LegacyMap, Output};
+use vdf::controller::{ActionLayerScope, Control, CursorVisibility, LayoutDocument, LegacyMap, Output};
 #[cfg(windows)]
 use crate::state::Bytes;
 use crate::state::lock;
@@ -106,6 +106,9 @@ pub struct Bindings {
     /// Action set or layer name → (source, group id) when it's active.
     presets: HashMap<String, Vec<(String, String)>>,
     layers: Vec<String>,
+    // Sparse: marker-free imports keep their existing cross-set behavior.
+    private_layers: HashMap<String, ActionLayerScope>,
+    legacy_first: Option<String>,
     /// Deterministic default if a game has not activated a set yet.
     first: Option<String>,
     overrides: Vec<(Control, Output)>,
@@ -171,8 +174,26 @@ impl Bindings {
             }
         }
         b.first = order.into_iter().find(|name| !b.layers.contains(name));
+        for key in &b.layers {
+            let scope = doc.action_layer_scope(key);
+            if scope != ActionLayerScope::Imported { b.private_layers.insert(key.clone(), scope); }
+        }
+        b.legacy_first = doc.effective_legacy_startup_key().map(str::to_owned);
         b.overrides = doc.overrides().collect();
         b.first.is_some().then_some(b)
+    }
+
+    fn layer_fits(&self, name: &str, base: Option<&str>) -> bool {
+        self.presets.contains_key(name) && self.layers.iter().any(|key| key == name)
+            && self.private_layers.get(name).is_none_or(|scope| scope.permits(base))
+    }
+
+    fn base_key<'a>(&'a self, names: &'a [String], handle: u64, legacy: bool) -> Option<&'a str> {
+        if handle == IMPLICIT_SET {
+            return if legacy { self.legacy_first.as_deref() } else { self.first.as_deref() };
+        }
+        named(names, handle).filter(|key| self.presets.contains_key(*key) && !self.layers.contains(*key))
+            .map(String::as_str)
     }
 
     /// Active (source, group) for a set plus layers (a layer's sources win).
@@ -180,7 +201,7 @@ impl Bindings {
         let mut by_source: HashMap<&str, &Group> = HashMap::new();
         let name = if set.is_empty() { self.first.as_deref().unwrap_or_default() } else { set };
         let Some(base) = self.presets.get(name) else { return Vec::new() };
-        let overlays = layers.iter().filter(|l| self.layers.contains(l)).filter_map(|l| self.presets.get(l));
+        let overlays = layers.iter().filter(|l| self.layer_fits(l, Some(name))).filter_map(|l| self.presets.get(l));
         for preset in std::iter::once(base).chain(overlays) {
             for (source, gid) in preset {
                 if let Some(g) = self.groups.get(gid) {
@@ -1015,9 +1036,7 @@ fn replace(text: &str, source: &str) -> bool {
     state.action_outbox.clear();
     state.early_action_observations.clear();
     // Interned handles and game-selected active set/layers survive reloads.
-    state.bindings = bindings;
-    state.reconcile_layers();
-    state.reconcile_legacy_layers();
+    state.replace_game_bindings(bindings);
     state.publish_legacy(true);
     if !source.is_empty() {
         crate::log!("input: loaded controller layout from {source}");
@@ -1341,16 +1360,48 @@ impl Input {
     }
 
     fn update_actions(&mut self, handle: u64, update: ActionUpdate) {
-        self.analog_reader.retire(); // never carry an effective action across set/layer changes
         use ActionUpdate::*;
-        self.cursor_manual_for(handle,&mut crate::pads::clear_cursor_route);
+        if let Activate(layer) = update
+            && let Some(name) = named(&self.sets, layer)
+            && let Some(b) = active_bindings(self).filter(|b| b.private_layers.contains_key(name))
+        {
+            // A rejected private activation is not a manual switch. In a
+            // broadcast the unchanged controllers keep their own transient
+            // routes; a late pad can still inherit an admitted native default.
+            let native_fits = |h| b.layer_fits(name, b.base_key(&self.sets,
+                self.action_state(h).map_or(IMPLICIT_SET, |s| s.0), false));
+            let seats: [Option<u64>; 4] = std::array::from_fn(|i| {
+                let pad = self.pads[i]?;
+                let h = pad_handle(i, pad);
+                if handle != ALL && handle != h { return None; }
+                let legacy_fits = pad.legacy_seat.is_some_and(|seat| b.layer_fits(name,
+                    b.base_key(&self.sets, self.legacy_active.get(&seat).map_or(IMPLICIT_SET, |s| s.0), true)));
+                (native_fits(h) || legacy_fits).then_some(h)
+            });
+            if !native_fits(handle) && seats.iter().all(Option::is_none)
+                && !(handle == ALL && self.active.keys().any(|h| native_fits(*h))) { return; }
+            for h in seats.into_iter().flatten() {
+                self.cursor_manual_for(h, &mut crate::pads::clear_cursor_route);
+            }
+        } else {
+            self.cursor_manual_for(handle, &mut crate::pads::clear_cursor_route);
+        }
+        self.analog_reader.retire(); // never carry an effective action across accepted changes
         // https://partner.steamgames.com/doc/features/steam_controller/action_set_layers
-        let apply = |(current, layers): &mut (u64, Vec<u64>)| match update {
+        let game = self.bindings.as_ref().filter(|b| !b.presets.is_empty());
+        let native = game.or(self.manifest_bindings.as_ref());
+        let names = &self.sets;
+        let admitted = |base, legacy| match update {
+            Activate(layer) => native.is_none_or(|b|
+                named(names, layer).is_some_and(|name| b.layer_fits(name, b.base_key(names, base, legacy)))),
+            _ => true,
+        };
+        let apply = |(current, layers): &mut (u64, Vec<u64>), legacy| match update {
             Set(set) if *current != set => {
                 *current = set;
                 layers.clear();
             }
-            Activate(layer) if layer != 0 && layers.len() < MAX_ACTIVE_LAYERS && !layers.contains(&layer) => layers.push(layer),
+            Activate(layer) if layer != 0 && admitted(*current, legacy) && layers.len() < MAX_ACTIVE_LAYERS && !layers.contains(&layer) => layers.push(layer),
             Deactivate(layer) => layers.retain(|&l| l != layer),
             ClearLayers => layers.clear(),
             _ => {}
@@ -1359,16 +1410,19 @@ impl Input {
         if handle == ALL {
             // Keep the shared default and each controller's overrides in sync.
             // A set change clears only the controllers switching sets.
-            if activating {
+            if activating && admitted(IMPLICIT_SET, false) {
                 self.active.entry(ALL).or_insert((IMPLICIT_SET, Vec::new()));
             }
-            self.active.values_mut().for_each(&apply);
+            // Each controller can have a different base than the broadcast default.
+            self.active.values_mut().for_each(|state| apply(state, false));
         } else if let Some(state) = self.active.get_mut(&handle) {
-            apply(state);
+            apply(state, false);
         } else if let Some(mut state) = self.active.get(&ALL).cloned().or_else(|| activating.then(|| (IMPLICIT_SET, Vec::new()))) {
             // A first per-device edit inherits the last broadcast, including layers.
-            apply(&mut state);
-            self.active.insert(handle, state);
+            if admitted(state.0, false) {
+                apply(&mut state, false);
+                self.active.insert(handle, state);
+            }
         }
         let mut changed = false;
         for (slot, pad) in self.pads.iter().copied().enumerate() {
@@ -1377,11 +1431,11 @@ impl Input {
             let Some(seat) = pad.legacy_seat else { continue };
             if let Some(selection) = self.legacy_active.get_mut(&seat) {
                 let previous = selection.clone();
-                apply(selection);
+                apply(selection, true);
                 changed |= *selection != previous;
-            } else if activating {
+            } else if activating && admitted(IMPLICIT_SET, true) {
                 let mut selection = (IMPLICIT_SET, Vec::new());
-                apply(&mut selection);
+                apply(&mut selection, true);
                 self.legacy_active.insert(seat, selection);
                 changed = true;
             }
@@ -1391,18 +1445,26 @@ impl Input {
         }
     }
 
-    fn reconcile_legacy_layers(&mut self) {
-        let Some(bindings) = self.bindings.as_ref() else {
-            self.legacy_active.clear();
-            return;
-        };
-        let names = &self.sets;
-        for (_, layers) in self.legacy_active.values_mut() {
-            // Discard deleted definitions, not just their current output.
-            // Reintroducing the same key later must not reactivate them.
-            layers.retain(|handle| named(names, *handle).is_some_and(|name|
-                bindings.layers.contains(name) && bindings.presets.contains_key(name)));
+    fn retain_layers<'a>(states: impl Iterator<Item = &'a mut (u64, Vec<u64>)>, names: &[String],
+        bindings: Option<&Bindings>, previous: Option<&Bindings>, legacy: bool) {
+        for (base, layers) in states {
+            layers.retain(|h| named(names, *h).is_some_and(|name| bindings.is_some_and(|b| {
+                // An old handle or an early unclassified request cannot acquire
+                // a new private owner by reusing its name on reload.
+                b.layer_fits(name, b.base_key(names, *base, legacy))
+                    && b.private_layers.get(name) == previous.and_then(|old| old.private_layers.get(name))
+            })));
         }
+    }
+
+    fn replace_game_bindings(&mut self, next: Option<Bindings>) {
+        let previous = std::mem::replace(&mut self.bindings, next);
+        let native = self.bindings.as_ref().or(self.manifest_bindings.as_ref());
+        let old_native = previous.as_ref().or(self.manifest_bindings.as_ref());
+        Self::retain_layers(self.active.values_mut(), &self.sets, native, old_native, false);
+        if self.bindings.is_none() { self.legacy_active.clear(); }
+        Self::retain_layers(self.legacy_active.values_mut(), &self.sets,
+            self.bindings.as_ref(), previous.as_ref(), true);
     }
 
     fn legacy_mapping(&self, doc: &LayoutDocument, base: u64, layers: &[u64]) -> LegacyMap {
@@ -1474,7 +1536,7 @@ impl Input {
             };
             let layers: Vec<_> = active_layers.iter()
                 .filter_map(|n| named(&self.sets, *n))
-                .filter(|name| bindings.presets.contains_key(*name) && bindings.layers.contains(*name))
+                .filter(|name| bindings.layer_fits(name, set.as_deref()))
                 .cloned().collect();
             let Some(sequence) = self.action_sequence.checked_add(1) else { return };
             let next = InputActionObservation {
@@ -1508,15 +1570,15 @@ impl Input {
         }).collect()
     }
 
-    fn reconcile_layers(&mut self) {
-        // A changed manifest may remove a layer or reuse its name as a base
-        // preset. Keep interned IDs, but discard the obsolete activation.
-        let valid: std::collections::HashSet<u64> = active_bindings(self).into_iter()
-            .flat_map(|b| self.sets.iter().enumerate().filter_map(move |(i, name)|
-                (b.layers.contains(name) && b.presets.contains_key(name)).then_some(i as u64 + 1)))
-            .collect();
-        for (_, layers) in self.active.values_mut() {
-            layers.retain(|h| valid.contains(h));
+    fn replace_manifest_bindings(&mut self, mut next: Option<Bindings>) {
+        // A fallback game manifest cannot vouch for an Aurora-authored scope.
+        if let Some(b) = &mut next {
+            b.private_layers.values_mut().for_each(|scope| *scope = ActionLayerScope::Unverified);
+        }
+        let previous = std::mem::replace(&mut self.manifest_bindings, next);
+        if self.bindings.is_none() {
+            Self::retain_layers(self.active.values_mut(), &self.sets, self.manifest_bindings.as_ref(),
+                previous.as_ref(), false);
         }
     }
 
@@ -1582,15 +1644,13 @@ extern "C" fn set_manifest_path(_t: This, path: *const c_char) -> bool {
     if let Some(b) = parsed {
         crate::log!("input: loaded fallback bindings from manifest {p}: {} group(s), {} set(s)/layer(s)", b.groups.len(), b.presets.len());
         s.manifest_path = Some(p);
-        s.manifest_bindings = Some(b);
-        s.reconcile_layers();
+        s.replace_manifest_bindings(Some(b));
         s.polled = None;
         LOAD_CV.notify_all();
         true
     } else {
         s.manifest_path = Some(p);
-        s.manifest_bindings = None;
-        s.reconcile_layers();
+        s.replace_manifest_bindings(None);
         false
     }
 }
@@ -1659,14 +1719,32 @@ extern "C" fn current_set(_t: This, handle: u64) -> u64 {
     action_input(handle).and_then(|s| s.action_state(handle).map(|a| a.0)).filter(|h| *h != IMPLICIT_SET).unwrap_or(0)
 }
 
+impl Input {
+    fn activate_named_layer(&mut self, handle: u64, layer: u64, now: Instant) {
+        let Some(name) = named(&self.sets, layer) else { return };
+        let b = active_bindings(self);
+        if b.is_some_and(|b| !b.layers.contains(name) || !b.presets.contains_key(name)) { return; }
+        let private = b.is_some_and(|b| b.private_layers.contains_key(name));
+        self.update_actions(handle, ActionUpdate::Activate(layer));
+        if private {
+            // Do not renew a native observation for a rejected seat just
+            // because some other seat in this broadcast accepted the layer.
+            for (i, pad) in self.pads.into_iter().enumerate() {
+                let Some(pad) = pad else { continue };
+                let h = pad_handle(i, pad);
+                if (handle == ALL || handle == h) && self.reported_layers(h).contains(&layer) {
+                    self.queue_action_readback(h, now);
+                }
+            }
+        } else {
+            self.queue_action_readback(handle, now);
+        }
+    }
+}
+
 extern "C" fn activate_layer(_t: This, handle: u64, layer: u64) {
     if let Some(mut s) = action_input(handle) {
-        if let Some(name) = named(&s.sets, layer)
-            && active_bindings(&s).is_none_or(|b| b.layers.contains(name) && b.presets.contains_key(name))
-        {
-            s.update_actions(handle, ActionUpdate::Activate(layer));
-            s.queue_action_readback(handle, Instant::now());
-        }
+        s.activate_named_layer(handle, layer, Instant::now());
     }
 }
 
@@ -2597,6 +2675,123 @@ mod tests {
     }
 
     #[test]
+    fn w53_authored_layer_wrong_parent_never_enters_effective_stack_or_receipt() {
+        use ActionUpdate::{Activate, ClearLayers, Set};
+        const PRIVATE: &str = "AuroraLayer_1";
+        // Identical captions, distinct immutable keys. Only this synthetic
+        // private layer has a real native group; ordinary authored mappings
+        // alone do not create Steam Input actions.
+        let walk = r#""preset" { "id" "0" "name" "Walk" "group_source_bindings" { "1" "right_joystick active" } }"#;
+        let drive = r#""preset" { "id" "1" "name" "Drive" "group_source_bindings" { "1" "right_joystick active" } "aurora_ordinary_bindings" { "A" "xinput_button Y" } }"#;
+        let source = r#""controller_mappings" {
+            "actions" { "Walk" { "title" "Same" } "Drive" { "title" "Same" } }
+            "aurora_layer_serial" "1"
+            "action_layers" { "AuroraLayer_1" { "title" "Overlay" "aurora_layer_author_version" "1" "aurora_parent_set_key" "Walk" } CAP_DEFS }
+            "group" { "id" "1" "mode" "joystick_move" "gameactions" { "Walk" "Look" } }
+            "group" { "id" "2" "mode" "joystick_camera" "gameactions" { "Walk" "Look" } }
+            BASE_PRESETS
+            "preset" { "id" "2" "name" "AuroraLayer_1" "group_source_bindings" { "2" "right_joystick active" } "aurora_ordinary_bindings" { "A" "xinput_button X" } }
+            CAP_PRESETS
+        }"#;
+        let extras = (0..MAX_ACTIVE_LAYERS).map(|i| format!("Imported{i}")).collect::<Vec<_>>();
+        let source = source.replace("CAP_DEFS", &extras.iter().map(|key| format!(r#""{key}" {{}}"#)).collect::<Vec<_>>().join(" "))
+            .replace("CAP_PRESETS", &extras.iter().enumerate().map(|(n, key)| format!(r#""preset" {{ "id" "{}" "name" "{key}" }}"#, n + 3)).collect::<Vec<_>>().join(" "));
+        let fixture = |first_walk: bool| source.replace("BASE_PRESETS", &if first_walk {
+            format!("{walk} {drive}")
+        } else { format!("{drive} {walk}") });
+        let doc = LayoutDocument::parse(&fixture(true)).unwrap();
+        let compile = |d: &LayoutDocument| Some(Bindings::compile(d).unwrap());
+        let now = Instant::now();
+        let shared = |slot, device_id| SteamInputPad {
+            device_id, calibrated: true, pad: Pad { rx: 10000, ..Default::default() },
+            legacy_seat: Some(LegacySeat::Shared { slot, device_id, connection: 5 }), ..Default::default()
+        };
+        let one = shared(0, 41); let two = shared(1, 42);
+        let h1 = pad_handle(0, one); let h2 = pad_handle(1, two);
+        let mut s = Input { bindings: compile(&doc), sets: vec!["Walk".into(), "Drive".into(), PRIVATE.into()],
+            actions: vec!["Look".into()], pads: [Some(one), Some(two), None, None], polled: Some(now),
+            cal: Some(PadCalibration::default()),
+            action_document: Some(InputActionDocument { instance: 2, revision: 7, sha256: analog_document_digest(&doc) }),
+            ..Input::default() };
+        let legacy_output = |s: &Input, p: SteamInputPad| {
+            let (base, ls) = &s.legacy_active[&p.legacy_seat.unwrap()];
+            s.legacy_mapping(&doc, *base, ls).0.get(&Control::A).cloned()
+        };
+
+        s.update_actions(h2, Set(2));
+        s.queue_action_readback(h2, now);
+        let drive_receipt = s.action_outbox[&42].observation.sequence;
+        for _ in 0..2 { s.activate_named_layer(ALL, 3, now); }
+        assert_eq!(s.action_outbox[&42].observation.sequence, drive_receipt,
+            "a rejected private operation must not renew the Drive receipt");
+        assert_eq!(s.reported_layers(h1), &[3]); // native implicit Walk
+        assert!(s.reported_layers(h2).is_empty()); // explicit Drive
+        assert_eq!(s.action_outbox[&41].observation.layers, [PRIVATE]);
+        assert_eq!(s.action_outbox[&42].observation.set.as_deref(), Some("Drive"));
+        assert!(s.action_outbox[&42].observation.layers.is_empty());
+        assert_eq!(s.read_analog_current(h1, 1, now).unwrap().0, 8);
+        assert_eq!(s.read_analog_current(h2, 1, now).unwrap().0, 6);
+        assert_eq!(legacy_output(&s, one), Some(vec![Output::Pad(Control::X)]));
+        assert_eq!(legacy_output(&s, two), Some(vec![Output::Pad(Control::Y)]));
+        assert!(s.legacy_active[&two.legacy_seat.unwrap()].1.is_empty());
+        // Even a stale unfiltered name cannot override the native mixer.
+        assert!(s.bindings.as_ref().unwrap().active("Drive", &[PRIVATE.into()]).iter()
+            .all(|(_, group)| group.mode != "joystick_camera"));
+
+        for import in &extras {
+            let id = intern(&mut s.sets, import);
+            s.update_actions(h2, Activate(id));
+        }
+        assert_eq!(s.reported_layers(h2).len(), MAX_ACTIVE_LAYERS);
+        assert_eq!(s.reported_layers(h2).last(), Some(&(3 + MAX_ACTIVE_LAYERS as u64)));
+        assert!(!s.reported_layers(h2).contains(&3));
+        s.update_actions(h2, ClearLayers);
+        s.update_actions(h2, Set(1));
+        s.update_actions(h2, Activate(3)); // explicit Walk survives order changes
+        let reordered = LayoutDocument::parse(&fixture(false)).unwrap();
+        s.action_outbox.clear();
+        s.action_document = None;
+        s.replace_game_bindings(compile(&reordered));
+        s.action_document = Some(InputActionDocument { instance: 2, revision: 8, sha256: analog_document_digest(&reordered) });
+        s.queue_action_readback(ALL, now);
+        assert_eq!(s.action_outbox[&41].observation.set.as_deref(), Some("Drive"));
+        assert!(s.reported_layers(h1).is_empty());  // native implicit is now Drive
+        assert_eq!(s.reported_layers(h2), &[3]);
+        assert_eq!(s.read_analog_current(h1, 1, now).unwrap().0, 6);
+        assert_eq!(s.read_analog_current(h2, 1, now).unwrap().0, 8);
+        // The actual legacy startup still selects id 0 (Walk), unlike native preset order.
+        assert_eq!(s.legacy_active[&one.legacy_seat.unwrap()].1, vec![3]);
+        s.update_actions(h2, Set(2)); s.update_actions(h2, Set(1));
+        assert!(s.reported_layers(h2).is_empty());
+        s.update_actions(h2, Activate(3));
+
+        let plain = fixture(true).replace(r#""aurora_layer_author_version" "1" "aurora_parent_set_key" "Walk""#, "");
+        let imported = LayoutDocument::parse(&plain).unwrap();
+        s.replace_game_bindings(compile(&imported));
+        assert!(s.reported_layers(h2).is_empty(), "private activation must not turn into an import");
+        s.update_actions(h2, Set(2)); s.update_actions(h2, Activate(3));
+        assert_eq!(s.reported_layers(h2), &[3], "marker-free import is still explicit and unrestricted");
+        s.update_actions(h2, Set(1)); s.update_actions(h2, Activate(3));
+        s.replace_game_bindings(compile(&doc));
+        assert!(s.reported_layers(h2).is_empty(), "old imported handle cannot acquire verified ownership by reload");
+        s.update_actions(h2, Activate(3));
+        for broken in [fixture(true).replace(r#""aurora_layer_author_version" "1""#, ""),
+                       fixture(true).replace(r#""aurora_parent_set_key" "Walk""#, r#""aurora_parent_set_key" "absent""#)] {
+            s.replace_game_bindings(compile(&LayoutDocument::parse(&broken).unwrap()));
+            s.update_actions(h2, Activate(3));
+            assert!(s.reported_layers(h2).is_empty());
+        }
+        s.replace_game_bindings(compile(&doc));
+        assert!(s.reported_layers(h2).is_empty(), "retired entry must not resurrect");
+        s.update_actions(h2, Set(0)); s.update_actions(h2, Activate(3));
+        assert!(s.reported_layers(h2).is_empty(), "unknown base is not a parent");
+        s.replace_game_bindings(None);
+        s.replace_manifest_bindings(compile(&doc));
+        s.update_actions(h2, Set(1)); s.update_actions(h2, Activate(3));
+        assert!(s.reported_layers(h2).is_empty(), "a manifest alone cannot certify a private parent");
+    }
+
+    #[test]
     fn w52_legacy_active_layers_are_pinned_to_live_connections_and_not_resurrected() {
         use Control::*;
         let source = r#""controller_mappings" {
@@ -2639,9 +2834,8 @@ mod tests {
         assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(Y)]));
         let without_layer = source.replace(
             r#""preset" { "id" "1" "name" "Aux" "group_source_bindings" { "2" "button_diamond active" } }"#, "");
-        s.bindings = Bindings::compile(&LayoutDocument::parse(&without_layer).unwrap());
-        s.reconcile_legacy_layers();
-        s.bindings = Bindings::compile(&doc);
+        s.replace_game_bindings(Bindings::compile(&LayoutDocument::parse(&without_layer).unwrap()));
+        s.replace_game_bindings(Bindings::compile(&doc));
         assert_eq!(maps_a(&s, other_seat), Some(vec![Output::Pad(B)]));
     }
 
@@ -2750,11 +2944,11 @@ mod tests {
         let aim = intern(&mut s.sets, "Aim");
         s.update_actions(1, ActionUpdate::Activate(aim));
         assert_eq!(s.action_state(1).unwrap().0, IMPLICIT_SET);
-        s.bindings = Bindings::parse(CONFIG);
-        s.reconcile_layers();
+        s.replace_game_bindings(Bindings::parse(CONFIG));
         assert_eq!(s.reported_layers(1), &[aim]);
-        s.bindings.as_mut().unwrap().layers.clear();
-        s.reconcile_layers();
+        let mut changed = Bindings::parse(CONFIG).unwrap();
+        changed.layers.clear();
+        s.replace_game_bindings(Some(changed));
         assert!(s.reported_layers(1).is_empty());
     }
 
