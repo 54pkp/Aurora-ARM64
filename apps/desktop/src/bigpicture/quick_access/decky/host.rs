@@ -523,6 +523,35 @@ enum HostUiAction {
     NavigateApp { appid: u32 },
     NavigateExternalUrl { url: String },
 }
+
+pub(super) trait UiActionSink {
+    fn push_action(&mut self, action: extensions::Action);
+    fn run_game(&mut self, appid: u32);
+    fn loopback_env(&mut self) -> (tokio::runtime::Handle, f32);
+    fn open_external_browser(&mut self, target: &str) -> bool;
+}
+
+impl UiActionSink for Frame<'_> {
+    fn push_action(&mut self, action: extensions::Action) {
+        self.actions.push(action);
+    }
+
+    fn run_game(&mut self, appid: u32) {
+        crate::bigpicture::screens::with_library(self.app, self.actions, |lib, cx| {
+            if lib.visible_to_plugins(appid) {
+                lib.run_main_action(cx, appid);
+            }
+        });
+    }
+
+    fn loopback_env(&mut self) -> (tokio::runtime::Handle, f32) {
+        (self.app._rt.handle().clone(), self.app.prefs.bigpicture_scale.clamp(0.75, 2.0))
+    }
+
+    fn open_external_browser(&mut self, target: &str) -> bool {
+        crate::links::open_http(target)
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageOffer {
     Accepted,
@@ -1184,6 +1213,13 @@ impl Host {
             Err(mpsc::error::TrySendError::Closed(_)) => self.fail(Fault::Renderer),
         }
     }
+    pub(super) fn is_terminated(&self) -> bool {
+        self.failure.is_some() || self.actions.is_none()
+    }
+    fn discard_ui_actions(&mut self) {
+        self.ui_actions.close();
+        while self.ui_actions.try_recv().is_ok() {}
+    }
     fn teardown(&mut self) {
         // Close the runtime's biased termination branch first, before the
         // action sender is dropped. Buffered inputs are not a new authority
@@ -1198,8 +1234,7 @@ impl Host {
         self.telemetry_attempt_frame = None;
         self.launch_options.retire();
         self.launch_options.rx.close();
-        self.ui_actions.close();
-        while self.ui_actions.try_recv().is_ok() {}
+        self.discard_ui_actions();
         // Detach this host's frame mailbox even if the worker currently
         // holds its lock. Never block the draw thread or let a late frame
         // become the retired host's next image. Clear the old box when free.
@@ -1296,6 +1331,9 @@ impl Host {
     }
     fn open_loopback_webview(&mut self, rt: tokio::runtime::Handle, target: LoopbackTarget, scale: f32) {
         self.pause();
+        if self.is_terminated() {
+            return;
+        }
         let screen = self.ctx.content_rect();
         self.loopback_view = Some(LoopbackWebView::start(rt, self.ctx.clone(), target, screen, scale));
         self.ctx.request_repaint();
@@ -1645,46 +1683,101 @@ impl Host {
             self.page("input", json!({"id":id,"cancel":true}));
         }
     }
-    fn update(&mut self, ctx: &egui::Context) -> Option<Navigation> {
-        if self.failure.is_some() {
-            return self.take_recovery_focus();
+    fn snapshot_events(&mut self) -> bool {
+        let before = self.pending_notices.len();
+        for _ in 0..self.events.len() {
+            let Ok(notice) = self.events.try_recv() else { break; };
+            self.pending_notices.push_back(notice);
         }
+        let disconnected = self.events.is_closed();
+        if disconnected {
+            // The sender may have posted Back/Failure and dropped between
+            // the initial length read and the closed check. Preserve that
+            // last terminal reason; the closed queue cannot grow anew.
+            for _ in 0..self.events.len() {
+                let Ok(notice) = self.events.try_recv() else { break; };
+                self.pending_notices.push_back(notice);
+            }
+        }
+        if self.pending_notices.len() > before {
+            self.ctx.request_repaint();
+        }
+        disconnected
+    }
+
+    fn has_terminal_or_closed_notice(&mut self) -> bool {
+        if self.is_terminated() {
+            return true;
+        }
+        let disconnected = self.snapshot_events();
+        disconnected
+            || self
+                .pending_notices
+                .iter()
+                .any(|notice| matches!(notice, Notice::Back | Notice::Failure(_)))
+    }
+
+    fn take_queued_terminal(&mut self) -> Option<Option<Navigation>> {
         // Snapshot only the already waiting bounded batch. An Ask or
         // keyboard request preceding a terminal notice in that same batch
         // belongs to a view that has already ended. In particular, do not
         // enqueue its pointer-cancel or editor response just to tear down
         // the renderer immediately afterwards. Preserve the first terminal
         // in its original order; live nonterminal notices keep their order.
-        for _ in 0..self.events.len(){
-            let Ok(notice)=self.events.try_recv() else{break;};
-            self.pending_notices.push_back(notice);
-        }
-        let disconnected=self.events.is_closed();
-        if disconnected{
-            // The sender may have posted Back/Failure and dropped between
-            // the initial length read and the closed check. Preserve that
-            // last terminal reason; the closed queue cannot grow anew.
-            for _ in 0..self.events.len(){
-                let Ok(notice)=self.events.try_recv() else{break;};
-                self.pending_notices.push_back(notice);
-            }
-        }
-        if let Some(index)=self.pending_notices.iter().position(|notice|
-            matches!(notice,Notice::Back|Notice::Failure(_))){
-            match self.pending_notices.remove(index){
-                Some(Notice::Back)=>{self.teardown();return Some(Navigation::Back);}
-                Some(Notice::Failure(f))=>{
-                    self.fail(f);
-                    return self.take_recovery_focus();
+        let disconnected = self.snapshot_events();
+        if let Some(index) = self
+            .pending_notices
+            .iter()
+            .position(|notice| matches!(notice, Notice::Back | Notice::Failure(_)))
+        {
+            return match self.pending_notices.remove(index) {
+                Some(Notice::Back) => {
+                    self.teardown();
+                    Some(Some(Navigation::Back))
                 }
-                _=>{}
-            }
+                Some(Notice::Failure(f)) => {
+                    self.fail(f);
+                    Some(self.take_recovery_focus())
+                }
+                _ => None,
+            };
         }
-        // A disconnected renderer cannot receive any queued review or
-        // keyboard reply, even if its last nonterminal notices remain.
-        if disconnected{
+        // A disconnected renderer cannot receive any queued review, keyboard
+        // reply, or native UI action, even if its last nonterminal notices remain.
+        if disconnected {
             self.fail(Fault::Renderer);
+            return Some(self.take_recovery_focus());
+        }
+        None
+    }
+
+    pub(super) fn take_terminal_navigation(&mut self, plugin: &Plugin) -> Option<Option<Navigation>> {
+        if !self.plugin_name.is_empty()
+            && (plugin.name != self.plugin_name || plugin.version != self.plugin_version)
+        {
+            self.teardown();
+            return Some(Some(Navigation::Back));
+        }
+        if self.failure.is_some() {
+            return Some(self.take_recovery_focus());
+        }
+        if self.actions.is_none() {
+            self.teardown();
+            return Some(None);
+        }
+        self.take_queued_terminal()
+    }
+
+    fn update(&mut self, ctx: &egui::Context) -> Option<Navigation> {
+        if self.failure.is_some() {
             return self.take_recovery_focus();
+        }
+        if self.actions.is_none() {
+            self.teardown();
+            return None;
+        }
+        if let Some(nav) = self.take_queued_terminal() {
+            return nav;
         }
         while let Some(event) = self.pending_notices.pop_front() {
             if matches!(&event, Notice::Back | Notice::Failure(_) | Notice::Ask(_) | Notice::Keyboard(_)) {
@@ -2135,49 +2228,81 @@ impl Host {
         }
     }
 
-    pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>, live: super::LiveState) {
-        while let Ok(action) = self.ui_actions.try_recv() {
-            match action {
-                HostUiAction::RunGame { appid } => {
-                    crate::bigpicture::screens::with_library(f.app, f.actions, |lib, cx| {
-                        if lib.visible_to_plugins(appid) {
-                            lib.run_main_action(cx, appid);
-                        }
-                    });
-                }
-                HostUiAction::NavigateApp { appid } => {
+    pub(super) fn drain_queued_ui_actions(&mut self, sink: &mut impl UiActionSink) -> bool {
+        let queued = self.ui_actions.len();
+        if self.has_terminal_or_closed_notice() {
+            self.discard_ui_actions();
+            self.launch_options.retire();
+            self.ctx.request_repaint();
+            return false;
+        }
+        let lock_screen = self
+            .ctx
+            .data(|d| d.get_temp::<bool>(egui::Id::unique(super::native_modal::LIVE_LOCK_CTX_KEY)))
+            .unwrap_or(false);
+        if !lock_screen {
+            for _ in 0..queued {
+                if self.has_terminal_or_closed_notice() {
+                    self.discard_ui_actions();
                     self.launch_options.retire();
-                    f.actions.push(extensions::Action::Navigate {
-                        page: "library".into(),
-                        arg: Some(appid.to_string()),
-                    });
+                    self.ctx.request_repaint();
+                    return false;
                 }
-                HostUiAction::NavigateExternalUrl { url } => {
-                    match plan_external_navigation(&url) {
-                        ExternalNavigationPlan::LoopbackWebUi(target) if !self.read_only && !self.fixture => {
-                            let scale = f.app.prefs.bigpicture_scale.clamp(0.75, 2.0);
-                            self.open_loopback_webview(f.app._rt.handle().clone(), target, scale);
-                        }
-                        ExternalNavigationPlan::LoopbackWebUi(_) | ExternalNavigationPlan::Rejected => {
-                            f.actions.push(extensions::Action::Toast(
-                                t!("This web link is invalid or not allowed.").into(),
-                            ));
-                        }
-                        ExternalNavigationPlan::NativeRoute { page, arg } => {
-                            self.launch_options.retire();
-                            f.actions.push(extensions::Action::Navigate { page, arg });
-                        }
-                        ExternalNavigationPlan::ExternalBrowser(target) => {
-                            self.launch_options.retire();
-                            if !crate::links::open_http(&target) {
-                                f.actions.push(extensions::Action::Toast(
-                                    t!("Not available in Aurora").into(),
+                let Ok(action) = self.ui_actions.try_recv() else {
+                    break;
+                };
+                match action {
+                    HostUiAction::RunGame { appid } => sink.run_game(appid),
+                    HostUiAction::NavigateApp { appid } => {
+                        self.launch_options.retire();
+                        sink.push_action(extensions::Action::Navigate {
+                            page: "library".into(),
+                            arg: Some(appid.to_string()),
+                        });
+                    }
+                    HostUiAction::NavigateExternalUrl { url } => {
+                        match plan_external_navigation(&url) {
+                            ExternalNavigationPlan::LoopbackWebUi(target) if !self.read_only && !self.fixture => {
+                                let (rt, scale) = sink.loopback_env();
+                                self.open_loopback_webview(rt, target, scale);
+                            }
+                            ExternalNavigationPlan::LoopbackWebUi(_) | ExternalNavigationPlan::Rejected => {
+                                sink.push_action(extensions::Action::Toast(
+                                    t!("This web link is invalid or not allowed.").into(),
                                 ));
+                            }
+                            ExternalNavigationPlan::NativeRoute { page, arg } => {
+                                self.launch_options.retire();
+                                sink.push_action(extensions::Action::Navigate { page, arg });
+                            }
+                            ExternalNavigationPlan::ExternalBrowser(target) => {
+                                self.launch_options.retire();
+                                if !sink.open_external_browser(&target) {
+                                    sink.push_action(extensions::Action::Toast(
+                                        t!("Not available in Aurora").into(),
+                                    ));
+                                }
                             }
                         }
                     }
                 }
             }
+            if !self.ui_actions.is_empty() {
+                self.ctx.request_repaint();
+            }
+        }
+        if self.has_terminal_or_closed_notice() {
+            self.discard_ui_actions();
+            self.launch_options.retire();
+            self.ctx.request_repaint();
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn drain_ui_actions(&mut self, f: &mut Frame<'_>, live: super::LiveState) {
+        if !self.drain_queued_ui_actions(f) {
+            return;
         }
         self.drain_launch_options(f);
         let steam_skin = crate::bigpicture::steam_skin_switch::is_steam_skin_ctx(&self.ctx);
@@ -2377,11 +2502,8 @@ impl Host {
     }
 
     pub(super) fn prepare_show(&mut self, ctx: &egui::Context, plugin: &Plugin) -> Option<Navigation> {
-        if !self.plugin_name.is_empty()
-            && (plugin.name != self.plugin_name || plugin.version != self.plugin_version)
-        {
-            self.teardown();
-            return Some(Navigation::Back);
+        if let Some(nav) = self.take_terminal_navigation(plugin) {
+            return nav;
         }
         let lock_screen = ctx
             .data(|d| d.get_temp::<bool>(egui::Id::unique(super::native_modal::LIVE_LOCK_CTX_KEY)))
@@ -4341,16 +4463,77 @@ mod tests {
 
     #[test]
     fn w52_decky_terminal_batch_revokes_without_posting_late_review_or_keyboard_input(){
+        use super::super::{
+            HostPrelude, Panel, SectionState,
+            inventory::Status,
+            loader::Failure,
+            native_modal::{CANCEL_BUTTON_KEY, NativeModalKind, NativeModalOutcome},
+        };
+        use crate::bigpicture::focus::{Focus, Place};
+
+        struct MemoryNavSink {
+            actions: Vec<extensions::Action>,
+        }
+        impl UiActionSink for MemoryNavSink {
+            fn push_action(&mut self, action: extensions::Action) {
+                self.actions.push(action);
+            }
+            fn run_game(&mut self, appid: u32) {
+                panic!("regression fixture must never run a real game ({appid})");
+            }
+            fn loopback_env(&mut self) -> (tokio::runtime::Handle, f32) {
+                panic!("regression fixture must never open a loopback webview");
+            }
+            fn open_external_browser(&mut self, target: &str) -> bool {
+                panic!("regression fixture must never open an external browser ({target})");
+            }
+        }
+        let nav_sentinels = |actions: &[extensions::Action]| -> Vec<(&str, Option<&str>)> {
+            actions
+                .iter()
+                .map(|action| match action {
+                    extensions::Action::Navigate { page, arg } => (page.as_str(), arg.as_deref()),
+                    other => panic!("unexpected non-navigation action: {other:?}"),
+                })
+                .collect()
+        };
+        let attach_ui = |host: &mut Host, ctx: &egui::Context| {
+            host.ctx = ctx.clone();
+            let (tx, rx) = mpsc::channel(8);
+            host.ui_actions = rx;
+            tx
+        };
+        let queue_memory_nav = |tx: &mpsc::Sender<HostUiAction>, appid: u32| {
+            assert!(tx.try_send(HostUiAction::NavigateApp { appid }).is_ok());
+            assert!(tx.try_send(HostUiAction::NavigateExternalUrl {
+                url: "https://steamcommunity.com/market/".into(),
+            }).is_ok());
+        };
         let ctx=egui::Context::default();
+        let mut fonts=egui::FontDefinitions::default();
+        let fallback=fonts.families[&egui::FontFamily::Proportional].clone();
+        for font in [w::font(18.0),w::font_medium(17.5),w::font_semibold(20.5),w::font_bold(24.0)]{
+            fonts.families.insert(font.family,fallback.clone());
+        }
+        ctx.set_fonts(fonts);
         let ask=||Notice::Ask(Review{id:23,method:"synthetic".into(),args:"[]".into(),
             until:Instant::now()+Duration::from_secs(5),persistent:false,kind:ReviewKind::Request});
         for failure in [false,true]{
             let (mut h,events,input)=harness();
+            let ui_tx=attach_ui(&mut h,&ctx);
+            h.fixture=false;
             h.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
             h.gesture=Some(Instant::now());
             h.bridge=Some(BridgeStatus::AuthorizedOnce);
             h.focused_review=Some(11);
             *h.frames.lock().unwrap()=Some(ColorImage::filled([2,2],Color32::WHITE));
+            // Queue native navigation, launch, and loopback subview requests
+            // before the terminal notice; none may execute on a dead host.
+            queue_memory_nav(&ui_tx,570);
+            assert!(ui_tx.try_send(HostUiAction::RunGame{appid:570}).is_ok());
+            assert!(ui_tx.try_send(HostUiAction::NavigateExternalUrl{
+                url:"http://127.0.0.1:9090/ui/yacd/".into(),
+            }).is_ok());
             // A telemetry/launch-option preflight may already have staged
             // the Ask before the renderer posts its terminal notice.
             h.pending_notices.push_back(ask());
@@ -4359,6 +4542,9 @@ mod tests {
             let later=if failure{Notice::Back}else{Notice::Failure(Fault::Renderer)};
             assert!(events.try_send(terminal).is_ok());
             assert!(events.try_send(later).is_ok());
+            let mut sink=MemoryNavSink{actions:Vec::new()};
+            assert!(!h.drain_queued_ui_actions(&mut sink));
+            assert!(sink.actions.is_empty()&&h.loopback_view.is_none()&&ui_tx.is_closed());
             let nav=h.update(&ctx);
             if failure{
                 assert!(matches!(nav,Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS))));
@@ -4367,11 +4553,16 @@ mod tests {
                 assert!(matches!(nav,Some(Navigation::Back)));
                 assert!(h.failure.is_none());
             }
-            assert!(input.is_closed()&&input.is_empty()&&events.is_closed());
+            assert!(input.is_closed()&&input.is_empty()&&events.is_closed()&&ui_tx.is_closed());
             assert!(h.pending_notices.is_empty()&&h.reviews.is_empty()&&h.focused_review.is_none());
             assert!(h.bridge.is_none()&&h.pointer.is_none()&&h.gesture.is_none()&&!h.editing());
             assert!(h.frames.lock().unwrap().is_none()&&h.image.is_none());
             assert!(h.actions.is_none());
+            // Re-polling a retired host never replays navigation or reclassifies Back as Renderer.
+            assert!(!h.drain_queued_ui_actions(&mut sink));
+            assert!(h.update(&ctx).is_none());
+            assert!(sink.actions.is_empty());
+            if !failure{assert!(h.failure.is_none());}
         }
         // Live Ask is still an immediate pointer-cancel and a real review.
         let (mut live,events,mut input)=harness();
@@ -4383,23 +4574,204 @@ mod tests {
         assert!(input.is_empty()&&!input.is_closed());
         assert_eq!(live.focused_review,Some(23));
         assert!(live.pointer.is_none());
-        // A disconnected renderer with a last Ask cannot post a reply.
+        // A disconnected renderer with a last Ask and queued UI actions cannot post a reply or navigate.
         let (mut closed,events,input)=harness();
+        let closed_ui=attach_ui(&mut closed,&ctx);
         closed.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+        queue_memory_nav(&closed_ui,400);
         assert!(events.try_send(ask()).is_ok());
         drop(events);
+        let mut sink=MemoryNavSink{actions:Vec::new()};
+        assert!(!closed.drain_queued_ui_actions(&mut sink));
+        assert!(sink.actions.is_empty()&&closed_ui.is_closed());
         assert!(matches!(closed.update(&ctx),Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS))));
         assert_eq!(closed.failure,Some(Fault::Renderer));
         assert!(input.is_closed()&&input.is_empty()&&closed.reviews.is_empty());
         // An explicit Back posted just before the renderer drops its sender
-        // remains an ordinary Back rather than a disguised Renderer error.
+        // remains an ordinary Back rather than a disguised Renderer error,
+        // and discards queued native navigation from the ended view.
         let (mut back,events,input)=harness();
+        let back_ui=attach_ui(&mut back,&ctx);
         back.pointer=Some(touch::Contact::new([10,10],Rect::EVERYTHING));
+        queue_memory_nav(&back_ui,440);
         assert!(events.try_send(ask()).is_ok());
         assert!(events.try_send(Notice::Back).is_ok());
         drop(events);
+        assert!(!back.drain_queued_ui_actions(&mut sink));
+        assert!(sink.actions.is_empty()&&back_ui.is_closed());
         assert!(matches!(back.update(&ctx),Some(Navigation::Back)));
         assert!(back.failure.is_none()&&input.is_closed()&&input.is_empty());
+
+        // Panel/Host dual-queue regression using in-memory navigation sentinels only.
+        let viewport=Rect::from_min_size(pos2(0.0,0.0),vec2(420.0,640.0));
+        let make_plugin=|name:&str,version:&str| Plugin{
+            name:name.into(),version:Some(version.into()),api_version:Some(1),
+            root:false,status:Status::Loaded,loaded_version:Some(version.into()),
+        };
+        let modal_kind=|| NativeModalKind::DeckyBackendCall{
+            plugin_name:"Fixture".into(),route:"fixture/test".into(),args_preview:String::new(),
+        };
+        let step_panel=|panel:&mut Panel,plugin:&Plugin,sink:&mut MemoryNavSink|->HostPrelude{
+            let mut focus=Focus::default();
+            let mut prelude=HostPrelude::Return(None);
+            let mut once=true;
+            ctx.run_ui(egui::RawInput{screen_rect:Some(viewport),focused:true,..Default::default()},|ui|{
+                if !std::mem::take(&mut once){return;}
+                let mut rows=DrawerRows{
+                    ui,theme:&Theme::default(),focus:&mut focus,clip:viewport,
+                    span:viewport.x_range().shrink(16.0),y:8.0,s:1.0,active:true,
+                    place:Place::Page,open_style:true,
+                };
+                prelude=panel.prepare_host_frame_for_test(
+                    &mut rows,plugin,false,false,sink,|h,sink|{let _=h.drain_queued_ui_actions(sink);},
+                );
+            }).textures_delta.clear();
+            prelude
+        };
+
+        // 1. Panel queue + Failure (Renderer, recoverable Loader::Busy, and closed channel),
+        //    including while a native modal is active so its early return cannot mask teardown.
+        for (with_modal,case) in [(false,0u8),(true,0),(true,1),(true,2)]{
+            let plugin=make_plugin("PluginA","1.0.0");
+            let (mut host,events,input)=harness();
+            let ui_tx=attach_ui(&mut host,&ctx);
+            host.plugin_name.clone_from(&plugin.name);
+            host.plugin_version.clone_from(&plugin.version);
+            queue_memory_nav(&ui_tx,570);
+            let mut panel=Panel::default();
+            let mut section=SectionState::default();
+            panel.enter_plugin(None,&mut section);
+            let mut modal_rx=if with_modal{
+                assert!(panel.native_modals.bind_view(11));
+                Some(panel.native_modals.request(11,modal_kind()).unwrap())
+            }else{None};
+            panel.host=Some(host);
+            let mut events=Some(events);
+            match case{
+                0=>assert!(events.as_ref().unwrap().try_send(Notice::Failure(Fault::Renderer)).is_ok()),
+                1=>assert!(events.as_ref().unwrap().try_send(Notice::Failure(Fault::Loader(Failure::Busy))).is_ok()),
+                _=>{events=None;}
+            }
+            let mut sink=MemoryNavSink{actions:Vec::new()};
+            let prelude=step_panel(&mut panel,&plugin,&mut sink);
+            assert!(matches!(prelude,HostPrelude::Return(Some(Navigation::Focus(super::super::HOST_RECONNECT_FOCUS)))));
+            assert!(sink.actions.is_empty()&&ui_tx.is_closed()&&input.is_closed()&&input.is_empty());
+            if let Some(events)=&events{assert!(events.is_closed());}
+            assert!(!panel.native_modals.has_active());
+            if let Some(rx)=modal_rx.as_mut(){
+                assert_eq!(rx.try_recv().ok(),Some(NativeModalOutcome::Cancelled));
+            }
+            let expected_fault=if case==1{Fault::Loader(Failure::Busy)}else{Fault::Renderer};
+            assert_eq!(panel.host.as_ref().unwrap().failure,Some(expected_fault));
+            // Subsequent frame paints the failure state without replaying Focus or queued actions.
+            assert!(matches!(step_panel(&mut panel,&plugin,&mut sink),HostPrelude::PaintFailed));
+            assert!(sink.actions.is_empty());
+        }
+
+        // 2. Panel queue + Back (with and without active native modal) and identity mismatch.
+        for (with_modal,mismatch) in [(false,false),(true,false),(true,true)]{
+            let plugin=make_plugin("PluginA","1.0.0");
+            let other=make_plugin("PluginB","1.0.0");
+            let (mut host,events,input)=harness();
+            let ui_tx=attach_ui(&mut host,&ctx);
+            host.plugin_name.clone_from(&plugin.name);
+            host.plugin_version.clone_from(&plugin.version);
+            queue_memory_nav(&ui_tx,730);
+            let mut panel=Panel::default();
+            let mut section=SectionState::default();
+            panel.enter_plugin(None,&mut section);
+            let mut modal_rx=if with_modal{
+                assert!(panel.native_modals.bind_view(12));
+                Some(panel.native_modals.request(12,modal_kind()).unwrap())
+            }else{None};
+            panel.host=Some(host);
+            if !mismatch{
+                assert!(events.try_send(Notice::Back).is_ok());
+            }
+            let mut sink=MemoryNavSink{actions:Vec::new()};
+            let target=if mismatch{&other}else{&plugin};
+            assert!(matches!(step_panel(&mut panel,target,&mut sink),HostPrelude::Return(Some(Navigation::Back))));
+            assert!(sink.actions.is_empty()&&ui_tx.is_closed()&&events.is_closed()&&input.is_closed()&&input.is_empty());
+            assert!(panel.host.as_ref().unwrap().failure.is_none());
+            assert!(!panel.native_modals.has_active());
+            if let Some(rx)=modal_rx.as_mut(){
+                assert_eq!(rx.try_recv().ok(),Some(NativeModalOutcome::Cancelled));
+            }
+            panel.navigate(Navigation::Back,&mut section);
+            assert!(panel.host.is_none()&&panel.detail.is_none());
+        }
+
+        // 3. Quiet normal active page preserves authorization, FIFO order, and zero replay;
+        //    an active native modal pauses delivery without closing the live queue;
+        //    retiring and reopening a new page isolates old senders and authorizes the replacement.
+        let plugin_a=make_plugin("PluginA","1.0.0");
+        let (mut host_a,events_a,input_a)=harness();
+        let ui_tx_a=attach_ui(&mut host_a,&ctx);
+        host_a.plugin_name.clone_from(&plugin_a.name);
+        host_a.plugin_version.clone_from(&plugin_a.version);
+        let mut panel=Panel::default();
+        let mut section=SectionState::default();
+        panel.enter_plugin(None,&mut section);
+        panel.host=Some(host_a);
+
+        let mut sink=MemoryNavSink{actions:Vec::new()};
+        assert!(events_a.try_send(Notice::AlwaysRender(true)).is_ok());
+        queue_memory_nav(&ui_tx_a,570);
+        assert!(matches!(step_panel(&mut panel,&plugin_a,&mut sink),HostPrelude::PaintLive));
+        assert_eq!(nav_sentinels(&sink.actions),vec![("library",Some("570")),("market",None)]);
+        assert!(panel.host.as_ref().unwrap().always_render);
+        assert!(!events_a.is_closed()&&!input_a.is_closed()&&!ui_tx_a.is_closed());
+        assert!(panel.host.as_ref().unwrap().failure.is_none());
+
+        // Second frame with no new actions never replays already accepted ones.
+        sink.actions.clear();
+        assert!(matches!(step_panel(&mut panel,&plugin_a,&mut sink),HostPrelude::PaintLive));
+        assert!(sink.actions.is_empty());
+
+        // Live native modal holds queued actions until the modal closes, then delivers in order.
+        assert!(panel.native_modals.bind_view(21));
+        let mut live_modal=panel.native_modals.request(21,modal_kind()).unwrap();
+        assert!(ui_tx_a.try_send(HostUiAction::NavigateApp{appid:730}).is_ok());
+        assert!(matches!(
+            step_panel(&mut panel,&plugin_a,&mut sink),
+            HostPrelude::Return(Some(Navigation::Focus(key))) if key==CANCEL_BUTTON_KEY
+        ));
+        assert!(sink.actions.is_empty()&&!ui_tx_a.is_closed()&&panel.native_modals.has_active());
+        panel.native_modals.cancel_for_view(21);
+        assert_eq!(live_modal.try_recv().ok(),Some(NativeModalOutcome::Cancelled));
+        assert!(matches!(step_panel(&mut panel,&plugin_a,&mut sink),HostPrelude::PaintLive));
+        assert_eq!(nav_sentinels(&sink.actions),vec![("library",Some("730"))]);
+        sink.actions.clear();
+        assert!(matches!(step_panel(&mut panel,&plugin_a,&mut sink),HostPrelude::PaintLive));
+        assert!(sink.actions.is_empty());
+
+        // Retire PluginA with a late queued sentinel + Back, then reopen PluginB.
+        assert!(ui_tx_a.try_send(HostUiAction::NavigateApp{appid:999}).is_ok());
+        assert!(events_a.try_send(Notice::Back).is_ok());
+        assert!(matches!(step_panel(&mut panel,&plugin_a,&mut sink),HostPrelude::Return(Some(Navigation::Back))));
+        assert!(sink.actions.is_empty()&&ui_tx_a.is_closed()&&events_a.is_closed()&&input_a.is_closed());
+        panel.navigate(Navigation::Back,&mut section);
+        assert!(panel.host.is_none()&&panel.detail.is_none());
+
+        let plugin_b=make_plugin("PluginB","2.0.0");
+        let (mut host_b,events_b,input_b)=harness();
+        let ui_tx_b=attach_ui(&mut host_b,&ctx);
+        host_b.plugin_name.clone_from(&plugin_b.name);
+        host_b.plugin_version.clone_from(&plugin_b.version);
+        panel.native_modals=Default::default();
+        panel.enter_plugin(None,&mut section);
+        panel.host=Some(host_b);
+
+        // Old page channels cannot affect the reopened page.
+        assert!(ui_tx_a.try_send(HostUiAction::NavigateApp{appid:888}).is_err());
+        assert!(events_a.try_send(Notice::Back).is_err());
+        queue_memory_nav(&ui_tx_b,1086940);
+        assert!(matches!(step_panel(&mut panel,&plugin_b,&mut sink),HostPrelude::PaintLive));
+        assert_eq!(nav_sentinels(&sink.actions),vec![("library",Some("1086940")),("market",None)]);
+        assert!(!events_b.is_closed()&&!input_b.is_closed()&&!ui_tx_b.is_closed());
+        sink.actions.clear();
+        assert!(matches!(step_panel(&mut panel,&plugin_b,&mut sink),HostPrelude::PaintLive));
+        assert!(sink.actions.is_empty());
     }
 
     #[test]
