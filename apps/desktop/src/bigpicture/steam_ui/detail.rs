@@ -1535,7 +1535,7 @@ pub(crate) fn draw(
         && !bp.launch_modal_owns_input() && !bp.pin_modal_open() && !bp.is_lock_screen_active()
         && !bp.cloud_conflict.is_open() && !f.app.overlay.is_visible()
         && super::super::handoff::focused(ui.ctx()))
-        .then(|| detail_secondary_scope_key(primary_scope.key, bp, f, model));
+        .then(|| detail_secondary_scope_key(primary_scope.legacy_key, bp, f, model));
     let family_review_witness = family.as_ref()
         .filter(|detail| detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available)
         .and_then(|_| super::super::identity::copy_review_witness(&f.app.state, model.app_id));
@@ -1556,7 +1556,7 @@ pub(crate) fn draw(
             detail.occupancy=format!("{} · {}",detail.occupancy,t!("Copy availability recheck failed."));
         }
     }
-    let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.key);
+    let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.legacy_key);
     let expanded_achievements: Option<Vec<DetailAchievementItem>> = if achievement.is_some()
         && detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch)
     {
@@ -1725,7 +1725,7 @@ pub(crate) fn draw(
     {
         let still_current = row_surface_current && {
                 let current = super::super::screens::detail_primary_scope(bp, f, model.app_id);
-                Some(detail_secondary_scope_key(current.key, bp, f, model)) == secondary_scope
+                Some(detail_secondary_scope_key(current.legacy_key, bp, f, model)) == secondary_scope
             };
         let same_favorite = still_current && (!matches!(action.as_ref(), Some(GameDetailAction::ToggleFavorite))
             || (model.is_soundtrack && super::super::screens::with_library(f.app, f.actions,
@@ -1750,7 +1750,7 @@ pub(crate) fn draw(
     if action.is_none() && !open_share {
         match auxiliary {
             Some(DetailAuxiliary::ReviewFamilyCopies)
-                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).key)
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp, f, model.app_id).legacy_key)
                     && row_surface_current
                     && family.as_ref().is_some_and(|detail| {
                         detail.remedy == Some(FamilyRemedy::ReviewCopies) && detail.review_available
@@ -1766,7 +1766,7 @@ pub(crate) fn draw(
                 super::game_menus::open_family_copy_review(bp, ui, &f.app.state, model.app_id, f.now);
             }
             Some(DetailAuxiliary::RetryFamilyAvailability)
-                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).key)
+                if take_primary_release(ui) == Some(super::super::screens::detail_primary_scope(bp,f,model.app_id).legacy_key)
                     && row_surface_current && family_availability_retry.is_some()
                     && family_availability_painted(ui.ctx()) =>
             {
@@ -2308,7 +2308,7 @@ fn retry_detail_achievements(
     let Some(scope) = detail_achievement_binding(bp, f, model, language) else {
         return;
     };
-    let primary = super::super::screens::detail_primary_scope(bp, f, model.app_id).key;
+    let primary = super::super::screens::detail_primary_scope(bp, f, model.app_id).legacy_key;
     if detail_achievement_view(bp, ui, f, model, primary).and_then(|view| view.retry) != Some(observed) {
         return;
     }
@@ -3313,6 +3313,22 @@ fn detail_primary_gesture_keeps_pressed_semantics_and_requires_fresh_controller_
     assert!(!g.observe(12, Some(play), true, true, true, false, false, false));
     assert!(!g.observe(13, Some(later), false, true, false, true, true, true));
     assert!(!g.observe(16, Some(later), false, false, false, false, false, true));
+
+    // The same semantic target and geometry may still release after a
+    // repaint. Moving its hit rectangle must retire the held pointer.
+    let clip = Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0));
+    let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(210.0, 48.0));
+    let presented = detail_gesture_geometry(later, bounds, clip);
+    let moved = detail_gesture_geometry(later, bounds.translate(vec2(10.0, 0.0)), clip);
+    let mut painted = DetailPrimaryGesture::default();
+    assert!(!painted.observe_presented(1, Some(presented), false, false, false, false, false, false, false));
+    assert!(!painted.observe_presented(2, Some(presented), true, true, true, false, false, false, false));
+    assert!(!painted.observe_presented(3, Some(presented), false, true, true, false, false, false, false));
+    assert!(painted.observe_presented(4, Some(presented), false, true, false, true, true, true, false));
+    assert!(!painted.observe_presented(4, Some(presented), false, true, false, true, true, true, false));
+    assert!(!painted.observe_presented(5, Some(presented), false, false, false, false, false, false, false));
+    assert!(!painted.observe_presented(6, Some(presented), true, true, true, false, false, false, false));
+    assert!(!painted.observe_presented(7, Some(moved), false, true, false, true, true, true, false));
 }
 
 fn detail_action_header_height(screen: Rect, view: Rect, frame_scale: f32, calibrated: bool) -> f32 {
@@ -3798,8 +3814,18 @@ fn draw_inner_observed(
             PrimaryCtaKind::Running { can_resume: false } | PrimaryCtaKind::Exiting { .. }))
             && (scope.is_some_and(|scope| scope.actionable) || fixture),
     } && !gear_owns_input && ui.is_enabled() && (fixture || input.secondary_scope.is_some());
-    let binding = scope.zip(input.secondary_scope).map(|(scope, view_scope)| private_ui_id((
-        scope.key, view_scope, match remedy {
+    let release_key = scope.map(|scope| {
+        if remedy.is_none() { scope.key } else { scope.legacy_key }
+    });
+    let binding = scope.zip(release_key).zip(input.secondary_scope).map(|((scope, release_key), view_scope)| {
+        // Secondary scope remains the surface admission gate. Its global
+        // refresh counters must not re-enter the ordinary primary witness.
+        let view_scope = if scope.ordinary && remedy.is_none() {
+            private_ui_id((scope.key, model.active_tab.index()))
+        } else {
+            view_scope
+        };
+        private_ui_id((release_key, view_scope, match remedy {
             Some(FamilyRemedy::ReviewCopies) => 1u8,
             Some(FamilyRemedy::ViewStore) => 2,
             Some(FamilyRemedy::NoAction) => 3,
@@ -3807,7 +3833,8 @@ fn draw_inner_observed(
             None => 0,
         }, if remedy == Some(FamilyRemedy::ReviewCopies) { navigation.family_review_binding }
         else if remedy==Some(FamilyRemedy::RetryAvailability) {navigation.family_availability_retry.map(|paint|paint.binding)}
-        else {None})));
+        else {None}))
+    });
     let primary_controller = detail_secondary_controller(bp, play_id);
     let primary_navigation = input.start || input.lb || input.rb
         || bp.focus.last_dir.is_some() || bp.focus.moved;
@@ -3870,9 +3897,9 @@ fn draw_inner_observed(
     if accepted && action.is_none() && auxiliary.is_none()
         && (remedy.is_none() || !bp.focus.moved)
     {
-        if let Some(scope) = scope {
+        if let Some(release_key) = release_key {
             let receipt_key = primary_release_id(ui);
-            ui.ctx().data_mut(|d| d.insert_temp(receipt_key, scope.key));
+            ui.ctx().data_mut(|d| d.insert_temp(receipt_key, release_key));
         }
         match remedy {
             Some(FamilyRemedy::ReviewCopies) => auxiliary = Some(DetailAuxiliary::ReviewFamilyCopies),
@@ -13567,6 +13594,174 @@ mod tests {
         assert!(client::family::FamilyRecheckOffer::current_availability(&state,app).is_none());
     }
 
+
+    #[test]
+    fn m29h_unrelated_catalogue_refresh_preserves_held_primary() {
+        // Reuse the real app/Library but only behind the isolated demo transport.
+        // The sink consumes the real rendered receipt; it never calls Play/Install.
+        const CHILD: &str = "AURORA_M29H_DETAIL_PRIMARY_CHILD";
+        const DONE: &str = "M29H_DETAIL_PRIMARY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::m29h_unrelated_catalogue_refresh_preserves_held_primary");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        use super::super::super::{Frame, PictureSurface, screens, steam_skin_switch::ActiveSkin};
+        const A: AppId = 4_000_010;
+        const B: AppId = 4_000_011;
+        const OWNER: u64 = 7;
+        const EPOCH: u64 = 41;
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+
+        for installed in [false, true] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            assert!(app.demo && app.local.games.is_empty());
+            // Exercise the live route checks on a fabricated account, without
+            // replacing the demo transport or enabling any outgoing command.
+            app.demo = false;
+            app.state = client::State::default();
+            w16_owned_detail_login(&mut app.state, A, EPOCH);
+            app.state.apply(&client::Event::FamilyRunningApps { steam_id: OWNER, family_id: 1,
+                apps: vec![model::FamilyRunningApp { app_id: A, playing_members: vec![] }] });
+            let row = |app_id, name: &str, dir: &str| model::OwnedApp {
+                app_id, name: name.into(), kind: "game".into(), install_dir: dir.into(), ..Default::default()
+            };
+            let update_rows = |app: &mut crate::app::SteamApp, dir_a, name_b| {
+                app.state.apply(&client::Event::Apps(vec![row(A, "Synthetic A", dir_a), row(B, name_b, "b")]));
+                app.apps_rev = app.apps_rev.wrapping_add(1);
+            };
+            update_rows(&mut app, "a", "Initial B");
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 1, None));
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 1, Some(&[A, B])));
+            assert!(app.state.has_current_catalog_license(A));
+            let root = app.local.steam_root.clone();
+            if installed {
+                let copy = model::InstalledGame {
+                    app_id: A, name: "Synthetic A".into(), library: root.clone(),
+                    install_dir: root.join("steamapps").join("common").join("a"),
+                    state: model::InstallState::Installed, size_on_disk: 1, last_updated: Some(20),
+                    last_update_bytes: None, last_played: None, playtime_minutes: None,
+                };
+                app.local.games = vec![copy.clone()];
+                app.local.installations = vec![copy];
+            }
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.surface = PictureSurface::Launcher;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.open(Page::Game(A), 1.0);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+            let mut model = sample_game_model(DetailTab::Activity);
+            model.app_id = A;
+            model.primary_cta = if installed { PrimaryCtaKind::Play } else { PrimaryCtaKind::Install };
+            let play = detail_play_id(A);
+            bp.focus.current = Some(play);
+            let frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, events| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut receipt = None;
+                let mut center = None;
+                let mut secondary = None;
+                let mut dispatched = 0;
+                ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    time: Some(now), events, ..Default::default() }, |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.0, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false,
+                        lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let scope = screens::detail_primary_scope(bp, &mut f, A);
+                    assert!(scope.ordinary && scope.actionable);
+                    let (family, _) = current_family_detail(ui, &f.app.state, A);
+                    let view_scope = detail_secondary_scope_key(scope.legacy_key, bp, &f, &model);
+                    let (_, action, auxiliary, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                        view, top: view.top(), scale: 1.0, lb: false, rb: false, start: false,
+                        glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                        interface_high_contrast: Some(false), steam_launcher: true, standard_text_scale: true,
+                        steam_art: None, store_shots: Vec::new(), social: None, share: None, family: family.as_ref(),
+                        primary_scope: Some(scope), secondary_scope: Some(view_scope),
+                    }, &model, None, None, None, None, DetailNavView::default(), None);
+                    assert!(auxiliary.is_none());
+                    let release = take_primary_release(ui);
+                    assert_eq!(take_primary_release(ui), None, "a release receipt only exists once");
+                    let live = screens::detail_primary_scope(bp, &mut f, A);
+                    if action == Some(GameDetailAction::PrimaryCta) {
+                        assert!(screens::detail_primary_release_matches(release, live.key, live.actionable));
+                        assert!(family_primary_release_current(bp, ui, &f, A, false));
+                        dispatched += 1;
+                    } else {
+                        assert_eq!((action, release), (None, None));
+                    }
+                    assert!(f.actions.is_empty(), "synthetic sink emits no real command");
+                    receipt = Some(live.key);
+                    secondary = Some(view_scope);
+                    center = ui.ctx().read_response(play).map(|r| r.interact_rect.center());
+                }).textures_delta.clear();
+                (receipt.unwrap(), secondary.unwrap(), center, dispatched)
+            };
+
+            let initial = frame(&mut bp, &mut app, vec![]);
+            let at = initial.2.expect("real visible CTA");
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let down = || vec![egui::Event::PointerMoved(at), button(true)];
+            let up = || vec![button(false)];
+
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            update_rows(&mut app, "a", "Only B changed");
+            let held = frame(&mut bp, &mut app, vec![]);
+            assert_eq!((held.0, held.2, held.3), (initial.0, Some(at), 0));
+            assert_ne!(held.1, initial.1, "secondary keeps the original catalogue fence");
+            app.local_rev = app.local_rev.wrapping_add(1); // unchanged rescan publication
+            let released = frame(&mut bp, &mut app, up());
+            assert_eq!((released.0, released.2, released.3), (initial.0, Some(at), 1));
+            assert_eq!(frame(&mut bp, &mut app, vec![]).3, 0);
+
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            update_rows(&mut app, "moved-a", "Only B changed");
+            let retired = frame(&mut bp, &mut app, up());
+            assert_ne!(retired.0, initial.0, "same-game install/launch metadata retargets the receipt");
+            assert_eq!((retired.2, retired.3), (Some(at), 0));
+
+            if installed {
+                assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+                app.local.games[0].install_dir = root.join("steamapps").join("common").join("other-a");
+                app.local.installations[0] = app.local.games[0].clone();
+                app.local_rev = app.local_rev.wrapping_add(1);
+                let replaced = frame(&mut bp, &mut app, up());
+                assert_ne!(replaced.0, retired.0, "the same Play label cannot act on a replacement copy");
+                assert_eq!((replaced.2, replaced.3), (Some(at), 0));
+            }
+            let current = frame(&mut bp, &mut app, vec![]);
+            assert_eq!(frame(&mut bp, &mut app, down()).3, 0);
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 2, None));
+            app.state.apply(&w16_detail_catalog(OWNER, EPOCH, 2, Some(&[B])));
+            assert!(!app.state.has_current_catalog_license(A));
+            let withdrawn = frame(&mut bp, &mut app, up());
+            assert_ne!(withdrawn.0, current.0, "withdrawn A entitlement retires the held receipt");
+            assert_eq!(withdrawn.3, 0);
+        }
+        println!("{DONE}");
+    }
 
     #[test]
     fn w52_m20_family_focus_live_reducer_retires_retry_play_contacts_and_focus() {
