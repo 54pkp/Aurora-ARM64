@@ -3436,6 +3436,101 @@ fn current_color_guard_notice(feedback: RuntimeOutputFeedback, independent: bool
     }
 }
 
+/// Read-only explanation of the saved accessibility filter, not permission
+/// to change it and not a receipt proving that color-adjusted pixels appeared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterOutputFeedback {
+    HdrPaused,
+    ProtectionOnly,
+    Unconfirmed,
+    DirectScanoutPaused,
+    Approximate,
+}
+
+impl FilterOutputFeedback {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::HdrPaused => t!("Filter paused while HDR is active."),
+            Self::ProtectionOnly => t!("Filter paused by HDR color protection."),
+            Self::Unconfirmed => t!("Filter output not confirmed."),
+            Self::DirectScanoutPaused => t!("Filter paused during direct scanout."),
+            Self::Approximate => t!("Only approximate color tint is available."),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FilterOutputFacts {
+    observed: RuntimeOutputFeedback,
+    independent: bool,
+    hdr_latched: bool,
+    ctm: bool,
+    direct_latched: bool,
+    wake: u64,
+    current_wake: u64,
+}
+
+fn filter_output_feedback(mode: accessibility::ColorblindFilterMode, strength: f32,
+    facts: FilterOutputFacts) -> Option<FilterOutputFeedback>
+{
+    use FilterOutputFeedback::*;
+    if mode == accessibility::ColorblindFilterMode::None
+        || accessibility::clamp_colorblind_strength(strength) <= 1e-4 {
+        return None;
+    }
+    if facts.wake != facts.current_wake {
+        return Some(Unconfirmed);
+    }
+    // Use the same typed guard underlying current_color_guard_notice. Neither
+    // an independent protective request nor a serialized veto is HDR evidence.
+    let feedback = facts.observed;
+    match night_output_protection(feedback, facts.independent, facts.hdr_latched, false) {
+        NightOutputProtection::ConfirmedHdr => return Some(HdrPaused),
+        NightOutputProtection::ProtectionOnly => return Some(ProtectionOnly),
+        NightOutputProtection::UnknownOutput => return Some(Unconfirmed),
+        NightOutputProtection::Clear => {}
+    }
+    // Tier2 also consults the final, independent HDR/direct veto at paint.
+    // Do not name a direct-scanout state from that veto alone, or call a
+    // theoretical CTM an applied filter in the absence of a receipt.
+    if !facts.ctm && facts.hdr_latched {
+        return Some(ProtectionOnly);
+    }
+    if !feedback.managed || feedback.hdr != Some(false) || facts.ctm {
+        return Some(Unconfirmed);
+    }
+    match feedback.direct_scanout {
+        Some(true) => Some(DirectScanoutPaused),
+        Some(false) if !facts.direct_latched => Some(Approximate),
+        _ => Some(Unconfirmed),
+    }
+}
+
+fn current_filter_output_feedback(settings: &SettingsState) -> Option<FilterOutputFeedback> {
+    let cfg = &settings.accessibility_cfg;
+    if cfg.colorblind_mode == accessibility::ColorblindFilterMode::None
+        || accessibility::clamp_colorblind_strength(cfg.colorblind_strength) <= 1e-4 {
+        return None;
+    }
+    // Do not cache this status across passes, wake changes or output switches.
+    // The existing broker owns the scope, current output and TTL validation.
+    let wake = current_wake_epoch();
+    let observed = scoped_output_feedback_for_wake(wake);
+    filter_output_feedback(cfg.colorblind_mode, cfg.colorblind_strength, FilterOutputFacts {
+        observed,
+        independent: settings.independent_display_hdr_protection(),
+        hdr_latched: color_pass::live_output_hdr_active(),
+        ctm: color_pass::live_compositor_supports_ctm(),
+        direct_latched: color_pass::live_direct_scanout_active(),
+        wake,
+        current_wake: current_wake_epoch(),
+    })
+}
+
+fn filter_row_note(feedback: Option<FilterOutputFeedback>) -> &'static str {
+    feedback.map_or_else(|| t!("Changes how the display separates colors."), FilterOutputFeedback::reason)
+}
+
 impl NightOutputProtection {
     fn at_wake(self, painted: u64, current: u64) -> Self {
         if painted == current { self } else { Self::UnknownOutput }
@@ -5395,6 +5490,9 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
     let motion_sources = (instant_menus, bp.settings.accessibility_cfg.reduced_motion);
     let reduced_motion = motion_sources.0 || motion_sources.1;
     let cb_mode = bp.settings.accessibility_cfg.colorblind_mode;
+    let filter_feedback = if native_appearance && !unavailable {
+        current_filter_output_feedback(&bp.settings)
+    } else { None };
     let cb_idx = accessibility::ColorblindFilterMode::ALL
         .iter()
         .position(|m| *m == cb_mode)
@@ -5508,7 +5606,7 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
         choice(
             "disp-acc-colorblind",
             t!("Colorblind Filter"),
-            if steam_ui { t!("Changes how the display separates colors.") }
+            if steam_ui { filter_row_note(filter_feedback) }
             else { t!("Accessibility") },
             cb_mode.label(i18n::language()).to_string(),
             cb_idx == 0,
@@ -5568,12 +5666,113 @@ pub(super) fn accessibility_rows(bp: &mut BigPicture, instant_menus: bool, steam
             // Reader's independent valid rows retain their public labels.
             // Disabled appearance placeholders do not announce dummy values.
             let labels = if unavailable { &rows[companion_rows..] } else { &rows[..] };
-            reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct);
+            reader_panel::publish_public_labels(bp, ctx, labels, reduced_motion, txt_pct, filter_feedback);
         }
     }
     rows
 }
 
+
+#[cfg(test)]
+mod w52_filter_output_feedback_tests {
+    use super::*;
+    use accessibility::ColorblindFilterMode as Mode;
+    use color_pass::OutputColorMapping as Mapping;
+    use FilterOutputFeedback as Status;
+
+    fn sdr() -> FilterOutputFacts {
+        FilterOutputFacts {
+            observed: RuntimeOutputFeedback { managed: true, hdr: Some(false),
+                direct_scanout: Some(false), mapping: Mapping::Legacy },
+            independent: false, hdr_latched: false, ctm: false, direct_latched: false,
+            wake: 4, current_wake: 4,
+        }
+    }
+
+    #[test]
+    fn w52_filter_output_feedback_distinguishes_guard_unknown_and_approximation() {
+        let sdr = sdr();
+        let project = |facts| filter_output_feedback(Mode::Deuteranopia, 1.0, facts);
+        for mode in Mode::ALL {
+            if mode == Mode::None {
+                assert_eq!(filter_output_feedback(mode, 1.0, sdr), None);
+                let unknown = FilterOutputFacts { current_wake: 5, ..sdr };
+                assert_eq!(filter_output_feedback(mode, 1.0, unknown), None);
+            } else {
+                assert_eq!(filter_output_feedback(mode, 1.0, sdr), Some(Status::Approximate));
+            }
+        }
+        assert_eq!(filter_output_feedback(Mode::Tritanopia, 0.0, sdr), None);
+        assert_eq!(filter_output_feedback(Mode::Tritanopia, f32::NAN, sdr), None);
+        assert_eq!(project(FilterOutputFacts { ctm: true, ..sdr }), Some(Status::Unconfirmed));
+        for mapping in [Mapping::NativePq, Mapping::StandardPq, Mapping::Auto] {
+            let hdr = FilterOutputFacts { observed: RuntimeOutputFeedback { mapping, ..sdr.observed }, ..sdr };
+            assert_eq!(project(hdr), Some(Status::HdrPaused));
+            assert_eq!(project(FilterOutputFacts { ctm: true, ..hdr }), Some(Status::HdrPaused));
+        }
+        assert_eq!(project(FilterOutputFacts {
+            observed: RuntimeOutputFeedback { hdr: Some(true), ..sdr.observed }, ..sdr
+        }), Some(Status::HdrPaused));
+        for guarded in [
+            FilterOutputFacts { independent: true, ..sdr },
+            FilterOutputFacts { hdr_latched: true, ..sdr },
+        ] {
+            assert_eq!(project(guarded), Some(Status::ProtectionOnly));
+        }
+        for unknown in [
+            FilterOutputFacts { observed: RuntimeOutputFeedback { hdr: None, ..sdr.observed }, ..sdr },
+            FilterOutputFacts { observed: RuntimeOutputFeedback { mapping: Mapping::Unconfirmed,
+                ..sdr.observed }, ..sdr },
+            FilterOutputFacts { observed: RuntimeOutputFeedback { direct_scanout: None, ..sdr.observed }, ..sdr },
+            FilterOutputFacts { observed: RuntimeOutputFeedback::default(), ..sdr },
+            FilterOutputFacts { direct_latched: true, ..sdr },
+            FilterOutputFacts { current_wake: 5, ..sdr },
+        ] {
+            assert_eq!(project(unknown), Some(Status::Unconfirmed));
+        }
+        let direct = FilterOutputFacts { observed: RuntimeOutputFeedback { direct_scanout: Some(true),
+            ..sdr.observed }, ..sdr };
+        assert_eq!(project(direct), Some(Status::DirectScanoutPaused));
+        assert_eq!(project(FilterOutputFacts { ctm: true, ..direct }), Some(Status::Unconfirmed));
+        // Another output in the same wake and a subsequent resume cannot
+        // inherit a previous HDR/direct label from this stateless projection.
+        assert_eq!(project(sdr), Some(Status::Approximate));
+        assert_eq!(project(FilterOutputFacts { wake: 5, current_wake: 5, ..sdr }), Some(Status::Approximate));
+        assert_eq!(filter_row_note(None), t!("Changes how the display separates colors."));
+    }
+
+    #[test]
+    fn w52_filter_output_reasons_fit_native_dropdown_note_at_each_scale() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut frame = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(2400.0, 1200.0))),
+            ..Default::default()
+        }, |ui| {
+            for scale in [1.0, 1.25, 1.42, 1.5, 1.42 * 1.5] {
+                for width in [680.0 * scale, 1007.0 * scale] {
+                    let cols = dropdowns::settings_dropdown_layout(width, scale,
+                        dropdowns::settings_dropdown_preferred_width("disp-acc-colorblind", 0.0, scale)).columns;
+                    let room = cols.label_right - cols.label_left;
+                    assert!(room > 0.0 && cols.label_right < cols.selector_left);
+                    for reason in [
+                        filter_row_note(None), Status::HdrPaused.reason(), Status::ProtectionOnly.reason(),
+                        Status::Unconfirmed.reason(), Status::DirectScanoutPaused.reason(), Status::Approximate.reason(),
+                        "Seule une teinte approximative des couleurs de l'écran est disponible.",
+                    ] {
+                        for text_scale in [1.0, 1.5] {
+                            let note = layout_wrapped(ui.painter(), reason, w::font(12.0 * scale * text_scale),
+                                Color32::WHITE, room, 3);
+                            assert!(!note.elided && note.job.text == reason, "{reason} at {scale}/{text_scale}");
+                            assert!(note.size().x <= room + 0.01 && note.rows.len() <= 3);
+                        }
+                    }
+                }
+            }
+        });
+        frame.textures_delta.clear();
+    }
+}
 
 #[cfg(test)]
 mod w52_accessibility_appearance_readback_tests {
