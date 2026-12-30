@@ -32,6 +32,17 @@ fn measured_percent(value: Option<u8>) -> Option<u8> {
     value.filter(|&pct| pct <= 100)
 }
 
+// A visible level may be ahead of the last confirmed baseline (held keys
+// and coalesced slider gestures). Reconcile against that visible value
+// first: a failed write can read back exactly the previous baseline.
+fn update_observed_level<T: Copy + Eq>(
+    baseline: &mut Option<T>, displayed: Option<T>, observed: Option<T>,
+) -> bool {
+    let changed = displayed.or(*baseline).zip(observed).is_some_and(|(old, new)| old != new);
+    *baseline = observed;
+    changed
+}
+
 impl Kind {
     pub(super) fn volume(s: &SystemStatus) -> Self {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -125,7 +136,6 @@ pub(super) struct LevelHud {
     light_target: Option<LevelTarget>,
     volume: Option<(u8, bool)>,
     light: Option<u8>,
-    shown_light: Option<u8>,
     next_audio: f64,
     // ROOT may stop supplying fresh egui time after the last game drawer
     // closes. Keep the sampled monotonic clock even when there is no card.
@@ -364,7 +374,7 @@ impl LevelHud {
     pub(super) fn show_for(&mut self, s: &SystemStatus, kind: Kind, now: f64) {
         let now = self.sampled_floor(now);
         let target = level_target(s, kind);
-        if self.target != target { self.clear(); self.shown_light = None; }
+        if self.target != target { self.clear(); }
         self.show(kind, now);
         self.target = target;
     }
@@ -395,11 +405,6 @@ impl LevelHud {
     }
 
     pub(super) fn show(&mut self, kind: Kind, now: f64) {
-        // Hardware-key handlers can present the queued value before the
-        // worker confirms it. Keep what was shown separate from the baseline.
-        if let Kind::Brightness { percent, available: true } = kind {
-            self.shown_light = measured_percent(percent);
-        }
         self.publish(kind, now);
     }
 
@@ -437,7 +442,6 @@ impl LevelHud {
         }
         if self.light_target != next_light {
             self.light = None;
-            self.shown_light = None;
             if self.entry.is_some_and(|e| matches!(e.kind, Kind::Brightness { .. })) && self.target != next_light {
                 self.clear();
             }
@@ -463,38 +467,49 @@ impl LevelHud {
         }
         if !light_readable {
             self.light = None;
-            self.shown_light = None;
             if self.entry.is_some_and(|e| matches!(e.kind,
                 Kind::Brightness { percent: Some(_), available: true }))
             {
                 self.clear();
             }
         }
-        let mut change = None;
-        let mut correction = false;
-        if !light_pending {
-            let observed = light_route.then_some(measured_percent(s.brightness_percent)).flatten();
-            let announced = self.shown_light.take();
-            correction = announced.zip(observed).is_some_and(|(shown, actual)| shown != actual);
-            if correction || (announced.is_none()
-                && self.light.zip(observed).is_some_and(|(a, b)| a != b))
-            {
-                change = Some(Kind::Brightness {
-                    percent: observed,
-                    available: observed.is_some() || s.can_set_brightness,
-                });
-            }
-            self.light = observed;
-        }
-        if !audio_pending {
-            let value = audio_route.then_some(measured_percent(s.volume_percent)).flatten()
-                .map(|p| (p, s.volume_muted));
-            if !correction && self.volume.zip(value).is_some_and(|(a, b)| a != b) {
-                change = Some(Kind::volume(s));
-            }
-            self.volume = value;
-        }
         self.retire_expired(now);
+        let active = self.entry.map(|e| e.kind);
+        let (shown_volume, shown_light) = match active {
+            Some(Kind::Volume { percent, muted, available: true }) =>
+                (measured_percent(percent).map(|pct| (pct, muted)), None),
+            Some(Kind::Brightness { percent, available: true }) =>
+                (None, measured_percent(percent)),
+            _ => (None, None),
+        };
+
+        // Do not promote pending projections to readback or renew the
+        // entrance on an unchanged receipt. Both settled drags and keys
+        // update the same card through publish below.
+        let light = if !light_pending {
+            let observed = light_route.then_some(measured_percent(s.brightness_percent)).flatten();
+            update_observed_level(&mut self.light, shown_light, observed).then_some(Kind::Brightness {
+                percent: observed,
+                available: observed.is_some() || s.can_set_brightness,
+            })
+        } else { None };
+        let volume = if !audio_pending {
+            let observed = audio_route.then_some(measured_percent(s.volume_percent)).flatten()
+                .map(|pct| (pct, s.volume_muted));
+            update_observed_level(&mut self.volume, shown_volume, observed).then_some(Kind::Volume {
+                percent: observed.map(|(pct, _)| pct),
+                muted: observed.is_some_and(|(_, muted)| muted),
+                available: shown_volume.is_some() || s.can_set_volume,
+            })
+        } else { None };
+
+        // When both levels change in one sample, update the visible lane
+        // instead of cutting off its gesture or rollback. Independent
+        // later changes and explicit keys can still select the other lane.
+        let change = match active {
+            Some(Kind::Brightness { .. }) => light.or(volume),
+            _ => volume.or(light),
+        };
         if let Some(kind) = change {
             let target = level_target(s, kind);
             if self.target != target { self.clear(); }
@@ -1114,6 +1129,100 @@ mod tests {
         h.observe(&s, 0.6, false);
         assert!(h.entry.is_none());
     }
+
+    #[test]
+    fn w52_drag_receipts_and_keys_share_the_active_card_and_rollback() {
+        for is_volume in [true, false] {
+            let mut h = LevelHud::default();
+            let mut s = SystemStatus {
+                volume_percent: Some(35), brightness_percent: Some(35),
+                can_set_volume: true, can_set_brightness: true, ..Default::default()
+            };
+            let kind = |pct, muted| if is_volume {
+                Kind::Volume { percent: Some(pct), muted, available: true }
+            } else {
+                Kind::Brightness { percent: Some(pct), available: true }
+            };
+            h.observe(&s, 0.0, false);
+            h.show_for(&s, kind(40, false), 0.1);
+
+            // A matching completion must not feel like a second input.
+            s.volume_percent = Some(40);
+            s.brightness_percent = Some(40);
+            h.observe(&s, 0.2, false);
+            assert_eq!(h.entry.unwrap().last, 0.1);
+
+            // Several real readbacks on the same lane advance the card;
+            // simultaneous readbacks on the other lane must not cover it.
+            for (at, level) in [(0.3, 47), (0.4, 52)] {
+                s.volume_percent = Some(level);
+                s.brightness_percent = Some(level);
+                h.observe(&s, at, false);
+                let card = h.entry.unwrap();
+                assert_eq!(card.kind, kind(level, false));
+                assert_eq!((card.start, card.last, card.pop_in), (0.1, at, (0.1, 1.0)));
+            }
+
+            // A failed key has not changed the real output. The key
+            // preview must return to the current readback even though
+            // the baseline did not move and the other lane changed.
+            h.show_for(&s, kind(57, is_volume), 0.5);
+            if is_volume {
+                s.can_set_volume = false;
+                s.brightness_percent = Some(70);
+            } else {
+                s.can_set_brightness = false;
+                s.volume_percent = Some(70);
+            }
+            h.observe(&s, 0.6, false);
+            let card = h.entry.unwrap();
+            assert_eq!(card.kind, kind(52, false));
+            assert_eq!((card.start, card.last), (0.1, 0.6));
+            h.observe(&s, 0.7, false);
+            assert_eq!(h.entry.unwrap().last, 0.6);
+
+            // The retired card doesn't replay the discarded notice.
+            h.observe(&s, 3.0, false);
+            assert!(h.entry.is_none());
+            if is_volume { s.brightness_percent = Some(72); }
+            else { s.volume_percent = Some(72); }
+            h.observe(&s, 3.1, false);
+            assert_eq!(h.entry.unwrap().kind.display().2, Some(72));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w52_pending_native_volume_does_not_replace_the_confirmed_baseline() {
+        use super::super::system::{Output, Target};
+        let mut h = LevelHud::default();
+        let mut s = SystemStatus {
+            volume_percent: Some(35), can_set_volume: true, ..Default::default()
+        };
+        let output = Output {
+            target: Target::Wire { id: 7, serial: 10, name: "fixture-sink".into() },
+            label: "Fixture speakers".into(),
+        };
+        s.controls.current = Some(output.clone());
+        h.observe(&s, 0.0, false);
+        s.controls.pending_audio = true;
+        for (at, requested) in [(0.1, 40), (0.2, 45), (0.3, 50)] {
+            s.volume_percent = Some(requested);
+            h.show_for(&s, Kind::volume(&s), at);
+            h.observe(&s, at, false);
+            assert_eq!(h.volume, Some((35, false)));
+            assert_eq!(h.entry.unwrap().start, 0.1);
+        }
+        s.controls.pending_audio = false;
+        s.volume_percent = Some(35);
+        s.can_set_volume = false;
+        h.observe(&s, 0.4, false);
+        let card = h.entry.unwrap();
+        assert_eq!(card.kind, volume(35));
+        assert_eq!((card.start, card.last), (0.1, 0.4));
+        assert_eq!(h.target, Some(LevelTarget::Volume(output)));
+    }
+
 
     #[test]
     fn both_skins_are_paint_only_and_leave_launcher_and_egui_focus_unchanged() {
