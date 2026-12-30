@@ -1952,6 +1952,18 @@ impl TrackFocusHold {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TrackContact {
+    Mouse,
+    Touch(egui::TouchDeviceId, egui::TouchId),
+}
+
+fn route_changed(old: &Binding, new: &Binding) -> bool {
+    old.receipt.sink != new.receipt.sink
+        || old.receipt.track_owner.map(|o| o.sink_serial)
+            != new.receipt.track_owner.map(|o| o.sink_serial)
+}
+
 #[derive(Default)]
 pub(super) struct Gate {
     displayed: Option<Binding>,
@@ -1960,8 +1972,10 @@ pub(super) struct Gate {
     multi_launch_readback:MultiLaunchReadback,
     track_births: TrackBirths,
     pointer_owner: bool,
+    gain_contact: Option<TrackContact>,
     gain_pointer_pos: Option<egui::Pos2>,
     mute_pointer_owner: bool,
+    mute_contact: Option<TrackContact>,
     gain_visible: Option<Arc<AtomicBool>>,
     mute_visible: Option<Arc<AtomicBool>>,
     gain_rect: Option<egui::Rect>,
@@ -1976,8 +1990,10 @@ pub(super) struct Gate {
     group_current: Option<Id>,
     group_member: bool,
     // A zero Step between repeats is not evidence the direction was released.
-    // After a partial cohort, only a newly admitted direction may rearm it.
+    // After a gap, route/sink change, disconnect, cohort/single switch, or
+    // read-only handoff, only a newly admitted direction edge may rearm it.
     fresh_direction_after_gap: bool,
+    fenced_group_tracks: BTreeSet<u32>,
     focus_hold: TrackFocusHold,
 }
 
@@ -1988,6 +2004,21 @@ impl Drop for Gate {
 }
 
 impl Gate {
+    fn has_displayed(&self) -> bool {
+        self.displayed.is_some() || !self.group_rows.is_empty()
+    }
+
+    fn clear_gain_pointer(&mut self) {
+        self.pointer_owner = false;
+        self.gain_contact = None;
+        self.gain_pointer_pos = None;
+    }
+
+    fn clear_mute_pointer(&mut self) {
+        self.mute_pointer_owner = false;
+        self.mute_contact = None;
+    }
+
     pub(super) fn reset(&mut self) {
         self.reset_single();
         self.clear_group();
@@ -1997,6 +2028,9 @@ impl Gate {
     // A route can leave and return between paints. Keep only navigation
     // and independently validated launch evidence, never the old gesture.
     pub(super) fn retire_route_gestures(&mut self) {
+        if self.has_displayed() || self.focus_hold.0.is_some() || !self.fenced_group_tracks.is_empty() {
+            self.fresh_direction_after_gap = true;
+        }
         self.reset_single();
         self.clear_group_rows();
     }
@@ -2005,23 +2039,29 @@ impl Gate {
     /// live peers whose exact route and layout did not change.
     pub(super) fn retire_track_route(&mut self, numeric_id: u32) {
         if !self.group_rows.is_empty() {
-            if let Some(removed) = self.group_rows.remove(&numeric_id)
-                && self.group_current == removed.current_track()
-            {
-                self.group_current = None;
+            if let Some(removed) = self.group_rows.remove(&numeric_id) {
+                if self.group_current == removed.current_track() {
+                    self.group_current = None;
+                }
+                self.fenced_group_tracks.insert(numeric_id);
             }
-        } else if self.displayed.as_ref().is_some_and(|b| b.numeric_id == numeric_id) {
+        } else if self.displayed.as_ref().is_some_and(|b| b.numeric_id == numeric_id)
+            || self.focus_hold.0.as_ref().is_some_and(|h| h.numeric_id == numeric_id)
+        {
+            self.fresh_direction_after_gap = true;
             self.reset_single();
         }
     }
 
     pub(super) fn retire_steam_launch(&mut self) {
         self.steam_launch_readback.clear();
+        self.fresh_direction_after_gap = false;
         self.reset();
     }
 
     fn clear_group(&mut self) {
         self.clear_group_rows();
+        self.fenced_group_tracks.clear();
         self.multi_launch_readback.clear();
     }
     fn clear_group_rows(&mut self){
@@ -2034,9 +2074,8 @@ impl Gate {
             visit.store(false, Ordering::Release);
         }
         self.displayed = None;
-        self.pointer_owner = false;
-        self.gain_pointer_pos = None;
-        self.mute_pointer_owner = false;
+        self.clear_gain_pointer();
+        self.clear_mute_pointer();
         revoke(&mut self.gain_visible);
         revoke(&mut self.mute_visible);
         self.gain_rect = None;
@@ -2078,9 +2117,8 @@ impl Gate {
             self.group_rows.get_mut(&intent.binding.numeric_id)
         };
         if let Some(gate) = gate && gate.owns_local_receipt(intent) {
-            gate.pointer_owner = false;
-            gate.gain_pointer_pos = None;
-            gate.mute_pointer_owner = false;
+            gate.clear_gain_pointer();
+            gate.clear_mute_pointer();
         }
     }
 
@@ -2100,6 +2138,9 @@ impl Gate {
         usable: bool,
         pending: bool,
     ) -> Option<Intent> {
+        if self.displayed.is_some() {
+            self.fresh_direction_after_gap = true;
+        }
         self.reset_single();
         self.track_births.observe(latest);
         let bindings: Option<Vec<_>> = tracks.iter().map(|stream|
@@ -2107,6 +2148,9 @@ impl Gate {
         let now = Instant::now();
         let ctx = rows.ui.ctx().clone();
         let Some(mut bindings) = bindings else {
+            if !self.group_rows.is_empty() || !self.fenced_group_tracks.is_empty() {
+                self.fresh_direction_after_gap = true;
+            }
             self.steam_launch_readback.clear();
             self.clear_group();
             level(rows, step, "app-volume-unknown", super::icons::SPEAKER_HIGH,
@@ -2134,6 +2178,9 @@ impl Gate {
         if !verified{
             // Drop all writable rows immediately. Keep the single bounded
             // pending multi-launch probe only for this exact current cohort.
+            if !self.group_rows.is_empty() || !self.fenced_group_tracks.is_empty() {
+                self.fresh_direction_after_gap = true;
+            }
             self.clear_group_rows();
             level(rows,step,"app-volume-unknown",super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"),None,0,false);
@@ -2141,11 +2188,15 @@ impl Gate {
             return None;
         }
         let active_ids: BTreeSet<_> = bindings.iter().map(|binding| binding.numeric_id).collect();
+        for (&id, gate) in &self.group_rows {
+            if !active_ids.contains(&id) && gate.fresh_direction_after_gap {
+                self.fenced_group_tracks.insert(id);
+            }
+        }
         self.group_rows.retain(|id, _| active_ids.contains(id));
         let mut intent = None;
         let fresh_direction = fresh_gain_direction(&ctx, step);
-        let allow_direction = !matches!(&kind, BindingKind::Steam(_))
-            || !self.fresh_direction_after_gap || fresh_direction;
+        let allow_direction = !self.fresh_direction_after_gap || fresh_direction;
         let total = bindings.len();
         for (index, (stream, binding)) in tracks.into_iter().zip(bindings).enumerate() {
             let name = numbered_track_label(
@@ -2153,6 +2204,9 @@ impl Gate {
             );
             let gate = self.group_rows.entry(binding.numeric_id).or_default();
             gate.group_member = true;
+            if self.fenced_group_tracks.remove(&binding.numeric_id) {
+                gate.fresh_direction_after_gap = true;
+            }
             let next = gate.draw_stream(rows, step, stream, latest.backend, &name, Some(binding),
                 usable, "app-volume-readonly:cohort", pending || intent.is_some(), false,
                 allow_direction);
@@ -2166,7 +2220,7 @@ impl Gate {
         self.group_current = intent.as_ref().map(Intent::track_id).or_else(||
             self.group_current.filter(|id| self.group_rows.values()
                 .any(|gate| gate.current_track() == Some(*id))));
-        if intent.is_some() && fresh_direction && matches!(&kind, BindingKind::Steam(_)) {
+        if intent.as_ref().is_some_and(|i| matches!(i.change, TrackChange::Volume(_))) && fresh_direction {
             self.fresh_direction_after_gap = false;
         }
         intent
@@ -2195,6 +2249,7 @@ impl Gate {
     ) {
         // Pending writes and held gestures from every member retire
         // immediately, including the track that still has a known gain.
+        self.fresh_direction_after_gap = true;
         self.reset_single();
         self.clear_group();
         let now = Instant::now();
@@ -2268,7 +2323,7 @@ impl Gate {
             .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
         let directed = match gesture {
             Gesture::Pad { previous, current } => {
-                self.pointer_owner = false;
+                self.clear_gain_pointer();
                 let id = shown.row_id();
                 consecutive && previous == Some(id) && current == Some(id)
             }
@@ -2280,10 +2335,12 @@ impl Gate {
             } => {
                 if pressed {
                     self.pointer_owner = consecutive && captured;
+                } else if !captured {
+                    self.pointer_owner = false;
                 }
                 let owns = self.pointer_owner && (down || released);
-                if released || !down {
-                    self.pointer_owner = false;
+                if !self.pointer_owner || released || !down {
+                    self.clear_gain_pointer();
                 }
                 owns
             }
@@ -2324,7 +2381,9 @@ impl Gate {
         latest:Option<Publication<'_>>,now:Instant){
         hold.prepare(rows.focus.current,now);
         self.remember_focus(&mut hold,rows.focus.current,now);
-        hold.show_missing(rows,latest,now,super::t!("Unavailable"));
+        if hold.show_missing(rows,latest,now,super::t!("Unavailable")) {
+            self.fresh_direction_after_gap = true;
+        }
         self.focus_hold=hold;
     }
 
@@ -2358,6 +2417,9 @@ impl Gate {
         let grouped=latest.is_some_and(|p|steam_cohort(game,p).is_some()
             ||steam_multi_candidates(game,p).is_some()||steam_partial_readback(game,p).is_some());
         if !grouped && latest.and_then(|p| display(scope, p)).is_none() {
+            if self.has_displayed() || self.focus_hold.0.is_some() || !self.fenced_group_tracks.is_empty() {
+                self.fresh_direction_after_gap = true;
+            }
             self.steam_launch_readback.clear();
             if let Some(latest) = latest {
                 self.track_births.observe(latest);
@@ -2409,10 +2471,16 @@ impl Gate {
                     BindingKind::Shortcut(authority.clone()),None,usable,pending);
             }
         }
+        if !self.group_rows.is_empty() || !self.fenced_group_tracks.is_empty() {
+            self.fresh_direction_after_gap = true;
+        }
         self.clear_group();
         let selected = authority.zip(latest)
             .and_then(|(authority, latest)| select_shortcut(authority, latest).map(|binding| (binding, latest)));
         let Some((binding, latest)) = selected else {
+            if self.displayed.is_some() || self.focus_hold.0.is_some() {
+                self.fresh_direction_after_gap = true;
+            }
             self.reset();
             level(rows, step, "shortcut-volume-unknown", super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"), None, 0, false);
@@ -2427,14 +2495,24 @@ impl Gate {
         // Only a receipt for this exact row may be described as applying by
         // the host. An unrelated pending operation merely blocks input.
         if !self.track_births.permits(&binding) {
+            if self.displayed.is_some() || self.focus_hold.0.is_some() {
+                self.fresh_direction_after_gap = true;
+            }
             self.reset();
             level(rows,step,"shortcut-volume-unknown",super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"),None,0,false);
             rows.note(super::t!("Unavailable"));
             return None;
         }
-        self.draw_stream(rows,step,stream,latest.backend,&name,Some(binding),
-            usable,"app-volume-readonly:shortcut",pending,false,true)
+        let ctx = rows.ui.ctx().clone();
+        let fresh_direction = fresh_gain_direction(&ctx, step);
+        let intent = self.draw_stream(rows,step,stream,latest.backend,&name,Some(binding),
+            usable,"app-volume-readonly:shortcut",pending,false,
+            !self.fresh_direction_after_gap || fresh_direction);
+        if intent.as_ref().is_some_and(|i| matches!(i.change, TrackChange::Volume(_))) && fresh_direction {
+            self.fresh_direction_after_gap = false;
+        }
+        intent
     }
 
     /// Reuse exactly the existing `level` widget (not a second focus/slider
@@ -2449,6 +2527,9 @@ impl Gate {
         pending: bool,
     ) -> Option<Intent> {
         let Some(latest) = latest else {
+            if self.has_displayed() || self.focus_hold.0.is_some() || !self.fenced_group_tracks.is_empty() {
+                self.fresh_direction_after_gap = true;
+            }
             self.steam_launch_readback.clear();
             self.reset();
             return None;
@@ -2468,8 +2549,14 @@ impl Gate {
                 return None;
             }
         }
+        if !self.group_rows.is_empty() || !self.fenced_group_tracks.is_empty() {
+            self.fresh_direction_after_gap = true;
+        }
         self.clear_group();
         let Some(stream) = display(playing, latest) else {
+            if self.displayed.is_some() || self.focus_hold.0.is_some() {
+                self.fresh_direction_after_gap = true;
+            }
             self.steam_launch_readback.clear();
             self.reset();
             return None;
@@ -2485,6 +2572,9 @@ impl Gate {
         // read-only percentage or stale name. General mixer rows remain
         // independently readable through their own explicit inventory.
         let Some(presentation)=presentation else {
+            if self.displayed.is_some() || self.focus_hold.0.is_some() {
+                self.fresh_direction_after_gap = true;
+            }
             self.reset();
             level(rows,step,"app-volume-unknown",super::icons::SPEAKER_HIGH,
                 super::t!("Per-app volume"),None,0,false);
@@ -2504,7 +2594,7 @@ impl Gate {
         let intent = self.draw_stream(rows,step,stream,latest.backend,&name,Some(presentation),
             usable,"app-volume-readonly:game",pending,false,
             !self.fresh_direction_after_gap || fresh_direction);
-        if intent.is_some() && fresh_direction {
+        if intent.as_ref().is_some_and(|i| matches!(i.change, TrackChange::Volume(_))) && fresh_direction {
             self.fresh_direction_after_gap = false;
         }
         intent
@@ -2527,6 +2617,13 @@ impl Gate {
     ) -> Option<Intent> {
         let ctx = rows.ui.ctx().clone();
         let frame = ctx.cumulative_frame_nr();
+        if let (Some(old), Some(new)) = (self.displayed.as_ref(), presentation.as_ref())
+            && route_changed(old, new)
+        {
+            self.fresh_direction_after_gap = true;
+        }
+        let fresh_direction = fresh_gain_direction(&ctx, step);
+        let direction_allowed = allow_direction && (!self.fresh_direction_after_gap || fresh_direction);
         // A transient action budget is not loss of the exact observed row.
         // Keep its focus registration and readout separate from the live
         // execution binding: no gesture or receipt may survive this gate.
@@ -2540,12 +2637,15 @@ impl Gate {
         // mute bit of the very stream admitted for this frame's gain row;
         // a transient action budget must not hide a certified mute readback.
         let dedicated_muted = !show_mute && dedicated_mute_confirmed(stream, backend, presentation.as_ref());
-        let (pressed, down, released, pointer) = ctx.input(|i| {
+        let (window_focused, pressed, down, released, pointer, press_origin) = ctx.input(|i| {
             (
+                i.raw.focused && i.viewport().focused != Some(false)
+                    && i.viewport().minimized != Some(true),
                 i.pointer.button_pressed(egui::PointerButton::Primary),
                 i.pointer.primary_down(),
                 i.pointer.button_released(egui::PointerButton::Primary),
                 i.pointer.interact_pos(),
+                i.pointer.press_origin(),
             )
         });
         // Pointer ownership and controller direction must not be combined.
@@ -2649,27 +2749,83 @@ impl Gate {
         let (gain_continuous, mute_continuous) =
             self.control_observation.continues(observation, consecutive && same_surface);
         if !gain_continuous {
-            self.pointer_owner = false;
+            self.clear_gain_pointer();
         }
         if !mute_continuous {
-            self.mute_pointer_owner = false;
+            self.clear_mute_pointer();
         }
         if !gain_same {
-            self.pointer_owner = false;
+            self.clear_gain_pointer();
             // A logical track can keep focus, but no previously painted
             // control geometry (including full-mixer reflow) owns a write.
             revoke(&mut self.gain_visible);
         }
         if !mute_same {
-            self.mute_pointer_owner = false;
+            self.clear_mute_pointer();
             revoke(&mut self.mute_visible);
         }
         let in_gain = pointer.zip(gain_rect).is_some_and(|(pos, rect)| rect.contains(pos));
         let in_mute = pointer.zip(mute_rect).is_some_and(|(pos, rect)| rect.contains(pos));
-        let had_mute_pointer = self.mute_pointer_owner;
-        let gesture = if pressed || down || released {
-            let captured = gain_continuous && gain_same && in_gain
-                && gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+        let prior_gain_contact = self.pointer_owner.then_some(self.gain_contact).flatten();
+        let prior_mute_contact = self.mute_pointer_owner.then_some(self.mute_contact).flatten();
+        let prev_gain_pos = self.gain_pointer_pos;
+        let (gain_contact, gain_moved, mute_contact, mute_released_ok) = if !window_focused {
+            (None, false, None, false)
+        } else {
+            ctx.input(|i| {
+                let events = &i.events;
+                let gain_contact = gain_rect.and_then(|rect| {
+                    let contains = |pos| rect.contains(pos);
+                    if pressed {
+                        if prior_gain_contact.is_some() || !press_origin.is_none_or(contains) {
+                            return None;
+                        }
+                        track_drag_contact(events, None, true, released, contains)
+                    } else if down {
+                        let prior = prior_gain_contact?;
+                        track_drag_contact(events, Some(prior), false, false, contains)
+                    } else {
+                        None
+                    }
+                });
+                let gain_moved = if pressed {
+                    gain_contact.is_some()
+                } else {
+                    gain_contact.zip(prev_gain_pos).zip(pointer).is_some_and(
+                        |((contact, previous), now)| new_track_motion(events, contact, previous, now),
+                    )
+                };
+                let mute_contact = mute_rect.and_then(|rect| {
+                    let contains = |pos| rect.contains(pos);
+                    if pressed {
+                        if prior_mute_contact.is_some() || !press_origin.is_none_or(contains) {
+                            return None;
+                        }
+                        track_drag_contact(events, None, true, released, contains)
+                    } else if down {
+                        let prior = prior_mute_contact?;
+                        track_drag_contact(events, Some(prior), false, false, contains)
+                    } else if released {
+                        prior_mute_contact
+                    } else {
+                        None
+                    }
+                });
+                let mute_released_ok = released
+                    && mute_rect.zip(mute_contact).is_some_and(|(rect, contact)| {
+                        mute_release_matches(events, contact, rect, pressed)
+                    });
+                (gain_contact, gain_moved, mute_contact, mute_released_ok)
+            })
+        };
+        let pointer_frame = pressed || down || released;
+        let gesture = if pointer_frame {
+            let captured = gain_continuous && gain_same && in_gain && gain_contact.is_some()
+                && if pressed {
+                    gain_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked())
+                } else {
+                    prior_gain_contact == gain_contact && gain_response.is_some()
+                };
             Gesture::Pointer {
                 pressed,
                 down,
@@ -2683,25 +2839,30 @@ impl Gate {
             }
         };
         let leased = binding.as_ref().filter(|_| gain_visible || mute_visible);
-        let pointer_frame = pressed || down || released;
-        // A held slider still paints an absolute proposal every frame. A
-        // changed backend readback is not fresh physical input; only the
-        // original press or a new position may write. Observe positions even
-        // when busy so the end of a request cannot replay a deferred move.
-        let pointer_changed = pressed || pointer.zip(self.gain_pointer_pos)
-            .is_some_and(|(now, previous)| now != previous);
         // A stable logical track can keep focus through a list reorder, but
         // a moved row, new scale or viewport must paint before it accepts a fresh step.
+        // A held slider still paints an absolute proposal every frame; require
+        // a real motion event for the bound contact so readback cannot replay.
         let mut volume = self.reduce(frame, leased, gesture, pending,
             proposed.filter(|_| gain_continuous && gain_same
-                && (if pointer_frame { in_gain && pointer_changed } else { allow_direction })));
-        self.gain_pointer_pos = if self.pointer_owner && gain_visible { pointer } else { None };
+                && (if pointer_frame { in_gain && gain_moved } else { direction_allowed })));
+        if volume.is_some() && !pointer_frame && fresh_direction {
+            self.fresh_direction_after_gap = false;
+        }
+        if self.pointer_owner && gain_visible && let Some(contact) = gain_contact {
+            self.gain_contact = Some(contact);
+            if pressed || gain_moved {
+                self.gain_pointer_pos = pointer;
+            }
+        } else {
+            self.clear_gain_pointer();
+        }
         self.surface = Some(surface);
         self.gain_rect = gain_rect;
         self.mute_rect = mute_rect;
         self.control_observation = observation;
         if !gain_visible {
-            self.pointer_owner = false;
+            self.clear_gain_pointer();
             revoke(&mut self.gain_visible);
         } else if let Some(intent) = volume.as_mut() {
             // The nudge target came from this painted percentage. Reusing it
@@ -2718,17 +2879,21 @@ impl Gate {
         if !mute_visible {
             revoke(&mut self.mute_visible);
         }
-        if pressed {
-            self.mute_pointer_owner = mute_continuous && mute_same && in_mute
-                && mute_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
-        }
-        let pointer_mute = mute_same && in_mute && released
-            && (had_mute_pointer || self.mute_pointer_owner)
+        let mute_began = pressed && mute_continuous && mute_same && in_mute && mute_contact.is_some()
+            && mute_response.as_ref().is_some_and(|r| r.is_pointer_button_down_on() || r.clicked());
+        let mute_continued = !pressed && down && mute_continuous && mute_same && in_mute
+            && prior_mute_contact.is_some() && mute_contact == prior_mute_contact
+            && mute_response.is_some();
+        let pointer_mute = mute_continuous && mute_same && released && mute_released_ok
+            && (if pressed { mute_began } else { prior_mute_contact.is_some() })
             && mute_response.is_some_and(|r| r.clicked());
-        let pad_mute = same_surface && !pressed && !down && !released
+        let pad_mute = same_surface && !pointer_frame
             && step.item == Some(mute_id) && rows.focus.current == Some(mute_id);
-        if !mute_visible || released || !down {
-            self.mute_pointer_owner = false;
+        if mute_visible && down && !released && (mute_began || mute_continued) {
+            self.mute_pointer_owner = true;
+            self.mute_contact = mute_contact;
+        } else {
+            self.clear_mute_pointer();
         }
         if mute_continuous && mute_same && !pending && mute_activated && (pointer_mute || pad_mute)
             && let (Some(binding), Some(visit), Some(was)) = (leased, self.visit.as_ref(), mute)
@@ -2743,6 +2908,140 @@ impl Gate {
             });
         }
         volume
+    }
+}
+
+fn track_drag_contact(
+    events: &[egui::Event],
+    prior: Option<TrackContact>,
+    pressed: bool,
+    allow_trailing_pointer_gone: bool,
+    contains: impl Fn(egui::Pos2) -> bool,
+) -> Option<TrackContact> {
+    use egui::{Event, TouchPhase};
+    let mut touched = false;
+    let mut contact = None;
+    let mut ended = false;
+    let mut started = false;
+    let mut mouse_start = None;
+    for e in events {
+        match *e {
+            Event::WindowFocused(false) => return None,
+            Event::PointerGone if !(allow_trailing_pointer_gone && ended) => return None,
+            Event::PointerGone => {}
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                touched = true;
+                let actual = TrackContact::Touch(device_id, id);
+                if contact.is_some_and(|value| value != actual) || ended {
+                    return None;
+                }
+                contact = Some(actual);
+                match phase {
+                    TouchPhase::Start if !started && pressed && prior.is_none() && contains(pos) => {
+                        started = true;
+                    }
+                    TouchPhase::Move if (prior == Some(actual) || started) && contains(pos) => {}
+                    TouchPhase::End if (prior == Some(actual) || started) && contains(pos) => {
+                        ended = true;
+                    }
+                    _ => return None,
+                }
+            }
+            Event::PointerMoved(pos) => {
+                if (prior.is_some() || started || mouse_start.is_some()) && !contains(pos) {
+                    return None;
+                }
+            }
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                if prior.is_some() || !contains(pos) || mouse_start.replace(pos).is_some() {
+                    return None;
+                }
+            }
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                if (prior.is_some() || started || mouse_start.is_some()) && !contains(pos) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if touched {
+        return contact.filter(|actual| started || prior == Some(*actual));
+    }
+    if pressed {
+        mouse_start.filter(|pos| contains(*pos)).map(|_| TrackContact::Mouse)
+    } else {
+        prior
+    }
+}
+
+fn new_track_motion(
+    events: &[egui::Event],
+    contact: TrackContact,
+    previous: egui::Pos2,
+    now: egui::Pos2,
+) -> bool {
+    previous != now && events.iter().any(|event| match (contact, event) {
+        (TrackContact::Mouse, egui::Event::PointerMoved(pos)) => *pos == now,
+        (TrackContact::Touch(device, touch), egui::Event::Touch {
+            device_id, id, phase: egui::TouchPhase::Move, pos, ..
+        }) => *device_id == device && *id == touch && *pos == now,
+        _ => false,
+    })
+}
+
+fn mute_release_matches(
+    events: &[egui::Event],
+    contact: TrackContact,
+    rect: egui::Rect,
+    allow_start: bool,
+) -> bool {
+    use egui::{Event, TouchPhase};
+    let mut primary_release = 0_u32;
+    let mut touch_end = 0_u32;
+    let mut active = !allow_start;
+    for event in events {
+        match *event {
+            Event::WindowFocused(false) => return false,
+            Event::PointerGone => {
+                if matches!(contact, TrackContact::Mouse) || primary_release == 0 || touch_end == 0 {
+                    return false;
+                }
+            }
+            Event::PointerMoved(pos) => {
+                if active && !rect.contains(pos) {
+                    return false;
+                }
+            }
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
+                if !rect.contains(pos) {
+                    return false;
+                }
+                primary_release += 1;
+            }
+            Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => {
+                if !allow_start || !rect.contains(pos) {
+                    return false;
+                }
+                active = true;
+            }
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                if contact != TrackContact::Touch(device_id, id) || !rect.contains(pos) {
+                    return false;
+                }
+                match phase {
+                    TouchPhase::Start if allow_start => active = true,
+                    TouchPhase::Move if active => {}
+                    TouchPhase::End if active => touch_end += 1,
+                    _ => return false,
+                }
+            }
+            _ => {}
+        }
+    }
+    primary_release == 1 && match contact {
+        TrackContact::Mouse => touch_end == 0,
+        TrackContact::Touch(..) => touch_end == 1,
     }
 }
 
@@ -3222,6 +3521,8 @@ pub(super) struct Mixer {
     focus_hold: TrackFocusHold,
     probe_targets: Vec<MixerProbeTarget>,
     readonly_focus: Option<(Id, MixerProbeTarget, AudioScope)>,
+    fresh_direction_all: bool,
+    fresh_direction_tracks: BTreeSet<u32>,
 }
 
 fn active_tracks(latest: Publication<'_>) -> Vec<&AppAudioStream> {
@@ -3273,6 +3574,9 @@ fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow
 
 impl Mixer {
     pub(super) fn retire_route_gestures(&mut self) {
+        if !self.rows.is_empty() || self.focus_hold.0.is_some() || !self.fresh_direction_tracks.is_empty() {
+            self.fresh_direction_all = true;
+        }
         self.rows.clear();
         self.probe_targets.clear();
         self.readonly_focus = None;
@@ -3281,9 +3585,14 @@ impl Mixer {
     /// Retire only the affected numeric track ID without discarding unrelated
     /// live peers whose exact route and layout stayed intact.
     pub(super) fn retire_track_route(&mut self, numeric_id: u32) {
-        self.rows.remove(&numeric_id);
+        let had_row = self.rows.remove(&numeric_id).is_some();
+        let had_hold = self.focus_hold.0.as_ref().is_some_and(|h| h.numeric_id == numeric_id);
+        let had_ro = self.readonly_focus.as_ref().is_some_and(|(_, target, _)| target.index == numeric_id);
+        if had_row || had_hold || had_ro {
+            self.fresh_direction_tracks.insert(numeric_id);
+        }
         self.probe_targets.retain(|target| target.index != numeric_id);
-        if self.readonly_focus.as_ref().is_some_and(|(_, target, _)| target.index == numeric_id) {
+        if had_ro {
             self.readonly_focus = None;
         }
     }
@@ -3293,6 +3602,8 @@ impl Mixer {
         self.focus_hold = Default::default();
         self.probe_targets.clear();
         self.readonly_focus = None;
+        self.fresh_direction_all = false;
+        self.fresh_direction_tracks.clear();
     }
 
     pub(super) fn probe_targets(&self) -> &[MixerProbeTarget] {
@@ -3326,6 +3637,9 @@ impl Mixer {
             // Temporary sample loss drops every existing writable Gate/lease.
             // HostControls::sync_audio_scope/reset already clears the hold on
             // account, game visit, drawer exit or actual loss of UI ownership.
+            if !self.rows.is_empty() || self.focus_hold.0.is_some() {
+                self.fresh_direction_all = true;
+            }
             self.rows.clear();
             if !self.focus_hold.show_missing(rows, None, now, super::t!("Cannot read audio output.")) {
                 rows.note(super::t!("Cannot read audio output."));
@@ -3341,7 +3655,11 @@ impl Mixer {
                 StreamBackend::WirePlumberNode => super::t!("Cannot read audio output."),
                 StreamBackend::PulseSinkInput => super::t!("Unavailable"),
             };
-            if !self.focus_hold.show_missing(rows, Some(latest), now, empty_note) {
+            if self.focus_hold.show_missing(rows, Some(latest), now, empty_note) {
+                if let Some(hold) = self.focus_hold.0.as_ref() {
+                    self.fresh_direction_tracks.insert(hold.numeric_id);
+                }
+            } else {
                 rows.note(empty_note);
             }
             return None;
@@ -3353,11 +3671,18 @@ impl Mixer {
         let unique_id = |stream: &AppAudioStream| numeric_id(&stream.stream_id)
             .filter(|id| counts.get(id) == Some(&1) && stream.stream_id == id.to_string());
         let active_ids: BTreeSet<_> = tracks.iter().filter_map(|stream| unique_id(stream)).collect();
+        for (&id, gate) in &self.rows {
+            if !active_ids.contains(&id) && gate.fresh_direction_after_gap {
+                self.fresh_direction_tracks.insert(id);
+            }
+        }
         self.rows.retain(|id, _| active_ids.contains(id));
         let labels = mixer_track_labels(&tracks);
         let ctx = rows.ui.ctx().clone();
         let viewport = rows.clip.intersect(rows.ui.clip_rect());
         let gain_height = if super::is_steam_skin(&ctx) { 64.0 } else { 80.0 };
+        let fresh_direction = fresh_gain_direction(&ctx, step);
+        let allow_direction = !self.fresh_direction_all || fresh_direction;
         let mut focused_probe = None;
         let mut visible_probes = Vec::new();
         let mut intent = None;
@@ -3367,7 +3692,8 @@ impl Mixer {
             // When a previously focused late read-only Pulse row gains its
             // independent birth proof for the exact same stream identity, carry
             // logical focus to the newly actionable row without consuming any
-            // old gesture (Gate::draw_stream sees consecutive == false).
+            // old gesture or allowing held repeats to write on T+1.
+            let mut handoff_from_readonly = false;
             if let (Some(binding), Some((ro_id, target, prev_owner))) = (presentation.as_ref(), prev_ro_focus)
                 && rows.focus.current == Some(ro_id)
                 && latest.owner == Some(prev_owner)
@@ -3377,6 +3703,7 @@ impl Mixer {
                 && binding.receipt.process_pid == Some(target.pid)
             {
                 rows.focus.current = Some(binding.row_id());
+                handoff_from_readonly = true;
             }
             let probe_candidate = (presentation.is_none()
                 && latest.backend == StreamBackend::ObservedPulseSinkInput
@@ -3429,10 +3756,16 @@ impl Mixer {
             let readonly_key = format!("app-volume-readonly:{index}");
             // An invalid or duplicate ID must never inherit any persistent
             // row state. Still show the observed inventory without its input.
+            let track_id = unique_id(stream);
             let mut temporary = Gate::default();
-            let gate = unique_id(stream)
+            let gate = track_id
                 .map(|id| self.rows.entry(id).or_default())
                 .unwrap_or(&mut temporary);
+            if let Some(id) = track_id
+                && (self.fresh_direction_tracks.remove(&id) || handoff_from_readonly)
+            {
+                gate.fresh_direction_after_gap = true;
+            }
             // Retain only the selected focus metadata if this exact control
             // really registers in the current pass, even with a busy action
             // budget. Avoid cloning the full candidate for every other row.
@@ -3442,8 +3775,12 @@ impl Mixer {
             }
             let next = gate.draw_stream(
                 rows, step, stream, latest.backend, &name,
-                presentation, usable, &readonly_key, pending || intent.is_some(), true, true,
+                presentation, usable, &readonly_key, pending || intent.is_some(), true,
+                allow_direction,
             );
+            if next.as_ref().is_some_and(|i| matches!(i.change, TrackChange::Volume(_))) && fresh_direction {
+                self.fresh_direction_all = false;
+            }
             if offered_focus.0.as_ref().is_some_and(|h|
                 rows.focus.current == Some(h.id) && rows.focus.exists(h.id)) {
                 self.focus_hold = offered_focus;
@@ -3464,7 +3801,11 @@ impl Mixer {
                 self.probe_targets.push(candidate);
             }
         }
-        self.focus_hold.show_missing(rows, Some(latest), now, super::t!("Unavailable"));
+        if self.focus_hold.show_missing(rows, Some(latest), now, super::t!("Unavailable"))
+            && let Some(hold) = self.focus_hold.0.as_ref()
+        {
+            self.fresh_direction_tracks.insert(hold.numeric_id);
+        }
         intent
     }
 }
@@ -5040,7 +5381,16 @@ use crate::test_textures::FrameTextures;
         assert_ne!(new_id, id);
         focus.current = Some(new_id);
         assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 0, vec![]).is_none());
-        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 1, vec![]).unwrap();
+        assert!(draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 1, vec![]).is_none(),
+            "held repeat after route retirement must not write without a fresh direction edge");
+        let fresh_right = vec![Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }];
+        let fresh = draw(&ctx, &mut textures, &mut focus, &mut gate, Some(42), current, 1, fresh_right).unwrap();
         assert_eq!(fresh.authorize(current), Some(("42", TrackChange::Volume(68))));
         assert!(fresh.authorize(initial).is_none());
         let renamed = named_hotplug_tracks(&format!("{sibling}{new_row}"), "bluez.fixture.renamed");
@@ -7933,11 +8283,14 @@ use crate::test_textures::FrameTextures;
                     tall_focus.current = Some(ro_probe_id);
                     let mut tall_mixer = Mixer::default();
                     let tall = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 5000.0));
-                    let mut draw_tall = |tall_mixer: &mut Mixer, tall_focus: &mut Focus, latest: Publication<'_>, press: bool, delta: i32| {
+                    let mut draw_tall = |tall_mixer: &mut Mixer, tall_focus: &mut Focus, latest: Publication<'_>, press: bool, delta: i32, fresh: bool| {
                         let mut intent = None;
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(tall), ..Default::default() },
                             |ui| {
+                                if fresh {
+                                    stamp_gain_direction(ui.ctx(), delta.signum());
+                                }
                                 let prev = tall_focus.current;
                                 tall_focus.begin_drawer(ui, None, press, |_| false, false);
                                 let mut rows = DrawerRows {
@@ -7953,14 +8306,19 @@ use crate::test_textures::FrameTextures;
                         });
                         intent
                     };
-                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_initial, false, 0).is_none());
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_initial, false, 0, false).is_none());
                     assert_eq!(tall_mixer.probe_targets().first().copied(), Some(expected_target));
                     // Transition read-only -> actionable with held delta=1: must NOT write!
-                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1).is_none(),
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1, false).is_none(),
                         "first frame becoming actionable must not consume an old gesture");
                     assert_eq!(tall_focus.current, Some(browser_id));
+                    // Continued held repeat and neutral frames must NOT clear the fence.
+                    for repeat_delta in [1, 0, 1] {
+                        assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, repeat_delta, false).is_none(),
+                            "held repeat after read-only probe handoff must not write without fresh edge");
+                    }
                     // Next settled frame with fresh delta=1: succeeds!
-                    let fresh = draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1).expect("fresh step on newly proved late row");
+                    let fresh = draw_tall(&mut tall_mixer, &mut tall_focus, pub_refreshed, false, 1, true).expect("fresh step on newly proved late row");
                     assert_eq!(fresh.authorize(pub_refreshed), Some(("150", TrackChange::Volume(69))));
 
                     // Reused PID (same daemon_cookie + serial 1500, different birth 9999) has zero write.
@@ -7973,9 +8331,616 @@ use crate::test_textures::FrameTextures;
                         backend: StreamBackend::ObservedPulseSinkInput,
                         streams: &recycled,
                     };
-                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 0).is_none());
-                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 1).is_none(),
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 0, false).is_none());
+                    assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_recycled, false, 1, true).is_none(),
                         "recycled PID on same Pulse node serial must never grant write authority");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m30w_dedicated_gate_fences_sink_reconnect_and_cohort_single_switches() {
+        let _witness = SyntheticLaunch::new(w52_observed_launch());
+        let raw_a = w37_secure_game_track(41, 74, 19, 38);
+        let raw_a_moved = raw_a.replace("Sink: 9\n", "Sink: 11\n");
+        let raw_b_moved = w37_secure_game_track(42, 75, 19, 21).replace("Sink: 9\n", "Sink: 11\n");
+
+        let single_orig = hotplug_tracks(&raw_a);
+        let single_moved = hotplug_tracks(&raw_a_moved);
+        let cohort_moved = hotplug_tracks(&format!("{raw_a_moved}{raw_b_moved}"));
+
+        let pub_orig = w37_live_game(&single_orig);
+        let pub_moved = w37_live_game(&single_moved);
+        let pub_ab_moved = w37_live_game(&cohort_moved);
+
+        let id_orig = select(Some(42), pub_orig).unwrap().row_id();
+        let id_moved = select(Some(42), pub_moved).unwrap().row_id();
+        let id_cohort_41 = select_bound(BindingKind::Steam(42), pub_ab_moved, &cohort_moved[0]).unwrap().row_id();
+        assert_eq!(id_orig, id_moved, "sink move keeps route-independent logical row_id");
+        assert_eq!(id_orig, id_cohort_41, "cohort and single share logical row_id for track 41");
+        let fallback_id = Id::new("w53-m30w-fallback-other");
+
+        let key_edge = |repeat: bool| vec![Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: Modifiers::NONE,
+        }];
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+                    let mut focus = Focus::default();
+                    focus.current = Some(id_orig);
+                    let mut gate = Gate::default();
+
+                    let mut step_game = |gate: &mut Gate, focus: &mut Focus, latest: Option<Publication<'_>>, delta: i32, fresh: bool, events: Vec<Event>| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut registered = false;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_game(&mut rows, Step { item: prev, delta }, 42, latest, true, false);
+                            registered = rows.focus.exists(id_orig);
+                            rows.focus.end(&[fallback_id], fallback_id);
+                        });
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            w53_frame_texts(output, screen)
+                        });
+                        (intent, texts, registered)
+                    };
+
+                    // 0. Normal first focus without prior gap does not require a fresh stamp.
+                    assert!(step_game(&mut gate, &mut focus, Some(pub_orig), 0, false, vec![]).0.is_none());
+                    let initial = step_game(&mut gate, &mut focus, Some(pub_orig), 1, false, vec![]).0
+                        .expect("normal first-focus step succeeds");
+                    assert_eq!(initial.authorize(pub_orig), Some(("41", TrackChange::Volume(43))));
+
+                    // 1. Single stream switches sink (9 -> 11) with identical row_id:
+                    //    held repeats and neutral delta=0 must NOT write until a fresh edge arrives.
+                    for delta in [1, 1, 0, 1, -1, 0, 1] {
+                        let (intent, _, registered) = step_game(&mut gate, &mut focus, Some(pub_moved), delta, false, vec![]);
+                        assert!(intent.is_none() && registered, "sink move must fence held repeat delta={delta} ({lang:?}, {scale})");
+                        assert_eq!(focus.current, Some(id_moved));
+                    }
+                    assert!(step_game(&mut gate, &mut focus, Some(pub_moved), 1, false, key_edge(true)).0.is_none(),
+                        "keyboard auto-repeat is not a fresh direction edge");
+                    let moved_ok = step_game(&mut gate, &mut focus, Some(pub_moved), 1, true, vec![]).0
+                        .expect("fresh stamped edge after sink switch succeeds");
+                    assert_eq!(moved_ok.authorize(pub_moved), Some(("41", TrackChange::Volume(43))));
+                    assert!(moved_ok.authorize(pub_orig).is_none());
+
+                    // 2. Link::Reconnecting (`Some -> None -> Some`) with TrackFocusHold preserving focus:
+                    //    held repeats on reconnect must NOT write; repeat=false key edge releases fence.
+                    let (reconnecting, rec_texts, held_registered) = step_game(&mut gate, &mut focus, None, 1, false, vec![]);
+                    assert!(reconnecting.is_none() && held_registered);
+                    assert_eq!(focus.current, Some(id_moved), "TrackFocusHold preserves logical slider focus");
+                    assert!(rec_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
+                    for delta in [1, 1, 0, 1, 0, 1] {
+                        assert!(step_game(&mut gate, &mut focus, Some(pub_moved), delta, false, vec![]).0.is_none(),
+                            "reconnect recovery must fence held repeat delta={delta} ({lang:?}, {scale})");
+                    }
+                    assert!(step_game(&mut gate, &mut focus, Some(pub_moved), 1, false, key_edge(true)).0.is_none(),
+                        "repeat=true key event cannot clear reconnect fence");
+                    let reconnected_ok = step_game(&mut gate, &mut focus, Some(pub_moved), 1, false, key_edge(false)).0
+                        .expect("fresh repeat=false key edge clears reconnect fence");
+                    assert_eq!(reconnected_ok.authorize(pub_moved), Some(("41", TrackChange::Volume(43))));
+
+                    // 3. Single -> Cohort `[41] -> [41, 42]` on same sink fences held repeats until fresh edge.
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_game(&mut gate, &mut focus, Some(pub_ab_moved), delta, false, vec![]).0.is_none(),
+                            "single->cohort switch must fence held repeat delta={delta} ({lang:?}, {scale})");
+                    }
+                    let cohort_ok = step_game(&mut gate, &mut focus, Some(pub_ab_moved), 1, true, vec![]).0
+                        .expect("fresh edge on cohort succeeds");
+                    assert_eq!(cohort_ok.authorize(pub_ab_moved), Some(("41", TrackChange::Volume(43))));
+
+                    // 4. Cohort -> Single `[41, 42] -> [41]` on same sink fences held repeats until fresh edge.
+                    for delta in [1, 1, 0, 1, 0, 1] {
+                        assert!(step_game(&mut gate, &mut focus, Some(pub_moved), delta, false, vec![]).0.is_none(),
+                            "cohort->single switch must fence held repeat delta={delta} ({lang:?}, {scale})");
+                    }
+                    let single_ok = step_game(&mut gate, &mut focus, Some(pub_moved), 1, true, vec![]).0
+                        .expect("fresh edge after cohort->single switch succeeds");
+                    assert_eq!(single_ok.authorize(pub_moved), Some(("41", TrackChange::Volume(43))));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m30w_shortcut_and_mixer_fences_retire_gap_and_late_probe_handoff() {
+        let live = Arc::new(AtomicBool::new(true));
+        let lease = w33_lease(7, &live);
+        let raw_41 = w33_track(41, Some(74), 19, Some(19), 38);
+        let raw_41_moved = raw_41.replace("Sink: 9\n", "Sink: 11\n");
+        let raw_42_same = w33_track(42, Some(75), 19, Some(19), 21);
+        let raw_42_peer = w33_track(42, Some(75), 20, Some(20), 21);
+
+        let sc_single = hotplug_tracks(&raw_41);
+        let sc_moved = hotplug_tracks(&raw_41_moved);
+        let sc_cohort = hotplug_tracks(&format!("{raw_41}{raw_42_same}"));
+        let mix_ab = hotplug_tracks(&format!("{raw_41}{raw_42_peer}"));
+        let mix_ab_moved = hotplug_tracks(&format!("{raw_41_moved}{raw_42_peer}"));
+
+        let pub_sc_single = w33_publication(&sc_single);
+        let pub_sc_moved = w33_publication(&sc_moved);
+        let pub_sc_cohort = w33_publication(&sc_cohort);
+        let pub_mix_ab = w33_publication(&mix_ab);
+        let pub_mix_moved = w33_publication(&mix_ab_moved);
+
+        let sc_id_41 = select_shortcut(&lease, pub_sc_single).unwrap().row_id();
+        let sc_id_42 = select_bound(BindingKind::Shortcut(lease.clone()), pub_sc_cohort, &sc_cohort[1]).unwrap().row_id();
+        let mix_id_41 = select_stream(None, pub_mix_ab, &mix_ab[0]).unwrap().row_id();
+        let mix_id_42 = select_stream(None, pub_mix_ab, &mix_ab[1]).unwrap().row_id();
+        assert_eq!(mix_id_41, select_stream(None, pub_mix_moved, &mix_ab_moved[0]).unwrap().row_id());
+
+        // Late probe fixture: 16 background PIDs + running game + 18th late browser stream (#150).
+        let bg: String = (100..116_u32)
+            .map(|pid| w33_track(pid, Some(u64::from(pid) * 10), pid, Some(pid), 30).replace("Twin", &format!("Bg-{pid}")))
+            .collect();
+        let game = w37_secure_game_track(41, 74, 19, 45);
+        let browser = w33_track(150, Some(1500), 150, Some(150), 64).replace("Twin", "Late Browser");
+        let raw_late = format!("{bg}{game}{browser}");
+        let late_scope = w15_owner();
+        let poll_late = |priority: Option<PulsePriority>| {
+            observe_pulse_tracks(&mut |tool, args| match (tool, args) {
+                ("pactl", ["info"]) => Some(W15_INFO.into()),
+                ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw_late.clone()),
+                ("/usr/bin/cat", [path]) => {
+                    let pid = path.strip_prefix("/proc/")?.strip_suffix("/stat")?.parse::<u32>().ok()?;
+                    let birth = match pid { 19 => 732, 150 => 1500, p => u64::from(p) + 500 };
+                    Some(w15_start(pid, birth))
+                }
+                _ => None,
+            }, priority).unwrap()
+        };
+        let late_initial = poll_late(Some(PulsePriority::Playing(late_scope)));
+        let late_target = MixerProbeTarget { index: 150, serial: 1500, sink: 9, pid: 150 };
+        let late_refreshed = poll_late(Some(PulsePriority::MixerVisible { scope: late_scope, targets: vec![late_target] }));
+        let pub_late_init = Publication { owner: Some(late_scope), backend: StreamBackend::ObservedPulseSinkInput, streams: &late_initial };
+        let pub_late_ready = Publication { owner: Some(late_scope), backend: StreamBackend::ObservedPulseSinkInput, streams: &late_refreshed };
+        let ro_probe_id = qa_id(&format!("app-volume-probe:{:?}:150:1500:9:150", late_scope));
+        let browser_id = select_stream(None, pub_late_ready, late_refreshed.iter().find(|s| s.stream_id == "150").unwrap()).unwrap().row_id();
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 1200.0));
+                    let tall = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 5000.0));
+
+                    // --- Part A: Shortcut single + cohort ---
+                    let mut sc_focus = Focus::default();
+                    sc_focus.current = Some(sc_id_41);
+                    let mut sc_gate = Gate::default();
+                    let mut step_shortcut = |gate: &mut Gate, focus: &mut Focus, latest: Option<Publication<'_>>, delta: i32, fresh: bool| {
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin(ui, None, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: screen,
+                                span: Rangef::new(160.0, 790.0), y: 90.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = gate.draw_live_shortcut(&mut rows, Step { item: prev, delta }, Some(&lease), latest, true, false);
+                            rows.focus.end(&[sc_id_41], sc_id_41);
+                        });
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    // First normal Shortcut focus works without stamp.
+                    assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), 0, false).is_none());
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), 1, false)
+                            .expect("initial shortcut step").authorize(pub_sc_single),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Shortcut disconnect (`None -> Some`): held repeats fenced until fresh edge.
+                    assert!(step_shortcut(&mut sc_gate, &mut sc_focus, None, 1, false).is_none());
+                    assert_eq!(sc_focus.current, Some(sc_id_41));
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), delta, false).is_none());
+                    }
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), 1, true)
+                            .expect("fresh shortcut step after gap").authorize(pub_sc_single),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Shortcut retire_route_gestures + sink move.
+                    sc_gate.retire_route_gestures();
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_moved), delta, false).is_none());
+                    }
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_moved), 1, true)
+                            .expect("fresh shortcut step after route retire").authorize(pub_sc_moved),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Shortcut single -> cohort -> retire_track_route(42) -> cohort -> single.
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_cohort), delta, false).is_none());
+                    }
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_cohort), 1, true)
+                            .expect("fresh shortcut cohort step").authorize(pub_sc_cohort),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+                    sc_gate.retire_track_route(42);
+                    sc_focus.current = Some(sc_id_42);
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_cohort), delta, false).is_none(),
+                            "retired shortcut cohort member #42 must require fresh direction");
+                    }
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_cohort), 1, true)
+                            .expect("fresh step on retired shortcut member #42").authorize(pub_sc_cohort),
+                        Some(("42", TrackChange::Volume(26)))
+                    );
+                    sc_focus.current = Some(sc_id_41);
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), delta, false).is_none(),
+                            "shortcut cohort->single must fence held repeats");
+                    }
+                    assert_eq!(
+                        step_shortcut(&mut sc_gate, &mut sc_focus, Some(pub_sc_single), 1, true)
+                            .expect("fresh step after shortcut cohort->single").authorize(pub_sc_single),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+                    drop(step_shortcut);
+
+                    // --- Part B: Mixer route retire, track retire, disconnect, sink move, and late probe handoff ---
+                    let mut mix_focus = Focus::default();
+                    mix_focus.current = Some(mix_id_41);
+                    let mut mixer = Mixer::default();
+                    let mut step_mixer = |m: &mut Mixer, focus: &mut Focus, rect: Rect, latest: Option<Publication<'_>>, delta: i32, fresh: bool| {
+                        let mut raw = egui::RawInput { screen_rect: Some(rect), ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            if fresh {
+                                stamp_gain_direction(ui.ctx(), delta.signum());
+                            }
+                            let prev = focus.current;
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui, theme: &theme, focus, clip: rect,
+                                span: Rangef::new(160.0, 790.0), y: 20.0, s: scale,
+                                active: true, place: Place::Page, open_style: true,
+                            };
+                            intent = m.draw(&mut rows, Step { item: prev, delta }, latest, true, false);
+                        });
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    // First normal Mixer focus works without stamp.
+                    assert!(step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 0, false).is_none());
+                    assert_eq!(
+                        step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 1, false)
+                            .expect("initial mixer step").authorize(pub_mix_ab),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Global retire_route_gestures fences Mixer until fresh edge.
+                    mixer.retire_route_gestures();
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), delta, false).is_none());
+                    }
+                    assert_eq!(
+                        step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 1, true)
+                            .expect("fresh mixer step after retire_route_gestures").authorize(pub_mix_ab),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Per-track retire_track_route(41) fences #41 while leaving untouched peer #42 actionable.
+                    mixer.retire_track_route(41);
+                    mix_focus.current = Some(mix_id_42);
+                    assert_eq!(
+                        step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 1, false)
+                            .expect("untouched mixer peer #42 remains immediately actionable").authorize(pub_mix_ab),
+                        Some(("42", TrackChange::Volume(26)))
+                    );
+                    mix_focus.current = Some(mix_id_41);
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), delta, false).is_none(),
+                            "retired mixer track #41 must remain fenced until fresh edge");
+                    }
+                    assert_eq!(
+                        step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 1, true)
+                            .expect("fresh mixer step on retired #41").authorize(pub_mix_ab),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+
+                    // Mixer disconnect (`publication = None`) and direct sink switch (9 -> 11).
+                    assert!(step_mixer(&mut mixer, &mut mix_focus, screen, None, 1, false).is_none());
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), delta, false).is_none());
+                    }
+                    assert_eq!(
+                        step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_ab), 1, true)
+                            .expect("fresh mixer step after disconnect").authorize(pub_mix_ab),
+                        Some(("41", TrackChange::Volume(43)))
+                    );
+                    for delta in [1, 1, 0, 1] {
+                        assert!(step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_moved), delta, false).is_none(),
+                            "in-place mixer sink move must fence held repeats");
+                    }
+                    let mix_moved_ok = step_mixer(&mut mixer, &mut mix_focus, screen, Some(pub_mix_moved), 1, true)
+                        .expect("fresh mixer step after sink move");
+                    assert_eq!(mix_moved_ok.authorize(pub_mix_moved), Some(("41", TrackChange::Volume(43))));
+                    assert!(mix_moved_ok.authorize(pub_mix_ab).is_none());
+
+                    // Late read-only probe focus handoff -> actionable fences held repeats until fresh edge.
+                    let mut late_mixer = Mixer::default();
+                    let mut late_focus = Focus::default();
+                    late_focus.current = Some(ro_probe_id);
+                    assert!(step_mixer(&mut late_mixer, &mut late_focus, tall, Some(pub_late_init), 0, false).is_none());
+                    assert_eq!(late_mixer.probe_targets().first().copied(), Some(late_target));
+                    for delta in [1, 1, 0, 1, 0, 1] {
+                        assert!(step_mixer(&mut late_mixer, &mut late_focus, tall, Some(pub_late_ready), delta, false).is_none(),
+                            "late readonly->actionable handoff must reject held repeat delta={delta} ({lang:?}, {scale})");
+                        assert_eq!(late_focus.current, Some(browser_id));
+                    }
+                    assert_eq!(
+                        step_mixer(&mut late_mixer, &mut late_focus, tall, Some(pub_late_ready), 1, true)
+                            .expect("fresh step after late probe handoff").authorize(pub_late_ready),
+                        Some(("150", TrackChange::Volume(69)))
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_m30w_mixer_pointer_and_touch_contact_eviction() {
+        use egui::{TouchDeviceId, TouchId, TouchPhase};
+        let raw_41 = w33_track(41, Some(74), 19, Some(19), 38);
+        let streams = w33_observed(&raw_41);
+        let latest = w33_publication(&streams);
+
+        let mouse_down = |pos| vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ];
+        let mouse_up = |pos| vec![
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+        ];
+        let touch_ev = |id, phase, pos| Event::Touch {
+            device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+        };
+        let touch_start = |id, pos| vec![
+            touch_ev(id, TouchPhase::Start, pos),
+            Event::PointerMoved(pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ];
+        let touch_move = |id, pos| vec![
+            touch_ev(id, TouchPhase::Move, pos),
+            Event::PointerMoved(pos),
+        ];
+        let touch_end = |id, pos| vec![
+            touch_ev(id, TouchPhase::End, pos),
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE },
+            Event::PointerGone,
+        ];
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.42_f32, 1.5_f32] {
+                    let ctx = w53_steam_ctx();
+                    let mut textures = FrameTextures::default();
+                    let theme = Theme::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1024.0, 960.0));
+                    let pane = Rect::from_min_size(egui::pos2(360.0, 40.0), vec2(520.0, 760.0));
+                    let mut focus = Focus::default();
+                    let mut mixer = Mixer::default();
+                    let mut time = 1.0_f64;
+
+                    let mut run = |mixer: &mut Mixer, focused: bool, events: Vec<Event>| {
+                        time += 0.05;
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(screen),
+                            focused,
+                            time: Some(time),
+                            events,
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut intent = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
+                            child.set_clip_rect(pane);
+                            let prev = focus.current;
+                            focus.begin(&child, None, false);
+                            let mut rows = DrawerRows {
+                                ui: &child, theme: &theme, focus: &mut focus, clip: pane,
+                                span: Rangef::new(pane.left() + 24.0, pane.right() - 24.0),
+                                y: pane.top() + 48.0, s: scale, active: true,
+                                place: Place::Page, open_style: true,
+                            };
+                            intent = mixer.draw(&mut rows, Step { item: prev, delta: 0 }, Some(latest), true, false);
+                        });
+                        textures.with_frame(&mut out, |frame, _| {
+                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        });
+                        intent
+                    };
+
+                    // Settle row and inspect real painted slider & mute rectangles.
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+                    let gain_rect = mixer.rows[&41].gain_rect.expect("visible gain slider");
+                    let mute_rect = mixer.rows[&41].mute_rect.expect("visible mute button");
+                    assert!(!gain_rect.intersects(mute_rect));
+                    let gain_at = |x: f32| Pos2::new(gain_rect.left() + gain_rect.width() * x, gain_rect.center().y);
+                    let gain_out = Pos2::new(gain_rect.center().x, gain_rect.top() - 24.0);
+                    let mute_in = mute_rect.center();
+                    let mute_out = Pos2::new(mute_rect.center().x, mute_rect.bottom() + 24.0);
+
+                    // --- Slider A: Mouse drag out of gain_rect then back inside without lifting ---
+                    let pressed = run(&mut mixer, true, mouse_down(gain_at(0.55)))
+                        .expect("fresh mouse press on slider writes");
+                    assert!(matches!(pressed.authorize(latest), Some(("41", TrackChange::Volume(_)))));
+                    assert!(mixer.rows[&41].pointer_owner);
+                    let dragged = run(&mut mixer, true, vec![Event::PointerMoved(gain_at(0.68))])
+                        .expect("in-bounds mouse drag writes");
+                    assert!(matches!(dragged.authorize(latest), Some(("41", TrackChange::Volume(_)))));
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(gain_out)]).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner,
+                        "dragging mouse outside gain_rect must immediately clear pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(gain_at(0.82))]).is_none(),
+                        "dragging back inside without releasing must never resume volume writes");
+                    assert!(!mixer.rows[&41].pointer_owner);
+                    assert!(run(&mut mixer, true, mouse_up(gain_at(0.82))).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // --- Slider B: Touch contact binding, real motion requirement, 2nd finger & Cancel eviction ---
+                    let t_press = run(&mut mixer, true, touch_start(1, gain_at(0.55)))
+                        .expect("fresh touch press on slider writes");
+                    assert!(matches!(t_press.authorize(latest), Some(("41", TrackChange::Volume(_)))));
+                    assert!(mixer.rows[&41].pointer_owner);
+                    // Forged PointerMoved without matching TouchPhase::Move cannot write for a Touch contact.
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(gain_at(0.64))]).is_none(),
+                        "touch drag continuation requires a real TouchPhase::Move event");
+                    // Real TouchPhase::Move writes.
+                    let t_drag = run(&mut mixer, true, touch_move(1, gain_at(0.70)))
+                        .expect("real touch move on bound contact writes");
+                    assert!(matches!(t_drag.authorize(latest), Some(("41", TrackChange::Volume(_)))));
+                    // Second finger evicts immediately; finger 1 cannot continue dragging.
+                    assert!(run(&mut mixer, true, vec![touch_ev(2, TouchPhase::Start, gain_at(0.78))]).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner, "second finger must clear slider pointer_owner");
+                    assert!(run(&mut mixer, true, touch_move(1, gain_at(0.84))).is_none(),
+                        "original finger cannot resume after multi-touch eviction");
+                    assert!(run(&mut mixer, true, touch_end(1, gain_at(0.84))).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // TouchPhase::Cancel alone (while primary is still down) evicts slider immediately.
+                    assert!(run(&mut mixer, true, touch_start(3, gain_at(0.58))).is_some());
+                    assert!(mixer.rows[&41].pointer_owner);
+                    assert!(run(&mut mixer, true, vec![touch_ev(3, TouchPhase::Cancel, gain_at(0.58))]).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner, "TouchPhase::Cancel must clear slider pointer_owner");
+                    assert!(run(&mut mixer, true, touch_move(3, gain_at(0.76))).is_none());
+                    assert!(run(&mut mixer, true, touch_end(3, gain_at(0.76))).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // --- Slider C: WindowFocused(false) & PointerGone evict slider immediately ---
+                    assert!(run(&mut mixer, true, mouse_down(gain_at(0.55))).is_some());
+                    assert!(mixer.rows[&41].pointer_owner);
+                    assert!(run(&mut mixer, false, vec![Event::WindowFocused(false)]).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner, "WindowFocused(false) must clear slider pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::WindowFocused(true), Event::PointerMoved(gain_at(0.76))]).is_none());
+                    assert!(run(&mut mixer, true, mouse_up(gain_at(0.76))).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    assert!(run(&mut mixer, true, mouse_down(gain_at(0.55))).is_some());
+                    assert!(mixer.rows[&41].pointer_owner);
+                    assert!(run(&mut mixer, true, vec![Event::PointerGone]).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner, "PointerGone must clear slider pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(gain_at(0.76))]).is_none());
+                    assert!(run(&mut mixer, true, mouse_up(gain_at(0.76))).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // --- Mute A: Mouse drag out -> back in + release, blur, PointerGone, and valid Mouse click ---
+                    assert!(run(&mut mixer, true, mouse_down(mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(mute_out)]).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner,
+                        "dragging mouse outside mute_rect must immediately clear mute_pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(mute_in)]).is_none());
+                    assert!(run(&mut mixer, true, mouse_up(mute_in)).is_none(),
+                        "releasing back over mute_rect after dragging out must not toggle mute");
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    assert!(run(&mut mixer, true, mouse_down(mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, false, vec![Event::WindowFocused(false)]).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner, "WindowFocused(false) must clear mute_pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::WindowFocused(true), Event::PointerButton {
+                        pos: mute_in, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+                    }]).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    assert!(run(&mut mixer, true, mouse_down(mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, vec![Event::PointerGone]).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner, "PointerGone must clear mute_pointer_owner");
+                    assert!(run(&mut mixer, true, vec![Event::PointerMoved(mute_in), Event::PointerButton {
+                        pos: mute_in, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE,
+                    }]).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // Valid Mouse click inside mute_rect still toggles mute cleanly.
+                    assert!(run(&mut mixer, true, mouse_down(mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    let m_click = run(&mut mixer, true, mouse_up(mute_in))
+                        .expect("valid mouse press+release on mute button writes");
+                    assert_eq!(m_click.authorize(latest), Some(("41", TrackChange::Mute { was: false, set: true })));
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // --- Mute B: Touch multi-finger, Cancel, drag-out eviction, and valid Touch tap ---
+                    assert!(run(&mut mixer, true, touch_start(10, mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, vec![touch_ev(11, TouchPhase::Start, mute_in)]).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner, "second finger must clear mute_pointer_owner");
+                    assert!(run(&mut mixer, true, touch_end(10, mute_in)).is_none(),
+                        "release after multi-touch eviction must not toggle mute");
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    assert!(run(&mut mixer, true, touch_start(12, mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, vec![touch_ev(12, TouchPhase::Cancel, mute_in)]).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner, "TouchPhase::Cancel must clear mute_pointer_owner");
+                    assert!(run(&mut mixer, true, touch_end(12, mute_in)).is_none(),
+                        "release after TouchPhase::Cancel must not toggle mute");
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    assert!(run(&mut mixer, true, touch_start(13, mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, touch_move(13, mute_out)).is_none());
+                    assert!(!mixer.rows[&41].mute_pointer_owner, "touch dragging outside mute_rect must evict");
+                    assert!(run(&mut mixer, true, touch_move(13, mute_in)).is_none());
+                    assert!(run(&mut mixer, true, touch_end(13, mute_in)).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
+                    // Valid Touch tap (with trailing PointerGone after TouchPhase::End) toggles mute cleanly.
+                    assert!(run(&mut mixer, true, touch_start(14, mute_in)).is_none());
+                    assert!(mixer.rows[&41].mute_pointer_owner);
+                    let t_tap = run(&mut mixer, true, touch_end(14, mute_in))
+                        .expect("valid touch tap on mute button writes");
+                    assert_eq!(t_tap.authorize(latest), Some(("41", TrackChange::Mute { was: false, set: true })));
                 }
             });
         }
