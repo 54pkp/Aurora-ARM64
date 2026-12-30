@@ -154,6 +154,9 @@ pub(super) fn opener(bp: &mut BigPicture, ui: &Ui, intent: DetailNavIntent, snap
         && clip.intersect(ui.clip_rect()).contains_rect(detail_secondary_hit_rect(rect));
     let controller = detail_secondary_controller(bp, id);
     let hit = bp.focus.item(ui, id, rect, if visible { clip } else { Rect::NOTHING }, Place::Page);
+    if let Some(response) = &hit.response {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, interactive, t!("Comments")));
+    }
     let accepted = observe_detail_gesture(ui, ("detail-comments", id), Some(Id::new((intent.scope, intent.target, snapshot))),
         rect, clip, &hit, visible, controller);
     if rect.intersects(clip) {
@@ -470,6 +473,7 @@ pub(super) fn retire_elsewhere(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) -> O
         bp.focus.current = Some(restore);
         bp.focus.by_pointer = false;
         bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
         bp.recording_fresh_a = false;
         f.lb = false; f.rb = false; f.start = false;
     } else if reader.origin.owner_current(f.app) && current_source(&reader, f.app)
@@ -564,6 +568,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
             let slot = key(ctx);
             ctx.data_mut(|d| d.remove::<Stored>(slot));
             bp.focus.take_press();
+            bp.focus.suppress_drawer_pointer();
+            bp.focus.by_pointer = false;
             bp.recording_fresh_a = false;
             *bp.scroller("page") = Scroller::default();
             bp.focus.current = Some(DetailTab::Activity.id());
@@ -587,12 +593,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         else { reader.visit.is_current(&f.app.state, post, reader.origin.nav.language) }
     });
     let screen = reader.origin.screen();
+    let was_editing = reader.actions.editor.is_some();
     if !valid {
         // A stale in-flight lease cannot be renewed. After cancelling it,
         // an explicit Retry may admit the same still-current source, never
         // the old receipt. Unavailable source stays disabled until Back.
         let stage = if active && current_source(&reader, f.app) { Stage::Unknown } else { Stage::Unavailable };
-        if real_pass(ctx) { reader.fail(stage); ctx.request_repaint(); }
+        if real_pass(ctx) {
+            reader.fail(stage);
+            if active && (was_editing || reader.actions.retired_focus(screen, bp.focus.current, false)) {
+                reader.editor_scroll = None;
+                bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
+                bp.focus.current = Some(screen.with("heading"));
+                bp.focus.by_pointer = false;
+                bp.focus.moved = true;
+            }
+            ctx.request_repaint();
+        }
         return Some(painter::draw(bp, ui, f, top, screen, 0, stage, &[], false, false).0);
     }
     if real_pass(ctx) {
@@ -611,6 +629,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, model:
         }
     }
     let display = reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if active && real_pass(ctx) && ((!display && was_editing)
+        || reader.actions.retired_focus(screen, bp.focus.current, display))
+    {
+        // The old action lost its receipt or was replaced. A fallback is only
+        // a reading target, never an implicit activation or a reused release.
+        if !display { reader.editor_scroll = None; }
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = Some(screen.with("heading"));
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+    }
     if real_pass(ctx) && display && reader.resume_pending {
         reader.resume_pending=false;
         if let Some(parked)=take_parked(ctx,reader.origin)
