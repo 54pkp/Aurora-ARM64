@@ -3350,6 +3350,30 @@ mod w52_pad_device_glyph_tests {
 #[cfg(test)]
 mod wave6_column_tests {
     use super::host::{sections, nav_id, REMOTE_READOUT, Dir, Id, SettingsColumnMove, SettingsPageLayout};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_compatibility_two_cards_keep_the_actual_rail_and_row_ids() {
+        use super::host::COMPATIBILITY;
+        let rail = nav_id(COMPATIBILITY);
+        let tool = Id::unique(("bp-set-row", COMPATIBILITY, "compat-tool"));
+        let show_all = Id::unique(("bp-set-row", COMPATIBILITY, "compat-show-all"));
+        let rows = [tool, show_all];
+        assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Right), Some(rail), true,
+            &rows, false, true), SettingsColumnMove::EnterRows);
+        for row in rows {
+            assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Left), Some(row), false,
+                &rows, false, true), SettingsColumnMove::ReturnToRail);
+            assert_eq!(SettingsPageLayout::settings_column_move(Some(Dir::Left), Some(row), false,
+                &rows, false, false), SettingsColumnMove::Stay); // the open picker owns the edge
+            assert_eq!(SettingsPageLayout::resolve_row_focus(Some(row), &rows, Some(0)), Some(row));
+        }
+        // When the real compatibility provider is absent the selector is
+        // passive. Losing it must not transfer a stale action to a different tab.
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(tool), &[show_all], Some(0)), Some(show_all));
+        assert_eq!(SettingsPageLayout::resolve_row_focus(Some(tool), &[], Some(0)), None);
+    }
+
     #[test]
     fn settings_every_root_category_uses_real_source_and_respects_steppers_and_overlays() {
         // Include the appended read-only Remote Play category, not only the
@@ -6890,9 +6914,28 @@ mod row_renderer {
                             && (section == AUDIO && matches!(key.as_str(), "audio-output-device" | "audio-input-source")
                                 || disabled_update_selector || disabled_compatibility_selector)
                         {
-                            // Same dropdown-shaped affordance with no hidden action.
+                            // Same dropdown-shaped affordance with no hidden action. Compatibility
+                            // can explain an unavailable catalog in more than a nominal one-line note.
                             let u = control_scale;
-                            let h = field_height(16.0*u, if note.is_empty() { 0.0 } else { 12.0*u }, !note.is_empty());
+                            let inset = steam_skin_settings::settings_field_inset(width, u);
+                            let box_w = (250.0 * u).min(width * 0.44);
+                            let room = (width - 2.0 * inset - box_w - 12.0 * u).max(1.0);
+                            let ink = SpPalette::GREYNEUTRAL_12;
+                            let rows = if disabled_compatibility_selector { usize::MAX } else { 2 };
+                            let title = layout_wrapped(&q, &label, field_label_font.clone(),
+                                SpPalette::HIGH_EMPHASIS, room, rows);
+                            let why = layout_wrapped(&q, &note, field_note_font.clone(), ink, room, rows);
+                            let text = layout_wrapped(&q, &value, field_label_font.clone(), ink,
+                                (box_w - 24.0 * u).max(1.0),
+                                if disabled_compatibility_selector { usize::MAX } else { 1 });
+                            let (h, selector_h) = if disabled_compatibility_selector {
+                                let selector_h = (40.0 * u).max(text.size().y + 8.0 * u);
+                                (field_height(title.size().y, why.size().y, !note.is_empty())
+                                    .max(selector_h + 18.0 * u), selector_h)
+                            } else {
+                                (field_height(16.0 * u, if note.is_empty() { 0.0 } else { 12.0 * u },
+                                    !note.is_empty()), 40.0 * u)
+                            };
                             let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
                             let (hit, shown) = if disabled_update_selector || disabled_compatibility_selector {
                                 // An unavailable managed update provider is not an actionable focus stop.
@@ -6904,26 +6947,35 @@ mod row_renderer {
                                 (Some((id, hit)), shown)
                             };
                             let p = q.with_clip_rect(shown.intersect(row_clip));
-                            let inset = steam_skin_settings::settings_field_inset(width, u);
-                            let box_w = (250.*u).min(width*0.44);
                             let selector = Rect::from_center_size(pos2(shown.right()-inset-box_w/2., shown.center().y),
-                                vec2(box_w,(40.0*u).min(shown.height())));
+                                vec2(box_w, selector_h.min(shown.height())));
                             p.rect_filled(selector, paint::radius(2.*u), Color32::from_rgb(47,52,61));
-                            let ink = SpPalette::GREYNEUTRAL_12;
-                            let text = layout_wrapped(&p, &value, field_label_font.clone(), ink,
-                                (selector.width()-24.*u).max(1.), 1);
-                            p.galley(pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.), text, ink);
+                            let value_at = pos2(selector.left()+8.*u, selector.center().y-text.size().y/2.);
+                            if disabled_compatibility_selector {
+                                // Constrain any oversized fallback glyph to the actual label area
+                                // instead of drawing into the caret or outside the passive face.
+                                let value_clip = Rect::from_min_max(pos2(value_at.x, selector.top()),
+                                    pos2(selector.right() - 16.0 * u, selector.bottom()));
+                                if value_clip.is_positive() {
+                                    p.with_clip_rect(value_clip.intersect(p.clip_rect())).galley(value_at, text, ink);
+                                }
+                            } else {
+                                p.galley(value_at, text, ink);
+                            }
                             let tip = pos2(selector.right()-10.*u, selector.center().y);
                             p.add(egui::Shape::line(vec![tip+vec2(-3.*u,-2.*u), tip+vec2(0.,1.*u), tip+vec2(3.*u,-2.*u)],
                                 egui::Stroke::new(1.4*u,ink)));
-                            let room = (selector.left() - (shown.left()+inset) - 12.*u).max(1.);
-                            let title = layout_wrapped(&p, &label, field_label_font.clone(), SpPalette::HIGH_EMPHASIS, room, 2);
-                            let why = layout_wrapped(&p, &note, field_note_font.clone(), ink, room, 2);
                             let note_height = if note.is_empty() { 0. } else { why.size().y + 3.*u };
                             let yy = shown.center().y - (title.size().y + note_height)/2.;
                             let bottom = yy + title.size().y;
-                            p.galley(pos2(shown.left()+inset, yy), title, SpPalette::HIGH_EMPHASIS);
-                            if !note.is_empty() { p.galley(pos2(shown.left()+inset, bottom+3.*u), why, ink); }
+                            let label_x = shown.left() + inset;
+                            let label_p = if disabled_compatibility_selector {
+                                let label_clip = Rect::from_min_max(pos2(label_x, shown.top()),
+                                    pos2(selector.left() - 12.0 * u, shown.bottom()));
+                                p.with_clip_rect(label_clip.intersect(p.clip_rect()))
+                            } else { p.clone() };
+                            label_p.galley(pos2(label_x, yy), title, SpPalette::HIGH_EMPHASIS);
+                            if !note.is_empty() { label_p.galley(pos2(label_x, bottom+3.*u), why, ink); }
                             if hit.as_ref().is_some_and(|(id, hit)|
                                 body_input.activate(&child, *id, hit, r, Some(selector)) != Activation::None)
                                 && !skin_overlay && child.is_enabled() && shown.intersects(row_clip) && !note.is_empty() {

@@ -2936,6 +2936,13 @@ fn reader_language_selector(section: usize, key: &str, listed_row: bool) -> bool
     listed_row && section == ACCESSIBILITY && key == "disp-reader-language"
 }
 
+fn launcher_compatibility_selector(section: usize, key: &str, listed: bool, launcher: bool) -> bool {
+    #[cfg(target_os = "linux")]
+    { launcher && listed && section == COMPATIBILITY && key == "compat-tool" }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (section, key, listed, launcher); false }
+}
+
 fn reader_language_pointer_scope(visit: u64, value: &str, face: Rect, clip: Rect,
     font_size: f32, pixels_per_point: f32) -> Id
 {
@@ -2945,12 +2952,39 @@ fn reader_language_pointer_scope(visit: u64, value: &str, face: Rect, clip: Rect
 }
 
 /// Include glyph overhangs as well as the line boxes; the same galley is painted.
-fn reader_language_ink(galley: &egui::Galley) -> Rect {
+fn measured_dropdown_ink(galley: &egui::Galley) -> Rect {
     let logical = Rect::from_min_size(egui::Pos2::ZERO, galley.size());
     if galley.mesh_bounds.is_positive() { logical.union(galley.mesh_bounds) } else { logical }
 }
 
-struct ReaderLanguageFace {
+fn measured_dropdown_text_room(width: f32, s: f32) -> f32 {
+    let h = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s;
+    selector_value_bounds(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, h)), s).0.width()
+}
+
+/// Preserve the measured label column. Only stack when the unelided value
+/// would collide with it; the stacked value then uses the card's full width.
+fn measured_dropdown_columns(
+    mut columns: SettingsDropdownColumns, value_ink: f32, label_ink: f32, margin: f32, s: f32,
+) -> (SettingsDropdownColumns, bool) {
+    let old_width = columns.selector_right - columns.selector_left;
+    if value_ink <= measured_dropdown_text_room(old_width, s) {
+        return (columns, false);
+    }
+    let target = old_width.max(value_ink + 52.0 * s);
+    let label_end = columns.label_left + label_ink + margin;
+    let stacked = columns.selector_right - target - 12.0 * s < label_end;
+    if stacked {
+        columns.selector_left = columns.label_left;
+        columns.label_right = columns.selector_right;
+    } else {
+        columns.selector_left = columns.selector_right - target;
+        columns.label_right = columns.selector_left - 12.0 * s;
+    }
+    (columns, stacked)
+}
+
+struct MeasuredDropdownFace {
     layout: SettingsDropdownLayout,
     galley: std::sync::Arc<egui::Galley>,
     ink: Rect,
@@ -2959,7 +2993,7 @@ struct ReaderLanguageFace {
     stacked: bool,
 }
 
-impl ReaderLanguageFace {
+impl MeasuredDropdownFace {
     fn new(p: &Painter, mut layout: SettingsDropdownLayout, value: &str,
         label_width: f32) -> Self
     {
@@ -2968,30 +3002,17 @@ impl ReaderLanguageFace {
         let margin = 1.0 / p.ctx().pixels_per_point().max(1.0);
         let font = settings_dropdown_value_font(p, s);
         let natural = p.layout_no_wrap(value.to_owned(), font.clone(), Color32::PLACEHOLDER);
-        let need = reader_language_ink(&natural).width() + 2.0 * margin;
-        let room = |width| selector_value_bounds(
-            Rect::from_min_size(egui::Pos2::ZERO, vec2(width, standard_height)), s,
-        ).0.width();
-        let c = &mut layout.columns;
-        let old_width = c.selector_right - c.selector_left;
-        let target = old_width.max(need + 52.0 * s); // maximum text/caret insets
-        let label_end = c.label_left + label_width + margin;
-        let stacked = need > room(old_width) && c.selector_right - target - 12.0 * s < label_end;
-        if stacked {
-            c.selector_left = c.label_left;
-            c.label_right = c.selector_right;
-        } else if need > room(old_width) {
-            c.selector_left = c.selector_right - target;
-            c.label_right = c.selector_left - 12.0 * s;
-        }
-        let available = room(c.selector_right - c.selector_left);
+        let need = measured_dropdown_ink(&natural).width() + 2.0 * margin;
+        let (columns, stacked) = measured_dropdown_columns(layout.columns, need, label_width, margin, s);
+        layout.columns = columns;
+        let available = measured_dropdown_text_room(columns.selector_right - columns.selector_left, s);
         let galley = if need <= available {
             natural
         } else {
             // No max-rows/ellipsis: enlarge the same field for every retained row.
             p.layout(value.to_owned(), font, Color32::PLACEHOLDER, (available - 2.0 * margin).max(1.0))
         };
-        let ink = reader_language_ink(&galley);
+        let ink = measured_dropdown_ink(&galley);
         let height = standard_height.max(ink.height() + 8.0 * s + 2.0 * margin);
         Self { layout, galley, ink, height, margin, stacked }
     }
@@ -3087,6 +3108,37 @@ fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
 }
 
 #[test]
+fn w53_compatibility_selector_keeps_short_geometry_and_reflows_long_ink() {
+    // These are synthetic *measured ink widths*, not invented tool options.
+    // MeasuredDropdownFace supplies real galleys to the exact sizing path.
+    for view in [1.0, 1.25, 1.5] {
+        let layout = settings_dropdown_layout(1007.0 * view, view, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+        let c = layout.columns;
+        let s = layout.paint_scale;
+        let margin = 1.0;
+        let (short, stack) = measured_dropdown_columns(c, 81.0 * s, 155.0 * s, margin, s);
+        assert!(!stack && short.selector_left == c.selector_left && short.label_right == c.label_right);
+        let need = 324.0 * s;
+        let (wide, stack) = measured_dropdown_columns(c, need, 220.0 * s, margin, s);
+        assert!(!stack && wide.selector_left < c.selector_left && wide.selector_right == c.selector_right);
+        assert!(wide.label_right - wide.label_left >= 220.0 * s);
+        assert!(measured_dropdown_text_room(wide.selector_right - wide.selector_left, s) >= need - 0.01);
+
+        let narrow = settings_dropdown_layout(340.0 * view, view, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+        let (stacked, stack) = measured_dropdown_columns(narrow.columns, 520.0 * s, 180.0 * s, margin, s);
+        assert!(stack && stacked.selector_left == stacked.label_left && stacked.label_right == stacked.selector_right);
+        assert!(measured_dropdown_text_room(stacked.selector_right - stacked.selector_left, s) < 520.0 * s);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        assert!(launcher_compatibility_selector(COMPATIBILITY, "compat-tool", true, true));
+        assert!(!launcher_compatibility_selector(COMPATIBILITY, "compat-tool", false, true));
+        assert!(!launcher_compatibility_selector(COMPATIBILITY, "compat-tool", true, false));
+    }
+    assert!(!launcher_compatibility_selector(SYSTEM, "compat-tool", true, true));
+}
+
+#[test]
 fn w52_reader_language_reflow_keeps_the_complete_retained_galley_beside_the_caret() {
     use crate::bigpicture::steam_ui::settings_paint;
 
@@ -3117,7 +3169,7 @@ fn w52_reader_language_reflow_keeps_the_complete_retained_galley_beside_the_care
                             let layout = settings_dropdown_layout(width, view, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
                             let title_font = settings_dropdown_value_font(&p, layout.paint_scale);
                             let title_g = p.layout_no_wrap(title.to_owned(), title_font, Color32::PLACEHOLDER);
-                            let plan = ReaderLanguageFace::new(&p, layout, value, reader_language_ink(&title_g).width());
+                            let plan = MeasuredDropdownFace::new(&p, layout, value, measured_dropdown_ink(&title_g).width());
                             let row = Rect::from_min_size(pos2(24.0, 44.0),
                                 vec2(width, plan.card_height(64.0 * layout.paint_scale, title_g.size().y)));
                             let face = plan.selector(row);
@@ -3128,7 +3180,7 @@ fn w52_reader_language_reflow_keeps_the_complete_retained_galley_beside_the_care
                             } else if plan.layout.columns.selector_left < layout.columns.selector_left {
                                 widened = true;
                                 assert!(plan.layout.columns.label_right - plan.layout.columns.label_left
-                                    >= reader_language_ink(&title_g).width());
+                                    >= measured_dropdown_ink(&title_g).width());
                             } else {
                                 let original = settings_dropdown_box(row, layout.paint_scale, layout.columns);
                                 assert_eq!((face.left(), face.right()), (original.left(), original.right()));
@@ -3182,7 +3234,7 @@ fn w52_reader_language_wrap_is_measured_before_card_focus_and_uses_the_paint_cli
         let layout = settings_dropdown_layout(330.0, 1.5, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
         let title = p.layout_no_wrap("Язык программы чтения".to_owned(),
             settings_dropdown_value_font(&p, layout.paint_scale), Color32::PLACEHOLDER);
-        let plan = ReaderLanguageFace::new(&p, layout, value, title.size().x);
+        let plan = MeasuredDropdownFace::new(&p, layout, value, title.size().x);
         assert!(plan.stacked && plan.galley.rows.len() > 1 && !plan.galley.elided);
         let row = Rect::from_min_size(pos2(20.0, 100.0), vec2(330.0, plan.card_height(64.0, title.size().y)));
         let face = plan.selector(row);
@@ -5660,17 +5712,18 @@ pub(super) fn draw_choice(
         }).fold(0.0, f32::max);
         settings_keyboard_theme_layout(layout, longest, launcher_theme_row)
     });
-    let reader_face = if reader_language_selector(section, &key, listed_row) {
+    let compatibility_face = launcher_compatibility_selector(section, &key, listed_row, steam_launcher);
+    let measured_face = if reader_language_selector(section, &key, listed_row) || compatibility_face {
         dropdown_layout.map(|layout| {
             let measure = |text: &str, font: &egui::FontId| {
                 let g = q.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
-                reader_language_ink(&g).width()
+                measured_dropdown_ink(&g).width()
             };
             let label_width = measure(&label, field_label_font).max(measure(&note, field_note_font));
-            ReaderLanguageFace::new(q, layout, &value, label_width)
+            MeasuredDropdownFace::new(q, layout, &value, label_width)
         })
     } else { None };
-    let dropdown_layout = reader_face.as_ref().map(|face| face.layout).or(dropdown_layout);
+    let dropdown_layout = measured_face.as_ref().map(|face| face.layout).or(dropdown_layout);
     let room = if let Some(layout) = dropdown_layout {
         layout.columns.label_right - layout.columns.label_left
     } else {
@@ -5686,8 +5739,8 @@ pub(super) fn draw_choice(
         paint::text_width(q,full,w::font_medium(SpTypography::FIELD_LABEL*s)) > popup_width.max(1.0)
     });
     let note = if audio_focus_full {audio_full.as_deref().unwrap_or(&note).to_owned()} else {note};
-    let label_rows = if reader_face.is_some() { usize::MAX } else { 2 };
-    let note_rows = if audio_focus_full || reader_face.is_some() {usize::MAX} else {3};
+    let label_rows = if measured_face.is_some() { usize::MAX } else { 2 };
+    let note_rows = if audio_focus_full || measured_face.is_some() {usize::MAX} else {3};
     let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, label_rows);
     let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
     let note_height = note_g.as_ref().map(|g| g.size().y);
@@ -5695,7 +5748,7 @@ pub(super) fn draw_choice(
     if gap2_system && key == "sys-launcher-clock-zone" {
         h = gap2_system_card_height(h, control_scale, true);
     }
-    if let Some(face) = &reader_face {
+    if let Some(face) = &measured_face {
         let label_height = label_g.size().y + note_height.map_or(0.0,
             |height| settings_dropdown_note_gap(false, s) + height);
         h = face.card_height(h, label_height);
@@ -5756,17 +5809,17 @@ pub(super) fn draw_choice(
 
     if let Some(layout) = dropdown_layout {
         let cols = layout.columns;
-        let reader_clip = reader_face.as_ref().map(|_| {
+        let measured_clip = measured_face.as_ref().map(|_| {
             row_clip.intersect(child.clip_rect()).intersect(q.clip_rect()).intersect(body_input.clip)
         });
-        let selector = if let Some(face) = &reader_face {
+        let selector = if let Some(face) = &measured_face {
             face.selector(shown)
         } else if compact_refresh {
             settings_display_refresh_selector_box(shown, layout.paint_scale, cols)
         } else {
             settings_dropdown_box(shown, layout.paint_scale, cols)
         };
-        if let Some((face, clip)) = reader_face.as_ref().zip(reader_clip) {
+        if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
             face.paint(q, selector, clip, hit.focused);
         } else if blocked_download_region {
             paint_settings_dropdown_box_impl(q,selector,&value,false,layout.paint_scale,false,None,true);
@@ -5781,7 +5834,7 @@ pub(super) fn draw_choice(
             paint_settings_dropdown_box(q, selector, &value, hit.focused, layout.paint_scale);
         }
         let x = shown.left() + cols.label_left;
-        let (label_top, label_bottom) = reader_face.as_ref().filter(|face| face.stacked)
+        let (label_top, label_bottom) = measured_face.as_ref().filter(|face| face.stacked)
             .map_or((shown.top(), shown.bottom()), |face| {
                 (shown.top() + face.padding(), selector.top() - face.gap())
             });
@@ -5791,7 +5844,7 @@ pub(super) fn draw_choice(
         );
         if label_rect.is_positive() {
             // Even a single ellipsis/glyph may exceed an extremely narrow wrap budget.
-            let lp = q.with_clip_rect(label_rect.intersect(reader_clip.unwrap_or(q.clip_rect())));
+            let lp = q.with_clip_rect(label_rect.intersect(measured_clip.unwrap_or(q.clip_rect())));
             let note_gap = settings_dropdown_note_gap(compact_refresh, s);
             let total_h = label_g.size().y + note_g.as_ref().map_or(0.0, |g| note_gap + g.size().y);
             let label_y = label_rect.center().y - total_h * 0.5;
@@ -5819,15 +5872,19 @@ pub(super) fn draw_choice(
             }
             y = band.bottom() + row_gap;
         }
-        let visible = r.intersect(reader_clip.unwrap_or(row_clip)).is_positive();
+        let visible = r.intersect(measured_clip.unwrap_or(row_clip)).is_positive();
         let activation = if blocked_download_region {
             Activation::None
         } else if download_region {
             download_region_activation(body_input,child,id,&hit,r,selector,bp.page_focus_epoch,step.menu.as_ref())
-        } else if let Some((face, clip)) = reader_face.as_ref().zip(reader_clip) {
+        } else if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
             let font_size = face.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
             let scope = reader_language_pointer_scope(bp.page_focus_epoch, &value, selector, clip,
                 font_size, child.ctx().pixels_per_point());
+            // A pointer that started before a compatibility name/scale/reflow
+            // must not release on the rearranged trigger. The live menu token,
+            // catalog lease and action receiver below are unchanged.
+            let scope = if compatibility_face { scope.with("compat-tool") } else { scope };
             body_input.activate_scoped(child, id, &hit, r, Some(selector), clip, Some(scope))
         } else {
             body_input.activate(child, id, &hit, theme_hit, Some(selector))
