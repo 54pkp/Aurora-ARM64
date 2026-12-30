@@ -78,6 +78,9 @@ impl Opening {
         None
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn expected_offset(&self) -> i32 { self.offsets.1 }
+
     pub(super) fn current(&self, now: i64, window: (u16, u16), offset_at: impl Fn(i64) -> Option<i32>) -> bool {
         now >= self.observed && now < self.unix && self.window == window
             && offset_at(now) == Some(self.offsets.0) && offset_at(self.unix) == Some(self.offsets.1)
