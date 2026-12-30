@@ -2728,6 +2728,10 @@ struct State {
     wifi_observation: Option<NetworkObservation>,
     wifi_seen: Option<NetworkObservation>,
     wifi_live_enabled: bool,
+    // Only a saver-specific snapshot can defer this periodic link read.
+    // Explicit reads and workers never consult it; the next full snapshot
+    // spends the transition once and immediately restores the link demand.
+    saver_link_cached: bool,
     wifi_live_queued: bool,
     wifi_live_active: Option<NetworkObservation>,
     wifi_attempt_at: Option<Instant>,
@@ -2859,6 +2863,44 @@ impl State {
 
     fn queue_wifi_live(&mut self, now: Instant) {
         if self.wifi_live_due(now) { self.wifi_live_queued = true; }
+    }
+
+    fn queue_forced_wifi_live(&mut self, now: Instant) {
+        if !self.wifi_live_queued && self.wifi_live_active.is_none() && !self.wifi_mutating() {
+            self.wifi_attempt_at = None;
+            self.queue_wifi_live(now);
+        }
+    }
+
+    fn queue_snapshot_wifi(&mut self, demand: SnapshotDemand, now: Instant) -> SnapshotDemand {
+        let cached = demand == SnapshotDemand::PaintedSaver
+            && self.health_live_enabled && self.wifi_live_enabled
+            && self.current() && !self.shutdown && !self.unavailable
+            && self.battery_observation.is_some_and(|stamp|now.checked_duration_since(stamp.at)
+                .is_some_and(|age|age<NETWORK_OBSERVATION_VALID))
+            && self.report.health.battery.permits_saver_link_cache()
+            && [&self.queued,&self.active,&self.active_fast].iter().all(|job|job.passive_read())
+            && self.network_recheck_at.is_none();
+        if cached {
+            // Do not cancel, restamp, or replace any already queued/active
+            // link read; it may be an explicit forced read. Only this call's
+            // periodic demand and next periodic deadline are omitted.
+            self.saver_link_cached = true;
+            SnapshotDemand::PaintedSaver
+        } else {
+            if std::mem::take(&mut self.saver_link_cached) {
+                // A young pre-cover observation does not defer the wake
+                // refresh. An in-flight ticket retains ownership; the next
+                // normal pass after its completion can queue one new read.
+                self.wifi_attempt_at = None;
+            }
+            self.queue_wifi_live(now);
+            SnapshotDemand::Visible
+        }
+    }
+
+    fn snapshot_wifi_wakeup(&self, demand:SnapshotDemand, now:Instant)->Option<Duration> {
+        (demand==SnapshotDemand::Visible).then(||self.wifi_live_wakeup(now)).flatten()
     }
 
     fn has_wifi_live_work(&self) -> bool {
@@ -4554,6 +4596,26 @@ fn run_health_live<E: host::Executor>(shared: Shared, kind: LiveHealthKind, mut 
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SnapshotDemand { Visible, PaintedSaver }
+
+/// A saver sample is either the original full demand, or independent
+/// power/health polling with only the original-aged cached Wi-Fi projection.
+/// Neither variant guarantees a fresh battery; cached_at still projects
+/// expired/unknown readings as unknown and never renews a link stamp.
+pub(in crate::bigpicture) enum SaverSnapshot {
+    Full(SystemStatus),
+    PowerAndCachedLink(SystemStatus),
+}
+
+impl SaverSnapshot {
+    pub(in crate::bigpicture) fn into_status(self) -> SystemStatus {
+        match self {
+            Self::Full(status) | Self::PowerAndCachedLink(status) => status,
+        }
+    }
+}
+
 pub struct SystemMonitor {
     shared: Shared,
     started: bool,
@@ -4902,7 +4964,23 @@ impl SystemMonitor {
     }
 
     pub fn snapshot(&mut self, want_audio: bool, ctx: Option<&egui::Context>) -> SystemStatus {
+        self.snapshot_for(want_audio, ctx, SnapshotDemand::Visible).into_status()
+    }
+
+    pub(in crate::bigpicture) fn snapshot_saver_power(&mut self, ctx: &egui::Context) -> SaverSnapshot {
+        self.snapshot_for(false, Some(ctx), SnapshotDemand::PaintedSaver)
+    }
+
+    // An unexpected art/cover exit can precede the ordinary root draw. Rejoin
+    // the same full scheduler now, but only if this saver actually deferred it.
+    pub(in crate::bigpicture) fn finish_saver_power_snapshot(&mut self, ctx: &egui::Context) -> Option<SystemStatus> {
+        let cached = self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).saver_link_cached;
+        cached.then(|| self.snapshot(false,Some(ctx)))
+    }
+
+    fn snapshot_for(&mut self, want_audio: bool, ctx: Option<&egui::Context>, demand: SnapshotDemand) -> SaverSnapshot {
         let wall = minute();
+        let mut actual = SnapshotDemand::Visible;
         self.update(ctx, |s| {
             let now = Instant::now();
             if !s.active.read_clock
@@ -4911,8 +4989,11 @@ impl SystemMonitor {
             {
                 s.queued.read_clock = true;
             }
+            // Check an explicit recheck before the slow scheduler consumes
+            // its pending marker. Everything except hidden periodic link
+            // demand keeps the original scheduling and worker path.
+            actual = s.queue_snapshot_wifi(demand, now);
             s.queue_sysfs_snapshot(want_audio, now);
-            s.queue_wifi_live(now);
             s.queue_health_live(now);
             let qam_probe_due = s.qam_audio_owner.as_ref()
                 .is_some_and(|(_, lease)| lease.load(Ordering::Acquire))
@@ -4943,7 +5024,8 @@ impl SystemMonitor {
         let (mut status, retry) = {
             let state = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if !state.current() {
-                return SystemStatus { clock: "--:--".into(), secs_until_next_minute: 60, ..Default::default() };
+                return SaverSnapshot::Full(SystemStatus { clock: "--:--".into(),
+                    secs_until_next_minute: 60, ..Default::default() });
             }
             // The independent worker can publish after scheduling releases
             // the lock. Read the clock under the publication lock: an actual
@@ -4978,8 +5060,9 @@ impl SystemMonitor {
                 state.radio_observation.map(|seen| seen.at + WIFI_LINK_VALID),
                 state.network_recheck_at,
             ].into_iter().flatten().filter_map(|at| at.checked_duration_since(now).filter(|left| !left.is_zero())).min();
+            let link_retry = state.snapshot_wifi_wakeup(actual,now);
             let retry = [state.refresh.retry_after(now), audio_wait, light_wait, mixer_expiry,
-                network_expiry, state.wifi_live_wakeup(now)]
+                network_expiry, link_retry]
                 .into_iter()
                 .flatten()
                 .min();
@@ -4995,7 +5078,10 @@ impl SystemMonitor {
         self.shown_muted = status.volume_muted;
         self.shown_volume = status.volume_percent;
         self.shown_brightness = status.brightness_percent;
-        status
+        match actual {
+            SnapshotDemand::Visible => SaverSnapshot::Full(status),
+            SnapshotDemand::PaintedSaver => SaverSnapshot::PowerAndCachedLink(status),
+        }
     }
 
     /// Ignore both cached data and in-flight samples across suspend. The
@@ -5030,6 +5116,7 @@ impl SystemMonitor {
         super::telemetry::invalidate_battery_readback();
         state.wifi_observation = None;
         state.wifi_seen = None;
+        state.saver_link_cached = false;
         state.wifi_live_queued = false;
         state.wifi_live_active = None;
         state.wifi_attempt_at = None;
@@ -5091,10 +5178,7 @@ impl SystemMonitor {
                 s.battery_live.request();
                 s.bluetooth_live.request();
                 s.queue_health_live(Instant::now());
-                if !s.wifi_live_queued && s.wifi_live_active.is_none() && !s.wifi_mutating() {
-                    s.wifi_attempt_at = None;
-                    s.queue_wifi_live(Instant::now());
-                }
+                s.queue_forced_wifi_live(Instant::now());
             }
             s.queued.read_sysfs = true;
             s.queued.read_audio = true;
@@ -7424,6 +7508,141 @@ mod w32_radio_observation_tests {
         assert_eq!(state.cached_at(after).battery_percent, Some(54));
         assert_eq!(state.cached_at(after).header_bluetooth_readback(), (false, false));
         assert_eq!(state.battery_live.deadline(), Some(after + LIVE_HEALTH_RETRY));
+    }
+
+    // All probes in this fixture are closure-provided synthetic data; no
+    // process, network, sysfs read or real timer. The actual scheduler and
+    // actual read_live_wifi provider determine the command count.
+    fn saver_spy_link(state: &mut State, now: Instant, connected:bool, nmcli:&mut usize) -> NetworkObservation {
+        let ticket=state.next_wifi_live(now);
+        let (wifi,details)=super::super::telemetry::read_live_wifi(|tool,args|{
+            if tool=="/usr/bin/nmcli"{*nmcli+=1;}
+            match args.last().copied() {
+                Some("status") => Some(if connected{"wifi:connected"}else{"wifi:disconnected"}.into()),
+                Some("no") if connected => Some("yes:synthetic-ap:67".into()),
+                Some("TYPE,SOFT,HARD") => Some("wlan unblocked unblocked".into()),
+                _=>panic!("unexpected read-only provider command"),
+            }
+        });
+        state.complete_wifi_live(ticket,wifi,details,now);
+        ticket
+    }
+
+    fn saver_spy_health(state:&mut State, now:Instant, pack:Battery, battery:&mut usize, bluetooth:&mut usize) {
+        state.queue_health_live(now);
+        if state.has_health_live_work(LiveHealthKind::Battery) {
+            let ticket=state.next_health_live(LiveHealthKind::Battery,now);
+            *battery+=1;
+            state.complete_health_live(LiveHealthKind::Battery,ticket,LiveHealthSample::Battery(pack),now);
+        }
+        if state.has_health_live_work(LiveHealthKind::Bluetooth) {
+            let ticket=state.next_health_live(LiveHealthKind::Bluetooth,now);
+            *bluetooth+=1;
+            state.complete_health_live(LiveHealthKind::Bluetooth,ticket,
+                LiveHealthSample::Bluetooth(linked(67).bluetooth),now);
+        }
+    }
+
+    #[test]
+    fn w52_saver_sixty_seconds_omit_only_periodic_wifi_reads_with_independent_power() {
+        let start=Instant::now()+Duration::from_secs(2);
+        let pack=Battery::Present{percent:Some(62),charge:Charge::Charging,details:Default::default()};
+        let run=|demand| {
+            let mut state=State{health_live_enabled:true,wifi_live_enabled:true,..Default::default()};
+            let (mut wifi_calls,mut battery_reads,mut bluetooth_reads)=(0,0,0);
+            // A genuine previous visible observation; the covered minute is
+            // measured separately. A fresh power/BT sample is not a link read.
+            let before=start-Duration::from_secs(2);
+            saver_spy_health(&mut state,before,pack,&mut battery_reads,&mut bluetooth_reads);
+            state.queue_wifi_live(before);
+            let old=saver_spy_link(&mut state,before,true,&mut wifi_calls);
+            wifi_calls=0;battery_reads=0;bluetooth_reads=0;
+            for second in 0..60 {
+                let now=start+Duration::from_secs(second);
+                saver_spy_health(&mut state,now,pack,&mut battery_reads,&mut bluetooth_reads);
+                for _ in 0..4 {
+                    assert_eq!(state.queue_snapshot_wifi(demand,now),demand);
+                }
+                if state.has_wifi_live_work() {saver_spy_link(&mut state,now,true,&mut wifi_calls);}
+                if demand==SnapshotDemand::PaintedSaver {
+                    assert!(state.snapshot_wifi_wakeup(demand,now).is_none());
+                } else {
+                    assert!(state.snapshot_wifi_wakeup(demand,now).is_some());
+                }
+                if demand==SnapshotDemand::PaintedSaver && second>=4 {
+                    assert_eq!(state.wifi_observation,Some(old),"power and cached link clocks are independent");
+                    assert_eq!(state.cached_at(now).header_wifi_readback(),(None,false));
+                    assert!(!state.wifi_live_queued && state.wifi_live_active.is_none());
+                    assert!(state.saver_link_cached);
+                }
+                assert_eq!(state.cached_at(now).battery_percent,Some(62));
+                assert!(state.cached_at(now).battery_charging);
+            }
+            (wifi_calls,battery_reads,bluetooth_reads)
+        };
+        let full=run(SnapshotDemand::Visible);
+        let saver=run(SnapshotDemand::PaintedSaver);
+        assert_eq!(full,(60,6,6));
+        assert_eq!(saver,(0,6,6));
+    }
+
+    #[test]
+    fn w52_saver_link_cache_force_wake_low_power_pending_and_disconnect_keep_real_receipts() {
+        let now=Instant::now();
+        let healthy=Battery::Present{percent:Some(62),charge:Charge::Discharging,details:Default::default()};
+        let low=Battery::Present{percent:Some(15),charge:Charge::Discharging,details:Default::default()};
+        let mut state=State{health_live_enabled:true,wifi_live_enabled:true,..Default::default()};
+        let (mut calls,mut power,mut bt)=(0,0,0);
+        saver_spy_health(&mut state,now,healthy,&mut power,&mut bt);
+        state.queue_wifi_live(now);
+        let first=saver_spy_link(&mut state,now,true,&mut calls);
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,now),SnapshotDemand::PaintedSaver);
+        assert_eq!(state.cached_at(now).header_wifi_readback(),(Some(67),false));
+        let force=now+Duration::from_millis(500);
+        // Explicit force is not suppressed by the saver-demand marker.
+        state.queue_forced_wifi_live(force);
+        state.queue_forced_wifi_live(force);
+        assert!(state.has_wifi_live_work());
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,force),SnapshotDemand::PaintedSaver);
+        let forced=state.next_wifi_live(force);
+        assert_ne!(first,forced);
+        let wake=force+Duration::from_millis(1);
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::Visible,wake),SnapshotDemand::Visible);
+        assert!(!state.saver_link_cached && !state.has_wifi_live_work());
+        assert!(state.wifi_live_current(forced),"never cancel an already owned explicit read");
+        state.complete_wifi_live(forced,Wifi::Connected,linked(68).wifi_details,wake);
+        // Waking before the old 2s cadence requests a single actual next read.
+        state.queue_snapshot_wifi(SnapshotDemand::Visible,wake);
+        state.queue_snapshot_wifi(SnapshotDemand::Visible,wake);
+        assert!(state.has_wifi_live_work());
+        let fresh=saver_spy_link(&mut state,wake,false,&mut calls);
+        assert_eq!(state.cached_at(wake).health.wifi,Wifi::Disconnected);
+        assert_eq!(state.cached_at(wake).header_wifi_readback(),(None,true));
+        state.complete_wifi_live(forced,Wifi::Connected,linked(99).wifi_details,wake);
+        assert_eq!(state.wifi_observation,Some(fresh));
+        assert_eq!(state.cached_at(wake).health.wifi,Wifi::Disconnected);
+
+        // An actual queued mutation, pending recheck, missing independent
+        // reader, low pack or stale/unknown power must fall back to full.
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,wake),SnapshotDemand::PaintedSaver);
+        state.queued.radio=Some(RadioRequest::Wifi(false));
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,wake),SnapshotDemand::Visible);
+        assert!(state.queued.radio.is_some() && !state.has_wifi_live_work());
+        state.queued.radio=None;
+        state.network_recheck_at=Some(wake+NETWORK_RECHECK_DELAY);
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,wake),SnapshotDemand::Visible);
+        state.network_recheck_at=None;
+        let next=now+LIVE_HEALTH_RECHECK;
+        saver_spy_health(&mut state,next,low,&mut power,&mut bt);
+        assert!(state.cached_at(next).battery_alert());
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,next),SnapshotDemand::Visible);
+        assert!(state.cached_at(next).battery_discharging());
+        let stale=next+NETWORK_OBSERVATION_VALID;
+        assert_eq!(state.cached_at(stale).battery_percent,None);
+        assert_eq!(state.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,stale),SnapshotDemand::Visible);
+        let mut no_worker=State{wifi_live_enabled:true,..Default::default()};
+        assert_eq!(no_worker.queue_snapshot_wifi(SnapshotDemand::PaintedSaver,now),SnapshotDemand::Visible);
+        assert!(no_worker.has_wifi_live_work());
     }
 
     #[test]
