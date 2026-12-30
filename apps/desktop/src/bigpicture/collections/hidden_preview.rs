@@ -32,29 +32,23 @@ impl History {
         }
     }
 
-    fn label(self) -> String {
+    fn date(self) -> Option<(i64, u32, u32)> {
+        match self {
+            Self::Played(ts) => Some(super::super::steam_ui::library::historical_local_date(ts)),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> String { self.label_with_date(self.date()) }
+
+    fn label_with_date(self, date: Option<(i64, u32, u32)>) -> String {
         match self {
             Self::Never => t!("Never").into(),
             Self::Unknown => t!("Play history unavailable").into(),
-            Self::Played(ts) => {
-                let (y, m, d) = calendar_utc(ts);
-                format!("{y:04}-{m:02}-{d:02}")
-            }
+            Self::Played(_) => date.map(super::super::steam_ui::library::historical_date_label)
+                .unwrap_or_else(|| t!("Play history unavailable").into()),
         }
     }
-}
-
-// Epoch seconds -> civil date, without consulting a device clock, changing
-// timezone preferences, or inferring dates from the hidden membership.
-fn calendar_utc(ts: u64) -> (u64, u64, u64) {
-    let day = ts / 86_400 + 719_468;
-    let era = day / 146_097;
-    let doe = day % 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    (yoe + era * 400 + u64::from(month <= 2), month, doy - (153 * mp + 2) / 5 + 1)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,17 +98,17 @@ impl Sort {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Band {
-    Year(u64),
+    Year(i64),
     Never,
     Unknown,
     Title,
 }
 
 impl Band {
-    fn for_row(sort: Sort, row: &AccountHiddenRow) -> Self {
+    fn for_row(sort: Sort, row: &AccountHiddenRow, date: Option<(i64, u32, u32)>) -> Self {
         if sort == Sort::Title { return Self::Title; }
         match row.history {
-            History::Played(ts) => Self::Year(calendar_utc(ts).0),
+            History::Played(_) => date.map_or(Self::Unknown, |d| Self::Year(d.0)),
             History::Never => Self::Never,
             History::Unknown => Self::Unknown,
         }
@@ -122,7 +116,7 @@ impl Band {
 
     fn label(self) -> String {
         match self {
-            Self::Year(y) => y.to_string(),
+            Self::Year(y) => super::super::steam_ui::library::historical_year_label(y),
             Self::Never => t!("Never").into(),
             Self::Unknown => t!("Play history unavailable").into(),
             Self::Title => t!("Alphabetical").into(),
@@ -330,7 +324,7 @@ fn status(rows: Option<&[AccountHiddenRow]>) -> Option<&'static str> {
     }
 }
 
-fn paint_capsule(ui: &Ui, card: Rect, row: &AccountHiddenRow, hit: &Hit, strip: f32, s: f32) {
+fn paint_capsule(ui: &Ui, card: Rect, row: &AccountHiddenRow, date: Option<(i64, u32, u32)>, hit: &Hit, strip: f32, s: f32) {
     let art_rect = Rect::from_min_max(card.min, pos2(card.right(), card.bottom() - strip));
     // Even a cache miss for a hidden AppID must never disclose it to HTTP.
     let cached = format!("{}{}", crate::image_cache::CACHED_ART_PREFIX, art::capsule(row.id));
@@ -345,7 +339,7 @@ fn paint_capsule(ui: &Ui, card: Rect, row: &AccountHiddenRow, hit: &Hit, strip: 
         Align2::LEFT_CENTER, &row.name, widgets::font_semibold(14.0 * s), Color32::WHITE,
         (label_rect.width() - 12.0 * s).max(1.0));
     paint::line(&p, pos2(label_rect.left() + 6.0 * s, label_rect.bottom() - 10.0 * s),
-        Align2::LEFT_CENTER, &row.history.label(), widgets::font(12.0 * s), ink,
+        Align2::LEFT_CENTER, &row.history.label_with_date(date), widgets::font(12.0 * s), ink,
         (label_rect.width() - 12.0 * s).max(1.0));
 }
 
@@ -448,10 +442,14 @@ pub(super) fn draw(
         let grid = Grid::fit(width, view.height(), s);
         let strip = (44.0 * s).max(34.0);
         let row_gap = 25.0 * s;
+        // Once per row in this projection: the exact civil date used by
+        // the year header is also used for the strip, even across a TZ change.
+        let dates: Vec<_> = projection.iter().map(|row| row.history.date()).collect();
         let mut start = 0;
         while start < projection.len() {
-            let band = Band::for_row(state.sort, projection[start]);
-            let len = projection[start..].iter().take_while(|row| Band::for_row(state.sort, row) == band).count();
+            let band = Band::for_row(state.sort, projection[start], dates[start]);
+            let len = projection[start..].iter().zip(&dates[start..])
+                .take_while(|(row,date)| Band::for_row(state.sort, row, **date) == band).count();
             let band_pos = pos2(left, y + 12.0 * s);
             if band_pos.y >= clip.top() && band_pos.y <= clip.bottom() {
                 let p = ui.painter().with_clip_rect(clip);
@@ -485,7 +483,7 @@ pub(super) fn draw(
                 if browse && state.accepts(ui, node, Some(&row.name), card, clip, &hit, first, can_act && !other_edge)
                     && !focus.moved && action.is_none() { action = Some(node); }
                 if card.intersects(clip) {
-                    paint_capsule(ui, card, row, &hit, strip, s);
+                    paint_capsule(ui, card, row, dates[start+i], &hit, strip, s);
                 }
             }
             y += len.div_ceil(grid.cols) as f32 * (grid.height + strip + row_gap);
@@ -590,7 +588,7 @@ mod tests {
         assert_eq!(History::from_record(Some(0), 1), History::Unknown);
         assert_eq!(History::from_record(Some(0), 0), History::Never);
         assert_eq!(History::from_record(Some(u64::MAX), 0), History::Unknown);
-        assert_eq!(calendar_utc(1_735_689_600), (2025, 1, 1));
+        assert_eq!(::ui::calendar_date(1_735_689_600), (2025, 1, 1));
         let rows = [
             fixture(1, "Alpha", History::Unknown),
             fixture(2, "Beta", History::Played(1_735_689_600)),
@@ -603,6 +601,29 @@ mod tests {
         assert_eq!(ids(Filter::Played, Sort::Title), vec![2, 4]);
         assert_eq!(ids(Filter::Never, Sort::Recent), vec![3]);
         assert_eq!(rows.len(), 4); // projection only; filtering never writes back
+    }
+
+    #[test]
+    fn m29p_hidden_local_year_and_day_share_one_clock() {
+        let row = fixture(1, "Fixture", History::Played(1_735_677_000));
+        let plus = (2025, 1, 1);
+        let minus = (2024, 12, 31);
+        assert_eq!(Band::for_row(Sort::Recent, &row, Some(plus)), Band::Year(2025));
+        assert_eq!(Band::for_row(Sort::Recent, &row, Some(minus)), Band::Year(2024));
+        use i18n::Lang::*;
+        for language in [English, SimplifiedChinese, Russian, French, Spanish] {
+            crate::builtin::with_language(language, || {
+                assert_eq!(row.history.label_with_date(Some(plus)),
+                    crate::bigpicture::steam_ui::library::historical_date_label(plus));
+                assert!(row.history.label_with_date(Some(plus)).contains("2025"));
+                assert!(row.history.label_with_date(Some(minus)).contains("2024"));
+                assert!(Band::Year(2025).label().contains("2025"));
+            });
+        }
+        assert_eq!(Band::for_row(Sort::Recent,&fixture(2,"Never",History::Never),None),Band::Never);
+        assert_eq!(Band::for_row(Sort::Recent,&fixture(3,"Unknown",History::Unknown),None),Band::Unknown);
+        assert_eq!(History::from_record(Some(0),0),History::Never);
+        assert_eq!(Band::for_row(Sort::Title,&row,Some(plus)),Band::Title);
     }
 
     #[test]
