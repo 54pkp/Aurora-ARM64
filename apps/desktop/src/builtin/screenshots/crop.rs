@@ -1,5 +1,5 @@
-//! Owned screenshot crop-copy service. No UI is wired to this service yet.
-//! Preview and publication use the same raw decoded RGBA pixel rectangle;
+//! Owned screenshot crop-copy service for the desktop viewer and Big Picture gallery.
+//! Preview and publication use the same oriented decoded RGBA pixel rectangle;
 //! a review is not a permission to overwrite, delete, upload, or share.
 use super::{Scope, Screenshots, ShotDecodeLease, ShotStamp, MAX_SHOT_ALLOC, MAX_SHOT_DIM,
     gallery_filter, shot_stamp};
@@ -33,7 +33,7 @@ pub(crate) enum CropError {
     PublicationUnconfirmed,
 }
 
-/// Half-open pixel bounds in the raw decoded image orientation, not the
+/// Half-open pixel bounds in the EXIF-oriented decoded image coordinates, not the
 /// downsampled display texture, normalized coordinates or a viewport rect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CropRect {
@@ -77,31 +77,60 @@ fn small_preview(pixels: &RgbaImage) -> RgbaImage {
     }
 }
 
+fn oriented_dimensions(
+    (width, height): (u32, u32),
+    orientation: image::metadata::Orientation,
+) -> (u32, u32) {
+    use image::metadata::Orientation;
+    match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        Orientation::NoTransforms
+        | Orientation::Rotate180
+        | Orientation::FlipHorizontal
+        | Orientation::FlipVertical => (width, height),
+    }
+}
+
 fn decode_pixels(bytes: &[u8]) -> Result<RgbaImage, CropError> {
+    use image::ImageDecoder as _;
     if bytes.is_empty() || bytes.len() as u64 > MAX_INPUT { return Err(CropError::TooLarge); }
-    let reader = || -> Result<image::ImageReader<Cursor<&[u8]>>, CropError> {
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()
-            .map_err(|_| CropError::DecodeFailed)?;
-        if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
-            return Err(CropError::DecodeFailed);
-        }
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_SHOT_DIM);
-        limits.max_image_height = Some(MAX_SHOT_DIM);
-        limits.max_alloc = Some(MAX_SHOT_ALLOC);
-        reader.limits(limits);
-        Ok(reader)
-    };
-    // Inspect dimensions before decoding or allocating the RGBA raster.
-    let (width, height) = reader()?.into_dimensions().map_err(|_| CropError::DecodeFailed)?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|_| CropError::DecodeFailed)?;
+    if !matches!(reader.format(), Some(ImageFormat::Png | ImageFormat::Jpeg)) {
+        return Err(CropError::DecodeFailed);
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SHOT_DIM);
+    limits.max_image_height = Some(MAX_SHOT_DIM);
+    limits.max_alloc = Some(MAX_SHOT_ALLOC);
+    reader.limits(limits.clone());
+    // Inspect raw and EXIF-oriented dimensions before decoding or allocating the RGBA raster.
+    let mut decoder = reader.into_decoder().map_err(|_| CropError::DecodeFailed)?;
+    let (raw_width, raw_height) = decoder.dimensions();
+    let orientation = decoder
+        .orientation()
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let (width, height) = oriented_dimensions((raw_width, raw_height), orientation);
+    let raw_expected = raster_len(raw_width, raw_height)?;
     let expected = raster_len(width, height)?;
-    let pixels = reader()?.decode().map_err(|_| CropError::DecodeFailed)?.into_rgba8();
+    if raw_expected != expected {
+        return Err(CropError::DecodeFailed);
+    }
+    limits
+        .reserve(decoder.total_bytes())
+        .map_err(|_| CropError::DecodeFailed)?;
+    decoder.set_limits(limits).map_err(|_| CropError::DecodeFailed)?;
+    let mut decoded = image::DynamicImage::from_decoder(decoder).map_err(|_| CropError::DecodeFailed)?;
+    decoded.apply_orientation(orientation);
+    let pixels = decoded.into_rgba8();
     if pixels.dimensions() != (width, height) || pixels.as_raw().len() != expected {
         return Err(CropError::DecodeFailed);
     }
-    // Matches the current screenshot viewer's raw decoded orientation (it
-    // does not apply EXIF orientation). A future UI must use these dimensions
-    // and the service's own preview rather than infer them from its texture.
+    // Matches Screenshots::decode_file's EXIF-oriented decoded coordinates.
     Ok(pixels)
 }
 
@@ -183,11 +212,15 @@ impl CropDraft {
         let crop = crop_pixels(&self.pixels, rect)?;
         Ok(small_preview(&crop))
     }
+
+    pub(super) fn is_current(&self, gallery: &Screenshots, ctx: &Ctx) -> bool {
+        gallery.crop_binding_current(ctx, &self.binding)
+    }
 }
 
 /// The exact selected pixels that will be encoded, not a path or UI texture.
-/// The future UI must actually present this preview and dimensions, then
-/// call confirm_crop_copy only from a separate fresh affirmative action.
+/// The UI must actually present this preview and dimensions, then call
+/// confirm_crop_copy only from a separate fresh affirmative action.
 pub(crate) struct CropReview {
     binding: Binding,
     directory: DirectoryWitness,
@@ -201,6 +234,10 @@ impl CropReview {
     pub(crate) fn rect(&self) -> CropRect { self.rect }
     pub(crate) fn preview(&self) -> RgbaImage { small_preview(&self.pixels) }
     pub(crate) fn dimensions(&self) -> (u32, u32) { self.pixels.dimensions() }
+    pub(super) fn reviewed_frame(&self) -> u64 { self.reviewed_frame }
+    pub(super) fn is_current(&self, gallery: &Screenshots, ctx: &Ctx) -> bool {
+        gallery.crop_binding_current(ctx, &self.binding)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -218,9 +255,53 @@ fn fresh_affirmative(confirmed: bool, reviewed_frame: u64, now: u64,
 
 impl Screenshots {
     /// Invalidate even an externally held draft or review. Call when the
-    /// future crop modal is dismissed/replaced; close_viewer calls this too.
+    /// crop UI is dismissed/replaced; close_viewer calls this too.
     pub(crate) fn cancel_crop_copy(&mut self) {
+        self.crop_ui = None;
         self.crop_ticket = self.crop_ticket.wrapping_add(1);
+    }
+
+    pub(super) fn can_begin_crop_copy(&self, ctx: &Ctx) -> bool {
+        let Some(scope) = self.crop_live_scope(ctx).cloned() else { return false };
+        let Some(lease) = self.viewer_decoded.clone() else { return false };
+        let Some(view_epoch) = self.view_epoch else { return false };
+        let Some(app_id) = self.shots.iter().find(|entry| entry.path == lease.source.path
+            && entry.kind == MediaKind::Screenshot && entry.stamp == Some(lease.source.stamp))
+            .map(|entry| entry.app_id) else { return false };
+        let binding = Binding {
+            scope, lease, app_id, filter_app: self.filter_app,
+            filter_kind: self.filter_kind, view_epoch, ticket: self.crop_ticket,
+        };
+        self.crop_binding_current(ctx, &binding)
+    }
+
+    #[cfg(all(test, not(target_os = "linux")))]
+    pub(super) fn test_draft_for_current_viewer(
+        &mut self,
+        ctx: &Ctx,
+        pixels: RgbaImage,
+    ) -> Result<CropDraft, CropError> {
+        self.cancel_crop_copy();
+        let scope = self.crop_live_scope(ctx).ok_or(CropError::Stale)?.clone();
+        let lease = self.viewer_decoded.as_ref().ok_or(CropError::Stale)?.clone();
+        let app_id = self.shots.iter().find(|entry| entry.path == lease.source.path
+            && entry.kind == MediaKind::Screenshot && entry.stamp == Some(lease.source.stamp))
+            .map(|entry| entry.app_id).ok_or(CropError::Stale)?;
+        let binding = Binding {
+            scope, lease, app_id, filter_app: self.filter_app,
+            filter_kind: self.filter_kind, view_epoch: self.view_epoch.ok_or(CropError::Stale)?,
+            ticket: self.crop_ticket,
+        };
+        if !self.crop_binding_current(ctx, &binding) {
+            return Err(CropError::Stale);
+        }
+        raster_len(pixels.width(), pixels.height())?;
+        Ok(CropDraft {
+            binding,
+            directory: DirectoryWitness { root: (1, 1), parent: (1, 2) },
+            source_hash: [0; 32],
+            pixels,
+        })
     }
 
     fn crop_live_scope(&self, ctx: &Ctx) -> Option<&Scope> {
@@ -966,5 +1047,286 @@ mod tests {
         assert!(owned_path(&Scope::new(Some(owner), &root, true), 42, &parent.join("fixture.png")).is_none());
         assert!(owned_path(&Scope::new(None, &root, false), 42, &parent.join("fixture.png")).is_none());
         assert!(owned_path(&scope, 42, &root.join("elsewhere.png")).is_none());
+    }
+
+    fn exif_orientation_chunk(code: u16) -> Vec<u8> {
+        // Minimal Little-Endian TIFF IFD0 containing one Orientation (0x0112) SHORT entry.
+        let mut chunk = Vec::with_capacity(26);
+        chunk.extend_from_slice(&[0x49, 0x49, 0x2A, 0x00]); // II*\0
+        chunk.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+        chunk.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
+        chunk.extend_from_slice(&0x0112u16.to_le_bytes()); // Tag: Orientation
+        chunk.extend_from_slice(&3u16.to_le_bytes()); // Type: SHORT
+        chunk.extend_from_slice(&1u32.to_le_bytes()); // Count: 1
+        chunk.extend_from_slice(&code.to_le_bytes()); // Value
+        chunk.extend_from_slice(&0u16.to_le_bytes()); // Padding
+        chunk.extend_from_slice(&0u32.to_le_bytes()); // Next IFD offset
+        chunk
+    }
+
+    fn encode_png_with_exif(pixels: &RgbaImage, exif: Option<Vec<u8>>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        if let Some(chunk) = exif {
+            encoder.set_exif_metadata(chunk).unwrap();
+        }
+        encoder
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        bytes
+    }
+
+    fn encode_jpeg_with_exif(pixels: &image::RgbImage, exif: Option<Vec<u8>>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100);
+        if let Some(chunk) = exif {
+            encoder.set_exif_metadata(chunk).unwrap();
+        }
+        encoder
+            .write_image(
+                pixels.as_raw(),
+                pixels.width(),
+                pixels.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        bytes
+    }
+
+    fn asymmetric_opaque_rgba() -> RgbaImage {
+        let mut img = RgbaImage::from_fn(6, 4, |x, y| {
+            image::Rgba([
+                (x * 37 + 11) as u8,
+                (y * 53 + 17) as u8,
+                (x * 19 + y * 29 + 7) as u8,
+                255,
+            ])
+        });
+        img.put_pixel(0, 0, image::Rgba([240, 20, 30, 255])); // TL: Red
+        img.put_pixel(5, 0, image::Rgba([20, 230, 40, 255])); // TR: Green
+        img.put_pixel(0, 3, image::Rgba([30, 40, 245, 255])); // BL: Blue
+        img.put_pixel(5, 3, image::Rgba([235, 210, 25, 255])); // BR: Yellow
+        img
+    }
+
+    fn assert_color_image_matches_rgba(color: &egui::ColorImage, rgba: &RgbaImage) {
+        assert_eq!(color.size, [rgba.width() as usize, rgba.height() as usize]);
+        let (w, h) = rgba.dimensions();
+        for y in 0..h {
+            for x in 0..w {
+                let p = rgba.get_pixel(x, y);
+                let expected = egui::Color32::from_rgba_unmultiplied(p[0], p[1], p[2], p[3]);
+                let actual = color.pixels[y as usize * w as usize + x as usize];
+                assert_eq!(actual, expected, "pixel mismatch at ({x}, {y})");
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m29yu_exif_orientation_png_decode_file_and_decode_pixels_agree_and_crop_roundtrips() {
+        use image::ImageDecoder as _;
+        use image::metadata::Orientation;
+
+        let raw = asymmetric_opaque_rgba();
+        let tl = *raw.get_pixel(0, 0);
+        let tr = *raw.get_pixel(5, 0);
+        let bl = *raw.get_pixel(0, 3);
+        let br = *raw.get_pixel(5, 3);
+        let dir = tempfile::tempdir().unwrap();
+
+        for code in 1u8..=8 {
+            let orient = Orientation::from_exif(code).unwrap();
+            let png_bytes = encode_png_with_exif(&raw, Some(exif_orientation_chunk(u16::from(code))));
+            let file_path = dir.path().join(format!("orient-{code}.png"));
+            std::fs::write(&file_path, &png_bytes).unwrap();
+
+            let decoded = decode_pixels(&png_bytes).unwrap();
+            let expected_dims = if code >= 5 { (4, 6) } else { (6, 4) };
+            assert_eq!(decoded.dimensions(), expected_dims, "orientation {code} dims");
+
+            let mut expected = image::DynamicImage::ImageRgba8(raw.clone());
+            expected.apply_orientation(orient);
+            let expected = expected.into_rgba8();
+            assert_eq!(decoded, expected, "orientation {code} pixels");
+
+            // Explicit analytical corner checks for 3, 6, 8 and mirrored 2.
+            match code {
+                3 => {
+                    assert_eq!(*decoded.get_pixel(0, 0), br);
+                    assert_eq!(*decoded.get_pixel(5, 0), bl);
+                    assert_eq!(*decoded.get_pixel(0, 3), tr);
+                    assert_eq!(*decoded.get_pixel(5, 3), tl);
+                }
+                6 => {
+                    assert_eq!(*decoded.get_pixel(0, 0), bl);
+                    assert_eq!(*decoded.get_pixel(3, 0), tl);
+                    assert_eq!(*decoded.get_pixel(0, 5), br);
+                    assert_eq!(*decoded.get_pixel(3, 5), tr);
+                }
+                8 => {
+                    assert_eq!(*decoded.get_pixel(0, 0), tr);
+                    assert_eq!(*decoded.get_pixel(3, 0), br);
+                    assert_eq!(*decoded.get_pixel(0, 5), tl);
+                    assert_eq!(*decoded.get_pixel(3, 5), bl);
+                }
+                2 => {
+                    assert_eq!(*decoded.get_pixel(0, 0), tr);
+                    assert_eq!(*decoded.get_pixel(5, 0), tl);
+                    assert_eq!(*decoded.get_pixel(0, 3), br);
+                    assert_eq!(*decoded.get_pixel(5, 3), bl);
+                }
+                _ => {}
+            }
+
+            let file_full = std::fs::File::open(&file_path).unwrap();
+            let ui_full = Screenshots::decode_file(file_full, None).unwrap();
+            assert_color_image_matches_rgba(&ui_full, &decoded);
+
+            // Post-orientation thumbnail cap respects both dimensions after 90/270 swap.
+            let file_thumb = std::fs::File::open(&file_path).unwrap();
+            let ui_thumb = Screenshots::decode_file(file_thumb, Some((4, 3))).unwrap();
+            assert!(ui_thumb.size[0] <= 4 && ui_thumb.size[1] <= 3);
+
+            // Crop -> encode (EXIF-free PNG) -> decode exact corner-pixel round-trip.
+            let rect = if code >= 5 {
+                CropRect { x: 1, y: 1, width: 3, height: 5 }
+            } else {
+                CropRect { x: 1, y: 1, width: 5, height: 3 }
+            };
+            let cropped = crop_pixels(&decoded, rect).unwrap();
+            let exported = encode_pixels(&cropped).unwrap();
+            let mut out_decoder = image::ImageReader::new(Cursor::new(exported.as_slice()))
+                .with_guessed_format()
+                .unwrap()
+                .into_decoder()
+                .unwrap();
+            assert_eq!(out_decoder.orientation().unwrap(), Orientation::NoTransforms);
+            let roundtripped = decode_pixels(&exported).unwrap();
+            assert_eq!(roundtripped, cropped);
+            for (cx, cy) in [
+                (0, 0),
+                (rect.width - 1, 0),
+                (0, rect.height - 1),
+                (rect.width - 1, rect.height - 1),
+            ] {
+                assert_eq!(
+                    roundtripped.get_pixel(cx, cy),
+                    expected.get_pixel(rect.x + cx, rect.y + cy),
+                    "orientation {code} crop corner ({cx}, {cy})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m29yu_exif_orientation_jpeg_and_fallback_without_or_with_malformed_exif() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_jpeg = image::RgbImage::from_fn(32, 16, |x, y| match (x >= 16, y >= 8) {
+            (false, false) => image::Rgb([240, 16, 16]), // TL: Red
+            (true, false) => image::Rgb([16, 235, 16]),  // TR: Green
+            (false, true) => image::Rgb([16, 16, 240]),  // BL: Blue
+            (true, true) => image::Rgb([240, 235, 16]),  // BR: Yellow
+        });
+        let is_red = |p: &image::Rgba<u8>| p[0] > 180 && p[1] < 80 && p[2] < 80;
+        let is_green = |p: &image::Rgba<u8>| p[0] < 80 && p[1] > 180 && p[2] < 80;
+        let is_blue = |p: &image::Rgba<u8>| p[0] < 80 && p[1] < 80 && p[2] > 180;
+        let is_yellow = |p: &image::Rgba<u8>| p[0] > 180 && p[1] > 180 && p[2] < 80;
+
+        for code in [3u8, 6, 8, 2] {
+            let jpeg_bytes = encode_jpeg_with_exif(&raw_jpeg, Some(exif_orientation_chunk(u16::from(code))));
+            let file_path = dir.path().join(format!("orient-{code}.jpg"));
+            std::fs::write(&file_path, &jpeg_bytes).unwrap();
+
+            let decoded = decode_pixels(&jpeg_bytes).unwrap();
+            let expected_dims = if matches!(code, 6 | 8) { (16, 32) } else { (32, 16) };
+            assert_eq!(decoded.dimensions(), expected_dims, "jpeg orientation {code} dims");
+
+            let file = std::fs::File::open(&file_path).unwrap();
+            let ui_img = Screenshots::decode_file(file, None).unwrap();
+            assert_color_image_matches_rgba(&ui_img, &decoded);
+
+            match code {
+                3 => {
+                    assert!(is_yellow(decoded.get_pixel(4, 2)));
+                    assert!(is_blue(decoded.get_pixel(27, 2)));
+                    assert!(is_green(decoded.get_pixel(4, 13)));
+                    assert!(is_red(decoded.get_pixel(27, 13)));
+                }
+                6 => {
+                    assert!(is_blue(decoded.get_pixel(2, 4)));
+                    assert!(is_red(decoded.get_pixel(13, 4)));
+                    assert!(is_yellow(decoded.get_pixel(2, 27)));
+                    assert!(is_green(decoded.get_pixel(13, 27)));
+                }
+                8 => {
+                    assert!(is_green(decoded.get_pixel(2, 4)));
+                    assert!(is_yellow(decoded.get_pixel(13, 4)));
+                    assert!(is_red(decoded.get_pixel(2, 27)));
+                    assert!(is_blue(decoded.get_pixel(13, 27)));
+                }
+                2 => {
+                    assert!(is_green(decoded.get_pixel(4, 2)));
+                    assert!(is_red(decoded.get_pixel(27, 2)));
+                    assert!(is_yellow(decoded.get_pixel(4, 13)));
+                    assert!(is_blue(decoded.get_pixel(27, 13)));
+                }
+                _ => unreachable!(),
+            }
+
+            let rect = CropRect { x: 2, y: 2, width: expected_dims.0 - 4, height: expected_dims.1 - 4 };
+            let cropped = crop_pixels(&decoded, rect).unwrap();
+            let exported = encode_pixels(&cropped).unwrap();
+            assert_eq!(decode_pixels(&exported).unwrap(), cropped);
+        }
+
+        // No-EXIF PNG/JPEG and malformed/out-of-range EXIF chunks fall back to NoTransforms.
+        let raw_png = asymmetric_opaque_rgba();
+        for (label, bytes) in [
+            ("no-exif-png", encode_png_with_exif(&raw_png, None)),
+            ("malformed-exif-png", encode_png_with_exif(&raw_png, Some(b"not-a-tiff-header".to_vec()))),
+            ("invalid-code-exif-png", encode_png_with_exif(&raw_png, Some(exif_orientation_chunk(99)))),
+        ] {
+            let path = dir.path().join(format!("{label}.png"));
+            std::fs::write(&path, &bytes).unwrap();
+            let decoded = decode_pixels(&bytes).unwrap();
+            assert_eq!(decoded, raw_png, "{label}");
+            let ui_img = Screenshots::decode_file(std::fs::File::open(&path).unwrap(), None).unwrap();
+            assert_color_image_matches_rgba(&ui_img, &raw_png);
+        }
+
+        let no_exif_jpeg = encode_jpeg_with_exif(&raw_jpeg, None);
+        let path = dir.path().join("no-exif.jpg");
+        std::fs::write(&path, &no_exif_jpeg).unwrap();
+        let decoded = decode_pixels(&no_exif_jpeg).unwrap();
+        assert_eq!(decoded.dimensions(), (32, 16));
+        assert!(is_red(decoded.get_pixel(4, 2)));
+        assert!(is_green(decoded.get_pixel(27, 2)));
+        assert!(is_blue(decoded.get_pixel(4, 13)));
+        assert!(is_yellow(decoded.get_pixel(27, 13)));
+        let ui_img = Screenshots::decode_file(std::fs::File::open(&path).unwrap(), None).unwrap();
+        assert_color_image_matches_rgba(&ui_img, &decoded);
+    }
+
+    #[test]
+    fn w53_m29yu_exif_orientation_preserves_decode_limits() {
+        use image::metadata::Orientation;
+        assert_eq!(oriented_dimensions((6, 4), Orientation::NoTransforms), (6, 4));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::Rotate180), (6, 4));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::FlipHorizontal), (6, 4));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::FlipVertical), (6, 4));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::Rotate90), (4, 6));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::Rotate270), (4, 6));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::Rotate90FlipH), (4, 6));
+        assert_eq!(oriented_dimensions((6, 4), Orientation::Rotate270FlipH), (4, 6));
+        // 90/270 dimension swap preserves MAX_SHOT_DIM and MAX_RGBA limits identically.
+        assert_eq!(raster_len(2160, 3840), raster_len(3840, 2160));
+        assert_eq!(raster_len(MAX_SHOT_DIM, 1), raster_len(1, MAX_SHOT_DIM));
+        assert_eq!(raster_len(1, MAX_SHOT_DIM + 1), Err(CropError::InvalidSelection));
+        assert_eq!(raster_len(3000, 4000), Err(CropError::TooLarge));
     }
 }
