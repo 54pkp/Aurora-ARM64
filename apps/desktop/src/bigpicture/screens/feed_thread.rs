@@ -234,12 +234,15 @@ fn route_available(bp: &BigPicture, app: &SteamApp) -> bool {
         && !app.demo && !app.exiting && !bp.in_game() && app.state.playing.is_none()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
 }
-fn uncovered(bp:&BigPicture,app:&SteamApp,ctx:&Context)->bool {
+fn uncovered_without_focus(bp:&BigPicture,app:&SteamApp,ctx:&Context)->bool {
     route_available(bp,app) && !app.overlay.is_visible() && !bp.launch_dialog
         && !bp.launch_modal_owns_input() && !bp.cloud_conflict.is_open()
         && !bp.osk_open() && !bp.guide_chord_sheet && bp.game_gear_menu.is_none()
         && bp.menu.is_none() && bp.quick_access.is_none()
-        && !super::super::reader_frame_marked(ctx,"covered") && super::super::handoff::focused(ctx)
+        && !super::super::reader_frame_marked(ctx,"covered")
+}
+fn uncovered(bp:&BigPicture,app:&SteamApp,ctx:&Context)->bool {
+    uncovered_without_focus(bp,app,ctx) && super::super::handoff::focused(ctx)
 }
 
 pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
@@ -254,11 +257,17 @@ pub(super) fn capture_editor(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     }
     let Some(stored)=saved(ctx) else{return;};
     let Ok(mut reader)=stored.lock() else {return;};
-    let owned=allowed && uncovered(bp,app,ctx) && reader.origin.source(bp,app)
+    let same_reader=allowed && uncovered_without_focus(bp,app,ctx) && reader.origin.source(bp,app)
         .is_some_and(|post|reader.visit.is_current(&app.state,post,reader.origin.language));
     let editor=reader.actions.editor.is_some();
     let private=reader.actions.engaged();
     let access=reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current);
+    if editor && same_reader && access && cover.is_none() && card::focus_only_blur(ctx) {
+        reader.actions.pause_editor_focus(ctx);
+        presses.clear(); bp.focus.take_press(); bp.recording_fresh_a=false;
+        return;
+    }
+    let owned=same_reader && super::super::handoff::focused(ctx);
     if owned && cover.is_none() && private && !access {
         // Exact scope survives, but its read/access proof does not.
         let scroll = ThreadScroll::capture(bp.scroller("page"), reader.scale);
@@ -613,6 +622,15 @@ pub(super) fn page(
     let Ok(mut reader) = saved.lock() else {
         return status_thread::draw(bp, ui, f, top, screen, 0, Stage::Unknown, &[], false, false).0;
     };
+    if reader.origin == origin && reader.actions.editor.is_some()
+        && uncovered_without_focus(bp,f.app,ui.ctx()) && ui.is_enabled() && ui.is_visible() && ui.opacity()>=0.99
+        && card::focus_only_blur(ui.ctx()) && origin.source(bp,f.app).is_some_and(|post|
+            reader.visit.is_current(&f.app.state,post,language))
+        && reader.access.as_ref().is_some_and(HomeFriendThreadAccess::is_current)
+    {
+        if real_pass { reader.actions.pause_editor_focus(ui.ctx()); }
+        return f.view.height();
+    }
     let valid = reader.origin == origin && active && origin.source(bp, f.app).is_some_and(|post| {
         if real_pass { reader.visit.keep_visible(&f.app.state, post, language) }
         else { reader.visit.is_current(&f.app.state, post, language) }
