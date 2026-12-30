@@ -11633,6 +11633,7 @@ impl eframe::App for SteamApp {
         }
         let root_chat_was_covered = !self.root_chat_notice_clear();
         if !big_picture||!signed_in||self.exiting||self.hidden{
+            self.bigpicture.retire_group_visit();
             crate::bigpicture::retire_saver_shots(&ctx);
         }
         if big_picture && signed_in {

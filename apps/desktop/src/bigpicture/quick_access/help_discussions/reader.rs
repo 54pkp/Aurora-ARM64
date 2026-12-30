@@ -3,7 +3,7 @@
 //! uses a clipboard, captures content, posts, or persists an author/body.
 use super::Visit;
 use super::super::{DrawerRows, SectionState, Gap12, qam, qam_full_text_layout, paint};
-use client::hub::big_picture_topics::{Language, TopicId, Read, Page, TopicPage, ThreadPage, Failure};
+use client::hub::big_picture_topics::{Language, TopicId, Read, Page, Failure};
 use egui::{Color32, Id, Rect, pos2, vec2};
 use i18n::t;
 use ui::widgets as w;
@@ -145,14 +145,12 @@ impl Presented {
     }
 }
 
-enum Status { Idle, Waiting(Ticket), Ready(Page), Failed(Problem) }
-#[derive(Clone, Copy, PartialEq)]
-struct Layout { clip: Rect, span_min: f32, span_max: f32, scale: f32 }
+enum Status { Idle, Waiting(Ticket), Ready(Read), Failed(Problem) }
 struct Bookmark {
-    page: TopicPage,
+    read: Read,
+    topic: TopicId,
+    ordinal: usize,
     position: Position,
-    revision: u64,
-    layout: Option<Layout>,
 }
 pub(in crate::bigpicture::quick_access) struct View {
     scope: Option<Scope>,
@@ -161,18 +159,18 @@ pub(in crate::bigpicture::quick_access) struct View {
     read: Option<Read>,
     status: Status,
     bookmark: Option<Bookmark>,
+    returning: Option<Bookmark>,
     // Monotonic across visits for ABA retirement. No persisted state.
     attempt: u64,
     revision: u64,
     // Monotonic source for unique revisions even after a prior list is restored.
     ordinal: u64,
-    layout: Option<Layout>,
     gate: Presented,
 }
 impl Default for View {
     fn default() -> Self {
         Self { scope: None, access: Access::Unavailable, opener: None, read: None,
-            status: Status::Idle, bookmark: None, attempt: 0, revision: 0, ordinal: 0, layout: None, gate: Presented::default() }
+            status: Status::Idle, bookmark: None, returning: None, attempt: 0, revision: 0, ordinal: 0, gate: Presented::default() }
     }
 }
 
@@ -186,7 +184,7 @@ impl View {
     }
     pub fn close(&mut self) {
         self.scope = None; self.opener = None; self.read = None;
-        self.status = Status::Idle; self.bookmark = None; self.access = Access::Unavailable; self.layout = None;
+        self.status = Status::Idle; self.bookmark = None; self.returning = None; self.access = Access::Unavailable;
         self.gate.retire();
     }
 
@@ -213,6 +211,13 @@ impl View {
         Id::unique(("qam-group-reader-post", visit, self.revision, ordinal))
     }
     fn home_position(&self) -> Position { Position::new(self.action_id(Action::Back), 0.0, false) }
+    pub(super) fn focus(&self) -> Id { self.home_position().focus }
+    pub(super) fn discard_page(&mut self, problem: Problem) -> Option<Position> {
+        if !matches!(self.status, Status::Ready(_)) { return None; }
+        self.bookmark = None; self.returning = None;
+        self.status = Status::Failed(problem);
+        self.bump().then(|| self.home_position())
+    }
 
     fn begin(&mut self, read: Read) -> Option<Intent> {
         let scope = self.scope?;
@@ -229,42 +234,50 @@ impl View {
     /// Receipt is consumed only for this exact outstanding read, attempt,
     /// visit, owner/login, transport, language and authority generation.
     /// Returns a local landing for the host after focus.end; no chained read.
-    pub fn complete(&mut self, ticket: Ticket, result: Result<Page, Problem>) -> Option<Position> {
+    pub fn complete(&mut self, ticket: Ticket, result: Result<&Page, Problem>) -> Option<Position> {
         if self.scope != Some(ticket.scope) || self.access != Access::Ready
             || !ticket.scope.eligible() || !matches!(&self.status, Status::Waiting(expected) if *expected == ticket) {
             return None;
         }
-        let result = result.and_then(|p| if valid_page(ticket.read, &p) { Ok(p) } else { Err(Problem::Parsed(Failure::WrongPage)) });
+        let result = result.and_then(|p| if valid_page(ticket.read, p) { Ok(p) } else { Err(Problem::Parsed(Failure::WrongPage)) });
         self.status = match result {
-            Ok(p) => Status::Ready(p),
+            Ok(_) => Status::Ready(ticket.read),
             Err(e) => {
-                if e.revoke() { self.bookmark = None; }
+                if e.revoke() { self.bookmark = None; self.returning = None; }
                 Status::Failed(e)
             }
         };
         if !self.bump() { return None; }
+        if let Ok(Page::Topics(page)) = result && let Some(bookmark) = self.returning.take()
+            && bookmark.read == page.read {
+            // The old page was revoked by the next request. Only the new,
+            // validated receipt can restore the old topic (or its nearest
+            // stable ordinal when that topic no longer exists).
+            if let Some(row) = page.rows.iter().find(|row| row.id == bookmark.topic)
+                .or_else(|| page.rows.get(bookmark.ordinal.min(page.rows.len().saturating_sub(1)))) {
+                return Some(Position::new(self.action_id(Action::Topic(row.id)),
+                    bookmark.position.scroll, false));
+            }
+        }
         Some(self.home_position())
     }
 
-    fn back(&mut self) -> Option<Intent> {
+    pub(super) fn back(&mut self) -> Option<Intent> {
         if self.read.is_some_and(|r| r.topic().is_some()) && let Some(bookmark) = self.bookmark.take() {
-            self.read = Some(bookmark.page.read);
-            self.status = Status::Ready(Page::Topics(bookmark.page));
-            self.revision = bookmark.revision;
-            self.gate.retire();
-            let mut position = bookmark.position;
-            // Preserve exact scroll for identical layout. On real zoom or
-            // viewport reflow keep the old scroll as the starting point but
-            // let the existing scroller reveal the exact restored focus row.
-            position.manual &= bookmark.layout == self.layout;
-            return Some(Intent::Restore(position));
+            self.read = Some(bookmark.read);
+            self.status = Status::Idle;
+            self.returning = Some(bookmark);
+            if !self.bump() { return None; }
+            // Lane.admit invalidates every earlier read. B does not submit
+            // another one: the explicit Open discussions row is required.
+            return Some(Intent::Restore(Position::new(self.action_id(Action::Load), 0.0, false)));
         }
         let origin = self.opener?;
         self.close();
         Some(Intent::Exit(origin))
     }
 
-    fn accept(&mut self, key: Action, scroll: f32) -> Option<Intent> {
+    fn accept(&mut self, key: Action, scroll: f32, page: Option<&Page>) -> Option<Intent> {
         if key == Action::Back { return self.back(); }
         if self.access != Access::Ready || !self.scope.is_some_and(Scope::eligible) { return None; }
         let current = self.read?;
@@ -272,18 +285,21 @@ impl View {
             Action::Load if matches!(&self.status, Status::Idle) => self.begin(current),
             Action::Retry if matches!(&self.status, Status::Failed(p) if p.retryable()) => self.begin(current),
             Action::Topic(id) => {
-                let Status::Ready(Page::Topics(page)) = &self.status else { return None; };
-                if !page.rows.iter().any(|row| row.id == id) { return None; }
+                if !matches!(self.status, Status::Ready(read) if read == current) { return None; }
+                let Some(Page::Topics(page)) = page.filter(|p| valid_page(current, p)) else { return None; };
+                let ordinal = page.rows.iter().position(|row| row.id == id)?;
                 let next = Read::thread(id, 1, current.language())?;
-                let bookmark = Bookmark { page: page.clone(), position: Position::new(self.action_id(key), scroll, true), revision: self.revision, layout: self.layout };
+                let bookmark = Bookmark { read: page.read, topic: id, ordinal,
+                    position: Position::new(self.action_id(key), scroll, true) };
                 let intent = self.begin(next)?;
                 self.bookmark = Some(bookmark);
                 Some(intent)
             }
             Action::Page(target) => {
-                let (next, prev) = match &self.status {
-                    Status::Ready(Page::Topics(page)) => (page.next, previous(page.read)),
-                    Status::Ready(Page::Thread(page)) => (page.next, previous(page.read)),
+                if !matches!(self.status, Status::Ready(read) if read == current) { return None; }
+                let (next, prev) = match page.filter(|p| valid_page(current, p)) {
+                    Some(Page::Topics(page)) => (page.next, previous(page.read)),
+                    Some(Page::Thread(page)) => (page.next, previous(page.read)),
                     _ => return None,
                 };
                 if Some(target) != next && Some(target) != prev { return None; }
@@ -295,7 +311,7 @@ impl View {
 
     /// Host uses its existing transparent DrawerRows scroll body and passes
     /// the actual current scope/neutral/B witness. No navigation on paint.
-    pub fn draw(&mut self, rows: &mut DrawerRows<'_>, style: Option<Gap12>, input: FrameInput) -> Option<Intent> {
+    pub fn draw(&mut self, rows: &mut DrawerRows<'_>, style: Option<Gap12>, input: FrameInput, page: Option<&Page>) -> Option<Intent> {
         let access = if input.access == Access::Ready && !input.scope.eligible() { Access::Unavailable } else { input.access };
         if self.scope != Some(input.scope) || self.access != access {
             // Never even paint the previous visit on a different surface.
@@ -312,17 +328,21 @@ impl View {
             self.gate.retire();
             return None;
         }
-        self.layout = Some(Layout { clip: rows.clip.intersect(rows.ui.clip_rect()),
-            span_min: rows.span.min, span_max: rows.span.max, scale: rows.s });
         if active && input.back { self.gate.retire(); return self.back(); }
         let frame = ctx.cumulative_frame_nr();
         let neutral = input.neutral && rows.ui.input(|i| !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released());
         let before = rows.active;
         rows.active = active;
-        let (painted, activated) = draw_body(self,rows,style);
+        // Full page validation happened at its exact receipt; each paint
+        // merely checks the live borrowed target, with no per-frame cloning.
+        let page = page.filter(|p| match p {
+            Page::Topics(page) => self.read == Some(page.read),
+            Page::Thread(page) => self.read == Some(page.read),
+        });
+        let (painted, activated) = draw_body(self,rows,style,page);
         rows.active = before;
         let key = self.gate.accept(frame,self.revision,active,neutral,&painted,activated)?;
-        self.accept(key,input.scroll)
+        self.accept(key,input.scroll,page)
     }
 }
 
@@ -440,7 +460,7 @@ fn action(rows: &mut DrawerRows<'_>, style: Option<Gap12>, id: Id, key: Action, 
     (witness,accepted && witness.is_some())
 }
 
-fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>)->(Vec<Painted>,Option<Action>) {
+fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>, page:Option<&Page>)->(Vec<Painted>,Option<Action>) {
     let mut painted=Vec::new();
     let mut hits=Vec::new();
     let mut button=|rows:&mut DrawerRows<'_>,key:Action,label:&str,enabled:bool|{
@@ -461,14 +481,17 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>)->(Vec<Pa
             Access::Unavailable=>t!("Discussion unavailable"),
         },false);
     } else {
-        match &view.status {
-            Status::Idle=>button(rows,Action::Load,t!("Open discussions"),true),
-            Status::Waiting(_)=>paragraph(rows,t!("Waiting for discussion response"),false),
-            Status::Failed(problem)=>{
+        match (&view.status, page) {
+            (Status::Idle,_)=>{
+                if view.returning.is_some() { paragraph(rows,t!("Open discussions to reload the list."),false); }
+                button(rows,Action::Load,t!("Open discussions"),true);
+            },
+            (Status::Waiting(_),_)=>paragraph(rows,t!("Waiting for discussion response"),false),
+            (Status::Failed(problem),_)=>{
                 paragraph(rows,problem.label(),false);
                 if problem.retryable() {button(rows,Action::Retry,t!("Try again"),true);}
             }
-            Status::Ready(Page::Topics(page))=>{
+            (Status::Ready(_),Some(Page::Topics(page)))=>{
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
                 if page.rows.is_empty() {paragraph(rows,t!("No discussions"),false);}
                 for row in &page.rows {
@@ -481,7 +504,7 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>)->(Vec<Pa
                 if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
                 else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
             }
-            Status::Ready(Page::Thread(page))=>{
+            (Status::Ready(_),Some(Page::Thread(page)))=>{
                 paragraph(rows,page.title.as_str(),true);
                 paragraph(rows,&format!("{} {}",t!("Page"),page.read.page()),false);
                 post_anchor(rows,view.post_id(0),t!("Original post"));
@@ -498,6 +521,7 @@ fn draw_body(view:&View, rows:&mut DrawerRows<'_>, style:Option<Gap12>)->(Vec<Pa
                 if let Some(next)=page.next {button(rows,Action::Page(next),t!("Next"),true);}
                 else if page.has_more {paragraph(rows,t!("Discussion page limit reached"),false);}
             }
+            (Status::Ready(_),None)=>paragraph(rows,t!("Discussion unavailable"),false),
         }
     }
     let hit=if hits.contains(&Action::Back) {Some(Action::Back)}
@@ -519,7 +543,7 @@ mod tests {
     }
     fn origin()->Position { Position::new(Id::unique("test-qam-report-opener"),67.0,true) }
     fn load(view:&mut View)->Ticket {
-        let Some(Intent::Read{ticket,..})=view.accept(Action::Load,0.0) else {panic!("explicit load");};
+        let Some(Intent::Read{ticket,..})=view.accept(Action::Load,0.0,None) else {panic!("explicit load");};
         ticket
     }
     fn page(read:Read,title:&str)->Page {
@@ -568,18 +592,18 @@ mod tests {
         assert!(matches!(v.status,Status::Idle));
         assert!(v.observe(Some(one),Access::Ready,origin()).is_none());
         let first=load(&mut v);
-        assert!(v.accept(Action::Load,0.0).is_none());
+        assert!(v.accept(Action::Load,0.0,None).is_none());
         assert!(v.complete(first,Err(Problem::TimedOut)).is_some());
         assert!(matches!(v.status,Status::Failed(Problem::TimedOut)));
-        let Some(Intent::Read{ticket:second,..})=v.accept(Action::Retry,0.0) else {panic!("retry");};
+        let Some(Intent::Read{ticket:second,..})=v.accept(Action::Retry,0.0,None) else {panic!("retry");};
         assert!(first.attempt()!=second.attempt() && first.read()==second.read());
-        assert!(v.complete(first,Ok(page(first.read(),"Late"))).is_none());
+        assert!(v.complete(first,Ok(&page(first.read(),"Late"))).is_none());
         assert!(v.observe(Some(scope(2)),Access::Ready,origin()).is_some());
-        assert!(v.complete(second,Ok(page(second.read(),"Old generation"))).is_none());
+        assert!(v.complete(second,Ok(&page(second.read(),"Old generation"))).is_none());
         assert!(matches!(v.status,Status::Idle));
         let third=load(&mut v);
         assert!(v.complete(third,Err(Problem::Denied)).is_some());
-        assert!(v.accept(Action::Retry,0.0).is_none());
+        assert!(v.accept(Action::Retry,0.0,None).is_none());
         v.observe(None,Access::Unavailable,origin());
         assert!(v.scope.is_none() && v.read.is_none() && v.bookmark.is_none() && matches!(v.status,Status::Idle));
     }
@@ -589,22 +613,31 @@ mod tests {
         let mut v=View::default();
         v.observe(Some(scope(1)),Access::Ready,origin());
         let r=load(&mut v);
-        v.complete(r,Ok(page(r.read(),"Same title")));
-        assert!(v.accept(Action::Topic(TopicId::new(77).unwrap()),9.0).is_none());
+        let list=page(r.read(),"Same title");
+        v.complete(r,Ok(&list));
+        assert!(v.accept(Action::Topic(TopicId::new(77).unwrap()),9.0,Some(&list)).is_none());
         let key=Action::Topic(TopicId::new(42).unwrap());
         let id=v.action_id(key);
-        let Some(Intent::Read{ticket:topic,..})=v.accept(key,138.5) else {panic!("thread read");};
+        let Some(Intent::Read{ticket:topic,..})=v.accept(key,138.5,Some(&list)) else {panic!("thread read");};
         assert_eq!(topic.read().topic().unwrap().get(),42);
-        assert!(v.complete(topic,Ok(thread(topic.read()))).is_some());
-        assert!(matches!(v.status,Status::Ready(Page::Thread(_))));
+        assert!(v.complete(topic,Ok(&thread(topic.read()))).is_some());
+        assert!(matches!(v.status,Status::Ready(read) if read==topic.read()));
         let Some(Intent::Restore(pos))=v.back() else {panic!("restore list");};
-        assert!(pos.focus==id && pos.scroll==138.5 && pos.manual);
-        assert_eq!(v.action_id(key),id);
-        assert!(matches!(v.status,Status::Ready(Page::Topics(_))));
+        assert_eq!(pos.focus,v.action_id(Action::Load));
+        assert!(matches!(v.status,Status::Idle));
+        let bookmark=v.returning.as_ref().expect("typed return bookmark, no page");
+        assert!(bookmark.position.focus==id && bookmark.position.scroll==138.5 && bookmark.position.manual);
+        assert_eq!(bookmark.read,r.read());
+        assert_eq!(bookmark.topic,TopicId::new(42).unwrap());
+        let reread=load(&mut v);
+        assert_eq!(reread.read(),r.read());
+        let pos=v.complete(reread,Ok(&list)).expect("fresh list receipt");
+        assert!(pos.focus==v.action_id(key) && pos.scroll==138.5 && !pos.manual);
+        assert!(matches!(v.status,Status::Ready(read) if read==r.read()));
         let Some(Intent::Exit(pos))=v.back() else {panic!("exit");};
         assert!(pos==origin());
         assert!(v.scope.is_none() && v.bookmark.is_none());
-        assert!(v.complete(topic,Ok(thread(topic.read()))).is_none());
+        assert!(v.complete(topic,Ok(&thread(topic.read()))).is_none());
     }
 
     #[test]
@@ -614,19 +647,19 @@ mod tests {
         v.observe(Some(s),Access::Ready,origin());
         let r=load(&mut v);
         let wrong=Read::thread(TopicId::new(42).unwrap(),1,s.language).unwrap();
-        assert!(v.complete(r,Ok(thread(wrong))).is_some());
+        assert!(v.complete(r,Ok(&thread(wrong))).is_some());
         assert!(matches!(v.status,Status::Failed(Problem::Parsed(Failure::WrongPage))));
-        let Some(Intent::Read{ticket,..})=v.accept(Action::Retry,0.0) else {panic!("retry");};
-        assert!(v.complete(ticket,Ok(page(ticket.read(),"Current"))).is_some());
+        let Some(Intent::Read{ticket,..})=v.accept(Action::Retry,0.0,None) else {panic!("retry");};
+        assert!(v.complete(ticket,Ok(&page(ticket.read(),"Current"))).is_some());
         let mut offline=s;
         offline.visit.online=false;
         v.observe(Some(offline),Access::Offline,origin());
         assert!(matches!(v.status,Status::Idle) && v.bookmark.is_none());
-        assert!(v.accept(Action::Load,0.0).is_none());
-        assert!(v.complete(ticket,Ok(page(ticket.read(),"Old"))).is_none());
+        assert!(v.accept(Action::Load,0.0,None).is_none());
+        assert!(v.complete(ticket,Ok(&page(ticket.read(),"Old"))).is_none());
         let bad=Scope{authorization_epoch:0,..s};
         v.observe(Some(bad),Access::Ready,origin());
-        assert!(v.access==Access::Unavailable && v.accept(Action::Load,0.0).is_none());
+        assert!(v.access==Access::Unavailable && v.accept(Action::Load,0.0,None).is_none());
     }
 
     // Production renderer + actual Focus / egui input; no test-only shortcut
@@ -646,7 +679,7 @@ mod tests {
                     focus.begin(&body,None,press);
                     let mut rows=DrawerRows{ui:&body,theme:&theme,focus:&mut focus,clip:full,
                         span:Rangef::new(35.0,505.0),y:20.0,s:scale,active:true,place:Place::Page,open_style:true};
-                    nav=v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:!press&&!back,back,scroll:0.0});
+                    nav=v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:!press&&!back,back,scroll:0.0},None);
                     focused=rows.focus.focused().map(|(r,_)|r);
                 });
                 assert!(!out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(_))));
@@ -679,14 +712,14 @@ mod tests {
             let ctx=Context::default();ui::install_fonts(&ctx);
             let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(250.0,620.0));let theme=Theme::daylight();
             let mut v=View::default();let s=scope(1);v.observe(Some(s),Access::Ready,origin());
-            let ticket=load(&mut v);v.complete(ticket,Ok(page(ticket.read(),title.trim())));
+            let ticket=load(&mut v);let current=page(ticket.read(),title.trim());v.complete(ticket,Ok(&current));
             let mut focus=Focus::default();let mut extent=0.0;
             let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
                 let body=clipped_child(ui,screen,screen);
                 focus.begin(&body,None,false);
                 let mut rows=DrawerRows{ui:&body,theme:&theme,focus:&mut focus,clip:screen,span:Rangef::new(12.0,238.0),
                     y:12.0,s:scale,active:true,place:Place::Page,open_style:true};
-                assert!(v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:true,back:false,scroll:0.0}).is_none());
+                assert!(v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:true,back:false,scroll:0.0},Some(&current)).is_none());
                 extent=rows.y;
             });
             assert!(extent>100.0);

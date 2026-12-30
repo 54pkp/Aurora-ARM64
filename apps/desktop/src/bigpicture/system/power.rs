@@ -11,6 +11,34 @@ use std::collections::VecDeque;
 
 use std::path::{Path, PathBuf};
 
+/// Read-only local session witness for the explicit native discussion
+/// visit. A successful power capability query is not this witness.
+#[derive(Clone, PartialEq, Eq)]
+pub(in crate::bigpicture) struct DiscussionLocalSession {
+    // Opaque bus owner/session object identity, never exposed as user text.
+    owner: String,
+    session: String,
+    active: bool,
+    remote: bool,
+    locked: bool,
+}
+impl DiscussionLocalSession {
+    pub(in crate::bigpicture) fn is_clear(&self) -> bool {
+        self.active && !self.remote && !self.locked
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::bigpicture) async fn read_discussion_local_session() -> Option<DiscussionLocalSession> {
+    live::read_discussion_local_session().await.ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(in crate::bigpicture) async fn read_discussion_local_session() -> Option<DiscussionLocalSession> {
+    // No independently authenticated local lock/session source on this host.
+    None
+}
+
 /// The existing ROOT battery banner owns its own cancel target. Reserve the
 /// area which was actually laid out, rather than infer a countdown from a
 /// battery percentage or reroute any of the power-state transitions.
@@ -2343,6 +2371,39 @@ mod live {
         reply.body().deserialize().map_err(|_| Failure::Failed)
     }
 
+    async fn discussion_session_flags(connection: &Connection, owner: &str, session: &str)
+        -> Result<[bool; 3], Failure> {
+        let mut values = [false; 3];
+        for (i, property) in ["Active", "Remote", "LockedHint"].into_iter().enumerate() {
+            let reply = call_verified(connection, owner, session, PROPS, "Get", &(SESSION, property)).await?;
+            let value: OwnedValue = reply.body().deserialize().map_err(|_| Failure::Failed)?;
+            values[i] = bool::try_from(value).map_err(|_| Failure::Failed)?;
+        }
+        Ok(values)
+    }
+
+    /// Existing verified no-auto-start login1 source, read-only. The exact
+    /// process session and unique logind owner must survive the observation.
+    /// Read each required boolean twice; absence, mismatch or wrong types
+    /// cannot be treated as an unlocked local foreground session.
+    pub(super) async fn read_discussion_local_session() -> Result<super::DiscussionLocalSession, Failure> {
+        within(Duration::from_millis(1800), async {
+            let (connection, owner) = open().await?;
+            let pid = std::process::id();
+            let session = get_session(&connection, owner.as_str(), pid).await?;
+            let first = discussion_session_flags(&connection, owner.as_str(), session.as_str()).await?;
+            let second = discussion_session_flags(&connection, owner.as_str(), session.as_str()).await?;
+            let again = get_session(&connection, owner.as_str(), pid).await?;
+            let current_owner: OwnedUniqueName = bus_call(&connection, "GetNameOwner", LOGIN).await?
+                .body().deserialize().map_err(|_| Failure::Failed)?;
+            if first != second || again != session || current_owner != owner {
+                return Err(Failure::Blocked(Blocked::LoginUnavailable));
+            }
+            Ok(super::DiscussionLocalSession { owner: owner.as_str().to_owned(),
+                session: session.as_str().to_owned(), active: first[0], remote: first[1], locked: first[2] })
+        }).await
+    }
+
     async fn lock_availability(connection: &Connection, owner: &str, pid: u32) -> Result<Availability, Failure> {
         let session = get_session(connection, owner, pid).await?;
         let reply =
@@ -3906,4 +3967,19 @@ fn w11_idle_source_and_lock_readback_are_independent_and_fail_closed() {
         row("sleep", "Aurora", "block", 11, 8), row("sleep", "Aurora", "block", 12, 7)];
     assert_eq!(read_own_idle_lock_scope(&rows, 7, 11), IdleLockScope { idle: true, sleep: false });
     assert_eq!(read_own_idle_lock_scope(&[row("sleep", "Aurora", "block-weak", 11, 7)], 7, 11), IdleLockScope::default());
+}
+
+#[cfg(test)]
+#[test]
+fn w52_group_local_session_requires_all_three_exact_observations() {
+    for active in [false, true] {
+        for remote in [false, true] {
+            for locked in [false, true] {
+                let observed = DiscussionLocalSession {
+                    owner: ":synthetic".into(), session: "/synthetic".into(), active, remote, locked
+                };
+                assert_eq!(observed.is_clear(), active && !remote && !locked);
+            }
+        }
+    }
 }

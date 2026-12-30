@@ -3462,6 +3462,8 @@ pub struct QuickAccess {
     instance: u64,
     visit: u64,
     report: help_report::Flow,
+    group_visit: help_discussions::host::Host,
+    native_group_authority: Option<NativeGroupAuthority>,
     last_wake_epoch: u64,
 }
 
@@ -3598,6 +3600,8 @@ impl QuickAccess {
             instance: NEXT_DRAWER_INSTANCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             visit: 1,
             report: help_report::Flow::default(),
+            group_visit: help_discussions::host::Host::default(),
+            native_group_authority: None,
             last_wake_epoch: current_wake_epoch(),
         }
     }
@@ -3656,6 +3660,7 @@ impl QuickAccess {
     pub(super) fn system_focus(&mut self, focused: bool) {
         self.controls.focus(focused);
         if !focused {
+            self.retire_group_visit();
             self.mic_gain_request = None;
             self.qam_output = QamOutputUi::default();
             self.steam_recording.manual.clear_input();
@@ -4038,7 +4043,35 @@ impl QuickAccess {
         }
     }
 
+    /// Retire only the discussion visit (including its pending read) when
+    /// another owner suppresses this drawer before its next paint.
+    pub(in crate::bigpicture) fn retire_group_visit(&mut self) {
+        self.native_group_authority = None;
+        if let Some(origin) = self.group_visit.retire() {
+            origin.apply(&mut self.help_state);
+            self.pending = PendingInput { block_activate: true, ..Default::default() };
+            self.tab_motion = QamTabMotion::default();
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn observe_group_native_authority(&mut self, root: &BigPicture,
+        app: &super::SteamApp, ctx: &egui::Context, front: bool) {
+        self.native_group_authority = None;
+        if !front || !root.active || root.pin_modal_open() || root.is_lock_screen_active()
+            || !super::handoff::focused(ctx) || ctx.will_discard()
+            || ManagedHudSession::current(app, root.playback).is_none() {
+            self.retire_group_visit();
+            return;
+        }
+        let (family, pin, revision) = group_pin_access(root, &app.state);
+        self.native_group_authority = Some(NativeGroupAuthority {
+            key: group_native_key(app, ctx), family, pin, revision,
+        });
+    }
+
     fn reset_help_visit(&mut self) {
+        self.retire_group_visit();
         if let Some(origin) = self.help_visit.origin() {
             enter_help_view(&mut self.help_state, origin.id());
             self.help_visit = HelpVisit::Root;
@@ -6187,6 +6220,70 @@ impl NativeQamPaint {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NativeGroupKey {
+    frame: u64, viewport: egui::ViewportId, owner: u64, launch: u64,
+    login: u64, game_instance: u64, playing: Option<AppId>, revision: u64, wake: u64,
+}
+#[derive(Clone, Copy)]
+struct NativeGroupAuthority {
+    key: NativeGroupKey,
+    family: client::session::group_board::LocalGate,
+    pin: client::session::group_board::LocalGate,
+    revision: u64,
+}
+
+fn group_native_key(app: &super::SteamApp, ctx: &egui::Context) -> NativeGroupKey {
+    let (login, game_instance) = app.qam_identity_epochs();
+    NativeGroupKey { frame: ctx.cumulative_frame_nr(), viewport: ctx.viewport_id(),
+        owner: app.state.steam_id, launch: app.state.launch_epoch, login, game_instance,
+        playing: app.state.playing, revision: app.state.playing_revision, wake: current_wake_epoch() }
+}
+fn group_pin_access(bp: &BigPicture, state: &client::State)
+    -> (client::session::group_board::LocalGate, client::session::group_board::LocalGate, u64) {
+    use client::session::group_board::LocalGate;
+    use super::system::family_pin::{PinLoadEvidence, PinLockState, PinSessionScope, RestrictedSurface};
+    let session = PinSessionScope::new(crate::offline_ui::session_owner(state), state.launch_epoch);
+    let reconciled = session.is_some() && bp.pin_session_scope == session;
+    match bp.pin_controller.as_ref() {
+        Some(ctrl) if bp.pin_modal_open() || ctrl.mandatory_required() ||
+            ctrl.state() != PinLockState::Unlocked => (LocalGate::Blocked, LocalGate::Blocked, ctrl.group_access_revision()),
+        Some(ctrl) if reconciled && ctrl.group_access_revision() != 0 &&
+            ctrl.load_evidence() != PinLoadEvidence::Unknown => (
+            if ctrl.can_access_surface(RestrictedSurface::Store) &&
+                ctrl.can_access_surface(RestrictedSurface::Settings) { LocalGate::Clear } else { LocalGate::Blocked },
+            LocalGate::Clear, ctrl.group_access_revision()),
+        _ => (LocalGate::Unknown, LocalGate::Unknown, 0),
+    }
+}
+fn group_local_access(bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context,
+    visible: bool, logged_in: bool, drawer_surface: bool, visit_id: u64,
+    native: Option<NativeGroupAuthority>) -> (client::session::group_board::LocalAccess, u64) {
+    use client::session::group_board::{LocalAccess, LocalGate};
+    let state = &f.app.state;
+    let witness = native.filter(|proof| proof.key == group_native_key(f.app, ctx));
+    let (family, pin, revision) = if drawer_surface {
+        witness.map_or((LocalGate::Unknown, LocalGate::Unknown, 0),
+            |proof| (proof.family, proof.pin, proof.revision))
+    } else { group_pin_access(bp, state) };
+    let auth = logged_in && !f.app.demo && !f.app.exiting && !super::qa_state::ui_enabled(ctx)
+        && client::session::group_read_scope::GroupReadScope::capture(state, visit_id).is_some();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let normal_gui = if drawer_surface {
+        witness.is_some() && ManagedHudSession::current(f.app, bp.playback).is_some()
+            && super::handoff::focused(ctx)
+    } else { f.app.ambient_root_foreground(ctx) };
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let normal_gui = !drawer_surface && ctx.viewport_id() == egui::ViewportId::ROOT
+        && super::handoff::focused(ctx);
+    // Only the ordinary authenticated native GUI dispatch is an OOBE/kiosk
+    // negative proof; never infer those facts from Steam's Online bit alone.
+    let normal = if visible && auth && normal_gui { LocalGate::Clear }
+        else if !visible { LocalGate::Blocked } else { LocalGate::Unknown };
+    (LocalAccess { normal_visible_entry: normal, family, pin, oobe: normal,
+        kiosk: normal, remote_lock: LocalGate::Unknown }, revision)
+}
+
 fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool {
     !bp.osk_open() && super::osk::painted_keyboard_rect(ctx).is_none()
         && !bp.pin_modal_open() && !bp.is_lock_screen_active()
@@ -6369,6 +6466,7 @@ fn show_with_geometry(
     }
     if !steam_skin && drawer.section == Section::Media { drawer.select(Section::System); }
     if !steam_skin && drawer.help_active {
+        drawer.retire_group_visit();
         drawer.help_active = false;
     }
     if let Some(cue) = drawer.pending_sound.take() {
@@ -6454,6 +6552,7 @@ fn show_with_geometry(
     // as well. A seat without a keyboard still accepts controller input.
     let focused = !bp.chat_input_blocked && super::handoff::focused(ui.ctx());
     if !focused {
+        drawer.retire_group_visit();
         drawer.perf_status.leave();
         drawer.pending = PendingInput::default();
         drawer.stop.0 = None;
@@ -6463,6 +6562,7 @@ fn show_with_geometry(
     if drawer.help_owner != help_owner || !focused || !bp.active
         || bp.pin_modal_open() || bp.is_lock_screen_active() || current_wake_epoch() != drawer.last_wake_epoch
     {
+        drawer.retire_group_visit();
         if drawer.help_visit.origin().is_some() {
             // A text draft belongs to one visit and one current foreground owner.
             drawer.queue_help_back();
@@ -6719,7 +6819,9 @@ fn show_with_geometry(
             && !bp.launch_dialog && !bp.guide_chord_sheet && bp.menu.is_none(),
         decky_subpage, &input, active_rail_tabs, section.focus.current,
     );
-    let help_focus = if help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+    let help_focus = if help_active && drawer.group_visit.is_open() {
+        Some(drawer.group_visit.focus())
+    } else if help_active && matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
         Some(scoped_help_report_focus(&drawer.report))
     } else {
         help_active.then(|| drawer.help_visit.default_focus()).flatten()
@@ -7007,8 +7109,10 @@ fn show_with_geometry(
     if !color_visible {
         drawer.panel_rate = None;
     }
-    let motion_allowed =
-        qam_motion_foreground && !close && body_ui.is_rect_visible(body_clip);
+    // The group visit owns borrowed remote content. Never retain its
+    // shapes in outgoing tab transitions after its permission is retired.
+    let motion_allowed = !drawer.group_visit.is_open()
+        && qam_motion_foreground && !close && body_ui.is_rect_visible(body_clip);
     let motion_layer = body_ui.layer_id();
     let motion_scope = motion_allowed.then_some(QamTabScope {
         owner: (f.app.state.steam_id, f.app.state.phase == client::state::Phase::LoggedIn),
@@ -7040,6 +7144,7 @@ fn show_with_geometry(
         })
     });
     let mut help_nav = None;
+    let mut group_nav = None;
     if voice_active || help_active || active_section != Section::Friends {
         drawer.voice_gesture.revoke();
     }
@@ -7078,7 +7183,42 @@ fn show_with_geometry(
         }
         voice_origin.is_some()
     } else if help_active {
-        help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
+        help_nav = if drawer.group_visit.is_open() {
+            // B uses the existing fresh scoped Help edge, even though the
+            // generic body input gate intentionally suppresses that frame.
+            let ctx = rows.ui.ctx();
+            let group_visible = steam_skin && focused && bp.active && modal_clear
+                && native_qam_uncovered(bp, ctx) && !animating && !close
+                && !editing && !f.app.exiting && !f.app.demo
+                && drawer.closing.is_none() && steam_tab_clicked.is_none() && tab_clicked.is_none()
+                && ctx.current_pass_index() == 0 && !ctx.will_discard()
+                && rows.ui.is_visible() && ui.is_enabled() && !rows.ui.is_sizing_pass()
+                && rows.ui.opacity() >= 0.99 && body_clip.is_finite()
+                && body_clip.is_positive() && rows.ui.is_rect_visible(body_clip);
+            let owner = report_scope.filter(|scope| scope.login != 0)
+                .map(|scope| (scope.account, scope.login));
+            let (access, pin_revision) = group_local_access(bp, f, ctx,
+                group_visible, logged_in, drawer_surface, drawer.visit, drawer.native_group_authority.take());
+            let identity = help_discussions::host::Identity {
+                visit: help_discussions::Visit {
+                    owner, transport: f.app.state.launch_epoch, drawer: drawer.instance,
+                    visit: drawer.visit, page: bp.page_focus_epoch.checked_add(1).unwrap_or(0), viewport: ctx.viewport_id(),
+                    online: f.app.state.online(),
+                },
+                connection: f.app.state.connection_attempt_floor, wake: wake_epoch,
+                game: f.app.state.playing, playing_revision: f.app.state.playing_revision, game_instance,
+                pin_revision,
+                language: client::hub::big_picture_topics::Language::from_steam(i18n::language().steam_name())
+                    .expect("closed Aurora language mapping"),
+            };
+            let neutral = !input.press && !input.help_back && !input.block_activate
+                && input.dir.is_none() && ctx.input(|i| !i.key_down(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space) && !i.key_down(egui::Key::Escape));
+            group_nav = drawer.group_visit.frame(&mut rows, gap12, identity, access,
+                group_visible, neutral, input.help_back, section.scroll.pos,
+                &f.app.state, &f.app.client, &f.app._rt);
+            None
+        } else if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
             draw_scoped_help_report(
                 &mut rows,
                 gap12,
@@ -7736,8 +7876,33 @@ fn show_with_geometry(
         }
         ui.ctx().request_repaint();
     }
+    if !close && steam_tab_clicked.is_none() && tab_clicked.is_none() && let Some(nav) = group_nav {
+        let (position, back) = match nav {
+            help_discussions::host::Navigation::Position(pos) => (pos, false),
+            help_discussions::host::Navigation::Exit(pos) => (pos, true),
+        };
+        position.apply(section);
+        section.focus.take_press();
+        if back { play_sound(ui.ctx(), bp, f, Cue::Back); }
+        ui.ctx().request_repaint();
+    }
     if !close && steam_tab_clicked.is_none() && let Some(nav) = help_nav {
         ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
+        if nav == HelpNav::OpenDiscussions {
+            // The opener has been actually painted and activated this pass.
+            // Enter a local reader; only its distinct fresh Load gesture may
+            // submit a request. Preserve original copy and draft state.
+            let origin = help_discussions::reader::Position {
+                focus: qa_id("help-report-discussions"), scroll: section.scroll.pos, manual: true,
+            };
+            drawer.group_visit.open(origin);
+            drawer.tab_motion = QamTabMotion::default();
+            enter_help_view(section, drawer.group_visit.focus());
+            // The reader's own new-geometry neutral gate prevents carrying
+            // the original open edge into Load. No cross-tab body fence.
+            play_sound(ui.ctx(), bp, f, Cue::Confirm);
+            ui.ctx().request_repaint();
+        } else {
         let leaving_report = nav == HelpNav::Back
             && matches!(&drawer.help_visit, HelpVisit::Report { .. });
         drawer.footer_help_visit = drawer.footer_help_visit.wrapping_add(1);
@@ -7755,6 +7920,7 @@ fn show_with_geometry(
         let back = matches!(nav, HelpNav::Back | HelpNav::ReportFocus { back: true, .. });
         play_sound(ui.ctx(), bp, f, if back { Cue::Back } else { Cue::Confirm });
         ui.ctx().request_repaint();
+        }
     }
     if !bp.active {
         return None;
@@ -17061,6 +17227,7 @@ enum HelpNav {
     ShowShortcuts,
     Back,
     ReportFocus { id: Id, back: bool },
+    OpenDiscussions,
 }
 
 fn enter_help_view(state: &mut SectionState, id: Id) {
@@ -17106,7 +17273,7 @@ fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav,
             }
             return;
         }
-        HelpNav::Enter(_) => return,
+        HelpNav::Enter(_) | HelpNav::OpenDiscussions => return,
     }
     if let Some(id) = visit.default_focus() { enter_help_view(state, id); }
 }
@@ -17506,9 +17673,9 @@ fn draw_scoped_help_report(
     help_caption(rows, &HelpEntry::Report.label());
     let stage = report.stage;
     let mut copy = None;
+    let mut open_discussions = false;
     let draw_link = |rows: &mut DrawerRows<'_>, report: &mut help_report::Flow, key: &str| {
         draw_qam_recording_note(rows, t!("Report a Bug opens Steam's public Big Picture discussions."));
-        draw_qam_recording_note(rows, t!("Native discussion browsing is unavailable in Aurora."));
         // The complete immutable destination is part of the same measured
         // action; a narrow/zoomed viewport must reveal this row before copy.
         let label = format!("{}\n{}", t!("Copy link"), help_discussions::URL);
@@ -17528,6 +17695,8 @@ fn draw_scoped_help_report(
     match stage {
         Stage::Home => {
             copy = draw_link(rows, report, "help-report-copy");
+            let (accepted, full) = action(rows, "help-report-discussions", t!("Open discussions"), report.scope().is_some());
+            open_discussions = accepted && full;
             if report.scope().is_some() {
                 draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
                 if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
@@ -17592,6 +17761,9 @@ fn draw_scoped_help_report(
     }
     // Copy is intentionally deferred until all competing Back/route actions
     // have been checked. Only the fixed public URL may ever be emitted.
+    if open_discussions && report.stage == stage && copy.is_none() {
+        return Some(HelpNav::OpenDiscussions);
+    }
     if report.stage == stage && let Some(url) = copy {
         rows.ui.ctx().copy_text(url.to_owned());
         report.record_queued_copy(frame);
@@ -20754,4 +20926,23 @@ fn w105_qam_mic_level_never_fabricates_77_and_tracks_live_provider_state() {
     for key in ["brightness", "volume", "system-airplane", "system-wifi", "system-bluetooth", "night-mode", "auto-scale-ui"] {
         assert!(focus.exists(qa_id(key)), "remaining control `{key}` must stay focusable");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_qam_group_hidden_root_retires_only_group_and_restores_original_focus() {
+    let mut drawer = QuickAccess::new(0.0, Section::System);
+    drawer.select_steam_tab(SteamRailTab::Help);
+    apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state,
+        HelpNav::Enter(HelpEntry::Report), HelpSupport::Offline);
+    let origin = help_discussions::reader::Position {
+        focus: qa_id("help-report-discussions"), scroll: 23.0, manual: true,
+    };
+    drawer.group_visit.open(origin);
+    drawer.retire_group_visit();
+    assert!(!drawer.group_visit.is_open());
+    assert!(matches!(drawer.help_visit, HelpVisit::Report { .. }));
+    assert_eq!(drawer.help_state.focus.current, Some(origin.focus));
+    assert_eq!(drawer.help_state.scroll.pos, origin.scroll);
+    assert!(drawer.pending.block_activate && !drawer.pending.press);
 }

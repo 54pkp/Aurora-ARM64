@@ -1,11 +1,12 @@
 //! The verified public Report a Bug destination for an unenumerated device.
-//! No managed group-browser authority is available: this is a local,
-//! explicit clipboard handoff only. No request, browser launch or report send.
+//! The fixed link copy stays local; the independent native reader/host may
+//! submit an explicit authenticated read only. No browser launch or report send.
 
 pub(super) const URL: &str = "https://steamcommunity.com/groups/bigpicture/discussions/4/";
 
-// Independent read-only view; host/authorization hookup remains separate.
+// Independent native read-only view and checked host. Copy never grants read authority.
 pub(super) mod reader;
+pub(super) mod host;
 
 /// Native scope is not serialized, nor is any of it appended to the URL.
 /// A signed-out/offline visit can copy a public link, but changes in owner,
