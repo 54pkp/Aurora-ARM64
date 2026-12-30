@@ -461,6 +461,9 @@ pub(crate) struct MainMenuScope {
     pub login: u64,
     pub playing_revision: u64,
     pub page: u64,
+    // The exact same signed personal-session witness as the real top bar.
+    // None is not a personal route; ordinary public menu rows remain usable.
+    pub account: Option<(model::SteamId,u64)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -485,6 +488,7 @@ struct PresentedRow {
 struct RunningRootOwner {
     owner: model::SteamId,
     login: u64,
+    account: Option<(model::SteamId,u64)>,
     playing_revision: u64,
     app: Option<AppId>,
     shortcut: Option<ShortcutRunningIdentity>,
@@ -892,6 +896,7 @@ pub(crate) fn draw_with_shortcut(
         let owner = RunningRootOwner {
             owner: scope.owner,
             login: scope.login,
+            account: scope.account,
             playing_revision: scope.playing_revision,
             app: model.running_game.as_ref().map(|game| game.app_id),
             shortcut: shortcut.map(|game| game.identity),
@@ -1305,7 +1310,7 @@ mod tests {
                 sealed_ticket:Some(ticket),savable_ms:Some(3000),recent:None}),can_switch_windows:false});
         let replay=main_menu_item_id("running-save-replay").with((launch,ticket));
         let recording=main_menu_item_id("running-recording");
-        let scope=MainMenuScope{owner:101,login:7,playing_revision:12,page:8};
+        let scope=MainMenuScope{owner:101,login:7,playing_revision:12,page:8, account: None};
         let mut focus=Focus::default();focus.current=Some(replay);
         let mut scroll=Scroller::default();let mut selection=MainMenuSelection::default();
         let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
@@ -1347,7 +1352,7 @@ mod tests {
             let replay = main_menu_item_id("running-save-replay").with((launch, ticket));
             let new_replay = main_menu_item_id("running-save-replay").with((launch, replacement));
             let recording = main_menu_item_id("running-recording");
-            let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8 };
+            let scope = MainMenuScope { owner: 101, login: 7, playing_revision: 12, page: 8, account: None };
             let mut focus = Focus::default();
             focus.current = Some(replay);
             let mut scroll = Scroller::default();
@@ -1402,7 +1407,7 @@ mod tests {
                 notes_available: false, recording_available: false, recording: None, can_switch_windows: false,
             }), ..sample_idle_model(MainMenuRoute::Home)
         };
-        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
         let changed = MainMenuScope { playing_revision: 4, ..scope };
         let resume = main_menu_item_id("resume-game");
         let stop = main_menu_item_id("stop");
@@ -1457,7 +1462,7 @@ mod tests {
                 let mut focus = Focus::default();
                 let power = main_menu_item_id("power");
                 focus.current = Some(power);
-                let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+                let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
                 let next = MainMenuScope { playing_revision: 4, ..scope };
                 let pos = pos2(screen.right() - 20.0, screen.top() + 80.0);
                 // Wayland's primary pointer projection, well outside either body.
@@ -1514,6 +1519,7 @@ mod tests {
             login: 7,
             playing_revision: 12,
             page: 8,
+            account: None,
         };
         let mut focus = Focus::default();
         focus.current = stay;
@@ -1568,7 +1574,7 @@ mod tests {
     fn w52_running_back_only_restores_the_opener_for_the_same_launch() {
         let root = running_game_item_id();
         let home = main_menu_item_id("home");
-        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
         for (direct, next_app, next_scope) in [
             (false, Some(42), scope),
             (false, Some(42), MainMenuScope { playing_revision: 5, ..scope }),
@@ -1704,7 +1710,7 @@ mod tests {
         let model = MainMenuModel {
             running_game: Some(game), ..sample_idle_model(MainMenuRoute::Home)
         };
-        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
         let changed = MainMenuScope { playing_revision: 5, ..scope };
         let key = main_menu_item_id("stop");
         let click = |pos, pressed| Event::PointerButton {
@@ -1775,7 +1781,7 @@ mod tests {
         };
         let game_rows = build_running_game_rows(&running);
         let game = MainMenuModel { running_game: Some(running), ..sample_idle_model(MainMenuRoute::Home) };
-        let before = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
+        let before = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
         let after = MainMenuScope { playing_revision: 4, ..before };
         let home = main_menu_item_id("home");
         let power = main_menu_item_id("power");
@@ -1857,13 +1863,25 @@ mod tests {
 
     #[test]
     fn w52_stale_root_click_in_a_new_menu_scope_cannot_refocus_settings() {
+        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4, account: None };
+        assert_stale_root_click_drains(scope,MainMenuScope{page:5,..scope});
+    }
+
+    #[test]
+    fn w52_steam_menu_same_account_new_personal_generation_retires_old_contact() {
+        let scope=MainMenuScope{owner:1,login:2,playing_revision:3,page:4,account:Some((1,7))};
+        assert_stale_root_click_drains(scope,MainMenuScope{account:Some((1,8)),..scope});
+        assert_stale_root_click_drains(scope,MainMenuScope{account:None,..scope});
+        let unknown=MainMenuScope{account:None,..scope};
+        assert_stale_root_click_drains(unknown,scope);
+    }
+
+    fn assert_stale_root_click_drains(scope:MainMenuScope,next:MainMenuScope) {
         use egui::{Event, Modifiers, PointerButton};
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
         let model = sample_idle_model(MainMenuRoute::Home);
-        let scope = MainMenuScope { owner: 1, login: 2, playing_revision: 3, page: 4 };
-        let next = MainMenuScope { page: 5, ..scope };
         let home = main_menu_item_id("home");
         let settings = main_menu_item_id("settings");
         let mut focus = Focus::default();
@@ -2021,7 +2039,7 @@ mod tests {
         let row = &build_idle_menu_rows(&sample_idle_model(MainMenuRoute::Home))[0];
         let rect = Rect::from_min_size(pos2(20.0, 30.0), vec2(100.0, 40.0));
         let before = MenuPresentation {
-            frame: 10, scope: MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 0 },
+            frame: 10, scope: MainMenuScope { owner: 1, login: 2, page: 3, playing_revision: 0, account: None },
             viewport: egui::ViewportId::ROOT, running: None, shortcut: None,
             right_pane: false, in_game_drawer: false,
         };
@@ -2054,7 +2072,7 @@ mod tests {
         focus.current = Some(main_menu_item_id("home"));
         let mut scroll = Scroller::default();
         let mut selection = MainMenuSelection::default();
-        let scope = MainMenuScope { owner: 10, login: 20, playing_revision: 0, page: 30 };
+        let scope = MainMenuScope { owner: 10, login: 20, playing_revision: 0, page: 30, account: None };
 
         let mut frame = |scope, active, stick_input, press| {
             let mut outcome = (None, false);
@@ -2083,6 +2101,15 @@ mod tests {
         assert_eq!(frame(new_page, false, false, true), None, "inactive drawer cannot select");
         assert_eq!(frame(new_page, true, false, true), None, "inactive frame cannot arm drawer");
         assert_eq!(frame(new_page, true, false, true), Some(MainMenuTarget::Tab(Tab::Home)));
+
+        let signed=MainMenuScope{account:Some((10,7)),..new_page};
+        assert_eq!(frame(signed,true,false,true),None,"old personal scope cannot spend A");
+        assert_eq!(frame(signed,true,false,true),Some(MainMenuTarget::Tab(Tab::Home)));
+        let changed=MainMenuScope{account:Some((10,8)),..signed};
+        assert_eq!(frame(changed,true,false,true),None,"same login, changed signed generation");
+        assert_eq!(frame(changed,true,false,true),Some(MainMenuTarget::Tab(Tab::Home)));
+        assert_eq!(frame(signed,true,false,true),None,"ABA cannot replay a prior selection");
+        assert_eq!(frame(signed,true,false,true),Some(MainMenuTarget::Tab(Tab::Home)));
     }
 
     #[test]
