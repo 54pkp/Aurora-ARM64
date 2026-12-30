@@ -621,6 +621,16 @@ impl ViewLayoutSnapshot {
     pub(super) fn set_pad_input(&mut self, pad: bool) { self.pad_input = pad; }
     pub(super) fn set_browse_available(&mut self, available:bool) {self.browse_available=available;}
 
+    // A short gap in the device proof may preserve *only* a genuinely empty
+    // read-only sheet. No saved template/config, preview, or prior device
+    // projection may come across that gap.
+    pub(super) fn device_neutral_empty(&self) -> bool {
+        self.document.is_none() && self.preview_document.is_none()
+            && self.resolved_identity.is_none() && self.resolved_digest.is_none()
+            && self.preview_identity.is_none() && self.details.is_empty()
+            && self.saved_gyro.is_none() && self.saved_rear.is_none() && self.rear_device.is_none()
+    }
+
     // Only a genuine parsed source and its selected group can own the
     // diagram. An explicitly empty group still belongs to that source;
     // a partial rear bank or a missing/failed source does not.
@@ -1339,7 +1349,11 @@ pub(super) fn draw_selected(
     let drag_id = scope.back_id().with(("diagram-body", selection.group, selection.surface == ViewSurface::Desktop));
     let armed = armed && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard();
-    let drag = (armed && column.is_positive()).then(|| ui.interact(column, drag_id, egui::Sense::drag()));
+    // A drag-only background can own the contact immediately, reporting a
+    // drag stop even for a stationary tab tap. Give egui the same click/drag
+    // threshold used by the foreground controls; real swipes still scroll
+    // this column and suppress activation through their release.
+    let drag = (armed && column.is_positive()).then(|| ui.interact(column, drag_id, egui::Sense::click_and_drag()));
     let dragging = drag.as_ref().is_some_and(|hit| hit.dragged_by(egui::PointerButton::Primary));
     let drag_owned = dragging || drag.as_ref().is_some_and(|hit| hit.drag_stopped());
     let dy = if dragging { ui.input(|input| input.pointer.delta().y) } else { 0.0 };
@@ -2274,13 +2288,19 @@ mod tests {
         let left=scope.surface_id(ViewSurface::Desktop);
         let mut focus=Focus::default();
         focus.current=Some(left);
-        let render=|focus:&mut Focus,events:Vec<Event>,armed|{
+        let mut tick=0;
+        let mut render=|focus:&mut Focus,events:Vec<Event>,armed|{
+            tick+=1;
             let mut result=None;
-            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+            let mut output=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,
+                time:Some(f64::from(tick)/60.0),focused:true,..Default::default()},|ui|{
                 focus.begin(ui,None,false);
                 let (_,intent)=draw_selected(ui,focus,10.0,30.0,600.0,1.5,scope,&snapshot,&choice,
                     selection,false,armed);
-                result=intent;
+                if let Some(intent)=intent {
+                    assert_eq!(ui.ctx().current_pass_index(),0,"a replay cannot issue a tab action");
+                    assert!(result.replace(intent).is_none(),"one tab action per physical release");
+                }
             });
             output.textures_delta.clear();
             (result,output.shapes)
@@ -2300,6 +2320,14 @@ mod tests {
         assert_eq!(render(&mut focus,vec![Event::PointerMoved(pos)],true).0,None);
         assert_eq!(render(&mut focus,vec![edge(true)],true).0,None);
         assert_eq!(render(&mut focus,vec![edge(false)],true).0,Some(ViewLayoutIntent::SelectSurface(ViewSurface::Desktop)));
+        // The same foreground tab must not receive a tap when the contact
+        // actually scrolls. Finish over the original hit to test ownership,
+        // not merely the pointer landing outside the rectangle.
+        let away=pos+vec2(0.0,30.0);
+        assert_eq!(render(&mut focus,vec![Event::PointerMoved(pos),edge(true)],true).0,None);
+        assert_eq!(render(&mut focus,vec![Event::PointerMoved(away)],true).0,None);
+        assert_eq!(render(&mut focus,vec![Event::PointerMoved(pos)],true).0,None);
+        assert_eq!(render(&mut focus,vec![edge(false)],true).0,None);
 
         let mut wrapped=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
             let text="A VERY LONG LOCALIZED SURFACE LABEL";

@@ -231,6 +231,26 @@ impl ViewDevices {
         devices.sort();Self(devices)
     }
 }
+// Distinguish the passive inventory from a generation receipt which can age
+// out after 250 ms. The remembered generation here is only a rejection fence:
+// it never authenticates a saved mapping, a Browse request or a later read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceWitness { Current, EmptyOnly, Replaced }
+
+impl ViewDevices {
+    fn refresh_empty(&mut self, observed: &Self) -> bool {
+        if self.0.len() != observed.0.len()
+            || self.0.windows(2).any(|p| p[0].0 == p[1].0)
+            || !self.0.iter().zip(&observed.0).all(|(old, new)|
+                old.0 == new.0 && old.1 == new.1 && old.2 == new.2 && old.3 == new.3
+                    && old.4.zip(new.4).is_none_or(|(a, b)| a == b))
+        { return false; }
+        for (old, new) in self.0.iter_mut().zip(&observed.0) {
+            old.4 = old.4.or(new.4);
+        }
+        true
+    }
+}
 struct ActiveView {
     origin: ViewOrigin,
     devices: Option<ViewDevices>,
@@ -252,6 +272,17 @@ struct ActiveView {
 }
 
 impl ActiveView {
+    fn check_devices(&mut self, observed: &ViewDevices) -> DeviceWitness {
+        let empty = self.read == Some(ReadState::Missing) && self.choice == BindingChoice::Auto
+            && self.gyro_document.is_none() && !matches!(&self.gyro_cfg, Ok(Some(_)))
+            && self.snapshot.device_neutral_empty();
+        let Some(previous) = self.devices.as_mut() else { return DeviceWitness::Current; };
+        if previous == observed { return DeviceWitness::Current; }
+        if !empty || !previous.refresh_empty(observed) { return DeviceWitness::Replaced; }
+        if observed.0.iter().all(|pad| pad.4.is_some()) { DeviceWitness::Current }
+        else { DeviceWitness::EmptyOnly }
+    }
+
     fn read_key(&self) -> ReadKey {
         ReadKey { origin: self.origin.clone(), choice: self.choice.clone(), generation: self.scope.generation }
     }
@@ -817,6 +848,21 @@ fn view_read_relayout(previous:Option<(&ViewLayoutSnapshot,ViewSelection)>,view:
     (changed||footer_moved,(changed&&!stable)||retired_group_button||retired_footer,footer_moved)
 }
 
+fn apply_read_relayout(focus: &mut crate::bigpicture::focus::Focus,
+    previous: Option<(&ViewLayoutSnapshot,ViewSelection)>, view: &ActiveView) -> bool {
+    let (relayout, redirect, footer_moved)=view_read_relayout(previous,view,focus.current);
+    if footer_moved {
+        focus.take_press();
+        focus.retire_drawer_pointer_for_repaint();
+    }
+    if redirect {
+        focus.take_press();
+        focus.current=Some(view.scope.surface_id(view.selection.surface));
+        focus.by_pointer=false;
+    }
+    relayout
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn update_read(bp: &mut BigPicture, ctx: &Context) {
     if !owner_is_foreground(bp) || !handoff::focused(ctx) { return; }
@@ -828,18 +874,8 @@ fn update_read(bp: &mut BigPicture, ctx: &Context) {
         let previous=state.active.as_ref().map(|view|(view.snapshot.clone(),view.selection));
         if read_revision_current(&key.origin, &key.choice) && publish_read(state, &key, payload, ctx) {
             if let Some(view) = state.active.as_ref() {
-                let (relayout,redirect,footer_moved)=view_read_relayout(previous.as_ref()
-                    .map(|(snapshot,selection)|(snapshot,*selection)),view,bp.focus.current);
-                reveal_new_group=relayout;
-                if footer_moved {
-                    bp.focus.take_press();
-                    bp.focus.retire_drawer_pointer_for_repaint();
-                }
-                if redirect {
-                    bp.focus.take_press();
-                    bp.focus.current=Some(view.scope.surface_id(view.selection.surface));
-                    bp.focus.by_pointer=false;
-                }
+                reveal_new_group=apply_read_relayout(&mut bp.focus, previous.as_ref()
+                    .map(|(snapshot,selection)|(snapshot,*selection)),view);
             }
             ctx.request_repaint();
         }
@@ -891,9 +927,33 @@ fn open_from_hit(
     begin(bp, ui.ctx(), origin, &choice, &name, document.as_ref())
 }
 
+// Native reads have their own authority and single-flight lifecycle. Keep
+// the renderer testable with a synthetic completed read, never a test login
+// or a live action-set lookup on an ARM test runner.
+fn refresh_active_read(bp: &mut BigPicture, ctx: &Context) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let current = |bp: &BigPicture| bp.settings.layout_view.active.as_ref()
+            .is_none_or(|view| view.read.is_none() || read_revision_current(&view.origin, &view.choice));
+        if !current(bp) { return false; }
+        update_read(bp, ctx);
+        current(bp)
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = (bp, ctx); true }
+}
+
 fn draw_active(
     bp: &mut BigPicture, ui: &Ui, origin: Option<&ViewOrigin>, choice: &BindingChoice,
     left: f32, top: f32, width: f32, scale: f32,
+) -> Option<f32> {
+    draw_active_with(bp, ui, origin, choice, left, top, width, scale, refresh_active_read)
+}
+
+fn draw_active_with(
+    bp: &mut BigPicture, ui: &Ui, origin: Option<&ViewOrigin>, choice: &BindingChoice,
+    left: f32, top: f32, width: f32, scale: f32,
+    refresh: impl FnOnce(&mut BigPicture, &Context) -> bool,
 ) -> Option<f32> {
     if bp.settings.layout_view.closed_in_frame == Some(ui.ctx().cumulative_frame_nr()) {
         return Some(0.0);
@@ -905,21 +965,9 @@ fn draw_active(
         invalidate_for_origin(bp, origin);
         return Some(0.0); // Never expose or activate the editor on a retiring frame.
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        // The page validated owner/login/visit/wake/copy above. Recheck the
-        // independently changing client choice and revisions at publication
-        // as well as on worker entry/exit; no stale snapshot survives a race.
-        if view.read.is_some() && !read_revision_current(&view.origin, &view.choice) {
-            invalidate_for_origin(bp, origin);
-            return Some(0.0);
-        }
-        update_read(bp, ui.ctx());
-        if bp.settings.layout_view.active.as_ref().is_some_and(|view| view.read.is_some()
-            && !read_revision_current(&view.origin, &view.choice)) {
-            invalidate_for_origin(bp, origin);
-            return Some(0.0);
-        }
+    if !refresh(bp, ui.ctx()) {
+        invalidate_for_origin(bp, origin);
+        return Some(0.0);
     }
     // update_read may replace the snapshot in this very pass. Always paint
     // keyboard/pad hints from the actual host mode after that replacement.
@@ -1010,18 +1058,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     let origin = live_origin(bp, ui, f, game);
     let saved = client::app_binding(game);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    if let Some(expected)=bp.settings.layout_view.active.as_ref().and_then(|view|view.devices.as_ref()) {
-        // Use the same already-running passive UI reader, not an independent
-        // device probe/request. Changed generation or membership retires all
-        // source/focus receipts before another worker result can be published.
-        let current=ViewDevices::from_snapshot(&client::poll_controllers());
-        if expected!=&current {
-            invalidate_for_origin(bp,origin.as_ref());
-            return Some(0.0);
-        }
+    let device_witness = bp.settings.layout_view.active.as_mut()
+        .filter(|view| view.devices.is_some())
+        .map_or(DeviceWitness::Current, |view|
+            view.check_devices(&ViewDevices::from_snapshot(&client::poll_controllers())));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if device_witness == DeviceWitness::Replaced {
+        invalidate_for_origin(bp, origin.as_ref());
+        return Some(0.0);
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let browse_available=super::controller_layout::view_browse_available(bp,ui,f,game);
+    let browse_available = device_witness == DeviceWitness::Current
+        && super::controller_layout::view_browse_available(bp,ui,f,game);
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let browse_available=false;
     // Refresh only from same READY origin. Dropping a proof always revokes
@@ -1065,6 +1113,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, game: AppI
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let rear_status=RearViewReadback::Unknown;
     if let Some(view)=bp.settings.layout_view.active.as_mut(){
+        if view.browse_available != browse_available {
+            // Back and Browse share a changing footer: a contact on the old
+            // geometry must not be accepted by the new one.
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.settings.layout_view.browse_pending = None;
+        }
         view.browse_available=browse_available;
         if cfg!(all(target_os = "linux", target_arch = "aarch64"))
             && matches!(view.read,Some(ReadState::Ready | ReadState::Missing)) {
@@ -1864,9 +1919,14 @@ mod tests {
                     (true,true,true));
                 assert_eq!(view_read_relayout(Some((&previous,selection)),current,Some(scope.surface_id(ViewSurface::Gamepad))),
                     (true,false,true));
+                assert!(apply_read_relayout(&mut bp.focus,Some((&previous,selection)),current));
+                assert_eq!(bp.focus.current,Some(scope.surface_id(current.selection.surface)));
+                assert!(!bp.focus.take_press(),"the old Back confirm must already be retired");
                 assert!(transition_frame(&bp,ui.ctx()));
                 // Same-frame old confirmation is not a Back or a new map action.
-                assert!(draw_active(&mut bp,ui,Some(&origin),&choice,20.0,20.0,860.0,1.5).is_some());
+                assert!(draw_active_with(&mut bp,ui,Some(&origin),&choice,20.0,20.0,860.0,1.5,
+                    |bp,_| bp.settings.layout_view.active.as_ref().is_some_and(|v|
+                        v.read_key()==key && v.read==Some(if mapped {ReadState::Ready}else{ReadState::Missing}))).is_some());
                 assert!(is_open(&bp));
             });
             result.textures_delta.clear();
@@ -1880,6 +1940,75 @@ mod tests {
         });
         back.textures_delta.clear();
         assert_eq!(doc.write(),original);
+    }
+
+    #[test]
+    fn m19l_a_lb_rb_missing_view_keeps_real_tabs_and_only_b_returns_to_parent() {
+        let ctx = Context::default();
+        ui::install_fonts(&ctx);
+        let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+        let choice = BindingChoice::Auto;
+        virtual_open(&ctx, &mut bp, &origin, &choice);
+        let devices = |generation| ViewDevices(vec![("fixture".into(),"fixture",1,2,generation)]);
+        let view = bp.settings.layout_view.active.as_mut().unwrap();
+        let scope = view.scope;
+        let key = view.read_key();
+        view.read = Some(ReadState::Checking);
+        view.devices = Some(devices(Some(7)));
+        assert!(publish_read(&mut bp.settings.layout_view, &key, synthetic_payload(Ok(None)), &ctx));
+        let refresh = |bp: &mut BigPicture, _: &Context| bp.settings.layout_view.active.as_ref()
+            .is_some_and(|v| v.read_key()==key && v.read==Some(ReadState::Missing));
+        for (press, proof, witness, expected) in [
+            (None, Some(7), DeviceWitness::Current, ViewSurface::Gamepad),
+            (Some(Press::Lb), Some(7), DeviceWitness::Current, ViewSurface::Desktop),
+            (Some(Press::Rb), None, DeviceWitness::EmptyOnly, ViewSurface::Gamepad),
+            (None, Some(7), DeviceWitness::Current, ViewSurface::Gamepad),
+        ] {
+            let mut output = ctx.run_ui(fixture_input(vec![]), |ui| {
+                let mut edges: Vec<_> = press.iter().copied().map(|p| (p,false)).collect();
+                assert!(capture(&mut bp,ui.ctx(),&mut edges,true) && edges.is_empty());
+                let view = bp.settings.layout_view.active.as_mut().unwrap();
+                assert_eq!(view.check_devices(&devices(proof)), witness);
+                assert_eq!(view.selection, ViewSelection { surface: expected, group: 0 });
+                assert!(!view.snapshot.has_source_mapping(view.selection));
+                assert_eq!(bp.focus.current, Some(scope.surface_id(expected)));
+                bp.focus.begin(ui,None,false);
+                assert!(draw_active_with(&mut bp,ui,Some(&origin),&choice,20.0,20.0,860.0,1.5,refresh).is_some());
+                assert!(bp.focus.exists(scope.surface_id(expected)));
+                assert_eq!(bp.focus.current, Some(scope.surface_id(expected)));
+                assert!(is_open(&bp));
+            });
+            output.textures_delta.clear();
+        }
+        let mut output = ctx.run_ui(fixture_input(vec![]), |ui| {
+            let mut back = vec![(Press::B,false)];
+            assert!(capture(&mut bp,ui.ctx(),&mut back,true) && back.is_empty());
+            assert!(!is_open(&bp));
+            assert_eq!(bp.focus.current, Some(opener_id(42)));
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn m19l_unattested_empty_display_cannot_hide_hotplug_or_authorize_saved_content() {
+        let ctx=Context::default();
+        let (mut bp,origin)=virtual_host(&ctx,ActiveSkin::SteamGameMode);
+        virtual_open(&ctx,&mut bp,&origin,&BindingChoice::Auto);
+        let pad=|name:&str,generation| ViewDevices(vec![(name.to_owned(),"fixture",1,2,generation)]);
+        let view=bp.settings.layout_view.active.as_mut().unwrap();
+        view.devices=Some(pad("one",Some(7)));
+        for read in [ReadState::Checking,ReadState::Failed,ReadState::Preview,ReadState::Ready] {
+            view.read=Some(read);
+            assert_eq!(view.check_devices(&pad("one",None)), DeviceWitness::Replaced);
+        }
+        view.read=Some(ReadState::Missing);
+        assert_eq!(view.check_devices(&pad("one",None)),DeviceWitness::EmptyOnly);
+        assert_eq!(view.check_devices(&pad("one",Some(8))),DeviceWitness::Replaced);
+        assert_eq!(view.check_devices(&pad("other",Some(7))),DeviceWitness::Replaced);
+        assert_eq!(view.check_devices(&ViewDevices(vec![])),DeviceWitness::Replaced);
+        view.devices=Some(pad("one",None));
+        assert_eq!(view.check_devices(&pad("one",Some(7))),DeviceWitness::Current);
+        assert_eq!(view.check_devices(&pad("one",Some(8))),DeviceWitness::Replaced);
     }
 
     #[test]
