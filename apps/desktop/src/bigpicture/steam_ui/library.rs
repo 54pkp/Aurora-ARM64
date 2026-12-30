@@ -4416,7 +4416,7 @@ fn library_warm_art_scope(scope: Option<LibraryGridFocusScope>, art: Option<gap1
     Some(Id::new(("library-art-owner",root,scope.parent.owner,account,scope.login,library_art_language())))
 }
 
-fn library_warm_bucket(app: AppId, px: Vec2) -> Id {
+fn library_warm_bucket(app: AppId, px: egui::Vec2) -> Id {
     // Ask the real widget URL size policy, rather than reimplement its
     // quantization. This string is only hashed, not fetched or stored.
     let uri = w::sized_url(&art::capsule_for_locale(app,library_art_language(),true),px,true);
