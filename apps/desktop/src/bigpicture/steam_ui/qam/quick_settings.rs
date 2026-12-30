@@ -210,6 +210,19 @@ pub(crate) fn bluetooth_navigation_visible(
         && model.bluetooth_enabled == Some(true)
 }
 
+/// Bluetooth's independently fresh display snapshot never grants a write
+/// or Settings route. Keep the host's original raw/permission interlocks.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn bluetooth_disabled_reason(readback: Option<bool>, unavailable: bool,
+    pending: bool, busy: bool, raw_confirmed: bool, accepts_writes: bool) -> Option<&'static str> {
+    if unavailable { Some(t!("Unavailable")) }
+    else if pending { Some(t!("Operation pending")) }
+    else if busy { Some(t!("Busy")) }
+    else if readback.is_none() { Some(t!("Unknown")) }
+    else if !raw_confirmed || !accepts_writes { Some(t!("Read-only")) }
+    else { None }
+}
+
 /// Build the switch from native radio readback, never AP association or an
 /// optimistic requested value. Renderer and dispatcher use the same gate.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -341,6 +354,47 @@ fn w52_bluetooth_navigation_is_confirmed_on_only_and_keeps_real_stock_neighbors(
                         assert!(layout.rows[9].unwrap().rect.bottom() <= layout.rows[6].unwrap().rect.top());
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn w52_bluetooth_snapshot_fallback_and_pending_cannot_own_input() {
+    let mut model = QuickSettingsSectionsModel {
+        brightness_pct: Some(40), can_set_brightness: true, volume_pct: Some(50),
+        volume_muted: false, can_set_volume: true, microphone_pct: Some(30),
+        airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: None,
+        night_mode: Some(false), auto_scale_ui: Some(false),
+    };
+    let id = row_id("system-bluetooth");
+    for (readback, unavailable, pending, busy, raw_confirmed, accepts, expected) in [
+        (Some(true), false, false, true, true, true, Some(t!("Busy"))),
+        (None, false, true, true, true, true, Some(t!("Operation pending"))),
+        (Some(true), false, false, false, false, true, Some(t!("Read-only"))),
+        (Some(false), false, false, false, true, false, Some(t!("Read-only"))),
+        (None, false, false, false, false, true, Some(t!("Unknown"))),
+        (None, true, false, false, false, true, Some(t!("Unavailable"))),
+        (Some(true), false, false, false, true, true, None),
+        (Some(false), false, false, false, true, true, None),
+    ] {
+        model.bluetooth_enabled = readback;
+        let reason = bluetooth_disabled_reason(readback, unavailable, pending, busy, raw_confirmed, accepts);
+        assert_eq!(reason, expected);
+        let availability = QuickSettingsAvailability {
+            bluetooth_disabled: reason, bluetooth_navigation_available: true, ..Default::default()
+        };
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            let pane = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(440.0 * scale, 1050.0 * scale));
+            let span = panel_paint::qam_content_span(pane, scale);
+            let layout = QuickRowsLayout::new(pane, span, pane.top(), scale, &model, availability);
+            let row = layout.rows[5].expect("stock Bluetooth row retained for all readback states");
+            assert_eq!(row.id, id);
+            assert_eq!(row.enabled, expected.is_none() && readback.is_some());
+            assert_eq!(bluetooth_navigation_visible(&model, availability), expected.is_none() && readback == Some(true));
+            if expected.is_some() {
+                let notes = quick_reason_notes(&model, availability, quick_level_reasons(&model, availability));
+                assert!(notes[2].iter().any(|note| note.contains(t!("Bluetooth")) && note.contains(reason.unwrap())));
             }
         }
     }

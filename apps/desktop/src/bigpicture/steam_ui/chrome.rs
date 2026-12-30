@@ -2450,7 +2450,9 @@ pub(crate) fn draw_top_bar(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame<'_>, 
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let bluetooth = {
+    let bluetooth = if f.app.demo {
+        HeaderBluetooth::Hidden
+    } else {
         let (powered,connected)=bp.sys_status.header_bluetooth_readback();
         HeaderBluetooth::from_probe(powered,connected)
     };

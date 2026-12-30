@@ -168,6 +168,32 @@ pub(crate) enum BluetoothPower {
     On,
 }
 
+/// One display-only projection of the freshness-filtered SystemStatus
+/// snapshot. Power and connection are independent, and neither grants writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BluetoothReadback {
+    power: BluetoothPower,
+    connected: bool,
+    pending: bool,
+}
+
+impl BluetoothReadback {
+    pub(crate) fn checked(self) -> Option<bool> {
+        match self.power {
+            BluetoothPower::On => Some(true),
+            BluetoothPower::Off => Some(false),
+            BluetoothPower::Unknown | BluetoothPower::Unavailable => None,
+        }
+    }
+
+    pub(crate) fn unavailable(self) -> bool { self.power == BluetoothPower::Unavailable }
+    pub(crate) fn pending(self) -> bool { self.pending }
+
+    fn header(self) -> (bool, bool) {
+        (self.power == BluetoothPower::On, self.connected)
+    }
+}
+
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Bluetooth {
     pub power: BluetoothPower,
@@ -360,8 +386,7 @@ impl SystemStatus {
             self.wifi_known_disconnected())
     }
     pub(crate) fn header_bluetooth_readback(&self)->(bool,bool) {
-        let powered = self.bluetooth_active();
-        (powered,powered && self.health.bluetooth.connected_count()!=0)
+        self.bluetooth_readback().header()
     }
 
     /// Distinguish an observed, plugged-in Full state from Charging without
@@ -429,11 +454,26 @@ impl SystemStatus {
         }
     }
 
+    pub(crate) fn bluetooth_readback(&self) -> BluetoothReadback {
+        // SystemMonitor::cached_at already reconciles radio and independent
+        // health observations, cutovers, expiry and resume. No second probe,
+        // no cache renewal, and do not mask Bluetooth for audio-only loading.
+        let power = self.effective_bluetooth_power();
+        BluetoothReadback {
+            power,
+            connected: power == BluetoothPower::On && self.health.bluetooth.power == BluetoothPower::On
+                && self.health.bluetooth.connected_count() != 0,
+            pending: self.controls.bluetooth_read_pending(),
+        }
+    }
+
     pub(crate) fn bluetooth_detail(&self) -> String {
-        if self.controls.bluetooth_read_pending() {
+        let readback = self.bluetooth_readback();
+        if readback.pending() {
             return t!("Operation pending").into();
         }
-        match self.effective_bluetooth_power() {
+        match readback.power {
+            BluetoothPower::On if !readback.connected => t!("On").into(),
             BluetoothPower::On => {
                 let devices = &self.health.bluetooth.connected_devices;
                 match devices.as_slice() {
@@ -452,6 +492,8 @@ impl SystemStatus {
     }
 
     pub(crate) fn bluetooth_toggle_target(&self) -> Option<bool> {
+        // Retain this existing command-side API. The QAM must in addition
+        // check its original raw controls and busy/admission gates.
         match self.effective_bluetooth_power() {
             BluetoothPower::On => Some(false),
             BluetoothPower::Off => Some(true),
@@ -2818,6 +2860,54 @@ mod low_battery_direction_tests {
             assert!(!status.battery_discharging());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_bluetooth_readback_agrees_with_header_on_independent_health_and_unknown() {
+    use super::controls::RadioState;
+    let mut sys = SystemStatus::default();
+    let readback = sys.bluetooth_readback();
+    assert_eq!(readback.checked(), None);
+    assert_eq!(sys.header_bluetooth_readback(), (false, false));
+    // Current independent health can prove power/connection while a
+    // separate audio worker is loading, or radio controls are unknown.
+    sys.controls.loading = true;
+    sys.controls.radios.bluetooth = RadioState::Unknown;
+    sys.health.bluetooth = Bluetooth { power: BluetoothPower::On,
+        connected_devices: vec!["synthetic-pad".into()] };
+    let readback = sys.bluetooth_readback();
+    assert_eq!(readback.checked(), Some(true));
+    assert_eq!(readback.header(), (true, true));
+    assert_eq!(sys.header_bluetooth_readback(), readback.header());
+    assert!(sys.bluetooth_detail().contains("synthetic-pad"));
+    // A fresh raw On alone does not prove any device is connected.
+    sys.controls.radios.bluetooth = RadioState::On;
+    sys.health.bluetooth.power = BluetoothPower::Unknown;
+    let readback = sys.bluetooth_readback();
+    assert_eq!(readback.checked(), Some(true));
+    assert_eq!(readback.header(), (true, false));
+    assert_eq!(sys.bluetooth_detail(), t!("On"));
+    // Explicit Off and Unavailable beat old positive health.
+    sys.health.bluetooth.power = BluetoothPower::On;
+    sys.controls.radios.bluetooth = RadioState::Off;
+    assert_eq!(sys.bluetooth_readback().checked(), Some(false));
+    assert_eq!(sys.header_bluetooth_readback(), (false, false));
+    assert_eq!(sys.bluetooth_detail(), t!("Off"));
+    sys.controls.radios.bluetooth = RadioState::Unavailable;
+    assert!(sys.bluetooth_readback().unavailable());
+    assert_eq!(sys.bluetooth_readback().checked(), None);
+    assert_eq!(sys.header_bluetooth_readback(), (false, false));
+    sys.controls.unavailable = true;
+    sys.controls.radios.bluetooth = RadioState::On;
+    assert!(sys.bluetooth_readback().unavailable());
+    assert_eq!(sys.bluetooth_readback().checked(), None);
+    assert_eq!(sys.header_bluetooth_readback(), (false, false));
+    // Freshly retired broker snapshot must never reuse old projected power.
+    sys = SystemStatus::default();
+    assert_eq!(sys.bluetooth_readback().checked(), None);
+    assert_eq!(sys.header_bluetooth_readback(), (false, false));
+    assert_eq!(sys.bluetooth_detail(), t!("Unknown"));
 }
 
 #[cfg(test)]
