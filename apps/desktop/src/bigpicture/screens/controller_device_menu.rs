@@ -148,21 +148,34 @@ fn restore_focus(bp:&mut BigPicture,target:Id,scroll:Scroller){
 fn restore_gear(bp:&mut BigPicture,app:AppId,scroll:Scroller){
     restore_focus(bp,crate::bigpicture::steam_ui::controller::settings_id(app),scroll);
 }
-fn close(bp:&mut BigPicture,restore:bool)->bool{
+const fn retire_restore_policy(
+    uncovered: bool,
+    foreground: bool,
+    same_page: bool,
+    same_origin: bool,
+) -> (bool, bool) {
+    let restore = uncovered && foreground && same_page;
+    (restore, restore && same_origin)
+}
+fn close_focus_target(app: AppId, allow_gear: bool, endpoint_eligible: bool) -> Id {
+    if allow_gear && endpoint_eligible {
+        crate::bigpicture::steam_ui::controller::settings_id(app)
+    } else {
+        crate::bigpicture::steam_ui::controller::choose_layout_id(app)
+    }
+}
+fn close_with_gear(bp:&mut BigPicture,restore:bool,allow_gear:bool)->bool{
     let Some(active)=bp.settings.controller_device_menu.active.take() else{return false;};
     let same=active.origin.same_page(bp);
     if same && restore {
         let app = active.origin.app();
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
-        let eligible = super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers())
-            .as_ref() == Some(&active.origin.endpoint);
+        let eligible = allow_gear
+            && super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers())
+                .as_ref() == Some(&active.origin.endpoint);
         #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
         let eligible = false;
-        let target = if eligible {
-            crate::bigpicture::steam_ui::controller::settings_id(app)
-        } else {
-            crate::bigpicture::steam_ui::controller::choose_layout_id(app)
-        };
+        let target = close_focus_target(app, allow_gear, eligible);
         restore_focus(bp,target,active.scroll);
     }
     let ctx=active.context;
@@ -170,6 +183,9 @@ fn close(bp:&mut BigPicture,restore:bool)->bool{
     bp.settings.controller_device_menu.closed=Some((ctx.clone(),frame,active.origin.app(),active.origin.page_epoch));
     ctx.request_repaint();
     true
+}
+fn close(bp:&mut BigPicture,restore:bool)->bool{
+    close_with_gear(bp,restore,true)
 }
 
 pub(in crate::bigpicture) fn handle_direct_back(bp:&mut BigPicture)->bool{
@@ -193,12 +209,15 @@ pub(in crate::bigpicture) fn capture(bp:&mut BigPicture,ctx:&Context,app:&SteamA
         return false;
     };
     let same=active.origin.current(bp,ctx,app);
-    if !uncovered || !foreground(bp) || !crate::bigpicture::handoff::focused(ctx) || !same {
-        close(bp,false);
+    let same_page=active.origin.same_page(bp);
+    let fg=foreground(bp);
+    if !uncovered || !fg || !crate::bigpicture::handoff::focused(ctx) || !same {
+        let (restore, allow_gear) = retire_restore_policy(uncovered, fg, same_page, same);
+        close_with_gear(bp, restore, allow_gear);
         bp.settings.controller_device_menu.observed.current=None;
-        if uncovered && foreground(bp) && same {presses.clear();return true;}
+        if uncovered && fg && same {presses.clear();return true;}
         // A higher modal or different actual page has its own owner/fence.
-        if uncovered && foreground(bp) && !same && matches!(bp.page(),Page::Controller(_)){
+        if uncovered && fg && !same && matches!(bp.page(),Page::Controller(_)){
             presses.clear();return true;
         }
         return false;
@@ -283,8 +302,8 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
     let active=bp.settings.controller_device_menu.active.as_ref()?;
     if current!=Some(&active.origin)||!active.origin.current(bp,&ctx,f.app)||!foreground(bp){
         if ctx.current_pass_index()==0 && !ctx.will_discard(){
-            let restore=active.origin.same_page(bp);
-            close(bp,restore);
+            let (restore, allow_gear) = retire_restore_policy(true, foreground(bp), active.origin.same_page(bp), false);
+            close_with_gear(bp, restore, allow_gear);
             bp.settings.controller_device_menu.observed.current=None;
         }
         return Some(f.view.height());
@@ -430,4 +449,35 @@ fn w52_device_gear_menu_row_retires_replaced_contact_and_restores_real_gear() {
             out.textures_delta.clear();
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_device_gear_retire_restores_safe_target_without_stealing_modal_or_other_game() {
+    let app = 42;
+    let gear = crate::bigpicture::steam_ui::controller::settings_id(app);
+    let fallback = crate::bigpicture::steam_ui::controller::choose_layout_id(app);
+
+    // Same-page window blur with live origin may restore the gear when eligible.
+    assert_eq!(retire_restore_policy(true, true, true, true), (true, true));
+    assert_eq!(close_focus_target(app, true, true), gear);
+    // Disconnected or replaced device falls back to choose_layout_id.
+    assert_eq!(close_focus_target(app, true, false), fallback);
+    // Same-page origin invalidation (wake/offline/disconnect) restores scroll + safe fallback.
+    assert_eq!(retire_restore_policy(true, true, true, false), (true, false));
+    assert_eq!(close_focus_target(app, false, true), fallback);
+    // Rapid game switch or covering modal never clobbers the new page or modal focus.
+    assert_eq!(retire_restore_policy(true, true, false, false), (false, false));
+    assert_eq!(retire_restore_policy(false, true, true, true), (false, false));
+    assert_eq!(retire_restore_policy(true, false, true, true), (false, false));
+
+    let mut bp = BigPicture::default();
+    bp.stack.push(Page::Controller(app));
+    let mut saved_scroll = Scroller::default();
+    saved_scroll.pos = 64.0;
+    saved_scroll.target = 72.0;
+    restore_focus(&mut bp, close_focus_target(app, false, true), saved_scroll);
+    assert_eq!(bp.focus.current, Some(fallback));
+    assert_eq!(bp.preferred, Some(fallback));
+    assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (64.0, 72.0));
 }

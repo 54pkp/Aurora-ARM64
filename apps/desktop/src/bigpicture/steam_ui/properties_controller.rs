@@ -164,6 +164,18 @@
         assert!(!picker.controller_review_current(
             Some(SteamInputReview { mode: 1, ..review }), reopened,
         ));
+        assert!(!picker.controller_review_current(
+            Some(SteamInputReview { family_mask: 7, ..review }), reopened,
+        ));
+        // Rapid game switch invalidates the open Steam Input dropdown session.
+        assert!(picker.current(Some(opening), 1));
+        assert!(!picker.current(Some(PropertiesDropdownScope { app: 77, ..opening }), 1));
+        // Global family toggles never overwrite an explicit per-game Disable.
+        let all_on = client::FamilyToggles { xbox: true, playstation: true, switch_pro: true, generic: true };
+        assert_eq!(
+            property_family_state_reason(PropertyInputPolicy::DisabledForGame, client::ControllerFamily::Xbox, Some(&all_on)),
+            (t!("Disabled"), Some(t!("Per-game"))),
+        );
     }
     let controller_scope = preference_key.zip(devices).map(|(key, devices)| key.with(devices));
     let link_scope = preference_key.zip(observation.map(|(key, _)| key))
