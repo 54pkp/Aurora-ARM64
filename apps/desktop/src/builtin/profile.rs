@@ -123,6 +123,30 @@ impl ProfileListReturn {
     }
 }
 
+type ProfileBadgeRead = (SteamId, u64, SteamId);
+type ProfileCardRead = (SteamId, u64, SteamId, model::AppId, bool);
+
+fn profile_badge_read(state: &client::State, subject: SteamId) -> Option<ProfileBadgeRead> {
+    let viewer = crate::offline_ui::session_owner(state)?;
+    let epoch = state.launch_epoch;
+    (state.online() && epoch != 0 && subject != 0).then_some((viewer, epoch, subject))
+}
+
+fn profile_card_read(state: &client::State, subject: SteamId, app: model::AppId, foil: bool) -> Option<ProfileCardRead> {
+    let (viewer, epoch, subject) = profile_badge_read(state, subject)?;
+    (app != 0 && state.card_set_epoch == epoch).then_some((viewer, epoch, subject, app, foil))
+}
+
+/// Pending reads use the real result cache. Only an explicit Retry can
+/// replace a failure; normal frames and private results never issue a retry.
+fn profile_list_read_allowed<T>(current: Option<&Result<T, String>>, retry: bool) -> bool {
+    match current {
+        None => !retry,
+        Some(Err(error)) => retry && error != "private",
+        Some(Ok(_)) => false,
+    }
+}
+
 #[derive(Default)]
 pub struct Profile {
     surface: Option<ProfileSurface>,
@@ -148,7 +172,8 @@ pub struct Profile {
     lists_requested: HashSet<(SteamId, Section, u32)>,
     /// The card collection shown: game and foil set.
     cards: (model::AppId, bool),
-    cards_requested: HashSet<(SteamId, u64, SteamId, model::AppId, bool)>,
+    cards_requested: HashSet<ProfileCardRead>,
+    badges_requested: HashSet<ProfileBadgeRead>,
     games_search: String,
     games_sort: GameSort,
     showcase_requested: HashSet<SteamId>,
@@ -163,7 +188,7 @@ pub struct Profile {
     /// "Clear Previous Aliases" waiting for confirmation.
     confirm_clear_aliases: bool,
     alias_menu_epoch: u64,
-    social_requested: HashSet<SteamId>,
+    comments_requested: HashSet<SteamId>,
     /// Draft text belongs to both the current viewer and the profile it targets.
     comment_drafts: HashMap<(SteamId, SteamId), String>,
     /// Which page of comments shows (first comment's index), per profile.
@@ -317,6 +342,8 @@ impl Extension for Profile {
             self.showcase_requested.clear();
             self.classic_inventory_requested.clear();
             self.cards_requested.clear();
+            self.badges_requested.clear();
+            self.comments_requested.clear();
             self.lists_requested.retain(|(_, section, _)| *section != Section::Groups);
         }
         if self.page_reads.bind(ctx.state) {
@@ -327,6 +354,21 @@ impl Extension for Profile {
         match event {
             client::Event::LaunchEpoch { owner, epoch } if *owner == ctx.state.steam_id && *epoch == ctx.state.launch_epoch => {
                 self.cards_requested.retain(|(viewer, login, ..)| viewer == owner && login == epoch);
+                self.badges_requested.retain(|(viewer, login, _)| viewer == owner && login == epoch);
+            }
+            client::Event::Badges { steam_id, .. } => {
+                if let Some(key) = profile_badge_read(ctx.state, *steam_id) {
+                    self.badges_requested.remove(&key);
+                }
+            }
+            client::Event::Comments { steam_id, .. } => {
+                self.comments_requested.remove(steam_id);
+            }
+            client::Event::CardSetSnapshot { viewer, login_epoch, steam_id, app_id, foil, .. } => {
+                let key = (*viewer, *login_epoch, *steam_id, *app_id, *foil);
+                if profile_card_read(ctx.state, *steam_id, *app_id, *foil) == Some(key) {
+                    self.cards_requested.remove(&key);
+                }
             }
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
@@ -903,19 +945,28 @@ impl Profile {
         }
     }
 
+    fn request_badges(&mut self, ctx: &Ctx, id: SteamId, retry: bool) {
+        let Some(key) = profile_badge_read(ctx.state, id) else { return; };
+        if profile_list_read_allowed(ctx.state.badges.get(&id), retry) && self.badges_requested.insert(key) {
+            ctx.send(Command::LoadBadges { steam_id: id });
+        }
+    }
+
+    fn request_card_collection(&mut self, ctx: &Ctx, key: ProfileCardRead, retry: bool) {
+        let (_, _, id, app, foil) = key;
+        if profile_card_read(ctx.state, id, app, foil) == Some(key)
+            && profile_list_read_allowed(ctx.state.card_sets.get(&(id, app, foil)), retry)
+            && self.cards_requested.insert(key)
+        {
+            ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
+        }
+    }
+
     fn request_social(&mut self, ctx: &mut Ctx, id: SteamId) {
         if !ctx.state.online() { return; }
-        let have_badges = ctx.state.badges.contains_key(&id);
-        let have_comments = ctx.state.comments.contains_key(&id);
-        if have_badges && have_comments {
-            self.social_requested.remove(&id);
-        } else if self.social_requested.insert(id) {
-            if !have_badges {
-                ctx.send(Command::LoadBadges { steam_id: id });
-            }
-            if !have_comments {
-                ctx.send(Command::LoadComments { steam_id: id, start: 0 });
-            }
+        self.request_badges(ctx, id, false);
+        if !ctx.state.comments.contains_key(&id) && self.comments_requested.insert(id) {
+            ctx.send(Command::LoadComments { steam_id: id, start: 0 });
         }
         // For the review and group counts in the sidebar.
         if !ctx.state.reviews.contains_key(&(id, 1)) && self.lists_requested.insert((id, Section::Reviews, 1)) {
@@ -1699,6 +1750,149 @@ mod tests {
         }
         state.apply(&client::Event::LoggedOut { reason: "fixture".into() });
         assert!(!profile_can_open_chat(&state, 22));
+    }
+
+    struct CollectionReadFixture {
+        profile: Profile,
+        state: client::State,
+        local: local::LocalState,
+        theme: ui::Theme,
+        client: client::Client,
+        registry: extensions::Registry,
+        actions: Vec<extensions::Action>,
+        rx: tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+    }
+
+    impl CollectionReadFixture {
+        fn new() -> Self {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut fixture = Self {
+                profile: Profile::default(),
+                state: client::State::default(),
+                local: local::LocalState::default(),
+                theme: ui::Theme::default(),
+                client: client::Client::from_sender(tx),
+                registry: extensions::Registry::default(),
+                actions: Vec::new(),
+                rx,
+            };
+            fixture.login(11, 17);
+            fixture
+        }
+
+        fn step(&mut self, update: impl FnOnce(&mut Profile, &mut extensions::Ctx<'_>)) {
+            let mut ctx = extensions::Ctx::new(&self.state, &self.local, &self.theme, 1.0,
+                &self.client, &mut self.registry, &mut self.actions);
+            update(&mut self.profile, &mut ctx);
+        }
+
+        fn event(&mut self, event: client::Event) {
+            self.state.apply(&event);
+            self.step(|profile, ctx| profile.on_event(&event, ctx));
+        }
+
+        fn login(&mut self, owner: model::SteamId, epoch: u64) {
+            self.event(client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            self.event(client::Event::LaunchEpoch { owner, epoch });
+            self.event(client::Event::Link(client::Link::Online));
+        }
+    }
+
+    #[test]
+    fn w53_m29c_badges_retry_does_not_wait_for_comments_or_autoretry_private() {
+        use client::{Command, Event, Link};
+        let mut f = CollectionReadFixture::new();
+        f.step(|p, c| {
+            p.request_social(c, 22);
+            p.request_social(c, 22);
+        });
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadBadges { steam_id: 22 })));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadComments { steam_id: 22, start: 0 })));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadReviews { steam_id: 22, page: 1 })));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadGroups { steam_id: 22 })));
+        assert!(f.rx.try_recv().is_err());
+
+        f.event(Event::Badges { steam_id: 22, result: Err("synthetic timeout".into()) });
+        assert!(f.profile.comments_requested.contains(&22), "badge result is not a comment result");
+        f.step(|p, c| p.request_social(c, 22));
+        assert!(f.rx.try_recv().is_err(), "no request from another paint");
+        f.step(|p, c| {
+            p.request_badges(c, 22, true);
+            p.request_badges(c, 22, true);
+        });
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadBadges { steam_id: 22 })));
+        assert!(f.rx.try_recv().is_err(), "exactly one retry");
+
+        f.event(Event::Badges { steam_id: 22, result: Err("private".into()) });
+        f.step(|p, c| {
+            p.request_badges(c, 22, false);
+            p.request_badges(c, 22, true);
+        });
+        assert!(f.rx.try_recv().is_err(), "a private receipt enables no retry");
+
+        f.event(Event::Link(Link::Offline));
+        assert!(f.profile.badges_requested.is_empty());
+        assert!(f.profile.comments_requested.is_empty());
+        f.step(|p, c| p.request_badges(c, 22, true));
+        assert!(f.rx.try_recv().is_err());
+        f.login(33, 18);
+        f.step(|p, c| p.request_badges(c, 22, false));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadBadges { steam_id: 22 })));
+        assert!(f.rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_m29c_card_collection_retry_requires_exact_live_receipt() {
+        use client::{Command, Event, Link};
+        let mut f = CollectionReadFixture::new();
+        let normal = (11, 17, 22, 42, false);
+        let foil = (11, 17, 22, 42, true);
+        let reply = |viewer, login_epoch, foil, result| Event::CardSetSnapshot {
+            viewer, login_epoch, steam_id: 22, app_id: 42, foil, result,
+        };
+
+        f.step(|p, c| {
+            p.request_card_collection(c, normal, false);
+            p.request_card_collection(c, foil, false);
+            p.request_card_collection(c, normal, false);
+        });
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadCardSet { steam_id: 22, app_id: 42, foil: false })));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadCardSet { steam_id: 22, app_id: 42, foil: true })));
+        assert!(f.rx.try_recv().is_err());
+        f.event(reply(11, 16, false, Err("stale predecessor".into())));
+        assert!(f.profile.cards_requested.contains(&normal));
+        f.event(reply(11, 17, true, Err("private".into())));
+        assert!(!f.profile.cards_requested.contains(&foil));
+        assert!(f.profile.cards_requested.contains(&normal));
+        f.step(|p, c| p.request_card_collection(c, foil, true));
+        assert!(f.rx.try_recv().is_err());
+
+        f.event(reply(11, 17, false, Err("synthetic timeout".into())));
+        assert!(!f.profile.cards_requested.contains(&normal));
+        f.step(|p, c| p.request_card_collection(c, normal, false));
+        assert!(f.rx.try_recv().is_err(), "failure does not trigger a render-loop retry");
+        f.step(|p, c| {
+            p.request_card_collection(c, normal, true);
+            p.request_card_collection(c, normal, true);
+        });
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadCardSet { app_id: 42, foil: false, .. })));
+        assert!(f.rx.try_recv().is_err());
+
+        f.event(Event::Link(Link::Reconnecting { attempt: 1, retry_in: 0 }));
+        assert!(f.profile.cards_requested.is_empty());
+        f.event(Event::Link(Link::Online));
+        f.step(|p, c| p.request_card_collection(c, normal, false));
+        assert!(f.rx.try_recv().is_err(), "Online alone cannot restore an old card epoch");
+        f.login(11, 18);
+        let fresh = (11, 18, 22, 42, false);
+        f.step(|p, c| p.request_card_collection(c, fresh, false));
+        assert!(matches!(f.rx.try_recv(), Ok(Command::LoadCardSet { steam_id: 22, app_id: 42, foil: false })));
+        f.event(reply(11, 17, false, Err("late predecessor".into())));
+        assert!(f.profile.cards_requested.contains(&fresh));
+        f.event(reply(11, 18, false, Ok(model::CardSet::default())));
+        assert!(!f.profile.cards_requested.contains(&fresh));
+        f.step(|p, c| p.request_card_collection(c, fresh, true));
+        assert!(f.rx.try_recv().is_err(), "success is not retried");
     }
 
     #[test]

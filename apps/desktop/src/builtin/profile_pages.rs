@@ -146,7 +146,15 @@ impl Profile {
         ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         let b = match ctx.state.badges.get(&id).cloned() {
             None => return skeleton_rows(ui, t, 70.0),
-            Some(Err(e)) => return hidden(ui, t, &e, t!("These badges are hidden")),
+            Some(Err(e)) => {
+                let key = super::profile_badge_read(ctx.state, id);
+                if failed_collection_read(ui, t, &e, t!("These badges are hidden"),
+                    t!("Couldn't load badges"), key.map(|key| self.badges_requested.contains(&key)))
+                {
+                    self.request_badges(ctx, id, true);
+                }
+                return;
+            }
             Some(Ok(b)) => b,
         };
         ui.add_space(8.0);
@@ -218,23 +226,24 @@ impl Profile {
     /// the badge so far, then every card, the missing ones dimmed.
     fn card_set(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId) {
         let (app, foil) = self.cards;
-        let Some(owner) = crate::offline_ui::session_owner(ctx.state) else { return; };
-        let epoch = ctx.state.launch_epoch;
-        if !super::profile_session_live(ctx.state) || epoch == 0 || id == 0 || app == 0 {
+        let Some(key) = super::profile_card_read(ctx.state, id, app, foil) else {
             ui.label(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim));
             return;
-        }
-        // Full-width IDs and the foil bit remain independent, even when the
-        // previous view was invalidated by a late transport transition.
-        if self.cards_requested.insert((owner, epoch, id, app, foil)) {
-            ctx.send(Command::LoadCardSet { steam_id: id, app_id: app, foil });
-        }
+        };
+        self.request_card_collection(ctx, key, false);
         let set = match ctx.state.card_sets.get(&(id, app, foil)).cloned() {
             None => {
                 ui.add(egui::Label::new(w::text_bold(t!("Card collection"), 24.0, t.text)).wrap());
                 return skeleton_rows(ui, t, 80.0);
             }
-            Some(Err(e)) => return hidden(ui, t, &e, t!("This card collection is hidden")),
+            Some(Err(e)) => {
+                if failed_collection_read(ui, t, &e, t!("This card collection is hidden"),
+                    t!("Couldn't load this card collection"), Some(self.cards_requested.contains(&key)))
+                {
+                    self.request_card_collection(ctx, key, true);
+                }
+                return;
+            }
             Some(Ok(s)) => s,
         };
         ui.push_id((app, foil), |ui| {
@@ -526,6 +535,26 @@ fn skeleton_rows(ui: &mut Ui, t: &Theme, height: f32) {
     for _ in 0..5 {
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
         w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
+    }
+}
+
+/// A transient read failure is not evidence that the owner hid the list.
+fn failed_collection_read(
+    ui: &mut Ui, t: &Theme, error: &str, private_title: &str, failed_title: &str, pending: Option<bool>,
+) -> bool {
+    if error == "private" {
+        hidden(ui, t, error, private_title);
+        return false;
+    }
+    ui.add_space(10.0);
+    w::empty(ui, t, icons::REFRESH, failed_title, error);
+    match pending {
+        Some(true) => {
+            ui.add(egui::Spinner::new().size(18.0).color(t.accent));
+            false
+        }
+        Some(false) => w::button(ui, t, Some(icons::REFRESH), t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked(),
+        None => false,
     }
 }
 
