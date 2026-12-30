@@ -9219,6 +9219,15 @@ impl From<client::Link> for ReaderLink {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct ReaderLanguageOwner {
+    scope: focus::reader::Scope,
+    generation: u64,
+    wake: u64,
+    link: ReaderLink,
+    link_generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ReaderBoundary {
     link: ReaderLink,
     language: i18n::Lang,
@@ -9227,6 +9236,14 @@ struct ReaderBoundary {
 
 fn accessibility_reader_boundary_key() -> Id {
     Id::new("w52-reader-root-link-locale-and-output")
+}
+
+fn reader_language_link_generation_key() -> Id {
+    Id::new("w52-m24l-reader-language-link-generation")
+}
+
+fn reader_language_link_generation(ctx: &egui::Context) -> u64 {
+    ctx.data(|d| d.get_temp(reader_language_link_generation_key())).unwrap_or_default()
 }
 
 fn observe_accessibility_reader_boundary(
@@ -9244,6 +9261,11 @@ fn observe_accessibility_reader_boundary(
         if previous != Some(boundary) {
             d.insert_temp(key, boundary);
         }
+        if previous.is_some_and(|value| value.link != boundary.link) {
+            let generation_key = reader_language_link_generation_key();
+            let generation = d.get_temp::<u64>(generation_key).unwrap_or_default();
+            d.insert_temp(generation_key, generation.wrapping_add(1));
+        }
         previous
     });
     let Some(previous) = previous.filter(|value| *value != boundary) else {
@@ -9260,6 +9282,23 @@ fn observe_accessibility_reader_boundary(
     }
     ctx.request_repaint();
     Effect::Cancel
+}
+
+#[test]
+fn w52_m24l_language_sheet_link_generation_cannot_return_to_its_old_online_ticket() {
+    let ctx = egui::Context::default();
+    let update = |link| observe_accessibility_reader_boundary(
+        &ctx, ReaderBoundary { link, language: i18n::Lang::English, output_generation: 0 });
+    let _ = update(ReaderLink::Online);
+    let opening = reader_language_link_generation(&ctx);
+    let _ = update(ReaderLink::Reconnecting);
+    assert_ne!(reader_language_link_generation(&ctx), opening);
+    let reconnecting = reader_language_link_generation(&ctx);
+    let _ = update(ReaderLink::Reconnecting);
+    assert_eq!(reader_language_link_generation(&ctx), reconnecting);
+    let _ = update(ReaderLink::Online);
+    assert_ne!(reader_language_link_generation(&ctx), opening);
+    assert_ne!(reader_language_link_generation(&ctx), reconnecting);
 }
 
 fn accessibility_reader_output_generation(status: &system::SystemStatus) -> u64 {
@@ -10893,16 +10932,24 @@ impl BigPicture {
     }
 
     fn reader_sensitive_cover(&self, ctx: &egui::Context) -> bool {
+        self.reader_sensitive_cover_except_settings_sheet(ctx) || settings::settings_dropdown_visible(self)
+    }
+
+    fn reader_sensitive_cover_except_settings_sheet(&self, ctx: &egui::Context) -> bool {
         self.pin_modal_open() || self.is_lock_screen_active() || self.activate_product.is_open()
             || self.cloud_conflict.is_open() || self.launch_dialog || self.launch_modal_owns_input()
             || self.osk_open() || self.shortcut_picker.is_some() || self.guide_chord_sheet
             || self.game_gear_menu.is_some() || self.library_filter_drawer.is_some()
-            || self.chat_emoticon_picker || settings::settings_dropdown_visible(self)
+            || self.chat_emoticon_picker
             || steam_ui::game_menus::private_beta_input_fenced(ctx)
     }
 
     fn reader_private_owner(&self, ctx: &egui::Context, app: &SteamApp) -> bool {
-        self.reader_sensitive_cover(ctx) || app.launch_popup.is_some()
+        self.reader_sensitive_cover(ctx) || self.reader_other_private_owner(ctx, app)
+    }
+
+    fn reader_other_private_owner(&self, ctx: &egui::Context, app: &SteamApp) -> bool {
+        app.launch_popup.is_some()
             || settings::quick_chat_host::private_surface(self, ctx)
             || input::menu_chords::modal_fenced(ctx)
             || steam_ui::detail::status_reader_editor_open(ctx)
@@ -10911,10 +10958,47 @@ impl BigPicture {
 
     fn observe_reader_privacy(&self, ctx: &egui::Context, app: &SteamApp) {
         if ctx.viewport_id() == egui::ViewportId::ROOT {
-            dispatch_accessibility_reader(observe_accessibility_reader_privacy(
-                ctx, self.reader_private_owner(ctx, app),
-            ));
+            // The generic page/drawer scope still treats every settings sheet
+            // as a cover. Only the typed Reader Language picker may supply
+            // a separate final offer; it cannot retain the underlying owner.
+            let covered = self.reader_private_owner(ctx, app)
+                && self.reader_language_sheet_scope(ctx, app).is_none();
+            dispatch_accessibility_reader(observe_accessibility_reader_privacy(ctx, covered));
         }
+    }
+
+    fn reader_language_owner(&self, ctx: &egui::Context, app: &SteamApp) -> Option<ReaderLanguageOwner> {
+        let generation = app.qam_identity_epochs().0;
+        if generation == 0 || app.state.launch_epoch == 0 { return None; }
+        Some(ReaderLanguageOwner {
+            scope: focus::reader::Scope {
+                owner: crate::offline_ui::session_owner(&app.state)?,
+                login: app.state.launch_epoch,
+                visit: self.page_focus_epoch,
+                layer: focus::reader::Layer::Page,
+            },
+            generation,
+            wake: system::accessibility::reader::live_wake_epoch(),
+            link: app.state.link.into(),
+            link_generation: reader_language_link_generation(ctx),
+        })
+    }
+
+    fn reader_language_host_allowed(&self, ctx: &egui::Context, app: &SteamApp) -> bool {
+        ctx.viewport_id() == egui::ViewportId::ROOT && handoff::focused(ctx)
+            && self.active && !app.demo && !app.exiting && !app.overlay.is_visible()
+            && !self.reader_sensitive_cover_except_settings_sheet(ctx)
+            && !self.reader_other_private_owner(ctx, app)
+            && focus::reader::preference_read_known(ctx) && app.state.launch_epoch != 0
+    }
+
+    fn reader_language_sheet_scope(&self, ctx: &egui::Context, app: &SteamApp)
+        -> Option<(Id, ReaderLanguageOwner)>
+    {
+        if !self.reader_language_host_allowed(ctx, app) { return None; }
+        let owner = self.reader_language_owner(ctx, app)?;
+        let sheet = self.public_reader_language_opening(ctx, owner)?;
+        Some((sheet, owner))
     }
 
     /// Only an authenticated, unobscured actual launcher voice visit may
@@ -10969,7 +11053,10 @@ impl BigPicture {
             Layer::Page => self.focus_arbitrator.active_layer() == ForegroundLayer::LauncherBase
                 && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
                 && ((self.page() == Page::Settings && (self.settings.is_section(settings::ACCESSIBILITY)
-                    || self.settings.is_section(settings::DISPLAY)))
+                    || self.settings.is_section(settings::DISPLAY)
+                    || (self.settings.is_section(settings::NOTIFICATIONS)
+                        && !app.overlay.is_visible()
+                        && !self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings))))
                     || Self::authenticated_voice_reader_page(self.page(), &app.state)),
             Layer::Menu => self.focus_arbitrator.active_layer() == ForegroundLayer::LeftSteamMenu
                 && self.menu.is_some() && self.quick_access.is_none(),
@@ -11139,6 +11226,7 @@ impl BigPicture {
         if home_thread_private_at_start {crate::overlay::revoke_pending_screenshot();}
         let speech_sensitive_at_start = self.reader_sensitive_cover(&ctx) || app.launch_popup.is_some()
             || steam_ui::detail::status_reader_editor_open(&ctx) || home_thread_private_at_start;
+        let reader_language_at_start = self.reader_language_sheet_scope(&ctx, app);
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
@@ -13814,7 +13902,14 @@ impl BigPicture {
             && speech_scope.is_none())
             .then(||self.detail_reader_scope(&ctx,f.app).zip(steam_ui::detail::current_presented_tab(self,f.app,&ctx)))
             .flatten();
-        let effect=if let Some((scope,proof))=detail{
+        let reader_language = reader_language_at_start.filter(|start|
+            !modal_covers_drawers && !osk_active && !view_layout_transition && !private_beta_fenced
+                && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
+                && self.reader_language_sheet_scope(&ctx, f.app) == Some(*start));
+        let effect=if let Some((sheet, owner)) = reader_language {
+            let (logical, visible) = self.public_reader_language_focus(&ctx, sheet);
+            focus::reader::select_settings_language(&ctx, owner.scope, logical, visible)
+        }else if let Some((scope,proof))=detail{
             use focus::reader::DetailPresentation as P;
             let presented=proof.switching_to.map_or(P::Painted(proof.selected.reader_selection()),|to|
                 P::Switching{from:proof.selected.reader_selection(),to:to.reader_selection()});
