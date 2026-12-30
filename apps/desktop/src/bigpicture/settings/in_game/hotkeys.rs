@@ -75,6 +75,36 @@ pub(super) fn recording_binding_row(view: &MenuChordView) -> Row {
     }
 }
 
+pub(super) fn recording_property_hotkey_row(
+    view: &MenuChordView,
+    mode: crate::bigpicture::system::recording::RecordingMode,
+) -> Option<(String, String)> {
+    use crate::bigpicture::system::recording::RecordingMode;
+    match mode {
+        RecordingMode::Off => None,
+        RecordingMode::Manual => Some((
+            t!("Hotkeys").into(),
+            format!("{}: {}", title(Which::Manual), saved_binding_label(view, Which::Manual)),
+        )),
+        RecordingMode::Background => Some((
+            t!("Hotkeys").into(),
+            format!(
+                "{}: {} · Guide + Select",
+                title(Which::Recent),
+                saved_binding_label(view, Which::Recent)
+            ),
+        )),
+    }
+}
+
+pub(super) fn recording_recent_shortcut_label(view: &MenuChordView) -> Option<String> {
+    if view.pending || view.failed {
+        return None;
+    }
+    let chord = view.pair.get(Which::Recent)?;
+    chord.fixed_conflict().is_none().then(|| chord.label())
+}
+
 /// Official card CSS: 64 high, 12 inset, button 160x40 / right aligned.
 /// On a narrower high-scale view retain both full positive hit and label.
 pub(super) fn card_geometry(card: Rect, scale: f32) -> Option<(Rect,Rect)> {
@@ -1030,5 +1060,45 @@ mod tests {
         let next = CaptureRelease { opened: release.opened + 1, ..release };
         assert_eq!(observe_pad_session(&mut session, next, 0), PadDeviceTransition::Unchanged);
         assert_eq!(observe_pad_session(&mut session, next, 1), PadDeviceTransition::Reconnected);
+    }
+
+    #[test]
+    fn m28c_recording_property_hotkey_row_tracks_mode_and_committed_bindings() {
+        use crate::bigpicture::system::recording::RecordingMode;
+        let chord = |key: &str| -> menu_chords::Chord {
+            serde_json::from_value(serde_json::json!({
+                "key": key, "shift": true, "ctrl": true, "alt": false
+            })).unwrap()
+        };
+        let default_view = MenuChordView {
+            pair: menu_chords::MenuChords::default(),
+            pending: false,
+            failed: false,
+        };
+        assert!(recording_property_hotkey_row(&default_view, RecordingMode::Off).is_none());
+        let (label, manual_default) = recording_property_hotkey_row(&default_view, RecordingMode::Manual).unwrap();
+        assert_eq!(label, t!("Hotkeys"));
+        assert!(manual_default.contains(t!("Not bound")));
+        let (_, bg_default) = recording_property_hotkey_row(&default_view, RecordingMode::Background).unwrap();
+        assert!(bg_default.contains(t!("Not bound")) && bg_default.contains("Guide + Select"));
+        assert_eq!(recording_recent_shortcut_label(&default_view), None);
+
+        let mut custom_pair = default_view.pair.clone();
+        custom_pair.set(Which::Manual, Some(chord("R")));
+        custom_pair.set(Which::Recent, Some(chord("K")));
+        let custom_view = MenuChordView { pair: custom_pair, pending: false, failed: false };
+        assert!(recording_property_hotkey_row(&custom_view, RecordingMode::Off).is_none());
+        let (_, manual_custom) = recording_property_hotkey_row(&custom_view, RecordingMode::Manual).unwrap();
+        assert!(manual_custom.contains(&chord("R").label()));
+        let (_, bg_custom) = recording_property_hotkey_row(&custom_view, RecordingMode::Background).unwrap();
+        assert!(bg_custom.contains(&chord("K").label()) && bg_custom.contains("Guide + Select"));
+        assert_eq!(recording_recent_shortcut_label(&custom_view), Some(chord("K").label()));
+
+        let pending = MenuChordView { pending: true, ..custom_view.clone() };
+        assert_eq!(recording_recent_shortcut_label(&pending), None);
+        assert!(recording_property_hotkey_row(&pending, RecordingMode::Background)
+            .unwrap().1.contains(t!("Pending")));
+        let failed = MenuChordView { failed: true, ..custom_view };
+        assert_eq!(recording_recent_shortcut_label(&failed), None);
     }
 }

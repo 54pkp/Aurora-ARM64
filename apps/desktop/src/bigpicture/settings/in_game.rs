@@ -53,17 +53,43 @@ pub(super) fn hotkey_card_value(app: &crate::app::SteamApp, key: &str) -> Option
     // paint/dispatch face must not advertise a visit that cannot open.
     hotkeys::card_value(app, key).map(|caption| EditAccess::current(app).card(caption))
 }
+fn recording_hotkey_view(app: &crate::app::SteamApp, viewer: Option<u64>) -> Option<crate::app::MenuChordView> {
+    if app.demo || app.exiting || app.recording_private_surface()
+        || !crate::offline_ui::matches_session(&app.state, viewer)
+    {
+        return None;
+    }
+    let scope = ScreenshotUiScope::current(&app.state)?;
+    Some(app.prefs.menu_chord_view(Some(scope)))
+}
+
 // The recording page is read-only: it uses the same committed captions as the
 // editor and never calls request_menu_chords or grants a recording ticket.
 impl crate::bigpicture::settings::SettingsPageLayout {
     pub(in crate::bigpicture::settings) fn append_recording_bindings(rows: &mut Vec<Row>, app: &crate::app::SteamApp,
         viewer: Option<u64>, show: bool)
     {
-        if !show || app.demo || app.exiting || app.recording_private_surface()
-            || !crate::offline_ui::matches_session(&app.state, viewer) { return; }
-        let Some(scope) = ScreenshotUiScope::current(&app.state) else { return; };
-        rows.push(hotkeys::recording_binding_row(&app.prefs.menu_chord_view(Some(scope))));
+        if !show { return; }
+        let Some(view) = recording_hotkey_view(app, viewer) else { return; };
+        rows.push(hotkeys::recording_binding_row(&view));
     }
+}
+
+pub(super) fn recording_property_hotkey_info(
+    app: &crate::app::SteamApp,
+    viewer: Option<u64>,
+    mode: crate::bigpicture::system::recording::RecordingMode,
+) -> Option<(String, String)> {
+    let view = recording_hotkey_view(app, viewer)?;
+    hotkeys::recording_property_hotkey_row(&view, mode)
+}
+
+pub(super) fn recording_property_recent_shortcut(
+    app: &crate::app::SteamApp,
+    viewer: Option<u64>,
+) -> Option<String> {
+    let view = recording_hotkey_view(app, viewer)?;
+    hotkeys::recording_recent_shortcut_label(&view)
 }
 
 pub(super) fn hotkey_card_geometry(card: Rect,scale:f32)->Option<(Rect,Rect)> {
