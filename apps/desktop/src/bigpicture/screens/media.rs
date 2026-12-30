@@ -6623,6 +6623,16 @@ impl Gallery {
             && (self.pending.is_none() || self.pending_passive_scan)
     }
 
+    fn stage_recording_arrival(
+        &mut self, arrival: Option<RecordingArrival>, user_input: bool, child_return: bool,
+    ) {
+        // Delivery still refreshes the index. An explicit gesture or the
+        // first paint back from a child owns the selection over passive focus.
+        if !user_input && !child_return && self.can_follow_recording_arrival() {
+            self.recording_arrival = arrival;
+        }
+    }
+
     fn revoke_explicit_replay(&mut self) {
         if let Some(proof) = self.explicit_replay.take() { proof.revoke(); }
         if self.explicit_replay_native.take().is_some() {
@@ -7912,12 +7922,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let handling_input = bp.focus.moved || f.stick_scroll != 0.0
         || ui.input(|input| input.pointer.any_down() || input.pointer.any_pressed()
             || input.pointer.any_released() || input.smooth_scroll_delta != egui::Vec2::ZERO
-            || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space));
+            || input.key_down(egui::Key::Enter) || input.key_down(egui::Key::Space))
+        || bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target));
     if handling_input {
         bp.media.cancel_recording_focus();
     }
-    let confirm_press = bp.focus.current.is_some_and(|target| bp.focus.controller_press_on(target));
-    if bp.focus.moved || (!trim_child_return && (handling_input || confirm_press)) {
+    if bp.focus.moved || (!trim_child_return && handling_input) {
         bp.media.retire_trim_navigation();
     }
 
@@ -7936,10 +7946,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 let previously_seeded = bp.media.recording_history_revision.is_some();
                 bp.media.recording_history_revision = Some(revision);
                 let arrival = bp.media.observe_recording_receipts(owner, id, &history);
-                if revision != 0 && previously_seeded && !handling_input
-                    && bp.media.can_follow_recording_arrival()
-                {
-                    bp.media.recording_arrival = arrival;
+                if revision != 0 && previously_seeded {
+                    bp.media.stage_recording_arrival(arrival, handling_input, trim_child_return);
                 }
             } else if changed {
                 ui.ctx().request_repaint_after(Duration::from_millis(75));
@@ -15283,6 +15291,35 @@ mod tests {
         assert!(g.pending_focus_clip.is_none());
         g.refresh=false;g.observe_recording_receipts(7,42,&history);assert!(!g.refresh);
         assert_eq!(history.len(),4); // non-consuming, reverse completion order preserved
+    }
+
+    #[test]
+    fn m24i_recording_arrival_refresh_cannot_retarget_a_media_return_or_confirm() {
+        let scope = recording::RecordingScope {
+            account: 7, app_id: 42, session: 3, output: "fixture-output".into(),
+        };
+        let path: PathBuf = if cfg!(windows) { r"C:\fixture\aurora_clip_42_100.mp4" } else { "/fixture/aurora_clip_42_100.mp4" }.into();
+        let receipt = recording::RecordingSaveReceipt {
+            job_id: 4, scope: Some(scope), requested_app_id: Some(42),
+            expected_path: Some(path.clone()), result: Ok(path), duration_ms: Some(1_000),
+            recovery_path: None,
+        };
+        for (explicit_gesture, child_return, may_follow) in
+            [(true, false, false), (false, true, false), (false, false, true)]
+        {
+            let mut gallery = Gallery {
+                scope: Some((7, 42, "/fixture".into())),
+                ..Default::default()
+            };
+            assert!(gallery.observe_recording_receipts(7, 42, &[]).is_none());
+            let arrival = gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt));
+            assert!(arrival.is_some() && gallery.refresh);
+            gallery.stage_recording_arrival(arrival, explicit_gesture, child_return);
+            assert_eq!(gallery.recording_arrival.is_some(), may_follow);
+            assert!(gallery.refresh, "publication remains available in the real index");
+            assert!(gallery.observe_recording_receipts(7, 42, std::slice::from_ref(&receipt)).is_none(),
+                "a suppressed autofocus request never replays when input ownership changes");
+        }
     }
 
     #[test]
