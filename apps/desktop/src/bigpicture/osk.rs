@@ -36,6 +36,8 @@ mod trigger_click;
 mod direct_layouts;
 #[cfg(test)]
 mod draft_integration_tests;
+#[cfg(test)]
+mod layout_switch_ime_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
@@ -1227,6 +1229,9 @@ pub struct OskState {
     chat_selection_surface: Option<ChatSelectionSurface>,
     activity_ime_armed: bool,
     activity_ime_composing: bool,
+    // A layout/page/owner boundary may be followed by an old system terminal
+    // event. Keep only a fence, not the preedit or the draft.
+    activity_ime_retired: bool,
     activity_ime_frame: Option<(egui::ViewportId,u64)>,
     active_target: Option<Id>,
     launcher_paste: Option<LauncherPaste>,
@@ -1346,7 +1351,10 @@ impl Default for OskState {
             selected_all: false,
             chat_selection: None,
             chat_selection_surface: None,
-            activity_ime_armed: false, activity_ime_composing: false, activity_ime_frame: None,
+            activity_ime_armed: false,
+            activity_ime_composing: false,
+            activity_ime_retired: false,
+            activity_ime_frame: None,
             active_target: None,
             launcher_paste: None,
             retired_steam_layer: RetiredSteamLayer::default(),
@@ -1680,6 +1688,7 @@ impl OskState {
             }
         };
         self.steam_extra_page = page;
+        self.retire_activity_ime();
         self.reset_preedit_keys();
         self.cancel_confirm();
         // An old page's navigation rectangles and pressed controls no
@@ -1962,6 +1971,7 @@ impl OskState {
             }
         }
         if prior != self.current_language() {
+            self.retire_activity_ime();
             self.native_layout_revision = self.native_layout_revision.wrapping_add(1);
         }
     }
@@ -2364,9 +2374,8 @@ impl OskState {
     pub(super) fn clear_chat_selection_surface(&mut self) {
         self.chat_selection = None;
         self.chat_selection_surface = None;
-        self.activity_ime_armed=false;
-        self.activity_ime_composing=false;
-        self.activity_ime_frame=None;
+        self.retire_activity_ime();
+        self.activity_ime_frame = None;
     }
 
     // Called by the authenticated chat composer, never by a plain/secret
@@ -2394,6 +2403,12 @@ impl OskState {
         }
     }
 
+    fn retire_activity_ime(&mut self) {
+        self.activity_ime_retired |= self.activity_ime_armed || self.activity_ime_composing;
+        self.activity_ime_armed = false;
+        self.activity_ime_composing = false;
+    }
+
     /// Normalize the actual platform commit in event order, without saving
     /// preedit characters. A late commit from the old target cannot insert.
     #[allow(deprecated)] // Accept older backends’ Enabled/Disabled, too.
@@ -2401,7 +2416,7 @@ impl OskState {
         use egui::{Event, ImeEvent, Key};
         let live = self.active_target == Some(target) && self.chat_selection_surface_current(ctx)
             && self.chat_selection_surface.is_some_and(|s| s.activity) && super::handoff::focused(ctx);
-        if !live { self.activity_ime_armed=false; self.activity_ime_composing=false; }
+        if !live { self.retire_activity_ime(); }
         let stamp=(ctx.viewport_id(),ctx.cumulative_frame_nr());
         let replay=self.activity_ime_frame==Some(stamp) || ctx.current_pass_index()!=0 || ctx.will_discard();
         let touched=ctx.input_mut(|i| {
@@ -2412,9 +2427,17 @@ impl OskState {
             let editing=self.activity_ime_composing || events.iter().any(|e| matches!(e,
                 Event::Ime(ImeEvent::Commit(_) | ImeEvent::Preedit {..} | ImeEvent::DeleteSurrounding {..})));
             let cancel=editing && events.iter().any(draft_escape_edge);
+            if cancel { self.retire_activity_ime(); }
             // A surrounding-text replacement requires its own verified context.
             // Don't apply just the insertion portion to this local selection.
             let replacement=events.iter().any(|e| matches!(e,Event::Ime(ImeEvent::DeleteSurrounding {..})));
+            // Enabled and empty preedit carry no new ownership. After a
+            // retirement only a nonempty preedit without a terminal event in
+            // that batch can start a fresh stream; never qualify a coalesced
+            // old Commit (or its Text echo) with a new marker.
+            let retired = self.activity_ime_retired;
+            let terminal = replacement || events.iter().any(|e| matches!(e,
+                Event::Ime(ImeEvent::Commit(_))));
             let echo: Vec<bool> = events.iter().enumerate().map(|(n,e)| {
                 let Event::Text(value)=e else {return false;};
                 [n.checked_sub(1),n.checked_add(1)].into_iter().flatten()
@@ -2422,8 +2445,12 @@ impl OskState {
             }).collect();
             for (n,event) in events.into_iter().enumerate() {
                 match event {
-                    Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel => {
-                        self.activity_ime_armed=true; self.activity_ime_composing=!text.is_empty();
+                    Event::Ime(ImeEvent::Preedit {text,..}) if live && !replay && !cancel
+                        && (!retired || (!text.is_empty() && !terminal)) =>
+                    {
+                        self.activity_ime_retired = false;
+                        self.activity_ime_armed = true;
+                        self.activity_ime_composing = !text.is_empty();
                     }
                     Event::Ime(ImeEvent::Commit(text)) => {
                         if live && !replay && !cancel && !replacement && self.activity_ime_armed && !text.is_empty() {
@@ -2431,7 +2458,7 @@ impl OskState {
                         }
                         self.activity_ime_armed=false; self.activity_ime_composing=false;
                     }
-                    Event::Ime(ImeEvent::Enabled) if live && !replay && !cancel => self.activity_ime_armed=true,
+                    Event::Ime(ImeEvent::Enabled) if live && !replay && !cancel && !retired => self.activity_ime_armed=true,
                     Event::Ime(ImeEvent::Disabled | ImeEvent::DeleteSurrounding {..}) => {
                         self.activity_ime_armed=false; self.activity_ime_composing=false;
                     }
@@ -2442,7 +2469,6 @@ impl OskState {
                     other => i.events.push(other),
                 }
             }
-            if cancel { self.activity_ime_armed=false; self.activity_ime_composing=false; }
             editing
         });
         if touched {
@@ -2521,7 +2547,9 @@ impl OskState {
 
     pub(super) fn reset_chat_focus(&mut self, target: Id) {
         self.chat_keyboard_epoch = self.chat_keyboard_epoch.wrapping_add(1);
-        let selected_all = self.active_target == Some(target) && self.selected_all && !self.composing();
+        // Cancelling an uncommitted word does not cancel the underlying
+        // selection that the word would have replaced in this same draft.
+        let selected_all = self.active_target == Some(target) && self.selected_all;
         self.reset_focus();
         self.cancel_confirm();
         self.selected_all = selected_all;
@@ -3748,6 +3776,7 @@ pub fn apply_overlay_action(
         OverlayAction::Paste => out.request_paste = true,
         OverlayAction::Submit => out.submitted = true,
         OverlayAction::Hide | OverlayAction::Escape => {
+            state.retire_activity_ime();
             state.cancel_preedit();
             out.hide = true;
         }
@@ -5225,7 +5254,7 @@ fn draw_overlay_pass(
     let activity_ime_frame = state.activity_ime_frame == Some((ui.ctx().viewport_id(),ui.ctx().cumulative_frame_nr()));
     if (state.activity_ime_composing || activity_ime_frame) && (input.back || input.toggle) {
         // Only the system composition layer closes on this physical edge.
-        state.activity_ime_armed=false; state.activity_ime_composing=false;
+        state.retire_activity_ime();
         state.discard_presses(); state.cancel_confirm();
         input=OskInput::default();
     }
@@ -8128,6 +8157,7 @@ fn draw_panel(
             KeyOp::ToggleLang => state.switch_layout_from_globe(ui.ctx()),
             KeyOp::ToggleEmoji => {
                 state.emoji_mode = !state.emoji_mode;
+                state.retire_activity_ime();
                 state.cancel_preedit();
                 state.focus.current = None;
             }
