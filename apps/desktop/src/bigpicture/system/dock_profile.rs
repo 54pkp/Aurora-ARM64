@@ -92,6 +92,8 @@ struct PendingModeSave { ticket: u64, previous: Option<ConfirmedOutputMode>, can
 struct PendingScaleSave {
     ticket:u64, generation:u64, source_generation:u64, mode:ExactOutputMode,
     previous:ActiveOutputPlan, profile:Option<SavedDisplayProfile>, wanted:ScalingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    disk_active_plan: Option<ActiveOutputPlan>,
 }
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
 impl PendingScaleSave {
@@ -414,12 +416,16 @@ impl DockStateMachine {
     fn settle_scale_save(&mut self, journal:&PendingScaleSave, snap:&ModeSnapshot) -> bool {
         if self.pending_scale_save.as_ref()!=Some(journal) {return false;}
         self.pending_scale_save=None;
-        if !journal.final_receipt(snap) || self.active_plan!=journal.previous ||
+        let expected_active = journal.disk_active_plan.as_ref().unwrap_or(&journal.previous);
+        if !journal.final_receipt(snap) || &self.active_plan!=expected_active ||
             self.saved_profiles.get(&journal.previous.connector_id)!=journal.profile.as_ref() {
             return false;
         }
         // A scale receipt is not authority to copy active audio, HDR or a
         // rounded timing over separately saved profile fields.
+        if journal.disk_active_plan.is_some() {
+            self.active_plan = journal.previous.clone();
+        }
         if let Some(profile)=self.saved_profiles.get_mut(&journal.previous.connector_id) {
             profile.scaling=journal.wanted;
             self.active_plan.scaling=journal.wanted;
@@ -1107,6 +1113,137 @@ fn output_scale(plan: &ActiveOutputPlan) -> Result<(f64, &'static str), String> 
 }
 
 #[cfg(any(test, target_os = "linux"))]
+pub(crate) fn planned_scale_factor(plan: &ActiveOutputPlan) -> Option<f64> {
+    output_scale(plan).ok().map(|(scale, _)| scale)
+}
+
+/// Real external display scale drift readback, strictly separate from an
+/// applied `DockReceipt::requested` receipt. Never implies the saved
+/// preference is currently active and never triggers automatic rewrites.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ObservedScaleDrift {
+    pub saved_plan: ActiveOutputPlan,
+    pub observed_scale: f64,
+    pub observed_filter: super::display_ergonomics::live_output::ImageFilter,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn exact_representable_scale_256(scale: f64) -> Option<i32> {
+    if !scale.is_finite() { return None; }
+    let fixed = scale * 256.0;
+    ((1.0..=65536.0).contains(&fixed) && fixed.fract() == 0.0).then_some(fixed as i32)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn image_filter_name(
+    filter: super::display_ergonomics::live_output::ImageFilter,
+) -> &'static str {
+    use super::display_ergonomics::live_output::ImageFilter;
+    match filter {
+        ImageFilter::Smart => "smart",
+        ImageFilter::Nearest => "nearest",
+        ImageFilter::Linear => "linear",
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn parse_known_image_filter(
+    raw: Option<&str>,
+) -> Option<super::display_ergonomics::live_output::ImageFilter> {
+    use super::display_ergonomics::live_output::ImageFilter;
+    match raw? {
+        "smart" => Some(ImageFilter::Smart),
+        "nearest" => Some(ImageFilter::Nearest),
+        "linear" => Some(ImageFilter::Linear),
+        _ => None,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn policy_matches_observed(
+    plan: &ActiveOutputPlan,
+    observed_scale: f64,
+    observed_filter: Option<&str>,
+) -> bool {
+    output_scale(plan).is_ok_and(|(wanted, needed)| {
+        (observed_scale - wanted).abs() <= 1.0 / 120.0
+            && observed_filter.is_none_or(|seen| {
+                seen == needed || (needed == "smart" && seen == "nearest")
+            })
+    })
+}
+
+/// Classify a verified external scale drift from the live Sway readback and
+/// guardian snapshot. Unknown filters, unrepresentable scales, unpowered or
+/// unstable-identity heads, and already-matching scales return `None`.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(crate) fn classify_observed_scale_drift(
+    plan: &ActiveOutputPlan,
+    snap: &ModeSnapshot,
+    outputs: &serde_json::Value,
+) -> Option<ObservedScaleDrift> {
+    if plan.managed_image_connector() != Some(snap.connector.as_str())
+        || !same_managed_mode(snap, snap)
+    {
+        return None;
+    }
+    let output = exact_active_sway_output(outputs, snap)?;
+    if output["power"].as_bool() != Some(true) {
+        return None;
+    }
+    let observed_scale = output["scale"].as_f64()?;
+    exact_representable_scale_256(observed_scale)?;
+    let observed_filter = parse_known_image_filter(output["scale_filter"].as_str())?;
+    if policy_matches_observed(plan, observed_scale, Some(image_filter_name(observed_filter))) {
+        return None;
+    }
+    let parsed = super::display_ergonomics::live_output::parse(outputs);
+    let mut matching = parsed.iter().filter(|row| row.id.0 == snap.connector);
+    let live = matching.next()?;
+    if matching.next().is_some() || !live.id.stable_external() {
+        return None;
+    }
+    Some(ObservedScaleDrift {
+        saved_plan: plan.clone(),
+        observed_scale,
+        observed_filter,
+    })
+}
+
+/// Supported same-filter scaling choices reachable from a verified drifted
+/// observation without changing the native filter or violating 24.8 encoding.
+/// May include `drift.saved_plan.scaling` itself for explicit restoration.
+#[cfg(any(test, target_os = "linux"))]
+pub(crate) fn managed_drift_scale_choices(drift: &ObservedScaleDrift) -> Vec<ScalingMode> {
+    if exact_representable_scale_256(drift.observed_scale).is_none() {
+        return Vec::new();
+    }
+    let observed_filter = image_filter_name(drift.observed_filter);
+    ScalingMode::ALL
+        .into_iter()
+        .filter(|&scaling| {
+            let candidate = ActiveOutputPlan {
+                scaling,
+                ..drift.saved_plan.clone()
+            };
+            let Ok((wanted, needed)) = output_scale(&candidate) else {
+                return false;
+            };
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                scale_factors(drift.observed_scale, wanted, Some(observed_filter), needed).is_ok()
+            }
+            #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+            {
+                let _ = (wanted, needed, observed_filter);
+                false
+            }
+        })
+        .collect()
+}
+
+#[cfg(any(test, target_os = "linux"))]
 pub(crate) fn managed_scale_choices(plan: &ActiveOutputPlan) -> Vec<ScalingMode> {
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     let witness={
@@ -1191,7 +1328,7 @@ fn run_command_output(tool: &str, mut cmd: tokio::process::Command) -> Result<St
 }
 
 #[cfg(target_os="linux")]
-pub(super) fn sway_outputs() -> Result<serde_json::Value,String> {
+pub(crate) fn sway_outputs() -> Result<serde_json::Value,String> {
     if !live_dock_session() { return Err("Managed display session unavailable".into()); }
     // The Odin bundle need not be on PATH. Resolve only this fixed read
     // command and inherit the managed session's SWAYSOCK without discovery.
@@ -1325,6 +1462,8 @@ pub(crate) struct DockReceipt {
     owned_scale: Option<(ModeSnapshot,ModeSnapshot)>,
     #[cfg(any(test,target_arch="aarch64"))]
     native_policy: Option<(f64,String)>,
+    #[cfg(any(test, target_arch = "aarch64"))]
+    observed_drift: Option<ObservedScaleDrift>,
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -1393,6 +1532,28 @@ impl DockReceipt {
             false
         }
     }
+
+    /// Separate verified scale-drift readback. Strictly `None` whenever an
+    /// applied receipt (`requested`) exists or the scope is unverified.
+    pub(crate) fn observed_scale_drift(&self) -> Option<&ObservedScaleDrift> {
+        #[cfg(any(test, target_arch = "aarch64"))]
+        {
+            (self.requested.is_none() && self.source.is_some())
+                .then_some(self.observed_drift.as_ref())
+                .flatten()
+        }
+        #[cfg(not(any(test, target_arch = "aarch64")))]
+        {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_observed_drift(mut self, drift: ObservedScaleDrift) -> Self {
+        self.requested = None;
+        self.observed_drift = Some(drift);
+        self
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1419,12 +1580,28 @@ enum DockEdit { Scale(String,ScalingMode), Mode(String,DisplayMode) }
 #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 static EDITS: std::sync::Mutex<Vec<DockEdit>> = std::sync::Mutex::new(Vec::new());
 
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq)]
+enum ScopedScaleKind {
+    /// Normal scale edit starting from a confirmed applied preference.
+    Confirmed,
+    /// Explicit manual recovery or same-filter switch from a verified drift.
+    DriftRecovery { drift: ObservedScaleDrift },
+    /// Explicit rollback back to the exact previously observed drifted scale.
+    RollbackObserved {
+        target_scale: f64,
+        target_filter: super::display_ergonomics::live_output::ImageFilter,
+        restore_plan: ActiveOutputPlan,
+    },
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 struct ScopedImageScale {
     source: ModeSnapshot,
     observed: super::display_ergonomics::live_output::Output,
     previous: ActiveOutputPlan,
     scale: ScalingMode,
+    kind: ScopedScaleKind,
 }
 
 #[cfg(target_os = "linux")]
@@ -1443,21 +1620,134 @@ pub(crate) fn enqueue_image_scale(
         let previous=reviewed.requested.clone().ok_or("Missing reviewed dock profile")?;
         let desired=ActiveOutputPlan{scaling:scale,..previous.clone()};
         let (factor,wanted)=output_scale(&desired)?;
-        use super::display_ergonomics::live_output::ImageFilter;
-        let filter=observed.scale_filter.map(|f| match f {
-            ImageFilter::Smart=>"smart",ImageFilter::Nearest=>"nearest",ImageFilter::Linear=>"linear",
-        });
+        let filter=observed.scale_filter.map(image_filter_name);
         scale_factors(observed.scale.ok_or("No native scale observation")?,factor,filter,wanted)?;
         managed_mode_adapter::enqueue_scale(ScopedImageScale {
             source: source.clone(),
             observed: observed.clone(),
             previous,
             scale,
+            kind: ScopedScaleKind::Confirmed,
         })
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
         let _ = (reviewed, observed, scale);
+        Err("Managed dock settings are unavailable on this platform".into())
+    }
+}
+
+/// Queue an explicit manual scale recovery or supported same-filter selection
+/// from a verified drifted external output. Strictly refuses applied receipts,
+/// unknown filters, unrepresentable scales, or unauthenticated identities.
+#[cfg(target_os = "linux")]
+pub(crate) fn enqueue_drift_image_scale(
+    reviewed: &DockReceipt,
+    observed: &super::display_ergonomics::live_output::Output,
+    scale: ScalingMode,
+) -> Result<(), String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if reviewed.requested.is_some() {
+            return Err("Reviewed scale drift is no longer active".into());
+        }
+        let drift = reviewed
+            .observed_scale_drift()
+            .cloned()
+            .ok_or("External image scale drift was not confirmed")?;
+        let source = reviewed
+            .source
+            .as_ref()
+            .filter(|_| {
+                reviewed.image_output_generation(observed).is_some()
+                    && observed.id.stable_external()
+                    && observed.image_scale_for(&drift.saved_plan).is_none()
+            })
+            .ok_or("External image scale drift was not confirmed")?;
+        let prior = observed.scale.ok_or("No native scale observation")?;
+        if exact_representable_scale_256(prior) != exact_representable_scale_256(drift.observed_scale)
+            || observed.scale_filter != Some(drift.observed_filter)
+        {
+            return Err("Observed external image scale changed".into());
+        }
+        let desired = ActiveOutputPlan {
+            scaling: scale,
+            ..drift.saved_plan.clone()
+        };
+        let (factor, wanted) = output_scale(&desired)?;
+        scale_factors(
+            drift.observed_scale,
+            factor,
+            Some(image_filter_name(drift.observed_filter)),
+            wanted,
+        )?;
+        managed_mode_adapter::enqueue_scale(ScopedImageScale {
+            source: source.clone(),
+            observed: observed.clone(),
+            previous: drift.saved_plan.clone(),
+            scale,
+            kind: ScopedScaleKind::DriftRecovery { drift },
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (reviewed, observed, scale);
+        Err("Managed dock settings are unavailable on this platform".into())
+    }
+}
+
+/// Queue an explicit rollback from a post-apply receipt back to the exact
+/// previously observed drifted scale and saved profile without altering preferences.
+#[cfg(target_os = "linux")]
+pub(crate) fn enqueue_observed_scale_rollback(
+    reviewed: &DockReceipt,
+    applied: &super::display_ergonomics::live_output::Output,
+    original: &super::display_ergonomics::live_output::Output,
+    restore_plan: &ActiveOutputPlan,
+) -> Result<(), String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let source = reviewed
+            .source
+            .as_ref()
+            .filter(|_| {
+                reviewed.image_output_generation(applied).is_some()
+                    && applied.id == original.id
+                    && applied.mode == original.mode
+                    && applied.id.stable_external()
+            })
+            .ok_or("Rollback external display scope changed")?;
+        let previous = reviewed.requested.clone().ok_or("Missing applied dock profile for rollback")?;
+        let target_scale = original
+            .scale
+            .filter(|&s| exact_representable_scale_256(s).is_some())
+            .ok_or("Original observed scale is not representable")?;
+        let target_filter = original
+            .scale_filter
+            .ok_or("Original scale filter unavailable for rollback")?;
+        let applied_scale = applied.scale.ok_or("Applied scale unavailable for rollback")?;
+        let applied_filter = applied.scale_filter.map(image_filter_name);
+        scale_factors(
+            applied_scale,
+            target_scale,
+            applied_filter,
+            image_filter_name(target_filter),
+        )?;
+        managed_mode_adapter::enqueue_scale(ScopedImageScale {
+            source: source.clone(),
+            observed: applied.clone(),
+            previous,
+            scale: restore_plan.scaling,
+            kind: ScopedScaleKind::RollbackObserved {
+                target_scale,
+                target_filter,
+                restore_plan: restore_plan.clone(),
+            },
+        })
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let _ = (reviewed, applied, original, restore_plan);
         Err("Managed dock settings are unavailable on this platform".into())
     }
 }
@@ -1587,32 +1877,159 @@ fn scale_factors(previous:f64, wanted:f64, observed_filter:Option<&str>, needed:
     Ok((before as i32,after as i32))
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Debug, PartialEq)]
+struct ValidatedScalePlan {
+    from: i32,
+    to: i32,
+    filter: &'static str,
+    previous_plan: ActiveOutputPlan,
+    wanted_scaling: ScalingMode,
+    disk_active_plan: Option<ActiveOutputPlan>,
+    resulting_drift: Option<ObservedScaleDrift>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn disk_matches_saved_drift(disk: &DockStateMachine, connector: &str, saved: &ActiveOutputPlan) -> bool {
+    if disk.active_plan.connector_id == connector
+        && matches!(disk.active_plan.mode_state, DockMode::Docked { .. })
+        && disk.active_plan.scaling != saved.scaling
+    {
+        return false;
+    }
+    match disk.saved_profiles.get(connector) {
+        Some(profile) => {
+            profile.connector_id == connector
+                && profile.scaling == saved.scaling
+                && profile.audio_sink == saved.audio_sink
+                && profile.auto_hdr_preserved == saved.auto_hdr_preserved
+        }
+        None => saved.scaling == ScalingMode::Auto,
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn validate_managed_scale_edit(
+    plan: &ActiveOutputPlan,
+    disk_before: &DockStateMachine,
+    old: &ModeSnapshot,
+    live_snap: &ModeSnapshot,
+    before: &serde_json::Value,
+    edit: &ScopedImageScale,
+) -> Result<ValidatedScalePlan, String> {
+    let reviewed = &edit.observed;
+    if plan.managed_image_connector() != Some(old.connector.as_str())
+        || !same_managed_mode(&edit.source, old)
+        || !same_managed_mode(old, live_snap)
+        || !scoped_image_output(before, old, &reviewed.id)
+            .is_some_and(|s| s.same_image_as(reviewed))
+    {
+        return Err("Reviewed external output or dock preference changed".into());
+    }
+    let row = exact_active_sway_output(before, old).ok_or("Missing the reviewed physical mode")?;
+    let prior_scale = reviewed.scale.ok_or("Missing exact previous scale")?;
+    match &edit.kind {
+        ScopedScaleKind::Confirmed => {
+            if disk_before.active_plan() != &edit.previous
+                || reviewed.image_scale_for(&edit.previous).is_none()
+            {
+                return Err("Reviewed external output or dock preference changed".into());
+            }
+            let (factor, filter) = output_scale(plan)?;
+            let (from, to) = scale_factors(prior_scale, factor, row["scale_filter"].as_str(), filter)?;
+            Ok(ValidatedScalePlan {
+                from,
+                to,
+                filter,
+                previous_plan: edit.previous.clone(),
+                wanted_scaling: plan.scaling,
+                disk_active_plan: None,
+                resulting_drift: None,
+            })
+        }
+        ScopedScaleKind::DriftRecovery { drift } => {
+            if edit.previous != drift.saved_plan
+                || !disk_matches_saved_drift(disk_before, &old.connector, &drift.saved_plan)
+                || reviewed.image_scale_for(&drift.saved_plan).is_some()
+                || classify_observed_scale_drift(&drift.saved_plan, old, before).as_ref() != Some(drift)
+                || exact_representable_scale_256(prior_scale)
+                    != exact_representable_scale_256(drift.observed_scale)
+                || reviewed.scale_filter != Some(drift.observed_filter)
+            {
+                return Err("Reviewed external scale drift or dock preference changed".into());
+            }
+            let (factor, filter) = output_scale(plan)?;
+            let (from, to) = scale_factors(prior_scale, factor, row["scale_filter"].as_str(), filter)?;
+            let disk_active_plan = (disk_before.active_plan() != &drift.saved_plan)
+                .then(|| disk_before.active_plan().clone());
+            Ok(ValidatedScalePlan {
+                from,
+                to,
+                filter,
+                previous_plan: drift.saved_plan.clone(),
+                wanted_scaling: plan.scaling,
+                disk_active_plan,
+                resulting_drift: None,
+            })
+        }
+        ScopedScaleKind::RollbackObserved {
+            target_scale,
+            target_filter,
+            restore_plan,
+        } => {
+            if disk_before.active_plan() != &edit.previous
+                || reviewed.image_scale_for(&edit.previous).is_none()
+                || restore_plan.managed_image_connector() != Some(old.connector.as_str())
+            {
+                return Err("Rollback external output or dock preference changed".into());
+            }
+            let filter = image_filter_name(*target_filter);
+            let (from, to) = scale_factors(prior_scale, *target_scale, row["scale_filter"].as_str(), filter)?;
+            Ok(ValidatedScalePlan {
+                from,
+                to,
+                filter,
+                previous_plan: edit.previous.clone(),
+                wanted_scaling: restore_plan.scaling,
+                disk_active_plan: None,
+                resulting_drift: Some(ObservedScaleDrift {
+                    saved_plan: restore_plan.clone(),
+                    observed_scale: *target_scale,
+                    observed_filter: *target_filter,
+                }),
+            })
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
     old:&ModeSnapshot, before:&serde_json::Value, edit:&ScopedImageScale,
-) -> Result<(ModeSnapshot,DockStateMachine),String> {
+) -> Result<(ModeSnapshot,DockStateMachine,Option<ObservedScaleDrift>,(f64,&'static str)),String> {
     use crate::odin_sway::output_mode;
-    let reviewed=&edit.observed;
-    if plan.managed_image_connector()!=Some(old.connector.as_str()) || disk_before.active_plan()!=&edit.previous ||
-        !same_managed_mode(&edit.source,old) || !same_managed_mode(old,&output_mode::snapshot()) ||
-        !scoped_image_output(before,old,&reviewed.id).is_some_and(|s|s.same_image_as(reviewed)) ||
-        reviewed.image_scale_for(&edit.previous).is_none() {
-        return Err("Reviewed external output or dock preference changed".into());
-    }
-    let row=exact_active_sway_output(before,old).ok_or("Missing the reviewed physical mode")?;
-    let (factor,filter)=output_scale(plan)?;
-    let (from,to)=scale_factors(reviewed.scale.ok_or("Missing exact previous scale")?,factor,
-        row["scale_filter"].as_str(),filter)?;
+    let validated = validate_managed_scale_edit(
+        plan,
+        disk_before,
+        old,
+        &output_mode::snapshot(),
+        before,
+        edit,
+    )?;
     let path=DockStateMachine::default_store_path().ok_or("Dock profile path unavailable")?;
     let mode=old.current.ok_or("Missing exact external mode")?;
     let mut staged=None;
-    let after=output_mode::apply_scale(old,from,to,filter,|ticket,generation| {
+    let after=output_mode::apply_scale(old,validated.from,validated.to,validated.filter,|ticket,generation| {
         let mut store=DockStateMachine::read_confirmable_store(&path).map_err(|e|e.to_string())?;
         if &store!=disk_before || store.pending_mode_save.is_some() || store.pending_scale_save.is_some() {
             return Err("Dock preference changed before scale save".into());
         }
-        let journal=PendingScaleSave{ticket,generation,source_generation:old.generation,mode:mode.into(),
-            previous:edit.previous.clone(),profile:store.saved_profiles.get(&old.connector).cloned(),wanted:plan.scaling};
+        let journal=PendingScaleSave{
+            ticket,generation,source_generation:old.generation,mode:mode.into(),
+            previous:validated.previous_plan.clone(),
+            profile:store.saved_profiles.get(&old.connector).cloned(),
+            wanted:validated.wanted_scaling,
+            disk_active_plan:validated.disk_active_plan.clone(),
+        };
         store.pending_scale_save=Some(journal.clone());
         store.save_to_path(&path).map_err(|e|e.to_string())?;
         staged=Some(journal);
@@ -1629,7 +2046,7 @@ fn apply_managed_scale(plan:&ActiveOutputPlan, disk_before:&DockStateMachine,
         else {store.pending_scale_save=None;false};
     store.save_to_path(&path).map_err(|e|e.to_string())?;
     if !committed {return Err("Scale preference not promoted: scope or saved profile changed".into());}
-    Ok((after,store))
+    Ok((after,store,validated.resulting_drift,(f64::from(validated.to)/256.0,validated.filter)))
 }
 
 /// The saved active plan can describe a previous connection. On an
@@ -1701,6 +2118,8 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
         Err(err) => { receipt.detail = format!("Saved mode preference recovery pending: {err}");
             let _ = state.take_scale_edit(&snap);
             *RECEIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(receipt);
+            drop(state);
+            super::panel_refresh::observe_panel_outputs_background(before.as_ref().ok());
             let mut dock = DockStateMachine::load_from_disk();
             show_observed_dock_plan(&mut dock, &probes, before.as_ref().ok());
             return (dock, probes); }
@@ -1727,25 +2146,31 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                 let result=before.as_ref().map_err(|e|e.clone()).and_then(|all|
                     apply_managed_scale(&plan,&disk_before,&snap,all,&edit));
                 match result {
-                    Ok((post,saved))=>{
+                    Ok((post,saved,resulting_drift,(applied_scale,filter)))=>{
                         dock=saved;
                         // Only the guardian's request-owned final acknowledgement
                         // bridges the reviewed source and its new generation.
                         let mut next=DockReceipt::for_source(&post);
                         next.modes=std::mem::take(&mut receipt.modes);
-                        if let (Some((_,observed)),Ok((wanted,required)))=(&receipt.native_policy,output_scale(&plan)) {
-                            if observed==required {next.native_policy=Some(((wanted*256.0).round()/256.0,observed.clone()));}
-                        }
-                        next.requested=Some(plan);
+                        next.native_policy=Some((applied_scale,filter.to_owned()));
                         next.owned_scale=Some((snap.clone(),post.clone()));
-                        next.detail=format!("{}: native scale confirmed and saved (ticket {})",
-                            post.connector,post.ticket.unwrap_or_default());
+                        if let Some(drift) = resulting_drift {
+                            next.requested = None;
+                            next.observed_drift = Some(drift);
+                            next.detail = format!("{}: restored previous observed scale (ticket {})",
+                                post.connector, post.ticket.unwrap_or_default());
+                        } else {
+                            next.requested = Some(plan);
+                            next.observed_drift = None;
+                            next.detail = format!("{}: native scale confirmed and saved (ticket {})",
+                                post.connector, post.ticket.unwrap_or_default());
+                        }
                         receipt=next;
                     }
                     Err(detail)=>{receipt.detail=detail;dock=previous;}
                 }
-            } else if output_scale(dock.active_plan()).is_ok_and(|(scale, _)|
-                output["scale"].as_f64().is_some_and(|v| (v-scale).abs() <= 1.0/120.0)) {
+            } else if output["scale"].as_f64().is_some_and(|v|
+                policy_matches_observed(dock.active_plan(), v, output["scale_filter"].as_str())) {
                 // Readback only; no drift retry and no mode/enable command.
                 let exact = snap.current.unwrap();
                 receipt.requested = Some(dock.active_plan.clone());
@@ -1765,6 +2190,17 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
                     });
                     if let Err(err) = saved { receipt.detail.push_str(&format!("; profile not saved: {err}")); }
                 }
+            } else if let Some(drift) = before.as_ref().ok().and_then(|all|
+                classify_observed_scale_drift(dock.active_plan(), &snap, all)) {
+                // Publish a separate drift witness without minting an applied
+                // receipt or issuing any automatic scale/mode/DPMS write.
+                let exact = snap.current.unwrap();
+                receipt.observed_drift = Some(drift);
+                receipt.detail = format!(
+                    "{}: {}x{}@{}.{:03}Hz, observed scale drift (saved {:?}); manual recovery required",
+                    snap.connector, exact.width, exact.height, exact.mhz/1000, exact.mhz%1000,
+                    dock.active_plan.scaling
+                );
             } else {
                 receipt.detail = "External image scale not confirmed; no automatic mode or scale rewrite".into();
             }
@@ -1780,14 +2216,18 @@ pub(crate) fn refresh_dock_linux() -> (DockStateMachine, Vec<ExternalDisplayProb
     let mut last=RECEIPT.lock().unwrap_or_else(|e|e.into_inner());
     // Polling can republish this settled review, but cannot mint a new
     // lineage from an equal final scale, EDID or connector label.
-    if receipt.owned_scale.is_none() && receipt.requested.is_some() {
-        if let Some((from,to))=last.as_ref().filter(|r|r.requested==receipt.requested)
+    if receipt.owned_scale.is_none() && (receipt.requested.is_some() || receipt.observed_drift.is_some()) {
+        if let Some((from,to))=last.as_ref()
+            .filter(|r|r.requested==receipt.requested && r.observed_drift==receipt.observed_drift)
             .and_then(|r|r.owned_scale.as_ref()).filter(|(_,to)|
                 receipt.source.as_ref().is_some_and(|s|same_dock_scope(s,to))) {
             receipt.owned_scale=Some((from.clone(),to.clone()));
         }
     }
     *last=Some(receipt);
+    drop(last);
+    drop(state);
+    super::panel_refresh::observe_panel_outputs_background(before.as_ref().ok());
     (dock, probes)
 }
 
@@ -2083,7 +2523,8 @@ mod tests {
         disk.set_active_scaling(ScalingMode::Native);
         disk.saved_profiles.get_mut("DP-1").unwrap().audio_sink="independent-saved-route".into();
         let journal=PendingScaleSave{ticket:19,source_generation:22,generation:31,mode:mode.into(),
-            previous:disk.active_plan.clone(),profile:disk.saved_profiles.get("DP-1").cloned(),wanted:ScalingMode::Integer};
+            previous:disk.active_plan.clone(),profile:disk.saved_profiles.get("DP-1").cloned(),wanted:ScalingMode::Integer,
+            disk_active_plan:None};
         disk.pending_scale_save=Some(journal.clone());
         let mut post=mode_fixture(31,Some(19),mode,ModePhase::Idle,false);
         post.modes=vec![mode];post.remaining_ms=0;
@@ -2176,6 +2617,196 @@ mod tests {
             assert!(read(&changed).is_none());
         }
         assert!(scoped_image_output(&serde_json::json!([]), &snap, &id).is_none());
+
+        // Verified same-filter external scale drift (DP-1 3840x2160@59.940,
+        // saved Integer 2.00x/nearest, live 1.50x/nearest after replug).
+        use super::super::display_ergonomics::live_output::ImageFilter;
+        let uhd = OutputMode { width: 3840, height: 2160, mhz: 59_940 };
+        let mut replug_snap = mode_fixture(9, None, uhd, ModePhase::Idle, false);
+        replug_snap.modes = vec![uhd];
+        replug_snap.remaining_ms = 0;
+        let mut disk = DockStateMachine::with_defaults();
+        disk.reconcile_hotplug(&[ExternalDisplayProbe {
+            connector_id: "DP-1".into(),
+            connected: true,
+            mode: Some(DisplayMode::new(3840, 2160, 60)),
+            hdr_active: false,
+        }]);
+        disk.set_active_scaling(ScalingMode::Integer);
+        let saved_plan = disk.active_plan().clone();
+        // Simulate undock before replug so on-disk active_plan is Handheld while
+        // saved_profiles["DP-1"] still preserves Integer.
+        let mut disk_handheld = disk.clone();
+        disk_handheld.reconcile_hotplug(&[]);
+        assert_eq!(disk_handheld.active_plan().mode_state, DockMode::Handheld);
+
+        let drift_row = serde_json::json!({
+            "name":"DP-1","make":"Synthetic","model":"Dock","serial":"panel-1","active":true,"power":true,
+            "current_mode":{"width":3840,"height":2160,"refresh":59940},
+            "modes":[{"width":3840,"height":2160,"refresh":59940}],
+            "scale":1.5,"scale_filter":"nearest"
+        });
+        let drift_outputs = serde_json::json!([drift_row.clone()]);
+        let drift = classify_observed_scale_drift(&saved_plan, &replug_snap, &drift_outputs)
+            .expect("1.50x/nearest on 3840x2160@59.940 with saved Integer must classify as recoverable drift");
+        assert_eq!(drift.observed_scale, 1.5);
+        assert_eq!(drift.observed_filter, ImageFilter::Nearest);
+        assert_eq!(drift.saved_plan, saved_plan);
+        assert_eq!(
+            managed_drift_scale_choices(&drift),
+            vec![ScalingMode::Integer, ScalingMode::Native],
+            "only same-filter choices are admissible"
+        );
+
+        // Unknown/missing filter, unrepresentable scale, unstable identity,
+        // unpowered head, DSI-1, wrong mode, or already-matching 2.00x are rejected.
+        for bad in [
+            { let mut r = drift_row.clone(); r["scale_filter"] = serde_json::json!("cubic"); r },
+            { let mut r = drift_row.clone(); r.as_object_mut().unwrap().remove("scale_filter"); r },
+            { let mut r = drift_row.clone(); r["scale"] = serde_json::json!(1.333333); r },
+            { let mut r = drift_row.clone(); r["scale"] = serde_json::json!(0.0); r },
+            { let mut r = drift_row.clone(); r["serial"] = serde_json::json!("unknown"); r },
+            { let mut r = drift_row.clone(); r["serial"] = serde_json::json!("0000"); r },
+            { let mut r = drift_row.clone(); r["power"] = serde_json::json!(false); r },
+            { let mut r = drift_row.clone(); r["scale"] = serde_json::json!(2.0); r },
+            { let mut r = drift_row.clone(); r["current_mode"]["refresh"] = serde_json::json!(60_000); r },
+        ] {
+            assert!(classify_observed_scale_drift(&saved_plan, &replug_snap, &serde_json::json!([bad])).is_none());
+        }
+        let mut internal_plan = saved_plan.clone();
+        internal_plan.connector_id = HANDHELD_CONNECTOR.into();
+        internal_plan.mode_state = DockMode::Handheld;
+        assert!(classify_observed_scale_drift(&internal_plan, &replug_snap, &drift_outputs).is_none());
+
+        // Drift receipt retires immediately when guardian generation/mode/ticket changes.
+        let drift_receipt = DockReceipt::for_source(&replug_snap).with_observed_drift(drift.clone());
+        assert_eq!(drift_receipt.observed_scale_drift(), Some(&drift));
+        assert!(drift_receipt.requested.is_none());
+        assert!(drift_receipt.clone().for_current(&ModeSnapshot { generation: 10, ..replug_snap.clone() })
+            .observed_scale_drift().is_none());
+        assert!(drift_receipt.clone().for_current(&unavailable_mode_snapshot("lost"))
+            .observed_scale_drift().is_none());
+
+        // Worker validation admits explicit drift recovery (both restoring Integer 2.00x
+        // and selecting same-filter Native 1.00x), and rejects stale/replaced/cross-filter/old-category clicks.
+        let observed_drift_out = scoped_image_output(&drift_outputs, &replug_snap, &id).unwrap();
+        let drift_edit = ScopedImageScale {
+            source: replug_snap.clone(),
+            observed: observed_drift_out.clone(),
+            previous: saved_plan.clone(),
+            scale: ScalingMode::Integer,
+            kind: ScopedScaleKind::DriftRecovery { drift: drift.clone() },
+        };
+        let validated_restore = validate_managed_scale_edit(
+            &saved_plan, &disk_handheld, &replug_snap, &replug_snap, &drift_outputs, &drift_edit,
+        ).expect("restoring saved Integer 2.00x from verified 1.50x/nearest must pass worker CAS");
+        assert_eq!((validated_restore.from, validated_restore.to, validated_restore.filter), (384, 512, "nearest"));
+        assert_eq!(validated_restore.wanted_scaling, ScalingMode::Integer);
+        assert_eq!(validated_restore.disk_active_plan.as_ref(), Some(disk_handheld.active_plan()));
+        assert!(validated_restore.resulting_drift.is_none());
+
+        let mut native_plan = saved_plan.clone();
+        native_plan.scaling = ScalingMode::Native;
+        let native_edit = ScopedImageScale {
+            source: replug_snap.clone(),
+            observed: observed_drift_out.clone(),
+            previous: saved_plan.clone(),
+            scale: ScalingMode::Native,
+            kind: ScopedScaleKind::DriftRecovery { drift: drift.clone() },
+        };
+        let validated_native = validate_managed_scale_edit(
+            &native_plan, &disk, &replug_snap, &replug_snap, &drift_outputs, &native_edit,
+        ).expect("same-filter Native 1.00x from 1.50x/nearest must pass");
+        assert_eq!((validated_native.from, validated_native.to, validated_native.filter), (384, 256, "nearest"));
+        assert!(validated_native.disk_active_plan.is_none());
+
+        // Settle PendingScaleSave when disk was Handheld before replug: only exact
+        // finalized (post_gen, ticket) promotes saved_profiles/active_plan; failure preserves disk.
+        let mut post_snap = ModeSnapshot { generation: 15, ticket: Some(7), ..replug_snap.clone() };
+        post_snap.phase = ModePhase::Idle;
+        post_snap.remaining_ms = 0;
+        let journal = PendingScaleSave {
+            ticket: 7,
+            generation: 15,
+            source_generation: 9,
+            mode: uhd.into(),
+            previous: validated_restore.previous_plan.clone(),
+            profile: disk_handheld.saved_profiles.get("DP-1").cloned(),
+            wanted: validated_restore.wanted_scaling,
+            disk_active_plan: validated_restore.disk_active_plan.clone(),
+        };
+        let mut failed_disk = disk_handheld.clone();
+        failed_disk.pending_scale_save = Some(journal.clone());
+        assert!(!failed_disk.settle_scale_save(&journal, &ModeSnapshot { phase: ModePhase::Reverted, ..post_snap.clone() }));
+        assert_eq!(failed_disk.active_plan(), disk_handheld.active_plan());
+        assert_eq!(failed_disk.saved_profiles["DP-1"].scaling, ScalingMode::Integer);
+        let mut committed_disk = disk_handheld.clone();
+        committed_disk.pending_scale_save = Some(journal.clone());
+        assert!(committed_disk.settle_scale_save(&journal, &post_snap));
+        assert_eq!(committed_disk.active_plan().connector_id, "DP-1");
+        assert_eq!(committed_disk.active_plan().scaling, ScalingMode::Integer);
+        assert_eq!(committed_disk.saved_profiles["DP-1"].scaling, ScalingMode::Integer);
+
+        // Cross-filter target (Auto/Fit), old-category Confirmed edit during drift,
+        // replaced serial, bumped generation, further drift, or mutated disk profile all fail.
+        for cross in [ScalingMode::Auto, ScalingMode::Fit] {
+            let mut bad_plan = saved_plan.clone();
+            bad_plan.scaling = cross;
+            assert!(validate_managed_scale_edit(
+                &bad_plan, &disk, &replug_snap, &replug_snap, &drift_outputs, &drift_edit,
+            ).is_err());
+        }
+        let stale_confirmed = ScopedImageScale {
+            source: replug_snap.clone(),
+            observed: observed_drift_out.clone(),
+            previous: saved_plan.clone(),
+            scale: ScalingMode::Native,
+            kind: ScopedScaleKind::Confirmed,
+        };
+        assert!(validate_managed_scale_edit(
+            &native_plan, &disk, &replug_snap, &replug_snap, &drift_outputs, &stale_confirmed,
+        ).is_err(), "old-category Confirmed click must remain rejected during drift");
+        let mut swapped_row = drift_row.clone();
+        swapped_row["serial"] = serde_json::json!("panel-2");
+        assert!(validate_managed_scale_edit(
+            &saved_plan, &disk, &replug_snap, &replug_snap, &serde_json::json!([swapped_row]), &drift_edit,
+        ).is_err());
+        assert!(validate_managed_scale_edit(
+            &saved_plan, &disk, &replug_snap, &ModeSnapshot { generation: 10, ..replug_snap.clone() },
+            &drift_outputs, &drift_edit,
+        ).is_err());
+        let mut drifted_again = drift_row.clone();
+        drifted_again["scale"] = serde_json::json!(1.25);
+        assert!(validate_managed_scale_edit(
+            &saved_plan, &disk, &replug_snap, &replug_snap, &serde_json::json!([drifted_again]), &drift_edit,
+        ).is_err());
+        let mut mutated_disk = disk.clone();
+        mutated_disk.set_active_scaling(ScalingMode::Native);
+        assert!(validate_managed_scale_edit(
+            &saved_plan, &mutated_disk, &replug_snap, &replug_snap, &drift_outputs, &drift_edit,
+        ).is_err());
+
+        // RollbackObserved restores exact observed 1.50x/nearest from applied 2.00x/nearest.
+        let mut applied_row = drift_row;
+        applied_row["scale"] = serde_json::json!(2.0);
+        let applied_outputs = serde_json::json!([applied_row]);
+        let applied_out = scoped_image_output(&applied_outputs, &post_snap, &id).unwrap();
+        let rollback_edit = ScopedImageScale {
+            source: post_snap.clone(),
+            observed: applied_out,
+            previous: saved_plan.clone(),
+            scale: ScalingMode::Integer,
+            kind: ScopedScaleKind::RollbackObserved {
+                target_scale: 1.5,
+                target_filter: ImageFilter::Nearest,
+                restore_plan: saved_plan.clone(),
+            },
+        };
+        let validated_rb = validate_managed_scale_edit(
+            &saved_plan, &committed_disk, &post_snap, &post_snap, &applied_outputs, &rollback_edit,
+        ).expect("rollback to exact observed 1.50x/nearest must pass");
+        assert_eq!((validated_rb.from, validated_rb.to, validated_rb.filter), (512, 384, "nearest"));
+        assert_eq!(validated_rb.resulting_drift, Some(drift));
     }
 
     #[test]
