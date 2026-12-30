@@ -334,20 +334,27 @@ fn showing_notification_page(bp: &BigPicture) -> bool {
 
 fn current_lease(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<Lease> {
     let s = &f.app.state;
-    (showing_notification_page(bp) && bp.is_steam_skin() && !bp.in_game() && !f.app.demo && !f.app.exiting
-        && s.phase == client::state::Phase::LoggedIn && s.online() && s.account != "demo"
-        && s.steam_id != 0 && s.launch_epoch != 0)
-        .then_some(Lease {
-            scope: Scope {
-                owner: s.steam_id,
-                epoch: s.launch_epoch,
-                visit: bp.page_focus_epoch,
-                viewport: ctx.viewport_id(),
-                family: verified_family_binding(s),
-            },
-            frame: ctx.cumulative_frame_nr(),
-            pass: ctx.cumulative_pass_nr(),
-        })
+    // Match the existing live notification owner gate. State alone can
+    // still describe the old logged-in account while a switch/cancel is
+    // pending. Retire the watch and its receipt before consuming either.
+    if !showing_notification_page(bp) || !bp.is_steam_skin() || bp.in_game()
+        || bp.is_surface_pin_restricted(family_pin::RestrictedSurface::Settings)
+        || !s.online() || s.account == "demo"
+    {
+        return None;
+    }
+    let owner = f.app.notification_app_owner()?;
+    Some(Lease {
+        scope: Scope {
+            owner,
+            epoch: s.launch_epoch,
+            visit: bp.page_focus_epoch,
+            viewport: ctx.viewport_id(),
+            family: verified_family_binding(s),
+        },
+        frame: ctx.cumulative_frame_nr(),
+        pass: ctx.cumulative_pass_nr(),
+    })
 }
 
 fn current_snapshot(snapshot: &Snapshot, lease: Lease) -> bool {
@@ -359,11 +366,47 @@ struct Pending {
     before: Snapshot,
 }
 
+enum ViewNotice {
+    Feedback(&'static str),
+    Verified(Snapshot),
+}
+
+fn same_delivery_readback(
+    receipt: Option<&[NotificationPreference]>,
+    visible: Option<&[NotificationPreference]>,
+) -> bool {
+    // A successful SET readback can be superseded before paint. A stale,
+    // missing or different projection is not this visible confirmation.
+    receipt.is_some_and(|rows| visible == Some(rows))
+}
+
+fn confirms_visible_delivery(
+    receipt: &Snapshot, visible: &PrefState, lease: Lease,
+) -> bool {
+    let rows = match visible {
+        PrefState::Ready(now) if current_snapshot(now, lease) => Some(now.preferences()),
+        _ => None,
+    };
+    same_delivery_readback(
+        current_snapshot(receipt, lease).then(|| receipt.preferences()), rows,
+    )
+}
+
+impl ViewNotice {
+    fn text(&self, state: &PrefState, lease: Lease) -> Option<&'static str> {
+        match self {
+            Self::Feedback(text) => Some(*text),
+            Self::Verified(receipt) => confirms_visible_delivery(receipt, state, lease)
+                .then(|| t!("Account notification preference saved and verified.")),
+        }
+    }
+}
+
 struct View {
     lease: Lease,
     receiver: Option<watch::Receiver<PrefState>>,
     pending: Option<Pending>,
-    notice: Option<&'static str>,
+    notice: Option<ViewNotice>,
 }
 
 impl View {
@@ -388,22 +431,24 @@ impl View {
             Err(oneshot::error::TryRecvError::Closed) => Err(PrefError::WriteUnconfirmed),
         };
         self.pending = None;
+        let state = self.read();
         let notice = match outcome {
-            Ok(snapshot) if current_snapshot(&snapshot, self.lease) => {
-                t!("Account notification preference saved and verified.")
-            }
-            Ok(_) | Err(PrefError::WriteUnconfirmed | PrefError::ReadUnavailable) => {
-                t!("Steam has not confirmed this notification change.")
+            // The actor did verify this write. If newer watch data has
+            // superseded it, neither announce success nor invent a failure.
+            Ok(snapshot) => ViewNotice::Verified(snapshot),
+            Err(PrefError::WriteUnconfirmed | PrefError::ReadUnavailable) => {
+                ViewNotice::Feedback(t!("Steam has not confirmed this notification change."))
             }
             Err(PrefError::ReadbackMismatch) => {
-                t!("Steam returned a different notification preference.")
+                ViewNotice::Feedback(t!("Steam returned a different notification preference."))
             }
             Err(PrefError::StaleSnapshot | PrefError::Busy | PrefError::NotCurrent) => {
-                t!("The notification preference changed or is no longer available. Try again.")
+                ViewNotice::Feedback(t!("The notification preference changed or is no longer available. Try again."))
             }
         };
+        let text = notice.text(&state, self.lease);
         self.notice = Some(notice);
-        Some(notice)
+        text
     }
 }
 
@@ -523,7 +568,7 @@ fn mask_row(
                 Some(result) => view.pending = Some(Pending { result, before: snapshot }),
                 None => {
                     let message = t!("The notification preference changed or is no longer available. Try again.");
-                    view.notice = Some(message);
+                    view.notice = Some(ViewNotice::Feedback(message));
                     f.actions.push(Action::Toast(message.into()));
                 }
             }
@@ -579,9 +624,10 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
     // Request the existing repaint after releasing the view's mutex.
     let state = view.read();
     let pending = view.pending.as_ref();
+    let notice = view.notice.as_ref().and_then(|notice| notice.text(&state, lease));
     let (current, snapshot) = match (&state, pending) {
         (PrefState::Ready(snap), None) if current_snapshot(snap, lease) => {
-            rows.push(info(title, view.notice.unwrap_or("")));
+            rows.push(info(title, notice.unwrap_or("")));
             (snap.preferences(), Some(snap))
         }
         (_, Some(pending)) => {
@@ -589,7 +635,7 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
             (pending.before.preferences(), None)
         }
         (PrefState::Unavailable(_), None) => {
-            rows.push(info(title, view.notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
+            rows.push(info(title, notice.unwrap_or(t!("Could not read account notification preferences from Steam."))));
             rows.push(retry_row(lease));
             drop(guard);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -622,6 +668,26 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w52_m25n_delivery_confirmation_requires_matching_current_readback() {
+        let row = |notification_type, notification_targets| NotificationPreference {
+            notification_type, notification_targets,
+        };
+        let before = [row(2, 4), row(6, 1)];
+        let confirmed = [row(2, 5), row(6, 1)];
+        let replaced = [row(2, 5), row(6, 8)];
+
+        // Same account but a different watch revision must not present the
+        // old acknowledgement beside newly projected values.
+        assert!(same_delivery_readback(Some(&confirmed), Some(&confirmed)));
+        assert!(!same_delivery_readback(Some(&confirmed), Some(&before)));
+        assert!(!same_delivery_readback(Some(&confirmed), Some(&replaced)));
+        // Login/visit retired receipt, or no coherent current projection.
+        assert!(!same_delivery_readback(None, Some(&confirmed)));
+        assert!(!same_delivery_readback(Some(&confirmed), None));
+        assert!(!same_delivery_readback(None, None));
+    }
 
     #[test]
     fn w47_account_preferences_project_only_verified_types_and_current_family_role() {

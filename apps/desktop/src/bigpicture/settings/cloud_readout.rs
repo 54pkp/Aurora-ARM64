@@ -119,9 +119,9 @@ struct Receipts {
     working: BTreeMap<AppId, u64>,
     // A conflict can count without granting Settings a manual review turn.
     conflicts: BTreeMap<AppId, Option<u64>>,
-    last: Option<(AppId, u64, CloudRunResult)>,
+    last: Option<(AppId, u64, CloudRunResult, u64)>,
     last_issue: Option<CloudIssue>,
-    last_transfer: Option<(AppId, u64)>,
+    last_transfer: Option<(AppId, u64, u64)>,
 }
 
 impl Receipts {
@@ -148,11 +148,11 @@ impl Receipts {
     }
 
     fn retire_success_for_remote_play(&mut self, app: AppId) {
-        if self.last.is_some_and(|(id, _, result)| id == app && is_successful_readout(result)) {
+        if self.last.is_some_and(|(id, _, result, _)| id == app && is_successful_readout(result)) {
             self.last = None;
             self.last_issue = None;
         }
-        if self.last_transfer.is_some_and(|(id, _)| id == app) {
+        if self.last_transfer.is_some_and(|(id, _, _)| id == app) {
             self.last_transfer = None;
         }
     }
@@ -195,10 +195,10 @@ impl Receipts {
                     CloudRunResult::Checked
                 };
                 if !is_successful_readout(result) || state.cloud_success_display_current(&stamp) {
-                    self.last = Some((id, applied.finished, result));
+                    self.last = Some((id, applied.finished, result, turn));
                     self.last_issue = stamp.issue;
                     if result == CloudRunResult::Transferred {
-                        self.last_transfer = Some((id, applied.finished));
+                        self.last_transfer = Some((id, applied.finished, turn));
                     }
                 }
             }
@@ -402,11 +402,11 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
                     Some(_) => changed_copy_progress(attempt.sequence, attempt.progress(state, now)),
                     None => CheckProgress::Review { request: attempt.sequence, label: t!("Not yet verified") },
                 };
-                (id, progress)
+                (id, (progress, attempt.prior_turn))
             }).collect::<BTreeMap<_,_>>())
             .unwrap_or_default()
     } else { BTreeMap::new() };
-    let current_check = |id| current_attempts.get(&id).copied();
+    let current_check = |id| current_attempts.get(&id).map(|&(progress, _)| progress);
     let (pending_count, check_rows) = pending_readout_rows(connection, &receipts.pending, &active, |key, id, busy| {
         let label = t!("Check pending saves: App {id}", id = id);
         if busy { return info(&label, t!("Syncing…")); }
@@ -431,8 +431,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
-    let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result)| {
-        if let Some(reason) = current_reason(id) {
+    let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result, turn)| {
+        if let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied()) {
             return format!("{reason} · {}", t!("App {id}", id = id));
         }
         let outcome = match result {
@@ -451,7 +451,9 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     }).unwrap_or_else(|| t!("No result in this session").into()) };
     rows.push(info(t!("Last cloud operation"), last));
     let transferred = if let Some(reason) = hold_reason { reason.to_owned() } else {
-        receipts.last_transfer.filter(|(id, _)| current_reason(*id).is_none()).map(|(id, stamp)| if !known_time(stamp) { t!("App {id}", id = id) }
+        receipts.last_transfer.filter(|(id, _, turn)| {
+        history_hold_reason(active.contains(id), *turn, current_attempts.get(id).copied()).is_none()
+    }).map(|(id, stamp, _)| if !known_time(stamp) { t!("App {id}", id = id) }
             else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
             .unwrap_or_else(|| t!("No verified transfer in this session").into())
     };
@@ -485,7 +487,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     // Show this attempt's outcome, not a fresh action, until a current key
     // positively re-admits that app. Never query the installed copy here.
     let admitted_apps = receipts.pending.ready().map(|(_, apps)| apps);
-    for (&id, &progress) in &current_attempts {
+    for (&id, &(progress, _)) in &current_attempts {
         if admitted_apps.is_some_and(|apps| apps.contains(&id)) { continue; }
         if let Some(reason) = current_reason(id) {
             if matches!(progress, CheckProgress::Waiting { .. })
@@ -506,7 +508,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     }
     let mut browse = s.backup_apps;
     browse.extend(receipts.conflicts.keys().copied());
-    if let Some((id, _, _)) = receipts.last { browse.insert(id); }
+    if let Some((id, _, _, _)) = receipts.last { browse.insert(id); }
     for id in browse { rows.push(game(id, GameAction::Browse)); }
     rows
 }
@@ -701,6 +703,8 @@ struct CheckAttempt {
     // UI attempt identity also exists for a local refusal with no actor request.
     sequence: u64,
     since: f64,
+    // The already-admitted app turn at dispatch, not a clock or a request id.
+    prior_turn: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -735,6 +739,22 @@ impl CheckProgress {
             _ => None,
         }
     }
+}
+
+fn history_hold_reason(busy: bool, receipt_turn: u64, attempt: Option<(CheckProgress, u64)>) -> Option<&'static str> {
+    if busy { return Some(t!("Syncing…")); }
+    let (progress, prior_turn) = attempt?;
+    // The local check can lose its exact report when a new same-app turn
+    // settles. Its old Waiting/Retry copy must not hide the newer paired
+    // result in these app-level rows. The separate check row/action still
+    // requires its own request proof; this neither clears nor retries it.
+    if receipt_turn > prior_turn { return None; }
+    progress.nonterminal_or_failure_label()
+}
+
+fn observed_app_turn(state: &State, id: AppId) -> u64 {
+    state.cloud_pending_readout_stamp(id).or_else(|| state.cloud_readout_stamp(id))
+        .map_or(0, |stamp| stamp.turn)
 }
 
 fn changed_copy_progress(request: u64, previous: CheckProgress) -> CheckProgress {
@@ -874,7 +894,7 @@ fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
             // require a newly painted retry, never forward this old edge.
             let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
             record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
-                request:None, sequence, since:f.now });
+                request:None, sequence, since:f.now, prior_turn: observed_app_turn(&f.app.state, id) });
             unavailable(f); ctx.request_repaint(); return;
         }
         changed_copy_progress(attempt.sequence, progress)
@@ -886,9 +906,10 @@ fn check_exact_copy(visit: &Visit, f: &mut Frame<'_>, ctx: &egui::Context,
         return;
     }
     let Some(sequence) = next_check_sequence(ctx) else { unavailable(f); return; };
+    let prior_turn = observed_app_turn(&f.app.state, id);
     let request = f.app.client.try_check_cloud_copy(source.clone());
     record_attempt(ctx, visit, id, CheckAttempt { visit: visit.clone(), source,
-        request, sequence, since: f.now });
+        request, sequence, since: f.now, prior_turn });
     if request.is_some() {
         f.actions.push(extensions::Action::Toast(t!("Waiting for confirmation").into()));
     } else { unavailable(f); }
@@ -1033,9 +1054,9 @@ mod tests {
             pending: CloudPendingReadout::Ready { key, apps: [41].into_iter().collect() },
             working: [(42, 1)].into_iter().collect(),
             conflicts: [(43, Some(2))].into_iter().collect(),
-            last: Some((44, 100, CloudRunResult::Failed)),
+            last: Some((44, 100, CloudRunResult::Failed, 1)),
             last_issue: Some(CloudIssue::PermissionChanged),
-            last_transfer: Some((45, 90)),
+            last_transfer: Some((45, 90, 1)),
         };
         let reconnect = Link::Reconnecting { attempt: 1, retry_in: 3 };
         for (ui, actor, expected) in [
@@ -1062,7 +1083,7 @@ mod tests {
         let (connection, current) = page.for_display(Link::Online, true);
         assert_eq!(connection, CloudConnection::Online);
         assert_eq!(current.pending.ready().unwrap().0, key);
-        assert_eq!(current.last_transfer, Some((45, 90)));
+        assert_eq!(current.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((45, 90)));
     }
 
     #[test]
@@ -1072,9 +1093,9 @@ mod tests {
             pending: CloudPendingReadout::Ready { key, apps: [41].into_iter().collect() },
             working: [(42, 1)].into_iter().collect(),
             conflicts: [(43, Some(2))].into_iter().collect(),
-            last: Some((44, 100, CloudRunResult::Failed)),
+            last: Some((44, 100, CloudRunResult::Failed, 1)),
             last_issue: Some(CloudIssue::PermissionChanged),
-            last_transfer: Some((45, 90)),
+            last_transfer: Some((45, 90, 1)),
         };
         let mut transport = TransportObservation::new(true);
         let mut connection = Arc::new(());
@@ -1184,7 +1205,7 @@ mod tests {
             errors: vec![("fixture".into(), CloudIssue::PermissionChanged.interruption_reason().into())],
             ..Default::default()
         }));
-        assert_eq!(page.last, Some((41, 50, CloudRunResult::Failed)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 50, CloudRunResult::Failed)));
         assert_eq!(page.last_issue, Some(CloudIssue::PermissionChanged));
         assert!(page.last_transfer.is_none());
         for manual in [false, true] {
@@ -1200,7 +1221,7 @@ mod tests {
                 conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
                 ..Default::default()
             }));
-            assert_eq!(page.last, Some((41, 60, CloudRunResult::Conflicts)));
+            assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 60, CloudRunResult::Conflicts)));
             assert!(page.last_issue.is_none());
             assert_eq!(page.conflicts[&41], manual.then_some(state.cloud_readout_stamp(41).unwrap().turn));
         }
@@ -1220,13 +1241,13 @@ mod tests {
         apply(&mut page, &mut state, result(73, 101, 9));
         assert_eq!(page.last, None);
         apply(&mut page, &mut state, result(41, 102, 3));
-        assert_eq!(page.last, Some((41, 102, CloudRunResult::Transferred)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 102, CloudRunResult::Transferred)));
         apply(&mut page, &mut state, result(41, 999, 9));
-        assert_eq!(page.last_transfer, Some((41, 102)));
+        assert_eq!(page.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((41, 102)));
         apply(&mut page, &mut state, Event::CloudSyncing { app_id: 41 });
         apply(&mut page, &mut state, result(41, 103, 0));
-        assert_eq!(page.last, Some((41, 103, CloudRunResult::Checked)));
-        assert_eq!(page.last_transfer, Some((41, 102)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 103, CloudRunResult::Checked)));
+        assert_eq!(page.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((41, 102)));
     }
 
     #[test]
@@ -1250,8 +1271,8 @@ mod tests {
             played(7, 8, true, Some(73)),
         ] {
             apply(&mut page, &mut state, notice);
-            assert_eq!(page.last, Some((41, 100, CloudRunResult::Transferred)));
-            assert_eq!(page.last_transfer, Some((41, 100)));
+            assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 100, CloudRunResult::Transferred)));
+            assert_eq!(page.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((41, 100)));
         }
         apply(&mut page, &mut state, begin(41));
         apply(&mut page, &mut state, played(7, 8, true, Some(41)));
@@ -1263,15 +1284,15 @@ mod tests {
         apply(&mut page, &mut state, finish(73, 101));
         apply(&mut page, &mut state, played(7, 8, false, None));
         apply(&mut page, &mut state, finish(41, 102));
-        assert_eq!(page.last, Some((73, 101, CloudRunResult::Transferred)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((73, 101, CloudRunResult::Transferred)));
         apply(&mut page, &mut state, begin(41));
         apply(&mut page, &mut state, finish(41, 103));
-        assert_eq!(page.last_transfer, Some((41, 103)));
+        assert_eq!(page.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((41, 103)));
         // No app in the notice is not permission to attribute playback to
         // the last app or to retire unrelated receipts.
         apply(&mut page, &mut state, played(7, 8, true, None));
-        assert_eq!(page.last, Some((41, 103, CloudRunResult::Transferred)));
-        assert_eq!(page.last_transfer, Some((41, 103)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)), Some((41, 103, CloudRunResult::Transferred)));
+        assert_eq!(page.last_transfer.map(|(id, stamp, _)| (id, stamp)), Some((41, 103)));
     }
 
     #[test]
@@ -1286,7 +1307,7 @@ mod tests {
         page.observe(&state,&Event::CloudReport {report:old,held_launch:None});
         assert!(page.working.contains_key(&41) && page.last.is_none());
         page.observe(&state,&Event::CloudReport {report:good,held_launch:None});
-        assert_eq!(page.last,Some((41,100,CloudRunResult::Checked)));
+        assert_eq!(page.last.map(|(id, stamp, outcome, _)| (id, stamp, outcome)),Some((41,100,CloudRunResult::Checked)));
         assert!(!page.working.contains_key(&41));
     }
 
@@ -1431,6 +1452,43 @@ mod tests {
         let malformed=check_progress(81,10.,12.,false,Some(&model::CloudReport {uploaded:1,..Default::default()}));
         assert!(matches!(malformed,CheckProgress::Review{..}));
         assert!(malformed.expected().is_none());
+    }
+
+    #[test]
+    fn m25n_new_same_app_receipt_beats_an_old_check_caption_without_releasing_retry() {
+        let mut state = online_state(7, 8);
+        let mut page = Receipts::default();
+        let app_id = 41;
+        let begin = |app_id| Event::CloudSyncing { app_id };
+        let result = |app_id, finished| Event::CloudReport {
+            held_launch: None,
+            report: model::CloudReport { app_id, finished, uploaded: 1, ..Default::default() },
+        };
+
+        apply(&mut page, &mut state, begin(app_id));
+        apply(&mut page, &mut state, result(app_id, 100));
+        let old = page.last_transfer.unwrap();
+        let floor = observed_app_turn(&state, app_id);
+        assert_eq!(old, (app_id, 100, floor));
+        let stale = check_progress(71, 1., 32., false, None);
+        let cached_attempt = Some((stale, floor));
+        assert_eq!(history_hold_reason(false, old.2, cached_attempt), Some(t!("Not confirmed")));
+        assert_eq!(history_hold_reason(false, old.2, None), None);
+        apply(&mut page, &mut state, begin(73));
+        apply(&mut page, &mut state, result(73, 101));
+        assert_eq!(observed_app_turn(&state, app_id), floor);
+
+        apply(&mut page, &mut state, begin(app_id));
+        assert_eq!(history_hold_reason(true, old.2, cached_attempt), Some(t!("Syncing…")));
+        apply(&mut page, &mut state, result(app_id, 102));
+        let new = page.last_transfer.unwrap();
+        assert_eq!((new.0, new.1), (app_id, 102));
+        assert!(new.2 > floor);
+        assert_eq!(page.last, Some((app_id, 102, CloudRunResult::Transferred, new.2)));
+        for projected in [stale, check_progress(71, 1., 32., true, None)] {
+            assert_eq!(history_hold_reason(false, new.2, Some((projected, floor))), None);
+        }
+        assert_eq!(stale.expected(), None, "new app receipt is not authority to retry the old check");
     }
 
     #[test]

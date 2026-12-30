@@ -3,7 +3,7 @@
 
 use super::{HubView, Io, View};
 use crate::bigpicture::{self as bp,RunningAchievementControl as AchControl,LauncherAchievementControl as PadControl};
-use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent};
+use crate::builtin::achievement_summary::{achievement_rarity_number, completion_stats, model_global_percent, resolved_achievement_progress, SyncFreshness};
 use client::Command;
 use client::hub::{GlobalAchievement, GlobalAchievementsScope, GlobalAchievementsTicket, Request};
 use egui::{Align, Align2, CornerRadius, Layout, Rect, Sense, Ui, vec2};
@@ -93,7 +93,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     if detail_page {
         if hv.ach_page.bind(AchievementPageScope {
             owner, epoch: scope.epoch, app, friend, online, language: lang.clone(),
-        }) {
+        }) == PageBinding::NewSubject {
             hv.ach_filter=0;
             hv.ach_sort=0;
             ui.ctx().data_mut(|d| { d.remove::<AchievementSelection>(selection_id); });
@@ -472,11 +472,13 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     });
 
     let friend_name = friend.map(|f| state.persona(f).name);
+    let mut reading = None;
+    let mut row_activated = false;
     for (idx, a) in list {
         let expanded = selected == Some(idx);
         if w::skip_offscreen_row(ui, presentation.height()) {
             if expanded {
-                achievement_detail(ui, t, a, matched[idx], friend_name.as_deref(), presentation);
+                reading = achievement_detail(ui, t, a, matched[idx], friend_name.as_deref(), presentation);
             }
             ui.add_space(presentation.gap());
             continue;
@@ -494,6 +496,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         });
         if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some(), presentation) {
             if let Some((name, icon)) = key {
+                row_activated = true;
                 ui.ctx().data_mut(|d| {
                     if expanded {
                         d.remove::<AchievementSelection>(selection_id);
@@ -501,6 +504,7 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
                         d.insert_temp(selection_id, AchievementSelection {
                             scope: detail_scope, frame, name: name.to_owned(), icon: icon.to_owned(),
                             icon_gray: a.icon_gray.clone(), description: a.description.clone(),
+                            reading: None,
                         });
                     }
                 });
@@ -508,9 +512,31 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
             }
         }
         if expanded {
-            achievement_detail(ui, t, a, other, friend_name.as_deref(), presentation);
+            reading = achievement_detail(ui, t, a, other, friend_name.as_deref(), presentation);
         }
         ui.add_space(presentation.gap());
+    }
+    if let (Some(origin), Some(reading)) = (detail_anchor, reading)
+        && !row_activated && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && ui.is_enabled() && ui.is_visible() && launcher.is_none_or(|input| input.allowed)
+    {
+        // The detail can move on a passive refresh while its exact row stays
+        // selected. Anchor its content, not an index, and don't fight normal
+        // wheel/pad scrolling (the shared content origin moves with it).
+        let next = ReadingAnchor {
+            frame,
+            offset_y: reading.top() - origin.top(),
+            visible: reading.intersect(ui.clip_rect()).is_positive(),
+        };
+        let delta = ui.ctx().data_mut(|d| {
+            let mut held = d.get_temp::<AchievementSelection>(selection_id)?;
+            let delta = ReadingAnchor::scroll_delta(held.reading.replace(next), next);
+            d.insert_temp(selection_id, held);
+            delta
+        });
+        if let Some(delta) = delta {
+            ui.scroll_with_delta(vec2(0.0, delta));
+        }
     }
 }
 
@@ -562,19 +588,38 @@ pub(super) struct AchievementPage {
     global_read: GlobalAchievementVisit,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PageBinding {
+    Unchanged,
+    LinkChanged,
+    NewSubject,
+}
+
+impl AchievementPageScope {
+    fn same_subject(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch && self.app == other.app
+            && self.language == other.language && self.friend == other.friend
+    }
+}
+
 impl AchievementPage {
-    fn bind(&mut self, scope: AchievementPageScope) -> bool {
-        if self.scope.as_ref() != Some(&scope) {
-            // Link loss retires the old visit/read, but keep the selected
-            // Global tab visible with its honest offline state. Other scope
-            // changes start on My, just as before.
-            let global = self.global && self.scope.as_ref().is_some_and(|old| {
-                old.owner == scope.owner && old.epoch == scope.epoch && old.app == scope.app
-                    && old.language == scope.language && old.friend == scope.friend
-            });
-            *self = Self { scope: Some(scope), global, ..Default::default() };
-            true
-        } else { false }
+    fn bind(&mut self, scope: AchievementPageScope) -> PageBinding {
+        match self.scope.as_ref() {
+            Some(old) if old == &scope => PageBinding::Unchanged,
+            Some(old) if old.same_subject(&scope) => {
+                // A cached view is still the same projection. Keep the
+                // committed search and selected tab, but never carry an IME
+                // draft, active read ticket, or old interactive ID across it.
+                self.cancel_search();
+                self.global_read.close();
+                self.scope = Some(scope);
+                PageBinding::LinkChanged
+            }
+            _ => {
+                *self = Self { scope: Some(scope), ..Default::default() };
+                PageBinding::NewSubject
+            }
+        }
     }
 
     fn submit_search(&mut self) {
@@ -1101,6 +1146,23 @@ impl DetailScope {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ReadingAnchor {
+    frame: u64,
+    offset_y: f32,
+    visible: bool,
+}
+
+impl ReadingAnchor {
+    fn scroll_delta(previous: Option<Self>, current: Self) -> Option<f32> {
+        let previous = previous.filter(|anchor| {
+            anchor.visible && anchor.frame.checked_add(1) == Some(current.frame)
+        })?;
+        let delta = previous.offset_y - current.offset_y;
+        (delta.is_finite() && delta.abs() >= 0.5).then_some(delta)
+    }
+}
+
 #[derive(Clone)]
 struct AchievementSelection {
     scope: DetailScope,
@@ -1109,6 +1171,7 @@ struct AchievementSelection {
     icon: String,
     icon_gray: String,
     description: String,
+    reading: Option<ReadingAnchor>,
 }
 
 fn achievement_key(row: &Achievement) -> AchievementKey<'_> {
@@ -1165,9 +1228,7 @@ enum AchievementView<'a> {
 }
 
 fn summary_progress(state: &client::State, app: AppId) -> Option<(usize, usize)> {
-    state.achievements.get(&app).copied()
-        .filter(|(done, total)| *total != 0 && done <= total)
-        .map(|(done, total)| (done as usize, total as usize))
+    resolved_achievement_progress(None, state.achievements.get(&app).copied())
 }
 
 fn resolve_achievement_view(state: &client::State, app: AppId) -> AchievementView<'_> {
@@ -1229,7 +1290,7 @@ fn filtered_achievements<'a>(
 }
 
 fn rarity_is_current(online: bool, refresh_failed: bool) -> bool {
-    online && !refresh_failed
+    SyncFreshness::from_read_state(online, refresh_failed).allows_rarity()
 }
 
 fn visible_rarity(row: &Achievement, friend: Option<&Achievement>, show_rarity: bool) -> Option<f32> {
@@ -1390,12 +1451,12 @@ fn summary(ui: &mut Ui, t: &Theme, avatar: &str, who: &str, done: usize, all: us
 fn achievement_detail(
     ui: &mut Ui, t: &Theme, row: &Achievement, friend: Option<&Achievement>,
     friend_name: Option<&str>, presentation: RowPresentation,
-) {
+) -> Option<Rect> {
     let (name, description, masked) = display_achievement_copy(row, friend, false);
     if masked {
-        return;
+        return None;
     }
-    w::card(t).show(ui, |ui| {
+    let detail = w::card(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add(egui::Label::new(w::text_semibold(name, 15.0, t.text)).wrap());
         if !description.is_empty() {
@@ -1414,6 +1475,7 @@ fn achievement_detail(
             ui.add(egui::Label::new(w::text(label, 11.5, t.text_faint)).wrap());
         }
     });
+    Some(detail.response.rect)
 }
 
 fn row(
@@ -1608,11 +1670,36 @@ mod tests {
         let mut list=filtered_achievements(&rows,&matched,0,0,true);
         apply_detail_projection(&mut list,&matched,&page,0,true);
         assert!(list.is_empty());
-        page.bind(AchievementPageScope { online:false, ..scope });
-        assert!(page.global && !page.editing && page.query.is_empty() && page.draft.is_empty());
-        let other = AchievementPageScope { app: 10, ..page.scope.clone().unwrap() };
-        page.bind(other);
-        assert!(!page.global);
+        page.editing = true;
+        page.composing = true;
+        page.draft = "unsubmitted text".into();
+        page.global_read.observe(1);
+        assert_eq!(page.bind(AchievementPageScope { online: false, ..scope.clone() }), PageBinding::LinkChanged);
+        assert!(page.global && !page.editing && !page.composing);
+        assert_eq!(page.query, "private secret");
+        assert_eq!(page.draft, page.query);
+        assert_eq!(page.global_read.id, 0);
+        assert_eq!(page.bind(scope.clone()), PageBinding::LinkChanged);
+        assert_eq!(page.query, "private secret");
+        let other = AchievementPageScope { app: 10, ..scope };
+        assert_eq!(page.bind(other), PageBinding::NewSubject);
+        assert!(!page.global && page.query.is_empty() && page.draft.is_empty());
+    }
+
+    #[test]
+    fn w26g_passive_reorder_keeps_the_visible_long_description_anchor() {
+        let anchor = |offset_y, visible| ReadingAnchor { frame: 10, offset_y, visible };
+        let next = |offset_y, visible| ReadingAnchor { frame: 11, offset_y, visible };
+        // Offscreen/collapsed or a new selection cannot pull the list back.
+        assert_eq!(ReadingAnchor::scroll_delta(None, next(220.0, true)), None);
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, false)), next(20.0, true)), None);
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, true)), anchor(20.0, true)), None);
+        // The relative offset is unaffected by manual scrolling.
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, true)), next(420.0, false)), None);
+        // A cache refresh moved the expanded row two slots on a short screen.
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, true)), next(596.0, false)), Some(-176.0));
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, true)), next(244.0, true)), Some(176.0));
+        assert_eq!(ReadingAnchor::scroll_delta(Some(anchor(420.0, true)), next(f32::NAN, false)), None);
     }
 
     #[test]
@@ -1999,7 +2086,7 @@ mod tests {
         let scope = DetailScope { owner: 7, epoch: 11, app: 42, friend: None };
         let held = AchievementSelection {
             scope, frame: 15, name: "Starter".into(), icon: "a.png".into(),
-            icon_gray: String::new(), description: "desc-Starter".into(),
+            icon_gray: String::new(), description: "desc-Starter".into(), reading: None,
         };
         let select = |rows: &[Achievement], scope, frame, filtered: Option<usize>, other: Option<&Achievement>| {
             let list: Vec<_> = rows.iter().enumerate().filter(|(idx, _)| Some(*idx) != filtered).collect();
