@@ -97,14 +97,14 @@ impl Timeline {
         staged: &mut StagedFrame, stable: &mut usize, history: &mut History,
         source: &PresentedQueue,
     ) {
-        use crate::engine::PresentedReference;
-        if staged.ticket.is_none() && history.ticket.is_none() {
-            source.discard();
-        }
         if let Some(ticket) = staged.ticket { source.discard_ticket(ticket); }
         staged.reset();
         *stable = 0;
         history.discard_ticket(source);
+    }
+
+    fn mark_drained(&mut self, accepted: u64) {
+        self.queue_end = (accepted != 0).then_some((accepted, true));
     }
 
     fn lose_clock(
@@ -124,8 +124,8 @@ impl Timeline {
         *self = Self::default();
     }
 
-    fn sync_pcm_epoch(
-        &mut self, current: u64, epoch: &mut u64, staged: &mut StagedFrame,
+    fn sync_pcm_epoch_at(
+        &mut self, current: u64, accepted: u64, epoch: &mut u64, staged: &mut StagedFrame,
         stable: &mut usize, history: &mut History,
     ) {
         if current != *epoch {
@@ -133,11 +133,21 @@ impl Timeline {
             staged.reset();
             history.clear();
             *self = Self::default();
+            self.mark_drained(accepted);
             *stable = 0;
             // OutputRetirement::discard_pcm invalidated the source before
             // advancing this epoch. Delayed worker cleanup is local: don't
-            // invalidate the new scope already armed by capture on recovery.
+            // invalidate the new scope already armed by capture on recovery,
+            // and never treat pre-cut accepted samples as a new-epoch drain.
         }
+    }
+
+    #[cfg(test)]
+    fn sync_pcm_epoch(
+        &mut self, current: u64, epoch: &mut u64, staged: &mut StagedFrame,
+        stable: &mut usize, history: &mut History,
+    ) {
+        self.sync_pcm_epoch_at(current, 0, epoch, staged, stable, history);
     }
 
     /// Only a *later* STREAMING report, after the last accepted submission,
@@ -177,6 +187,9 @@ impl Timeline {
             }
             let old_report = u64::try_from(old.report_ns).map_err(|_| ())?;
             if report == old_report {
+                if c.ticks != old.ticks {
+                    return Err(());
+                }
                 return Ok(None);
             }
             let delta = report.checked_sub(old_report).ok_or(())?;
@@ -401,12 +414,12 @@ impl StagedChunk {
     fn reject_stale(
         &mut self, at: PcmTime, staged: &mut StagedFrame, source: &PresentedQueue, pcm: &mut [i16],
     ) -> bool {
-        use crate::engine::PresentedReference;
         if self.mix_expired(at) {
-            // Only unsubmitted bytes are ours to discard. Queue fresh zeros
-            // for this request without counting them as a completed mix.
+            // Only unsubmitted bytes are ours to discard. Cut only tickets
+            // attached to this stale chunk/suffix, never a newer recovery scope.
+            if let Some(ticket) = self.ticket { source.discard_ticket(ticket); }
+            if let Some(ticket) = staged.ticket { source.discard_ticket(ticket); }
             staged.reset();
-            source.discard();
             pcm.fill(0);
             *self = Self { cut_stale: true, ..Self::silent() };
             return true;
@@ -443,8 +456,6 @@ impl StagedFrame {
         // Check the actual worker clock, not merely the supervisor's latest
         // poll: a resumed worker may run first. Do not renew the last receipt
         // with an already stale suffix or consume another frame for it.
-        use crate::engine::PresentedReference;
-
         let mut current = || {
             let at = now();
             signal.fail_overdue_pcm(super::Direction::Output, at);
@@ -461,14 +472,15 @@ impl StagedFrame {
         };
         let cut_stale = self.epoch == Some(epoch) && self.cursor < FRAME
             && self.mixed_at.is_some_and(|stamp| mix_is_stale(started, stamp));
+        let stale_ticket = cut_stale.then_some(self.ticket).flatten();
         if self.epoch != Some(epoch) || cut_stale {
             self.reset();
             self.epoch = Some(epoch);
         }
-        if cut_stale {
+        if let Some(ticket) = stale_ticket {
             // Same verified route, not a new session. Break only the old
-            // reference window; a fresh Pull can fill this request now.
-            source.discard();
+            // reference ticket; a newer scope armed for recovery survives.
+            source.discard_ticket(ticket);
         }
         let silent = || StagedChunk { cut_stale, ..StagedChunk::silent() };
         let mut result = StagedChunk { contiguous: true, media_ok: true, ..silent() };
@@ -503,8 +515,9 @@ impl StagedFrame {
                 if mix_is_stale(finished, result.oldest_mix.unwrap_or(mixed_at)) {
                     // Stop filling here, rather than consume more current
                     // mixer data when this entire quantum must be zeroed.
+                    if let Some(ticket) = result.ticket { source.discard_ticket(ticket); }
+                    if let Some(ticket) = self.ticket { source.discard_ticket(ticket); }
                     self.reset();
-                    source.discard();
                     pcm.fill(0);
                     return StagedChunk { cut_stale: true, ..StagedChunk::silent() };
                 }
@@ -546,6 +559,172 @@ fn note_completed_mix(signal: &super::Signal, partial: &mut usize, n: usize, at:
     if complete != 0 {
         signal.note_pcm_transfer(at);
         signal.pulse.fetch_add(complete as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// Per-stream ring, staged suffix, clock timeline and epoch fence shared
+// between the real Linux PipeWire worker and offline contract tests.
+struct Playout {
+    clock: Timeline,
+    history: History,
+    accepted: u64,
+    last_ns: u64,
+    epoch: u64,
+    staged: StagedFrame,
+    stable_samples: usize,
+}
+
+impl Playout {
+    fn new(epoch: u64) -> Self {
+        Self {
+            clock: Timeline::default(),
+            history: History::default(),
+            accepted: 0,
+            last_ns: 0,
+            epoch,
+            staged: StagedFrame::new(),
+            stable_samples: 0,
+        }
+    }
+
+    fn sync_epoch(&mut self, signal: &super::Signal) {
+        let current = signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire);
+        self.clock.sync_pcm_epoch_at(
+            current,
+            self.accepted,
+            &mut self.epoch,
+            &mut self.staged,
+            &mut self.stable_samples,
+            &mut self.history,
+        );
+    }
+
+    fn observe_clock(
+        &mut self,
+        reading: Option<(Clock, PcmTime, PcmTime)>,
+        source: &PresentedQueue,
+    ) {
+        if let Some((c, before, after)) = reading {
+            match self.clock.sample(c, self.accepted, self.last_ns, before, after) {
+                Ok(Some(p)) => {
+                    self.clock.observe_frontier(
+                        p,
+                        self.accepted,
+                        &mut self.staged,
+                        &mut self.stable_samples,
+                        &mut self.history,
+                        source,
+                    );
+                }
+                Ok(None) => {}
+                Err(()) => self.clock.lose_clock(
+                    self.accepted,
+                    &mut self.staged,
+                    &mut self.stable_samples,
+                    &mut self.history,
+                    source,
+                ),
+            }
+        } else {
+            self.clock.lose_clock(
+                self.accepted,
+                &mut self.staged,
+                &mut self.stable_samples,
+                &mut self.history,
+                source,
+            );
+        }
+    }
+
+    fn prepare_submit(
+        &mut self,
+        signal: &super::Signal,
+        source: &PresentedQueue,
+        before_queue: PcmTime,
+        chunk: &mut StagedChunk,
+        pcm: &mut [i16],
+    ) {
+        if signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire) != self.epoch {
+            // 1.0.5 cannot return a dequeued buffer. Submit only fresh
+            // zeroes, retire its reference history; never replay the old
+            // frame suffix. The accepted position still includes silence.
+            pcm.fill(0);
+            self.staged.reset();
+            *chunk = StagedChunk::silent();
+            self.stable_samples = 0;
+            self.history.clear();
+            self.clock = Timeline::default();
+        } else {
+            chunk.reject_stale(before_queue, &mut self.staged, source, pcm);
+            if chunk.cut_stale {
+                // Do not assemble a watchdog pulse or AEC overlap from
+                // accepted samples on both sides of the discarded gap.
+                self.stable_samples = 0;
+                self.history.discard_ticket(source);
+                self.clock = Timeline::default();
+            }
+        }
+    }
+
+    fn complete_submit(
+        &mut self,
+        signal: &super::Signal,
+        source: &PresentedQueue,
+        chunk: &StagedChunk,
+        pcm: &[i16],
+        frames: usize,
+        ns: u64,
+        finished: PcmTime,
+    ) -> Result<bool, &'static str> {
+        // A queued buffer cannot be recalled. Do not let a late
+        // queue return become fresh readiness or an AEC receipt.
+        signal.fail_overdue_pcm(super::Direction::Output, finished);
+        if signal.stopping() {
+            return Ok(false);
+        }
+        let Some(end) = self.accepted.checked_add(frames as u64) else {
+            return Err("native playback position overflow");
+        };
+        // Even when the single admitted queue call succeeds,
+        // a late return is not proof of fresh playback. Do not
+        // carry its tail or renew a mix receipt after a stall.
+        let timely_mix = !chunk.mix_expired(finished);
+        let bad_clock = ns == 0 || (self.last_ns != 0 && ns <= self.last_ns);
+        let current_epoch = signal.live()
+            && signal.playback_epoch.load(std::sync::atomic::Ordering::Acquire) == self.epoch;
+        if !timely_mix || bad_clock {
+            if let Some(ticket) = chunk.ticket { source.discard_ticket(ticket); }
+            if !timely_mix {
+                if let Some(ticket) = self.staged.ticket { source.discard_ticket(ticket); }
+                self.staged.reset();
+                self.stable_samples = 0;
+            }
+            self.history.discard_ticket(source);
+            self.clock = Timeline::default();
+            if !timely_mix || !chunk.media_ok {
+                self.clock.mark_drained(end);
+            }
+        } else if chunk.media_ok && chunk.contiguous && chunk.ticket.is_some() && current_epoch {
+            self.history.append(self.accepted, chunk.ticket, pcm);
+        } else {
+            self.history.discard_ticket(source);
+            if !chunk.media_ok {
+                self.clock.mark_drained(end);
+            }
+        }
+        if ns == 0 {
+            self.last_ns = 0;
+        } else if ns > self.last_ns {
+            self.last_ns = ns;
+        }
+        self.accepted = end;
+        signal.io_pulse.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if timely_mix && chunk.media_ok && current_epoch {
+            note_completed_mix(signal, &mut self.stable_samples, frames, finished);
+        } else {
+            self.stable_samples = 0;
+        }
+        Ok(true)
     }
 }
 
@@ -698,13 +877,7 @@ mod sdk {
             state.fail("native PipeWire playback open failed");
             return;
         };
-        let mut clock = Timeline::default();
-        let mut history = History::default();
-        let mut accepted = 0u64;
-        let mut last_ns = 0u64;
-        let mut epoch = state.signal.playback_epoch.load(Ordering::Acquire);
-        let mut staged = StagedFrame::new();
-        let mut stable_samples = 0usize;
+        let mut playout = Playout::new(state.signal.playback_epoch.load(Ordering::Acquire));
         let mut pcm = [0i16; MAX_QUANTUM * 2];
         let mut identity = None;
         while !state.signal.stopping() {
@@ -729,23 +902,11 @@ mod sdk {
             }
             // Policy cut leaves already admitted driver PCM alone but cancels
             // every old scope/ticket and all not-yet-submitted frame suffixes.
-            let current_epoch = state.signal.playback_epoch.load(Ordering::Acquire);
-            clock.sync_pcm_epoch(current_epoch, &mut epoch, &mut staged, &mut stable_samples, &mut history);
+            playout.sync_epoch(&state.signal);
             state.signal.fail_overdue_pcm(Direction::Output, PcmTime::now());
             if state.signal.stopping() { break; }
             if state.signal.live() {
-                if let Some((c, before, after)) = h.clock() {
-                    match clock.sample(c, accepted, last_ns, before, after) {
-                        Ok(Some(p)) => {
-                            clock.observe_frontier(p, accepted, &mut staged, &mut stable_samples,
-                                &mut history, &state.source);
-                        }
-                        Ok(None) => {}
-                        Err(()) => clock.lose_clock(accepted, &mut staged, &mut stable_samples, &mut history, &state.source),
-                    }
-                } else {
-                    clock.lose_clock(accepted, &mut staged, &mut stable_samples, &mut history, &state.source);
-                }
+                playout.observe_clock(h.clock(), &state.source);
             }
             let n = match h.begin() {
                 Ok(Some(n)) => n,
@@ -756,7 +917,8 @@ mod sdk {
                 }
             };
             let verified = state.signal.live();
-            let mut chunk = staged.fill(
+            let epoch = playout.epoch;
+            let mut chunk = playout.staged.fill(
                 &mut pull, &state.signal, &state.source, epoch, verified, &mut pcm[..n * 2],
             );
             // Atomic per-stream admission is held across C queue; discard the
@@ -771,66 +933,20 @@ mod sdk {
                 h.abort();
                 break;
             }
-            if state.signal.playback_epoch.load(Ordering::Acquire) != epoch {
-                // 1.0.5 cannot return a dequeued buffer. Submit only fresh
-                // zeroes, retire its reference history; never replay the old
-                // frame suffix. The accepted position still includes silence.
-                pcm[..n * 2].fill(0);
-                staged.reset();
-                chunk = StagedChunk::silent();
-                stable_samples = 0;
-                history.clear();
-            } else {
-                chunk.reject_stale(before_queue, &mut staged, &state.source, &mut pcm[..n * 2]);
-                if chunk.cut_stale {
-                    // Do not assemble a watchdog pulse or AEC overlap from
-                    // accepted samples on both sides of the discarded gap.
-                    stable_samples = 0;
-                    history.clear();
-                }
-            }
+            playout.prepare_submit(
+                &state.signal, &state.source, before_queue, &mut chunk, &mut pcm[..n * 2],
+            );
             match h.submit(&pcm[..n * 2]) {
                 Ok(ns) => {
-                    // A queued buffer cannot be recalled. Do not let a late
-                    // queue return become fresh readiness or an AEC receipt.
-                    let finished = PcmTime::now();
-                    state.signal.fail_overdue_pcm(Direction::Output, finished);
-                    if state.signal.stopping() { break; }
-                    let Some(end) = accepted.checked_add(n as u64) else {
-                        state.fail("native playback position overflow");
-                        break;
-                    };
-                    // Even when the single admitted queue call succeeds,
-                    // a late return is not proof of fresh playback. Do not
-                    // carry its tail or renew a mix receipt after a stall.
-                    let timely_mix = !chunk.mix_expired(finished);
-                    if !timely_mix {
-                        staged.reset();
-                        stable_samples = 0;
-                    }
-                    if !timely_mix || ns == 0 || (last_ns != 0 && ns <= last_ns) {
-                        history.clear();
-                        state.source.discard();
-                        clock = Timeline::default();
-                    } else if chunk.media_ok
-                        && chunk.contiguous
-                        && state.signal.live()
-                        && state.signal.playback_epoch.load(Ordering::Acquire) == epoch
-                    {
-                        history.append(accepted, chunk.ticket, &pcm[..n * 2]);
-                    } else {
-                        history.discard_ticket(&state.source);
-                    }
-                    last_ns = ns;
-                    accepted = end;
-                    state.signal.io_pulse.fetch_add(1, Ordering::Relaxed);
-                    if timely_mix && chunk.media_ok
-                        && state.signal.live()
-                        && state.signal.playback_epoch.load(Ordering::Acquire) == epoch
-                    {
-                        note_completed_mix(&state.signal, &mut stable_samples, n, finished);
-                    } else {
-                        stable_samples = 0;
+                    match playout.complete_submit(
+                        &state.signal, &state.source, &chunk, &pcm[..n * 2], n, ns, PcmTime::now(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(reason) => {
+                            state.fail(reason);
+                            break;
+                        }
                     }
                 }
                 Err(()) => {
@@ -850,6 +966,10 @@ mod sdk {
         state: Arc<State>,
         ready: mpsc::SyncSender<Result<ActiveLink, String>>,
     ) {
+        if state.signal.stopping() {
+            let _ = ready.send(Err("native PipeWire output opening cancelled".into()));
+            return;
+        }
         let io_state = state.clone();
         let actual = route.clone();
         let target_node = chosen.node;
@@ -890,16 +1010,26 @@ mod sdk {
                 }
                 match observe_link(Direction::Output, link, probe) {
                     Ok(Some(identity)) => {
+                        if state.signal.stopping() {
+                            break;
+                        }
+                        if io.is_finished() {
+                            state.fail("native playback worker stopped");
+                            break;
+                        }
                         link = Some(identity);
                         last_pulse = state.signal.pulse.load(Ordering::Relaxed);
-                        state.signal.arm_pcm_watch(PcmTime::now());
+                        let proof_at = PcmTime::now();
+                        last_io_at = proof_at.monotonic;
+                        state.signal.arm_pcm_watch(proof_at);
                         if !state.signal.verify() {
                             break;
                         }
                     }
                     Ok(None) => {}
-                    Err(_) => {
-                        state.fail("native PipeWire graph route lost");
+                    Err(_) if state.signal.stopping() => break,
+                    Err(error) => {
+                        state.fail(&error);
                         break;
                     }
                 }
@@ -939,7 +1069,11 @@ mod sdk {
         }
         state.retire();
         if let Some(tx) = ready.take() {
-            let _ = tx.send(Err("native PipeWire output not verified".into()));
+            let reason = state
+                .signal
+                .failure()
+                .unwrap_or_else(|| "native PipeWire output not verified".into());
+            let _ = tx.send(Err(reason));
         }
         let _ = io.join(); // owner teardown; the C loop has a bounded poll
     }
@@ -964,22 +1098,43 @@ mod sdk {
         }
         fn confirm_output_route(&self, cancelled: &AtomicBool) -> Result<DeviceRoute, String> {
             output_cancelled(cancelled)?;
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
+            let route = self
+                .route()
+                .ok_or_else(|| "native playback retired before activation".to_owned())?;
             let link = self.link.ok_or("native playback link unconfirmed")?;
-            let proof = snapshot_until(|| {
+            let graph = snapshot_until(|| {
                 self.state.signal.stopping() || cancelled.load(Ordering::Acquire)
-            })
-            .and_then(|g| {
-                self.state
-                    .proof(&g, &self.chosen, &self.route, self.follows_default)
             });
-            if !matches!(proof,Ok(Some(found)) if found==link.stream) {
-                self.state
-                    .fail("native playback route changed before activation");
-                return Err("native playback route unconfirmed".into());
+            output_cancelled(cancelled)?;
+            let graph = graph?;
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
+            match self
+                .state
+                .proof(&graph, &self.chosen, &self.route, self.follows_default)
+            {
+                Ok(Some(found)) if found == link.stream => {}
+                Ok(_) => {
+                    let reason = "native playback route changed before activation";
+                    self.state.fail(reason);
+                    return Err(reason.into());
+                }
+                Err(reason) => {
+                    self.state.fail(&reason);
+                    return Err(reason);
+                }
             }
             output_cancelled(cancelled)?;
+            if let Some(error) = self.failure() {
+                return Err(error);
+            }
             self.route()
-                .ok_or_else(|| "native playback retired before activation".into())
+                .ok_or_else(|| "native playback retired before activation".to_owned())?;
+            Ok(route)
         }
         fn retire_output(&self) {
             self.state.retire();
@@ -1062,6 +1217,12 @@ mod sdk {
             match rx.recv_timeout(TICK.min(remaining)) {
                 Ok(Ok(link)) => {
                     output_cancelled(cancelled)?;
+                    if let Some(error) = running.failure() {
+                        return Err(error);
+                    }
+                    if running.route().is_none() {
+                        return Err("native PipeWire output lost its route during setup".into());
+                    }
                     running.link = Some(link);
                     return Ok(Box::new(running));
                 }
@@ -1873,5 +2034,190 @@ mod tests {
         );
         q.retire_source();
         assert!(q.begin_window().is_none());
+    }
+
+    #[test]
+    fn w52_m28c_bt_builtin_switch_reconnect_and_delayed_callback_isolate_old_ring_and_delay() {
+        use super::super::{OutputRetirement, Pull, Signal};
+        use std::sync::{Arc, atomic::Ordering};
+
+        // 1. Old Bluetooth output stream with high latency, partial suffix and history ring.
+        let bt_signal = Arc::new(Signal::default());
+        let bt_source = Arc::new(PresentedQueue::new());
+        let bt_cut = bt_signal.clone();
+        let bt_retire = bt_signal.clone();
+        let bt_live = bt_signal.clone();
+        let bt_handle = OutputRetirement::with_clocked_frame_control(
+            move || bt_retire.retire(),
+            move || bt_live.live(),
+            move || bt_cut.discard_playback_pcm(),
+            bt_source.clone(),
+        );
+        let base = PcmTime::now();
+        let mut bt = Playout::new(0);
+        let mut pcm = [0i16; FRAME * 2];
+
+        // Unverified pre-proof startup silence never calls Pull and cannot
+        // later trigger a false drain-cut on the first armed scope.
+        let mut denied: Pull = Box::new(|_| panic!("unverified stream pulled mixer"));
+        let pre = bt.staged.fill_checked(&mut denied, &bt_signal, &bt_source, bt.epoch, false, &mut pcm, || base);
+        assert!(!pre.media_ok && pcm.iter().all(|&v| v == 0));
+        assert!(bt.complete_submit(&bt_signal, &bt_source, &pre, &pcm, FRAME, 1_000_000_000, base).unwrap());
+        assert_eq!((bt.accepted, bt_signal.pulse.load(Ordering::Relaxed)), (FRAME as u64, 0));
+
+        bt_signal.arm_pcm_watch(base);
+        assert!(bt_signal.verify());
+        assert!(bt_source.arm_scope(scope(14)));
+        let first_scope = bt_source.begin_window().unwrap();
+        for ms in [20, 40, 60] {
+            let mut c = report(ms);
+            c.queued = 0; c.buffered = 0; c.delay = 0;
+            let t = at(base, ms);
+            bt.observe_clock(Some((c, t, t)), &bt_source);
+        }
+        assert!(bt_source.begin_window().unwrap().same_scope(first_scope));
+
+        // Active BT playback with partial 256-frame quantum leaves 704-sample suffix.
+        let mut bt_pull: Pull = Box::new(|out| out.fill(0.5));
+        let mut small = [0i16; 256 * 2];
+        let part = bt.staged.fill_checked(&mut bt_pull, &bt_signal, &bt_source, bt.epoch, true, &mut small, || at(base, 65));
+        assert!(part.media_ok && part.contiguous && small.iter().all(|&v| v == 16384));
+        assert!(bt.complete_submit(&bt_signal, &bt_source, &part, &small, 256, 1_065_000_000, at(base, 65)).unwrap());
+        assert_eq!((bt.staged.cursor, bt.history.end), (256, FRAME as u64 + 256));
+
+        // 2. Mid-stream call reconnect: discard_pcm advances epoch and capture
+        // immediately rearms a new scope. Pre-cut samples draining or losing
+        // clock must NEVER clobber the rearmed scope.
+        bt_handle.discard_pcm();
+        assert!(bt_source.arm_scope(scope(15)));
+        let reconnected = bt_source.begin_window().unwrap();
+        bt.sync_epoch(&bt_signal);
+        assert_eq!((bt.epoch, bt.staged.cursor, bt.history.end, bt.stable_samples), (1, FRAME, 0, 0));
+        for ms in [80, 100, 120] {
+            let mut c = report(ms);
+            c.queued = 0; c.buffered = 0; c.delay = 0;
+            let t = at(base, ms);
+            bt.observe_clock(Some((c, t, t)), &bt_source);
+        }
+        bt.observe_clock(None, &bt_source);
+        assert!(bt_source.begin_window().unwrap().same_scope(reconnected));
+
+        // Active mute after reconnect must emit zeroes, never the old 0.5 suffix.
+        let mut muted: Pull = Box::new(|_| {});
+        let silent = bt.staged.fill_checked(&mut muted, &bt_signal, &bt_source, bt.epoch, true, &mut small, || at(base, 125));
+        assert!(silent.media_ok && silent.ticket.unwrap().same_scope(reconnected));
+        assert!(small.iter().all(|&v| v == 0));
+
+        // 3. BT sink is destroyed with error and high delay; switch to fresh built-in stream.
+        bt_signal.fail("bluetooth sink removed".into());
+        bt_source.retire_source();
+        assert!(!bt_handle.is_live() && bt_signal.failure().is_some());
+
+        let builtin_signal = Arc::new(Signal::default());
+        let builtin_source = Arc::new(PresentedQueue::new());
+        assert!(builtin_source.attach_once());
+        builtin_signal.arm_pcm_watch(at(base, 130));
+        assert!(builtin_signal.verify());
+        assert!(builtin_source.arm_scope(scope(16)));
+        let fresh_ticket = builtin_source.begin_window().unwrap();
+        let mut builtin = Playout::new(builtin_signal.playback_epoch.load(Ordering::Acquire));
+
+        // Delayed retirement/discard/callback on the destroyed BT stream cannot
+        // fault, mute, or leak PCM into the fresh built-in stream.
+        bt_handle.discard_pcm();
+        bt_handle.retire();
+        assert!(!bt.staged.fill_checked(&mut bt_pull, &bt_signal, &bt_source, bt.epoch, true, &mut small, || at(base, 135)).media_ok);
+        assert!(small.iter().all(|&v| v == 0));
+        assert!(builtin_signal.live() && builtin_signal.failure().is_none());
+        assert_eq!(builtin_signal.playback_epoch.load(Ordering::Acquire), 0);
+
+        // Fresh built-in stream plays unmuted audio with its own lower latency (delay = 96).
+        let mut fresh_pull: Pull = Box::new(|out| out.fill(-0.25));
+        for step in 0..3u64 {
+            let t = at(base, 140 + step * 20);
+            let mut chunk = builtin.staged.fill_checked(
+                &mut fresh_pull, &builtin_signal, &builtin_source, builtin.epoch, true, &mut pcm, || t,
+            );
+            assert!(chunk.media_ok && chunk.contiguous && pcm.iter().all(|&v| v == -8192));
+            builtin.prepare_submit(&builtin_signal, &builtin_source, t, &mut chunk, &mut pcm);
+            assert!(builtin.complete_submit(
+                &builtin_signal, &builtin_source, &chunk, &pcm, FRAME, 1_140_000_000 + step * 20_000_000, t,
+            ).unwrap());
+        }
+        assert_eq!(builtin_signal.pulse.load(Ordering::Relaxed), 3);
+        // Low-latency built-in clock publishes cleanly without inheriting BT's delay.
+        for (ms, queued) in [(200u64, 480u64), (220, 0)] {
+            let mut c = report(ms);
+            c.delay = 96; c.queued = queued; c.buffered = 0;
+            let t = at(base, ms);
+            builtin.observe_clock(Some((c, t, t)), &builtin_source);
+        }
+        assert!(builtin_source.begin_window().unwrap().same_scope(fresh_ticket));
+        let mut out = [f32::NAN; PLAYED_WINDOW];
+        assert!(builtin_source.try_copy(scope(16), at(base, 220), &mut out).is_some());
+        assert_eq!(out, [-0.25; PLAYED_WINDOW]);
+    }
+
+    #[test]
+    fn w52_m28c_late_submit_and_clock_rollback_preserve_rearmed_scope_and_discard_stale_ring() {
+        use super::super::{Pull, Signal};
+        use std::sync::atomic::Ordering;
+
+        let base = PcmTime::now();
+        let signal = Signal::default();
+        signal.arm_pcm_watch(base);
+        assert!(signal.verify());
+        let q = PresentedQueue::new();
+        assert!(q.attach_once() && q.arm_scope(scope(14)));
+        let mut playout = Playout::new(0);
+        let mut pull: Pull = Box::new(|out| out.fill(0.25));
+        let mut small = [0i16; 256 * 2];
+
+        // Seed history + staged suffix on old scope(14).
+        let first = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut small, || base);
+        let old_ticket = first.ticket.unwrap();
+        assert!(playout.complete_submit(&signal, &q, &first, &small, 256, 1_000_000_000, base).unwrap());
+        assert_eq!(playout.history.end, 256);
+
+        // Capture rearms scope(15) before the staged suffix ages out at 120 ms.
+        assert!(q.arm_scope(scope(15)));
+        let fresh = q.begin_window().unwrap();
+        assert!(!fresh.same_scope(old_ticket));
+
+        // Aged suffix cut at fill entry + prepare_submit must drop old history
+        // without clobbering the newly rearmed scope(15).
+        let mut recovered = playout.staged.fill_checked(&mut pull, &signal, &q, 0, true, &mut small, || at(base, 120));
+        assert!(recovered.cut_stale && recovered.media_ok && recovered.ticket.unwrap().same_scope(fresh));
+        playout.prepare_submit(&signal, &q, at(base, 120), &mut recovered, &mut small);
+        assert_eq!((playout.history.end, playout.stable_samples), (0, 0));
+        assert!(q.begin_window().unwrap().same_scope(fresh));
+
+        // Backwards PipeWire submission timestamp must not move last_ns backward
+        // and must preserve the newly armed scope(16).
+        assert!(q.arm_scope(scope(16)));
+        let scope16 = q.begin_window().unwrap();
+        assert!(playout.complete_submit(&signal, &q, &recovered, &small, 256, 900_000_000, at(base, 121)).unwrap());
+        assert_eq!(playout.last_ns, 1_000_000_000);
+        assert_eq!(playout.history.end, 0);
+        assert!(q.begin_window().unwrap().same_scope(scope16));
+
+        // Slow submit return (!timely_mix) clears staged suffix & watchdog credit
+        // without invalidating scope(17).
+        let mut slow_pull: Pull = Box::new(|out| out.fill(0.5));
+        let slow = playout.staged.fill_checked(&mut slow_pull, &signal, &q, 0, true, &mut small, || at(base, 122));
+        assert!(q.arm_scope(scope(17)));
+        let scope17 = q.begin_window().unwrap();
+        assert!(playout.complete_submit(&signal, &q, &slow, &small, 256, 1_245_000_000, at(base, 245)).unwrap());
+        assert_eq!((playout.staged.cursor, playout.stable_samples, playout.history.end), (FRAME, 0, 0));
+        assert_eq!(signal.pulse.load(Ordering::Relaxed), 0);
+        assert!(q.begin_window().unwrap().same_scope(scope17));
+
+        // Duplicate report_ns with inconsistent ticks must be rejected.
+        let mut tl = Timeline::default();
+        let r0 = report(0);
+        assert!(tl.sample(r0, 960, 999_000_000, base, base).unwrap().is_none());
+        let mut bad = r0;
+        bad.ticks += 1;
+        assert!(tl.sample(bad, 960, 999_000_000, base, base).is_err());
     }
 }
