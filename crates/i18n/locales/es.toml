@@ -7484,3 +7484,7 @@
 "Your optional draft stays local and is not submitted." = "Tu borrador opcional se guarda localmente y no se envía."
 "No recording was admitted for saving" = "No se autorizó ninguna grabación para guardarla"
 "Unable to read local recording usage" = "No se puede consultar el espacio ocupado por las grabaciones locales"
+"No eligible screenshots are available." = "No hay capturas que cumplan los requisitos."
+"Screenshots are currently unavailable." = "Las capturas no están disponibles en este momento."
+"Odin motion detected · No sensor timestamp" = "Movimiento de Odin detectado · Sin marca de tiempo del sensor"
+"Start this game to configure Odin gyro as mouse." = "Inicia este juego para configurar el giroscopio de Odin como ratón."
