@@ -2128,7 +2128,12 @@ pub fn transfer_readback(
         if verification { 0 } else { d.downloaded }, d.download_total, transfer,
     );
     let disk = TransferAmount::measured(d.disk_done, d.disk_total, transfer || verification);
-    let paused = native_pause.or_else(|| d.paused.then_some(TransferPause::Unspecified));
+    // Local verification is independent of the download queue's pause state.
+    let paused = if verification {
+        None
+    } else {
+        native_pause.or_else(|| d.paused.then_some(TransferPause::Unspecified))
+    };
     // Historical speed windows can outlive pause or equality on either axis.
     let live = paused.is_none() && d.error.is_none();
     // Depot planning reserves wire bytes before entering Downloading and
@@ -2215,11 +2220,21 @@ mod ui_w14_transfer_readback {
     fn local_verify_offline_pause_and_install_publication_never_look_like_download() {
         let mut d = DownloadStatus { phase: DownloadPhase::Verifying, downloaded: 10,
             download_total: 15, speed: 200, disk_done: 4, disk_total: 12, disk_speed: 5,
-            ..Default::default() };
-        let verify = transfer_readback(&d, true, None);
-        assert_eq!(verify.phase, TransferActivity::LocalVerify);
-        assert_eq!((verify.network.done, verify.network.total, verify.network_bps), (0, None, 0));
-        assert_eq!(verify.disk.total, Some(12));
+            reused: 2, ..Default::default() };
+        for online in [true, false] {
+            for paused in [false, true] {
+                d.paused = paused;
+                for native_pause in [None, Some(TransferPause::Gameplay), Some(TransferPause::Storage)] {
+                    let verify = transfer_readback(&d, online, native_pause);
+                    assert_eq!(verify.phase, TransferActivity::LocalVerify,
+                        "online={online}, paused={paused}, native_pause={native_pause:?}");
+                    assert_eq!((verify.network.done, verify.network.total, verify.network_bps), (0, None, 0));
+                    assert_eq!((verify.disk.done, verify.disk.total, verify.disk_bps), (4, Some(12), 5));
+                    assert_eq!((verify.reused_bytes, verify.eta_seconds), (0, None));
+                }
+            }
+        }
+        d.paused = false;
         d.phase = DownloadPhase::Downloading;
         assert_eq!(transfer_readback(&d, false, None).phase, TransferActivity::Offline);
         let paused = transfer_readback(&d, true, Some(TransferPause::Gameplay));
