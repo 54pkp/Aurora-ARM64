@@ -508,7 +508,7 @@
             let rec_act = if odin_body || master_off || save_label.is_some() {
                 let heading = t!("Game Recording");
                 let manage_label = t!("Manage Game Recording");
-                let layout = super::recording_summary::ManageCard::measure(
+                let layout = BigPicture::measure_recording_manage_card(
                     ui.painter(), pos2(left, y), width, s, if master_off { 96.0 * s } else { card_detail_h },
                     heading, &status_text, hint, manage_label,
                     w::font(SpTypography::FIELD_LABEL * s), w::font(SpTypography::FIELD_DESC * s),
