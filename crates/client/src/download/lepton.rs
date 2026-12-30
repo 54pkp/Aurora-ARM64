@@ -110,11 +110,27 @@ fn installed(bytes: &[u8]) -> Checked<()> {
     let doc = vdf::parse(std::str::from_utf8(bytes).map_err(|_| DENY)?).map_err(|_| DENY)?;
     let app = field(&doc, "AppState")?.as_obj().ok_or(DENY)?;
     require(field(app, "appid")?.as_str() == Some("3029110")
-        && field(app, "StateFlags")?.as_str() == Some("4")
         && field(app, "installdir")?.as_str() == Some("Lepton"))?;
+    let flags = field(app, "StateFlags")?.as_str().ok_or(DENY)?;
+    if flags != "4" {
+        // Do not use the general UI state as write authorization. It only
+        // explains why the exact fully-installed repair gate did not pass.
+        let phase = model::InstallState::from_flags(flags.parse().map_err(|_| DENY)?);
+        return Err(match phase {
+            model::InstallState::Downloading => "Lepton installation is not complete. Check Downloads for the current transfer or an interrupted install before repairing.",
+            model::InstallState::UpdateRequired => "Lepton needs an update. Complete the current version in Downloads before repairing.",
+            _ => DENY,
+        }.into());
+    }
     let depots = field(app, "InstalledDepots")?.as_obj().ok_or(DENY)?;
     let main = field(depots, "3029111")?.as_obj().ok_or(DENY)?;
-    require(field(main, "manifest")?.as_str() == Some("5651209366699977846"))
+    let manifest = field(main, "manifest")?.as_str().ok_or(DENY)?;
+    if manifest != "5651209366699977846"
+        && manifest.parse::<u64>().is_ok_and(|gid| gid != 0 && gid != GID)
+    {
+        return Err("The installed Lepton version is not supported by this repair. Check the current version in Downloads; no repair was applied.".into());
+    }
+    require(manifest == "5651209366699977846")
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -156,6 +172,24 @@ mod tests {
         assert!(validate_graph(&one, ["images/rootfs/SOME/place"].into_iter()).is_err());
         assert!(validate_graph(&one, ["images/rootfs/some/place/file"].into_iter()).is_err());
         assert!(validate_graph(&one, ["outside/tool", "images/rootfs/some"].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn w52_lepton_repair_diagnostics_keep_exact_installed_version_gate() {
+        let acf = r#""AppState" { "appid" "3029110" "StateFlags" "4" "installdir" "Lepton"
+            "InstalledDepots" { "3029111" { "manifest" "5651209366699977846" } } }"#;
+        let state = |flags: &str| acf.replace(r#""StateFlags" "4""#, &format!(r#""StateFlags" "{flags}""#));
+        let manifest = |gid: &str| acf.replace("5651209366699977846", gid);
+        assert!(installed(acf.as_bytes()).is_ok());
+        assert!(installed(state("1048580").as_bytes()).unwrap_err().contains("not complete"));
+        assert!(installed(state("6").as_bytes()).unwrap_err().contains("needs an update"));
+        assert!(installed(manifest("5651209366699977845").as_bytes()).unwrap_err().contains("not supported"));
+        for bad in [state("04"), state("bogus"), manifest("0"), manifest("bogus"),
+            manifest("+5651209366699977846")] {
+            assert_eq!(installed(bad.as_bytes()).unwrap_err(), DENY);
+        }
+        let foreign = state("1048580").replace("3029110", "3029120");
+        assert_eq!(installed(foreign.as_bytes()).unwrap_err(), DENY);
     }
 
     #[test]

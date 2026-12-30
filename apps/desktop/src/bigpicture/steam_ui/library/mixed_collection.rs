@@ -99,6 +99,24 @@ fn retained_mixed_neighbor<T: Copy + Eq>(previous: &[T], index: usize, wanted: T
     None
 }
 
+// Preserve a previously visible tile's relative vertical position on a
+// verified same-collection return, refill or reorder. Clamp the old offset
+// to the new viewport; the page scroller still owns the content-end clamp.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn mixed_bookmark_scroll(offset: f32, screen_top: f32, tile_height: f32,
+    body_top: f32, body_height: f32, position: f32) -> Option<f32>
+{
+    if ![offset, screen_top, tile_height, body_top, body_height, position]
+        .into_iter().all(f32::is_finite)
+        || offset < 0.0 || position < 0.0 || tile_height <= 0.0 || body_height <= 0.0
+    {
+        return None;
+    }
+    let offset = offset.min((body_height - tile_height).max(0.0));
+    let target = position + (screen_top - body_top) - offset;
+    target.is_finite().then_some(target.max(0.0))
+}
+
 /// Row breaks are arithmetic (two regions), not a per-frame scan or a second
 /// list. The unranked region always begins on a new row with its own heading.
 #[derive(Clone,Copy,Debug)]
@@ -202,7 +220,7 @@ impl MenuPaint {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source, menu_touch_edges};
+    use super::{Candidate, MenuCard, MenuPaint, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -304,6 +322,7 @@ mod native {
         selected: Id,
         index: usize,
         ids: std::sync::Arc<[Id]>,
+        visible_offset: Option<f32>,
     }
 
     #[derive(Clone)]
@@ -428,9 +447,10 @@ mod native {
         let manual=reported_scroll||manual_tail;
         // A typed row may return at a different ordinal. Only recover its
         // original member identity; a new occupant is never an opener.
-        let empty_return=if interactive && quiet_grid_refill(bp,ui,input) {
-            old.as_ref().and_then(|old|old.after_empty(bp.focus.current,bp.focus.by_pointer))
-        } else {None};
+        let refill_candidate = if interactive {
+            old.as_ref().and_then(|old| old.after_empty(bp.focus.current, bp.focus.by_pointer))
+        } else { None };
+        let empty_return = refill_candidate.filter(|_| !manual && quiet_grid_refill(bp, ui, input));
         let recover_member=|id| {
             if plan.index(id).is_some() { Some(id) }
             else { previous_order.as_ref().and_then(|order|plan.retained_focus(&order.ids,order.index,id)) }
@@ -456,7 +476,41 @@ mod native {
         let jump=if paging {
             packed.jump(focused.map(|(_,i)|i),input.rt,(body.height()/stride).floor().max(1.0) as usize)
         }else{None};
-        let (recovering,manual_owner)=if interactive {
+        if refill_candidate.is_some() && empty_return.is_none() && jump.is_none()
+            && bp.focus.current.is_none_or(|id| id == Id::unique("bp-steam-lib-empty-clear-filters"))
+        {
+            // Clear is absent on a nonempty paint. Keep focus on the same
+            // collection's existing Back rather than allowing generic end-
+            // of-frame reconciliation to silently select an unrelated card.
+            bp.focus.take_press();
+            bp.focus.current = Some(collection_back_id(collection, Some(scope)));
+            bp.focus.by_pointer = false;
+            bp.focus.moved = false;
+        }
+        let relative_restore = interactive && !manual && jump.is_none()
+            && quiet_grid_refill(bp, ui, input)
+            && previous_order.as_ref().and_then(|order| {
+                let (id, index) = focused?;
+                let placed = tile(index);
+                let reordered = id == order.selected && old.as_ref().and_then(|o| o.focused)
+                    .is_some_and(|(old_id, y)| old_id == id && (y - (placed.top() - top)).abs() > 0.5);
+                if !reordered && !(returning || restored || empty_return.is_some() || old_removed) {
+                    return None;
+                }
+                let scroll = bp.scroller("page");
+                let target = mixed_bookmark_scroll(order.visible_offset?, placed.top(), placed.height(),
+                    body.top(), body.height(), scroll.pos)?;
+                ((target - scroll.pos).abs() > 0.5).then_some(target)
+            }).is_some_and(|target| {
+                bp.scroller("page").target = target;
+                bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
+                ui.ctx().request_repaint();
+                true
+            });
+        let (recovering,manual_owner)=if relative_restore {
+            (focused.map(|(id, _)| id), None)
+        } else if interactive {
             recover_repacked_game_focus(bp,ui,old.as_ref(),focused,tile,top,body,manual,jump.is_some(),returning||restored||empty_return.is_some()||old_removed)
         }else{(None,None)};
         if !model.search_open&&bp.focus.current.is_none(){bp.preferred=Some(plan.rows[0].focus);}
@@ -553,10 +607,23 @@ mod native {
         }
         let focus=bp.focus.current;
         let focus_index = focus.and_then(|id| plan.index(id));
-        if interactive {
+        // A held/released pointer or scroll tail at the first nonempty paint
+        // defers recovery, not the bookmark itself. A real new choice wins;
+        // do not keep the old identity after a new card is focused or opened.
+        let keep_waiting = empty_return.is_none() && action.is_none() && jump.is_none()
+            && refill_candidate.is_some_and(|id| old.as_ref().and_then(|old|
+                old.after_empty(focus, bp.focus.by_pointer)) == Some(id));
+        if interactive && !keep_waiting {
             let index=focus_index;
-            let bookmark=focus.zip(index).map(|(selected,index)|FocusOrder{
-                scope,collection:collection.clone(),selected,index,ids:plan.order.clone(),
+            let bookmark=focus.zip(index).map(|(selected,index)| {
+                let placed = tile(index);
+                let visible_offset = if relative_restore {
+                    previous_order.as_ref().and_then(|prior| prior.visible_offset)
+                } else {
+                    body.contains_rect(placed).then_some(placed.top() - body.top())
+                };
+                FocusOrder { scope, collection: collection.clone(), selected, index,
+                    ids: plan.order.clone(), visible_offset }
             });
             ui.data_mut(|d| {
                 if let Some(bookmark)=bookmark {d.insert_temp(order_key,bookmark);}
@@ -842,6 +909,37 @@ mod tests{
         assert_eq!(unrelated.retained_focus(&before.order,before.index(wanted).unwrap(),wanted),None);
         assert_eq!(Plan::<(u8,u32)>::default().retained_focus(&before.order,before.index(wanted).unwrap(),wanted),None);
     }
+    #[test]
+    fn w52_mixed_reorder_empty_refill_keeps_typed_anchor_and_view_offset() {
+        let plan = |filter, reverse| {
+            let direction = |ordinal| if reverse { 4 - ordinal } else { ordinal };
+            let ranks = [
+                row(Source::Steam(0), 42, "Same", Rank::SteamOrder(direction(1))),
+                row(Source::Shortcut(0), 42, "Same", Rank::SteamOrder(direction(2))),
+                row(Source::Steam(1), 24, "Other", Rank::SteamOrder(direction(3))),
+            ];
+            Plan::build(ranks.into_iter().enumerate().filter_map(|(i, row)|
+                (filter & (1 << i) != 0).then_some(row)).collect())
+        };
+        let before = plan(0b111, false);
+        let typed = before.rows[1].focus;
+        let at = before.index(typed).unwrap();
+        let empty = plan(0, true);
+        let reversed = plan(0b111, true);
+        assert!(empty.retained_focus(&before.order, at, typed).is_none());
+        assert_eq!(reversed.retained_focus(&before.order, at, typed), Some(typed));
+        let shifted = plan(0b011, true);
+        assert_eq!(shifted.index(typed), Some(0));
+        assert_eq!(shifted.retained_focus(&before.order, at, typed), Some(typed));
+        let removed = plan(0b101, true);
+        assert_eq!(removed.retained_focus(&before.order, at, typed), Some(before.rows[2].focus));
+        assert_ne!(removed.rows[1].focus, typed);
+        assert_eq!(mixed_bookmark_scroll(64.0, 404.0, 160.0, 40.0, 320.0, 100.0), Some(400.0));
+        assert_eq!(mixed_bookmark_scroll(64.0, 404.0, 240.0, 40.0, 260.0, 100.0), Some(444.0));
+        assert_eq!(mixed_bookmark_scroll(64.0, 10.0, 160.0, 40.0, 320.0, 0.0), Some(0.0));
+        assert_eq!(mixed_bookmark_scroll(f32::NAN, 404.0, 160.0, 40.0, 320.0, 100.0), None);
+    }
+
     #[test]
     fn w52_mixed_plan_sparse_pack_exact_last_row_and_unranked_heading(){
         let p=Plan::build((0..12288).map(|i|row(if i%2==0{Source::Steam(i)}else{Source::Shortcut(i)},i as u32,"Same",

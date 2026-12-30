@@ -1,7 +1,8 @@
-//! Read-only public Points Shop reward detail. No purchase/redeem commands.
+//! Read-only Points Shop reward detail. No purchase/redeem commands.
 use super::{fmt_points, kind_name, shop_url};
 use egui::{Align, CornerRadius, Rect, Ui, vec2};
 use i18n::t;
+use model::PointRewardReadback;
 use store::points::{RewardItem,RewardKey,class};
 use ui::{Theme,icons,widgets as w};
 
@@ -26,12 +27,50 @@ impl Preview {
 
 pub(super) enum Choice { Stay, Back, OpenShop(String) }
 
+// Ask the loader for this listing's current source only. Never retain a
+// texture, an animation result, or the prior listing's fallback in the view.
+fn current_art(
+    item: &RewardItem,
+    allow_animation: bool,
+    paint: impl FnOnce(&str, bool) -> w::ImageState,
+) -> w::ImageState {
+    if item.image.is_empty() {
+        return w::ImageState::Missing;
+    }
+    paint(&item.image, allow_animation && item.animated)
+}
+
+pub(super) fn paint_art(
+    ui: &Ui, t: &Theme, rect: Rect, item: &RewardItem, allow_animation: bool, detail: bool,
+) {
+    let radius = CornerRadius::same(4);
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let state = current_art(item, allow_animation, |url, animated| {
+        // The existing bounded decoder handles supported image formats.
+        // Video metadata is not passed to it; the listed poster is enough.
+        if animated && w::paint_cover_animated(ui, rect, url, radius, 15.0) {
+            w::ImageState::Ready
+        } else {
+            w::paint_cover_state(ui, rect, url, radius)
+        }
+    });
+    match state {
+        w::ImageState::Ready => {}
+        w::ImageState::Loading => w::skeleton(ui, t, rect, radius),
+        w::ImageState::Missing => w::placeholder(
+            ui, t, rect, if detail { t!("Preview unavailable") } else { &item.name }, radius,
+        ),
+    }
+}
+
 pub(super) fn price(item:&RewardItem)->String {
     item.cost.map(fmt_points).unwrap_or_else(||t!("Unknown").to_owned())
 }
 
 pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bool,
-    horizontal:Option<i8>,active:bool,neutral:bool)->Choice
+    horizontal:Option<i8>,active:bool,neutral:bool,readback:PointRewardReadback)->Choice
 {
     if back&&active {return Choice::Back;}
     // Opening a reward may be the end of a press or touch. A neutral actual
@@ -84,10 +123,7 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
         let width=ui.available_width().max(1.0).min(520.0);
         let ratio=if item.class==class::STARTUP_MOVIE {9.0/16.0} else {0.78};
         let (rect,_)=ui.allocate_exact_size(vec2(width,(width*ratio).max(1.0)),egui::Sense::hover());
-        if item.image.is_empty() || !w::paint_cover(ui,rect,&item.image,CornerRadius::same(4)){
-            if item.image.is_empty(){w::placeholder(ui,t,rect,&item.name,CornerRadius::same(4));}
-            else{w::skeleton(ui,t,rect,CornerRadius::same(4));}
-        }
+        paint_art(ui, t, rect, item, active, true);
         if item.animated || !item.movie_webm.is_empty() || !item.movie_mp4.is_empty(){
             ui.label(w::text(t!("Animated"),13.0,t.text_dim));
         }
@@ -102,9 +138,47 @@ pub(super) fn show(ui:&mut Ui,t:&Theme,preview:&mut Preview,back:bool,confirm:bo
             ui.add_space(10.0);
             ui.add(egui::Label::new(w::text(&item.description,15.0,t.text)).wrap().selectable(false));
         }
+        // Only current authenticated evidence may lift Unknown. Even a
+        // verified owned/equipped item does not prove purchase eligibility.
+        let status = match readback {
+            PointRewardReadback::Unknown => t!("Ownership and eligibility are not verified here"),
+            PointRewardReadback::Owned => t!("Owned. Eligibility is not verified here"),
+            PointRewardReadback::Equipped => t!("Owned and equipped in the last verified profile read"),
+        };
+        ui.label(w::text(status,12.0,t.text_dim));
         ui.label(w::text(format!("{}: {}",t!("Item"),key.defid),12.0,t.text_dim));
     });
     choice
+}
+
+#[cfg(test)]
+#[test]
+fn w52_reward_art_switch_queries_only_current_source_even_when_old_is_ready() {
+    use std::cell::RefCell;
+    use w::ImageState::{Loading, Missing, Ready};
+    let a = RewardItem { defid: 41, image: "fixture://reward-a".into(), animated: true, ..Default::default() };
+    let b = RewardItem { defid: 42, image: "fixture://reward-b".into(), movie_webm: "fixture://video-b".into(),
+        animated: true, ..Default::default() };
+    let missing = RewardItem { defid: 43, image: String::new(), ..b.clone() };
+    let reads = RefCell::new(Vec::new());
+    let ready_b = std::cell::Cell::new(Loading);
+    let paint = |url: &str, play| {
+        reads.borrow_mut().push((url.to_owned(), play));
+        if url == "fixture://reward-a" { Ready } else { ready_b.get() }
+    };
+    assert_eq!(current_art(&a, true, paint), Ready);
+    assert_eq!(current_art(&b, true, paint), Loading, "A's ready image cannot become B's poster");
+    ready_b.set(Missing);
+    assert_eq!(current_art(&b, true, paint), Missing, "failed B must settle without falling back to A");
+    assert_eq!(current_art(&missing, true, paint), Missing, "a video URL is not an image fallback");
+    ready_b.set(Ready);
+    assert_eq!(current_art(&b, false, paint), Ready);
+    assert_eq!(reads.into_inner(), [
+        ("fixture://reward-a".to_owned(), true),
+        ("fixture://reward-b".to_owned(), true),
+        ("fixture://reward-b".to_owned(), true),
+        ("fixture://reward-b".to_owned(), false),
+    ]);
 }
 
 #[cfg(test)]

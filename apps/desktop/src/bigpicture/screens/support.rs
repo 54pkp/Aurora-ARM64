@@ -460,8 +460,118 @@ fn local_text(p: &egui::Painter, pos: Pos2, width: f32, scale: f32, color: Color
     paint::wrapped(p, pos, text, w::font(21.0 * scale), color, width, usize::MAX)
 }
 
+fn in_game_page(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32,
+    scope: (SteamId, Option<AppId>), active: bool, route_id: Id,
+) -> f32 {
+    let visit = bp.page_focus_epoch;
+    let state = &f.app.state;
+    let mut route = detail::GameVisit::observe(ui.data(|d| d.get_temp(route_id)), visit, state, scope.0, scope.1);
+    let key = |tag| support_key(scope, tag);
+    let back = key("ingame-back");
+    let details = key("ingame-details");
+    let close = key("ingame-details-back");
+    let mut y = top + 18.0 * f.s;
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text };
+    let line = |y: &mut f32, text: &str| {
+        *y = local_text(ui.painter(), pos2(left, *y), width, f.s, ink, text).bottom() + 14.0 * f.s;
+    };
+    let can_act = active && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
+
+    let closing = matches!(bp.support_local_detail_back,
+        Some((bound, epoch, true)) if bound == scope && epoch == visit);
+    bp.support_local_detail_back = None;
+    if route.app().is_some() && route.details && closing {
+        route.details = false;
+        restore_local_game_focus(bp, active, details);
+    }
+
+    heading(ui, f, &mut y, if route.details { t!("Details") } else { t!("Help with a game") });
+    let Some(app) = route.app() else {
+        // Never retarget a stale support page to the game that replaced it.
+        // Drop the old nested Back latch before offering a real page Back.
+        if [details, close].contains(&bp.focus.current.unwrap_or(back)) {
+            restore_local_game_focus(bp, active, back);
+        }
+        bp.preferred = Some(back);
+        let (pressed, _) = detail::control(bp, ui, f, back, &mut y, icons::CARET_LEFT, t!("Back"));
+        line(&mut y, t!("Unavailable"));
+        ui.data_mut(|d| d.insert_temp(route_id, route));
+        if pressed && can_act && !bp.focus.moved {
+            bp.back(f.now);
+        }
+        return y - top + 20.0 * f.s;
+    };
+
+    // Keep the short action/recovery row before the potentially long title.
+    // The name is resolved only after the exact current game is established.
+    let shown_details = route.details;
+    let back_row = if shown_details { close } else { back };
+    bp.preferred = Some(back_row);
+    let (pressed, _) = detail::control(
+        bp, ui, f, back_row, &mut y, icons::CARET_LEFT,
+        if shown_details { t!("Close") } else { t!("Back") },
+    );
+    if pressed && can_act && !bp.focus.moved {
+        if route.details {
+            bp.support_local_detail_back = Some((scope, visit, true));
+            detail::restore_local_focus(bp, details);
+            ui.ctx().request_repaint();
+        } else {
+            bp.back(f.now);
+            return 0.0;
+        }
+    } else if route.details && active {
+        bp.support_local_detail_back = Some((scope, visit, false));
+    }
+    let name = crate::builtin::support_game_label(app, state.app_name(app),
+        f.app.local.games.iter().filter(|g| g.app_id == app).map(|g| g.name.as_str()));
+    if !route.details {
+        let (pressed, _) = detail::control(bp, ui, f, details, &mut y, icons::INFO, t!("Details"));
+        if pressed && can_act && !bp.focus.moved && !closing {
+            route.details = true;
+            bp.support_local_detail_back = Some((scope, visit, false));
+            detail::restore_local_focus(bp, close);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    line(&mut y, &name);
+    if !state.online() {
+        line(&mut y, t!("You're offline"));
+    }
+    if shown_details {
+        // Do not start a folder probe in game or replay a previous launch
+        // failure after this game is already running.
+        let mut local = f.app.local.games.iter().filter(|g| g.app_id == app);
+        let install = local.next().filter(|_| local.next().is_none()).map(|g| g.state);
+        if let Some(status) = install.filter(|v| *v != InstallState::Unknown) {
+            line(&mut y, &format!("{} 路 {}", t!("Installed files"), i18n::tr_dyn(status.label())));
+            if matches!(status, InstallState::Downloading | InstallState::UpdateRequired) {
+                line(&mut y, advice(Some(status), None));
+            }
+        } else {
+            line(&mut y, t!("No results"));
+        }
+    } else {
+        line(&mut y, t!("In game"));
+        line(&mut y, &format!("{} 路 {}", t!("Steam Support"), t!("Available in the launcher")));
+    }
+    ui.data_mut(|d| d.insert_temp(route_id, route));
+    y - top + 20.0 * f.s
+}
+
+fn restore_local_game_focus(bp: &mut BigPicture, active: bool, id: Id) {
+    if active {
+        detail::restore_local_focus(bp, id);
+    }
+}
+
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner: SteamId, app: Option<AppId>) -> f32 {
     let state = &f.app.state;
+    let route_id = Id::unique("support-ingame-visit");
     let review_id = Id::unique("support-review-topic");
     let detail_id = Id::unique("support-local-detail");
     if f.app.demo || super::super::identity::viewer(state) != Some(owner) || app == Some(0) {
@@ -484,9 +594,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
         && bp.menu.is_none()
         && bp.quick_access.is_none()
         && super::super::handoff::focused(ui.ctx());
+    let scope = (owner, app);
+    if bp.in_game() && app.is_some() {
+        bp.support_pending = None;
+        ui.data_mut(|d| {
+            d.remove::<SupportReview>(review_id);
+            d.remove::<detail::OpenPanel>(detail_id);
+        });
+        return in_game_page(bp, ui, f, top, scope, page_active, route_id);
+    }
+    // A closed drawer must not carry its nested Back latch into a launcher page.
+    if ui.data(|d| d.get_temp::<detail::GameVisit>(route_id))
+        .is_some_and(|route| route.belongs_to(bp.page_focus_epoch))
+    {
+        bp.support_local_detail_back = None;
+        ui.data_mut(|d| d.remove::<detail::GameVisit>(route_id));
+    }
     let opener_present = online && login_epoch != 0 && !bp.in_game();
     let allow = opener_present && page_active;
-    let scope = (owner, app);
     let frame = ui.ctx().cumulative_frame_nr();
     if !allow || !matches!(bp.support_pending, Some((target, first)) if target == scope && first <= frame) {
         bp.support_pending = None;

@@ -234,6 +234,11 @@ impl GroupInviteTicket {
 
     fn ref_id(&self) -> u64 { crate::builtin::chat_render::invite_tag(&self.reference.key()) }
 
+    fn allowed(&self, state: &client::State, login: Option<GroupInviteLogin>) -> bool {
+        client::chat_delivery::current_peer_relationship(state, self.login.owner, self.from).is_ok()
+            && self.live(state, login)
+    }
+
     fn live(&self, state: &client::State, login: Option<GroupInviteLogin>) -> bool {
         if login != Some(self.login) || state.steam_id != self.login.owner || state.launch_epoch != self.login.epoch
             || !state.online() || state.phase != client::state::Phase::LoggedIn || matches!(state.friends.get(&self.from),
@@ -422,7 +427,7 @@ impl GroupInviteUi {
         let active = active && login.is_some();
         let continuous = this.frame.is_some_and(|prev| prev == frame || prev.checked_add(1) == Some(frame));
         if !active || !continuous || this.review.as_ref().is_some_and(|r|
-            r.ticket.target != target || !r.ticket.live(&f.app.state, login)) {
+            r.ticket.target != target || !r.ticket.allowed(&f.app.state, login)) {
             this.retire_review();
         }
         this.frame = active.then_some(frame);
@@ -549,7 +554,15 @@ impl GroupInviteUi {
     pub(super) fn presentation(&self, state: &client::State, ticket: &GroupInviteTicket,
         active: bool) -> (u8, String)
     {
-        if !active || !ticket.live(state, self.login) { return (0, t!("Unavailable").into()); }
+        if !active { return (0, t!("Unavailable").into()); }
+        if let Err(reason) = client::chat_delivery::current_peer_relationship(state, ticket.login.owner, ticket.from) {
+            return (0, t!("Invitation unavailable: {reason}", reason = reason.label()).into());
+        }
+        self.review_presentation(state, ticket)
+    }
+
+    fn review_presentation(&self, state: &client::State, ticket: &GroupInviteTicket) -> (u8, String) {
+        if !ticket.live(state, self.login) { return (0, t!("Unavailable").into()); }
         if let Some(r) = self.review.as_ref().filter(|r| &r.ticket == ticket) {
             return match &r.phase {
                 GroupReviewPhase::Waiting(_) => (0, t!("Loading invite…").into()),
@@ -601,7 +614,7 @@ impl GroupInviteUi {
         let frame = ui.ctx().cumulative_frame_nr();
         if !active || !focused || ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()
             || !bp.chat_visible(ticket.target, ui.ctx())
-            || !ticket.live(&app.state, GroupInviteLogin::from_app(app))
+            || !ticket.allowed(&app.state, GroupInviteLogin::from_app(app))
             || self.presentation(&app.state, ticket, active).0 != phase
             || bp.focus.moved || bp.osk.composing() || bp.drafts.reader_edge_retired() {
             self.retire_operation(id);
@@ -722,8 +735,19 @@ impl ManageIntent {
             Self::Voice {name,..} => valid_group_name(name),
         }
     }
+    fn admissible(&self, state: &client::State, login: GroupInviteLogin) -> bool {
+        let verified_friend = |peer| client::chat_delivery::current_peer_relationship(
+            state, login.owner, peer,
+        ) == Ok(Relationship::Friend);
+        self.valid(state, login) && match self {
+            Self::Create { friends, .. } => friends.iter().copied().all(verified_friend),
+            Self::Invite { friend, .. } => verified_friend(*friend),
+            Self::Voice { .. } => true,
+        }
+    }
+
     fn dispatch(&self, f: &Frame<'_>, login: GroupInviteLogin, ctx: &egui::Context) -> Option<ScopedGroupPending> {
-        if GroupInviteLogin::from_frame(f) != Some(login) || !self.valid(&f.app.state, login) { return None; }
+        if GroupInviteLogin::from_frame(f) != Some(login) || !self.admissible(&f.app.state, login) { return None; }
         let pending = match self {
             Self::Create {name, friends} => f.app.client.try_create_chat_group(login.owner, login.epoch, name.clone(), friends.clone(), group_wake(ctx)),
             Self::Invite {group,friend} => f.app.client.try_invite_to_chat_group(login.owner, login.epoch, *group, None, *friend, group_wake(ctx)),
@@ -1007,7 +1031,7 @@ pub(super) fn retire_group_surfaces(bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>)
             let same_view = matches!(&page, Page::Chat(t) if *t == review.ticket.target);
             let same_login = login == Some(review.ticket.login);
             let owned_focus = (0..=4).any(|phase| bp.focus.current == Some(review.ticket.widget_id(phase)));
-            let source_live = same_view && same_login && review.ticket.live(&f.app.state, login);
+            let source_live = same_view && same_login && review.ticket.allowed(&f.app.state, login);
             if !source_live {
                 if same_view && owned_focus {
                     let history = same_login && match review.ticket.target {
@@ -1230,7 +1254,10 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     };
     if !state.open {
         for kind in kinds {
-            let permitted = login.is_some_and(|l|manage_permitted(&f.app.state,l,kind));
+            let group_permitted = login.is_some_and(|l|manage_permitted(&f.app.state,l,kind));
+            let waiting_roster = matches!(kind, ManageKind::Invite(_))
+                && !f.app.state.friend_request_roster_ready();
+            let permitted = group_permitted && !waiting_roster;
             let existing=state.form.as_ref().is_some_and(|form|form.place==place && form.kind==kind
                 && matches!(form.phase,ManagePhase::Result(..)));
             let entry=manage_entry(place,kind);
@@ -1238,7 +1265,10 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 if existing {t!("Review previous group request")} else {kind_label(kind)},None,
                 active && (permitted || existing));
             if !permitted && !existing {
-                manage_note(ui,f,left,&mut y,width,s,t!("Unavailable: current group permission or login required"));
+                let reason = if group_permitted && waiting_roster {
+                    client::chat_delivery::PeerRestriction::UnknownRelationship.label()
+                } else { t!("Unavailable: current group permission or login required") };
+                manage_note(ui,f,left,&mut y,width,s,reason);
             }
             if state.entry_hit(entry,frame,hit,ui) && !bp.focus.moved && !lost_permission && let Some(login)=login {
                 if existing {
@@ -1264,7 +1294,22 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
     }
     let Some(mut form)=state.form.take() else {return (y,false);};
     if !active { form.reset(frame); }
-    if form.revalidate_selection(&f.app.state, frame) {
+    let restricted_selection = if matches!(form.phase, ManagePhase::Edit | ManagePhase::Review(_)) {
+        let login = form.login;
+        let mut first = None;
+        form.selected.retain(|&peer| {
+            let restriction = client::chat_delivery::current_peer_relationship(&f.app.state, login.owner, peer).err();
+            first = first.or(restriction);
+            restriction.is_none()
+        });
+        first
+    } else { None };
+    if form.revalidate_selection(&f.app.state, frame) || restricted_selection.is_some() {
+        if let Some(reason) = restricted_selection {
+            form.phase = ManagePhase::Edit;
+            form.status = Some(reason.label());
+            form.reset(frame);
+        }
         let cancel = form.key("cancel",0);
         bp.focus.take_press();
         bp.focus.retire_drawer_pointer_for_repaint();
@@ -1346,7 +1391,9 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     let search = form.key("search", 0);
                     let needle = form.picker.query.trim().to_lowercase();
                     let mut candidates: Vec<_> = f.app.state.friends.keys().copied()
-                        .filter(|&id| eligible_friend(&f.app.state, form.login, group, id))
+                        .filter(|&id| eligible_friend(&f.app.state, form.login, group, id)
+                            && client::chat_delivery::current_peer_relationship(&f.app.state, form.login.owner, id)
+                                == Ok(Relationship::Friend))
                         .filter(|&id| needle.is_empty() || InvitePicker::matches(&needle, id, &friend_name(&f.app.state, id)))
                         .collect();
                     candidates.sort_unstable();
@@ -1409,7 +1456,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                     }
                 }
                 let review=form.key("review",0);
-                let intent=form.intent().filter(|i|i.valid(&f.app.state,form.login));
+                let intent=form.intent().filter(|i|i.admissible(&f.app.state,form.login));
                 if intent.is_none(){manage_note(ui,f,left,&mut y,width,s,t!("Check the name, selected friends, and current permissions before review"));}
                 let hit=manage_row(bp,ui,f,review,left,&mut y,width,s,t!("Review"),None,editable&&intent.is_some()&&form.keyboard.is_none());
                 if form.keyboard.is_none() && form.stable_hit(review,frame,hit,ui) && !bp.focus.moved
@@ -1423,7 +1470,7 @@ pub(super) fn group_management(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>,
                 let key=form.key("confirm",digest.finish());
                 let same=form.intent().as_ref()==Some(&intent);
                 let hit=manage_row(bp,ui,f,key,left,&mut y,width,s,kind_label(form.kind),
-                    Some(t!("Confirm")),editable&&same&&intent.valid(&f.app.state,form.login));
+                    Some(t!("Confirm")),editable&&same&&intent.admissible(&f.app.state,form.login));
                 if form.stable_hit(key,frame,hit,ui) && !bp.focus.moved {
                     if let Some(pending)=intent.dispatch(f,form.login,ui.ctx()) {
                         form.refreshed_unknown=false;
@@ -1840,6 +1887,8 @@ pub(in crate::bigpicture) fn qam_incoming(
     let mut cards: Vec<_> = state.chats.iter().map(|(id, _)| ChatTarget::Friend(*id))
         .chain(state.group_messages.iter().map(|(&(group, room), _)| ChatTarget::Group(group, room)))
         .filter_map(|target| qam_invite_at(state, login, target, now, &guard)).collect();
+    cards.retain(|card|
+        client::chat_delivery::current_peer_relationship(state, login.owner, card.from).is_ok());
     cards.sort_by_key(|c| (std::cmp::Reverse(c.time), c.identity.value()));
     if let Some(delay) = cards.iter().filter_map(|c| invite_expiry_delay(c.time, now)).min() {
         ctx.request_repaint_after(delay);
@@ -2404,7 +2453,14 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     if let (Some(id), Some((_, time, _, _))) = (tail_id, raw_tail(state, target)) {
         guard.observe_expiry(id, time, now);
     }
-    let card = latest_at(state, target, Some(now));
+    // A candidate from cached history must still pass the current account's
+    // relationship check. The reason is only text; it cannot arm an action.
+    let relationship_denial = raw_tail(state, target).and_then(|(from, time, _, _)| {
+        (!is_expired(time, now)).then(|| {
+            client::chat_delivery::current_peer_relationship(state, state.steam_id, from).err()
+        }).flatten()
+    });
+    let card = if relationship_denial.is_none() { latest_at(state, target, Some(now)) } else { None };
     // Offline/access-loss still retires the cached raw identity; a blocked,
     // expired or uncertain online candidate never replaces a live identity.
     let allowed = guard.allow(online && source_allowed,
@@ -2432,20 +2488,27 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let minimum = if steam_skin { 114.0 * s } else { 180.0 * s };
     if !allowed || f.app.demo || f.app.exiting || !uncovered || area.height() < minimum {
         hide(bp, &mut guard);
-        if online && uncovered && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
-            && let Some((text, remaining)) = guard.local_feedback(tail_id, std::time::Instant::now())
+        let feedback = if online {
+            guard.local_feedback(tail_id, std::time::Instant::now())
+        } else { None };
+        let reason = relationship_denial.filter(|_| source_allowed && !f.app.prefs.hide_chat_previews).map(|reason|
+            t!("Invitation unavailable: {reason}", reason = reason.label()));
+        if uncovered && !f.app.exiting && !f.app.demo && area.height() >= 80.0 * s
+            && let Some(text) = feedback.map(|(text, _)| text.to_owned()).or(reason)
         {
-            // Local acknowledgement only: declining never sends or launches anything.
+            // No click target is registered for reasons or local acknowledgement.
             let feedback_col = if super::chat_history::is_steam_skin(ui.ctx()) {
                 SpPalette::GREYNEUTRAL_12
             } else {
                 f.t.text_dim
             };
             let at = pos2(area.left(), area.bottom() - 16.0 * s);
-            super::paint::line(ui.painter(), at, egui::Align2::LEFT_CENTER, text,
+            super::paint::line(ui.painter(), at, egui::Align2::LEFT_CENTER, &text,
                 super::w::font_medium(17.0 * s), feedback_col, area.width());
             area.max.y = (area.bottom() - 32.0 * s).max(area.top());
-            ui.ctx().request_repaint_after(remaining);
+            if let Some((_, remaining)) = feedback {
+                ui.ctx().request_repaint_after(remaining);
+            }
         }
         ui.ctx().data_mut(|d| d.insert_temp(guard_key(bp.in_game()), guard));
         return false;
@@ -3115,7 +3178,10 @@ mod tests {
         let a = &tickets[0];
         let b = &tickets[1];
         let mut ui = GroupInviteUi { login: Some(login), ..Default::default() };
-        assert_eq!(ui.presentation(&state, a, true).0, 1);
+        // Raw/unscoped roster cannot expose even the Preview action.
+        assert_eq!(ui.presentation(&state, a, true).0, 0);
+        // Exercise the review state machine separately from the peer gate.
+        assert_eq!(ui.review_presentation(&state, a).0, 1);
         let pre = a.widget_id(1);
         let join = a.widget_id(3);
         let rect = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 70.0));
@@ -3127,10 +3193,10 @@ mod tests {
         assert!(!ui.new_operation(join, rect, 5, true, false));
         assert!(ui.new_operation(join, rect, 6, true, true));
         ui.uncertain.push(a.ref_id());
-        assert_eq!(ui.presentation(&state, a, true).0, 1); // explicit read-only membership recheck, not Join
-        assert_eq!(ui.presentation(&state, b, true).0, 1);
+        assert_eq!(ui.review_presentation(&state, a).0, 1); // explicit read-only membership recheck, not Join
+        assert_eq!(ui.review_presentation(&state, b).0, 1);
         state.group_invite_previews.insert(b.reference.key(), Err("fixture late".into()));
-        assert_eq!(ui.presentation(&state, b, true).0, 1); // old cache cannot satisfy or prevent a fresh nonce
+        assert_eq!(ui.review_presentation(&state, b).0, 1); // old cache cannot satisfy or prevent a fresh nonce
     }
 
     #[test]
@@ -3164,6 +3230,25 @@ mod tests {
             assert!(matches!(group_matching_receipt(ticket,GroupCompletion{ticket:other,receipt:GroupReceipt::Resolved(info.clone())}),GroupReceipt::Unknown(_)));
         }
         assert!(matches!(group_matching_receipt(ticket,GroupCompletion{ticket,receipt:GroupReceipt::Resolved(info)}),GroupReceipt::Resolved(_)));
+    }
+
+    #[test]
+    fn m26l_invitee_admission_requires_the_current_typed_friends_roster() {
+        // Reserved synthetic identity from the existing fixed actor trace.
+        let peer = 0x7f10_0001_0000_0063;
+        let mut checked = 0;
+        client::session::desktop_chat_restore_fixture::replay(|stage, state, _| {
+            let expected = match stage {
+                "first-typed" | "reconnect-typed" | "readded-typed" => true,
+                "first-raw" | "offline" | "reconnect-raw" | "removed-typed" | "readded-raw" => false,
+                _ => return,
+            };
+            let login = GroupInviteLogin { owner: state.steam_id, login: 1, epoch: state.launch_epoch };
+            let intent = ManageIntent::Create { name: None, friends: vec![peer] };
+            assert_eq!(intent.admissible(state, login), expected, "{stage}");
+            checked += 1;
+        });
+        assert_eq!(checked, 8);
     }
 
     #[test]
