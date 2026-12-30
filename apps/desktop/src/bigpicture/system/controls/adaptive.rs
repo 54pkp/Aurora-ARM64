@@ -917,4 +917,126 @@ mod tests {
         drop(s);
         assert!(!old_ticket.live_with(recover_at, || Some(OUTPUT)));
     }
+
+    #[test]
+    fn m28y_sleep_wake_manual_override_and_odin3_bounds_block_stale_adaptive_writes() {
+        use crate::bigpicture::system::display_ergonomics::{
+            BacklightReadback, safe_min_visible_floor,
+        };
+
+        // 1. Manual adjustment revokes adaptive mode and blocks stale pre-manual
+        // samples from overwriting the current manual brightness setting.
+        let (shared, t0, panel) = fixture();
+        let (pre_manual_ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &pre_manual_ticket, now);
+        let seen = BacklightReadback {
+            key: &panel.key,
+            raw: panel.raw,
+            percent: 50,
+            revision: s.light_observation_revision,
+        };
+        assert!(s.admit_manual_light_readback(seen, 80));
+        assert!(!s.adaptive.has_session());
+        assert!(s.queued.adaptive_light.is_none());
+        let mut manual_panel = panel.clone();
+        manual_panel.raw = 80;
+        let _manual_job = s.next_fast();
+        s.active_fast = Job::default();
+        s.publish_light(Some(light(&manual_panel)));
+        assert_eq!(s.cached_at(now).brightness_percent, Some(80));
+
+        // A stale ambient sample carrying the pre-manual panel raw (50) cannot
+        // overwrite 80% or re-enable adaptive mode until fresh panel readback agrees.
+        let after_manual = now + Duration::from_secs(2);
+        renew(&mut s, now, after_manual);
+        sample(&mut s, after_manual, SOURCE, 0.0, &panel);
+        let check_at = after_manual + Duration::from_millis(2);
+        assert!(ticket(&mut s, &shared, check_at, Some(OUTPUT)).is_none());
+        assert!(!s.adaptive.has_session());
+        let view = s.adaptive.view(&s, OWNER, Some(OUTPUT), check_at);
+        assert!(!view.on && !view.enabled && !view.panel_proven);
+        assert_eq!(s.cached_at(check_at).brightness_percent, Some(80));
+        drop(s);
+        assert!(!pre_manual_ticket.live_with(check_at, || Some(OUTPUT)));
+
+        // 2. Sleep/wake (wake epoch bump) retires active session, revokes in-flight
+        // write tickets and read permits, and never implicitly resumes.
+        let (shared, t0, panel) = fixture();
+        let (pre_sleep_ticket, now) = stable_ticket(&shared, t0, &panel);
+        let mut s = shared.0.lock().unwrap();
+        queue(&mut s, &pre_sleep_ticket, now);
+        let _job = s.next_fast();
+        let read_at = now + Duration::from_secs(2);
+        renew(&mut s, now, read_at);
+        let read_id = s.ambient.request(read_at).unwrap();
+        let permit = ReadPermit {
+            owner: OWNER,
+            ticket: read_id,
+            shared: Arc::downgrade(&shared),
+        };
+        let wake_owner = (OWNER.0, OWNER.1, OWNER.2, OWNER.3 + 1);
+        let wake_at = read_at + Duration::from_millis(10);
+        assert!(s.adaptive.foreground(Some(wake_owner), Some(OUTPUT), wake_at));
+        assert!(!s.adaptive.has_session());
+        assert!(!s.adaptive.owner_live(OWNER, wake_at));
+        assert!(s.adaptive.owner_live(wake_owner, wake_at));
+        assert!(s.adaptive.probe.is_none());
+        drop(s);
+        assert!(!permit.live());
+        assert!(!pre_sleep_ticket.live_with(wake_at, || Some(OUTPUT)));
+
+        // 3. Real Odin 3 system bounds: dark lux stays at/above anti-blackout floor,
+        // bright lux clamps cleanly to ODIN3_MAX_BRIGHTNESS without redundant writes.
+        let shared = Shared::default();
+        let t0 = Instant::now();
+        let mut odin_panel = Panel {
+            key: Backlight {
+                path: PathBuf::from("synthetic-odin3-dsi"),
+                max: ODIN3_MAX_BRIGHTNESS,
+            },
+            raw: 2000,
+            identity: PanelIdentity([(1, 2), (1, 3), (1, 4), (1, 5)]),
+            native: None,
+        };
+        let mut s = shared.0.lock().unwrap();
+        s.report.light = Some(light(&odin_panel));
+        s.light_observation_revision = 1;
+        s.light_route_revision = 2;
+        assert!(s.adaptive.foreground(Some(OWNER), Some(OUTPUT), t0));
+        sample(&mut s, t0, SOURCE, 120.0, &odin_panel);
+        let start = t0 + Duration::from_millis(2);
+        assert!(admit(&mut s, start, Some(OUTPUT)));
+
+        let d1 = start + Duration::from_millis(10);
+        renew(&mut s, t0, d1);
+        sample(&mut s, d1, SOURCE, 0.0, &odin_panel);
+        assert!(ticket(&mut s, &shared, d1 + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        let d2 = d1 + Duration::from_secs(2);
+        renew(&mut s, d1, d2);
+        sample(&mut s, d2, SOURCE, 0.0, &odin_panel);
+        let dark = ticket(&mut s, &shared, d2 + Duration::from_millis(2), Some(OUTPUT)).unwrap();
+        let floor = safe_min_visible_floor(ODIN3_MAX_BRIGHTNESS);
+        assert_eq!(dark.percent, 12);
+        assert!(dark.desired >= floor && dark.desired <= ODIN3_MAX_BRIGHTNESS);
+
+        let b1 = d2 + Duration::from_secs(2);
+        renew(&mut s, d2, b1);
+        sample(&mut s, b1, SOURCE, 100_000.0, &odin_panel);
+        assert!(ticket(&mut s, &shared, b1 + Duration::from_millis(2), Some(OUTPUT)).is_none());
+        let b2 = b1 + Duration::from_secs(2);
+        renew(&mut s, b1, b2);
+        sample(&mut s, b2, SOURCE, 100_000.0, &odin_panel);
+        let bright = ticket(&mut s, &shared, b2 + Duration::from_millis(2), Some(OUTPUT)).unwrap();
+        assert_eq!(bright.percent, 100);
+        assert_eq!(bright.desired, ODIN3_MAX_BRIGHTNESS);
+
+        // Already at physical ceiling: another bright sample emits no redundant write.
+        odin_panel.raw = ODIN3_MAX_BRIGHTNESS;
+        s.publish_light(Some(light(&odin_panel)));
+        let b3 = b2 + Duration::from_secs(2);
+        renew(&mut s, b2, b3);
+        sample(&mut s, b3, SOURCE, 100_000.0, &odin_panel);
+        assert!(ticket(&mut s, &shared, b3 + Duration::from_millis(2), Some(OUTPUT)).is_none());
+    }
 }
