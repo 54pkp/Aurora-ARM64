@@ -3502,8 +3502,12 @@ impl PropertiesDropdownKind {
         !matches!(self, Self::Language)
     }
 
+    fn is_updates(self) -> bool {
+        matches!(self,Self::AutoUpdate|Self::BackgroundDownloads)
+    }
+
     fn requires_preference_key(self) -> bool {
-        matches!(self, Self::Language | Self::Resolution | Self::SteamInput | Self::AutoUpdate)
+        matches!(self, Self::Language | Self::Resolution | Self::SteamInput | Self::AutoUpdate | Self::BackgroundDownloads)
     }
 
     fn origin(self, app: AppId) -> Id {
@@ -3538,6 +3542,7 @@ struct PropertiesDropdownSession {
     // The passive parent image must not outlive the controller topology it displayed.
     steam_input_devices: Option<Id>,
     auto_update_expected: Option<u8>,
+    update_policy_review: Option<UpdatePolicyReview>,
     // Resolution's real extra supported modes share the same owner/visit
     // ticket. Entering/leaving the sub-list never performs a save.
     resolution_more: bool,
@@ -3558,7 +3563,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, steam_input_devices: None, auto_update_expected: None, resolution_more: false,
+                steam_input_review: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
             })
     }
 
@@ -3575,6 +3580,11 @@ impl PropertiesDropdownSession {
     fn auto_review_current(&self, live: Option<u8>) -> bool {
         self.kind != PropertiesDropdownKind::AutoUpdate
             || self.auto_update_expected.is_some() && self.auto_update_expected == live
+    }
+
+    fn update_raw_current(&self, live: Option<UpdatePolicyReview>) -> bool {
+        !self.kind.is_updates() || self.update_policy_review.zip(live)
+            .is_some_and(|(old,new)| old.same_local(new))
     }
 
     fn current(&self, live: Option<PropertiesDropdownScope>, frame: u64) -> bool {
@@ -5355,6 +5365,64 @@ fn w52_hidden_property_lease_requires_live_visible_same_row_and_fresh_release() 
     assert!(property_hidden_lease(restored,witness,6,neutral,true).1,"fresh controller A");
 }
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
+struct UpdatePolicyReview {
+    auto:u8,
+    background:u8,
+    global_auto:Option<bool>,
+    hard_gate:Option<bool>,
+    global_background:Option<bool>,
+}
+impl UpdatePolicyReview {
+    fn same_local(self,other:Self)->bool {
+        (self.auto,self.background)==(other.auto,other.background)
+    }
+}
+fn property_update_review(f:&mut Frame<'_>,owner:model::SteamId,id:AppId)->Option<UpdatePolicyReview> {
+    let (auto,background,global_auto)=with_library(f.app,f.actions,|lib,cx|{
+        let auto=lib.game_auto_update_review(cx.state,owner,id)?;
+        Some((auto,lib.game_manage_snapshot(id).background,lib.global_update_default_review().automatic))
+    }).flatten()?;
+    let flags=f.app.shared_flags();
+    let hard_gate=flags.lock().ok().map(|value|value.auto_updates);
+    let global_background=property_global_background_downloads(f);
+    Some(UpdatePolicyReview{auto,background,global_auto,hard_gate,global_background})
+}
+
+fn property_background_update_label(mode:u8,global:Option<bool>)->(&'static str,Option<&'static str>) {
+    if mode>2 {return (t!("Unavailable"),None);}
+    property_update_policy_label(mode,global,t!("Allow downloads while playing"),
+        t!("Pause background downloads while playing"),manage::background_dl_label)
+}
+
+fn update_picker_labels(kind:PropertiesDropdownKind,review:UpdatePolicyReview)->Vec<String> {
+    let (primary,actual)=if kind==PropertiesDropdownKind::AutoUpdate {
+        let (value,source)=property_auto_update_label(0,review.global_auto,review.hard_gate);
+        let actual=match review.global_auto {
+            None=>t!("Global setting unavailable").to_owned(),
+            Some(true) if review.hard_gate!=Some(true)=>
+                format!("{value} · {}",source.unwrap_or(t!("Global setting unavailable"))),
+            _=>value.to_owned(),
+        };
+        (manage::auto_update_label(0),actual)
+    }else{
+        let (value,_)=property_background_update_label(0,review.global_background);
+        (manage::background_dl_label(0),if review.global_background.is_none(){
+            t!("Global setting unavailable").to_owned()
+        }else{value.to_owned()})
+    };
+    let mut labels=vec![format!("{primary}\n{actual}")];
+    if kind==PropertiesDropdownKind::AutoUpdate {
+        labels.extend(AUTO_UPDATE_MODES[1..].iter().map(|&mode|{
+            let (label,source)=property_auto_update_label(mode,review.global_auto,review.hard_gate);
+            source.map_or_else(||label.to_owned(),|source|format!("{label}\n{source}"))
+        }));
+    }else{
+        labels.extend((1..=2).map(|mode|manage::background_dl_label(mode).to_owned()));
+    }
+    labels
+}
+
 fn property_update_policy_label(
     mode: u8, global: Option<bool>, enabled: &'static str, disabled: &'static str,
     explicit: impl FnOnce(u8) -> &'static str,
@@ -5448,17 +5516,87 @@ fn w52_auto_update_picker_retires_on_changed_or_unavailable_old_value() {
     assert!(!sheet.auto_review_current(None));
 }
 
-/// Keep the independent three-state background policy consistent.
-fn normalize_update_policy(mode: u8) -> u8 {
-    match mode { 0..=2 => mode, _ => 0 }
+#[test]
+fn w52_update_picker_inheritance_uses_live_source_and_never_confuses_explicit_choice() {
+    let scope=PropertiesDropdownScope{owner:7,app:42,visit:1,tab:GamePropertiesTab::Updates};
+    let old=UpdatePolicyReview{auto:0,background:0,global_auto:Some(true),hard_gate:Some(true),global_background:Some(true)};
+    let new=UpdatePolicyReview{global_auto:Some(false),global_background:Some(false),..old};
+    for kind in [PropertiesDropdownKind::AutoUpdate,PropertiesDropdownKind::BackgroundDownloads] {
+        let mut sheet=PropertiesDropdownSession::new(scope,kind,1).unwrap();
+        sheet.update_policy_review=Some(old);
+        sheet.auto_update_expected=Some(old.auto);
+        let before=update_picker_labels(kind,old);
+        let after=update_picker_labels(kind,new);
+        assert_eq!(before[1..],after[1..],"explicit choices never claim inherited state");
+        assert_ne!(before[0],after[0]);
+        let (value,_)=if kind==PropertiesDropdownKind::AutoUpdate {
+            property_auto_update_label(0,new.global_auto,new.hard_gate)
+        }else{property_background_update_label(0,new.global_background)};
+        assert!(after[0].ends_with(value));
+        assert!(sheet.update_raw_current(Some(new)),"global-only flip can repaint from fresh projection");
+        assert!(!sheet.update_raw_current(Some(UpdatePolicyReview{background:2,..new})));
+        assert!(!sheet.update_raw_current(Some(UpdatePolicyReview{auto:3,..new})));
+        assert!(!sheet.update_raw_current(None));
+        let unknown=UpdatePolicyReview{global_auto:None,global_background:None,..new};
+        assert!(update_picker_labels(kind,unknown)[0].ends_with(t!("Global setting unavailable")));
+        sheet.input.observe(Id::new(&before),1,true,true);
+        let (ready,reset)=sheet.input.observe(Id::new(&after),2,true,false);
+        assert!(!ready&&reset,"held contact cannot select after source changed");
+        assert!(!sheet.input.observe(Id::new(&after),3,true,false).0,"release contact remains fenced");
+        sheet.input.consume_primary_release(3);
+        assert!(sheet.input.observe(Id::new(&after),4,false,false).0,"later neutral frame can rearm");
+    }
+    assert_eq!(property_background_update_label(u8::MAX,Some(true)).0,t!("Unavailable"));
+    assert_eq!(property_background_update_label(1,Some(false)).0,manage::background_dl_label(1));
+    assert_eq!(property_background_update_label(2,Some(true)).0,manage::background_dl_label(2));
+}
+
+#[test]
+fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided() {
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(Pos2::ZERO,vec2(620.0,840.0));
+    let label="Eine sehr lange uebersetzte Bezeichnung fuer die automatischen Aktualisierungen";
+    let help="Eine weitere lange Beschreibung, die den tatsaechlichen Modus erklaert";
+    let value="Automatische Aktualisierung bei aktiver globaler Konfiguration und langer Uebersetzung";
+    let source="Aus den globalen Einstellungen fuer Downloads waehrend des Spielens (pausiert)";
+    for scale in [1.0_f32,1.5] {
+        let mut focus=Focus::default();
+        let id=Id::new(("update-long-label",scale.to_bits()));
+        focus.current=Some(id);
+        let mut bottom=0.0;
+        let out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+            focus.begin(ui,None,false);
+            (_,bottom)=wide_update_selector(ui,&mut focus,id,screen,20.0,20.0,500.0,label,
+                Some(help),value,Some(source),WideBody{top:20.0,unit:scale});
+        });
+        let rects=[label,help,value,source].map(|expected|out.shapes.iter().find_map(|shape|{
+            if let egui::Shape::Text(text)=&shape.shape && text.galley.job.text==expected {
+                assert!(!text.galley.elided);
+                Some(Rect::from_min_size(text.pos,text.galley.size()))
+            }else{None}
+        }).expect("full localized row drawn"));
+        for rect in rects {assert!(screen.contains_rect(rect)&&rect.bottom()<=bottom);}
+        assert!(rects.windows(2).all(|pair|pair[0].bottom()<=pair[1].top()+0.5));
+        out.drop_without_applying_deltas();
+    }
+}
+
+/// Unknown background policy has no checked row, never an invented inheritance.
+fn background_update_choice(mode:u8)->usize {
+    if mode<=2{usize::from(mode)}else{usize::MAX}
 }
 
 #[cfg(test)]
 #[test]
 fn update_policy_readout_uses_the_same_index_as_its_picker() {
-    for (mode, index) in [(0,0),(1,1),(2,2),(u8::MAX,0)] {
-        assert_eq!(normalize_update_policy(mode),index);
-        assert_eq!(manage::auto_update_label(normalize_update_policy(mode)),manage::auto_update_label(index));
+    for (mode, index) in [(0,0),(1,1),(2,2),(u8::MAX,usize::MAX)] {
+        assert_eq!(background_update_choice(mode),index);
+        let (value,_)=property_background_update_label(mode,Some(true));
+        assert_eq!(value,match mode{
+            0=>t!("Allow downloads while playing"),1|2=>manage::background_dl_label(mode),
+            _=>t!("Unavailable"),
+        });
     }
 }
 
@@ -6098,25 +6236,45 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
 fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, y: f32, width: f32,
     label: &str, help: Option<&str>, value: &str, source: Option<&str>, form: WideBody) -> (bool, f32) {
     let s = form.unit;
-    let (well_y, well_h, bottom) = form.selector(y, help.is_some());
-    let card = Rect::from_min_max(pos2(x, y), pos2(x + width, bottom));
+    let (base_y, base_h, _) = form.selector(y, help.is_some());
     let inset = 12.0 * s;
-    let well = Rect::from_min_max(pos2(x + inset, well_y), pos2(card.right() - inset, well_y + well_h));
     let p = ui.painter().with_clip_rect(clip);
+    let label_font=w::font(SpTypography::FIELD_LABEL*s);
+    let desc_font=w::font(SpTypography::FIELD_DESC*s);
+    let title_w=(width-2.0*inset).max(1.0);
+    let value_w=(title_w-52.0*s).max(1.0);
+    let measure=|label:&str,font:egui::FontId,max:f32|{
+        let single=p.layout_no_wrap(label.to_owned(),font.clone(),Color32::WHITE).size();
+        let wrapped=p.layout_job(egui::text::LayoutJob::simple(label.to_owned(),font,Color32::WHITE,max)).size();
+        (single.x>max,wrapped.y,(wrapped.y-single.y).max(0.0))
+    };
+    let (wrap_label,label_h,label_extra)=measure(label,label_font.clone(),title_w);
+    let (wrap_help,help_h,help_extra)=help.map_or((false,0.0,0.0),|text|measure(text,desc_font.clone(),title_w));
+    let (wrap_value,value_h,_)=measure(value,label_font.clone(),value_w);
+    let (wrap_source,source_h,_)=source.map_or((false,0.0,0.0),|text|measure(text,desc_font.clone(),value_w));
+    let wrap_well=wrap_value||wrap_source;
+    let text_h=value_h+if source.is_some(){source_h+4.0*s}else{0.0};
+    let well_y=base_y+label_extra+help_extra;
+    let well_h=if wrap_well{base_h.max(text_h+16.0*s)}else{base_h};
+    let bottom=well_y+well_h+12.0*s;
+    let card=Rect::from_min_max(pos2(x,y),pos2(x+width,bottom));
+    let well=Rect::from_min_max(pos2(x+inset,well_y),pos2(card.right()-inset,well_y+well_h));
     let hit = focus.item(ui, id, well, clip, Place::Page);
     record_qa_focus_label(id, well, clip, hit.focused, label);
     if let Some(resp) = hit.response { resp.on_hover_cursor(egui::CursorIcon::PointingHand); }
     let card_fill = if hit.focused { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
     p.rect_filled(card, primitives::corner_radius(2.0 * s), card_fill);
-    paint::line(&p, pos2(x + inset, y + 22.0 * s), Align2::LEFT_CENTER, label,
-        w::font(SpTypography::FIELD_LABEL * s),
-        if hit.focused { SpPalette::HIGH_EMPHASIS } else { SpPalette::FIELD_LABEL },
-        width - 2.0 * inset);
-    if let Some(help) = help {
-        paint::line(&p, pos2(x + inset, y + 50.0 * s), Align2::LEFT_CENTER, help,
-            w::font(SpTypography::FIELD_DESC * s),
-            if hit.focused { SpPalette::FIELD_LABEL } else { SpPalette::GREYNEUTRAL_12 },
-            width - 2.0 * inset);
+    let title_ink=if hit.focused{SpPalette::HIGH_EMPHASIS}else{SpPalette::FIELD_LABEL};
+    if wrap_label{
+        paint::wrapped(&p,pos2(x+inset,y+22.0*s-(label_h-label_extra)*0.5),label,label_font.clone(),title_ink,title_w,usize::MAX);
+    }else{
+        paint::line(&p,pos2(x+inset,y+22.0*s),Align2::LEFT_CENTER,label,label_font.clone(),title_ink,title_w);
+    }
+    if let Some(help)=help{
+        let ink=if hit.focused{SpPalette::FIELD_LABEL}else{SpPalette::GREYNEUTRAL_12};
+        let center=y+50.0*s+label_extra;
+        if wrap_help{paint::wrapped(&p,pos2(x+inset,center-(help_h-help_extra)*0.5),help,desc_font.clone(),ink,title_w,usize::MAX);}
+        else{paint::line(&p,pos2(x+inset,center),Align2::LEFT_CENTER,help,desc_font.clone(),ink,title_w);}
     }
     let well_fill = if hit.focused { SpPalette::FOCUS_BG } else { Color32::from_rgb(68, 70, 77) };
     let well_ink = if hit.focused { SpPalette::FOCUS_INK } else { SpPalette::FIELD_LABEL };
@@ -6124,13 +6282,19 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     if hit.focused {
         focus.hide_ring();
     }
-    let (value_y, source_y) = form.selector_value_centers(well.center().y, source.is_some());
-    paint::line(&p, pos2(well.left() + 16.0 * s, value_y), Align2::LEFT_CENTER,
-        value, w::font(SpTypography::FIELD_LABEL * s), well_ink, well.width() - 52.0 * s);
-    if let (Some(source), Some(source_y)) = (source, source_y) {
-        paint::line(&p, pos2(well.left() + 16.0 * s, source_y), Align2::LEFT_CENTER,
-            source, w::font(SpTypography::FIELD_DESC * s),
-            if hit.focused { well_ink } else { SpPalette::GREYNEUTRAL_11 }, well.width() - 52.0 * s);
+    let source_ink=if hit.focused{well_ink}else{SpPalette::GREYNEUTRAL_11};
+    if wrap_well{
+        let pos=pos2(well.left()+16.0*s,well.center().y-text_h*0.5);
+        let rect=paint::wrapped(&p,pos,value,label_font.clone(),well_ink,value_w,usize::MAX);
+        if let Some(source)=source{
+            paint::wrapped(&p,pos2(pos.x,rect.bottom()+4.0*s),source,desc_font.clone(),source_ink,value_w,usize::MAX);
+        }
+    }else{
+        let (value_y,source_y)=form.selector_value_centers(well.center().y,source.is_some());
+        paint::line(&p,pos2(well.left()+16.0*s,value_y),Align2::LEFT_CENTER,value,label_font.clone(),well_ink,value_w);
+        if let (Some(source),Some(source_y))=(source,source_y){
+            paint::line(&p,pos2(well.left()+16.0*s,source_y),Align2::LEFT_CENTER,source,desc_font.clone(),source_ink,value_w);
+        }
     }
     let tip = pos2(well.right() - 20.0 * s, well.center().y);
     p.add(egui::Shape::convex_polygon(vec![tip + vec2(-6.0*s,-3.0*s), tip + vec2(6.0*s,-3.0*s),
@@ -8502,10 +8666,10 @@ fn draw_properties_inner(
             && owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc())
     });
 
-    let auto_update_review = if bp.manage.property_tab == GamePropertiesTab::Updates {
-        dropdown_owner.and_then(|owner| with_library(f.app,f.actions,|lib,cx|
-            lib.game_auto_update_review(cx.state,owner,id)).flatten())
-    } else {None};
+    let update_policy_review = if bp.manage.property_tab == GamePropertiesTab::Updates {
+        dropdown_owner.and_then(|owner|property_update_review(f,owner,id))
+    }else{None};
+    let auto_update_review=update_policy_review.map(|review|review.auto);
     let pending_focus_key = uninstall_pending_focus_key(id);
     let uninstall_review_key = uninstall_review_key(id);
     let uninstall_scroll_key = uninstall_scroll_key(id);
@@ -8867,6 +9031,7 @@ fn draw_properties_inner(
     if dropdown_session.is_some_and(|sheet| !sheet.current(live_scope, frame)
         || !sheet.preference_current(preference_key)
         || !sheet.auto_review_current(auto_update_review)
+        || !sheet.update_raw_current(update_policy_review)
         || (sheet.kind.requires_idle() && (!language_write_ready || !has_manage_snapshot)))
     {
         retire_properties_dropdown(ui.ctx());
@@ -8877,6 +9042,24 @@ fn draw_properties_inner(
         if ui.is_enabled() && !has_inline_confirm {
             bp.focus.current = Some(bp.manage.property_tab.id());
         }
+    }
+
+    // Repaint the actual Updates parent when only the global readback
+    // changed. Recreate the same eligible picker from the fresh projection;
+    // neither the old contact nor the old cached subtitle may authorize it.
+    if let Some(sheet)=dropdown_session.filter(|sheet|sheet.kind.is_updates())
+        && sheet.update_policy_review!=update_policy_review {
+        reflow_opener=Some(sheet.kind.origin(id));
+        active_dropdown=Some(sheet.kind);
+        retire_properties_dropdown(ui.ctx());
+        dropdown_session=None;
+        retired_dropdown=true;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.current=Some(sheet.kind.origin(id));
+        ui.ctx().request_repaint();
     }
 
     // Do not replay stale family status or let a held edge select from it.
@@ -8957,6 +9140,8 @@ fn draw_properties_inner(
                 return parent_extent;
             }
         } else { (Vec::new(), usize::MAX) };
+        let update_labels=update_policy_review.filter(|_|dd_kind.is_updates())
+            .map(|review|update_picker_labels(dd_kind,review)).unwrap_or_default();
         let (dd_title, options, selected): (&str, Vec<&str>, usize) = match dd_kind {
             PropertiesDropdownKind::Language => {
                 let mut labels: Vec<&str> = language_codes.iter().map(|code| {
@@ -8972,17 +9157,13 @@ fn draw_properties_inner(
             ),
             PropertiesDropdownKind::AutoUpdate => (
                 t!("Automatic updates"),
-                AUTO_UPDATE_MODES.into_iter().map(manage::auto_update_label).collect(),
+                update_labels.iter().map(String::as_str).collect(),
                 auto_update_review.map_or(usize::MAX,auto_update_choice),
             ),
             PropertiesDropdownKind::BackgroundDownloads => (
                 t!("Background downloads"),
-                vec![
-                    manage::background_dl_label(0),
-                    manage::background_dl_label(1),
-                    manage::background_dl_label(2),
-                ],
-                usize::from(normalize_update_policy(snap.background)),
+                update_labels.iter().map(String::as_str).collect(),
+                update_policy_review.map_or(usize::MAX,|review|background_update_choice(review.background)),
             ),
             PropertiesDropdownKind::SteamInput => {
                 let selected = sheet.steam_input_review
@@ -8996,16 +9177,18 @@ fn draw_properties_inner(
         };
         // Option IDs in the shared painter derive from title/index; bind
         // activation to the exact live choices instead, including selection.
-        let focused_selected = if dd_kind==PropertiesDropdownKind::AutoUpdate && selected==usize::MAX {0}else{selected};
+        let focused_selected = if dd_kind.is_updates() && selected==usize::MAX {0}else{selected};
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
-            (sheet.resolution_more, resolution_more_item), sheet.steam_input_review,
+            (sheet.resolution_more, resolution_more_item), (sheet.steam_input_review, sheet.update_policy_review),
             (dd_kind == PropertiesDropdownKind::Language).then(|| (
                 snap.language.as_str(), installed_language.as_deref(),
                 snap.branch.as_str(), &bp.manage.installed_build,
                 installed.as_ref().map(|g| (&g.library, &g.install_dir))))));
-        let adaptive_menu = if steam_launcher {
+        let adaptive_menu = if dd_kind.is_updates() {
+            Some(super::gap5_geometry::Menu::Resolution)
+        }else if steam_launcher {
             match dd_kind {
                 PropertiesDropdownKind::Language => Some(super::gap5_geometry::Menu::Language),
                 PropertiesDropdownKind::Resolution => Some(super::gap5_geometry::Menu::Resolution),
@@ -9128,7 +9311,11 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate => {
-                        if let (Some(&desired),Some(expected)) = (AUTO_UPDATE_MODES.get(idx),sheet.auto_update_expected)
+                        if property_update_review(f,sheet.scope.owner,id)!=sheet.update_policy_review {
+                            keep_open=true;
+                            bp.focus.take_press();
+                            ui.ctx().request_repaint();
+                        }else if let (Some(&desired),Some(expected)) = (AUTO_UPDATE_MODES.get(idx),sheet.auto_update_expected)
                             && desired != expected && auto_update_review==Some(expected)
                             && !ui.ctx().will_discard()
                         {
@@ -9139,9 +9326,19 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::BackgroundDownloads => {
-                        if mode != snap.background {
-                            with_library(f.app, f.actions, |lib, _| {
-                                lib.set_game_background_downloads(id, mode)
+                        if property_update_review(f,sheet.scope.owner,id)!=sheet.update_policy_review {
+                            keep_open=true;
+                            bp.focus.take_press();
+                            ui.ctx().request_repaint();
+                        }else if let Some(review)=sheet.update_policy_review
+                            && mode<=2 && mode!=review.background
+                            && sheet.update_raw_current(update_policy_review) && !ui.ctx().will_discard()
+                        {
+                            with_library(f.app,f.actions,|lib,cx|{
+                                if lib.game_auto_update_review(cx.state,sheet.scope.owner,id)!=Some(review.auto)
+                                    || lib.game_manage_snapshot(id).background!=review.background {return false;}
+                                lib.set_game_background_downloads(id,mode);
+                                lib.game_manage_snapshot(id).background==mode
                             });
                         }
                     }
@@ -10715,29 +10912,13 @@ fn draw_properties_inner(
         }
         GamePropertiesTab::Updates => {
             let auto_mode = auto_update_review.unwrap_or(u8::MAX);
-            let background_mode = normalize_update_policy(snap.background);
-            let (global_auto, hard_gate) = if auto_update_review.is_some() && has_manage_snapshot {
-                let inherited = dropdown_owner.and_then(|owner| with_library(f.app, f.actions, |lib, cx|
-                    (lib.game_auto_update_review(cx.state, owner, id) == auto_update_review)
-                        .then(|| lib.global_update_default_review().automatic)).flatten());
-                let flags = f.app.shared_flags();
-                let gate = flags.lock().ok().map(|f| f.auto_updates);
-                (inherited, gate)
-            } else {
-                (None, None)
-            };
-            let global_background = if background_mode == 0 && has_manage_snapshot {
-                property_global_background_downloads(f)
-            } else {
-                None
-            };
+            let background_mode=update_policy_review.map_or(u8::MAX,|review|review.background);
+            let (global_auto,hard_gate,global_background)=update_policy_review.map_or((None,None,None),
+                |review|(review.global_auto,review.hard_gate,review.global_background));
             // Inheritance displays the actual persisted global default. Only
             // the independent hard gate can describe an automatic policy as paused.
             let (auto_label, auto_source) = property_auto_update_label(auto_mode, global_auto, hard_gate);
-            let (background_label, background_source) = property_update_policy_label(
-                background_mode, global_background, t!("Allow downloads while playing"),
-                t!("Pause background downloads while playing"), manage::background_dl_label,
-            );
+            let (background_label,background_source)=property_background_update_label(background_mode,global_background);
             let auto_id = Id::unique(("bp-manage-auto-upd", id));
             let background_id = Id::unique(("bp-manage-bg-dl", id));
             let policy_block = if !has_manage_snapshot || dropdown_owner.is_none() || auto_update_review.is_none() {
@@ -10772,6 +10953,21 @@ fn draw_properties_inner(
                     ui.ctx().request_repaint();
                 }
                 y = bottom + 16.0 * fields.unit;
+            } else if [auto_label,background_label].into_iter().any(|text|paint::text_width(ui.painter(),text,
+                w::font(SpTypography::FIELD_LABEL*s))>(width*0.44).min(242.0*s))
+                || [auto_source,background_source].into_iter().flatten().any(|text|paint::text_width(ui.painter(),text,
+                    w::font(SpTypography::FIELD_DESC*s))>width*0.44) {
+                let fields=WideBody{top:y,unit:s};
+                let (auto,bottom)=wide_update_selector(ui,&mut bp.focus,auto_id,clip,left,y,width,
+                    t!("Automatic updates"),None,auto_label,auto_source,fields);
+                let help=t!("Download other updates while {name} is running?",name=&name);
+                let (bg,bottom)=wide_update_selector(ui,&mut bp.focus,background_id,clip,left,bottom+12.0*s,width,
+                    t!("Background downloads"),Some(&help),background_label,background_source,fields);
+                if auto||bg{
+                    active_dropdown=Some(if auto{PropertiesDropdownKind::AutoUpdate}else{PropertiesDropdownKind::BackgroundDownloads});
+                    ui.ctx().request_repaint();
+                }
+                y=bottom+16.0*s;
             } else if odin_body {
                 let auto_r = Rect::from_min_size(pos2(left, y), vec2(width, card_detail_h));
                 if paint_properties_card_dropdown(
@@ -11647,8 +11843,9 @@ fn draw_properties_inner(
         }
         let scope = live_scope?;
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame)?;
-        if kind == PropertiesDropdownKind::AutoUpdate {
-            sheet.auto_update_expected=Some(auto_update_review?);
+        if kind.is_updates() {
+            sheet.update_policy_review=Some(update_policy_review?);
+            if kind==PropertiesDropdownKind::AutoUpdate {sheet.auto_update_expected=Some(auto_update_review?);}
         }
         if kind == PropertiesDropdownKind::SteamInput {
             let (review, devices) = opening_steam_input?;
@@ -15800,7 +15997,8 @@ mod tests {
                 ), expected);
             }).textures_delta.clear();
         }
-        for kind in [PropertiesDropdownKind::Language, PropertiesDropdownKind::Resolution] {
+        for kind in [PropertiesDropdownKind::Language, PropertiesDropdownKind::Resolution,
+            PropertiesDropdownKind::AutoUpdate,PropertiesDropdownKind::BackgroundDownloads] {
             let mut bp = BigPicture::default();
             bp.open(Page::GameManage(42), 1.0);
             let scope = PropertiesDropdownScope { owner: 7, app: 42, tab: kind.tab(), visit: bp.page_since.to_bits() };
@@ -15825,7 +16023,10 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
-                steam_input_review: None, auto_update_expected: None,
+                steam_input_review: None, steam_input_devices: None,
+                auto_update_expected: (kind==PropertiesDropdownKind::AutoUpdate).then_some(0),
+                update_policy_review: kind.is_updates().then_some(UpdatePolicyReview{
+                    auto:0,background:0,global_auto:Some(true),hard_gate:Some(true),global_background:Some(false)}),
                 back: Some(PropertiesPickerReturn::capture(&bp, &ctx, scope, 1, kind.origin(42))),
             };
             assert!(sheet.preference_current(preference_key));
