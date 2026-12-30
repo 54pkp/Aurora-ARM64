@@ -7624,15 +7624,9 @@ fn draw_steam_configurator_editor(
             for (i, (op, label, enabled)) in operations.enumerate() {
                 if i > 0 && !can_manage { break; }
                 let base_card = layout.card_rect(y, cfg_paint::EDITOR_CARD_H_CSS);
-                // Keep established base rows unchanged; new scoped rows use
-                // the actual inline label lane rather than the gear lane.
-                let height=if matches!(&op,PrivateSetOperation::Author(_)){
-                    let controls=cfg_paint::BindingRowControlLayout::compute(base_card,cs);
-                    let width=(controls.inline_action_btn.left()-base_card.left()-2.0*cfg_paint::EDITOR_CARD_PAD_CSS*cs).max(1.0);
-                    let text=cfg_paint::summary_text(&body_painter,&label,width,14.0*cs,f.t.text);
-                    base_card.height().max(text.size().y.min(2.0*18.0*cs)+8.0*cs)
-                }else{base_card.height()};
-                let card=Rect::from_min_size(base_card.min,vec2(base_card.width(),height));
+                let author_layout = matches!(&op, PrivateSetOperation::Author(_))
+                    .then(|| action_set_editor::AuthorRow::measure(&body_painter, base_card, cs, &label));
+                let card = author_layout.as_ref().map_or(base_card, |row| row.card);
                 let controls = cfg_paint::BindingRowControlLayout::compute(card, cs);
                 let action_id = match &op{
                     PrivateSetOperation::Author(author)=>
@@ -7660,7 +7654,11 @@ fn draw_steam_configurator_editor(
                     _=>t!("Unavailable"),
                 };
                 let state = if !can_manage||!enabled { State::Disabled } else if focused { State::Focused } else { State::Normal };
-                cfg_paint::paint_inline_action_row(&body_painter, card, cs, focused, &label, caption, state);
+                if let Some(row) = author_layout {
+                    row.paint(&body_painter, cs, focused, caption, state, if focused { f.t.text } else { f.t.text_dim });
+                } else {
+                    cfg_paint::paint_inline_action_row(&body_painter, card, cs, focused, &label, caption, state);
+                }
                 y += card.height() + card_gap;
                 if let Some(hit) = hit
                     && !bp.focus.moved
@@ -10533,7 +10531,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         if let PrivateSetOperation::Author(author)=&edit.op && !author.starts_keyboard(){
             enum Intent { Choose(String), Save, Cancel }
             heading(ui,f,&mut y,author.label());
-            note(ui,f,&mut y,&author.target_label(&edit.source.document));
+            action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document);
             note(ui,f,&mut y,t!("Changes only the saved layout, not the running action set."));
             if let Some(error)=edit.failure{note(ui,f,&mut y,error);}
             let can_confirm=ready && ui.ctx().cumulative_frame_nr()>edit.confirm_after
@@ -10590,7 +10588,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         };
         heading(ui, f, &mut y, title);
         if let PrivateSetOperation::Author(author)=&edit.op{
-            note(ui,f,&mut y,&author.target_label(&edit.source.document));
+            action_set_editor::paint_target(ui, f, &mut y, author, &edit.source.document);
         }
         let field_label=if matches!(&edit.op,PrivateSetOperation::Author(_)){t!("Action layer name")}else{t!("Action set name")};
         if let Some(error) = edit.failure { note(ui, f, &mut y, error); }
