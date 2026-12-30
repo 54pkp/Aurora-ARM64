@@ -3759,6 +3759,20 @@ pub(crate) struct ChargeCapability {
     pub(crate) generation:ChargeGeneration,
     pub(crate) threshold_pct:u8,
 }
+#[cfg(test)]
+impl ChargeCapability {
+    pub(crate) fn for_test(generation: u64, threshold_pct: u8) -> Self {
+        Self {
+            generation: ChargeGeneration {
+                supply: (1, generation), attribute: (2, generation),
+                present_attribute: Some((3, generation)),
+                bus: "0123456789abcdef0123456789abcdef".into(), owner: ":1.7".into(),
+            },
+            threshold_pct,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ChargeProbe {
     Unknown, Unsupported, ReadOnly(u8), Writable(ChargeCapability),

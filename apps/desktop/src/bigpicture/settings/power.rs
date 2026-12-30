@@ -112,6 +112,15 @@ struct ChargePreferenceApply {
     scope: ChargeScope,
     before: armada_power::ChargeCapability,
     policy: armada_power::ChargeLimitPolicy,
+    hardware_epoch: u64,
+}
+
+#[derive(Clone)]
+struct SavedChargeApply {
+    ticket: PowerPreferenceTicket,
+    apply: ChargePreferenceApply,
+    saved: PowerPreferenceReadback,
+    probe_started: Option<Instant>,
 }
 
 impl PowerPreferenceWork {
@@ -155,6 +164,10 @@ struct PowerPreferenceIo {
     inbox: Option<PowerPreferenceResult>,
     last_read: Option<Instant>,
     failure: Option<PowerPreferenceFailure>,
+    charge_confirmed_at: Option<Instant>,
+    charge_authority: u64,
+    charge_follow: Option<SavedChargeApply>,
+    charge_follow_retired: Option<(ChargeScope, PowerPreferenceReadback)>,
 }
 
 impl PowerPreferenceIo {
@@ -166,9 +179,22 @@ impl PowerPreferenceIo {
             self.boundary = boundary;
             self.last_read = None;
             self.failure = None;
+            self.charge_confirmed_at = None;
+            self.cancel_charge_follow();
         }
         self.frame = Some(frame);
         changed
+    }
+
+    fn cancel_charge_follow(&mut self) {
+        self.charge_authority = self.charge_authority.wrapping_add(1);
+        self.charge_follow = None;
+        self.charge_follow_retired = None;
+        // A covered visit can still receive the save result, but it must
+        // not regain permission to apply after the overlay is dismissed.
+        if let Some(PowerPreferenceTicket { work: PowerPreferenceWork::Charge { apply, .. }, .. }) = &mut self.pending {
+            *apply = None;
+        }
     }
 
     fn start(&mut self, work: PowerPreferenceWork, now: Instant) -> Option<PowerPreferenceTicket> {
@@ -179,6 +205,10 @@ impl PowerPreferenceIo {
                 return None;
             }
             self.last_read = Some(now);
+        }
+        if matches!(&work, PowerPreferenceWork::Charge { .. }) {
+            if self.charge_follow.is_some() { return None; }
+            self.charge_follow_retired = None;
         }
         self.next_id = self.next_id.wrapping_add(1);
         let ticket = PowerPreferenceTicket { id: self.next_id, view: self.view, requested: now, work };
@@ -194,6 +224,10 @@ impl PowerPreferenceIo {
     fn view_live(&self, view: u64, frame: u64) -> bool {
         self.boundary.is_some() && self.view == view
             && self.frame.is_some_and(|previous| frame.saturating_sub(previous) <= 1)
+    }
+
+    fn charge_view_live(&self, view: u64, authority: u64, frame: u64) -> bool {
+        self.charge_authority == authority && self.view_live(view, frame)
     }
 
     fn complete(&mut self, id: u64, result: PowerPreferenceResult) -> bool {
@@ -293,38 +327,42 @@ fn complete_power_preference(ctx: &egui::Context, id: u64, terminal: PowerPrefer
 }
 
 fn observe_power_preferences(
-    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, gate: &ChargeGate,
-) -> (PowerPreferenceReadback, PowerPreferenceIo, Option<ChargePreferenceApply>) {
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, gate: &ChargeGate, now: Instant,
+) -> (PowerPreferenceReadback, PowerPreferenceIo) {
     let visit = bp.page_focus_epoch;
     let wake = gate.scope.wake;
-    let now = Instant::now();
     let empty = PowerPreferenceReadback { visit, wake, sampled: now, charge_revision: 0, sleep_revision: 0,
         charge: None, sleep: None };
-    if f.app.demo {
+    if !charge_settings_active(f, ctx) {
         return (PowerPreferenceReadback { charge: Some(Default::default()), sleep: Some(Default::default()), ..empty },
-            PowerPreferenceIo::default(), None);
+            PowerPreferenceIo::default());
     }
     let frame = ctx.cumulative_frame_nr();
     let boundary = (!f.app.exiting && bp.page() == Page::Settings && bp.settings.section == super::POWER
         && super::super::handoff::focused(ctx) && gate.current())
         .then_some(gate.scope.boundary());
-    let (snapshot, io, request, apply) = ctx.data_mut(|d| {
+    let uncovered = charge_edit_uncovered(bp, f, ctx);
+    let (snapshot, io, request) = ctx.data_mut(|d| {
         let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap_or_default();
         let changed = io.present(boundary, frame);
+        if !uncovered { io.cancel_charge_follow(); }
         let old = d.get_temp::<PowerPreferenceReadback>(preference_key());
         let mut observed = old.unwrap_or(empty);
         let expired = now.saturating_duration_since(observed.sampled) >= POWER_PREFERENCE_LEASE;
         if changed || expired {
             if expired { io.failure = None; }
             let previous = observed;
-            observed.charge = None;
+            // An accepted charge save refreshes only charge evidence; it
+            // does not make unrelated sleep evidence younger.
+            if io.charge_confirmed_at.is_none_or(|at| now.saturating_duration_since(at) >= POWER_PREFERENCE_LEASE) {
+                observed.charge = None;
+            }
             observed.sleep = None;
             observed.visit = visit;
             observed.wake = wake;
             observed.revise_from(Some(previous));
             d.remove::<ChargeSaveFailure>(Id::unique(CHARGE_SAVE_ERROR));
         }
-        let mut apply = None;
         if let Some((ticket, result)) = io.take(now, frame) {
             let previous = observed;
             let mut refreshed = false;
@@ -332,6 +370,7 @@ fn observe_power_preferences(
                 PowerPreferenceResult::Read { charge, sleep, battery_known } => {
                     observed.charge = charge;
                     observed.sleep = sleep;
+                    io.charge_confirmed_at = None;
                     refreshed = true;
                     if matches!(io.failure, Some(PowerPreferenceFailure::Battery)) && battery_known
                         || matches!(io.failure, Some(PowerPreferenceFailure::Sleep(_))) && sleep.is_some()
@@ -357,11 +396,17 @@ fn observe_power_preferences(
                         observed.charge = None;
                     } else {
                         observed.charge = actual;
+                        io.charge_confirmed_at = (saved && actual.is_some()).then_some(now);
                         // A failed setting must not resurrect a prior hardware transaction.
                         d.remove::<ChargeJournal>(journal_key());
                         observed.revise_from(Some(previous));
-                        if saved { apply = candidate.clone(); }
-                        else {
+                        if saved {
+                            if let Some(apply) = candidate.clone().filter(|apply| actual == Some(apply.policy)) {
+                                io.charge_follow = Some(SavedChargeApply {
+                                    ticket: ticket.clone(), apply, saved: observed, probe_started: None,
+                                });
+                            }
+                        } else {
                             d.insert_temp(Id::unique(CHARGE_SAVE_ERROR), ChargeSaveFailure { scope: *scope, readback: observed });
                         }
                     }
@@ -382,12 +427,12 @@ fn observe_power_preferences(
                 io.last_read = Some(now);
             }
         }
-        let request = if apply.is_none() && boundary.is_some() {
+        let request = if boundary.is_some() {
             io.start(PowerPreferenceWork::Read, now)
         } else { None };
         d.insert_temp(preference_key(), observed);
         d.insert_temp(power_io_key(), io.clone());
-        (observed, io, request, apply)
+        (observed, io, request)
     });
     if let Some(ticket) = request { launch_power_preference(f, ctx, gate.clone(), ticket); }
     if let Some(saved) = snapshot.charge { bp.settings.charge_limit_policy = saved; }
@@ -396,15 +441,20 @@ fn observe_power_preferences(
     bp.settings.power_sleep_loaded = snapshot.sleep.is_some();
     // Keep an active preference page repainting while a result is pending,
     // without blocking its input path or allowing repeated writes.
-    ctx.request_repaint_after(if io.pending.is_some() { Duration::from_millis(125) } else { PREFERENCE_READBACK_PERIOD });
-    (snapshot, io, apply)
+    ctx.request_repaint_after(if io.pending.is_some() || io.charge_follow.is_some() {
+        Duration::from_millis(125)
+    } else {
+        PREFERENCE_READBACK_PERIOD
+    });
+    (snapshot, io)
 }
 
 fn queue_power_edit(f: &Frame, ctx: &egui::Context, gate: ChargeGate, work: PowerPreferenceWork) {
+    let now = power_now(ctx);
     let ticket = ctx.data_mut(|d| {
         let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key())?;
         if io.boundary != Some(gate.scope.boundary()) || io.pending.is_some() { return None; }
-        let ticket = io.start(work, Instant::now())?;
+        let ticket = io.start(work, now)?;
         d.insert_temp(power_io_key(), io);
         Some(ticket)
     });
@@ -414,17 +464,38 @@ fn queue_power_edit(f: &Frame, ctx: &egui::Context, gate: ChargeGate, work: Powe
     }
 }
 
+fn power_now(ctx: &egui::Context) -> Instant {
+    #[cfg(test)]
+    if let Some(now) = ctx.data(|d| d.get_temp::<Instant>(Id::unique("w53-charge-follow-test-clock"))) {
+        return now;
+    }
+    let _ = ctx;
+    Instant::now()
+}
+
+fn charge_settings_active(f: &Frame, ctx: &egui::Context) -> bool {
+    #[cfg(test)]
+    if synthetic_charge_frames(ctx) { return true; }
+    let _ = ctx;
+    !f.app.demo
+}
+
+fn charge_edit_uncovered(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> bool {
+    bp.menu.is_none() && bp.quick_access.is_none() && !bp.reader_private_owner(ctx, f.app)
+}
+
 fn preference_view_current(bp: &BigPicture, ctx: &egui::Context, visit: u64) -> Option<PowerPreferenceReadback> {
     if bp.page_focus_epoch != visit || bp.page() != Page::Settings || bp.settings.section != super::POWER {
         return None;
     }
+    let now = power_now(ctx);
     preference_readback(ctx).filter(|observed| observed.visit == visit
         && observed.wake == super::system::current_wake_epoch()
-        && observed.sampled.elapsed() < POWER_PREFERENCE_LEASE)
+        && now.saturating_duration_since(observed.sampled) < POWER_PREFERENCE_LEASE)
 }
 
 fn power_edit_origin_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context, visit: u64, wake: u64) -> bool {
-    !f.app.demo && !f.app.exiting && ctx.current_pass_index() == 0
+    charge_settings_active(f, ctx) && !f.app.exiting && ctx.current_pass_index() == 0
         && super::super::handoff::focused(ctx)
         && bp.page_focus_epoch == visit && bp.page() == Page::Settings
         && bp.settings.section == super::POWER
@@ -768,7 +839,7 @@ impl ChargeJournal {
         cap.map(|c| (c.generation == self.request.before.generation, c.threshold_pct))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(test, target_os = "linux"))]
     fn observe_completed_probe(&mut self, probe: &armada_power::ChargeProbe, started: Instant,
         sampled: Instant) {
         let Some(result) = self.result else { return; };
@@ -835,30 +906,46 @@ fn charge_probe_fresh(request: Instant, sampled: Instant, now: Instant) -> bool 
         && now.duration_since(request) < CHARGE_CAP_TTL
 }
 
-fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (ctx, gate);
-        ChargeView::Probe(armada_power::ChargeSettingsProbe::without_status(armada_power::ChargeProbe::Unsupported))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        if !gate.source_ready() { return ChargeView::NoSource; }
-        if !gate.current() { return ChargeView::Waiting; }
-        ctx.data(|d| {
-            if !gate.power_current(|key| d.get_temp(key)) { return ChargeView::Waiting; }
+fn current_charge_snapshot(ctx: &egui::Context, gate: &ChargeGate, now: Instant)
+    -> (ChargeView, Option<ChargeProbeMemo>) {
+    #[cfg(any(test, target_os = "linux"))]
+    if cfg!(target_os = "linux") || synthetic_charge_frames(ctx) {
+        if !gate.source_ready() { return (ChargeView::NoSource, None); }
+        if !gate.current() { return (ChargeView::Waiting, None); }
+        return ctx.data(|d| {
+            // A callback may have published while this pass acquired the lock.
+            #[cfg(not(test))]
+            let now = now.max(Instant::now());
+            if !gate.power_current(|key| d.get_temp(key)) { return (ChargeView::Waiting, None); }
             let ticket = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
-            d.get_temp::<ChargeProbeMemo>(cap_key())
-                .filter(|memo| memo.belongs_to(gate.scope, ticket))
-                .map_or(ChargeView::Waiting, |memo| memo.view_for(gate.scope, Instant::now()))
-        })
+            let memo = d.get_temp::<ChargeProbeMemo>(cap_key()).filter(|memo| memo.belongs_to(gate.scope, ticket));
+            let view = memo.clone().map_or(ChargeView::Waiting, |memo| memo.view_for(gate.scope, now));
+            (view, memo)
+        });
     }
+    let _ = (ctx, gate, now);
+    (ChargeView::Probe(armada_power::ChargeSettingsProbe::without_status(armada_power::ChargeProbe::Unsupported)), None)
 }
+
+#[cfg(any(test, target_os = "linux"))]
+fn synthetic_charge_frames(ctx: &egui::Context) -> bool {
+    #[cfg(test)]
+    if ctx.data(|d| d.get_temp::<Instant>(Id::unique("w53-charge-follow-test-clock"))).is_some() { return true; }
+    let _ = ctx;
+    false
+}
+
+fn current_charge_view(ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
+    current_charge_snapshot(ctx, gate, power_now(ctx)).0
+}
+
 fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> ChargeView {
-    #[cfg(target_os = "linux")]
-    if !f.app.demo && !charge_pending(ctx) && gate.live(ctx) {
+    #[cfg(any(test, target_os = "linux"))]
+    if (cfg!(target_os = "linux") || synthetic_charge_frames(ctx))
+        && charge_settings_active(f, ctx) && !charge_pending(ctx) && gate.live(ctx)
+    {
         let scope = gate.scope;
-        let now = Instant::now();
+        let now = power_now(ctx);
         use std::sync::atomic::Ordering;
         // A probe ticket is captured before dispatch, not from whichever
         // write happens to be current when the read callback eventually runs.
@@ -877,42 +964,122 @@ fn refresh_charge_probe(f: &Frame, ctx: &egui::Context, gate: &ChargeGate) -> Ch
             });
             Some(ticket)
         });
+        #[cfg(all(not(test), target_os = "linux"))]
         if let Some(ticket) = launch {
             let ctx = ctx.clone();
             let gate = gate.clone();
             f.app._rt.spawn_blocking(move || {
                 if !gate.live(&ctx) || CHARGE_REQUEST.load(Ordering::Acquire) != ticket { return; }
                 let value = armada_power::probe_charge_settings();
-                ctx.data_mut(|d| {
-                    if gate.current() && gate.power_current(|key| d.get_temp(key))
-                        && CHARGE_REQUEST.load(Ordering::Acquire) == ticket
-                        && d.get_temp::<ChargeProbeMemo>(cap_key())
-                            .is_some_and(|m| m.can_publish(scope, ticket, now))
-                    {
-                        let sampled = Instant::now();
-                        // A completed negative read must retire the receipt even if the
-                        // foreground skips this frame and re-probes before drawing it.
-                        if let Some(mut journal) = d.get_temp::<ChargeJournal>(journal_key())
-                            .filter(|j| j.scope == scope && j.request.ticket == ticket)
-                        {
-                            let old_evidence = journal.evidence;
-                            journal.observe_completed_probe(&value.capability, now, sampled);
-                            if journal.evidence != old_evidence {
-                                d.insert_temp(journal_key(), journal);
-                            }
-                        }
-                        d.insert_temp(cap_key(), ChargeProbeMemo {
-                            scope, ticket, request: now, running: false, observed: Some((sampled, value)),
-                        });
-                    }
-                });
-                ctx.request_repaint();
+                publish_charge_probe(&ctx, &gate, ticket, now, Instant::now(), value);
             });
         }
+        #[cfg(test)]
+        let _ = launch; // The fixture publishes into the normal memo, never a device.
         ctx.request_repaint_after(Duration::from_secs(1));
     }
     let _ = f;
     current_charge_view(ctx, gate)
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn publish_charge_probe(ctx: &egui::Context, gate: &ChargeGate, ticket: u64, started: Instant,
+    sampled: Instant, value: armada_power::ChargeSettingsProbe) {
+    let scope = gate.scope;
+    let published = ctx.data_mut(|d| {
+        if !gate.current() || !gate.power_current(|key| d.get_temp(key))
+            || CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire) != ticket
+            || d.get_temp::<ChargeProbeMemo>(cap_key()).is_none_or(|m| !m.can_publish(scope, ticket, started))
+        {
+            return false;
+        }
+        // A completed negative read must retire the receipt even if the
+        // foreground skips this frame and re-probes before drawing it.
+        if let Some(mut journal) = d.get_temp::<ChargeJournal>(journal_key())
+            .filter(|j| j.scope == scope && j.request.ticket == ticket)
+        {
+            let old_evidence = journal.evidence;
+            journal.observe_completed_probe(&value.capability, started, sampled);
+            if journal.evidence != old_evidence { d.insert_temp(journal_key(), journal); }
+        }
+        d.insert_temp(cap_key(), ChargeProbeMemo {
+            scope, ticket, request: started, running: false, observed: Some((sampled, value)),
+        });
+        true
+    });
+    if published { ctx.request_repaint(); }
+}
+
+/// Advance only this validated save receipt. An ordinary capability refresh
+/// can delay it, but cannot renew its lease, retarget it or repeat the write.
+fn advance_saved_charge_apply(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, gate: &ChargeGate,
+    prefs: PowerPreferenceReadback, now: Instant,
+) -> (bool, bool) {
+    use std::sync::atomic::Ordering;
+    let (view, memo) = current_charge_snapshot(ctx, gate, now);
+    let pending = charge_pending(ctx);
+    let scope = gate.scope;
+    let allowed = charge_settings_active(f, ctx) && !f.app.exiting
+        && bp.page() == Page::Settings && bp.settings.section == super::POWER
+        && super::super::handoff::focused(ctx) && charge_edit_uncovered(bp, f, ctx) && gate.live(ctx);
+    let first_pass = ctx.current_pass_index() == 0;
+    let frame = ctx.cumulative_frame_nr();
+    let (dispatch, waiting, retired) = ctx.data_mut(|d| {
+        let Some(mut io) = d.get_temp::<PowerPreferenceIo>(power_io_key()) else { return (None, false, false); };
+        if !first_pass {
+            return (None, io.charge_follow.is_some(), allowed && io.charge_follow_retired
+                .is_some_and(|(origin, saved)| origin == scope && prefs.same_charge(saved)));
+        }
+        let mut dispatch = None;
+        if let Some(mut follow) = io.charge_follow.take() {
+            let saved_matches = prefs.same_charge(follow.saved) && prefs.charge == Some(follow.apply.policy);
+            let same_scope = allowed && scope == follow.apply.scope
+                && io.view_live(follow.ticket.view, frame) && saved_matches;
+            if same_scope {
+                let same_epoch = CHARGE_REQUEST.load(Ordering::Acquire) == follow.apply.hardware_epoch;
+                if io.accepts(&follow.ticket, now, frame) && !pending && same_epoch {
+                    if view.writable() == Some(&follow.apply.before)
+                        && follow.probe_started.is_none_or(|started| memo.as_ref().is_some_and(|m| m.request == started))
+                    {
+                        dispatch = Some((follow, io.charge_authority));
+                    } else if matches!(&view, ChargeView::Waiting | ChargeView::Stale)
+                        && let Some(m) = &memo
+                        && follow.probe_started.is_none_or(|started| m.request == started)
+                        && m.observed.as_ref().is_some_and(|(_, old)| {
+                            matches!(&old.capability, armada_power::ChargeProbe::Writable(cap) if cap == &follow.apply.before)
+                        })
+                        && if m.running { m.request >= follow.ticket.requested } else { m.request < follow.ticket.requested }
+                    {
+                        // The old matching sample can only identify the
+                        // ordinary read we are waiting for, never authorize a write.
+                        if m.running { follow.probe_started = Some(m.request); }
+                        io.charge_follow = Some(follow);
+                    } else {
+                        io.charge_follow_retired = Some((scope, follow.saved));
+                    }
+                } else {
+                    io.charge_follow_retired = Some((scope, follow.saved));
+                }
+            }
+        }
+        let waiting = io.charge_follow.is_some();
+        let retired = allowed && io.charge_follow_retired
+            .is_some_and(|(origin, saved)| origin == scope && prefs.same_charge(saved));
+        d.insert_temp(power_io_key(), io);
+        (dispatch, waiting, retired)
+    });
+    if let Some((follow, authority)) = dispatch {
+        let seen = follow.apply.hardware_epoch;
+        let ticket = seen.wrapping_add(1);
+        if ticket != 0 && CHARGE_REQUEST.compare_exchange(seen, ticket, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            spawn_hardware_charge_limit(f, ctx, gate.clone(), follow.saved, follow.ticket.view, authority,
+                follow.ticket.requested, armada_power::ChargeRequest {
+                    ticket, before: follow.apply.before, policy: follow.apply.policy,
+                });
+        }
+    }
+    (waiting, retired)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1399,7 +1566,7 @@ fn settings_battery_health(
 pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
     let visit = bp.page_focus_epoch;
     let mut charge_gate = ChargeGate::capture(ctx, visit);
-    let (prefs, io, apply) = observe_power_preferences(bp, f, ctx, &charge_gate);
+    let (prefs, io) = observe_power_preferences(bp, f, ctx, &charge_gate, power_now(ctx));
     let io_busy = io.pending.is_some();
     // Render the source readback and bind the pickers to the same observation.
     // A newly published AC reading must not leave an old review alive for a frame.
@@ -1563,21 +1730,11 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     // The value is the saved preference; only a matching request readback
     // below it may say that this attempt was applied.
     let charge_scope = charge_gate.scope;
-    if let Some(apply) = apply
-        && charge_scope == apply.scope && charge_gate.live(ctx)
-        && prefs.charge == Some(apply.policy)
-        && current_charge_view(ctx, &charge_gate).writable() == Some(&apply.before)
-        && !charge_pending(ctx)
-    {
-        let ticket = CHARGE_REQUEST.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1);
-        if ticket != 0 {
-            spawn_hardware_charge_limit(f, ctx, charge_gate.clone(), prefs, io.view,
-                armada_power::ChargeRequest { ticket, before: apply.before, policy: apply.policy });
-        }
-    }
+    let (following_saved, follow_retired) =
+        advance_saved_charge_apply(bp, f, ctx, &charge_gate, prefs, power_now(ctx));
     let charge = refresh_charge_probe(f, ctx, &charge_gate);
     let journal = charge_journal(ctx);
-    let scope_live = !f.app.demo && charge_gate.live(ctx);
+    let scope_live = charge_settings_active(f, ctx) && charge_gate.live(ctx);
     let pending = ChargePendingView::project(
         journal.as_ref().filter(|j| j.result.is_none()).map(|j| (j.scope, j.saved)),
         charge_scope, prefs, scope_live,
@@ -1586,7 +1743,8 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
         && (j.result.is_some() || pending == ChargePendingView::Current));
     let cap=charge.writable().cloned();
     let saved = if prefs.wake == charge_scope.wake { prefs.charge.map(|p| p.sanitized()) } else { None };
-    let enabled = cap.is_some() && !pending.blocks_edit() && saved.is_some() && scope_live && !io_busy;
+    let enabled = cap.is_some() && !pending.blocks_edit() && saved.is_some() && scope_live
+        && !io_busy && !following_saved;
     // Present the saved control, measured threshold and measured phase
     // independently. A pending request never makes its percentage a sample.
     // The writer-specific observation remains the sole transaction receipt;
@@ -1624,6 +1782,11 @@ pub(super) fn power_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context
     out.push(Row::Info { label: t!("Battery").into(),
         value: format!("{} · {}: {source}", display_status.label(locale), t!("Power source")) });
     let mut retry_ticket = None;
+    if following_saved || follow_retired {
+        let value = if following_saved { ChargeView::Waiting.message() }
+            else { t!("Charge limit review expired; effect not confirmed") };
+        out.push(Row::Info { label: t!("Charge limit request").into(), value: value.into() });
+    }
     if let Some(mut j) = journal {
         use armada_power::ChargeResult::*;
         use ChargeReceiptView::*;
@@ -1862,6 +2025,10 @@ fn idle_policy_readback(f: &Frame, ctx: &egui::Context, gate: &mut ChargeGate) -
     const PERIOD: Duration = Duration::from_secs(4);
     let requested = Id::unique("aurora_idle_policy_read_requested");
     let lock_result = Id::unique("aurora_idle_policy_lock_read_result");
+    #[cfg(test)]
+    if synthetic_charge_frames(ctx) {
+        return IdlePolicyView { power: Some(gate.scope.power), ..Default::default() };
+    }
     gate.scope.power = ChargePowerStamp::default();
     if f.app.demo
         || !client::odin_sway_direct_resolution()
@@ -2080,6 +2247,232 @@ mod a04_idle_preference_tests {
                 assert!(io.start(PowerPreferenceWork::Read, overdue).is_some());
             });
         });
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FollowCase {
+        Same, Provider, Threshold, Leave, Cover, Defocus, Wake, PowerSource, Revision, Expired,
+        FailedSave, ApplyConfigured, Retry,
+    }
+
+    fn follow_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+        at: Instant, seconds: f64, focused: bool, gesture: Option<FollowCase>,
+    ) -> Vec<Row> {
+        ctx.data_mut(|d| d.insert_temp(Id::unique("w53-charge-follow-test-clock"), at));
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let mut rows = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), time: Some(seconds), focused, ..Default::default()
+        }, |_| {
+            let mut actions = Vec::new();
+            let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                s: 1.0, view, pad: 24.0, now: seconds, x: false, y: false, lt: false,
+                rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+            if bp.page() != Page::Settings { return; }
+            rows = power_rows(bp, &mut f, ctx);
+            match gesture {
+                Some(FollowCase::ApplyConfigured | FollowCase::Retry) => {
+                    let wanted = if gesture == Some(FollowCase::Retry) { t!("Retry") }
+                        else { t!("Apply configured charge limit") };
+                    let index = rows.iter().position(|r| matches!(r, Row::Button { key, label, .. }
+                        if key == "power-charge-limit-retry" && label == wanted)).expect("explicit recovery action");
+                    let Row::Button { act: Act::Effect(apply), .. } = rows.remove(index) else { unreachable!(); };
+                    apply(bp, &mut f, ctx);
+                }
+                Some(_) => {
+                    let index = rows.iter().position(|r| matches!(r, Row::Choice { key, at_end: false, .. }
+                        if key == CHARGE_THRESHOLD_ROW_KEY)).expect("interactive 80% row");
+                    let Row::Choice { value, step, .. } = rows.remove(index) else { unreachable!(); };
+                    assert_eq!(value, "80%");
+                    (step.run)(bp, &mut f, ctx, ChoiceChange::Step(1));
+                }
+                None => {}
+            }
+            assert!(actions.is_empty());
+        });
+        textures.finish(&mut out);
+        rows
+    }
+
+    #[test]
+    fn w53_charge_saved_apply_waits_for_ordinary_probe_once_or_retires() {
+        // Follow the existing offline Settings host pattern. The app remains
+        // in demo mode; only the synthetic charge mailbox is admitted.
+        const CHILD: &str = "AURORA_CHARGE_FOLLOW_FIXTURE";
+        const DONE: &str = "w53-charge-follow-offline-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                    "--skip", "--no-auto-login"])
+                .env(CHILD, "1").output().expect("launch offline charge fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        let start = Instant::now();
+        let eighty = armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 };
+        let desired = armada_power::ChargeLimitPolicy { threshold_pct: 81, ..eighty };
+        let cap = armada_power::ChargeCapability::for_test(1, 80);
+        let probe = |cap| armada_power::ChargeSettingsProbe::without_status(armada_power::ChargeProbe::Writable(cap));
+        let sequence = || CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
+        let has_recovery = |rows: &[Row]| rows.iter().any(|r|
+            matches!(r, Row::Button { key, .. } if key == "power-charge-limit-retry"));
+        let has_status = |rows: &[Row], wanted: &str| rows.iter().any(|r|
+            matches!(r, Row::Info { label, value } if label == t!("Charge limit request") && value == wanted));
+
+        for (i, case) in [FollowCase::Same, FollowCase::Provider, FollowCase::Threshold, FollowCase::Leave,
+            FollowCase::Cover, FollowCase::Defocus, FollowCase::Wake, FollowCase::PowerSource, FollowCase::Revision,
+            FollowCase::Expired, FollowCase::FailedSave, FollowCase::ApplyConfigured, FollowCase::Retry]
+            .into_iter().enumerate()
+        {
+            let offset = (i as u64) * 30_000;
+            let t = |millis| start + Duration::from_millis(offset + millis);
+            let secs = |millis| (offset + millis) as f64 / 1000.0;
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(POWER, secs(0));
+            let (input, transition) = crate::odin_resume::Input::test_pair();
+            let baseline_policy = if matches!(case, FollowCase::ApplyConfigured | FollowCase::Retry) { desired } else { eighty };
+            let epoch = sequence();
+            let frame = ctx.cumulative_frame_nr();
+            ctx.data_mut(|d| d.insert_temp(Id::NULL, input));
+            let boundary = ChargeGate::capture(&ctx, bp.page_focus_epoch).scope.boundary();
+            ctx.data_mut(|d| {
+                d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
+                    boundary, requested: Instant::now(),
+                    stamp: ChargePowerStamp { revision: 1, source: Some(IdlePowerSource::Ac) },
+                    battery: BatterySourceFence::default(),
+                });
+                d.remove::<ChargeJournal>(journal_key());
+                d.remove::<PowerPreferenceIo>(power_io_key());
+                d.remove::<PowerPreferenceReadback>(preference_key());
+            });
+            let gate = ChargeGate::capture(&ctx, bp.page_focus_epoch);
+            let baseline = PowerPreferenceReadback {
+                visit: gate.scope.visit, wake: gate.scope.wake, sampled: t(14_800),
+                charge_revision: 1, sleep_revision: 1, charge: Some(baseline_policy),
+                sleep: Some(PowerSleepPolicy::default()),
+            };
+            ctx.data_mut(|d| {
+                let mut io = PowerPreferenceIo::default();
+                io.present(Some(gate.scope.boundary()), frame);
+                io.last_read = Some(t(14_800));
+                d.insert_temp(power_io_key(), io);
+                d.insert_temp(preference_key(), baseline);
+                d.insert_temp(cap_key(), ChargeProbeMemo {
+                    scope: gate.scope, ticket: epoch, request: t(0), running: false,
+                    observed: Some((t(0), probe(cap.clone()))),
+                });
+                if case == FollowCase::Retry {
+                    d.insert_temp(journal_key(), ChargeJournal {
+                        scope: gate.scope, saved: baseline,
+                        request: armada_power::ChargeRequest { ticket: epoch, before: cap.clone(), policy: desired },
+                        result: Some(armada_power::ChargeResult::Unconfirmed(Some(80))),
+                        evidence: ChargeReceiptEvidence::default(),
+                    });
+                }
+            });
+
+            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(14_900), secs(14_900), true, Some(case));
+            let edit = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap().pending.unwrap();
+            let PowerPreferenceWork::Charge { before, after, .. } = &edit.work else { panic!("expected real charge row action"); };
+            assert_eq!((*before, *after), (baseline_policy, desired));
+            if before == after {
+                persist_charge_policy_with(*before, *after, || Ok(Some(desired)),
+                    || panic!("Apply configured / Retry is read-only in the preference store")).unwrap();
+            }
+            assert_eq!(sequence(), epoch, "{case:?}: before preference confirmation");
+
+            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_000), secs(15_000), true, None);
+            let pending_probe = ctx.data(|d| d.get_temp::<ChargeProbeMemo>(cap_key())).unwrap();
+            assert!(pending_probe.can_publish(gate.scope, epoch, t(15_000)));
+            let actual = if case == FollowCase::FailedSave { eighty } else { desired };
+            complete_power_preference(&ctx, edit.id,
+                PowerPreferenceResult::Charge { observed: Some(actual), saved: case != FollowCase::FailedSave });
+            let waiting = follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_100), secs(15_100), true, None);
+            assert_eq!(sequence(), epoch, "{case:?}: saved before capability completion");
+            let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
+            assert_eq!(io.charge_follow.is_some(), case != FollowCase::FailedSave);
+            if case != FollowCase::FailedSave {
+                let follow = io.charge_follow.unwrap();
+                assert_eq!((follow.ticket.id, follow.ticket.requested), (edit.id, t(14_900)));
+                assert!(has_status(&waiting, ChargeView::Waiting.message()));
+                assert!(!has_recovery(&waiting));
+                assert!(waiting.iter().any(|r| matches!(r, Row::Choice { key, value, at_end: true, .. }
+                    if key == CHARGE_THRESHOLD_ROW_KEY && value == "81%")));
+            } else {
+                assert!(waiting.iter().any(|r| matches!(r, Row::Info { value, .. }
+                    if value == t!("Charge limit preference write not confirmed"))));
+            }
+            match case {
+                FollowCase::Leave => bp.back(secs(15_200)),
+                FollowCase::Cover => bp.open_menu(secs(15_200)),
+                FollowCase::Wake => {
+                    transition(crate::odin_resume::Action::PrepareForSleep);
+                    transition(crate::odin_resume::Action::Resume);
+                }
+                FollowCase::PowerSource => ctx.data_mut(|d| d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
+                    boundary, requested: Instant::now(),
+                    stamp: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
+                    battery: BatterySourceFence::default(),
+                })),
+                FollowCase::Revision => ctx.data_mut(|d| {
+                    let mut changed = d.get_temp::<PowerPreferenceReadback>(preference_key()).unwrap();
+                    changed.charge_revision += 2; // Same value after a different origin.
+                    d.insert_temp(preference_key(), changed);
+                }),
+                _ => {}
+            }
+            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(15_200), secs(15_200),
+                case != FollowCase::Defocus, None);
+            if case == FollowCase::Leave { bp.open_settings_at(POWER, secs(15_300)); }
+            if case == FollowCase::Cover { bp.menu.take(); }
+
+            let result = match case {
+                FollowCase::Provider => armada_power::ChargeCapability::for_test(2, 80),
+                FollowCase::Threshold => armada_power::ChargeCapability::for_test(1, 79),
+                _ => cap.clone(),
+            };
+            let delivered = if case == FollowCase::Expired { 20_900 } else { 15_300 };
+            if case == FollowCase::Expired {
+                // Keep independent preference evidence current: expiry must
+                // come from the original gesture's 6s lease, not stale prefs.
+                follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(18_200), secs(18_200), true, None);
+                let io = ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())).unwrap();
+                let read = io.pending.expect("ordinary preference read");
+                assert!(matches!(read.work, PowerPreferenceWork::Read));
+                complete_power_preference(&ctx, read.id, PowerPreferenceResult::Read {
+                    charge: Some(desired), sleep: Some(PowerSleepPolicy::default()), battery_known: false,
+                });
+            }
+            publish_charge_probe(&ctx, &gate, epoch, pending_probe.request, t(delivered), probe(result));
+            let after = follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(delivered), secs(delivered), true, None);
+            let dispatched = matches!(case, FollowCase::Same | FollowCase::ApplyConfigured | FollowCase::Retry);
+            assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: number of hardware dispatches");
+            if dispatched {
+                let request = charge_journal(&ctx).expect("real hardware dispatch recorded before synthetic sink").request;
+                assert_eq!((request.before, request.policy.expected_readback_pct()), (cap.clone(), 81));
+            }
+            if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired | FollowCase::Revision) {
+                assert!(has_recovery(&after), "{case:?}: new explicit action remains available");
+            }
+            if matches!(case, FollowCase::Provider | FollowCase::Threshold | FollowCase::Expired) {
+                assert!(has_status(&after, t!("Charge limit review expired; effect not confirmed")));
+            }
+            follow_frame(&ctx, &mut textures, &mut app, &mut bp, t(delivered + 100), secs(delivered + 100), true, None);
+            assert_eq!(sequence(), epoch + u64::from(dispatched), "{case:?}: never replay");
+        }
+        println!("{DONE}");
     }
 
     #[test]
@@ -2310,14 +2703,16 @@ fn retryable_charge_receipt(request_ticket: u64, policy: armada_power::ChargeLim
 fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,prefs:PowerPreferenceReadback,captured:Option<armada_power::ChargeCapability>,
     before:armada_power::ChargeLimitPolicy,next:armada_power::ChargeLimitPolicy,mode:ChargeEditMode){
     let Some(cap)=captured else{return;};
-    if !power_edit_origin_current(bp, f, ctx, scope.visit, scope.wake) { return; }
+    if !power_edit_origin_current(bp, f, ctx, scope.visit, scope.wake)
+        || !charge_edit_uncovered(bp, f, ctx) { return; }
+    let hardware_epoch = CHARGE_REQUEST.load(std::sync::atomic::Ordering::Acquire);
     // Revalidate the exact row's current observation before even saving a new
     // hardware-affecting preference. Background result/visit cannot retarget it.
     let gate = ChargeGate::capture(ctx, scope.visit);
     if gate.scope != scope || !gate.live(ctx) { return; }
     let Some(observed) = preference_view_current(bp, ctx, scope.visit) else { return; };
     if !observed.same_charge(prefs)||observed.charge != Some(before)||charge_pending(ctx)||bp.settings.charge_limit_policy.sanitized()!=before
-        ||current_charge_view(ctx,&gate).writable()!=Some(&cap)||f.app.demo{return;}
+        ||current_charge_view(ctx,&gate).writable()!=Some(&cap){return;}
     let next=next.sanitized();
     let apply = match mode {
         ChargeEditMode::Change { apply } if before != next => apply,
@@ -2328,7 +2723,7 @@ fn charge_edit(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,scope:ChargeScope,
     };
     if !claim_power_edit_frame(ctx) || !gate.live(ctx) { return; }
     queue_power_edit(f, ctx, gate, PowerPreferenceWork::Charge {
-        before, after: next, scope, apply: apply.then_some(ChargePreferenceApply { scope, before: cap, policy: next }),
+        before, after: next, scope, apply: apply.then_some(ChargePreferenceApply { scope, before: cap, policy: next, hardware_epoch }),
     });
 }
 // The worker's last authority check precedes publication. A wake, AC
@@ -2350,10 +2745,10 @@ fn scoped_charge_completion(
 }
 
 fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
-    saved: PowerPreferenceReadback, preference_view: u64, request: armada_power::ChargeRequest) {
-    #[cfg(target_os = "linux")]
-    {
-        use std::sync::atomic::Ordering;
+    saved: PowerPreferenceReadback, preference_view: u64, authority: u64, requested: Instant,
+    request: armada_power::ChargeRequest) {
+    #[cfg(any(test, target_os = "linux"))]
+    if cfg!(target_os = "linux") || synthetic_charge_frames(ctx) {
         let scope = gate.scope;
         ctx.data_mut(|d| {
             d.insert_temp(journal_key(), ChargeJournal {
@@ -2366,44 +2761,49 @@ fn spawn_hardware_charge_limit(f: &Frame, ctx: &egui::Context, gate: ChargeGate,
                 d.remove::<ChargeProbeMemo>(cap_key());
             }
         });
-        let ctx = ctx.clone();
-        f.app._rt.spawn_blocking(move || {
-            let live = || {
+        #[cfg(all(not(test), target_os = "linux"))]
+        {
+            use std::sync::atomic::Ordering;
+            let ctx = ctx.clone();
+            f.app._rt.spawn_blocking(move || {
+                let live = || {
+                    let frame = ctx.cumulative_frame_nr();
+                    CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx)
+                        && requested.elapsed() < POWER_PREFERENCE_LEASE
+                        && super::super::handoff::focused(&ctx)
+                        && ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())
+                            .is_some_and(|io| io.charge_view_live(preference_view, authority, frame)))
+                        && preference_readback(&ctx).is_some_and(|p| p.same_charge(saved))
+                };
+                let current = || live()
+                    && observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME))) == Some(request.policy)
+                    && live();
+                let result = armada_power::apply_charge_request_blocking(&request, current);
                 let frame = ctx.cumulative_frame_nr();
-                CHARGE_REQUEST.load(Ordering::Acquire) == request.ticket && gate.live(&ctx)
-                    && super::super::handoff::focused(&ctx)
-                    && ctx.data(|d| d.get_temp::<PowerPreferenceIo>(power_io_key())
-                        .is_some_and(|io| io.view_live(preference_view, frame)))
-                    && preference_readback(&ctx).is_some_and(|p| p.same_charge(saved))
-            };
-            let current = || live()
-                && observed_preference(read_charge_pref(&client::store::config_dir().join(CHARGE_LIMIT_FILENAME))) == Some(request.policy)
-                && live();
-            let result = armada_power::apply_charge_request_blocking(&request, current);
-            let frame = ctx.cumulative_frame_nr();
-            ctx.data_mut(|d| {
-                if CHARGE_REQUEST.load(Ordering::Acquire) != request.ticket
-                    || d.get_temp::<ChargeJournal>(journal_key())
-                        .is_none_or(|j| j.scope != scope || j.request != request
-                            || !j.saved.same_charge(saved) || j.result.is_some())
-                { return; }
-                let scope_live = gate.source_ready() && gate.current()
-                    && gate.power_current(|key| d.get_temp(key))
-                    && d.get_temp::<PowerPreferenceIo>(power_io_key())
-                        .is_some_and(|io| io.view_live(preference_view, frame));
-                let result = scoped_charge_completion(
-                    result, saved, d.get_temp::<PowerPreferenceReadback>(preference_key()), scope_live,
-                );
-                d.insert_temp(journal_key(), ChargeJournal {
-                    scope, saved, request, result: Some(result),
-                    evidence: ChargeReceiptEvidence::default(),
+                ctx.data_mut(|d| {
+                    if CHARGE_REQUEST.load(Ordering::Acquire) != request.ticket
+                        || d.get_temp::<ChargeJournal>(journal_key())
+                            .is_none_or(|j| j.scope != scope || j.request != request
+                                || !j.saved.same_charge(saved) || j.result.is_some())
+                    { return; }
+                    let scope_live = gate.source_ready() && gate.current()
+                        && gate.power_current(|key| d.get_temp(key))
+                        && d.get_temp::<PowerPreferenceIo>(power_io_key())
+                            .is_some_and(|io| io.charge_view_live(preference_view, authority, frame));
+                    let result = scoped_charge_completion(
+                        result, saved, d.get_temp::<PowerPreferenceReadback>(preference_key()), scope_live,
+                    );
+                    d.insert_temp(journal_key(), ChargeJournal {
+                        scope, saved, request, result: Some(result),
+                        evidence: ChargeReceiptEvidence::default(),
+                    });
                 });
+                ctx.request_repaint();
             });
-            ctx.request_repaint();
-        });
+        }
+        return;
     }
-    #[cfg(not(target_os = "linux"))]
-    { let _ = (f, ctx, gate, saved, preference_view, request); }
+    let _ = (&f, &ctx, &gate, &saved, &preference_view, &authority, &requested, &request);
 }
 
 #[cfg(test)]
