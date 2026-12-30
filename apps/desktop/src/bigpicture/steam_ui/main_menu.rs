@@ -1052,13 +1052,29 @@ pub(crate) fn draw_with_shortcut(
     let drag_blocked = scroll.drawer_gesture(ui, focus, drag_pane, active && !pointer_blocked);
     scroll.clamp(height, viewport.height());
     let scroll_pos = scroll.pos;
-    let wheel_input = ui.rect_contains_pointer(drag_pane.intersect(ui.clip_rect()))
-        && ui.input(|i| {
-            i.smooth_scroll_delta.y != 0.0
-                || i.raw.events.iter().any(|event| matches!(event,
-                    egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, .. }
-                    if delta.y != 0.0))
-        });
+    // Include the same measured row identities and heights used below.
+    // Equal total heights can still hide a reflow when two rows trade space.
+    let measured_rows = {
+        use std::hash::{Hash, Hasher};
+        let mut layout = std::collections::hash_map::DefaultHasher::new();
+        running_panel.hash(&mut layout);
+        ui.ctx().pixels_per_point().to_bits().hash(&mut layout);
+        if let Some((rows, _)) = &controls {
+            for (row, h) in rows {
+                row.id.hash(&mut layout);
+                h.to_bits().hash(&mut layout);
+            }
+        }
+        layout.finish()
+    };
+    let wheel = scroll.root_drawer_wheel_y(
+        ui, focus, drag_pane, height, s, measured_rows, active && !pointer_blocked,
+        stick_input || stick_delta.is_finite() && stick_delta != 0.0,
+    );
+    let wheel_input = wheel != 0.0 || ui.rect_contains_pointer(drag_pane.intersect(ui.clip_rect()))
+        && ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+            egui::Event::MouseWheel { delta, phase: egui::TouchPhase::Move, source, .. }
+            if *source != egui::MouseWheelSource::Momentum && delta.y.is_finite() && delta.y != 0.0)));
     let geometry_settled = active && ui.is_visible() && ui.is_enabled()
         && extent == 1.0 && !stick_input && stick_delta == 0.0
         && !wheel_input && scroll_pos == before_clamp && scroll_pos == scroll.target
@@ -1190,7 +1206,7 @@ pub(crate) fn draw_with_shortcut(
         primitives::sp_scroll_fades(
             right_ui.painter(), right, scroll_pos, height, SpPalette::GREYNEUTRAL_2, s,
         );
-        menu::scroll_body(&right_ui, focus, scroll, right, height, stick_delta, active);
+        menu::scroll_body_with_wheel(&right_ui, focus, scroll, right, height, stick_delta, active, true, wheel);
     } else {
         let home = main_menu_item_id("home");
         // The host normally restores the opener on Back. A surviving child
@@ -1211,7 +1227,7 @@ pub(crate) fn draw_with_shortcut(
         if idle_grid.is_some() && body_clip.is_positive() {
             paint_main_menu_bottom_shadow(body_ui.painter(), body_clip, s);
         }
-        menu::scroll_body(&body_ui, focus, scroll, viewport, left_content_h, stick_delta, active);
+        menu::scroll_body_with_wheel(&body_ui, focus, scroll, viewport, left_content_h, stick_delta, active, true, wheel);
     }
 
     let dismissed = active && dismissed_outside && !pointer_blocked && !drag_blocked

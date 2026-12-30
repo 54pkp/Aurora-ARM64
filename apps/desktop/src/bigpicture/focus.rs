@@ -1392,6 +1392,247 @@ impl DrawerPointerDrag {
     }
 }
 
+// The native root/Running Controls host owns only wheel samples that belong
+// to the same visible aperture and measured rows. egui's smoothed wheel is
+// viewport-wide and can carry an event-free tail into a different drawer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DrawerWheelLayout {
+    clip: Rect,
+    height: f32,
+    scale: f32,
+    measured_rows: u64,
+}
+
+#[derive(Default, Clone, Copy, Debug)]
+struct DrawerWheelAnchor {
+    stamp: Option<(u64, egui::ViewportId, u64, DrawerWheelLayout)>,
+    last_trackpad: Option<f64>,
+    queued: bool,
+}
+
+impl DrawerWheelAnchor {
+    fn retire(&mut self) -> bool {
+        self.last_trackpad = None;
+        std::mem::take(&mut self.queued)
+    }
+
+    fn wheel_y(
+        &mut self,
+        stamp: (u64, egui::ViewportId, u64, DrawerWheelLayout),
+        now: f64,
+        blocked: bool,
+        pointed: bool,
+        events: &[egui::Event],
+        options: egui::InputOptions,
+        page_height: f32,
+    ) -> (f32, bool) {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let same_frame = self.stamp.is_some_and(|old|
+            (old.0, old.1, old.2) == (stamp.0, stamp.1, stamp.2));
+        let continuous = self.stamp.is_some_and(|old|
+            (old.0, old.1, old.3) == (stamp.0, stamp.1, stamp.3)
+                && (same_frame || stamp.2.checked_sub(old.2) == Some(1)));
+        let blocked = blocked || !now.is_finite();
+        let rebase = (!continuous || blocked) && self.retire();
+        self.stamp = Some(stamp);
+        if blocked || !pointed {
+            self.last_trackpad = None;
+            return (0.0, rebase);
+        }
+        // Do not reread this viewport frame on an egui retry or on mount.
+        // A freshly entered drawer cannot attribute earlier raw input to
+        // its own painted aperture.
+        if same_frame || !continuous {
+            return (0.0, rebase);
+        }
+        let mut wheel = 0.0;
+        for event in events {
+            let Event::MouseWheel { unit, delta, phase, source, modifiers } = *event else { continue };
+            if phase == TouchPhase::Cancel {
+                self.last_trackpad = None;
+                continue;
+            }
+            if modifiers.matches_any(options.zoom_modifier) { continue; }
+            let momentum = source == MouseWheelSource::Momentum;
+            if momentum && !self.last_trackpad.is_some_and(|old| (0.0..=0.15).contains(&(now - old))) {
+                self.last_trackpad = None;
+                continue;
+            }
+            if phase == TouchPhase::End {
+                if momentum { self.last_trackpad = None; }
+                continue;
+            }
+            let horizontal = modifiers.matches_any(options.horizontal_scroll_modifier);
+            let vertical = modifiers.matches_any(options.vertical_scroll_modifier);
+            if horizontal && !vertical { continue; }
+            let y = if vertical && !horizontal { delta.x + delta.y } else { delta.y };
+            let points = y * match unit {
+                MouseWheelUnit::Point => 1.0,
+                MouseWheelUnit::Line => options.line_scroll_speed,
+                MouseWheelUnit::Page => page_height,
+            };
+            if points.is_finite() && (wheel + points).is_finite() {
+                wheel += points;
+                if momentum || source == MouseWheelSource::Trackpad {
+                    if now.is_finite() && (phase == TouchPhase::Start || points != 0.0) {
+                        self.last_trackpad = Some(now);
+                    }
+                } else if points != 0.0 {
+                    self.last_trackpad = None;
+                }
+            }
+        }
+        self.queued |= wheel != 0.0;
+        (wheel, rebase)
+    }
+}
+
+#[cfg(test)]
+mod root_drawer_wheel_tests {
+    use super::*;
+    use egui::{Event, Modifiers, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase as Phase};
+
+    fn layout() -> DrawerWheelLayout {
+        DrawerWheelLayout {
+            clip: Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(350.0, 200.0)),
+            height: 500.0,
+            scale: 1.0,
+            measured_rows: 7,
+        }
+    }
+
+    fn stamp(frame: u64, layout: DrawerWheelLayout) -> (u64, egui::ViewportId, u64, DrawerWheelLayout) {
+        (1, egui::ViewportId::ROOT, frame, layout)
+    }
+
+    fn wheel(source: Source, phase: Phase, y: f32) -> Event {
+        Event::MouseWheel { unit: Unit::Point, delta: egui::vec2(0.0, y),
+            phase, source, modifiers: Modifiers::NONE }
+    }
+
+    #[test]
+    fn root_drawer_wheel_y_live_child_then_dpad_retires_queued_motion_at_both_refresh_rates() {
+        for hz in [60.0, 120.0] {
+            let mut owner = DrawerWheelAnchor::default();
+            let l = layout();
+            let opts = egui::InputOptions::default();
+            let t = |n| 1.0 + f64::from(n) / hz;
+            let d = [wheel(Source::Trackpad, Phase::Move, -14.0)];
+            let m = [wheel(Source::Momentum, Phase::Move, -7.0)];
+            assert_eq!(owner.wheel_y(stamp(1,l),t(1),false,true,&[],opts,500.0),(0.0,false));
+            assert_eq!(owner.wheel_y(stamp(2,l),t(2),false,true,&d,opts,500.0),(-14.0,false));
+            assert_eq!(owner.wheel_y(stamp(3,l),t(3),false,true,&m,opts,500.0),(-7.0,false));
+            // A second pass never spends the same raw sample again.
+            assert_eq!(owner.wheel_y(stamp(3,l),t(3),false,true,&m,opts,500.0),(0.0,false));
+            // Direction/held stick at the old painted offset retires the wheel target.
+            assert_eq!(owner.wheel_y(stamp(4,l),t(4),true,true,&m,opts,500.0),(0.0,true));
+            assert_eq!(owner.wheel_y(stamp(5,l),t(5),false,true,&m,opts,500.0),(0.0,false));
+            // A separate physical mouse wheel tick remains available.
+            let fresh = [wheel(Source::Wheel, Phase::Move, 9.0)];
+            assert_eq!(owner.wheel_y(stamp(6,l),t(6),false,true,&fresh,opts,500.0),(9.0,false));
+        }
+    }
+
+    #[test]
+    fn root_drawer_wheel_y_dpi_and_equal_total_title_reflow_break_previous_owner() {
+        for change in [
+            DrawerWheelLayout { scale: 1.5, ..layout() },
+            DrawerWheelLayout { measured_rows: 8, ..layout() },
+            DrawerWheelLayout { height: 538.0, ..layout() },
+        ] {
+            let mut owner = DrawerWheelAnchor::default();
+            let opts = egui::InputOptions::default();
+            let d = [wheel(Source::Trackpad, Phase::Move, -32.0)];
+            let m = [wheel(Source::Momentum, Phase::Move, -17.0)];
+            owner.wheel_y(stamp(1,layout()),1.0,false,true,&[],opts,500.0);
+            assert_eq!(owner.wheel_y(stamp(2,layout()),1.01,false,true,&d,opts,500.0),(-32.0,false));
+            assert_eq!(owner.wheel_y(stamp(3,change),1.02,false,true,&m,opts,500.0),(0.0,true));
+            assert_eq!(owner.wheel_y(stamp(4,change),1.03,false,true,&[],opts,500.0),(0.0,false));
+            assert_eq!(owner.wheel_y(stamp(5,change),1.04,false,true,&m,opts,500.0),(0.0,false));
+            assert_eq!(owner.wheel_y(stamp(6,change),1.05,false,true,&d,opts,500.0),(-32.0,false));
+        }
+    }
+
+    #[test]
+    fn root_drawer_wheel_y_exit_reopen_or_gap_does_not_inherit_tail() {
+        let mut owner = DrawerWheelAnchor::default();
+        let l = layout();
+        let opts = egui::InputOptions::default();
+        let d = [wheel(Source::Trackpad, Phase::Move, -24.0)];
+        let m = [wheel(Source::Momentum, Phase::Move, -12.0)];
+        owner.wheel_y(stamp(10,l),1.0,false,true,&[],opts,500.0);
+        assert_eq!(owner.wheel_y(stamp(11,l),1.01,false,true,&d,opts,500.0),(-24.0,false));
+        assert_eq!(owner.wheel_y(stamp(12,l),1.02,true,true,&m,opts,500.0),(0.0,true));
+        assert_eq!(owner.wheel_y(stamp(12,l),1.02,false,true,&m,opts,500.0),(0.0,false));
+        assert_eq!(owner.wheel_y(stamp(13,l),1.03,false,true,&m,opts,500.0),(0.0,false));
+        assert_eq!(owner.wheel_y(stamp(14,l),1.04,false,true,&d,opts,500.0),(-24.0,false));
+        assert_eq!(owner.wheel_y(stamp(20,l),1.14,false,true,&m,opts,500.0),(0.0,true));
+        assert_eq!(DrawerWheelAnchor::default().wheel_y(stamp(21,l),1.15,false,true,&m,opts,500.0),(0.0,false));
+    }
+
+    #[test]
+    fn root_drawer_wheel_y_source_and_units_do_not_repurpose_zoom_or_old_momentum() {
+        let mut owner = DrawerWheelAnchor::default();
+        let l = layout();
+        let opts = egui::InputOptions::default();
+        owner.wheel_y(stamp(1,l),1.0,false,true,&[],opts,500.0);
+        let with = |unit, y, modifiers| Event::MouseWheel {
+            unit, delta: egui::vec2(0.0,y), phase: Phase::Move, source: Source::Wheel, modifiers,
+        };
+        let edges = [wheel(Source::Momentum, Phase::Move, 42.0), wheel(Source::Wheel, Phase::Move, f32::NAN),
+            with(Unit::Line, 2.0, Modifiers::NONE), with(Unit::Page, -1.0, Modifiers::NONE),
+            with(Unit::Page, 5.0, opts.zoom_modifier)];
+        assert_eq!(owner.wheel_y(stamp(2,l),1.01,false,true,&edges,opts,500.0),
+            (opts.line_scroll_speed * 2.0 - 500.0,false));
+        assert_eq!(owner.wheel_y(stamp(3,l),1.02,false,false,&edges,opts,500.0),(0.0,false));
+    }
+
+    #[test]
+    fn root_drawer_egui_frame_ignores_unowned_smooth_tail_after_direction() {
+        let ctx = egui::Context::default();
+        let l = layout();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(430.0, 300.0));
+        let mut scroll = Scroller { pos: 40.0, target: 40.0, ..Default::default() };
+        let mut focus = Focus::default();
+        for (idx, (source, direction, expected)) in [
+            (None, None, 0.0),
+            (Some(Source::Trackpad), None, -30.0),
+            (Some(Source::Momentum), Some(Dir::Down), 0.0),
+            (None, None, 0.0),
+            (Some(Source::Wheel), None, -30.0),
+        ].into_iter().enumerate() {
+            let mut events = vec![Event::PointerMoved(l.clip.center())];
+            if let Some(source) = source { events.push(wheel(source, Phase::Move, -30.0)); }
+            focus.last_dir = direction;
+            ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), events, time: Some(1.0 + idx as f64 / 120.0), ..Default::default()
+            }, |ui| {
+                ui.ctx().input_mut(|i| i.smooth_scroll_delta.y = -113.0);
+                let wheel = scroll.root_drawer_wheel_y(
+                    ui, &focus, l.clip, l.height, l.scale, l.measured_rows, true, false,
+                );
+                assert_eq!(wheel, expected);
+                if idx == 2 { assert_eq!(scroll.target, scroll.pos); }
+                scroll.target -= wheel;
+            }).textures_delta.clear();
+        }
+        assert_eq!(scroll.target, 70.0);
+    }
+
+    #[test]
+    fn root_drawer_wheel_y_elapsed_gap_does_not_authorize_late_momentum() {
+        let mut owner = DrawerWheelAnchor::default();
+        let opts = egui::InputOptions::default();
+        let l = layout();
+        owner.wheel_y(stamp(1,l),1.0,false,true,&[],opts,500.0);
+        let d = [wheel(Source::Trackpad, Phase::Move, -24.0)];
+        let m = [wheel(Source::Momentum, Phase::Move, -12.0)];
+        assert_eq!(owner.wheel_y(stamp(2,l),1.01,false,true,&d,opts,500.0),(-24.0,false));
+        assert_eq!(owner.wheel_y(stamp(3,l),1.17,false,true,&m,opts,500.0),(0.0,false));
+        assert_eq!(owner.wheel_y(stamp(4,l),f64::NAN,false,true,&m,opts,500.0),(0.0,true));
+    }
+}
+
 /// Smooth scrolling toward a target that follows the focus.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct Scroller {
@@ -1402,6 +1643,7 @@ pub struct Scroller {
     drawer_gesture_frame: Option<(u64, egui::ViewportId, u64, Rect, bool)>,
     drawer_gesture_sample: DrawerDragSample,
     drawer_press: Option<DrawerPress>,
+    drawer_wheel: DrawerWheelAnchor,
 }
 
 impl Scroller {
@@ -1412,6 +1654,7 @@ impl Scroller {
         self.drawer_drag.drain_release = false;
         self.drawer_drag.cancelled_release = retired;
         self.drawer_press = None;
+        if self.drawer_wheel.retire() { self.target = self.pos; }
         // Preserve the frame stamp: reopening in the same frame must not
         // re-read the raw down from the old owner.
         self.drawer_gesture_sample = DrawerDragSample { blocked: retired, cancelled_only: retired,
@@ -1494,6 +1737,42 @@ impl Scroller {
             ui.ctx().request_repaint();
         }
         sample.blocked
+    }
+
+    /// Consume attributable current input, never the viewport's smooth tail.
+    /// This scope is installed only by the native Main Menu host.
+    pub(super) fn root_drawer_wheel_y(
+        &mut self, ui: &Ui, focus: &Focus, clip: Rect, height: f32, scale: f32, measured_rows: u64,
+        active: bool, stick_scrolling: bool,
+    ) -> f32 {
+        let ctx = ui.ctx();
+        let clip = clip.intersect(ui.clip_rect());
+        let frame = (input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr());
+        let gesture_here = self.drawer_gesture_frame.is_some_and(|old| (old.0, old.1, old.2) == frame);
+        let blocked = !active || !ui.is_enabled() || !ui.is_visible() || ctx.will_discard()
+            || focus.drawer_owner_retired || focus.restoring || focus.paused
+            || focus.last_dir.is_some() || stick_scrolling
+            || (gesture_here && (self.drawer_gesture_sample.blocked || self.drawer_gesture_sample.hold_visible))
+            || !rect_is_finite(clip) || !clip.is_positive() || !height.is_finite();
+        if self.target == self.pos { self.drawer_wheel.queued = false; }
+        let layout = DrawerWheelLayout { clip, height, scale, measured_rows };
+        let options = ctx.options(|o| o.input_options);
+        let pointed = ui.rect_contains_pointer(clip);
+        let (wheel, rebase) = ui.input(|i| self.drawer_wheel.wheel_y(
+            (frame.0, frame.1, frame.2, layout), i.time,
+            blocked || !i.raw.focused || i.viewport().focused == Some(false)
+                || i.viewport().minimized == Some(true)
+                || i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))),
+            pointed, &i.events, options, i.viewport_rect().height(),
+        ));
+        if rebase { self.target = self.pos; }
+        wheel
+    }
+
+    /// Preserve a controller's exact return target, but not a wheel's old
+    /// interpolation after opening and returning from an owned child.
+    pub(super) fn root_drawer_bookmark_target(&self) -> f32 {
+        if self.drawer_wheel.queued { self.pos } else { self.target }
     }
 
     /// Labels and asynchronous status rows can move the selected button

@@ -1599,7 +1599,7 @@ impl Menu {
             if self.view==View::RunningGame(scope.app)
                 && matches!(view,View::RunningNotes(id)|View::RunningRecording(id)|View::ConfirmStop(id) if id==scope.app)
                 && self.scroll.pos.is_finite()&&self.scroll.target.is_finite()&&self.scroll.pos>=0.0&&self.scroll.target>=0.0
-            {Some(RunningPaneScroll{scope,child:view,pos:self.scroll.pos,target:self.scroll.target})}
+            {Some(RunningPaneScroll{scope,child:view,pos:self.scroll.pos,target:self.scroll.root_drawer_bookmark_target()})}
             else {saved.filter(|bookmark|bookmark.scope==scope&&self.view==view&&view==bookmark.child)}
         });
         self.stop_review = None;
@@ -6270,12 +6270,20 @@ pub(super) fn scroll_body_with_follow(
     active: bool,
     follow_focus: bool,
 ) {
+    let wheel = if active && ui.rect_contains_pointer(viewport.intersect(ui.clip_rect())) {
+        ui.input(|i| i.smooth_scroll_delta.y)
+    } else {
+        0.0
+    };
+    scroll_body_with_wheel(ui, focus, scroll, viewport, height, stick, active, follow_focus, wheel);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn scroll_body_with_wheel(
+    ui: &Ui, focus: &Focus, scroll: &mut Scroller, viewport: Rect, height: f32,
+    stick: f32, active: bool, follow_focus: bool, wheel: f32,
+) {
     if active {
-        let wheel = if ui.rect_contains_pointer(viewport.intersect(ui.clip_rect())) {
-            ui.input(|i| i.smooth_scroll_delta.y)
-        } else {
-            0.0
-        };
         scroll.target += stick - wheel;
         if follow_focus {
             scroll.follow_drawer(focus, viewport, wheel != 0.0 || stick != 0.0);
