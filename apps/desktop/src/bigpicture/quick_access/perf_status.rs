@@ -119,8 +119,18 @@ impl BatteryTelemetry {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FullBatterySource {
     Snapshot(Instant),
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    NativeSystem,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    NativeSystem(Instant, u64),
+}
+
+/// The hardware exports a worker ticket, not a stable physical pack ID.
+/// Re-reading one fresh ticket is continuous; a new ticket, even Full,
+/// requires a new gesture. Never substitute a different pack into an old child.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn exact_full_sample(source: FullBatterySource, read: Option<(FullBatterySource, BatteryTelemetry)>)
+    -> Option<BatteryTelemetry>
+{
+    read.filter(|(ticket, _)| *ticket == source).map(|(_, battery)| battery)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -156,9 +166,10 @@ impl FullBatteryHit {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn current_qam_system_battery() -> Option<BatteryTelemetry> {
+fn current_qam_system_battery() -> Option<(FullBatterySource, BatteryTelemetry)> {
     use super::super::system::SystemStatus;
-    SystemStatus::latest_qam_battery_readback().map(|pack| BatteryTelemetry {
+    SystemStatus::latest_qam_battery_readback().map(|pack| (
+        FullBatterySource::NativeSystem(pack.ticket.0, pack.ticket.1), BatteryTelemetry {
         percent: pack.percent,
         state: match (pack.full, pack.stopped, pack.direction) {
             (true, _, _) => ChargeState::Full,
@@ -174,7 +185,7 @@ fn current_qam_system_battery() -> Option<BatteryTelemetry> {
         fault: pack.fault,
         ac: pack.ac,
         low: pack.low,
-    })
+    }))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2397,7 +2408,9 @@ impl Panel {
                 self.snapshot.as_ref()?.battery
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            FullBatterySource::NativeSystem => current_qam_system_battery()?,
+            FullBatterySource::NativeSystem(..) => exact_full_sample(source, current_qam_system_battery())?,
+            #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+            FullBatterySource::NativeSystem(..) => return None,
         };
         steam_battery_hero(&battery).shows_full()
             .then(|| format_battery_summary_for(&battery, true))
@@ -2762,10 +2775,15 @@ impl Panel {
             ..Default::default()
         });
         let steam_battery = qam_uses_system_battery(super::is_steam_skin(&ctx), view.compositor);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let mut native_full_source = None;
         if steam_battery {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if active && diagnostic_allowed {
-                view.battery = current_qam_system_battery().unwrap_or_default();
+                view.battery = current_qam_system_battery().map(|(ticket, battery)| {
+                    native_full_source = Some(ticket);
+                    battery
+                }).unwrap_or_default();
             } else {
                 view.battery = BatteryTelemetry::default();
             }
@@ -2864,7 +2882,7 @@ impl Panel {
             && steam_battery_hero(&view.battery).shows_full() {
             if steam_battery {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                { Some(FullBatterySource::NativeSystem) }
+                { native_full_source }
                 #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                 { None }
             } else if snapshot_current && self.snapshot.as_ref()
@@ -3445,6 +3463,13 @@ fn render_battery_hero(
 #[cfg(test)]
 #[test]
 fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
+    let at=Instant::now();
+    check_full_battery_hero(FullBatterySource::Snapshot(at),
+        FullBatterySource::Snapshot(at+Duration::from_millis(10)));
+}
+
+#[cfg(test)]
+fn check_full_battery_hero(source: FullBatterySource, next_source: FullBatterySource) {
     use crate::bigpicture::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
     use crate::bigpicture::steam_skin_panels::QAM_CONTENT_PAD_X;
     use egui::{Event, Id, Modifiers, PointerButton, Rangef, Rect};
@@ -3457,12 +3482,6 @@ fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
     let fault = BatteryTelemetry { fault: true, ..full.clone() };
     let low = BatteryTelemetry { percent: Some(6), state: ChargeState::Discharging,
         ..Default::default() };
-    let source = FullBatterySource::Snapshot(Instant::now());
-    let next_source = match source {
-        FullBatterySource::Snapshot(at) => FullBatterySource::Snapshot(at + Duration::from_millis(10)),
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        FullBatterySource::NativeSystem => unreachable!(),
-    };
     let hero = qa_id("perf-battery");
     let hud = qa_id("perf-profile-overlay");
 
@@ -3471,6 +3490,7 @@ fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
     for s in [1.0, 1.42, 2.13, 2.84] {
         let ctx = egui::Context::default();
         ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
         ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
         let theme = ui::Theme::daylight();
         let mut focus = Focus::default();
@@ -3508,8 +3528,7 @@ fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
                 rows.focus.end(&[hero, hud], hud);
                 result = (open, registered, hud_hit.activated, rows.focus.current);
             });
-            out.textures_delta.clear();
-
+            textures.with_frame(&mut out, |_, out| {
             if result.1 && clip == panel {
                 let actual = ctx.read_response(hero).expect("actionable native hero").interact_rect;
                 assert!((actual.left() - full_field.left()).abs() < 0.01
@@ -3525,6 +3544,7 @@ fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
                 assert!(!value.1.galley.elided && row.contains_rect(ink)
                     && value.0.contains_rect(ink), "scaled full label at {s}");
             }
+            });
             result
         };
         let tap = |pressed| vec![Event::PointerMoved(gutter),
@@ -3560,6 +3580,40 @@ fn w52_native_battery_view_focus_and_touch_follow_the_full_width_action() {
         let cut = Rect::from_min_max(pos2(panel.left(), full_field.center().y), panel.right_bottom());
         assert!(!frame(&full, Some(next_source), cut, true, vec![], true).0,
             "partially clipped logical focus cannot open details");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn qam_full_battery_child_retires_on_pack_identity_change() {
+    use crate::bigpicture::focus::Focus;
+    let at=Instant::now();
+    let a=FullBatterySource::NativeSystem(at,3);
+    let b=FullBatterySource::NativeSystem(at+Duration::from_millis(100),3);
+    let wake=FullBatterySource::NativeSystem(at,4);
+    check_full_battery_hero(a,b); // Actual hero, gamepad A, held replacement, fresh same-ticket tap.
+    let full=BatteryTelemetry{state:ChargeState::Full,percent:Some(100),..Default::default()};
+    assert!(exact_full_sample(a,Some((a,full.clone()))).is_some());
+    assert!(exact_full_sample(a,Some((b,full.clone()))).is_none());
+    assert!(exact_full_sample(b,Some((a,full.clone()))).is_none()); // a late older ticket
+    assert!(exact_full_sample(a,Some((wake,full.clone()))).is_none());
+    assert!(exact_full_sample(a,None).is_none()); // expired/missing cache is never renewed
+    for (size, label) in [(vec2(560.,340.), "Batterie complètement chargée"),
+        (vec2(1000.,600.), "Аккумулятор полностью заряжен")] {
+        let ctx=egui::Context::default(); ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=egui::Rect::from_min_size(pos2(0.,0.),size);
+        let mut focus=Focus::default();
+        for i in 0..3 {
+            let mut outcome=None;
+            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),time:Some(1.+i as f64/60.),
+                ..Default::default()},|ui| {
+                outcome=super::super::steam_ui::qam::performance::draw_full_battery_details(
+                    ui,&mut focus,screen,1.5,label,i==2);
+            });
+            textures.finish(&mut out);
+            assert_eq!(outcome, Some(i==2), "current Full detail, fresh confirmation exits");
+        }
     }
 }
 

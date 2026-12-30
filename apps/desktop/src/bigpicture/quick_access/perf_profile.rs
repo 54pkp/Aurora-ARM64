@@ -4180,6 +4180,10 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn stock_body_child(&self) -> bool {
+        self.launch_help.open || self.gpu_target_picker.armed() || self.preset_preview.is_open()
+    }
+
     pub(super) fn cancel_gpu_preview(&mut self) -> bool {
         let armed = self.gpu_target_picker.armed();
         self.gpu_target_picker.clear();

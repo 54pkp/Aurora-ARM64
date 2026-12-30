@@ -1236,6 +1236,7 @@ struct DrawerDragSample {
     // in the same drawer pass, including release.
     hold_visible: bool,
     controller_won: bool,
+    horizontal: bool,
     scroll: f32,
 }
 
@@ -1381,7 +1382,7 @@ impl DrawerPointerDrag {
             out.blocked = true;
             if vertical {
                 out.scroll += last_y - pos.y;
-            }
+            } else { out.horizontal = true; }
         }
         contact.last = pos;
     }
@@ -1625,6 +1626,85 @@ mod root_drawer_wheel_tests {
         assert_eq!(owner.wheel_y(stamp(2,l),1.01,false,true,&d,opts,500.0),(-24.0,false));
         assert_eq!(owner.wheel_y(stamp(3,l),1.17,false,true,&m,opts,500.0),(0.0,false));
         assert_eq!(owner.wheel_y(stamp(4,l),f64::NAN,false,true,&m,opts,500.0),(0.0,true));
+    }
+}
+
+/// A single stock-QAM contact owner crosses tabs, while scroll offsets belong
+/// to each section. Never let an unpainted visit donate its release to another.
+#[derive(Default)]
+pub(super) struct QamStockPan {
+    drag: DrawerPointerDrag,
+    owner: Option<(Id, Rect)>,
+    frame: Option<(u64, egui::ViewportId, u64)>,
+    result: (bool, bool),
+    height: f32,
+}
+impl QamStockPan {
+    pub(super) fn owns_contact(&self) -> bool {
+        self.drag.contact.is_some() || self.drag.drain_release || self.drag.cancelled_release
+    }
+    pub(super) fn measured(&mut self, height: f32) {
+        self.height = if height.is_finite() { height.max(0.0) } else { 0.0 };
+    }
+    pub(super) fn frame(&mut self, ui: &Ui, focus: &mut Focus, scroll: &mut Scroller,
+        clip: Rect, scope: Option<Id>) -> (bool, bool) {
+        let ctx = ui.ctx();
+        let frame = (input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr());
+        let clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+        let owner = scope.filter(|_| !focus.paused && !focus.restoring && !focus.drawer_owner_retired
+            && focus.last_dir.is_none() && !ctx.will_discard() && ui.is_enabled() && ui.is_visible()
+            && !ui.is_sizing_pass() && rect_is_finite(clip) && clip.is_positive()).map(|scope| (scope, clip));
+        if self.frame == Some(frame) && self.owner == owner { return self.result; }
+        let adjacent = self.frame.is_some_and(|old| old.0 == frame.0 && old.1 == frame.1
+            && old.2.checked_add(1) == Some(frame.2));
+        let changed = self.owner != owner || !adjacent;
+        let was_held = self.owns_contact();
+        let (down_inside, outside) = ui.input(|i| {
+            let mut held = was_held;
+            let mut down = false;
+            let mut outside = false;
+            for event in &i.raw.events {
+                match event {
+                    egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed:true,..}
+                        if clip.contains(*pos) => { down=true; held=true; }
+                    egui::Event::PointerMoved(pos) | egui::Event::PointerButton {pos,..} if held =>
+                        outside |= !clip.contains(*pos),
+                    _=>{}
+                }
+            }
+            (down,outside)
+        });
+        if changed || outside {
+            self.drag = DrawerPointerDrag { cancelled_release: was_held || (owner.is_some() && down_inside), ..Default::default() };
+            if self.owner != owner { self.height = 0.0; }
+        }
+        self.owner = owner;
+        self.frame = Some(frame);
+        // The initial paint establishes extent/owner. Do not start a contact
+        // on newly revealed or covered geometry, or steal a child control.
+        if (changed || owner.is_none()) && !self.owns_contact() {
+            self.result = (false,false);
+            return self.result;
+        }
+        let sample = ui.input(|i| self.drag.update(&i.raw.events, clip, owner.is_some() && !changed && !outside));
+        let horizontal = sample.horizontal || self.drag.contact.is_some_and(|contact| contact.axis == Some(false));
+        // Horizontal controls own their entire original gesture, including up;
+        // vertical gestures own the row/blank and never activate a control.
+        let blocked = sample.blocked && (!horizontal || changed || outside);
+        let manual = owner.is_some() && (sample.hold_visible || sample.started || blocked);
+        if manual {
+            scroll.target = scroll.pos;
+            scroll.drawer_anchor = focus.current.map(|id| (id, false));
+            if !changed && !outside && sample.scroll.is_finite() && sample.scroll != 0.0 {
+                scroll.target += sample.scroll;
+                scroll.pos = scroll.target;
+                scroll.clamp(self.height, clip.height());
+                ctx.request_repaint();
+            }
+        }
+        if blocked { focus.suppress_drawer_pointer(); }
+        self.result = (manual,blocked);
+        self.result
     }
 }
 

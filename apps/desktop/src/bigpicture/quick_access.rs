@@ -2126,6 +2126,8 @@ impl SectionState {
 
 #[derive(Default)]
 struct PendingInput {
+    // Only an intent. The paint which consumes it must prove both complete slots.
+    rail_step: Option<(u64, SteamRailTab, i32)>,
     dir: Option<Dir>,
     dir_from_pad: bool,
     fps_navigation_boundary: bool,
@@ -3867,6 +3869,7 @@ pub struct QuickAccess {
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
     rail_presentation: rail::RailPresentation,
+    stock_pan: super::focus::QamStockPan,
     body_input_gate: QamBodyInputGate,
     scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
@@ -3908,6 +3911,7 @@ pub struct QuickAccess {
     preset_retired_frame: Option<(egui::ViewportId, u64)>,
     battery_details: Option<QamBatteryDetails>,
     battery_retired_frame: Option<(egui::ViewportId, u64)>,
+    battery_exit_scope: Option<QamBatteryVisit>,
     perf_status: perf_status::Panel,
     recording_notice: Option<QamRecordingNotice>,
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4011,6 +4015,7 @@ impl QuickAccess {
             tab_motion: QamTabMotion::default(),
             rail_icon_tweens: [None; STEAM_RAIL_TABS_WITH_VOICE.len()],
             rail_presentation: rail::RailPresentation::default(),
+            stock_pan: Default::default(),
             body_input_gate: QamBodyInputGate::default(),
             scoped_input: QamPresentedGate::default(),
             pending_sound: None,
@@ -4051,6 +4056,7 @@ impl QuickAccess {
             preset_retired_frame: None,
             battery_details: None,
             battery_retired_frame: None,
+            battery_exit_scope: None,
             perf_status: perf_status::Panel::default(),
             recording_notice: None,
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -4500,6 +4506,7 @@ impl QuickAccess {
             return false;
         }
         self.steam_mode && self.closing.is_none() && !self.body_input_gate.blocked()
+            && self.battery_details.is_none() && self.battery_retired_frame.is_none()
             && !self.report.owns_input() && !self.preset_owns_input() && self.stop.0.is_none()
             && !self.protect_decky && !self.pending.help_back && !self.pending.block_activate
     }
@@ -4804,6 +4811,23 @@ impl QuickAccess {
         changed || pointer_changed
     }
 
+    fn resolve_presented_rail_step(&self, intent: Option<(u64, SteamRailTab, i32)>,
+        presented: bool, complete: &[Id]) -> Option<SteamRailTab> {
+        let (visit, from, delta) = intent?;
+        if !presented || visit != self.visit || from != self.active_steam_tab()
+            || self.active_focus().current != Some(from.tab_id()) { return None; }
+        rail::presented_neighbor(self.steam_rail_tabs(), from, delta, |t| complete.contains(&t.tab_id()))
+    }
+
+    fn queue_rail_step(&mut self, delta: i32) {
+        let tab = self.active_steam_tab();
+        self.block_navigation_activation();
+        self.pending.dir = None;
+        self.pending.stick = 0.0;
+        // At most one step per drain. Never accumulate moves across unseen pages.
+        self.pending.rail_step.get_or_insert((self.visit, tab, delta));
+    }
+
     fn step_section(&mut self, delta: i32, wrap: bool) {
         if self.steam_mode {
             if self.reconcile_steam_rail() { return; }
@@ -5006,7 +5030,9 @@ impl QuickAccess {
     fn close_battery_details(
         &mut self, restore: bool, retired: Option<(egui::ViewportId, u64)>,
     ) {
-        if self.battery_details.take().is_none() { return; }
+        let Some(child) = self.battery_details.take() else { return };
+        self.battery_exit_scope = (restore && child.presented).then_some(child.scope);
+        self.footer_witness = None;
         self.battery_retired_frame = retired;
         if restore && self.section == Section::Performance && !self.help_active {
             let state = &mut self.sections[Section::Performance.index()];
@@ -5133,7 +5159,7 @@ impl QuickAccess {
             Press::Move(d @ (Dir::Up | Dir::Down))
                 if self.active_focus().current.is_some_and(is_qa_tab) =>
             {
-                self.step_section(if d == Dir::Up { -1 } else { 1 }, true);
+                self.queue_rail_step(if d == Dir::Up { -1 } else { 1 });
             }
             _ => {}
         }
@@ -5376,7 +5402,7 @@ impl QuickAccess {
                     if self.steam_mode && self.active_focus().current.is_some_and(is_qa_tab) =>
                 {
                     // Traverse the actual visible Steam rail (six stock tabs plus optional Decky).
-                    self.step_section(if *d == Dir::Up { -1 } else { 1 }, true);
+                    self.queue_rail_step(if *d == Dir::Up { -1 } else { 1 });
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Press::Move(d) if !self.help_active && self.section == Section::System => {
@@ -6535,6 +6561,52 @@ fn w52_qam_voice_tab_stays_conditional_and_keeps_stock_back_at_100_and_150() {
     assert_eq!(drawer.steam_rail_tabs(), stock.as_slice());
 }
 
+#[cfg(test)]
+fn present_test_rail_step(drawer: &mut QuickAccess) {
+    let intent = drawer.pending.rail_step.take();
+    let screen = Rect::from_min_size(pos2(0.,0.), vec2(1920.,1080.));
+    let (layout, s) = rail::compute_calibrated_qam_layout(screen,1.0,1.0,100,false,1.0,true);
+    let scope = Id::new(("qam-rail-direction-test", drawer.instance));
+    let ids: Vec<_> = drawer.steam_rail_tabs().iter().map(|tab| tab.tab_id()).collect();
+    let slots = rail::compute_calibrated_rail_slots(layout.rail_rect, &ids, s);
+    let clip = layout.visible_panel();
+    let complete = slots.iter().filter(|slot| rail::complete_rail_slot(slot.rect,clip,clip))
+        .map(|slot| slot.tab).collect::<Vec<_>>();
+    drawer.rail_presentation.observe(scope,drawer.visit,20,clip,slots.clone(),true);
+    let ready = drawer.rail_presentation.observe(scope,drawer.visit,21,clip,slots,true).0;
+    let tab = drawer.resolve_presented_rail_step(intent, ready, &complete).expect("retained full bands");
+    assert!(drawer.apply_steam_rail_selection(SteamRailActivation { tab, enter_decky_body:false }));
+}
+
+#[test]
+fn qam_rail_dpad_retires_on_changed_clip() {
+    let mut drawer=QuickAccess::new(0.,Section::System); drawer.steam_mode=true;
+    drawer.active_focus_mut().current=Some(SteamRailTab::Settings.tab_id());
+    for n in [6usize,7] {
+        let ids: Vec<Id>=(0..n).map(Id::new).collect();
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1150.,520.));
+        let (layout,s)=rail::compute_calibrated_qam_layout(screen,1.05,1.0,150,false,1.0,true);
+        let slots=rail::compute_calibrated_rail_slots(layout.rail_rect,&ids,s);
+        let full=layout.visible_panel();
+        let cut=Rect::from_min_max(full.min,pos2(full.right(),slots[3].rect.center().y));
+        let mut proof=rail::RailPresentation::default();
+        let scope=Id::new(("rail",n));
+        for (frame,clip,live,expect) in [(1,full,true,false),(2,full,true,true),(3,cut,true,false),
+            (4,cut,true,false),(5,full,false,false),(6,full,true,false),(7,full,true,true)] {
+            let ready=proof.observe(scope,1,frame,clip,slots.clone(),live).0;
+            let neighbor=ready.then(|| rail::presented_neighbor(&ids,ids[2],1,|id|
+                slots.iter().any(|item| item.tab==id && rail::complete_rail_slot(item.rect,clip,full)))).flatten();
+            assert_eq!(neighbor,expect.then_some(ids[3]));
+        }
+    }
+    drawer.input(&[(Press::A,false),(Press::Move(Dir::Down),false),(Press::Move(Dir::Down),false)],1.);
+    assert_eq!(drawer.active_steam_tab(),SteamRailTab::Settings);
+    assert!(!drawer.pending.press);
+    assert!(drawer.resolve_presented_rail_step(drawer.pending.rail_step, false,&[]).is_none());
+    present_test_rail_step(&mut drawer);
+    assert_eq!(drawer.active_steam_tab(),SteamRailTab::Performance);
+}
+
 #[test]
 fn w52_qam_rail_contraction_reanchors_current_without_replaying_confirm() {
     let mut drawer = QuickAccess::new(0.0, Section::Friends);
@@ -6549,6 +6621,7 @@ fn w52_qam_rail_contraction_reanchors_current_without_replaying_confirm() {
     assert!(!drawer.pending.press && !drawer.pending.enter_decky_body);
     assert!(!drawer.apply_steam_rail_selection(SteamRailActivation { tab: hidden, enter_decky_body: false }));
     drawer.input(&[(Press::Move(Dir::Down), false)], 1.1);
+    present_test_rail_step(&mut drawer);
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Settings);
     assert_eq!(drawer.active_focus().current, Some(SteamRailTab::Settings.tab_id()));
     drawer.input(&[(Press::A, false)], 1.2);
@@ -6747,6 +6820,7 @@ fn w112_qam_body_gate_blocks_repeated_confirm_until_aligned_paint_and_retargets(
     assert!(!drawer.pending.press);
     drawer.active_focus_mut().current = Some(SteamRailTab::Media.tab_id());
     drawer.input(&[(Press::Move(Dir::Down), false)], 2.1);
+    present_test_rail_step(&mut drawer);
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Help);
 
     // Reduced motion discards the visual replay, not the input gate.
@@ -6935,6 +7009,80 @@ fn w09_qam_ingame_tab_body_uses_80_then_320_ms_inside_its_clip() {
         && body.contains(old_body.clip_rect.max));
 }
 
+#[cfg(test)]
+#[test]
+fn qam_stock_touch_scrolls_without_activating_a_row() {
+    use egui::{Event,Modifiers,PointerButton,TouchPhase};
+    use super::focus::QamStockPan;
+    let primary=|p,pressed|Event::PointerButton{pos:p,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+    for (pct,ppp) in [(100_u8,1.0),(150,1.),(100,2.),(150,2.)] {
+        let ctx=egui::Context::default(); ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.data_mut(|d|d.insert_temp(Id::unique("aurora_active_skin"),super::steam_skin_switch::ActiveSkin::SteamGameMode));
+        let theme=ui::Theme::daylight();
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1150.,700.)/ppp);
+        let (layout,s)=rail::compute_calibrated_qam_layout(screen,1.42,ppp,pct,false,1.,true);
+        let pane=layout.content_pane;
+        let (rect,_)=qam_body_viewport(pane,pane.bottom(),steam_calibrated_viewport_top(layout,SteamRailTab::Settings),0.,s,true);
+        let view=steam_body_viewport(rect,layout,false);
+        let mut focus=Focus::default(); let mut scroll=Scroller::default();let mut pan=QamStockPan::default();
+        let mut frame_no=0u32;
+        let mut step=|events:Vec<Event>,visit:u32| {
+            frame_no+=1;
+            let mut raw=egui::RawInput{screen_rect:Some(screen),events,time:Some(1.+frame_no as f64/60.),..Default::default()};
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(ppp);
+            let mut result=(0.,false,false,0.);
+            let mut out=ctx.run_ui(raw,|ui| {
+                let mut body=clipped_child(ui,view,view); focus.begin(&body,None,false);
+                let (_,blocked)=pan.frame(&body,&mut focus,&mut scroll,view,Some(Id::new(("stock",visit))));
+                let live=qam_body_input_active(&mut body,true,blocked);
+                let top=view.top()-scroll.pos;
+                let mut rows=DrawerRows{ui:&body,theme:&theme,focus:&mut focus,clip:view,
+                    span:Rangef::new(view.left()+10.*s,view.right()-10.*s),y:top,s,active:live,place:Place::Page,open_style:true};
+                let _=qa_notch_slider(&mut rows,Step{item:None,delta:0},"m29r-slider",icons::CLOCK,"亮度","50%",5,2,None,None);
+                let mut activated=false;
+                for i in 0..12 {
+                    rows.y+=12.*s;
+                    activated |= qa_toggle(&mut rows,Step{item:None,delta:0},Id::new(("r",i)),icons::CHECK,"自动缩放 UI",false).is_some();
+                }
+                let height=rows.y-top+STEAM_QAM_BOTTOM_SPACE*s;
+                rows.focus.end(&[qa_id("m29r-slider")],qa_id("m29r-slider"));
+                pan.measured(height);
+                scroll_body_with_follow(&body,&focus,&mut scroll,view,height,0.,false,false);
+                result=(scroll.pos,blocked,activated,(height-view.height()).max(0.));
+            });
+            textures.finish(&mut out);
+            result
+        };
+        step(vec![],1);step(vec![],1);
+        let high=pos2(view.center().x,view.top()+16.);let low=pos2(high.x,view.bottom()-18.);
+        let sideways=pos2((high.x+32.).min(view.right()-1.),high.y);
+        step(vec![Event::PointerMoved(high),primary(high,true)],1);
+        let hor=step(vec![Event::PointerMoved(sideways)],1);
+        assert!(!hor.1 && hor.0==0., "horizontal slider keeps its original owner");
+        assert!(!step(vec![primary(sideways,false)],1).1);
+        let mut end=(0.,false,false,0.);
+        for _ in 0..32 {
+            step(vec![Event::PointerMoved(low),primary(low,true)],1);
+            let dragged=step(vec![Event::PointerMoved(high)],1);
+            end=step(vec![primary(high,false)],1);
+            assert!(dragged.1 && end.1 && !dragged.2 && !end.2);
+            if (end.0-end.3).abs()<0.05 {break;}
+        }
+        assert!(end.3>0. && (end.0-end.3).abs()<0.05,"reaches measured bottom");
+        step(vec![Event::PointerMoved(high),primary(high,true)],1);
+        let reverse=step(vec![Event::PointerMoved(low)],1);assert!(reverse.0<end.0 && reverse.1);
+        let outside=pos2(view.left()-20.,low.y);
+        assert!(step(vec![Event::PointerMoved(outside)],1).1);
+        let retired=step(vec![primary(low,false)],2); assert!(retired.1 && !retired.2);
+        step(vec![],2);
+        step(vec![Event::PointerMoved(low),primary(low,true)],2);
+        let second=Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(2),phase:TouchPhase::Start,pos:high,force:None};
+        assert!(step(vec![second],2).1);
+        let up=step(vec![primary(low,false)],2);assert!(up.1 && !up.2);
+    }
+}
+
 fn qam_body_input_active(ui: &mut Ui, active: bool, blocked: bool) -> bool {
     if blocked {
         // Rows already clip inactive responses; also disable raw egui
@@ -6981,6 +7129,7 @@ pub(super) struct NativeQamPaint {
     pub(super) control_scale: f32,
     body: Rect,
     footer: Rect,
+    pub(super) battery_child: bool,
     readback: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     navigation: Option<NativeQamNavigation>,
@@ -7081,6 +7230,19 @@ pub(super) fn native_qam_uncovered(bp: &BigPicture, ctx: &egui::Context) -> bool
         && bp.game_gear_menu.is_none() && bp.shortcut_picker.is_none()
 }
 
+/// Fresh paint-only child geometry, never a parent navigation/readback ticket.
+fn native_battery_aperture(scope: NativeQamPaintScope, screen: Rect, panel: Rect, clip: Rect,
+    picture_scale: f32, control_scale: f32, text_scale_pct: u8) -> Option<(Rect, NativeQamPaint)> {
+    let footer = native_qam_footer_bounds(screen, panel)?;
+    let aperture = Rect::from_min_max(screen.min, pos2(screen.right(), footer.top())).intersect(clip);
+    if !aperture.is_positive() || !aperture.is_finite() || !clip.contains_rect(footer) { return None; }
+    Some((aperture, NativeQamPaint { scope, picture_scale, control_scale, text_scale_pct,
+        footer, body: Rect::NOTHING, battery_child: true, readback: false,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        navigation: None,
+    }))
+}
+
 fn native_qam_footer_bounds(screen: Rect, panel: Rect) -> Option<Rect> {
     if !screen.is_finite() || !screen.is_positive() || !panel.is_finite()
         || !panel.is_positive() || panel.bottom() < screen.top() || panel.bottom() >= screen.bottom()
@@ -7090,6 +7252,47 @@ fn native_qam_footer_bounds(screen: Rect, panel: Rect) -> Option<Rect> {
     // The rail already reserved the retail footer height (including its
     // compact-output clamp). Use that same edge, not a second height formula.
     Some(Rect::from_min_max(pos2(screen.left(), panel.bottom()), screen.max))
+}
+
+#[test]
+fn native_qam_battery_modal_reserves_scaled_footer_without_parent_authority() {
+    for (size,pct,label) in [(vec2(1920.,1080.),130_u8,"电量充满"),
+        (vec2(740.,360.),100,"电量充满"),(vec2(800.,440.),150,"Аккумулятор полностью заряжен")] {
+        let ctx=egui::Context::default(); ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut focus=Focus::default();
+        let screen=Rect::from_min_size(pos2(0.,0.),size);
+        let mut old:Option<NativeQamPaint>=None;
+        for i in 0..3 {
+            let mut aperture=Rect::NOTHING;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(1.+i as f64/60.),..Default::default()},|ui| {
+                if let Some(previous)=old.take() { assert!(previous.footer_for(ui.ctx()).is_none()); }
+                let (layout,s)=rail::compute_calibrated_qam_layout(screen,1.90,1.,pct,false,1.,true);
+                let scope=NativeQamPaintScope{viewport:ui.ctx().viewport_id(),pass:ui.ctx().cumulative_pass_nr(),
+                    instance:1,visit:2,page:3,tab:SteamRailTab::Performance};
+                let (body,paint)=native_battery_aperture(scope,screen,layout.panel_rect,screen,1.90,s,pct).unwrap();
+                aperture=body;
+                let (footer,actual_scale)=paint.footer_for(ui.ctx()).unwrap();
+                assert_eq!((body.bottom(),actual_scale),(footer.top(),s));
+                assert!(paint.battery_child && !paint.readback && !paint.body.is_positive());
+                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                assert!(paint.navigation.is_none());
+                if size.x==1920. {assert!((footer.height()-73.84).abs()<0.02);}
+                assert!(native_battery_aperture(scope,screen,layout.panel_rect,body,1.90,s,pct).is_none(),
+                    "covered or clipped strip is not a paint witness");
+                let outcome=qam::performance::draw_full_battery_details(ui,&mut focus,body,s,label,i==2);
+                assert_eq!(outcome,Some(i==2));
+                old=Some(paint);
+            });
+            textures.with_frame(&mut out,|_,out| {
+                let body=out.shapes.iter().find_map(|entry| match &entry.shape {
+                    egui::Shape::Text(t) if t.galley.text()==label=>Some(t.galley.mesh_bounds.translate(t.pos.to_vec2())),
+                    _=>None,
+                }).expect("real child body was painted");
+                assert!(aperture.contains_rect(body));
+            });
+        }
+    }
 }
 
 #[test]
@@ -7133,7 +7336,7 @@ fn w21_native_qam_footer_witness_rejects_another_pass_or_viewport() {
         },
         picture_scale: 1.90, control_scale: 1.846, text_scale_pct: 130,
         body: Rect::from_min_max(pos2(1260.0, 80.0), pos2(1920.0, 980.0)),
-        footer, readback: true,
+        footer, battery_child: false, readback: true,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         navigation: None,
     };
@@ -7414,21 +7617,33 @@ fn show_with_geometry(
     // child bypasses no parent/seat input gate and paints no live body beneath.
     let battery_scope = (preset_scope, drawer.visit, f.app.qam_identity_epochs());
     let battery_frame = (ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr());
+    let child_uncovered = allow_preset_preview && !f.app.demo && native_qam_uncovered(bp, ui.ctx())
+        && !ui.ctx().will_discard() && !ui.is_sizing_pass() && ui.is_visible() && ui.is_enabled();
+    let battery_geometry = || painted_scope.zip(steam_layout).and_then(|(scope, layout)| {
+        native_battery_aperture(scope, qam_screen, layout.panel_rect,
+            ui.clip_rect().intersect(ui.painter().clip_rect()), f.s, s, ui_text_scale_pct)
+    });
     if drawer.battery_retired_frame == Some(battery_frame) {
         ui.ctx().request_repaint();
+        let footer = (child_uncovered && drawer.battery_exit_scope == Some(battery_scope))
+            .then(battery_geometry).flatten().map(|(_, footer)| footer);
         bp.quick_access = Some(drawer);
-        return None;
+        return footer;
     }
     drawer.battery_retired_frame = None;
+    drawer.battery_exit_scope = None;
     if let Some(details) = drawer.battery_details.as_mut() {
-        let same_visit = allow_preset_preview && details.scope == battery_scope
-            && !f.app.demo && native_qam_uncovered(bp, ui.ctx()) && !ui.ctx().will_discard();
+        let same_visit = child_uncovered && details.scope == battery_scope;
+        let previously_painted = details.presented;
+        let geometry = same_visit.then(battery_geometry).flatten();
+        let aperture = geometry.as_ref().map_or(screen, |(rect, _)| *rect);
         let readback = same_visit.then(|| drawer.perf_status.full_battery_details(
             details.source, std::time::Instant::now(),
         )).flatten();
         let dismiss = drawer.pending.perf_battery_back;
         let outcome = if dismiss { Some(true) } else { readback.as_deref().and_then(|text| {
-            qam::performance::draw_full_battery_details(ui, &mut details.focus, screen, s, text,
+            if drawer_surface && geometry.is_none() { return None; }
+            qam::performance::draw_full_battery_details(ui, &mut details.focus, aperture, s, text,
                 std::mem::take(&mut details.confirm))
         }) };
         if outcome == Some(false) {
@@ -7442,8 +7657,11 @@ fn show_with_geometry(
             ui.ctx().request_repaint();
         }
         drawer.scoped_input = QamPresentedGate::default();
+        drawer.footer_witness = None;
+        let footer = (previously_painted || (!dismiss && outcome.is_some()))
+            .then_some(geometry).flatten().map(|(_, footer)| footer);
         bp.quick_access = Some(drawer);
-        return None;
+        return footer;
     }
     let mut battery_open = None;
     let (panel, outside, content_pane) = if let Some(layout) = steam_layout {
@@ -7478,7 +7696,7 @@ fn show_with_geometry(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
     let reopening = drawer.fence_reopen_paint(ui.ctx());
-    if outside && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
+    if outside && !drawer.stock_pan.owns_contact() && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
         && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -7551,6 +7769,9 @@ fn show_with_geometry(
         (false, false, Vec::new())
     };
     let active_steam_tab = drawer.active_steam_tab();
+    let step_intent = drawer.pending.rail_step.take();
+    let directed_tab = drawer.resolve_presented_rail_step(step_intent,
+        rail_ready && active && scoped_input_active && !animating, &complete_rail_ids);
     let was_basic = drawer.perf_profile.steam_basic_view();
     let help_active = drawer.help_active;
     let active_section = drawer.section;
@@ -7756,7 +7977,7 @@ fn show_with_geometry(
             &mut header_ui,
             s,
             layout,
-            active,
+            active && step_intent.is_none() && !drawer.stock_pan.owns_contact(),
             &palette,
             steam_rail_badges(&f.app.state),
             decky_update_dot,
@@ -7781,8 +8002,11 @@ fn show_with_geometry(
         (closed, top_click, None)
     };
     let rail_icon_wake = rail_icon_paint.wake_after;
+    let steam_rail_activation = if step_intent.is_some() {
+        directed_tab.map(|tab| SteamRailActivation { tab, enter_decky_body: false })
+    } else { steam_rail_activation };
     let steam_tab_clicked = steam_rail_activation.filter(|a| a.tab != active_steam_tab);
-    let active = active && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
+    let active = active && step_intent.is_none() && !header_close && tab_clicked.is_none() && steam_tab_clicked.is_none();
 
     if !active || drawer.closing.is_some() || drawer.help_active || drawer.section != Section::System {
         steam_offline_switch::cancel_surface(steam_offline_switch::Surface::QuickAccess);
@@ -7903,10 +8127,27 @@ fn show_with_geometry(
     let mut body_ui = clipped_child(ui, viewport, body_clip);
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    let manual_scroll = !native_recalling && !settings_recalling && (input.stick != 0.0 || wheel_in_body);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let native_body_child = drawer.controls.game_audio_open() || drawer.qam_output.preview.is_some()
+        || drawer.steam_recording.manual.review.is_some();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let native_body_child = false;
+    let stock_tab = matches!(active_steam_tab, SteamRailTab::Notifications | SteamRailTab::Friends
+        | SteamRailTab::Settings | SteamRailTab::Performance | SteamRailTab::Media | SteamRailTab::Help);
+    let perf_detail = active_steam_tab == SteamRailTab::Performance && drawer.perf_profile.stock_body_child();
+    let stock_owner = (stock_tab && steam_skin && source_active && active && scoped_input_active
+        && !body_input_blocked && !animating && !decky_subpage && !voice_active && !native_body_child && !perf_detail
+        && !drawer.group_visit.is_open() && (!help_active || drawer.help_visit.origin().is_none())
+        && !drawer.notification_preferences_open && !drawer.report.owns_input() && drawer.stop.0.is_none()
+        && !native_recalling && !settings_recalling && input.stick == 0.0 && !wheel_in_body)
+        .then(|| Id::new((drawer.instance, drawer.visit, active_steam_tab.tab_id(), scope_login, scope_game_instance,
+            preset_scope.owner, preset_scope.launch_epoch, preset_scope.playing, preset_scope.revision,
+            preset_scope.wake_epoch, preset_scope.page_epoch, s.to_bits())));
+    let (pan_manual, pan_blocked) = drawer.stock_pan.frame(&body_ui, &mut section.focus, &mut section.scroll, body_clip, stock_owner);
+    let manual_scroll = !native_recalling && !settings_recalling && (pan_manual || input.stick != 0.0 || wheel_in_body);
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, body_input_blocked || !scoped_input_active);
+    let body_active = qam_body_input_active(&mut body_ui, active, pan_blocked || body_input_blocked || !scoped_input_active);
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
@@ -8569,6 +8810,7 @@ fn show_with_geometry(
         drawer.steam_recording.cancel_review(f.app);
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
+    if stock_owner.is_some() { drawer.stock_pan.measured(height); }
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
         ui.ctx().request_repaint_after(wait);
     }
@@ -8792,7 +9034,7 @@ fn show_with_geometry(
         height,
         input.stick * 44.0 * s,
         body_active && !close && !native_recalling,
-        !did_reveal && !(steam_skin && sticky_header.is_some()),
+        !pan_manual && !did_reveal && !(steam_skin && sticky_header.is_some()),
     );
     if steam_skin && active_steam_tab == SteamRailTab::Performance {
         let playing_now = f.app.state.playing;
@@ -8963,6 +9205,7 @@ fn show_with_geometry(
         ui.ctx().request_repaint();
     } else if let Some(action) = steam_tab_clicked {
         let changed = drawer.apply_steam_rail_selection(action);
+        if changed && let Some((_, _, delta)) = step_intent { drawer.tab_motion.step_direction = delta.signum(); }
         if let Some(cue) = drawer.pending_sound.take() {
             play_sound(ui.ctx(), bp, f, cue);
         }
@@ -9049,7 +9292,7 @@ fn show_with_geometry(
         let body = body_clip.intersect(ui.clip_rect());
         Some(NativeQamPaint {
             scope, picture_scale: f.s, text_scale_pct: ui_text_scale_pct, control_scale: s,
-            body, footer,
+            body, footer, battery_child: false,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             navigation: (!native_recalling).then_some(NativeQamNavigation {
                 tab: scope.tab,
@@ -20196,6 +20439,7 @@ fn w112_qam_rail_before_first_paint_navigates_all_tabs_and_queues_nav_sounds() {
     // Vertical Up/Down on the right icon rail steps between rail tabs when a rail tab is focused.
     drawer.help_state.focus.current = Some(qa_help_tab_id());
     drawer.input(&[(Press::Move(Dir::Up), false)], 3.0);
+    present_test_rail_step(&mut drawer);
     assert_eq!(drawer.active_steam_tab(), SteamRailTab::Media);
     assert!(!drawer.help_active);
     assert_eq!(
@@ -20223,6 +20467,7 @@ fn wave3_steam_dpad_cycles_visible_tabs_without_clicking_content() {
             assert_eq!(drawer.active_steam_tab(), tab);
             drawer.active_focus_mut().current = Some(tab.tab_id());
             drawer.input(&[(Press::Move(direction), false), (Press::A, false)], tick as f64);
+            present_test_rail_step(&mut drawer);
             assert!(!drawer.pending.press);
             i = if direction == Dir::Up { (i + rail.len() - 1) % rail.len() } else { (i + 1) % rail.len() };
             assert_eq!(drawer.active_focus().current, Some(rail[i].tab_id()));

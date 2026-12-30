@@ -1638,6 +1638,8 @@ struct BatteryReadback {
 }
 
 pub(crate) struct QamBatteryReadback {
+    /// Identity of the accepted worker observation; reading never renews it.
+    pub(crate) ticket: (Instant, u64),
     pub(crate) percent: Option<u8>,
     pub(crate) direction: Option<bool>,
     pub(crate) full: bool,
@@ -1680,6 +1682,7 @@ impl BatteryReadback {
         let ac_input_mw = details.ac_input_mw.and_then(watts_mw)
             .filter(|&mw| mw >= 50 && details.vpower_ac != Some(false) && !details.fault);
         Some(QamBatteryReadback {
+            ticket: (self.stamp.started, self.stamp.wake_epoch),
             percent,
             direction,
             full: charge == Charge::Full,
