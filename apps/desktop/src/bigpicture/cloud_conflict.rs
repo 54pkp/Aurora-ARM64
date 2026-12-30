@@ -6655,10 +6655,17 @@ mod tests {
             ui::install_fonts(&ctx);
             let mut note_tail_seen = false;
             let mut footer = None;
-            for frame in 0..20 {
+            let mut initial_tail = None;
+            let mut frame = 0u32;
+            let mut frame_limit = 1u32;
+            // Each physical press starts an animated scroll. Paint one idle pass after the
+            // animation, then another with the settled offset used to lay out the content.
+            // Don't keep retargeting the animation on every repaint.
+            let frame_dt = f64::from(egui::style::ScrollAnimation::default().duration.max) + 1.0 / 60.0;
+            while frame < frame_limit {
                 let mut reading = Rect::NOTHING;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
-                    time: Some(f64::from(frame) / 60.0), ..Default::default() }, |ui| {
+                    time: Some(f64::from(frame) * frame_dt), ..Default::default() }, |ui| {
                     let header = ReviewGameName::measure(ui.painter(), &title, inner.width(), 1.0, scale);
                     assert!(header.galley.elided);
                     let body = review_body_scroll(inner, inner.top() + header.header_h, 575.0, 16.0,
@@ -6668,7 +6675,7 @@ mod tests {
                     assert!(body.reading.bottom() < strip.top());
                     reading = body.reading;
                     review_scroller(ui, reading, Id::new("m24m-full-note"),
-                        if frame == 0 { 0 } else { 2 }, 0, 1.0, |ui| {
+                        if frame % 3 == 1 { 2 } else { 0 }, 0, 1.0, |ui| {
                             let width = ui.available_width();
                             let head = header.full_reading(ui.painter(), width, scale, Color32::WHITE).unwrap();
                             let problem = review_wrapped(ui.painter(), &note, w::font(15.5 * scale),
@@ -6681,6 +6688,11 @@ mod tests {
                             // clearance. Do not pin the sentinel to the scroll extent.
                             let block_h = note_y + compact_review_note_height(&problem, 1.0);
                             let (_, r) = ui.allocate_space(vec2(width, block_h));
+                            // The number of inputs comes from the real wrapped content and the
+                            // actual clip (including any width reflow when the scrollbar appears).
+                            let travel = (r.height() - ui.clip_rect().height()).max(0.0);
+                            let presses = (travel / (2.0 * 34.0)).ceil() as u32 + 1;
+                            frame_limit = frame_limit.max(1 + 3 * presses);
                             if frame == 0 {
                                 assert!(r.top() + note_y + problem.size().y > reading.bottom(),
                                     "the final row starts below the viewport");
@@ -6697,11 +6709,17 @@ mod tests {
                         let tail = row.visuals.mesh_bounds.translate(row.pos.to_vec2() + text.pos.to_vec2());
                         assert!(tail.is_positive(), "the final marker must produce actual glyphs");
                         assert!(reading.contains_rect(shape.clip_rect), "do not draw into the source or footer");
-                        note_tail_seen |= frame > 0 && shape.clip_rect.contains_rect(tail);
+                        let start = *initial_tail.get_or_insert(tail);
+                        if frame == 0 {
+                            assert!(tail.bottom() > shape.clip_rect.bottom(), "final ink must start clipped");
+                        }
+                        note_tail_seen |= frame > 0 && tail.top() < start.top()
+                            && shape.clip_rect.contains_rect(tail);
                     }
                 }
                 out.textures_delta.clear();
                 if note_tail_seen { break; }
+                frame += 1;
             }
             assert!(note_tail_seen, "long error tail can enter viewport at text scale {scale}");
         }
