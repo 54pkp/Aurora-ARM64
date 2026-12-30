@@ -3277,6 +3277,55 @@ mod tests{
     }
 
     #[test]
+    fn m27r_selection_header_and_narrow_rail_keep_exact_interval_and_presented_millis() {
+        let range = ClipTrimRangeMs { start_ms: 17, end_ms: 1_440 };
+        let version = Version(1, 2, 3, 4, 5);
+        let mut tail = None;
+        let mut final_readback = None;
+        for pts in [0.017, 0.052_001, 0.161_004, 0.709_999, 1.278_125] {
+            let rail = selection_readback(&mut tail, version, range, pts, None).unwrap();
+            assert_eq!((rail.duration * 1e6).round() as u64, 1_423_000);
+            assert_eq!((rail.position * 1e6).round() as u64, (pts * 1e6).round() as u64 - 17_000);
+            final_readback = Some(rail);
+        }
+        let rail = final_readback.unwrap();
+        assert_eq!(selection_time_label(rail, None, |_| true), "00:01.261 / 00:01.423");
+        assert_eq!(selection_time_label(rail, None, |s| s.chars().count() <= 13), "00:01.261");
+        assert_eq!(selection_header_label("Preview", range, |_| true),
+            "Preview · 00:00.017 – 00:01.440 (00:01.423)");
+        assert_eq!(selection_header_label("Preview", range, |s| s.chars().count() <= 9), "00:01.423");
+
+        // A fractional terminal different from the selected/export duration is
+        // real decoder evidence, not a reason to relabel a submitted picture
+        // or to shorten the user's immutable source interval.
+        let ended = selection_readback(&mut tail, version, range, 1.278_125, Some(1.310)).unwrap();
+        assert_eq!(selection_time_label(ended, None, |_| true), "00:01.261 / 00:01.293");
+        assert_eq!(selection_header_label("Preview", range, |s| s.chars().count() <= 9), "00:01.423");
+        assert_eq!(range.duration_ms(), 1423);
+        let (target, resume) = selection_position_request(PlaybackAction::Seek(10.0), ButtonIntent::Replay, ended).unwrap();
+        assert!(!resume);
+        assert_eq!((selection_seek_target(range, target).unwrap()*1e6).round() as u64, 1_309_999);
+        let axis = Rect::from_min_max(pos2(10.0,0.0),pos2(110.0,20.0));
+        let view = RailView { proof: FrameProof { ticket: 42, decode_epoch: 9, verified: version },
+            geometry: TimelineGeometry::new(axis,axis,1.0,1.0).unwrap(),
+            duration_bits: ended.duration.to_bits(),
+            seek_window: Some(SeekWindow::new(ButtonIntent::Replay, 1.423, Some(ended))) };
+        let draft = RailDraft { view, input: RailInput::Keys, target: ended.duration };
+        assert_eq!(selection_time_label(ended, Some(draft), |s| s.chars().count() <= 9), "00:01.292");
+        let next_version = Version(1, 2, 3, 4, 6);
+        let reopened = selection_readback(&mut tail, next_version, range, 0.052_001, None).unwrap();
+        assert!(tail.is_none());
+        assert_eq!(selection_time_label(reopened,None, |_| true), "00:00.035 / 00:01.423");
+        assert!(draft.current(Some(RailView {
+            proof: FrameProof { ticket: 43, verified: next_version, ..view.proof },
+            duration_bits: reopened.duration.to_bits(),
+            seek_window: Some(SeekWindow::new(ButtonIntent::Play, 1.423, Some(reopened))),
+            ..view
+        })).is_none());
+    }
+
+
+    #[test]
     fn w52_selection_seek_uses_proved_tail_without_retiming_the_picture() {
         let version = Version(1, 2, 3, 4, 5);
         let next_version = Version(1, 2, 3, 4, 6);
@@ -3376,11 +3425,10 @@ mod tests{
                     selection_position_request(PlaybackAction::Seek(target), ButtonIntent::Replay, rail).unwrap();
                 assert!(!resume, "positioning at the tail isn't replay");
                 assert_eq!(as_us(relative), length_ms * 1_000 - 1);
-                let label = ordinary_time_label(rail, Some(draft), |_| true);
+                let label = selection_time_label(rail, Some(draft), |_| true);
                 assert_eq!(label, rail_draft_label(
-                    &format!("{} / {}", playback_readback_ms(0.0, rail.duration),
-                        playback_readback_ms(rail.duration, rail.duration)),
-                    playback_readback_ms(relative, rail.duration), input, |_| true));
+                    &format!("{} / {}", format_trim_ms(0), format_trim_ms(length_ms)),
+                    format_trim_ms(as_us(relative) / 1000), input, |_| true));
                 assert_eq!(as_us(selection_seek_target(range, relative).unwrap()), range.end_ms * 1_000 - 1);
                 assert!(draft.current(Some(RailView {
                     proof: FrameProof { ticket: 8, ..proof }, ..view
