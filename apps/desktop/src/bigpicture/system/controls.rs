@@ -132,6 +132,103 @@ impl PartialEq for SettingsOutputLease {
 }
 
 #[test]
+fn w52_settings_audio_pair_isolated_before_passive_scan_then_yields() {
+    use audio_mixer::{SettingsAudioKind, SettingsAudioNode, SettingsAudioServer, SettingsAudioTarget};
+    let now = Instant::now();
+    let mut s = State::default();
+    s.refresh.last = Some(now);
+    s.queued.read_sysfs = true;
+    s.queued.read_radios = true;
+    s.queued.queued_at = Some(now);
+    let old = s.cached_at(now).controls;
+    let (first, _) = s.queue_settings_audio(now, true, true, None, &old);
+    assert_eq!(first.output_generation, 0);
+    assert!(first.output_pending && first.mixer_pending && !first.waiting_before);
+    assert!(!first.output_projection_current && !first.mixer_projection_current);
+    let (job, ag, lg) = s.next_slow();
+    assert!(job.read_settings_output && job.read_audio && job.read_mixer && job.read_settings_mixer);
+    assert!(!job.read_sysfs && !job.read_radios && !job.read_wifi);
+    assert_eq!(job.queued_at, Some(now));
+    assert!(s.settings_audio_yield && s.queued.read_sysfs && s.queued.read_radios);
+    let (waiting, _) = s.queue_settings_audio(now, true, true, None, &old);
+    assert!(waiting.output_pending && waiting.mixer_pending && waiting.waiting_before);
+    assert!(!s.queued.read_audio && !s.queued.read_mixer, "no duplicate read while first pair runs");
+    let server = SettingsAudioServer { cookie: 1, socket_device: 2, socket_inode: 3 };
+    let target = SettingsAudioTarget { server, kind: SettingsAudioKind::Output, index: 4, serial: 50, name: "same".into() };
+    let managed = Target::PulsePort { name: "same".into(), index: 4, port: "speaker".into() };
+    let output = Output { target: managed.clone(), label: "fixture".into() };
+    let epoch = Controls::settings_output_epoch();
+    let sampled = Instant::now();
+    let witness = SettingsOutputWitness { target: target.clone(), port: Some("speaker".into()),
+        managed, host_epoch: epoch, observed_at: sampled };
+    let mic = MixerSnapshot { mic_target: Some(Target::Wire { id: 17, serial: 60, name: "mic".into() }),
+        mic_source_id: Some("wire:17:60:mic".into()), mic_volume_pct: Some(45), mic_muted: Some(false), ..Default::default() };
+    s.complete_slow(Report { audio: Some(Audio { current: output.clone(), outputs: vec![output], volume: 41, muted: false }),
+        settings_output: Some(witness), mixer: Some(mic), mixer_sampled_at: Some(sampled), ..Default::default() }, ag, lg);
+    let after = Instant::now();
+    let (stale, _) = s.queue_settings_audio(after, true, true, None, &old);
+    assert_eq!(stale.output_generation, 1);
+    assert!(!stale.waiting_before && !stale.output_pending && !stale.mixer_pending);
+    assert!(!stale.output_projection_current && !stale.mixer_projection_current, "old UI frame cannot adopt new generation");
+    let fresh = s.cached_at(after);
+    let (matched, _) = s.queue_settings_audio(after, true, false, None, &fresh.controls);
+    assert!(matched.output_projection_current && matched.mixer_projection_current);
+    let mut graph_out = SettingsAudioNode { target: target.clone(), label: "fixture".into(), volume: Some(41),
+        mute: Some(false), is_default: true, active_profile: None, profiles: vec![] };
+    let mut graph_mic = SettingsAudioNode { target: SettingsAudioTarget { server, kind: SettingsAudioKind::Input,
+        index: 9, serial: 60, name: "mic".into() }, label: "mic".into(), volume: Some(45), mute: Some(false),
+        is_default: true, active_profile: None, profiles: vec![] };
+    let port = Some("speaker".to_string());
+    assert!(fresh.can_set_volume && fresh.can_set_mic);
+    assert!(!fresh.controls.settings_output_matches(&graph_out, Some(&port), Some(epoch), Some(0), after));
+    assert!(fresh.controls.settings_output_matches(&graph_out, Some(&port), Some(epoch), Some(1), after));
+    assert!(fresh.controls.settings_mic_source_matches(&graph_mic));
+    graph_out.target.serial += 1;
+    assert!(!fresh.controls.settings_output_matches(&graph_out, Some(&port), Some(epoch), Some(1), after));
+    graph_out.target.serial -= 1;
+    assert!(!fresh.controls.settings_output_matches(&graph_out, Some(&Some("headphones".into())), Some(epoch), Some(1), after));
+    graph_mic.target.serial += 1;
+    assert!(!fresh.controls.settings_mic_source_matches(&graph_mic));
+    assert!(!fresh.controls.settings_output_matches(&graph_out, Some(&port), Some(epoch), Some(1), sampled + Duration::from_secs(6)));
+    fresh.controls.settings_output_lease.as_ref().unwrap().retire();
+    assert!(!fresh.controls.settings_output_matches(&graph_out, Some(&port), Some(epoch), Some(1), after));
+    // Even if a new pair is now due, the original remaining slow work gets
+    // the next batch, preserving its age and preventing starvation.
+    let later = after + Duration::from_secs(7);
+    let (expired, _) = s.queue_settings_audio(later, true, true, None, &fresh.controls);
+    assert!(expired.output_pending && expired.mixer_pending);
+    assert!(!expired.mixer_projection_current);
+    let (normal, _, _) = s.next_slow();
+    assert!(normal.read_sysfs && normal.read_radios && normal.read_settings_output && normal.read_mixer);
+    assert_eq!(normal.queued_at, Some(now));
+    assert!(!s.settings_audio_yield);
+}
+
+#[test]
+fn w52_settings_audio_completed_missing_identity_is_not_an_inflight_read() {
+    let now = Instant::now();
+    let mut s = State::default();
+    s.refresh.last = Some(now);
+    let old = s.cached_at(now).controls;
+    let (queued, _) = s.queue_settings_audio(now, true, true, None, &old);
+    assert!(queued.output_pending && queued.mixer_pending);
+    let (_, ag, lg) = s.next_slow();
+    let sample = Instant::now();
+    // Completed read-only backend reports can legitimately have no verified
+    // endpoint. A sampled empty mixer is different from a pending read.
+    s.complete_slow(Report { mixer: Some(MixerSnapshot::default()), mixer_sampled_at: Some(sample),
+        audio_error: true, ..Default::default() }, ag, lg);
+    let after = Instant::now();
+    let published = s.cached_at(after);
+    let (done, _) = s.queue_settings_audio(after, true, true, None, &published.controls);
+    assert!(!done.waiting_before && !done.output_pending && !done.mixer_pending);
+    assert!(!done.output_projection_current && !done.mixer_projection_current);
+    assert!(!published.can_set_volume && !published.can_set_mic);
+    let (retry, _) = s.queue_settings_audio(after + Duration::from_secs(2), true, true, None, &published.controls);
+    assert!(retry.output_pending && retry.mixer_pending && !retry.waiting_before);
+}
+
+#[test]
 fn w52_settings_output_join_requires_exact_peer_namespace_serial_port_generation_and_levels() {
     use audio_mixer::{SettingsAudioServer,SettingsAudioKind,SettingsAudioTarget,SettingsAudioNode};
     let server=SettingsAudioServer{cookie:9,socket_device:7,socket_inode:8};
@@ -637,6 +734,23 @@ impl QamOutputTicket {
     }
 }
 
+/// One locked Settings read-admission observation. Only real queued/active
+/// reads count as pending; generation is from the same worker state, not a
+/// newly minted graph authority or a request receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::bigpicture) struct SettingsAudioReads {
+    pub(in crate::bigpicture) output_generation: u64,
+    pub(in crate::bigpicture) output_pending: bool,
+    pub(in crate::bigpicture) mixer_pending: bool,
+    // A read already outstanding before this turn is not a reason to reissue
+    // the graph. A new due read in this turn can accompany one fresh graph.
+    pub(in crate::bigpicture) waiting_before: bool,
+    /// A previously published frame may predate a completion that occurred
+    /// before this lock acquisition. It cannot authorize a later identity.
+    pub(in crate::bigpicture) output_projection_current: bool,
+    pub(in crate::bigpicture) mixer_projection_current: bool,
+}
+
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct Controls {
     pub current: Option<Output>,
@@ -651,6 +765,8 @@ pub struct Controls {
     settings_output: Option<SettingsOutputWitness>,
     settings_output_generation: u64,
     settings_output_lease: Option<SettingsOutputLease>,
+    // Visible transition used by existing passive completion repaint even on failure.
+    settings_output_read_pending: bool,
     pub pending_audio: bool,
     pub pending_light: bool,
     pub switching: bool,
@@ -1364,6 +1480,8 @@ struct Job {
     qam_pulse_invocation: Option<u64>,
     read_radios: bool,
     read_mixer: bool,
+    // Scheduling hint only, never an additional read or authorization.
+    read_settings_mixer: bool,
     read_wifi: bool,
     read_ethernet: bool,
     read_default_interfaces: bool,
@@ -2708,6 +2826,8 @@ struct State {
     report: Report,
     audio_at: Option<Instant>,
     settings_output_attempt_at: Option<Instant>,
+    // At most one extracted Settings read before the original remaining slow work.
+    settings_audio_yield: bool,
     settings_output_generation: u64,
     settings_output_lease: Option<SettingsOutputLease>,
     audio_retry: Option<Instant>,
@@ -3334,7 +3454,24 @@ impl State {
     }
 
     fn next_slow(&mut self) -> (Job, u64, u64) {
-        let job = Job {
+        let settings_output = self.queued.read_settings_output && self.queued.read_audio;
+        let settings_mixer = self.queued.read_settings_mixer && self.queued.read_mixer;
+        // Only the Settings audio reads may be extracted. Explicit slow
+        // Wi-Fi/radio jobs keep their original batch/priority; other passive
+        // scans cannot keep an audio readback hostage behind their completion.
+        let isolate = !self.settings_audio_yield
+            && self.queued.radio.is_none() && self.queued.wifi.is_none()
+            && (settings_output || settings_mixer);
+        let job = if isolate {
+            Job {
+                read_audio: settings_output && std::mem::take(&mut self.queued.read_audio),
+                read_settings_output: settings_output && std::mem::take(&mut self.queued.read_settings_output),
+                read_mixer: settings_mixer && std::mem::take(&mut self.queued.read_mixer),
+                read_settings_mixer: settings_mixer && std::mem::take(&mut self.queued.read_settings_mixer),
+                queued_at: self.queued.queued_at,
+                ..Job::default()
+            }
+        } else { Job {
             radio: self.queued.radio.take(),
             qam_radio_id: self.queued.qam_radio_id.take(),
             wifi: self.queued.wifi.take(),
@@ -3343,6 +3480,7 @@ impl State {
             read_settings_output: std::mem::take(&mut self.queued.read_settings_output),
             read_radios: std::mem::take(&mut self.queued.read_radios),
             read_mixer: std::mem::take(&mut self.queued.read_mixer),
+            read_settings_mixer: std::mem::take(&mut self.queued.read_settings_mixer),
             read_wifi: std::mem::take(&mut self.queued.read_wifi),
             read_ethernet: std::mem::take(&mut self.queued.read_ethernet),
             read_default_interfaces: std::mem::take(&mut self.queued.read_default_interfaces),
@@ -3353,7 +3491,10 @@ impl State {
             read_sysfs: std::mem::take(&mut self.queued.read_sysfs),
             queued_at: self.queued.queued_at,
             ..Job::default()
-        };
+        }};
+        // Yield the next turn to the normal remaining queue, even if a new
+        // Settings refresh arrived while the extracted one was in flight.
+        self.settings_audio_yield = isolate && self.has_slow_work();
         if self.queued.empty() {
             self.queued.queued_at = None;
         }
@@ -3689,6 +3830,12 @@ impl State {
             // ordinary observation without serial/port cannot inherit it.
             self.report.settings_output = report.settings_output.take().filter(|proof|
                 self.report.audio.as_ref().is_some_and(|audio|audio.current.target==proof.managed));
+            if job.read_settings_output && self.report.settings_output.is_none() {
+                // A slow terminal failure is not a new observation. Keep
+                // a short scheduling cooldown so that its unavailable state
+                // can be shown even if the original queue age exceeded 2s.
+                self.settings_output_attempt_at = Some(now);
+            }
             if !same_route || changed_settings_identity || self.report.settings_output.is_none() {
                 if let Some(old)=self.settings_output_lease.take(){old.retire();}
             }
@@ -3925,7 +4072,7 @@ impl State {
         let expiry = self.mixer_at.and_then(|at| (at + MIXER_SAMPLE_VALID).checked_duration_since(now))
             .filter(|left| !left.is_zero()).unwrap_or(SETTINGS_MIXER_RECHECK);
         let wake = SETTINGS_MIXER_RECHECK.min(expiry);
-        if self.active.read_mixer || self.queued.read_mixer || self.mixer_busy() {
+        if self.active.read_mixer || self.active_fast.read_mixer || self.queued.read_mixer || self.mixer_busy() {
             return wake;
         }
         let left = self.mixer_at.and_then(|at| (at + SETTINGS_MIXER_RECHECK).checked_duration_since(now));
@@ -3947,6 +4094,59 @@ impl State {
         }
         self.queued.read_mixer = true;
         wake
+    }
+
+    fn settings_audio_pending(&self) -> (bool, bool) {
+        (self.queued.read_settings_output || self.active.read_settings_output,
+            self.queued.read_mixer || self.active.read_mixer || self.active_fast.read_mixer)
+    }
+
+    fn queue_settings_audio(&mut self, now: Instant, allow_output: bool, mismatch: bool,
+        input: Option<(Instant, &audio_mixer::SettingsAudioNode)>, published: &Controls)
+        -> (SettingsAudioReads, Duration)
+    {
+        let before = self.settings_audio_pending();
+        let cadence = if mismatch { Duration::from_secs(2) } else { Duration::from_secs(4) };
+        if allow_output && !before.0
+            && self.active.audio.is_none() && self.active_fast.audio.is_none()
+            && self.queued.audio.is_none()
+            && self.settings_output_attempt_at.is_none_or(|at|
+                now.checked_duration_since(at).is_some_and(|age| age >= cadence))
+        {
+            self.settings_output_attempt_at = Some(now);
+            self.queued.read_settings_output = true;
+            self.queued.read_audio = true;
+        }
+        // Same lock and update as the output. Preserve the existing mixer
+        // observation/cadence and independent QAM visit binding exactly.
+        let wake = self.queue_settings_mixer(now, input);
+        if self.queued.read_mixer {
+            self.queued.read_settings_mixer = true;
+        }
+        let (output_pending, mixer_pending) = self.settings_audio_pending();
+        // Never retag an older published UI projection with the newer
+        // generation from this lock. Compare the actual output witness,
+        // raw level and mute, and independently current physical mic sample.
+        // These are extra readback fences, not new action authority.
+        let output_projection_current = self.settings_output_generation == published.settings_output_generation
+            && self.report.settings_output.as_ref() == published.settings_output.as_ref()
+            && self.settings_output_lease == published.settings_output_lease
+            && self.report.audio.as_ref().is_some_and(|audio|
+                published.current.as_ref() == Some(&audio.current)
+                && published.raw_volume == Some(audio.volume)
+                && published.qam_observed_output_muted == Some(audio.muted));
+        let mixer_projection_current = self.fresh_mixer_sample(now).is_some_and(|(m, _)|
+            m.verified_mic_target().is_some()
+                && published.mic_endpoint == m.mic_target
+                && published.mic_source_id == m.mic_source_id
+                && published.mic_volume_pct == m.mic_volume_pct
+                && published.mic_muted == m.mic_muted);
+        (SettingsAudioReads {
+            output_generation: self.settings_output_generation,
+            output_pending, mixer_pending,
+            waiting_before: before.0 || before.1,
+            output_projection_current, mixer_projection_current,
+        }, cadence.min(wake))
     }
 
     fn fresh_mixer_sample(&self, now: Instant) -> Option<(&MixerSnapshot, Instant)> {
@@ -4206,6 +4406,7 @@ impl State {
         state.switching = self.switching();
         state.qam_route_generation = self.qam_route_generation;
         state.settings_output_generation=self.settings_output_generation;
+        state.settings_output_read_pending = !state.unavailable && self.settings_audio_pending().0;
         state.qam_output_receipt = self.qam_output_receipt.clone();
         state.radios = radios;
         for request in [self.active.radio, self.queued.radio].into_iter().flatten() {
@@ -5103,6 +5304,7 @@ impl SystemMonitor {
         state.wifi_scan_epoch = state.wifi_scan_epoch.wrapping_add(1);
         state.audio_at = None;
         state.settings_output_attempt_at = None;
+        state.settings_audio_yield = false;
         state.audio_retry = None;
         state.light_retry = None;
         state.eager_light_at = None;
@@ -5137,39 +5339,23 @@ impl SystemMonitor {
         }
     }
 
-    /// A narrow, read-only Settings default-output witness. Coalesce with the
-    /// slow lane, never extend the lifetime of a previous proof, and do not
-    /// touch the fast QAM or existing audio command paths.
-    pub(in crate::bigpicture) fn request_settings_output(&mut self, ctx:&egui::Context, mismatch:bool) {
-        let now=Instant::now();
-        let cadence=if mismatch {Duration::from_secs(2)} else {Duration::from_secs(4)};
-        self.update(Some(ctx),|s| {
-            if !s.active.read_settings_output && !s.queued.read_settings_output
-                && s.active.audio.is_none() && s.active_fast.audio.is_none()
-                && s.queued.audio.is_none()
-                && s.settings_output_attempt_at.is_none_or(|at|
-                    now.checked_duration_since(at).is_some_and(|age|age>=cadence))
-            {
-                s.settings_output_attempt_at=Some(now);
-                s.queued.read_settings_output=true;
-                s.queued.read_audio=true;
-            }
-        });
-        ctx.request_repaint_after(cadence);
-    }
-
-    pub(in crate::bigpicture) fn request_settings_mixer(
-        &mut self, ctx: &egui::Context, input: Option<(Instant, &audio_mixer::SettingsAudioNode)>,
-    ) {
-        let now = Instant::now();
-        let mut wake = None;
+    /// Schedule both due read-only Settings observations within ONE managed
+    /// update. Report actual queued/active reads and the current generation
+    /// from that lock, not a projection of requested values or a write receipt.
+    pub(in crate::bigpicture) fn request_settings_audio(
+        &mut self, ctx: &egui::Context, allow_output: bool, mismatch: bool,
+        input: Option<(Instant, &audio_mixer::SettingsAudioNode)>, published: &Controls,
+    ) -> Option<SettingsAudioReads> {
+        let mut result = None;
         self.update(Some(ctx), |s| {
-            wake = Some(s.queue_settings_mixer(now, input));
+            result = Some(s.queue_settings_audio(Instant::now(), allow_output, mismatch, input, published));
         });
-        // A failed/unchanged probe can legitimately publish no visual change.
-        // While this page is visible, retain the next original two-second
-        // recheck opportunity without extending the observed sample's lease.
-        if let Some(delay) = wake { ctx.request_repaint_after(delay); }
+        // Failed/unchanged probes also keep the original bounded cadence;
+        // repainting never renews an observation or enqueues a duplicate.
+        if let Some((reads, delay)) = result {
+            ctx.request_repaint_after(delay);
+            Some(reads)
+        } else { None }
     }
 
     pub fn refresh_now(&mut self, ctx: Option<&egui::Context>) {
