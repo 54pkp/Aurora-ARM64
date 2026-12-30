@@ -33,6 +33,10 @@ impl ShelfProjection {
         self.stamp != old.stamp || self.cards != old.cards || self.offers != old.offers
             || self.controls != old.controls
     }
+
+    fn removed_focused_card(&self, old:&Self, focus:Id)->bool {
+        self.stamp==old.stamp && old.cards.contains(&focus) && !self.cards.contains(&focus)
+    }
 }
 
 #[derive(Clone)]
@@ -41,8 +45,12 @@ struct ShelfMemo {
     retired_contact: bool,
 }
 
-fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) {
-    fence_projection_at(bp,ui,Id::unique("native-shelf-input-projection"),next);
+fn fence_projection(bp: &mut BigPicture, ui: &Ui, next: ShelfProjection) -> Option<Id> {
+    let key=Id::unique("native-shelf-input-projection");
+    let removed=bp.focus.current.filter(|id| ui.ctx().data(|d|d.get_temp::<ShelfMemo>(key))
+        .is_some_and(|old|next.removed_focused_card(&old.projection,*id)));
+    fence_projection_at(bp,ui,key,next);
+    removed
 }
 
 pub(super) fn offer_fence_id(app:AppId,label:Option<&str>,discount:Option<u8>)->Id {
@@ -277,6 +285,15 @@ fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShe
     if let Some(focus)=focus {super::store_editions::reveal_browse_focus(bp,ui,focus);}
 }
 
+fn recover_removed_card(bp:&mut BigPicture,ui:&Ui,removed:Option<Id>,fallback:Id) {
+    // A retained B-return ticket is stronger while the exact card is loading.
+    if removed.is_some() && removed==bp.focus.current
+        && ui.ctx().data(|d|d.get_temp::<ShelfReturn>(return_key(ui.ctx())).is_none())
+    {
+        super::store_editions::reveal_browse_focus(bp,ui,fallback);
+    }
+}
+
 fn visible_hit(hit:&Hit,rect:Rect,ui:&Ui,f:&Frame)->bool {
     hit.activated && rect.is_positive() && ui.clip_rect().intersect(f.view).contains_rect(rect)
 }
@@ -410,12 +427,13 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,
                 shelf_card(&snap.stamp,card.item.app_id)).collect(),
                 items.iter().map(|card| offer_fence_id(card.item.app_id, card.price_label.as_deref(), card.discount)).collect(), 2),
         };
-        fence_projection(bp,ui,ShelfProjection {
+        let removed=fence_projection(bp,ui,ShelfProjection {
             stamp: Id::unique(("native-shelf-projection",&snap.stamp)),
             cards, offers, controls:(snap.previous,snap.next,snap.currency,mode),
             anchor:pos2(left,y), width, scale:s, clip:ui.clip_rect().intersect(f.view),
         });
         recover_return(bp,ui,&snap,kind,visit,domain);
+        recover_removed_card(bp,ui,removed,control_id(&snap.stamp,"any"));
     }
     let mut x=left;
     let mut action=None;
@@ -799,12 +817,47 @@ mod tests {
         ] {
             let out=ctx.run_ui(egui::RawInput{screen_rect:Some(clip),..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
-                fence_projection(&mut bp,ui,ShelfProjection{stamp,cards:vec![card],
+                let _=fence_projection(&mut bp,ui,ShelfProjection{stamp,cards:vec![card],
                     offers:vec![offer_fence_id(42,label,discount)],controls:(false,true,None,2),
                     anchor:rect.min,width:260.,scale:1.,clip});
                 let hit=bp.focus.item(ui,card,rect,clip,Place::Page);
                 assert!(hit.focused);
                 assert_eq!(hit.activated,activated);
+            });
+            out.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn filtered_shelf_card_retires_old_press_and_returns_to_filter() {
+        let ctx=egui::Context::default();
+        let mut bp=BigPicture {active:true,..Default::default()};
+        let old=Id::unique("synthetic selected special");
+        let neighbor=Id::unique("synthetic remaining special");
+        let fallback=Id::unique("synthetic any-price control");
+        let stamp=Id::unique("same shelf request");
+        let clip=Rect::from_min_size(pos2(0.,0.),vec2(600.,450.));
+        let rect=|y| Rect::from_min_size(pos2(40.,y),vec2(260.,60.));
+        bp.focus.current=Some(old);
+        for (cards,press,expected) in [
+            (vec![old,neighbor],false,old),
+            (vec![neighbor],true,fallback),
+            (vec![],false,fallback),
+        ] {
+            let out=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),..Default::default()},|ui| {
+                bp.focus.begin(ui,None,press);
+                let removed=fence_projection(&mut bp,ui,ShelfProjection {
+                    stamp,cards:cards.clone(),offers:Vec::new(),controls:(false,true,None,2),
+                    anchor:rect(80.).min,width:260.,scale:1.,clip,
+                });
+                recover_removed_card(&mut bp,ui,removed,fallback);
+                let control=bp.focus.item(ui,fallback,rect(10.),clip,Place::Page);
+                assert!(!control.activated,"old A does not activate the new focus");
+                for (i,id) in cards.iter().copied().enumerate() {
+                    let hit=bp.focus.item(ui,id,rect(80. + 66. * i as f32),clip,Place::Page);
+                    assert!(!hit.activated);
+                }
+                assert_eq!(bp.focus.current,Some(expected));
             });
             out.drop_without_applying_deltas();
         }
@@ -827,7 +880,7 @@ mod tests {
         let mut frame=|cards:&[Id],events,press,expected:Option<Id>| {
             let output=ctx.run_ui(egui::RawInput {screen_rect:Some(clip),events,..Default::default()},|ui| {
                 bp.focus.begin(ui,None,press);
-                fence_projection(&mut bp,ui,ShelfProjection {
+                let _=fence_projection(&mut bp,ui,ShelfProjection {
                     stamp,cards:cards.to_vec(),offers:Vec::new(),controls:(false,true,Some("USD"),2),
                     anchor:pos2(40.0,40.0),width:260.0,scale:1.0,clip,
                 });
