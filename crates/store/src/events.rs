@@ -373,14 +373,19 @@ impl GameEvent {
         let body = parse_bbcode(&e.announcement_body.body);
         let join_runs = |runs: &[(String, bool)]| runs.iter().map(|r| r.0.as_str()).collect::<Vec<_>>().join(" ");
         let join_linked = |runs: &[crate::html::ArticleRun]| runs.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(" ");
-        let summary = body
-            .iter()
-            .find_map(|b| match b {
+        // Prefer authored text in the reader's language, including a local
+        // subtitle ahead of a fallback-language summary. Ignore blank slots.
+        let summary_at = |i: usize| [&json.localized_summary, &json.localized_subtitle]
+            .into_iter().find_map(|values| values.get(i)?.as_deref().map(str::trim).filter(|text| !text.is_empty()));
+        let summary = summary_at(language).or_else(|| summary_at(0))
+            .or_else(|| event_image(&json.localized_summary, language))
+            .or_else(|| event_image(&json.localized_subtitle, language))
+            .map(|text| text.trim().to_owned())
+            .or_else(|| body.iter().find_map(|b| match b {
                 Block::Paragraph(runs) => Some(join_runs(runs)),
                 Block::Linked { kind: crate::html::ArticleTextKind::Paragraph, runs } => Some(join_linked(runs)),
                 _ => None,
-            })
-            .or_else(|| event_image(&json.localized_summary, language).or_else(|| event_image(&json.localized_subtitle, language)).map(|s| s.trim().to_string()))
+            }))
             .or_else(|| body.iter().find_map(|b| match b {
                 Block::Bullet(runs) => Some(join_runs(runs)),
                 Block::Heading(h) => Some(h.clone()),
@@ -690,6 +695,22 @@ mod tests {
     fn rejects_non_http_bbcode_images_and_bad_youtube_ids() {
         let b = parse_bbcode(r#"[img]file://attacker/share/pwn.png[/img][img src="file:///etc/passwd"][/img][img]https://ok.example/a.png[/img][previewyoutube="bad&list=evil"][/previewyoutube]"#);
         assert_eq!(b, vec![Block::Image("https://ok.example/a.png".into())]);
+    }
+
+    #[test]
+    fn w53_authored_summary_then_subtitle_then_body() {
+        for (summary, subtitle, expected) in [
+            (" summary ", "subtitle", "summary"), ("  ", " subtitle ", "subtitle"),
+            ("", "", "first paragraph"),
+        ] {
+            let metadata = serde_json::json!({
+                "localized_summary": [null, null, summary],
+                "localized_subtitle": [null, null, subtitle],
+            });
+            let response = serde_json::json!({"events":[{"gid":"42","event_name":"News",
+                "jsondata":metadata.to_string(),"announcement_body":{"body":"[p]first paragraph[/p]"}}]});
+            assert_eq!(parse_events(&response, event_locale("french").0).unwrap()[0].summary, expected);
+        }
     }
 
     #[test]
