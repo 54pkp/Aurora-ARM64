@@ -4431,12 +4431,13 @@ fn effective_steam_osk_scale(ctx: &egui::Context, screen: Rect, s: f32, state: &
     let live_high_contrast = ctx.data(|d| {
         d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
     });
-    let scale_pct = ctx
-        .data(|d| {
-            d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
-                .map(|prefs| prefs.sanitized().scale_pct)
-        })
-        .unwrap_or(state.prefs.scale_pct);
+    let scale_pct = if state.preview_only {
+        // A preview is isolated: never size its local preset from another owner.
+        state.prefs.scale_pct
+    } else {
+        ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))
+            .map(|prefs| prefs.sanitized().scale_pct)).unwrap_or(state.prefs.scale_pct)
+    };
     let preferred=if preset == OskThemePreset::SteamDeckDefault && !live_high_contrast && scale_pct == 100 {
         steam_osk_single_css_scale(screen, s, ctx.pixels_per_point())
     } else {
@@ -5342,20 +5343,36 @@ pub(super) fn paint_theme_preview(
     local.key_hover_haptics = false;
     local.trigger_clicks = false;
     state.apply_preferences(local);
-    let s = fit_steam_osk_height(screen, scale, &state);
+    // Choose the real overlay scale against its viewport, not the smaller
+    // preview aperture; the native geometry applies the OSK preference once.
+    let overlay_s = effective_steam_osk_scale(ui.ctx(), ui.ctx().content_rect(), scale, &state);
+    let s = fit_steam_osk_height(screen, overlay_s, &state);
     let g = SteamOskGeometry::measure(s, &state);
-    let panel = g.panel(screen, false);
-    if !screen.contains_rect(panel) { return None; }
-    let mut picked = None;
-    let mut scratch = OskPassScratch::default();
-    let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(screen));
-    child.set_clip_rect(screen.intersect(ui.clip_rect()));
-    let actions = draw_panel(&mut state, &mut child, t, s, screen, panel, false,
-        g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
-        OskInput::default(), None, [false; 2], false, false, false, None, None,
-        &mut picked, &mut scratch);
-    debug_assert!(actions.is_empty() && picked.is_none());
-    Some(panel)
+    // Five interactive rows have a minimum height. When the full native grid
+    // cannot fit even at minimum scale, shrink its PAINT only, including Done.
+    // No live key geometry or hit target is changed or made interactive.
+    let factor = (screen.height() / g.total).min(1.0);
+    if !factor.is_finite() || factor <= 0.0 { return None; }
+    let (source, tr) = if factor < 1.0 {
+        (Rect::from_min_size(egui::Pos2::ZERO, vec2(screen.width()/factor, g.total)),
+            egui::emath::TSTransform::new(screen.min.to_vec2(), factor))
+    } else { (screen, egui::emath::TSTransform::IDENTITY) };
+    if !source.is_finite() || !source.is_positive() { return None; }
+    let panel = g.panel(source, false);
+    let clip = tr.inverse().mul_rect(screen.intersect(ui.clip_rect())).intersect(source);
+    let mut render = |ui: &mut Ui| {
+        let mut picked = None;
+        let mut scratch = OskPassScratch::default();
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("settings-keyboard-theme-preview").max_rect(source));
+        child.set_clip_rect(clip);
+        let actions = draw_panel(&mut state, &mut child, t, s, source, panel, false,
+            g.key, g.utility, g.row_gap, g.top, Some(g), 0.0, t!("Done"),
+            OskInput::default(), None, [false; 2], false, false, false, None, None,
+            &mut picked, &mut scratch);
+        debug_assert!(actions.is_empty() && picked.is_none());
+    };
+    if factor < 1.0 { ui.with_visual_transform(tr, render); } else { render(ui); }
+    Some(tr.mul_rect(panel).intersect(screen))
 }
 
 #[allow(clippy::too_many_arguments)]

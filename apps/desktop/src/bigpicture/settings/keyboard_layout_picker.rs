@@ -212,7 +212,7 @@ fn draw_draft(draft: &mut LayoutDraft, ui: &Ui, screen: Rect, scale: f32,
     #[cfg(test)]
     draft.visible_rows.clear();
     let allowed = fresh && !reflow && !retired;
-    if safe_back(draft, frame, fresh && !retired && !contact && !input.raw_move) { return true; }
+    if safe_back(draft, frame, allowed && !contact && !input.raw_move) { return true; }
     let mut drag_delta=0.0;
     let mut scrolling=false;
     if allowed {
@@ -498,7 +498,11 @@ mod tests {
             assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty,ElGr]);
             assert!(!pass(&mut draft,scale,&[],vec![]));
             assert!(!pass(&mut draft,scale,&[(Press::B,true)],vec![]));
-            assert!(pass(&mut draft,scale,&[(Press::B,false)],vec![]));
+            // A redraw at new scale still has the previous row geometry at
+            // capture time: do not apply the edited draft or restore too early.
+            assert!(!pass(&mut draft,scale+0.1,&[(Press::B,false)],vec![]));
+            assert_eq!(draft.values.next.enabled_languages,[EnUsQwerty,ElGr]);
+            assert!(pass(&mut draft,scale+0.1,&[(Press::B,false)],vec![]));
             return_to_root(&mut bp,draft.root_scroll);
             assert_eq!(bp.focus.current,Some(opener()));
             let scroll=bp.scroller("rows");
