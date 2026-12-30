@@ -2,7 +2,7 @@
 //! on a distinct fresh gesture. No words, messages or optimistic settings.
 use super::*;
 use client::chat_policy::{ChatFilterSetting, ChatPolicyFailure, ChatPolicyField, ChatPolicyScope,
-    ChatPolicyStatus, ChatPolicyVisit, ChatPolicyEdit, ChatPolicyReview};
+    ChatPolicyStatus, ChatPolicyVisit, ChatPolicyEdit, ChatPolicyReview, ChatPolicyValues};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(in crate::bigpicture::settings) const MANAGE: &str = "chat-filter-manage";
@@ -111,13 +111,60 @@ struct Review {
     visit: ChatPolicyVisit,
     parent_scroll: (f32,f32),
     draft: Option<Draft>,
-    unconfirmed: bool,
+    attempt: Option<Attempt>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Draft { review: ChatPolicyReview, edit: ChatPolicyEdit }
-impl Draft {
-    fn key(self)->&'static str {
-        match self.edit {ChatPolicyEdit::Mode(_)=>MODE,ChatPolicyEdit::ExcludeFriends(_)=>FRIENDS}
+fn edit_key(edit: ChatPolicyEdit) -> &'static str {
+    match edit {
+        ChatPolicyEdit::Mode(_) => MODE,
+        ChatPolicyEdit::ExcludeFriends(_) => FRIENDS,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttemptPhase {
+    Saving,
+    RefreshRequired,
+    Refreshing,
+}
+
+// Keep the user's intended edit, not the receipt used to submit it. A
+// rejected/ambiguous result can never authorize replay against that receipt.
+#[derive(Clone, Copy)]
+struct Attempt {
+    edit: ChatPolicyEdit,
+    phase: AttemptPhase,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum AttemptOutcome {
+    Unchanged,
+    RefreshRequired,
+    Restage,
+    AlreadyApplied,
+    Discard,
+}
+
+impl Attempt {
+    fn outcome(self, status: ChatPolicyStatus, fresh: Option<ChatPolicyValues>) -> AttemptOutcome {
+        use AttemptOutcome::*;
+        if status == ChatPolicyStatus::SessionChanged {
+            return Discard;
+        }
+        if status == ChatPolicyStatus::Pending || self.phase == AttemptPhase::RefreshRequired {
+            return Unchanged;
+        }
+        let Some(values) = fresh else {
+            return RefreshRequired;
+        };
+        if self.edit.desired(values).is_none() {
+            return AlreadyApplied;
+        }
+        match self.phase {
+            AttemptPhase::Refreshing => Restage,
+            _ => RefreshRequired,
+        }
     }
 }
 
@@ -236,9 +283,12 @@ fn submit(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,observed:ChatPolicy
     let Some(review)=bp.settings.chat_filter.current.as_mut()else{return;};
     let wake=ctx.clone();
     // The return is only queue admission. Never infer policy/success from it.
-    review.draft=None;review.unconfirmed=false;
-    let _queued=explicit_read(review,&f.app.state,observed,|visit|
+    let queued=explicit_read(review,&f.app.state,observed,|visit|
         f.app.client.try_read_chat_policy(&f.app.state,visit,move||wake.request_repaint()));
+    if queued && let Some(attempt)=review.attempt.as_mut(){
+        attempt.phase=AttemptPhase::Refreshing;
+        refocus_body(bp,BACK);
+    }
     ctx.request_repaint();
 }
 
@@ -248,7 +298,7 @@ fn open(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn){
     let Some(scope)=ChatPolicyScope::new(turn.origin.owner,turn.origin.login,sequence)else{return;};
     let Some(visit)=ChatPolicyVisit::new(scope)else{return;};
     let scroll=bp.scroller("rows");let parent_scroll=(scroll.pos,scroll.target);
-    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll,draft:None,unconfirmed:false});
+    bp.settings.chat_filter.current=Some(Review{origin:turn.origin,visit,parent_scroll,draft:None,attempt:None});
     let id=visit_id(turn.origin.viewport);
     ctx.data_mut(|d|d.insert_temp(id,sequence));
     set_body_focus(bp,row_id(BACK),(0.0,0.0));
@@ -263,7 +313,7 @@ pub(in crate::bigpicture::settings) fn back(bp:&mut BigPicture)->bool{
     if let Some(draft)=bp.settings.chat_filter.current.as_mut().and_then(|r|r.draft.take()){
         let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
         bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
-        set_body_focus(bp,row_id(draft.key()),scroll);
+        set_body_focus(bp,row_id(edit_key(draft.edit)),scroll);
         return true;
     }
     let Some(mut review)=bp.settings.chat_filter.current.take()else{return false;};
@@ -414,12 +464,10 @@ fn stage(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context,turn:Turn,
     } else if !consume(ctx,turn) {return;}
     let Some(r)=bp.settings.chat_filter.current.as_mut() else{return;};
     if r.visit.review(&f.app.state)!=Some(review)||edit.desired(review.values()).is_none() {return;}
-    if r.draft.is_some(){return;}
-    r.unconfirmed=false;r.draft=Some(Draft{review,edit});
-    let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
-    bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
+    if r.draft.is_some()||r.attempt.is_some(){return;}
+    r.draft=Some(Draft{review,edit});
     // Confirmation begins on a new visit-generation and neutral frame.
-    set_body_focus(bp,row_id(CONFIRM),scroll);
+    refocus_body(bp,CONFIRM);
     ctx.request_repaint();
 }
 
@@ -434,10 +482,14 @@ fn confirm(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context,turn:Turn,draft:Dr
     let queued=r.visit.review(&f.app.state)==Some(draft.review)
         && f.app.client.try_edit_chat_policy(&f.app.state,&mut r.visit,draft.review,draft.edit,
             move||wake.request_repaint());
-    r.unconfirmed=!queued;
-    let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
-    bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
-    set_body_focus(bp,row_id(READ),scroll);
+    r.attempt=Some(Attempt {
+        edit: draft.edit,
+        phase: if queued {AttemptPhase::Saving} else {AttemptPhase::RefreshRequired},
+    });
+    let current=status(&mut r.visit,r.origin,&f.app.state);
+    // Pending has only Back; don't focus a Retry row that isn't rendered.
+    let next=retry_focus(r.origin,current);
+    refocus_body(bp,next);
     ctx.request_repaint();
 }
 
@@ -459,16 +511,27 @@ fn edit_rows(rows:&mut Vec<Row>,turn:Turn,review:ChatPolicyReview){
         act(move|bp,f,ctx|stage(bp,f,ctx,turn,review,ChatPolicyEdit::ExcludeFriends(!friends),false)));
 }
 
-fn draft_label(draft:Draft)->String{
-    let before=draft.review.values();
-    // Current value already occupies its own readout row; don't concatenate
-    // two potentially long translations into a single truncated review line.
-    match (draft.edit,before.text_filter_setting,before.ignore_friends) {
-        (ChatPolicyEdit::Mode(next),ChatPolicyField::Value(_),_) => mode_label(next),
-        (ChatPolicyEdit::ExcludeFriends(next),_,ChatPolicyField::Value(_)) =>
-            if next{t!("Yes").into()}else{t!("No").into()},
-        _=>t!("Not confirmed").into(),
-    }
+fn desired_row(edit: ChatPolicyEdit, title: &str) -> Row {
+    // The intended value is deliberately separate from authoritative readback.
+    let (field, value) = match edit {
+        ChatPolicyEdit::Mode(next) => (t!("Text filter setting"), mode_label(next)),
+        ChatPolicyEdit::ExcludeFriends(next) => (
+            t!("Exclude friends from filtering"),
+            if next { t!("Yes").into() } else { t!("No").into() },
+        ),
+    };
+    Row::Info { label: format!("{title} · {field}"), value }
+}
+
+fn retry_focus(origin: Origin, observed: ChatPolicyStatus) -> &'static str {
+    if can_read(origin,observed,observed) { READ } else { BACK }
+}
+
+fn refocus_body(bp: &mut BigPicture, row: &str) {
+    let scroll = bp.scroller("rows");
+    let scroll = (scroll.pos, scroll.target);
+    bp.settings.chat_filter.generation = bp.settings.chat_filter.generation.saturating_add(1);
+    set_body_focus(bp, row_id(row), scroll);
 }
 
 /// Return Some only while the actual policy subpage owns this section.
@@ -482,20 +545,40 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     let readback=if let ChatPolicyStatus::Reported(values)=observed{
         review.visit.review(&f.app.state).filter(|r|r.values()==values)
     }else{None};
-    // Any expiry/hint/session change/re-read retires the old unconfirmed draft.
-    let expired=review.draft.is_some_and(|d|Some(d.review)!=readback);
-    if expired{review.draft=None;review.unconfirmed=true;}
-    let draft=review.draft;
-    let failed=review.unconfirmed;
-    let repaint_after=review.visit.repaint_after();
-    if expired{
-        // Confirmation no longer exists. Retire that press and prefer a
-        // visible Retry/Back instead of acting on the row beneath it.
-        bp.settings.chat_filter.generation=bp.settings.chat_filter.generation.saturating_add(1);
-        let scroll=bp.scroller("rows");let scroll=(scroll.pos,scroll.target);
-        let next=if can_read(origin,observed,observed){READ}else{BACK};
-        set_body_focus(bp,row_id(next),scroll);
+    let mut focus = None;
+    if let Some(draft) = review.draft.filter(|d| Some(d.review) != readback) {
+        // Expiry/hint retires the proof, not the user's same-visit intent.
+        review.draft = None;
+        review.attempt = Some(Attempt { edit: draft.edit, phase: AttemptPhase::RefreshRequired });
+        focus = Some(retry_focus(origin,observed));
     }
+    if let Some(attempt) = review.attempt {
+        match attempt.outcome(observed,readback.map(ChatPolicyReview::values)) {
+            AttemptOutcome::Unchanged => {}
+            AttemptOutcome::RefreshRequired => {
+                review.attempt = Some(Attempt { phase: AttemptPhase::RefreshRequired, ..attempt });
+                focus = Some(retry_focus(origin,observed));
+            }
+            AttemptOutcome::Restage => {
+                // Only an explicit refresh with complete current readback
+                // may re-offer the local edit. It still needs a new Confirm.
+                review.draft = readback.map(|review| Draft { review, edit: attempt.edit });
+                review.attempt = None;
+                focus = Some(CONFIRM);
+            }
+            AttemptOutcome::AlreadyApplied => {
+                review.attempt = None;
+                focus = Some(edit_key(attempt.edit));
+            }
+            AttemptOutcome::Discard => {
+                review.attempt = None;
+                focus = Some(BACK);
+            }
+        }
+    }
+    let (draft,attempt) = (review.draft,review.attempt);
+    let repaint_after=review.visit.repaint_after();
+    if let Some(row)=focus { refocus_body(bp,row); }
     let turn=arm(bp,ctx,origin);
     if let Some(after)=repaint_after{
         ctx.request_repaint_after(after.max(std::time::Duration::from_millis(10)));
@@ -503,23 +586,17 @@ pub(in crate::bigpicture::settings) fn rows(bp:&mut BigPicture,f:&mut Frame,ctx:
     let mut rows=readout_rows(observed);
     if let Some(draft)=draft{
         rows[0]=Row::Info{label:title(),value:t!("Current readback").into()};
-        let field=match draft.edit {
-            ChatPolicyEdit::Mode(_)=>t!("Text filter setting"),
-            ChatPolicyEdit::ExcludeFriends(_)=>t!("Exclude friends from filtering"),
-        };
-        // Native Info rows use their measured wrapped height; each value
-        // stays independently legible at both normal and large scale.
-        rows.push(Row::Info{label:format!("{} · {field}",t!("Review changes")),value:draft_label(draft)});
+        rows.push(desired_row(draft.edit,t!("Review changes")));
         rows.push(action_row(CONFIRM,icons::CHECK,t!("Confirm change"),act(move|bp,f,ctx|
             confirm(bp,f,ctx,turn,draft))));
         rows.push(action_row(CANCEL,icons::X,t!("Cancel"),act(move|bp,f,ctx|{
             if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
         })));
-    }else if !failed{
-        if let Some(readback)=readback{edit_rows(&mut rows,turn,readback);}
-    }
-    if failed || matches!(observed,ChatPolicyStatus::Failed(ChatPolicyFailure::Changed|ChatPolicyFailure::Unconfirmed)){
-        rows.push(Row::Info{label:t!("Not confirmed").into(),value:t!("Refresh").into()});
+    }else if let Some(attempt)=attempt{
+        let label=if attempt.phase==AttemptPhase::Saving {t!("Saving…")} else {t!("Not confirmed")};
+        rows.push(desired_row(attempt.edit,label));
+    }else if let Some(readback)=readback{
+        edit_rows(&mut rows,turn,readback);
     }
     rows.push(action_row(BACK,icons::CARET_LEFT,t!("Back"),act(move|bp,f,ctx|{
         if current_turn(bp,f,ctx,turn)&&consume(ctx,turn){back(bp);ctx.request_repaint();}
@@ -557,7 +634,7 @@ mod tests {
         s.account="synthetic".into();s
     }
     fn review(o:Origin,id:u64)->Review{
-        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,unconfirmed:false}
+        Review{origin:o,visit:ChatPolicyVisit::new(ChatPolicyScope::new(o.owner,o.login,id).unwrap()).unwrap(),parent_scroll:(23.0,24.0),draft:None,attempt:None}
     }
     #[test]
     fn w52_chat_filter_explicit_gate_one_gesture_and_current_visit(){
@@ -719,6 +796,37 @@ mod tests {
         assert!(ui.retire());assert!(ui.current.is_none());assert_eq!(ui.generation,1);
         assert_ne!(next_visit(),next_visit());
     }
+    #[test]
+    fn w52_chat_filter_rejected_intent_needs_fresh_explicit_refresh() {
+        let o=origin();
+        let edit=ChatPolicyEdit::ExcludeFriends(true);
+        let old=ChatPolicyValues {
+            text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Enabled),
+            ignore_friends: ChatPolicyField::Value(false),
+        };
+        let saving=Attempt { edit, phase: AttemptPhase::Saving };
+        let rejected=ChatPolicyStatus::Failed(ChatPolicyFailure::ServerRejected);
+        assert_eq!(saving.outcome(ChatPolicyStatus::Pending,None),AttemptOutcome::Unchanged);
+        assert_eq!(retry_focus(o,ChatPolicyStatus::Pending),BACK);
+        assert_eq!(saving.outcome(rejected,None),AttemptOutcome::RefreshRequired);
+        assert_eq!(retry_focus(o,rejected),READ);
+        let needs_read=Attempt { phase: AttemptPhase::RefreshRequired, ..saving };
+        assert_eq!(needs_read.outcome(ChatPolicyStatus::Reported(old),Some(old)),AttemptOutcome::Unchanged);
+        let refreshing=Attempt { phase: AttemptPhase::Refreshing, ..saving };
+        let fresh=ChatPolicyValues {
+            text_filter_setting: ChatPolicyField::Value(ChatFilterSetting::Disabled),
+            ..old
+        };
+        assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(fresh),Some(fresh)),AttemptOutcome::Restage);
+        let desired=edit.desired(fresh).unwrap();
+        assert_eq!(desired.text_filter_setting,fresh.text_filter_setting);
+        assert_eq!(saving.outcome(ChatPolicyStatus::Reported(desired),Some(desired)),AttemptOutcome::AlreadyApplied);
+        assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(desired),Some(desired)),AttemptOutcome::AlreadyApplied);
+        assert_eq!(refreshing.outcome(ChatPolicyStatus::Reported(fresh),None),AttemptOutcome::RefreshRequired);
+        assert_eq!(refreshing.outcome(ChatPolicyStatus::SessionChanged,None),AttemptOutcome::Discard);
+        assert_eq!(retry_focus(o,ChatPolicyStatus::SessionChanged),BACK);
+    }
+
     #[test]
     fn w52_chat_filter_native_modes_and_exact_dropdown_origin_are_not_confirmation(){
         let ctx=egui::Context::default();
