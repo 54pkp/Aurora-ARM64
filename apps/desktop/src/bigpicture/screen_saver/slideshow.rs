@@ -84,7 +84,27 @@ impl Slideshow {
             changed_at: now, switch_at: now, probe_started: None, probe_due: now,
             round_at: None, attempted: 0, exhausted: false }
     }
-    pub fn sources_match(&self, sources: &[Candidate]) -> bool { self.sources == sources }
+    pub(super) fn retire_art(&mut self, now: Instant) {
+        // Revoke any retained pixels and drop the old bounded probe cursor.
+        // The shared cache itself is not part of this visit's authority.
+        *self = Self::new(Vec::new(), now);
+    }
+
+    pub(super) fn reconcile_sources(&mut self, next: Vec<Candidate>, now: Instant) {
+        if self.sources == next { return; }
+        if self.current.as_ref().is_some_and(|art| !next.contains(&art.candidate)) {
+            self.current = None;
+            self.outgoing = None;
+            self.switch_at = now;
+        }
+        if self.outgoing.as_ref().is_some_and(|art| !next.contains(&art.candidate)) {
+            self.outgoing = None;
+        }
+        self.sources = next;
+        self.cursor = 0;
+        self.reset_round(now);
+    }
+
     pub fn has_art(&self) -> bool { self.current.is_some() }
     pub fn exhausted_without_art(&self) -> bool { self.exhausted && !self.has_art() }
 
@@ -325,6 +345,33 @@ fn cover_uv(view: Vec2, source: Vec2) -> Option<Rect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w52_saver_art_reconciliation_drops_disallowed_presented_and_pending_candidates() {
+        let now = Instant::now();
+        let a = Candidate { app: 1, uri: "fixture:a".into() };
+        let b = Candidate { app: 2, uri: "fixture:b".into() };
+        let c = Candidate { app: 3, uri: "fixture:c".into() };
+        let mut slides = Slideshow::new(vec![a.clone(), b.clone(), c.clone()], now);
+        let art = |candidate, id| Art { candidate,
+            texture: SizedTexture { id: egui::TextureId::Managed(id), size: Vec2::splat(2.0) } };
+        slides.current = Some(art(a.clone(), 1));
+        slides.outgoing = Some(art(b.clone(), 2));
+        slides.cursor = 2;
+        slides.probe_started = Some(now);
+
+        slides.reconcile_sources(vec![a.clone()], now);
+        assert!(slides.outgoing.is_none());
+        assert!(slides.probe_started.is_none());
+        assert_eq!(slides.sources[slides.cursor], a);
+        assert!(slides.has_art(), "the still-eligible art is not dropped");
+        slides.reconcile_sources(vec![b], now);
+        assert!(!slides.has_art(), "the retired current frame cannot crossfade out");
+        assert!(slides.outgoing.is_none());
+        slides.retire_art(now);
+        assert!(slides.sources.is_empty());
+        assert!(slides.probe_started.is_none());
+    }
+
     #[test]
     fn w52_saver_recent_history_filters_before_limit_and_has_no_arbitrary_fallback() {
         let account = [(1,Some(99)),(2,Some(98)),(3,Some(97)),(4,Some(96)),
