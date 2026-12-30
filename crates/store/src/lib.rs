@@ -167,6 +167,67 @@ pub struct Screenshot {
     pub full: String,
 }
 
+/// Maximum number of curators or curator recommendations fetched per page.
+pub const MAX_CURATORS_COUNT: u32 = 24;
+const CURATORS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// Public read-only Steam Curator summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CuratorSummary {
+    pub clan_id: u64,
+    pub name: String,
+    pub tagline: String,
+    pub avatar: Option<String>,
+    pub followers: u64,
+}
+
+/// Recommendation stance reported by a Steam Curator.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CuratorRecommendationKind {
+    #[default]
+    Recommended,
+    NotRecommended,
+    Informational,
+}
+
+/// A single read-only game recommendation from a Steam Curator.
+#[derive(Debug, Clone)]
+pub struct CuratorRecommendation {
+    pub app_id: AppId,
+    pub item: Item,
+    pub blurb: String,
+    pub kind: CuratorRecommendationKind,
+    pub content_descriptors: Vec<u32>,
+}
+
+/// Bounded page of public Steam Curators.
+#[derive(Debug, Clone, Default)]
+pub struct CuratorsPage {
+    pub curators: Vec<CuratorSummary>,
+    pub total_count: Option<u64>,
+}
+
+/// Bounded page of recommendations for one Steam Curator.
+#[derive(Debug, Clone, Default)]
+pub struct CuratorRecommendationsPage {
+    pub clan_id: u64,
+    pub recommendations: Vec<CuratorRecommendation>,
+    pub total_count: Option<u64>,
+}
+
+/// Filter curator recommendations against excluded Steam content descriptor IDs.
+pub fn filter_curator_recommendations(
+    recs: Vec<CuratorRecommendation>,
+    excluded_descriptors: &[u32],
+) -> Vec<CuratorRecommendation> {
+    if excluded_descriptors.is_empty() {
+        return recs;
+    }
+    recs.into_iter()
+        .filter(|rec| !rec.content_descriptors.iter().any(|d| excluded_descriptors.contains(d)))
+        .collect()
+}
+
 // Choose once, before any store clients are created. A preview has no
 // transport, including when clients are cloned or switch locale.
 static HTTP: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
@@ -528,6 +589,146 @@ impl StoreClient {
             Err(_) => RawDeckResults::default(),
         }
     }
+
+    fn curators_request(&self, start: u32, count: u32) -> Result<reqwest::RequestBuilder> {
+        let clamped = count.min(MAX_CURATORS_COUNT);
+        Ok(self
+            .http()?
+            .get("https://store.steampowered.com/curators/ajaxgetcurators/render/")
+            .query(&[
+                ("start", start.to_string()),
+                ("count", clamped.to_string()),
+                ("cc", self.country.clone()),
+                ("l", self.language.clone()),
+            ]))
+    }
+
+    /// Public read-only Steam Curators directory (no follow/unfollow or account writes).
+    pub async fn curators(&self, start: u32, count: u32) -> Result<CuratorsPage> {
+        if count == 0 {
+            return Ok(CuratorsPage::default());
+        }
+        let req = self.curators_request(start, count)?;
+        self.cached_json_checked(req, CURATORS_CACHE_TTL, "curators-directory", parse_curators_response)
+            .await
+    }
+
+    fn curator_recommendations_request(&self, clan_id: u64, start: u32, count: u32) -> Result<reqwest::RequestBuilder> {
+        let clamped = count.min(MAX_CURATORS_COUNT);
+        Ok(self
+            .http()?
+            .get(format!("https://store.steampowered.com/curator/{clan_id}/ajaxgetfilteredrecommendations/render/"))
+            .query(&[
+                ("start", start.to_string()),
+                ("count", clamped.to_string()),
+                ("sort", "recent".to_string()),
+                ("filter", "all".to_string()),
+                ("cc", self.country.clone()),
+                ("l", self.language.clone()),
+            ]))
+    }
+
+    /// Public read-only recommendations for one Steam Curator, hydrated with
+    /// localized store cards and filtered against `excluded_descriptors`.
+    pub async fn curator_recommendations(
+        &self,
+        clan_id: u64,
+        start: u32,
+        count: u32,
+        excluded_descriptors: &[u32],
+    ) -> Result<CuratorRecommendationsPage> {
+        if clan_id == 0 || count == 0 {
+            return Ok(CuratorRecommendationsPage { clan_id, ..Default::default() });
+        }
+        let req = self.curator_recommendations_request(clan_id, start, count)?;
+        let raw = self
+            .cached_json_checked(req, CURATORS_CACHE_TTL, "curator-recommendations", |value| {
+                parse_curator_recommendations_response(clan_id, value)
+            })
+            .await?;
+        if raw.entries.is_empty() {
+            return Ok(CuratorRecommendationsPage {
+                clan_id,
+                recommendations: Vec::new(),
+                total_count: raw.total_count,
+            });
+        }
+        let app_ids: Vec<AppId> = raw.entries.iter().map(|entry| entry.app_id).collect();
+        let cards: HashMap<AppId, query::QueryItem> = self
+            .items(&app_ids)
+            .await?
+            .into_iter()
+            .map(|item| (item.app_id, item))
+            .collect();
+        let browse_map: HashMap<AppId, Vec<u32>> = if excluded_descriptors.is_empty() {
+            self.browse(&app_ids)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|info| (info.app_id, info.content_descriptors))
+                .collect()
+        } else {
+            self.browse(&app_ids)
+                .await?
+                .into_iter()
+                .map(|info| (info.app_id, info.content_descriptors))
+                .collect()
+        };
+
+        let mut hydrated = Vec::with_capacity(raw.entries.len());
+        let mut filtered_any = false;
+        for entry in raw.entries {
+            let descriptors = if let Some(desc) = browse_map.get(&entry.app_id) {
+                desc.clone()
+            } else if !entry.content_descriptors.is_empty() {
+                entry.content_descriptors
+            } else if !excluded_descriptors.is_empty() {
+                // Fail closed when mature content filters are active and descriptor evidence is missing.
+                filtered_any = true;
+                continue;
+            } else {
+                Vec::new()
+            };
+            let item = if let Some(card) = cards.get(&entry.app_id) {
+                Item {
+                    app_id: card.app_id,
+                    name: card.name.clone(),
+                    header: card.header.clone(),
+                    large: card.capsule.clone(),
+                    price: card.price.clone(),
+                    windows: card.platforms.0,
+                }
+            } else {
+                Item {
+                    app_id: entry.app_id,
+                    name: if entry.fallback_name.is_empty() {
+                        format!("App {}", entry.app_id)
+                    } else {
+                        entry.fallback_name
+                    },
+                    header: model::art::header(entry.app_id),
+                    large: None,
+                    price: Price::default(),
+                    windows: false,
+                }
+            };
+            hydrated.push(CuratorRecommendation {
+                app_id: entry.app_id,
+                item,
+                blurb: entry.blurb,
+                kind: entry.kind,
+                content_descriptors: descriptors,
+            });
+        }
+        let before = hydrated.len();
+        let recommendations = filter_curator_recommendations(hydrated, excluded_descriptors);
+        filtered_any |= recommendations.len() != before;
+        Ok(CuratorRecommendationsPage {
+            clan_id,
+            recommendations,
+            total_count: if filtered_any { None } else { raw.total_count },
+        })
+    }
 }
 
 fn parse_controller_support(raw: Option<&str>, categories: &[RawDesc]) -> ControllerSupport {
@@ -700,6 +901,275 @@ fn parse_creator_page(resp: &serde_json::Value, ids: &mut Vec<AppId>) -> (usize,
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
     });
     (ids.len().saturating_sub(before), total)
+}
+
+#[derive(Debug, Clone)]
+struct RawCuratorRecEntry {
+    app_id: AppId,
+    fallback_name: String,
+    blurb: String,
+    kind: CuratorRecommendationKind,
+    content_descriptors: Vec<u32>,
+}
+
+#[derive(Debug, Default)]
+struct RawCuratorRecsPage {
+    entries: Vec<RawCuratorRecEntry>,
+    total_count: Option<u64>,
+}
+
+fn curator_contract_error(reason: &'static str) -> Error {
+    Error::Json(<serde_json::Error as serde::de::Error>::custom(reason))
+}
+
+fn json_opt_u64(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().replace(',', "").parse::<u64>().ok()))
+}
+
+fn json_success_explicitly_false(value: &serde_json::Value) -> bool {
+    match value.get("success") {
+        Some(serde_json::Value::Bool(false)) => true,
+        Some(serde_json::Value::Number(n)) => n.as_u64() == Some(0),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            trimmed == "0" || trimmed.eq_ignore_ascii_case("false")
+        }
+        _ => false,
+    }
+}
+
+fn parse_curator_rec_kind(raw: &str) -> CuratorRecommendationKind {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower == "1" || lower.contains("not_recommended") || lower.contains("not recommended") {
+        CuratorRecommendationKind::NotRecommended
+    } else if lower == "2" || lower.contains("informational") {
+        CuratorRecommendationKind::Informational
+    } else {
+        CuratorRecommendationKind::Recommended
+    }
+}
+
+fn extract_html_attr<'a>(fragment: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{attr}=\"");
+    let rest = fragment.split_once(&needle)?.1;
+    rest.split_once('"').map(|(val, _)| val)
+}
+
+fn extract_html_class_text(fragment: &str, class_needle: &str) -> String {
+    let Some((_, after_class)) = fragment.split_once(class_needle) else {
+        return String::new();
+    };
+    let Some((_, after_gt)) = after_class.split_once('>') else {
+        return String::new();
+    };
+    let inner = after_gt.split_once("</").map(|(head, _)| head).unwrap_or(after_gt);
+    html::text(inner).trim().to_string()
+}
+
+fn parse_curators_response(value: &serde_json::Value) -> Result<CuratorsPage> {
+    if !value.is_object() || json_success_explicitly_false(value) {
+        return Err(curator_contract_error("invalid curators response"));
+    }
+    let total_count = value
+        .get("total_count")
+        .or_else(|| value.get("response").and_then(|r| r.get("total_count")))
+        .and_then(json_opt_u64);
+
+    let mut curators = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(list) = value
+        .get("curators")
+        .or_else(|| value.get("response").and_then(|r| r.get("curators")))
+        .and_then(|v| v.as_array())
+    {
+        for row in list {
+            let Some(clan_id) = row
+                .get("clan_id")
+                .or_else(|| row.get("clanid"))
+                .and_then(json_opt_u64)
+                .filter(|&id| id != 0)
+            else {
+                continue;
+            };
+            if !seen.insert(clan_id) {
+                continue;
+            }
+            let raw_name = row.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let name = html::text(raw_name).trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let tagline = row
+                .get("tagline")
+                .or_else(|| row.get("desc"))
+                .and_then(|v| v.as_str())
+                .map(|s| html::text(s).trim().to_string())
+                .unwrap_or_default();
+            let avatar = row
+                .get("avatar")
+                .or_else(|| row.get("avatar_url"))
+                .and_then(|v| v.as_str())
+                .and_then(html::valid_http_url);
+            let followers = row
+                .get("followers")
+                .or_else(|| row.get("total_followers"))
+                .and_then(json_opt_u64)
+                .unwrap_or(0);
+            curators.push(CuratorSummary { clan_id, name, tagline, avatar, followers });
+        }
+        return Ok(CuratorsPage { curators, total_count });
+    }
+
+    let html_src = value.get("results_html").and_then(|v| v.as_str()).unwrap_or_default();
+    if !html_src.is_empty() {
+        for block in html_src.split("data-clanid=\"").skip(1) {
+            let Some((raw_id, rest)) = block.split_once('"') else {
+                continue;
+            };
+            let Ok(clan_id) = raw_id.trim().parse::<u64>() else {
+                continue;
+            };
+            if clan_id == 0 || !seen.insert(clan_id) {
+                continue;
+            }
+            let name = {
+                let by_class = extract_html_class_text(rest, "curator_name");
+                if !by_class.is_empty() {
+                    by_class
+                } else {
+                    extract_html_class_text(rest, "name")
+                }
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let tagline = {
+                let by_tagline = extract_html_class_text(rest, "tagline");
+                if !by_tagline.is_empty() {
+                    by_tagline
+                } else {
+                    extract_html_class_text(rest, "desc")
+                }
+            };
+            let avatar = extract_html_attr(rest, "src").and_then(html::valid_http_url);
+            let followers = extract_html_class_text(rest, "num_followers")
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse::<u64>()
+                .unwrap_or(0);
+            curators.push(CuratorSummary { clan_id, name, tagline, avatar, followers });
+        }
+    }
+    Ok(CuratorsPage { curators, total_count })
+}
+
+fn parse_curator_recommendations_response(clan_id: u64, value: &serde_json::Value) -> Result<RawCuratorRecsPage> {
+    if clan_id == 0 || !value.is_object() || json_success_explicitly_false(value) {
+        return Err(curator_contract_error("invalid curator recommendations response"));
+    }
+    let total_count = value
+        .get("total_count")
+        .or_else(|| value.get("response").and_then(|r| r.get("total_count")))
+        .and_then(json_opt_u64);
+
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(list) = value
+        .get("recommendations")
+        .or_else(|| value.get("response").and_then(|r| r.get("recommendations")))
+        .and_then(|v| v.as_array())
+    {
+        for row in list {
+            let Some(app_id) = row
+                .get("appid")
+                .or_else(|| row.get("app_id"))
+                .and_then(json_opt_u64)
+                .and_then(|n| AppId::try_from(n).ok())
+                .filter(|&id| id != 0)
+            else {
+                continue;
+            };
+            if !seen.insert(app_id) {
+                continue;
+            }
+            let fallback_name = row
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| html::text(s).trim().to_string())
+                .unwrap_or_default();
+            let blurb = row
+                .get("blurb")
+                .or_else(|| row.get("recommendation_blurb"))
+                .and_then(|v| v.as_str())
+                .map(|s| html::text(s).trim().to_string())
+                .unwrap_or_default();
+            let kind = row
+                .get("recommendation_state")
+                .or_else(|| row.get("kind"))
+                .map(|v| match v {
+                    serde_json::Value::Number(n) => parse_curator_rec_kind(&n.to_string()),
+                    serde_json::Value::String(s) => parse_curator_rec_kind(s),
+                    _ => CuratorRecommendationKind::Recommended,
+                })
+                .unwrap_or_default();
+            let content_descriptors = row
+                .get("content_descriptors")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(json_opt_u64)
+                        .filter_map(|n| u32::try_from(n).ok())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            entries.push(RawCuratorRecEntry {
+                app_id,
+                fallback_name,
+                blurb,
+                kind,
+                content_descriptors,
+            });
+        }
+        return Ok(RawCuratorRecsPage { entries, total_count });
+    }
+
+    let html_src = value.get("results_html").and_then(|v| v.as_str()).unwrap_or_default();
+    if !html_src.is_empty() {
+        for block in html_src.split("data-ds-appid=\"").skip(1) {
+            let Some((raw_id, rest)) = block.split_once('"') else {
+                continue;
+            };
+            let first = raw_id.split(',').next().unwrap_or_default().trim();
+            let Ok(app_id) = first.parse::<AppId>() else {
+                continue;
+            };
+            if app_id == 0 || !seen.insert(app_id) {
+                continue;
+            }
+            let blurb = extract_html_class_text(rest, "recommendation_desc");
+            let kind = if rest.contains("color_not_recommended") {
+                CuratorRecommendationKind::NotRecommended
+            } else if rest.contains("color_informational") {
+                CuratorRecommendationKind::Informational
+            } else {
+                CuratorRecommendationKind::Recommended
+            };
+            let fallback_name = extract_html_class_text(rest, "title");
+            entries.push(RawCuratorRecEntry {
+                app_id,
+                fallback_name,
+                blurb,
+                kind,
+                content_descriptors: Vec::new(),
+            });
+        }
+    }
+    Ok(RawCuratorRecsPage { entries, total_count })
 }
 
 fn dedup(items: &mut Vec<Item>) {
@@ -1617,5 +2087,163 @@ mod tests {
         assert_eq!(offline.profile_country(0).await.unwrap(), None);
         assert_eq!(offline.base_price(0, "us").await.unwrap(), None);
         assert_eq!(offline.base_price(440, "   ").await.unwrap(), None);
+        assert!(offline.curators(0, 0).await.unwrap().curators.is_empty());
+        assert!(matches!(offline.curators(0, 10).await, Err(super::Error::OfflinePreview)));
+        assert!(offline.curator_recommendations(0, 0, 10, &[]).await.unwrap().recommendations.is_empty());
+        assert!(offline.curator_recommendations(12345, 0, 0, &[3, 4]).await.unwrap().recommendations.is_empty());
+        assert!(matches!(
+            offline.curator_recommendations(12345, 0, 10, &[3, 4]).await,
+            Err(super::Error::OfflinePreview)
+        ));
+    }
+
+    #[test]
+    fn curators_requests_bind_locale_country_and_clamp_bounds() {
+        let mut dir_urls = std::collections::HashSet::new();
+        let mut rec_urls = std::collections::HashSet::new();
+        for language in super::TEST_STEAM_LANGUAGES {
+            let api = super::test_locale_client(language);
+            let dir_req = api.curators_request(10, 999).unwrap().build().unwrap();
+            assert_eq!(dir_req.method(), &reqwest::Method::GET);
+            assert_eq!(dir_req.url().host_str(), Some("store.steampowered.com"));
+            assert_eq!(dir_req.url().path(), "/curators/ajaxgetcurators/render/");
+            let dq = super::test_request_query(&dir_req);
+            assert_eq!(dq["start"], "10");
+            assert_eq!(dq["count"], super::MAX_CURATORS_COUNT.to_string());
+            assert_eq!(dq["cc"], "cn");
+            assert_eq!(dq["l"], language);
+            assert!(dir_urls.insert(dir_req.url().to_string()));
+
+            let rec_req = api.curator_recommendations_request(4771848, 0, 500).unwrap().build().unwrap();
+            assert_eq!(rec_req.method(), &reqwest::Method::GET);
+            assert_eq!(rec_req.url().host_str(), Some("store.steampowered.com"));
+            assert_eq!(rec_req.url().path(), "/curator/4771848/ajaxgetfilteredrecommendations/render/");
+            let rq = super::test_request_query(&rec_req);
+            assert_eq!(rq["start"], "0");
+            assert_eq!(rq["count"], super::MAX_CURATORS_COUNT.to_string());
+            assert_eq!(rq["sort"], "recent");
+            assert_eq!(rq["filter"], "all");
+            assert_eq!(rq["cc"], "cn");
+            assert_eq!(rq["l"], language);
+            assert!(rec_urls.insert(rec_req.url().to_string()));
+        }
+        assert_eq!(dir_urls.len(), 5);
+        assert_eq!(rec_urls.len(), 5);
+    }
+
+    #[test]
+    fn curators_directory_decodes_json_and_html_and_rejects_invalid_urls_or_failure() {
+        assert!(super::parse_curators_response(&serde_json::json!({"success": 0})).is_err());
+        assert!(super::parse_curators_response(&serde_json::json!({"success": false})).is_err());
+        assert!(super::parse_curators_response(&serde_json::json!("not-an-object")).is_err());
+
+        let json_payload = serde_json::json!({
+            "success": 1,
+            "total_count": "42",
+            "curators": [
+                {"clan_id": 0, "name": "Invalid Zero"},
+                {"clan_id": "101", "name": "<b>Indie Gems</b>", "tagline": "Curated <i>indies</i>", "avatar": "https://cdn.example/a.jpg", "followers": "12,345"},
+                {"clan_id": 101, "name": "Duplicate Clan"},
+                {"clan_id": 202, "name": "Unsafe Avatar", "tagline": "", "avatar": "javascript:alert(1)", "followers": 7},
+                {"clan_id": 303, "name": "   "}
+            ]
+        });
+        let page = super::parse_curators_response(&json_payload).unwrap();
+        assert_eq!(page.total_count, Some(42));
+        assert_eq!(page.curators.len(), 2);
+        assert_eq!(page.curators[0].clan_id, 101);
+        assert_eq!(page.curators[0].name, "Indie Gems");
+        assert_eq!(page.curators[0].tagline, "Curated indies");
+        assert_eq!(page.curators[0].avatar.as_deref(), Some("https://cdn.example/a.jpg"));
+        assert_eq!(page.curators[0].followers, 12345);
+        assert_eq!(page.curators[1].clan_id, 202);
+        assert_eq!(page.curators[1].avatar, None);
+
+        let html_payload = serde_json::json!({
+            "success": 1,
+            "total_count": 2,
+            "results_html": concat!(
+                r#"<div data-clanid="555"><img src="https://cdn.example/c.png"><span class="curator_name">Linux Picks</span><div class="tagline">Works great on Deck</div><span class="num_followers">9,876 followers</span></div>"#,
+                r#"<div data-clanid="555"><span class="curator_name">Dup</span></div>"#,
+                r#"<div data-clanid="0"><span class="curator_name">Zero</span></div>"#,
+                r#"<div data-clanid="999"#
+            )
+        });
+        let html_page = super::parse_curators_response(&html_payload).unwrap();
+        assert_eq!(html_page.total_count, Some(2));
+        assert_eq!(html_page.curators.len(), 1);
+        assert_eq!(html_page.curators[0].clan_id, 555);
+        assert_eq!(html_page.curators[0].name, "Linux Picks");
+        assert_eq!(html_page.curators[0].tagline, "Works great on Deck");
+        assert_eq!(html_page.curators[0].avatar.as_deref(), Some("https://cdn.example/c.png"));
+        assert_eq!(html_page.curators[0].followers, 9876);
+    }
+
+    #[test]
+    fn curator_recommendations_decode_and_filter_content_descriptors() {
+        assert!(super::parse_curator_recommendations_response(0, &serde_json::json!({"success": 1})).is_err());
+        assert!(super::parse_curator_recommendations_response(101, &serde_json::json!({"success": 0})).is_err());
+
+        let json_payload = serde_json::json!({
+            "success": 1,
+            "total_count": 3,
+            "recommendations": [
+                {"appid": 0, "blurb": "skip zero"},
+                {"appid": "620", "name": "Portal 2", "blurb": "Must play co-op", "recommendation_state": 0, "content_descriptors": []},
+                {"appid": 620, "name": "Portal 2 Dup", "blurb": "dup"},
+                {"appid": 730, "name": "Mature Game", "blurb": "Action", "recommendation_state": "informational", "content_descriptors": [3, 5]},
+                {"appid": 440, "name": "TF2", "blurb": "Classic", "recommendation_state": 1, "content_descriptors": [2]}
+            ]
+        });
+        let parsed = super::parse_curator_recommendations_response(101, &json_payload).unwrap();
+        assert_eq!(parsed.total_count, Some(3));
+        assert_eq!(parsed.entries.len(), 3);
+        assert_eq!(parsed.entries[0].app_id, 620);
+        assert_eq!(parsed.entries[0].kind, super::CuratorRecommendationKind::Recommended);
+        assert_eq!(parsed.entries[1].app_id, 730);
+        assert_eq!(parsed.entries[1].kind, super::CuratorRecommendationKind::Informational);
+        assert_eq!(parsed.entries[2].app_id, 440);
+        assert_eq!(parsed.entries[2].kind, super::CuratorRecommendationKind::NotRecommended);
+
+        let html_payload = serde_json::json!({
+            "success": 1,
+            "total_count": "2",
+            "results_html": concat!(
+                r#"<div data-ds-appid="620,621"><span class="title">Portal 2</span><div class="recommendation_desc">Great puzzles</div></div>"#,
+                r#"<div data-ds-appid="440"><span class="color_not_recommended">Not Recommended</span><div class="recommendation_desc">Too many hats</div></div>"#
+            )
+        });
+        let html_parsed = super::parse_curator_recommendations_response(101, &html_payload).unwrap();
+        assert_eq!(html_parsed.entries.len(), 2);
+        assert_eq!(html_parsed.entries[0].app_id, 620);
+        assert_eq!(html_parsed.entries[0].blurb, "Great puzzles");
+        assert_eq!(html_parsed.entries[1].app_id, 440);
+        assert_eq!(html_parsed.entries[1].kind, super::CuratorRecommendationKind::NotRecommended);
+
+        let recs: Vec<super::CuratorRecommendation> = parsed
+            .entries
+            .into_iter()
+            .map(|e| super::CuratorRecommendation {
+                app_id: e.app_id,
+                item: super::Item {
+                    app_id: e.app_id,
+                    name: e.fallback_name,
+                    header: model::art::header(e.app_id),
+                    large: None,
+                    price: super::Price::default(),
+                    windows: true,
+                },
+                blurb: e.blurb,
+                kind: e.kind,
+                content_descriptors: e.content_descriptors,
+            })
+            .collect();
+
+        // Empty exclusions keep everything.
+        assert_eq!(super::filter_curator_recommendations(recs.clone(), &[]).len(), 3);
+        // Excluding descriptor 3 removes app 730 while keeping 620 and 440.
+        let filtered = super::filter_curator_recommendations(recs, &[3, 4]);
+        let ids: Vec<model::AppId> = filtered.iter().map(|r| r.app_id).collect();
+        assert_eq!(ids, vec![620, 440]);
     }
 }
