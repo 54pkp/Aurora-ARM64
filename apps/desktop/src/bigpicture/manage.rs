@@ -2330,7 +2330,7 @@ fn draw_aurora_properties(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: 
     }) {
         let target = if snap.language.is_empty() { proven_language.as_deref() } else { Some(snap.language.as_str()) };
         let status = if snap.language.is_empty() {
-            target.map(super::game_language::label).unwrap_or_else(|| t!("Keep game language")).to_owned()
+            target.map_or_else(|| t!("Keep game language").to_owned(), |key| super::game_language::label(key).into_owned())
         } else {
             let selected = client::game_language::canonical_token(&snap.language);
             let verdict = if selected.is_some() && selected == proven_language { t!("Installed") }

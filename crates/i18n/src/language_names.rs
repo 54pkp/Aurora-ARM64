@@ -64,10 +64,10 @@ fn known_language(key: &str) -> Option<(&'static str, [&'static str; 5])> {
         "bosnian" => ("bosnian", fallback!("Bosnian","波斯尼亚语")),
         "breton" => ("breton", fallback!("Breton","布列塔尼语")),
         "burmese" => ("burmese", fallback!("Burmese","缅甸语")),
-        "catalan" => ("catalan", fallback!("Catalan","加泰罗尼亚语")),
+        "catalan" => ("catalan", names!("Catalan","Catalan","Catalán","Каталанский","加泰罗尼亚语")),
         "croatian" => ("croatian", fallback!("Croatian","克罗地亚语")),
         "esperanto" => ("esperanto", fallback!("Esperanto","世界语")),
-        "estonian" => ("estonian", fallback!("Estonian","爱沙尼亚语")),
+        "estonian" => ("estonian", names!("Estonian","Estonien","Estonio","Эстонский","爱沙尼亚语")),
         "filipino" => ("filipino", fallback!("Filipino","菲律宾语")),
         "galician" => ("galician", fallback!("Galician","加利西亚语")),
         "georgian" => ("georgian", fallback!("Georgian","格鲁吉亚语")),
@@ -77,7 +77,7 @@ fn known_language(key: &str) -> Option<(&'static str, [&'static str; 5])> {
         "hindi" => ("hindi", names!("Hindi","Hindi","Hindi","Хинди","印地语")),
         "icelandic" => ("icelandic", fallback!("Icelandic","冰岛语")),
         "igbo" => ("igbo", fallback!("Igbo","伊博语")),
-        "irish" => ("irish", fallback!("Irish","爱尔兰语")),
+        "irish" => ("irish", names!("Irish","Irlandais","Irlandés","Ирландский","爱尔兰语")),
         "javanese" => ("javanese", fallback!("Javanese","爪哇语")),
         "kannada" => ("kannada", fallback!("Kannada","卡纳达语")),
         "kazakh" => ("kazakh", fallback!("Kazakh","哈萨克语")),
@@ -90,7 +90,7 @@ fn known_language(key: &str) -> Option<(&'static str, [&'static str; 5])> {
         "lithuanian" => ("lithuanian", fallback!("Lithuanian","立陶宛语")),
         "luxembourgish" => ("luxembourgish", fallback!("Luxembourgish","卢森堡语")),
         "macedonian" => ("macedonian", fallback!("Macedonian","马其顿语")),
-        "malay" => ("malay", fallback!("Malay","马来语")),
+        "malay" => ("malay", names!("Malay","Malais","Malayo","Малайский","马来语")),
         "malayalam" => ("malayalam", fallback!("Malayalam","马拉雅拉姆语")),
         "maltese" => ("maltese", fallback!("Maltese","马耳他语")),
         "maori" => ("maori", fallback!("Māori","毛利语")),
@@ -99,18 +99,18 @@ fn known_language(key: &str) -> Option<(&'static str, [&'static str; 5])> {
         "nepali" => ("nepali", fallback!("Nepali","尼泊尔语")),
         "odia" | "oriya" => ("odia", fallback!("Odia","奥里亚语")),
         "pashto" => ("pashto", fallback!("Pashto","普什图语")),
-        "persian" | "farsi" => ("persian", fallback!("Persian","波斯语")),
+        "persian" | "farsi" => ("persian", names!("Persian","Persan","Persa","Персидский","波斯语")),
         "punjabi" => ("punjabi", fallback!("Punjabi","旁遮普语")),
         "romansh" => ("romansh", fallback!("Romansh","罗曼什语")),
         "samoan" => ("samoan", fallback!("Samoan","萨摩亚语")),
         "sanskrit" => ("sanskrit", fallback!("Sanskrit","梵语")),
         "scots" => ("scots", fallback!("Scots","低地苏格兰语")),
         "scottishgaelic" | "scottish gaelic" => ("scottishgaelic", fallback!("Scottish Gaelic","苏格兰盖尔语")),
-        "serbian" => ("serbian", fallback!("Serbian","塞尔维亚语")),
+        "serbian" => ("serbian", names!("Serbian","Serbe","Serbio","Сербский","塞尔维亚语")),
         "shona" => ("shona", fallback!("Shona","绍纳语")),
         "sindhi" => ("sindhi", fallback!("Sindhi","信德语")),
         "sinhala" | "sinhalese" => ("sinhala", fallback!("Sinhala","僧伽罗语")),
-        "slovak" => ("slovak", fallback!("Slovak","斯洛伐克语")),
+        "slovak" => ("slovak", names!("Slovak","Slovaque","Eslovaco","Словацкий","斯洛伐克语")),
         "slovenian" => ("slovenian", fallback!("Slovenian","斯洛文尼亚语")),
         "somali" => ("somali", fallback!("Somali","索马里语")),
         "swahili" => ("swahili", fallback!("Swahili","斯瓦希里语")),
@@ -222,6 +222,17 @@ mod tests {
         assert_eq!(library_language_name(Lang::Spanish,"german"),"Alemán");
         assert_eq!(library_language_name(Lang::Russian,"german"),"Немецкий");
         assert_eq!(library_language_name(Lang::French,"maori"),"Māori");
+    }
+
+    #[test]
+    fn m29d_shared_names_preserve_existing_game_labels() {
+        for (key, former_label) in [
+            ("malay", "Malay"), ("catalan", "Catalan"), ("irish", "Irish"), ("persian", "Persian"),
+        ] {
+            for lang in Lang::ALL {
+                assert_eq!(library_language_name(lang, key), crate::tr_for_language(lang, former_label));
+            }
+        }
     }
 
     #[test]

@@ -1235,7 +1235,7 @@ fn property_language_label(saved: &str) -> String {
         return t!("Keep game language").into();
     }
     let canonical = client::game_language::canonical_token(saved);
-    game_language::label(canonical.as_deref().unwrap_or(saved)).to_owned()
+    game_language::label(canonical.as_deref().unwrap_or(saved)).into_owned()
 }
 
 // Keep the visible label distinct from token identity. A translated collision
@@ -1347,15 +1347,15 @@ fn property_language_writable_choice<'a>(codes: &'a [String], options: &[(game_l
 fn w50_property_language_compact_caption_does_not_invent_a_policy_or_effective_language() {
     let select = PropertyLanguageAccess::Select;
     let installed = Some("schinese");
-    assert_eq!(property_language_compact_caption(select, "", installed, None, None, None), game_language::label("schinese"));
+    assert_eq!(property_language_compact_caption(select, "", installed, None, None, None), game_language::label("schinese").as_ref());
     let detailed = property_language_readout(select, "", installed, None, None, None);
-    assert!(detailed.contains(t!("Keep game language")) && detailed.contains(game_language::label("schinese")));
+    assert!(detailed.contains(t!("Keep game language")) && detailed.contains(game_language::label("schinese").as_ref()));
     assert_eq!(property_language_compact_caption(select, "", None, None, Some(&[]), None),
         format!("{} / {}", t!("Keep game language"), t!("Not confirmed")));
     assert!(property_language_compact_caption(select, "english", installed, None, None, Some(true)).contains(t!("Pending")));
     assert!(property_language_compact_caption(select, "french", installed, None, None, Some(false)).contains(t!("Unavailable")));
     assert_eq!(property_language_compact_caption(PropertyLanguageAccess::ReadOnly, "", installed, None, None, None),
-        game_language::label("schinese"));
+        game_language::label("schinese").as_ref());
 }
 
 #[cfg(test)]
@@ -1370,9 +1370,9 @@ fn w11_property_language_separates_follow_pending_and_install_receipt() {
     assert!(property_language_readout(access, "french", Some("english"), None, None, Some(false)).contains(t!("Unavailable")));
     assert!(!property_language_readout(access, "french", Some("english"), None, None, Some(false)).contains(t!("Installed")));
     let follow = property_language_readout(access, "", Some("english"), None, None, None);
-    assert!(follow.contains(t!("Keep game language")) && follow.contains(game_language::label("english")));
+    assert!(follow.contains(t!("Keep game language")) && follow.contains(game_language::label("english").as_ref()));
     assert_eq!(property_language_readout(PropertyLanguageAccess::ReadOnly, "schinese", Some("english"), None, None, None),
-        game_language::label("english"));
+        game_language::label("english").as_ref());
 }
 
 #[test]
@@ -1387,14 +1387,14 @@ fn w52_property_language_busy_readout_keeps_only_the_current_saved_choice() {
         let access = live_property_language_access(Select, scoped, false, Some(hold));
         assert_eq!(access, Deferred(hold));
         let pending = property_language_readout(access, saved, mounted, None, None, Some(true));
-        assert!(pending.contains(game_language::label(saved)) && pending.contains(t!("Pending")));
+        assert!(pending.contains(game_language::label(saved).as_ref()) && pending.contains(t!("Pending")));
         assert!(!pending.contains(t!("Installed")));
     }
     for (owner, live, epoch) in [(None, 11, 21), (Some(11), 12, 21), (Some(11), 11, 0)] {
         let scoped = property_preference_epoch(owner, live, epoch).is_some();
         let access = live_property_language_access(Select, scoped, false, Some(Playing));
         assert_eq!(access, ReadOnly);
-        assert_eq!(property_language_readout(access, saved, mounted, None, None, Some(true)), game_language::label("english"));
+        assert_eq!(property_language_readout(access, saved, mounted, None, None, Some(true)), game_language::label("english").as_ref());
     }
 
     let resumed = live_property_language_access(Select, true, true, None);
@@ -1419,7 +1419,7 @@ fn m26n_language_observation_and_same_label_never_become_write_choices() {
         ["Keep", "Same language (portuguese)", "Same language (brazilian)"]);
     let catalog = client::game_language::choices(&app);
     let observed = property_language_observation_label(Some("french"), None, Some(&catalog)).unwrap();
-    assert!(observed.contains(game_language::label("french")));
+    assert!(observed.contains(game_language::label("french").as_ref()));
     assert!(observed.contains(t!("Observed")) && observed.contains(t!("Read only")));
     assert!(!observed.contains(t!("Installed")));
     assert_eq!(property_language_readout(ReadOnly, "", None, Some("french"), Some(&catalog), None), observed);
@@ -19055,7 +19055,8 @@ mod tests {
         ] {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 focus.begin(ui, None, true);
-                let value = game_language::label("schinese");
+                let name = game_language::label("schinese");
+                let value = name.as_ref();
                 let height = property_language_entry_height(ui.painter(), 275.0, size, value, Some(reason));
                 assert!(height > property_language_height(ui.painter(), 275.0, size, value));
                 let row = Rect::from_min_size(pos2(20.0, 40.0), vec2(275.0, height));
