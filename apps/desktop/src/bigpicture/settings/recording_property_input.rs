@@ -238,14 +238,14 @@ pub(in crate::bigpicture) fn recording_property_hotkey_info(
     viewer: Option<u64>,
     mode: RecordingMode,
 ) -> Option<(String, String)> {
-    super::in_game::recording_property_hotkey_info(app, viewer, mode)
+    super::SettingsPageLayout::recording_property_hotkey_info(app, viewer, mode)
 }
 
 pub(in crate::bigpicture) fn recording_property_recent_shortcut(
     app: &SteamApp,
     viewer: Option<u64>,
 ) -> Option<String> {
-    super::in_game::recording_property_recent_shortcut(app, viewer)
+    super::SettingsPageLayout::recording_property_recent_shortcut(app, viewer)
 }
 /// Internal no-action projection only. A busy pane never displays Off/Idle
 /// or any of these absent values as a recording observation.
