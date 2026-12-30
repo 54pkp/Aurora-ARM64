@@ -93,40 +93,59 @@ impl Preview {
 }
 fn preview_key()->Id { Id::new("owned-startup-movie-preview") }
 
-// Pad A/B arrive as edges from the native input bridge. Some keyboard
-// backends keep emitting confirm/back repeats after the ROOT cover closes.
-// Suppress just those already-held repeats, for this settings visit only.
-const PREVIEW_RETURN_KEYS: [egui::Key; 3] = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
+// Pad A/B arrive as native edges. Some keyboard backends continue sending
+// held confirm/back repeats after the cover closes. Retire those repeats,
+// not a fresh press; the caller binds the fence to the original safe scope.
+const COVER_RETURN_KEYS: [egui::Key; 3] = [egui::Key::Enter, egui::Key::Space, egui::Key::Escape];
 
-struct PreviewReturn {
-    scope: Scope,
-    visit: u64,
+struct CoverReturnKeys {
     held: [bool; 3],
 }
 
-impl PreviewReturn {
-    fn capture(ctx: &Context, scope: Scope, visit: u64) -> Option<Self> {
-        let held = ctx.input(|input| PREVIEW_RETURN_KEYS.map(|key| input.key_down(key)));
-        held.into_iter().any(|down| down).then_some(Self { scope, visit, held })
+impl CoverReturnKeys {
+    fn capture(ctx: &Context) -> Option<Self> {
+        let held = ctx.input(|input| COVER_RETURN_KEYS.map(|key| input.key_down(key)));
+        held.into_iter().any(|down| down).then_some(Self { held })
     }
 
-    fn filter(&mut self, ctx: &Context, scope: Option<Scope>, visit: Option<u64>) -> bool {
-        if scope != Some(self.scope) || visit != Some(self.visit) { return false; }
+    fn filter(&mut self, ctx: &Context, retire_raw_repeats: bool) -> bool {
         ctx.input_mut(|input| {
-            input.events.retain(|event| {
-                let egui::Event::Key { key, pressed, repeat, .. } = event else { return true; };
-                let Some(slot) = PREVIEW_RETURN_KEYS.iter().position(|wanted| wanted == key) else { return true; };
-                if !*pressed || !*repeat {
-                    self.held[slot] = false;
-                    return true;
-                }
-                !self.held[slot]
-            });
-            for (held, key) in self.held.iter_mut().zip(PREVIEW_RETURN_KEYS) {
+            // Keep a same-batch release/repress, other keys, and fresh edges.
+            if retire_raw_repeats {
+                let mut raw_held = self.held;
+                input.raw.events.retain(|event| Self::retain(&mut raw_held, event));
+            }
+            input.events.retain(|event| Self::retain(&mut self.held, event));
+            for (held, key) in self.held.iter_mut().zip(COVER_RETURN_KEYS) {
                 *held &= input.key_down(key);
             }
         });
         self.held.into_iter().any(|down| down)
+    }
+
+    fn retain(held: &mut [bool; 3], event: &egui::Event) -> bool {
+        let egui::Event::Key { key, pressed, repeat, .. } = event else { return true; };
+        let Some(slot) = COVER_RETURN_KEYS.iter().position(|wanted| wanted == key) else { return true; };
+        if !*pressed || !*repeat {
+            held[slot] = false;
+        }
+        !held[slot]
+    }
+}
+
+struct PreviewReturn {
+    scope: Scope,
+    visit: u64,
+    keys: CoverReturnKeys,
+}
+
+impl PreviewReturn {
+    fn capture(ctx: &Context, scope: Scope, visit: u64) -> Option<Self> {
+        CoverReturnKeys::capture(ctx).map(|keys| Self { scope, visit, keys })
+    }
+
+    fn filter(&mut self, ctx: &Context, scope: Option<Scope>, visit: Option<u64>) -> bool {
+        scope == Some(self.scope) && visit == Some(self.visit) && self.keys.filter(ctx, false)
     }
 }
 
@@ -221,8 +240,9 @@ impl Attempt {
     fn retire_decoder(&mut self) {
         if let Some(mut player) = self.player.take() {
             // The old worker may still be waking up. Close its audio gate
-            // before dropping its independently owned decoder and texture.
-            if self.cause.preview() { player.silence_preview(); }
+            // before dropping its independently owned decoder and texture,
+            // for an interrupted launch/wake as well as for a preview.
+            player.silence();
         }
     }
 
@@ -269,6 +289,8 @@ pub(super) struct Runtime {
     gate:EntryGate,
     active:Option<Attempt>,
     preview_return: Option<PreviewReturn>,
+    runtime_return: Option<(Scope, CoverReturnKeys)>,
+    handed_off_home: Option<Scope>,
     suppress_legacy:bool,
 }
 impl Runtime {
@@ -280,12 +302,20 @@ impl Runtime {
     pub(super) fn confirmed_wake(&mut self) {
         self.active=None; // an older decoder must never resume automatically
         self.preview_return=None;
+        self.runtime_return=None;
+        self.handed_off_home=None;
         self.gate.confirmed_wake();
     }
 
     pub(super) fn retire(&mut self,ctx:&Context) {
+        self.handed_off_home = None;
+        self.retire_cover(ctx);
+    }
+
+    fn retire_cover(&mut self,ctx:&Context) {
         if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
         self.preview_return=None;
+        self.runtime_return=None;
         self.gate.retire();
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
     }
@@ -296,14 +326,18 @@ impl Runtime {
     pub(super) fn hide(&mut self,ctx:&Context) {
         if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
         self.preview_return=None;
+        self.runtime_return=None;
+        self.handed_off_home=None;
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
     }
 
     pub(super) fn check_login(&mut self,ctx:&Context,owner:u64,epoch:u64) {
         let next=Scope{owner,epoch};
+        if self.handed_off_home != Some(next) { self.handed_off_home=None; }
         if self.gate.last_safe.is_some_and(|old|old!=next)
             || self.gate.wake.is_some_and(|old|old!=next)
             || self.active.as_ref().is_some_and(|a|a.scope!=next)
+            || self.runtime_return.as_ref().is_some_and(|(scope, _)| *scope != next)
         {self.retire(ctx);}
     }
 
@@ -314,11 +348,53 @@ impl Runtime {
 
     pub(super) fn legacy_intro(&self)->bool { !self.suppress_legacy }
 
+    /// Only a current runtime cover may hand one real Guide edge back to the
+    /// launcher. The preview card, pointer hints and keyboard repeats stay
+    /// cover-owned. Reuse the original source bit; don't synthesize raw keys.
+    pub(super) fn guide_handoff(&self, presses: &[(Press, bool)], native: bool, fresh_home: bool) -> Option<bool> {
+        self.active.as_ref().filter(|a| !a.cause.preview() && !a.retiring)?;
+        presses.iter().find_map(|&(key, keyboard)| {
+            (key == Press::Guide && if keyboard { fresh_home } else { native }).then_some(keyboard)
+        })
+    }
+
+    /// The normal Guide drawer can open on the handoff, so its held Home
+    /// repeats must not become a second toggle even though the movie is gone.
+    pub(super) fn route_handed_off_home(&mut self, app: &SteamApp, ctx: &Context, safe: bool, fresh: bool) {
+        self.filter_handed_off_home(ctx, Scope::live(app).filter(|_| safe), fresh);
+    }
+
+    fn filter_handed_off_home(&mut self, ctx: &Context, scope: Option<Scope>, fresh: bool) {
+        if fresh {
+            self.handed_off_home = scope.filter(|_| ctx.input(|input| input.key_down(egui::Key::Home)));
+            return;
+        }
+        let Some(old) = self.handed_off_home.take() else { return; };
+        if scope != Some(old) { return; }
+        let held = ctx.input_mut(|input| {
+            fn keep(held: &mut bool, event: &egui::Event) -> bool {
+                match event {
+                    egui::Event::Key { key: egui::Key::Home, pressed: true, repeat: true, .. } => !*held,
+                    egui::Event::Key { key: egui::Key::Home, .. } => { *held = false; true }
+                    _ => true,
+                }
+            }
+            let mut held = true;
+            input.events.retain(|e| keep(&mut held, e));
+            let mut raw_held = true;
+            input.raw.events.retain(|e| keep(&mut raw_held, e));
+            held && input.key_down(egui::Key::Home)
+        });
+        self.handed_off_home = held.then_some(old);
+    }
+
     /// Own the entire frame only after checking the actual launcher surface.
     /// This never starts a player while a PIN, exit or game is in foreground.
     pub(super) fn prepare(&mut self,app:&SteamApp,ctx:&Context,safe:bool,preview_visit:Option<u64>)->bool {
         let scope=Scope::live(app);
-        self.filter_preview_return(ctx, scope.filter(|_| safe), preview_visit);
+        let safe_scope = scope.filter(|_| safe);
+        self.filter_preview_return(ctx, safe_scope, preview_visit);
+        self.filter_runtime_return(ctx, safe_scope);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
                 |choice| app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)));
@@ -326,7 +402,9 @@ impl Runtime {
         let launch=self.gate.consume_launch(app.state.phase==client::state::Phase::LoggedIn);
         let last=self.gate.last_safe;
         if !safe || scope.is_none() {
-            self.retire(ctx);
+            // An ordinary Guide drawer covers the movie but remains in the
+            // same session. The ROOT host will recheck the Home release fence.
+            if scope.is_some() { self.retire_cover(ctx); } else { self.retire(ctx); }
             if launch && scope.is_some_and(|s| {
                 let p=Prefs::from_app(app);
                 p.owner==s.owner && (p.shuffle || p.id!=0)
@@ -375,6 +453,14 @@ impl Runtime {
     fn filter_preview_return(&mut self, ctx: &Context, scope: Option<Scope>, visit: Option<u64>) {
         if self.preview_return.as_mut().is_some_and(|guard| !guard.filter(ctx, scope, visit)) {
             self.preview_return = None;
+        }
+    }
+
+    fn filter_runtime_return(&mut self, ctx: &Context, scope: Option<Scope>) {
+        if self.runtime_return.as_mut().is_some_and(|(owner, keys)|
+            scope != Some(*owner) || !keys.filter(ctx, true))
+        {
+            self.runtime_return = None;
         }
     }
 
@@ -432,6 +518,12 @@ impl Runtime {
         Some(self.finish(fallback))
     }
 
+    fn finish_late_runtime_poll(&mut self, now: Instant) -> Option<FrameResult> {
+        let attempt = self.active.as_ref()?;
+        (!attempt.cause.preview() && attempt.remaining(now.saturating_duration_since(attempt.at)).is_zero())
+            .then(|| self.finish(true))
+    }
+
     fn finish(&mut self,fallback:bool)->FrameResult {
         let Some(attempt)=self.active.take() else {return FrameResult::Pass;};
         if attempt.cause.preview() {
@@ -453,11 +545,14 @@ impl Runtime {
 
     pub(super) fn frame(&mut self,app:&SteamApp,ui:&mut Ui,screen:Rect,cancel:bool,muted:bool,scale:f32)->FrameResult {
         let preview_origin = self.preview_origin();
+        let runtime_origin = self.active.as_ref().filter(|a| !a.cause.preview()).map(|a| a.scope);
         let result = self.frame_inner(app, ui, screen, cancel, muted, scale);
-        if let Some((scope, visit)) = preview_origin
-            && matches!(result, FrameResult::Completed | FrameResult::PreviewFailed)
-        {
-            self.preview_return = PreviewReturn::capture(ui.ctx(), scope, visit);
+        if matches!(result, FrameResult::Completed | FrameResult::PreviewFailed | FrameResult::RestartIntro) {
+            if let Some((scope, visit)) = preview_origin {
+                self.preview_return = PreviewReturn::capture(ui.ctx(), scope, visit);
+            } else if let Some(scope) = runtime_origin {
+                self.runtime_return = CoverReturnKeys::capture(ui.ctx()).map(|keys| (scope, keys));
+            }
         }
         result
     }
@@ -476,14 +571,14 @@ impl Runtime {
         }
         // All skip inputs win over an expiring load or a late decoder result.
         // No catch-up decoder poll or cover paint on a transitioning frame.
-        let is_preview = attempt.cause.preview();
+
         let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
         if let Some(result) = self.finish_if_due(skip, Instant::now()) {
             return result;
         }
-        // A preview with no visible cover must neither advance a decoder nor
-        // leave a formerly visible attempt audible. Keep launch/wake behavior.
-        if cover.is_none() && is_preview { return self.finish(false); }
+        // No drawable cover cannot own playback or the launcher's next
+        // visible frame. It must not probe a decoder or resurrect the intro.
+        let Some(cover) = cover else { return self.finish(false); };
         let a=self.active.as_mut().unwrap();
         // The renderer may not use a stale list after logout, reconnect or a
         // changed owned-item response. Never retain or read a user movie URI
@@ -523,8 +618,13 @@ impl Runtime {
             }
         }
         let now = Instant::now();
-        let painted = cover.is_some_and(|cover|
-            cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture)));
+        // A poll can cross the first-frame watchdog. A newly decoded but
+        // unsubmitted frame must not promote that expired attempt to PLAY_LIMIT.
+        if let Some(result) = self.finish_late_runtime_poll(now) {
+            return result;
+        }
+        let a = self.active.as_mut().unwrap();
+        let painted = cover.paint(scale, a.player.as_ref().and_then(playback::Movie::texture));
         if let Some(player) = a.player.as_mut() {
             player.finish_paint(painted, muted, now);
         }
@@ -669,7 +769,7 @@ mod tests {
             &mut |rt,ctx| {
                 rt.filter_preview_return(ctx, Some(scope), Some(visit));
                 assert!(ctx.input(|i| i.key_pressed(ArrowDown)));
-                for key in PREVIEW_RETURN_KEYS { assert!(!ctx.input(|i| i.key_pressed(key))); }
+                for key in COVER_RETURN_KEYS { assert!(!ctx.input(|i| i.key_pressed(key))); }
             });
         key_events(vec![edge(Enter,true,true), edge(Enter,false,false), edge(Enter,true,false)], &mut |rt,ctx| {
             rt.filter_preview_return(ctx, Some(scope), Some(visit));
@@ -844,6 +944,113 @@ mod tests {
         assert_eq!(shown.finish_if_due(false, at + PLAY_LIMIT), Some(FrameResult::Completed));
         assert_eq!(shown.finish_if_due(false, at + PLAY_LIMIT), None);
         assert!(!shown.legacy_intro());
+    }
+
+    #[test]
+    fn w52_launch_and_wake_cannot_promote_a_late_unpainted_first_frame() {
+        let at = Instant::now();
+        let early = at + LOAD_LIMIT - Duration::from_millis(1);
+        for cause in [Cause::Launch, Cause::Wake] {
+            let mut runtime = synthetic_launch(at, false);
+            let attempt = runtime.active.as_mut().unwrap();
+            attempt.cause = cause;
+            attempt.player = Some(playback::Movie::synthetic(false));
+            assert_eq!(runtime.finish_if_due(false, early), None);
+            assert_eq!(runtime.finish_late_runtime_poll(early), None);
+            assert_eq!(runtime.finish_late_runtime_poll(at + LOAD_LIMIT), Some(FrameResult::RestartIntro));
+            assert_eq!(runtime.finish_late_runtime_poll(at + LOAD_LIMIT), None);
+
+            let mut runtime = synthetic_launch(at, true);
+            runtime.active.as_mut().unwrap().cause = cause;
+            assert_eq!(runtime.finish_late_runtime_poll(at + LOAD_LIMIT), None);
+            assert_eq!(runtime.finish_late_runtime_poll(at + PLAY_LIMIT), Some(FrameResult::Completed));
+        }
+        // Settings preview is still governed by its separate, existing path.
+        let mut preview = synthetic_launch(at, false);
+        preview.active.as_mut().unwrap().cause = Cause::Preview(9);
+        assert_eq!(preview.finish_late_runtime_poll(at + LOAD_LIMIT), None);
+        assert_eq!(preview.finish_if_due(false, at + LOAD_LIMIT), Some(FrameResult::PreviewFailed));
+    }
+
+    #[test]
+    fn w52_runtime_return_filters_only_movie_held_keys_for_the_same_login() {
+        use egui::Key::{Enter, Escape, Home};
+        let ctx = Context::default();
+        let at = Instant::now();
+        let mut rt = synthetic_launch(at, false);
+        let scope = rt.active.as_ref().unwrap().scope;
+        let edge = |key, pressed, repeat| egui::Event::Key {
+            key, physical_key: Some(key), pressed, repeat, modifiers: Default::default(),
+        };
+        let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
+            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+        };
+        key_events(vec![edge(Escape,true,false), edge(Enter,true,false)], &mut |rt,ctx| {
+            assert_eq!(rt.finish_if_due(true, at), Some(FrameResult::Completed));
+            rt.runtime_return = CoverReturnKeys::capture(ctx).map(|keys| (scope, keys));
+        });
+        key_events(vec![edge(Escape,true,true), edge(Enter,true,true), edge(Home,true,false)], &mut |rt,ctx| {
+            rt.filter_runtime_return(ctx, Some(scope));
+            assert_eq!(ctx.input(|i| (i.key_pressed(Escape), i.key_pressed(Enter), i.key_pressed(Home))), (false, false, true));
+            assert!(!ctx.input(|i| i.raw.events.contains(&edge(Escape,true,true))));
+        });
+        key_events(vec![edge(Escape,true,true), edge(Escape,false,false), edge(Escape,true,false)], &mut |rt,ctx| {
+            rt.filter_runtime_return(ctx, Some(scope));
+            assert_eq!(ctx.input(|i| i.num_presses(Escape)), 1);
+        });
+        key_events(vec![edge(Enter,true,true)], &mut |rt,ctx| {
+            rt.filter_runtime_return(ctx, Some(Scope { epoch: scope.epoch + 1, ..scope }));
+            assert!(ctx.input(|i| i.key_pressed(Enter)));
+            assert!(rt.runtime_return.is_none());
+        });
+    }
+
+    #[test]
+    fn w52_movie_hands_off_only_one_current_physical_guide_or_fresh_home() {
+        let at = Instant::now();
+        let mut rt = synthetic_launch(at, false);
+        let mixed = [(Press::A,false),(Press::Guide,true),(Press::Guide,false),(Press::B,false),(Press::QuickAccess,false)];
+        assert_eq!(rt.guide_handoff(&mixed, true, true), Some(true));
+        assert_eq!(rt.guide_handoff(&mixed, true, false), Some(false));
+        assert_eq!(rt.guide_handoff(&mixed, false, false), None);
+        assert_eq!(rt.guide_handoff(&[(Press::B,false),(Press::QuickAccess,true)], true, true), None);
+        rt.active.as_mut().unwrap().cause = Cause::Preview(9);
+        assert_eq!(rt.guide_handoff(&mixed, true, true), None);
+        rt.active.as_mut().unwrap().cause = Cause::Wake;
+        assert_eq!(rt.guide_handoff(&mixed, true, true), Some(true));
+        assert_eq!(rt.finish_if_due(route_cover_presses(&mixed, |_| panic!()), at), Some(FrameResult::Completed));
+        assert_eq!(rt.guide_handoff(&mixed, true, true), None);
+    }
+
+    #[test]
+    fn w52_movie_home_handoff_repeats_do_not_toggle_the_revealed_drawer() {
+        use egui::Key::Home;
+        let ctx = Context::default();
+        let scope = Scope { owner: 12, epoch: 4 };
+        let mut rt = Runtime::default();
+        let edge = |pressed, repeat| egui::Event::Key {
+            key: Home, physical_key: Some(Home), pressed, repeat, modifiers: Default::default(),
+        };
+        let mut key_events = |events, check: &mut dyn FnMut(&mut Runtime, &Context)| {
+            ctx.run_ui(egui::RawInput { events, focused: true, ..Default::default() }, |ui| check(&mut rt, ui.ctx())).textures_delta.clear();
+        };
+        key_events(vec![edge(true,false)], &mut |rt,ctx| rt.filter_handed_off_home(ctx, Some(scope), true));
+        key_events(vec![edge(true,true)], &mut |rt,ctx| {
+            rt.filter_handed_off_home(ctx, Some(scope), false);
+            assert!(!ctx.input(|i| i.key_pressed(Home)));
+            assert!(rt.handed_off_home.is_some());
+        });
+        key_events(vec![edge(true,true), edge(false,false), edge(true,false)], &mut |rt,ctx| {
+            rt.filter_handed_off_home(ctx, Some(scope), false);
+            assert_eq!(ctx.input(|i| i.num_presses(Home)), 1);
+            assert!(rt.handed_off_home.is_none());
+            rt.filter_handed_off_home(ctx, Some(scope), true);
+        });
+        key_events(vec![edge(true,true)], &mut |rt,ctx| {
+            rt.filter_handed_off_home(ctx, Some(Scope {epoch: scope.epoch + 1, ..scope}), false);
+            assert!(ctx.input(|i| i.key_pressed(Home)));
+            assert!(rt.handed_off_home.is_none());
+        });
     }
 
     #[test]
