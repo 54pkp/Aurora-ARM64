@@ -161,9 +161,12 @@ impl ClockStamp {
         Self{mono:Instant::now(),boot}
     }
     fn fresh_since(self,old:Self)->bool{
-        self.mono.checked_duration_since(old.mono).is_some_and(|age|age<=FRESH)
+        self.within(old, FRESH)
+    }
+    fn within(self, old: Self, budget: Duration) -> bool {
+        self.mono.checked_duration_since(old.mono).is_some_and(|age| age <= budget)
             && match (self.boot,old.boot){
-                (Some(now),Some(old))=>now.checked_sub(old).is_some_and(|age|age<=FRESH),
+                (Some(now),Some(old))=>now.checked_sub(old).is_some_and(|age| age <= budget),
                 (None,None)=>true,_=>false,
             }
     }
@@ -291,7 +294,7 @@ struct Active {
     grant: Grant,
     grant_seen_at: Instant,
     token: u64,
-    view: Option<(Snapshot, Instant)>,
+    view: Option<(Snapshot, ClockStamp)>,
     clock: Option<TrackClockView>,
     settings: Option<(u64, PlayerSettings, ClockStamp)>,
     output_unknown: Option<(u64, ClockStamp)>,
@@ -378,22 +381,27 @@ impl Active {
         token: u64,
         grant: &Grant,
         generation: u64,
-        now: Instant,
+        stamp: impl Into<ClockStamp>,
     ) -> bool {
+        let stamp = stamp.into();
+        let now = stamp.mono;
         // A retiring player must never clear a replacement session.
         if self.token != token || self.latest_generation.is_some_and(|g|g!=generation) {
             return false;
         }
         let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
+        if &self.grant == grant {
+            self.retire_expired_queue(stamp, Some(generation));
+        }
         let defer = &self.grant == grant
             && fresh(self.grant_seen_at)
             && self.pending.is_some_and(|p| {
                 p.generation == generation
                     && p.started_at.is_none()
                     && matches!(p.action, Transport::Next | Transport::Previous)
-                    && fresh(p.queued_at)
+                    && stamp.fresh_since(p.queued_at)
                     && self.view.as_ref().is_some_and(|(v, seen)| {
-                        fresh(*seen) && admitted(v, generation, p.action)
+                        stamp.fresh_since(*seen) && admitted(v, generation, p.action)
                     })
             });
         if !defer {
@@ -413,17 +421,17 @@ impl Active {
         self.published_view_at(ClockStamp::from(now))
     }
     fn published_view_at(&mut self, stamp:ClockStamp) -> Option<&Snapshot> {
-        let now=stamp.mono;
+        self.retire_expired_queue(stamp, None);
         let (view, seen) = self.view.as_ref()?;
         // The legacy monotonic Instant excludes suspend on Linux. Do not
         // expose a pre-wake transport witness before the worker reads anew.
         if self.clock.as_ref().is_some_and(|clock|!stamp.fresh_since(clock.seen))
-            || now.checked_duration_since(*seen)? > FRESH {
+            || !stamp.fresh_since(*seen) {
             return None;
         }
         if let Some(pending) = self.pending {
-            if (self.rejected_toggle == Some(pending) || !pending.is_confirmed(view, *seen))
-                && !pending.has_post_deadline_toggle_readback(view, *seen)
+            if (self.rejected_toggle == Some(pending) || !pending.is_confirmed(view, seen.mono))
+                && !pending.has_post_deadline_toggle_readback(view, seen.mono)
                 && !self.clock.as_ref().is_some_and(|clock| {
                     let origin = self.seek_basis
                         .filter(|(ticket, _)| *ticket == pending).map(|(_, origin)| origin);
@@ -475,34 +483,69 @@ impl Active {
         }
     }
 
-    #[cfg(any(target_os = "linux", test))]
-    fn begin_pending(&mut self,generation:u64,action:Transport,now:Instant)->bool{
-        self.begin_pending_at(generation,action,ClockStamp::from(now))
+    fn retire_pending(&mut self) {
+        self.pending = None;
+        self.rejected_toggle = None;
+        self.seek_basis = None;
+        #[cfg(any(target_os = "linux", test))]
+        { self.rejected_skip = None; }
+    }
+
+    fn retire_expired_queue(&mut self, stamp: ClockStamp, generation: Option<u64>) {
+        if self.pending.is_some_and(|p| p.started_at.is_none()
+            && generation.is_none_or(|g| g == p.generation) && !stamp.fresh_since(p.queued_at))
+        {
+            self.retire_pending();
+        }
+    }
+
+    #[cfg(test)]
+    fn begin_pending(&mut self, generation: u64, action: Transport, now: Instant) -> bool {
+        self.begin_pending_at(generation, action, now.into())
+    }
+
+    #[cfg(test)]
+    fn begin_pending_at(&mut self, generation: u64, action: Transport, stamp: ClockStamp) -> bool {
+        self.pending.filter(|p| p.generation == generation && p.action == action)
+            .and_then(|ticket| self.consume_pending(ticket, stamp)).is_some()
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn begin_pending_at(&mut self, generation: u64, action: Transport, stamp:ClockStamp) -> bool {
-        let now=stamp.mono;
-        let seek_ok=self.admits_seek(generation,action,stamp);
-        let Some(pending) = self.pending.as_mut().filter(|p| {
-            p.generation == generation && p.action == action && p.started_at.is_none()
-        }) else {
-            return false;
-        };
-        // A refreshed view does not renew the lifetime of a queued press.
-        let fresh = |when| now.checked_duration_since(when).is_some_and(|age| age <= FRESH);
-        if !seek_ok || !fresh(pending.queued_at)
+    fn consume_pending(&mut self, ticket: PendingTransport, stamp: ClockStamp) -> Option<PendingTransport> {
+        // Match the exact enqueued press, not just a repeat of the same action
+        // on the same track after the original was retired.
+        if self.pending != Some(ticket) || ticket.started_at.is_some() {
+            return None;
+        }
+        if !stamp.fresh_since(ticket.queued_at)
+            || !self.admits_seek(ticket.generation, ticket.action, stamp)
             || !self.view.as_ref().is_some_and(|(v, seen)| {
-                fresh(*seen) && admitted(v, generation, action)
+                stamp.fresh_since(*seen) && admitted(v, ticket.generation, ticket.action)
             })
         {
-            self.pending = None;
-            return false;
+            self.retire_pending();
+            return None;
         }
-        pending.started_at = Some(now);
+        let started = PendingTransport { started_at: Some(stamp), ..ticket };
+        self.pending = Some(started);
         self.rejected_toggle = None;
         self.seek_basis = None;
-        true
+        Some(started)
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn transport_write_current(&mut self, token: u64, grant: &Grant, ticket: PendingTransport, now: ClockStamp) -> bool {
+        if self.token != token || &self.grant != grant || self.pending != Some(ticket) {
+            return false;
+        }
+        if !now.fresh_since(ticket.queued_at) {
+            if now.mono >= ticket.queued_at.mono { self.retire_pending(); }
+            return false;
+        }
+        ticket.started_at.is_some_and(|start| now.fresh_since(start))
+            && self.latest_generation == Some(ticket.generation)
+            && self.closed_generation != Some(ticket.generation)
+            && now.mono.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -511,7 +554,7 @@ impl Active {
             || !matches!(ticket.action, Transport::Pause | Transport::Resume)
             || self.latest_generation != Some(ticket.generation)
             || self.closed_generation == Some(ticket.generation)
-            || !ticket.started_at.is_some_and(|started| now >= started)
+            || !ticket.started_at.is_some_and(|started| now >= started.mono)
             || !now.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
         {
             return false;
@@ -533,16 +576,14 @@ impl Active {
 
     #[cfg(any(target_os = "linux", test))]
     fn seek_preflight_current(
-        &self, token: u64, grant: &Grant, ticket: PendingTransport,
+        &mut self, token: u64, grant: &Grant, ticket: PendingTransport,
         values: ClockValues, now: ClockStamp,
     ) -> bool {
         let Transport::Seek(target) = ticket.action else { return false; };
         // The private peer's property round trips can outlive this exact
         // press or change its timeline. Never renew the original deadline.
-        self.seek_ticket_current(token, grant, ticket)
-            && now.mono.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
-            && now.mono.checked_duration_since(ticket.queued_at).is_some_and(|age| age <= FRESH)
-            && ticket.started_at.is_some_and(|at| now.mono >= at)
+        self.transport_write_current(token, grant, ticket, now)
+            && self.seek_ticket_current(token, grant, ticket)
             && self.admits_seek(ticket.generation, ticket.action, now)
             && self.clock.as_ref().is_some_and(|clock| clock.duration_ms == values.duration_ms)
             && values.admits(target)
@@ -560,14 +601,27 @@ impl Active {
         self.token == token && &self.grant == grant
             && self.pending == Some(ticket) && self.rejected_skip.is_none()
             && matches!(ticket.action, Transport::Next | Transport::Previous)
-            && ticket.started_at.is_some_and(|started| now >= started)
+            && ticket.started_at.is_some_and(|started| now >= started.mono)
             && now.checked_duration_since(self.grant_seen_at).is_some_and(|age| age <= FRESH)
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn skip_preflight_current(&self, token: u64, grant: &Grant, ticket: PendingTransport, now: Instant) -> bool {
-        self.skip_ticket_current(token, grant, ticket, now)
-            && now.checked_duration_since(ticket.queued_at).is_some_and(|age| age <= FRESH)
+    fn skip_preflight_current(&self, token: u64, grant: &Grant, ticket: PendingTransport, now: impl Into<ClockStamp>) -> bool {
+        let now = now.into();
+        self.skip_ticket_current(token, grant, ticket, now.mono)
+            && now.fresh_since(ticket.queued_at)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn skip_startup_current(&self, token: u64, grant: &Grant, ticket: PendingTransport, now: ClockStamp) -> bool {
+        self.skip_ticket_current(token, grant, ticket, now.mono)
+            && ticket.started_at.is_some_and(|start| {
+                // A slow cold start is allowed, but suspension does not extend it.
+                let elapsed = now.mono.checked_duration_since(start.mono);
+                elapsed.is_some_and(|elapsed| {
+                    now.within(start, (elapsed + FRESH).min(Duration::from_secs(4)))
+                })
+            })
     }
 
     #[cfg(any(target_os = "linux", test))]
@@ -584,7 +638,9 @@ impl Active {
     }
 
     #[cfg(any(target_os = "linux", test))]
-    fn worker_readback(&mut self, token: u64, grant: &Grant, view: Option<Snapshot>, seen: Instant) -> bool {
+    fn worker_readback(&mut self, token: u64, grant: &Grant, view: Option<Snapshot>, stamp: impl Into<ClockStamp>) -> bool {
+        let stamp = stamp.into();
+        let seen = stamp.mono;
         if self.token != token || &self.grant != grant
             || self.latest_seen.is_some_and(|old|seen<old)
             || view.as_ref().is_some_and(|v|v.app_id!=grant.app_id||v.generation==0
@@ -592,6 +648,7 @@ impl Active {
                 ||self.closed_generation.is_some_and(|old|v.generation<=old)) {
             return false;
         }
+        self.retire_expired_queue(stamp, None);
         self.settings = None;
         self.output_unknown = None;
         if let Some((ticket, rejected_at)) = self.rejected_skip {
@@ -615,10 +672,10 @@ impl Active {
         if let Some(view)=view.as_ref(){self.latest_generation=Some(view.generation);}
         self.latest_seen=Some(seen);
         self.clock=None;
-        self.view = view.map(|view| (view, seen));
+        self.view = view.map(|view| (view, stamp));
         if self.pending.is_some_and(|pending| {
             self.rejected_toggle != Some(pending)
-                && self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, *at))
+                && self.view.as_ref().is_some_and(|(view, at)| pending.is_confirmed(view, at.mono))
         }) {
             self.pending = None;
         }
@@ -633,9 +690,9 @@ impl Active {
         {
             return false;
         }
-        if !self.worker_readback(token,grant,view,seen.mono){return false;}
+        if !self.worker_readback(token,grant,view,seen){return false;}
         if self.rejected_skip.is_none(){self.latest_generation=Some(generation);}
-        if self.view.as_ref().is_some_and(|(v,at)|v.generation==generation&&*at==seen.mono)
+        if self.view.as_ref().is_some_and(|(v,at)|v.generation==generation&&*at==seen)
             && let Some(values)=values{
             self.clock=Some(TrackClockView{generation,root:grant.root.clone(),relative:relative.into(),
                 position_ms:values.position_ms,duration_ms:values.duration_ms,seekable:values.seekable,seen});
@@ -648,8 +705,8 @@ impl Active {
 struct PendingTransport {
     generation: u64,
     action: Transport,
-    queued_at: Instant,
-    started_at: Option<Instant>,
+    queued_at: ClockStamp,
+    started_at: Option<ClockStamp>,
 }
 
 impl PendingTransport {
@@ -657,7 +714,7 @@ impl PendingTransport {
         // The serial worker cannot publish a replacement track until that
         // player's readback succeeds. Do not treat later polls of the old
         // state, or a stale timestamp, as completion.
-        self.started_at.is_some_and(|started| seen > started)
+        self.started_at.is_some_and(|started| seen > started.mono)
             && match self.action {
                 Transport::Pause => view.generation == self.generation && view.paused,
                 Transport::Resume => view.generation == self.generation && !view.paused,
@@ -669,12 +726,12 @@ impl PendingTransport {
     fn has_player_readback(self, generation: u64, settings: PlayerSettings, receipt: ClockStamp, now: ClockStamp) -> bool {
         let Transport::Player(change) = self.action else {return false;};
         self.generation == generation && now.fresh_since(receipt) && self.started_at.is_some_and(|at|
-            receipt.mono.checked_duration_since(at).is_some_and(|age| !age.is_zero() && (change.reached(settings) || age >= FRESH)))
+            receipt.mono.checked_duration_since(at.mono).is_some_and(|age| !age.is_zero() && (change.reached(settings) || age >= FRESH)))
     }
     fn has_seek_readback(self, clock: &TrackClockView, origin: Option<u64>) -> bool {
         let Transport::Seek(target) = self.action else { return false; };
         self.generation == clock.generation && self.started_at.is_some_and(|started| {
-            clock.seen.mono.checked_duration_since(started).is_some_and(|age| {
+            clock.seen.mono.checked_duration_since(started.mono).is_some_and(|age| {
                 // After the deadline reveal actual readback, not assumed success.
                 age >= FRESH || (!age.is_zero() && origin.is_some_and(|from| {
                     // Preserve normal decoder tolerance for long jumps. For a
@@ -694,14 +751,14 @@ impl PendingTransport {
         matches!(self.action, Transport::Pause | Transport::Resume)
             && self.generation == view.generation
             && self.started_at
-                .and_then(|started| seen.checked_duration_since(started))
+                .and_then(|started| seen.checked_duration_since(started.mono))
                 .is_some_and(|elapsed| elapsed >= FRESH)
     }
 }
 type Shared = Arc<Mutex<Option<Active>>>;
 enum Request {
     Play(u64, Grant, PathBuf, Arc<local::soundtrack::SoundtrackAlbum>, PlaybackIntent),
-    Command(u64, u64, Transport),
+    Command(u64, PendingTransport),
 }
 struct Service {
     tx: SyncSender<Request>,
@@ -810,7 +867,7 @@ impl Active {
             Some(start) => (start, FRESH * 2),
         };
         if generation == 0 || self.latest_generation != Some(generation)
-            || !now.mono.checked_duration_since(from).is_some_and(|age| age <= budget)
+            || !now.within(from, budget)
             || self.clock.as_ref().is_some_and(|clock| !now.fresh_since(clock.seen))
         {
             return None;
@@ -921,18 +978,25 @@ pub(crate) fn dispatch_media_key(app: &SteamApp, ticket: MediaKeyTicket) -> bool
     let Ok(mut active) = s.state.lock() else { return false };
     retain_grant(&mut active, |old| grant(app, old.app_id, &old.root));
     let Some(a) = active.as_mut() else { return false };
-    enqueue_media_ticket(a, ticket, ClockStamp::now(), |token, generation, action| {
-        s.tx.try_send(Request::Command(token, generation, action)).is_ok()
+    let stamp = ClockStamp::now();
+    #[cfg(target_os = "linux")]
+    if stamp.boot.is_none() { return false; }
+    enqueue_media_ticket(a, ticket, stamp, |token, pending| {
+        s.tx.try_send(Request::Command(token, pending)).is_ok()
     })
 }
 
 fn enqueue_media_ticket(a: &mut Active, ticket: MediaKeyTicket, stamp: ClockStamp,
-    enqueue: impl FnOnce(u64, u64, Transport) -> bool) -> bool {
-    if !media_ticket_current(a, ticket, stamp)
-        || !enqueue(a.token, ticket.generation, ticket.action) { return false; }
-    a.pending = Some(PendingTransport {
-        generation: ticket.generation, action: ticket.action, queued_at: stamp.mono, started_at: None,
-    });
+    enqueue: impl FnOnce(u64, PendingTransport) -> bool) -> bool {
+    media_ticket_current(a, ticket, stamp)
+        && enqueue_transport(a, ticket.generation, ticket.action, stamp, enqueue)
+}
+
+fn enqueue_transport(a: &mut Active, generation: u64, action: Transport, stamp: ClockStamp,
+    enqueue: impl FnOnce(u64, PendingTransport) -> bool) -> bool {
+    let pending = PendingTransport { generation, action, queued_at: stamp, started_at: None };
+    if a.pending.is_some() || !enqueue(a.token, pending) { return false; }
+    a.pending = Some(pending);
     true
 }
 
@@ -967,7 +1031,6 @@ fn transport_checked(
     retain_grant(&mut v, |old| grant(app, old.app_id, &old.root));
     let Some(a) = v.as_mut() else { return false };
     let stamp=ClockStamp::now();
-    let now=stamp.mono;
     if !receipt_allows(a, stamp) || !a.admits_seek(generation,action,stamp) {
         return false;
     }
@@ -975,13 +1038,11 @@ fn transport_checked(
         *v = None;
         return true;
     }
-    if s.tx.try_send(Request::Command(a.token, generation, action)).is_err() {
-        return false;
-    }
-    a.pending = Some(PendingTransport {
-        generation, action, queued_at: now, started_at: None,
-    });
-    true
+    #[cfg(target_os = "linux")]
+    if stamp.boot.is_none() { return false; }
+    enqueue_transport(a, generation, action, stamp, |token, pending| {
+        s.tx.try_send(Request::Command(token, pending)).is_ok()
+    })
 }
 fn admitted(v: &Snapshot, g: u64, a: Transport) -> bool {
     g != 0
@@ -1145,7 +1206,7 @@ mod tests {
         assert_eq!(RepeatMode::All.next(true), RepeatMode::One);
         assert_eq!(RepeatMode::One.next(true), RepeatMode::Off);
         let now=Instant::now(); let at=|ms:u64,boot:u64|ClockStamp{mono:now+Duration::from_millis(ms),boot:Some(Duration::from_millis(boot))};
-        let pending=PendingTransport{generation:7,queued_at:now,started_at:Some(now),action:Transport::Player(mute)};
+        let pending=PendingTransport{generation:7,queued_at:at(0,0),started_at:Some(at(0,0)),action:Transport::Player(mute)};
         let muted=PlayerSettings{mix:PlayerMix{volume:Some(0),muted:Some(true)},..observed};
         assert!(!pending.has_player_readback(7,muted,at(0,0),at(1,1)));
         assert!(!pending.has_player_readback(8,muted,at(1,1),at(2,2)));
@@ -1176,11 +1237,11 @@ mod tests {
         assert!(!media_ticket_current(&mut active,ticket,stamp(3,5000)));
         // Fake backend: failed enqueue has no pending effect; accepted
         // enqueue is exactly once, and never fires the duplicate callback.
-        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|_,_,_|false));
+        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|_,_|false));
         assert!(active.pending.is_none());
         let mut commands=Vec::new();
-        assert!(enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|t,g,a|{commands.push((t,g,a));true}));
-        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(4,1004),|t,g,a|{commands.push((t,g,a));true}));
+        assert!(enqueue_media_ticket(&mut active,ticket,stamp(3,1003),|t,p|{commands.push((t,p.generation,p.action));true}));
+        assert!(!enqueue_media_ticket(&mut active,ticket,stamp(4,1004),|t,p|{commands.push((t,p.generation,p.action));true}));
         assert_eq!(commands,[(5,6,Transport::Pause)]);
         assert!(media_ticket(&mut active,Key::Next,stamp(4,1004)).is_none());
         assert!(active.begin_pending_at(6,Transport::Pause,stamp(4,1004)));
@@ -1193,6 +1254,82 @@ mod tests {
         let next=media_ticket(&mut active,Key::Next,stamp(8,1008)).unwrap();
         active.token=9;
         assert!(!media_ticket_current(&mut active,next,stamp(9,1009)));
+    }
+
+    #[test]
+    fn w53_queued_soundtrack_transport_cannot_cross_suspended_wall_time() {
+        use std::sync::mpsc::sync_channel;
+        let grant = Grant { owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None) };
+        let path = Path::new("synthetic-track");
+        let observed = ClockValues::new(Some(20), Some(60), true);
+        for action in [Transport::Pause, Transport::Next,
+            Transport::Player(SettingChange::Mute { from: false })] {
+            let mut active = Active::new(grant.clone(), 5);
+            let start = active.grant_seen_at;
+            let at = |mono, boot| ClockStamp {
+                mono: start + Duration::from_millis(mono), boot: Some(Duration::from_millis(boot)),
+            };
+            let publish = |a: &mut Active, generation, stamp| {
+                let view = Snapshot { app_id: 4, title: "Fixture".into(), paused: false,
+                    can_next: true, can_previous: true, generation };
+                assert!(a.worker_clock_readback(5, &grant, generation, Some(view), path, Some(observed), stamp));
+                let mut settings = PlayerSettings::default();
+                settings.mix.muted = Some(false);
+                a.settings = Some((generation, settings, stamp));
+            };
+            let (tx, rx) = sync_channel(4);
+            let enqueue = |a: &mut Active, generation, stamp| {
+                enqueue_transport(a, generation, action, stamp, |t, p| tx.try_send(Request::Command(t, p)).is_ok())
+            };
+            let receive = || {
+                let Request::Command(5, ticket) = rx.try_recv().unwrap() else { panic!("wrong ticket"); };
+                ticket
+            };
+            let mut writes = 0;
+            publish(&mut active, 6, at(1, 1_001));
+            assert!(enqueue(&mut active, 6, at(2, 1_002)));
+            let before_sleep = receive();
+            assert_eq!(before_sleep.queued_at, at(2, 1_002));
+            let wake = at(12, 11_002);
+            if let Some(current) = active.consume_pending(before_sleep, wake)
+                && active.transport_write_current(5, &grant, current, wake)
+            {
+                writes += 1;
+            }
+            assert!(active.pending.is_none());
+            assert!(active.published_view_at(wake).is_none(), "cached pre-suspend readback cannot renew a ticket");
+            assert_eq!(writes, 0);
+
+            if action == Transport::Next {
+                publish(&mut active, 6, at(13, 11_003));
+                assert!(enqueue(&mut active, 6, at(14, 11_004)));
+                let old_eof_skip = receive();
+                let next_wake = at(24, 21_004);
+                assert!(!active.defer_album_end_for_skip(5, &grant, 6, next_wake));
+                assert!(active.pending.is_none());
+                publish(&mut active, 7, at(25, 21_005));
+                assert!(active.consume_pending(old_eof_skip, at(26, 21_006)).is_none());
+                assert_eq!(active.latest_generation, Some(7));
+            }
+
+            // A fresh same-instance readback and gesture can act, even if an
+            // old same-generation/action queue item is delivered first.
+            let generation = active.latest_generation.unwrap();
+            publish(&mut active, generation, at(27, 21_007));
+            assert!(enqueue(&mut active, generation, at(28, 21_008)));
+            let queued = receive();
+            assert!(active.consume_pending(before_sleep, at(29, 21_009)).is_none());
+            let current = active.consume_pending(queued, at(29, 21_009)).unwrap();
+            if active.transport_write_current(5, &grant, current, at(30, 21_010)) { writes += 1; }
+            assert!(active.consume_pending(queued, at(31, 21_011)).is_none());
+            assert_eq!(writes, 1);
+
+            let late_wake = at(40, 31_010);
+            if active.transport_write_current(5, &grant, current, late_wake) { writes += 1; }
+            assert_eq!(writes, 1, "even a dequeued ticket cannot write after suspend");
+            assert!(active.pending.is_none());
+        }
     }
 
     #[test]
@@ -1217,7 +1354,7 @@ mod tests {
         assert_eq!(paused.position_ms,Some(20_000));
         assert_eq!(paused.seek_target(false),Some(10_000));
         active.pending=Some(PendingTransport{generation:6,action:Transport::Resume,
-            queued_at:start+Duration::from_millis(200),started_at:None});
+            queued_at:clock(200,120_100),started_at:None});
         assert!(active.begin_pending_at(6,Transport::Resume,clock(200,120_100)));
         assert!(active.clock_view(clock(201,120_101)).is_none());
         assert!(active.worker_clock_readback(5,&grant,6,Some(view(6,false)),path_a,
@@ -1228,7 +1365,7 @@ mod tests {
             Some(observed),clock(203,120_103)));
         assert!(active.admits_seek(6,Transport::Seek(10_000),clock(204,120_104)));
         active.pending=Some(PendingTransport{generation:6,action:Transport::Seek(10_000),
-            queued_at:start+Duration::from_millis(204),started_at:None});
+            queued_at:clock(204,120_104),started_at:None});
         assert!(active.begin_pending_at(6,Transport::Seek(10_000),clock(204,120_104)));
         let ticket = active.pending.unwrap();
         assert!(active.seek_preflight_current(5, &grant, ticket, observed, clock(205, 120_105)));
@@ -1273,7 +1410,7 @@ mod tests {
                 assert!(sample(&mut active, 1, from));
                 let action = Transport::Seek(target);
                 active.pending = Some(PendingTransport {generation: 6, action,
-                    queued_at: at(2).mono, started_at: None});
+                    queued_at: at(2), started_at: None});
                 assert!(active.begin_pending_at(6, action, at(2)));
                 let ticket = active.pending.unwrap();
                 let values = ClockValues::new(Some(from), Some(500), true);
@@ -1307,7 +1444,7 @@ mod tests {
         assert!(active.worker_clock_readback(5, &grant, 6, Some(view.clone()), path, Some(known), at(0)));
         assert_eq!(active.clock_view(at(0)).unwrap().seek_target(true), Some(99));
         let action = Transport::Seek(99);
-        active.pending = Some(PendingTransport {generation: 6, action, queued_at: at(1).mono, started_at: None});
+        active.pending = Some(PendingTransport {generation: 6, action, queued_at: at(1), started_at: None});
         assert!(active.begin_pending_at(6, action, at(1)));
         let ticket = active.pending.unwrap();
         assert!(active.seek_preflight_current(5, &grant, ticket, known, at(2)));
@@ -1323,7 +1460,7 @@ mod tests {
         ] {
             assert!(!active.seek_preflight_current(5, &grant, ticket, values, at(2)));
         }
-        let deadline = ClockStamp::from(ticket.started_at.unwrap() + FRESH);
+        let deadline = ClockStamp::from(ticket.started_at.unwrap().mono + FRESH);
         assert!(!active.seek_preflight_current(5, &grant, ticket, known, deadline));
         assert!(active.worker_clock_readback(5, &grant, 6, Some(view), path, Some(known), deadline));
         // Rejected/revoked seek does not hide actual same-track state forever.
@@ -1356,7 +1493,7 @@ mod tests {
         };
         let admit = |state: &mut Active, generation, action, at| {
             state.pending = Some(PendingTransport {
-                generation, action, queued_at: stamp(at).mono, started_at: None,
+                generation, action, queued_at: stamp(at), started_at: None,
             });
             state.begin_pending_at(generation, action, stamp(at))
         };
@@ -1429,7 +1566,7 @@ mod tests {
         a.view = Some((Snapshot {
             app_id: 4, title: "Fixture".into(), paused: false,
             can_next: true, can_previous: false, generation: 6,
-        }, now));
+        }, now.into()));
         assert!(!a.claim_album_end(3, &grant, now));
         let reconnected = Grant { epoch: 7, ..grant.clone() };
         let refreshed = Grant { catalog_turn: 8, ..grant.clone() };
@@ -1441,7 +1578,7 @@ mod tests {
         assert!(!a.claim_album_end(5, &grant, now + FRESH + Duration::from_millis(1)));
         for action in [Transport::Pause, Transport::Resume, Transport::Next, Transport::Previous, Transport::Stop] {
             a.pending = Some(PendingTransport {
-                generation: 6, action, queued_at: now, started_at: None,
+                generation: 6, action, queued_at: now.into(), started_at: None,
             });
             assert!(!a.claim_album_end(5, &grant, now));
             assert!(a.view.is_some());
@@ -1481,9 +1618,9 @@ mod tests {
                 can_previous: has_previous,
                 generation: 6,
             };
-            active.view = Some((view, now));
+            active.view = Some((view, now.into()));
             let pending = PendingTransport {
-                generation: 6, action, queued_at: now, started_at: None,
+                generation: 6, action, queued_at: now.into(), started_at: None,
             };
             active.pending = Some(pending);
             assert!(active.defer_album_end_for_skip(5, &grant, 6, now));
@@ -1505,15 +1642,15 @@ mod tests {
             generation: 9,
         };
         let pending = PendingTransport {
-            generation: 9, action: Transport::Previous, queued_at: start, started_at: None,
+            generation: 9, action: Transport::Previous, queued_at: start.into(), started_at: None,
         };
-        active.view = Some((view.clone(), start));
+        active.view = Some((view.clone(), start.into()));
         active.pending = Some(pending);
         assert!(!active.defer_album_end_for_skip(5, &grant, 6, start));
         assert!(active.view.is_some()); // Old retirement cannot hide a replacement.
         let later = start + FRESH + Duration::from_millis(1);
         active.grant_seen_at = later;
-        active.view = Some((view.clone(), later));
+        active.view = Some((view.clone(), later.into()));
         assert!(!active.defer_album_end_for_skip(8, &grant, 9, later)); // New polls cannot extend a press.
         assert!(active.view.is_none());
 
@@ -1521,16 +1658,16 @@ mod tests {
             None,
             Some(PendingTransport { action: Transport::Pause, ..pending }),
             Some(PendingTransport { generation: 10, ..pending }),
-            Some(PendingTransport { started_at: Some(start), ..pending }),
+            Some(PendingTransport { started_at: Some(start.into()), ..pending }),
         ] {
             active.grant_seen_at = start;
-            active.view = Some((view.clone(), start));
+            active.view = Some((view.clone(), start.into()));
             active.pending = rejected;
             assert!(!active.defer_album_end_for_skip(8, &grant, 9, start));
             assert!(active.view.is_none()); // No new admission after EOF classification.
         }
 
-        active.view = Some((view, start));
+        active.view = Some((view, start.into()));
         active.pending = Some(pending);
         let replaced_grant = Grant { catalog_turn: 7, ..grant };
         assert!(!active.defer_album_end_for_skip(8, &replaced_grant, 9, start));
@@ -1550,59 +1687,59 @@ mod tests {
             app_id: 2, title: "Track A".into(), paused: false,
             can_next: true, can_previous: false, generation: 6,
         };
-        active.view = Some((playing.clone(), start));
+        active.view = Some((playing.clone(), start.into()));
         assert_eq!(active.published_view(start), Some(&playing));
         active.pending = Some(PendingTransport {
-            generation: 6, action: Transport::Pause, queued_at: start, started_at: None,
+            generation: 6, action: Transport::Pause, queued_at: start.into(), started_at: None,
         });
         // Neither a matching earlier poll nor later unchanged truth settles
         // the pause. Only what the worker verifies after dispatch can do so.
         assert!(active.published_view(start).is_none());
         let paused = Snapshot { paused: true, ..playing.clone() };
-        active.view = Some((paused.clone(), later));
+        active.view = Some((paused.clone(), later.into()));
         assert!(active.published_view(later).is_none());
-        active.view = Some((playing.clone(), start));
+        active.view = Some((playing.clone(), start.into()));
         assert!(!active.begin_pending(7, Transport::Pause, start));
         assert!(!active.begin_pending(6, Transport::Resume, start));
         assert!(active.begin_pending(6, Transport::Pause, start));
         assert!(!active.begin_pending(6, Transport::Pause, later));
-        active.view = Some((playing.clone(), later));
+        active.view = Some((playing.clone(), later.into()));
         assert!(active.published_view(later).is_none());
-        active.view = Some((paused.clone(), start));
+        active.view = Some((paused.clone(), start.into()));
         assert!(active.published_view(later).is_none());
-        active.view = Some((paused.clone(), later));
+        active.view = Some((paused.clone(), later.into()));
         assert_eq!(active.published_view(later), Some(&paused));
         assert!(active.pending.is_none());
 
         let after = later + Duration::from_millis(10);
         active.pending = Some(PendingTransport {
-            generation: 6, action: Transport::Resume, queued_at: later, started_at: None,
+            generation: 6, action: Transport::Resume, queued_at: later.into(), started_at: None,
         });
         assert!(active.begin_pending(6, Transport::Resume, later));
-        active.view = Some((paused.clone(), after));
+        active.view = Some((paused.clone(), after.into()));
         assert!(active.published_view(after).is_none());
-        active.view = Some((playing.clone(), after));
+        active.view = Some((playing.clone(), after.into()));
         assert_eq!(active.published_view(after), Some(&playing));
 
         active.pending = Some(PendingTransport {
-            generation: 6, action: Transport::Next, queued_at: later, started_at: None,
+            generation: 6, action: Transport::Next, queued_at: later.into(), started_at: None,
         });
         assert!(active.begin_pending(6, Transport::Next, after));
         let after = after + Duration::from_millis(10);
-        active.view = Some((paused, after));
+        active.view = Some((paused, after.into()));
         assert!(active.published_view(after).is_none());
         // The replacement must itself read back from the verified player.
         active.view = None;
         assert!(active.published_view(after).is_none());
         let next = Snapshot { title: "Track B".into(), generation: 7, ..playing };
-        active.view = Some((next.clone(), after));
+        active.view = Some((next.clone(), after.into()));
         assert_eq!(active.published_view(after), Some(&next));
         assert!(active.published_view(after + FRESH + Duration::from_millis(1)).is_none());
         let expired = after + FRESH + Duration::from_millis(1);
         active.pending = Some(PendingTransport {
-            generation: 7, action: Transport::Pause, queued_at: after, started_at: None,
+            generation: 7, action: Transport::Pause, queued_at: after.into(), started_at: None,
         });
-        active.view = Some((next.clone(), expired));
+        active.view = Some((next.clone(), expired.into()));
         assert!(!active.begin_pending(7, Transport::Pause, expired));
         assert!(active.pending.is_none());
         assert_eq!(active.published_view(expired), Some(&next));
@@ -1632,19 +1769,19 @@ mod tests {
                 can_previous: true,
                 generation: 6,
             };
-            active.view = Some((view.clone(), start));
+            active.view = Some((view.clone(), start.into()));
             active.pending = Some(PendingTransport {
-                generation: 6, action, queued_at: start, started_at: None,
+                generation: 6, action, queued_at: start.into(), started_at: None,
             });
             assert!(active.begin_pending(6, action, start));
             let deadline = start + FRESH;
-            active.view = Some((view.clone(), deadline - Duration::from_millis(1)));
+            active.view = Some((view.clone(), (deadline - Duration::from_millis(1)).into()));
             assert!(active.published_view(deadline).is_none()); // Old poll: clock alone proves nothing.
             active.view = None;
             assert!(active.published_view(deadline).is_none()); // No player truth.
-            active.view = Some((Snapshot { generation: 7, ..view.clone() }, deadline));
+            active.view = Some((Snapshot { generation: 7, ..view.clone() }, deadline.into()));
             assert!(active.published_view(deadline).is_none()); // Different track.
-            active.view = Some((view.clone(), deadline));
+            active.view = Some((view.clone(), deadline.into()));
             assert_eq!(active.published_view(deadline), Some(&view)); // Still unpaused/paused, respectively.
             assert!(active.pending.is_none());
         }
@@ -1663,7 +1800,7 @@ mod tests {
                 can_previous: true, can_next: true, generation: 6 };
             assert!(active.worker_readback(17, &grant, Some(original.clone()), start));
             active.pending = Some(PendingTransport {
-                generation: 6, action, queued_at: start, started_at: None,
+                generation: 6, action, queued_at: start.into(), started_at: None,
             });
             assert!(matches!(active.qam_readback(start.into()), Some(QamReadback::Pending {
                 token: 17, app_id: 4, generation: 6, may_switch: false,
@@ -1701,9 +1838,9 @@ mod tests {
                     app_id: 4, title: "Fixture".into(), paused,
                     can_previous: true, can_next: true, generation: 6,
                 };
-                active.view = Some((view.clone(), start));
+                active.view = Some((view.clone(), start.into()));
                 active.pending = Some(PendingTransport {
-                    generation: 6, action, queued_at: start, started_at: None,
+                    generation: 6, action, queued_at: start.into(), started_at: None,
                 });
                 assert!(active.begin_pending(6, action, start));
                 let ticket = active.pending.unwrap();
@@ -1748,9 +1885,9 @@ mod tests {
         active.view = Some((Snapshot {
             app_id: 4, title: "Fixture".into(), paused: false, can_previous: true,
             can_next: true, generation: 6,
-        }, start));
+        }, start.into()));
         active.pending = Some(PendingTransport {
-            generation: 6, action: Transport::Next, queued_at: start, started_at: None,
+            generation: 6, action: Transport::Next, queued_at: start.into(), started_at: None,
         });
         assert!(active.begin_pending(6, Transport::Next, start));
         let ticket = active.pending.unwrap();
@@ -1767,7 +1904,7 @@ mod tests {
         for wrong in [
             PendingTransport { generation: 7, ..ticket },
             PendingTransport { action: Transport::Previous, ..ticket },
-            PendingTransport { queued_at: start + Duration::from_nanos(1), ..ticket },
+            PendingTransport { queued_at: (start + Duration::from_nanos(1)).into(), ..ticket },
         ] {
             assert!(!active.skip_preflight_current(5, &grant, wrong, start + FRESH));
             assert!(!active.reject_skip_preflight(5, &grant, wrong, start));
@@ -1809,17 +1946,17 @@ mod tests {
                 can_previous: true,
                 generation: 6,
             };
-            active.view = Some((view.clone(), start));
+            active.view = Some((view.clone(), start.into()));
             active.pending = Some(PendingTransport {
-                generation: 6, action, queued_at: start, started_at: None,
+                generation: 6, action, queued_at: start.into(), started_at: None,
             });
             assert!(active.begin_pending(6, action, start));
             let later = start + FRESH + Duration::from_millis(1);
-            active.view = Some((view.clone(), later));
+            active.view = Some((view.clone(), later.into()));
             assert!(active.published_view(later).is_none());
             assert!(active.pending.is_some());
             let next = Snapshot { generation: 7, ..view };
-            active.view = Some((next.clone(), later));
+            active.view = Some((next.clone(), later.into()));
             assert_eq!(active.published_view(later), Some(&next));
             assert!(active.pending.is_none());
         }
@@ -1853,7 +1990,7 @@ mod tests {
         assert!(active.detail_view(2, |_| false, stamp).is_none());
 
         active.pending = Some(PendingTransport {
-            generation: first.generation, action: Transport::Next, queued_at: start, started_at: None,
+            generation: first.generation, action: Transport::Next, queued_at: start.into(), started_at: None,
         });
         let waiting = active.detail_view(2, contains, stamp).unwrap();
         assert!(matches!(waiting, DetailReadback::Awaiting(Transport::Next)));

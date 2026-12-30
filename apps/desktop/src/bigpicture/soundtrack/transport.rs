@@ -548,10 +548,10 @@ impl Player {
         // Restore only this worker session's last observed software mix to its
         // replacement private child, while still paused. Never touch an AO/OS mixer.
         if let Some(volume) = inherited_mix.volume {
-            if !player.set_mixer("volume", json!(volume))? {return Err(denied());}
+            if !live() || !player.set_mixer("volume", json!(volume))? {return Err(denied());}
         }
         if let Some(muted) = inherited_mix.muted {
-            if !player.set_mixer("mute", json!(muted))? {return Err(denied());}
+            if !live() || !player.set_mixer("mute", json!(muted))? {return Err(denied());}
         }
         if inherited_mix != PlayerMix::default() {
             let verified = player.mixer()?;
@@ -815,7 +815,7 @@ impl Playing {
             PlaybackRead::State(read) => read,
             PlaybackRead::Eof => {
                 let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
-                    a.defer_album_end_for_skip(self.token, &self.grant, self.generation, Instant::now())
+                    a.defer_album_end_for_skip(self.token, &self.grant, self.generation, ClockStamp::now())
                 });
                 if defer {
                     // The original command is already queued. Let the same
@@ -859,9 +859,10 @@ impl Playing {
         }
         Ok(Some(self))
     }
-    fn cmd(self, s: &Shared, generation: u64, action: Transport) -> io::Result<Self> {
+    fn cmd(self, s: &Shared, queued: PendingTransport) -> io::Result<Self> {
         let mut this = self;
-        if generation != this.generation {
+        let action = queued.action;
+        if queued.generation != this.generation {
             return Ok(this);
         }
         this.verify_source()?;
@@ -871,9 +872,9 @@ impl Playing {
                 .as_mut()
                 .filter(|a| a.token == this.token && a.grant == this.grant)
                 .ok_or_else(denied)?;
-            if !a.begin_pending_at(generation,action,ClockStamp::now()) {
+            let Some(ticket) = a.consume_pending(queued, ClockStamp::now()) else {
                 return Ok(this);
-            }
+            };
             let was_paused=a.view.as_ref().is_some_and(|(view,_)|view.paused);
             // Keep the worker's raw pause state until readback. The public
             // snapshot is already hidden; switching tracks also retires the raw proof.
@@ -881,13 +882,18 @@ impl Playing {
                 a.view = None;
                 a.clock=None;
             }
-            (a.pending.ok_or_else(denied)?,was_paused)
+            (ticket,was_paused)
         };
         match action {
             Transport::Pause | Transport::Resume => {
                 // A matched negative reply proves refusal, not loss of the
                 // pinned peer. Keep the ticket pending for independent same-
                 // track readback; a broken/malformed peer still retires.
+                if !s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a| {
+                    a.transport_write_current(this.token, &this.grant, ticket, ClockStamp::now())
+                })) {
+                    return Ok(this);
+                }
                 let accepted = this.player.pause(action == Transport::Pause)?;
                 if !accepted {
                     let mut slot = s.lock().map_err(|_| denied())?;
@@ -904,10 +910,8 @@ impl Playing {
                 // command and original grant. A queue receipt cannot change a mode.
                 let PlaybackRead::State(Some((_,_,mix))) = this.player.truth()? else { return Ok(this); };
                 this.verify_source()?;
-                let live = s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
-                    a.token == this.token && a.grant == this.grant && a.pending == Some(ticket)
-                    && a.latest_generation == Some(generation) && a.closed_generation != Some(generation)
-                    && a.grant_seen_at.elapsed() <= FRESH && ticket.queued_at.elapsed() <= FRESH));
+                let live = s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a|
+                    a.transport_write_current(this.token, &this.grant, ticket, ClockStamp::now())));
                 if live && change.admits(this.settings(mix)) {
                     match change {
                         // An unsupported setting does not justify killing a still
@@ -931,7 +935,7 @@ impl Playing {
                 let track = album.tracks.get(this.idx).ok_or_else(denied)?;
                 let origin = this.player.seek(target, |clock| {
                     album.verify_source(&grant.root, track).is_ok()
-                        && s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
+                        && s.lock().is_ok_and(|mut slot| slot.as_mut().is_some_and(|a| {
                             a.seek_preflight_current(token, grant, ticket, clock, ClockStamp::now())
                         }))
                 })?;
@@ -950,7 +954,7 @@ impl Playing {
     fn skip(self,s:&Shared,ticket:PendingTransport,was_paused:bool)->io::Result<Self>{
         let token = self.token;
         let preflight_live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a| {
-            a.skip_preflight_current(token, &self.grant, ticket, Instant::now())
+            a.skip_preflight_current(token, &self.grant, ticket, ClockStamp::now())
         }));
         if self.plan.rank(self.idx).is_none() { return Err(denied()); }
         let prepared = prepare_skip(&self.plan, self.intent, self.idx, ticket.action,
@@ -982,7 +986,7 @@ impl Playing {
         let player = prepared.handoff(player, Player::retire_for_handoff, |idx, handle| {
             let mut slot = s.lock().map_err(|_| denied())?;
             if !slot.as_mut().is_some_and(|a| {
-                a.skip_ticket_current(token, &grant, ticket, Instant::now())
+                a.skip_preflight_current(token, &grant, ticket, ClockStamp::now())
                     && a.close_readback(ticket.generation)
             }) {
                 return Err(denied());
@@ -994,9 +998,9 @@ impl Playing {
             }
             let before_spawn = || album.verify_source(&grant.root, track).is_ok()
                 && s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
-                    a.skip_preflight_current(token, &grant, ticket, Instant::now())));
+                    a.skip_preflight_current(token, &grant, ticket, ClockStamp::now())));
             let live = || s.lock().is_ok_and(|slot| slot.as_ref().is_some_and(|a|
-                a.skip_ticket_current(token, &grant, ticket, Instant::now())));
+                a.skip_startup_current(token, &grant, ticket, ClockStamp::now())));
             Player::start(handle, track.format, s, token, mix, was_paused, live, before_spawn)
         })?;
         Ok(Self {
@@ -1023,11 +1027,11 @@ pub(super) fn run(s: Shared, rx: Receiver<Request>) {
                     Err(_) => retire(&s, t),
                 }
             }
-            Ok(Request::Command(t, v, act))
+            Ok(Request::Command(t, ticket))
                 if playing.as_ref().is_some_and(|p| p.token == t) && current(&s, t) =>
             {
                 if let Some(p) = playing.take() {
-                    match p.cmd(&s, v, act) {
+                    match p.cmd(&s, ticket) {
                         Ok(p) => playing = Some(p),
                         Err(_) => retire(&s, t),
                     }

@@ -1165,6 +1165,11 @@ impl State {
         self.launch_preparation = Some(receipt);
     }
 
+    fn clear_legacy_launch_preparation(&mut self, app_id: AppId) {
+        self.install_script.remove(&app_id);
+        self.shader_compiling.remove(&app_id);
+    }
+
     fn apply_launch_receipt(&mut self, scope: crate::LaunchScope, outcome: &crate::LaunchOutcome) {
         use crate::LaunchOutcome::*;
         if self.phase != Phase::LoggedIn || self.steam_id == 0 || self.steam_id != scope.owner
@@ -1193,6 +1198,11 @@ impl State {
                 if outcome.terminal() { r.skip = None; }
             }
             if matches!(outcome, Cancelled | Started) { self.launch_preparation = None; }
+            if matches!(outcome, Cancelled | Started | Failed(_)) {
+                // Leave an exact ShaderReapFailed receipt available for its
+                // later ShaderReaped proof; only the legacy rows go away.
+                self.clear_legacy_launch_preparation(scope.app_id);
+            }
             // Negative evidence only for the presentation exception after an
             // actually accepted scoped rejection. The launch itself is not changed.
             if matches!(outcome, Failed(_) | CloudFailed(_))
@@ -1423,6 +1433,8 @@ impl State {
             || matches!(e, Event::LaunchEpoch { owner, epoch } if *owner == self.steam_id && *epoch > self.launch_epoch)
         {
             self.launch_preparation = None;
+            self.install_script.clear();
+            self.shader_compiling.clear();
             self.retire_notification_reads();
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             {
@@ -2659,6 +2671,7 @@ impl State {
             Event::LaunchAbortReady(_) | Event::LaunchAbortStatus { .. } => {}
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::LaunchCancelled { app_id } => {
+                self.clear_legacy_launch_preparation(*app_id);
                 if self.launching == Some(*app_id) {
                     self.launching = None;
                 }
@@ -7122,6 +7135,92 @@ mod w16_scoped_launch_preparation {
     use crate::{LaunchOutcome, LaunchPhase, LaunchPreparationReceipt, LaunchPreparationStage,
         LaunchScope, ShaderPreparationTicket};
     use std::path::PathBuf;
+
+    fn new_fixture() -> (State, LaunchScope) {
+        let scope = LaunchScope { owner: 23, login_epoch: 7, app_id: 42, turn: 6, phase: LaunchPhase::Spawn };
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: scope.owner, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: scope.owner, epoch: scope.login_epoch });
+        state.apply(&Event::Link(crate::Link::Online));
+        (state, scope)
+    }
+
+    fn seed_legacy_rows(state: &mut State, app: AppId) {
+        state.apply(&Event::InstallScript { app_id: app, step: Some("fixture setup".into()) });
+        state.apply(&Event::ShaderCompile { app_id: app, done: 1, total: 3 });
+        assert!(state.preparing_launch(app));
+        assert!(state.install_script.contains_key(&app));
+        assert!(state.shader_compiling.contains_key(&app));
+    }
+
+    fn no_legacy_rows(state: &State, app: AppId) {
+        assert!(!state.install_script.contains_key(&app));
+        assert!(!state.shader_compiling.contains_key(&app));
+        assert!(!state.preparing_launch(app));
+    }
+
+    #[test]
+    fn m29yn_accepted_launch_terminal_clears_only_matching_legacy_rows() {
+        for outcome in [LaunchOutcome::Cancelled, LaunchOutcome::Started, LaunchOutcome::Failed("fixture".into())] {
+            let (mut state, scope) = new_fixture();
+            let app = scope.app_id;
+            let other = app + 1;
+            state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+            seed_legacy_rows(&mut state, app);
+            seed_legacy_rows(&mut state, other);
+            let stale = LaunchScope { turn: scope.turn - 1, ..scope };
+            let wrong_owner = LaunchScope { owner: scope.owner + 1, ..scope };
+            for wrong in [stale, wrong_owner] {
+                state.apply(&Event::LaunchScoped { scope: wrong, outcome: outcome.clone() });
+            }
+            state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Advanced });
+            assert!(state.install_script.contains_key(&app) && state.shader_compiling.contains_key(&app));
+            state.apply(&Event::LaunchScoped { scope, outcome: outcome.clone() });
+            no_legacy_rows(&state, app);
+            assert_eq!(state.launching, None);
+            assert!(state.install_script.contains_key(&other) && state.shader_compiling.contains_key(&other));
+
+            let next = LaunchScope { turn: scope.turn + 1, ..scope };
+            state.apply(&Event::LaunchScoped { scope: next, outcome: LaunchOutcome::Begun });
+            seed_legacy_rows(&mut state, app);
+            state.apply(&Event::LaunchScoped { scope, outcome });
+            assert!(state.install_script.contains_key(&app) && state.shader_compiling.contains_key(&app));
+        }
+    }
+
+    #[test]
+    fn m29yn_legacy_launch_rows_retire_on_epoch_offline_and_same_owner_login() {
+        let (_, scope) = new_fixture();
+        for boundary in [
+            Event::LaunchEpoch { owner: scope.owner, epoch: scope.login_epoch + 1 },
+            Event::Link(crate::Link::Offline),
+            Event::LoggedIn { steam_id: scope.owner, account: "fixture".into() },
+        ] {
+            let (mut state, scope) = new_fixture();
+            let app = scope.app_id;
+            state.apply(&Event::LaunchScoped { scope, outcome: LaunchOutcome::Begun });
+            seed_legacy_rows(&mut state, app);
+            seed_legacy_rows(&mut state, app + 1);
+            state.apply(&Event::LaunchEpoch { owner: scope.owner + 1, epoch: scope.login_epoch + 1 });
+            state.apply(&Event::LaunchEpoch { owner: scope.owner, epoch: scope.login_epoch });
+            assert!(state.install_script.contains_key(&app) && state.shader_compiling.contains_key(&app));
+            state.apply(&boundary);
+            no_legacy_rows(&state, app);
+            no_legacy_rows(&state, app + 1);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m29yn_legacy_cancel_clears_only_named_app() {
+        let (mut state, scope) = new_fixture();
+        let app = scope.app_id;
+        seed_legacy_rows(&mut state, app);
+        seed_legacy_rows(&mut state, app + 1);
+        state.apply(&Event::LaunchCancelled { app_id: app });
+        no_legacy_rows(&state, app);
+        assert!(state.install_script.contains_key(&(app + 1)) && state.shader_compiling.contains_key(&(app + 1)));
+    }
 
     #[test]
     fn exact_copy_and_original_worker_are_required_for_skip_and_late_reap() {
