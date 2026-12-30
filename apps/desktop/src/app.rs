@@ -7529,6 +7529,9 @@ impl SteamApp {
                 _ => None,
             };
             self.state.apply(admitted);
+            if !self.demo && !self.exiting && !cancelling {
+                self.client.maybe_read_initial_family_running(&mut self.state, admitted);
+            }
             // Local inactive chat bookmarks only: observe the admitted FIFO
             // event and actual post-state, never start a read or navigation.
             if !self.demo && !self.exiting {
