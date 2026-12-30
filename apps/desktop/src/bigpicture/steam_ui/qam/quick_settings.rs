@@ -1549,7 +1549,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
         if let Some(target) = nav_target && let Some(icon_rect) = target.icon {
             let response = ui.interact(icon_rect, nav_key.with("icon"), egui::Sense::click());
             let help = if target.scope.game.is_some() || target.scope.configure.is_some() {
-                t!("Available in the launcher").to_owned()
+                format!("{} · {}",t!("Audio"),target.direction.gain_label())
             } else {
                 format!("{} > {} · {}", t!("Settings"), t!("Audio"), target.direction.gain_label())
             };

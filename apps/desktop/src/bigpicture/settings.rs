@@ -123,6 +123,8 @@ pub(super) mod game_input;
 pub(super) mod property_input;
 pub(super) mod recording_property_input;
 mod system;
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(super) use system::GameAudioReadback;
 mod display;
 mod mono_audio;
 mod power;
