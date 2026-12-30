@@ -695,7 +695,7 @@ impl PinLockModal {
         changed
     }
 
-    fn retire_controller_entry(&mut self, count: usize) {
+    pub(super) fn retire_controller_entry(&mut self, count: usize) {
         self.controller_count = Some(count);
         // The same page's existing return target is still subject to its
         // normal owner/visit checks. Only the temporary entry is retired.
@@ -3910,6 +3910,58 @@ mod tests {
         assert_eq!(modal.mandatory_frame_armed(14, true, true), (false, true));
         assert_eq!(modal.mandatory_frame_armed(14, true, true), (false, false));
         assert_eq!(modal.mandatory_frame_armed(15, true, false), (true, false));
+    }
+
+    #[test]
+    fn w53_pin_host_disconnect_reconnect_in_one_batch_retires_draft() {
+        use super::super::BigPicture;
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.pads = 1;
+        bp.pin_session_scope = PinSessionScope::new(Some(17), 3);
+        bp.pin_controller = Some(PinLockController::unconfigured());
+        bp.open_pin_modal(PinModalPurpose::ConfigureNew, 100);
+        {
+            let modal = bp.pin_modal.as_mut().unwrap();
+            assert!(!modal.observe_controller_count(1));
+            modal.stage = ConfigureStage::ConfirmSecond {
+                first_digits: vec![PinInputKey::Digit(4); MIN_PIN_LEN],
+            };
+            modal.digits.push(PinInputKey::Digit(5));
+            modal.focus = KeypadCell::Confirm;
+        }
+        // Same host batch: two observed topology receipts restore the
+        // original numeric count before ROOT can paint.
+        bp.queued.push(Press::A);
+        bp.controllers_connected(0);
+        assert!(bp.queued.is_empty());
+        bp.queued.push(Press::Y);
+        bp.controllers_connected(1);
+        assert!(bp.queued.is_empty() && bp.pin_input_boundary);
+        let modal = bp.pin_modal.as_mut().unwrap();
+        assert!(modal.digits.is_empty() && modal.stage == ConfigureStage::EnterFirst);
+        assert_eq!(modal.focus, KeypadCell::Digit(1));
+        assert!(!modal.observe_controller_count(1));
+        modal.feed_presses(&[(Press::A, false)], 11);
+        assert!(modal.pending_presses.is_empty());
+        assert!(!modal.entry_neutral(11, true));
+        assert_eq!(modal.mandatory_frame_armed(11, true, false), (false, false));
+        assert_eq!(modal.mandatory_frame_armed(12, true, true), (false, true));
+        assert_eq!(modal.mandatory_frame_armed(13, true, false), (true, false));
+        modal.digits.push(PinInputKey::Digit(7));
+
+        // The input-boundary drain used to keep only the last count. Exercise
+        // its actual ordered receipt channel without connecting any device.
+        let (tx, rx) = std::sync::mpsc::channel();
+        bp.pad = Some(rx);
+        assert!(tx.send(super::super::input::PadEvent::Connected(0)).is_ok());
+        assert!(tx.send(super::super::input::PadEvent::Press(Press::A)).is_ok());
+        assert!(tx.send(super::super::input::PadEvent::Connected(1)).is_ok());
+        bp.drain_pad_connection_receipts();
+        assert_eq!(bp.pads, 1);
+        assert!(bp.pin_modal.as_ref().unwrap().digits.is_empty());
+        assert!(bp.pin_modal.as_ref().unwrap().mandatory_input_fenced);
+        assert!(!bp.pin_controller.as_ref().unwrap().is_configured());
     }
 
     #[test]
