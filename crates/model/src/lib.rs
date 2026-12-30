@@ -1838,6 +1838,29 @@ pub struct License {
     pub package_id: Option<u32>,
 }
 
+/// Whether [`Family::preferred`] came from a verified `GetPreferredLenders` read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreferredLendersStatus {
+    /// `GetPreferredLenders` succeeded; entries in `preferred` are authoritative.
+    #[default]
+    Verified,
+    /// `GetPreferredLenders` failed; saved preferences are unknown and must not
+    /// be treated as absent.
+    Unverified,
+}
+
+/// Verified preferred-copy state for one shareable app in a [`Family`] snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PreferredCopyState {
+    /// `GetPreferredLenders` succeeded and reported no saved preference for this app.
+    Absent,
+    /// `GetPreferredLenders` succeeded and uniquely named a current shareable owner.
+    Owner(SteamId),
+    /// Preference could not be verified (RPC failed, app not shareable, or
+    /// duplicate/conflicting/non-owner records were returned for this app).
+    Unverified,
+}
+
 /// Your Steam Family.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Family {
@@ -1864,20 +1887,55 @@ pub struct Family {
     /// Your preferred copy per game: (app, lender).
     #[serde(default)]
     pub preferred: Vec<(AppId, SteamId)>,
+    /// Whether `preferred` came from a verified `GetPreferredLenders` response.
+    #[serde(default)]
+    pub preferred_status: PreferredLendersStatus,
 }
 
 impl Family {
     fn shareable_app(&self, app_id: AppId) -> Option<&SharedApp> {
-        self.shared.iter().find(|a| a.app_id == app_id && !a.excluded)
+        let mut rows = self.shared.iter().filter(|a| a.app_id == app_id);
+        let app = rows.next()?;
+        (rows.next().is_none() && !app.excluded).then_some(app)
     }
 
-    /// The copy Steam has saved as preferred, if it is still shareable.
-    pub fn preferred_copy(&self, app_id: AppId) -> Option<SteamId> {
-        let app = self.shareable_app(app_id)?;
-        self.preferred
+    /// Whether `GetPreferredLenders` succeeded for this snapshot.
+    pub fn preferred_lenders_verified(&self) -> bool {
+        self.preferred_status == PreferredLendersStatus::Verified
+    }
+
+    /// Typed preferred-copy result for `app_id`, separating verified-absent,
+    /// verified unique current owner, and unknown/contradictory states.
+    pub fn preferred_copy_state(&self, app_id: AppId) -> PreferredCopyState {
+        if app_id == 0 || !self.preferred_lenders_verified() {
+            return PreferredCopyState::Unverified;
+        }
+        let Some(app) = self.shareable_app(app_id) else {
+            return PreferredCopyState::Unverified;
+        };
+        if !app.owners.iter().enumerate().all(|(i, id)| *id != 0 && !app.owners[..i].contains(id)) {
+            return PreferredCopyState::Unverified;
+        }
+        let mut matching = self
+            .preferred
             .iter()
-            .find(|(a, owner)| *a == app_id && app.owners.contains(owner))
-            .map(|(_, owner)| *owner)
+            .filter(|(a, _)| *a == app_id)
+            .map(|(_, owner)| *owner);
+        match (matching.next(), matching.next()) {
+            (None, _) => PreferredCopyState::Absent,
+            (Some(owner), None) if owner != 0 && app.owners.contains(&owner) => {
+                PreferredCopyState::Owner(owner)
+            }
+            _ => PreferredCopyState::Unverified,
+        }
+    }
+
+    /// The copy Steam has saved as preferred, only when uniquely verified and still shareable.
+    pub fn preferred_copy(&self, app_id: AppId) -> Option<SteamId> {
+        match self.preferred_copy_state(app_id) {
+            PreferredCopyState::Owner(owner) => Some(owner),
+            PreferredCopyState::Absent | PreferredCopyState::Unverified => None,
+        }
     }
 
     /// The saved preference, or the sole owner when there is no choice.
@@ -2427,18 +2485,56 @@ mod family_tests {
     #[test]
     fn saved_copy_must_still_be_owned_and_shareable() {
         let mut f = family();
-        f.preferred = vec![(10, 7), (10, 3)];
+        f.preferred = vec![(10, 3)];
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Owner(3));
         assert_eq!(f.preferred_copy(10), Some(3));
         assert_eq!(f.active_copy(10), Some(3));
 
         f.set_preferred_copy(10, 2);
         assert_eq!(f.preferred, [(10, 2)]);
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Owner(2));
         assert_eq!(f.preferred_copy(10), Some(2));
 
         f.shared[0].owners = vec![3];
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Unverified);
         assert_eq!(f.preferred_copy(10), None);
         assert_eq!(f.active_copy(10), Some(3));
         assert_eq!(f.active_copy(99), None);
+    }
+
+    #[test]
+    fn preferred_copy_state_separates_absent_unique_owner_and_unverified() {
+        let mut f = family();
+        f.shared.push(SharedApp { app_id: 20, name: "Other".into(), owners: vec![1, 2], excluded: false });
+        f.shared.push(SharedApp { app_id: 30, name: "Third".into(), owners: vec![2, 3], excluded: false });
+
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Absent);
+        assert_eq!(f.preferred_copy(10), None);
+
+        f.preferred_status = PreferredLendersStatus::Unverified;
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Unverified);
+        assert_eq!(f.preferred_copy(10), None);
+        f.preferred = vec![(10, 3)];
+        assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Unverified);
+        assert_eq!(f.preferred_copy(10), None);
+
+        f.preferred_status = PreferredLendersStatus::Verified;
+        for invalid in [
+            vec![(10, 3), (10, 3)],
+            vec![(10, 2), (10, 3)],
+            vec![(10, 7)],
+            vec![(10, 0)],
+            vec![(10, 7), (10, 3)],
+            vec![(10, 3), (10, 7)],
+        ] {
+            f.preferred = invalid;
+            f.preferred.push((20, 2));
+            assert_eq!(f.preferred_copy_state(10), PreferredCopyState::Unverified);
+            assert_eq!(f.preferred_copy(10), None);
+            assert_eq!(f.active_copy(10), None);
+            assert_eq!(f.preferred_copy_state(20), PreferredCopyState::Owner(2));
+            assert_eq!(f.preferred_copy_state(30), PreferredCopyState::Absent);
+        }
     }
 
     #[test]

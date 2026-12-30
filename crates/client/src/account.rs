@@ -5,7 +5,7 @@
 //! Family management actions run through `FamilyGroups`.
 
 use crate::market::Web;
-use model::{AccountSecurity, Family, FamilyInvite, FamilyMember, FamilyRole, FamilyStatus, GuardDevice, License, Purchase, PurchasePage, SharedApp, SharedDlc, SteamId};
+use model::{AccountSecurity, Family, FamilyInvite, FamilyMember, FamilyRole, FamilyStatus, GuardDevice, License, PreferredLendersStatus, Purchase, PurchasePage, SharedApp, SharedDlc, SteamId};
 use net::Connection;
 use proto::webui::*;
 use proto::*;
@@ -109,7 +109,7 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
     } else {
         (Vec::new(), false)
     };
-    let preferred = preferred_lenders(conn, id).await;
+    let (preferred, preferred_status) = preferred_lenders(conn, id).await;
     status.family = Some(Family {
         id,
         name: g.name().to_string(),
@@ -127,6 +127,7 @@ pub async fn family(conn: &Connection, me: SteamId, language: &str) -> Result<Fa
         shared_dlc,
         shared_dlc_complete,
         preferred,
+        preferred_status,
     });
     Ok(status)
 }
@@ -180,16 +181,36 @@ async fn shared_dlc(
     (entries, complete)
 }
 
-/// Your preferred copy per game, as `(app, lender)`.
-async fn preferred_lenders(conn: &Connection, family_id: u64) -> Vec<(u32, SteamId)> {
-    match conn
-        .call::<_, CFamilyGroupsGetPreferredLendersResponse>("FamilyGroups.GetPreferredLenders#1", &CFamilyGroupsGetPreferredLendersRequest { family_groupid: Some(family_id) })
+/// Your preferred copy per game, as `(app, lender)`, plus whether the RPC
+/// succeeded so callers never collapse an RPC error into verified absence.
+async fn preferred_lenders(
+    conn: &Connection,
+    family_id: u64,
+) -> (Vec<(u32, SteamId)>, PreferredLendersStatus) {
+    let response = conn
+        .call::<_, CFamilyGroupsGetPreferredLendersResponse>(
+            "FamilyGroups.GetPreferredLenders#1",
+            &CFamilyGroupsGetPreferredLendersRequest { family_groupid: Some(family_id) },
+        )
         .await
-    {
-        Ok(r) => r.members.iter().flat_map(|m| m.preferred_appids.iter().map(move |a| (*a, m.steamid()))).collect(),
+        .map_err(|e| e.to_string());
+    preferred_lenders_from_response(response)
+}
+
+fn preferred_lenders_from_response(
+    response: Result<CFamilyGroupsGetPreferredLendersResponse, String>,
+) -> (Vec<(u32, SteamId)>, PreferredLendersStatus) {
+    match response {
+        Ok(r) => (
+            r.members
+                .iter()
+                .flat_map(|m| m.preferred_appids.iter().map(move |a| (*a, m.steamid())))
+                .collect(),
+            PreferredLendersStatus::Verified,
+        ),
         Err(e) => {
             tracing::warn!("preferred lenders: {e}");
-            Vec::new()
+            (Vec::new(), PreferredLendersStatus::Unverified)
         }
     }
 }
@@ -242,6 +263,35 @@ fn w14_preferred_copy_requires_a_unique_exact_readback() {
         assert!(!exact_lender_readback(rows.into_iter(), 8));
     }
     assert!(!exact_lender_readback([0].into_iter(), 0));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_m30q_preferred_lenders_error_stays_unverified_and_preserves_raw_rows() {
+    let (rows, status) = preferred_lenders_from_response(Err("synthetic rpc failure".into()));
+    assert!(rows.is_empty());
+    assert_eq!(status, PreferredLendersStatus::Unverified);
+
+    let (empty_rows, empty_status) =
+        preferred_lenders_from_response(Ok(CFamilyGroupsGetPreferredLendersResponse::default()));
+    assert!(empty_rows.is_empty());
+    assert_eq!(empty_status, PreferredLendersStatus::Verified);
+
+    let dup_conflict = CFamilyGroupsGetPreferredLendersResponse {
+        members: vec![
+            CFamilyGroupsGetPreferredLendersResponseFamilyMember {
+                steamid: Some(8),
+                preferred_appids: vec![91, 92],
+            },
+            CFamilyGroupsGetPreferredLendersResponseFamilyMember {
+                steamid: Some(9),
+                preferred_appids: vec![91],
+            },
+        ],
+    };
+    let (raw_rows, raw_status) = preferred_lenders_from_response(Ok(dup_conflict));
+    assert_eq!(raw_status, PreferredLendersStatus::Verified);
+    assert_eq!(raw_rows, vec![(91, 8), (92, 8), (91, 9)]);
 }
 
 /// Validate and trim a Steam Family name before sending it to Steam.
