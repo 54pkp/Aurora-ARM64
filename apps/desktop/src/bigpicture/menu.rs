@@ -1029,7 +1029,8 @@ pub(super) fn open_force_quit(bp: &mut BigPicture, ui: &Ui, app: &super::SteamAp
     {
         return false;
     }
-    let Some(route) = GameStopReview::capture_with_info(&app.state, id) else { return false; };
+    let Some(route) = GameStopReview::capture_explicit_force(&app.state, id)
+        .or_else(|| GameStopReview::capture_with_info(&app.state, id)) else { return false; };
     let origin = bp.focus.current;
     bp.open_menu(now);
     admission.opened = true;
@@ -4676,7 +4677,6 @@ fn main_rows(rows: &mut DrawerRows<'_>, state: &client::State, epochs: (u64, u64
         }
         let label = if GameStopReview::native_ticket_required(state, id) {
             if state.game_exit_status(id) == client::GameExitStatus::Available { t!("Stop game") }
-            else if state.force_exit_review_ticket(id).is_some() { t!("Force quit current game") }
             else { GameStopReview::status_text_in(rows.ui.ctx(), state, id, None, epochs, true) }
         } else { t!("Stop game") };
         if rows.menu_button(menu_id("stop"), icons::STOP, label, "", true) {

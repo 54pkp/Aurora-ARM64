@@ -661,10 +661,15 @@ impl GameStopReview {
         Self::capture_route(Self::native_ticket_required(state, app), state.stop_review_ticket(app))
     }
 
+    /// Only a fresh, distinctly identified Force Quit gesture may open this
+    /// separate review. Generic Exit rows never inspect secondary authority.
+    pub(crate) fn capture_explicit_force(state: &client::State, app: AppId) -> Option<Self> {
+        Self::native_ticket_required(state, app)
+            .then(|| state.force_exit_review_ticket(app).map(Self::ForceReviewed)).flatten()
+    }
+
     pub(crate) fn capture_with_info(state: &client::State, app: AppId) -> Option<Self> {
         Self::capture(state, app)
-            .or_else(|| Self::native_ticket_required(state, app)
-                .then(|| state.force_exit_review_ticket(app).map(Self::ForceReviewed)).flatten())
             .or_else(|| (Self::native_ticket_required(state, app)
             && state.playing == Some(app)).then(|| Self::Informational {
                 submitted: false, receipt: Self::current_exit_outcome(state, app).map(|(ticket, _)| StopReadbackIdentity(ticket)),

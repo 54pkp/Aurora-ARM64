@@ -169,21 +169,7 @@ impl ForceOwned for Scope {
         self.force_peer.as_ref()
     }
 
-    #[cfg(not(test))]
-    fn force_one(&self, process: &OwnedFd) -> Result<(), ()> {
-        // Only the original accepted game peer. No fallback signal by PID,
-        // no scope/launcher/group cleanup, no new privileges.
-        let result = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal, process.as_raw_fd(), libc::SIGKILL,
-                std::ptr::null::<libc::siginfo_t>(), 0u32,
-            )
-        };
-        (result == 0).then_some(()).ok_or(())
-    }
-
-    #[cfg(test)]
-    fn force_one(&self, _: &OwnedFd) -> Result<(), ()> {
-        Err(())
-    }
+    // A pidfd and scope prove process identity, not uninterrupted ownership
+    // of the reviewed window over login/wake/occupancy boundaries. Leave the
+    // secondary path unavailable. Ordinary reviewed exit is unchanged.
 }

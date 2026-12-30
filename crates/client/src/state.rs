@@ -374,6 +374,9 @@ pub struct State {
     pub stop_review_outcome: Option<(crate::StopReviewTicket, u64, crate::GameExitStatus)>,
     pub force_exit_review_binding: Option<(crate::ForceExitReviewTicket, u64)>,
     pub force_exit_review_floor: u64,
+    /// Ordinary receipt floor retired by sleep, identity or occupancy changes.
+    /// A delayed secondary offer cannot reopen an already retired review.
+    pub force_exit_ordinary_floor: u64,
     /// The running game's lobby, if it's in one ("Invite to lobby").
     pub game_lobby: Option<u64>,
     /// The running game's join string, rich presence `connect` ("Invite to game").
@@ -523,10 +526,34 @@ impl State {
             && ticket.matches(self.steam_id, self.launch_epoch, app_id))
             .map(|(_, _, status)| status).unwrap_or(Unavailable)
     }
+    /// Invalidate only secondary authority; never modify the ordinary Closing
+    /// receipt or manufacture a terminal game lifecycle event.
+    pub fn retire_force_exit_review(&mut self) -> Option<crate::ForceExitReviewTicket> {
+        let active = self.force_exit_review_binding.take().map(|(ticket, _)| ticket);
+        for ordinary in [active.map(|ticket| ticket.ordinary),
+            self.stop_review_binding.map(|(ticket, _)| ticket),
+            self.stop_review_outcome.map(|(ticket, _, _)| ticket)].into_iter().flatten() {
+            self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(ordinary.route_nonce);
+        }
+        if let Some(ticket) = active {
+            self.force_exit_review_floor = self.force_exit_review_floor.max(ticket.nonce);
+        }
+        active
+    }
+
+    fn force_exit_origin_current(&self, ordinary: crate::StopReviewTicket) -> bool {
+        ordinary.route_nonce > self.force_exit_ordinary_floor && self.online()
+            && !self.fresh_other_device_playing().is_some_and(|(blocked, app)|
+                blocked && app.is_none_or(|app| app == ordinary.app_id))
+            && !crate::family::copy_occupancy(self, ordinary.app_id)
+                .is_some_and(|report| report.in_use_by_others() != 0)
+    }
+
     /// A pending ordinary Closing receipt is necessary but never sufficient.
     pub fn force_exit_review_ticket(&self, app_id: AppId) -> Option<crate::ForceExitReviewTicket> {
         let (ticket, revision) = self.force_exit_review_binding?;
         (self.game_exit_status(app_id) == crate::GameExitStatus::Closing
+            && self.force_exit_origin_current(ticket.ordinary)
             && self.playing_revision == revision
             && ticket.matches(self.steam_id, self.launch_epoch, app_id)
             && self.stop_review_outcome == Some((ticket.ordinary, revision, crate::GameExitStatus::Closing)))
@@ -1153,6 +1180,13 @@ impl State {
 
     pub fn apply(&mut self, e: &Event) {
         let Some(projected) = self.project_login_event(e) else { return; };
+        if matches!(projected.as_ref(), Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
+            | Event::LoginCancelled | Event::LoginFailed(_) | Event::ConnectionError { .. })
+            || matches!(projected.as_ref(), Event::Link(link) if *link != crate::Link::Online)
+        {
+            self.retire_force_exit_review();
+        }
+        let force_exit_floor = self.force_exit_ordinary_floor;
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
         let friend_groups_floor = self.friend_groups.epoch_floor();
@@ -1161,6 +1195,7 @@ impl State {
         let notification_floor = self.notification_read_epoch_floor;
         let prior = self.connection_attempt;
         self.apply_projected(&projected);
+        self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(force_exit_floor);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
         self.friend_groups.preserve_floor(friend_groups_floor);
         self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
@@ -1729,7 +1764,13 @@ impl State {
                 }
             }
             Event::FamilyRunningApps { steam_id, family_id, apps } => {
+                let app = self.playing.filter(|_| self.stop_review_binding.is_some()
+                    || self.stop_review_outcome.is_some() || self.force_exit_review_binding.is_some());
+                let before = app.and_then(|id| crate::family::copy_occupancy(self, id));
                 crate::family::apply_running_report(self, *steam_id, *family_id, apps);
+                if before != app.and_then(|id| crate::family::copy_occupancy(self, id)) {
+                    self.retire_force_exit_review();
+                }
             }
             Event::PreferredCopyChanged { steam_id, family_id, app_id, lender, result, .. } => {
                 if self.phase == Phase::LoggedIn && self.online() && self.steam_id != 0
@@ -2379,6 +2420,10 @@ impl State {
             }
             Event::OtherDevicePlaying { owner, epoch, blocked, app_id } => {
                 if self.online() && self.steam_id != 0 && self.steam_id == *owner && self.launch_epoch == *epoch {
+                    if *blocked == Some(true) && self.playing.is_some()
+                        && app_id.is_none_or(|id| self.playing == Some(id)) {
+                        self.retire_force_exit_review();
+                    }
                     self.other_device_playing = blocked.map(|value| (value, *app_id, std::time::Instant::now()));
                     if *blocked == Some(true) && self.cloud_presentation_epoch_current()
                         && let Some(app) = *app_id && app != 0
@@ -2452,6 +2497,7 @@ impl State {
             }
             Event::ForceExitReviewReady { ticket } => {
                 if ticket.nonce > self.force_exit_review_floor
+                    && self.force_exit_origin_current(ticket.ordinary)
                     && self.game_exit_status(ticket.ordinary.app_id) == crate::GameExitStatus::Closing
                     && ticket.matches(self.steam_id, self.launch_epoch, ticket.ordinary.app_id)
                     && self.stop_review_outcome == Some((ticket.ordinary, self.playing_revision, crate::GameExitStatus::Closing))
@@ -6945,6 +6991,39 @@ mod w32_stop_review_state_tests {
         assert_eq!(s.game_exit_status(42), Unavailable);
         s.apply(&outcome(b, Closing));
         assert_eq!(s.game_exit_status(42), Unavailable);
+    }
+
+    #[test]
+    fn m24h_wake_or_remote_occupation_retires_even_a_late_secondary_offer_only() {
+        use crate::GameExitStatus::Closing;
+        for already_presented in [false, true] {
+            for remote in [false, true] {
+                let mut s = State { steam_id: 7, launch_epoch: 9, phase: Phase::LoggedIn,
+                    account: "fixture".into(), ..Default::default() };
+                let ordinary = ticket(7, 9, 42, 10);
+                let force = crate::ForceExitReviewTicket { ordinary, nonce: 30 };
+                let ready = Event::ForceExitReviewReady { ticket: force };
+                s.apply(&Event::GameStarted { app_id: 42 });
+                s.apply(&Event::StopReviewReady { ticket: ordinary });
+                s.apply(&Event::StopReviewOutcome { ticket: ordinary, status: Closing });
+                s.apply(&Event::StopReviewRevoked { ticket: ordinary });
+                if already_presented {
+                    s.apply(&ready);
+                    assert_eq!(s.force_exit_review_ticket(42), Some(force));
+                }
+                if remote {
+                    s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 9, blocked: Some(true), app_id: Some(42) });
+                    s.apply(&Event::OtherDevicePlaying { owner: 7, epoch: 9, blocked: Some(false), app_id: Some(42) });
+                } else {
+                    assert_eq!(s.retire_force_exit_review(), already_presented.then_some(force));
+                }
+                s.apply(&ready);
+                s.apply(&Event::ForceExitReviewReady { ticket: crate::ForceExitReviewTicket { ordinary, nonce: 31 } });
+                assert_eq!(s.force_exit_review_ticket(42), None);
+                assert_eq!(s.game_exit_status(42), Closing);
+                assert_eq!(s.playing, Some(42));
+            }
+        }
     }
 
     #[test]

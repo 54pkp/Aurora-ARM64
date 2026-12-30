@@ -10552,6 +10552,11 @@ impl SteamApp {
         let observed_stamp = monitor.input().stamp();
         let input_stamp = (!monitor.has_pending() && observed_stamp.is_action(action))
             .then_some(observed_stamp);
+        // A secondary review presented before this transition cannot be reused
+        // by a held key or a delayed offer, even if the AppId stayed the same.
+        if let Some(ticket) = self.state.retire_force_exit_review() {
+            self.client.send(Command::CancelForceExitReview { ticket });
+        }
         retire_old_wake_targets(&mut self.pending_wake_focus_restore, &mut self.wake_display_rx);
         self.bigpicture.invalidate_input(ctx, action.preparing());
         use crate::bigpicture::system::accessibility::reader::ResumeBoundary;
