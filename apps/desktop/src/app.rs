@@ -5298,6 +5298,7 @@ fn w52_resume_transition_retires_queued_health_and_one_shot_focus() {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 struct WakeDisplayReport {
+    input_stamp: Option<crate::odin_resume::InputStamp>,
     drm: crate::odin_sway::drm_probe::WakeDisplayStatus,
     sway: Option<crate::odin_sway::feedback::OutputSummary>,
     controller_health: Option<crate::odin_resume::recovery::ControllerDbusHealth>,
@@ -6627,6 +6628,7 @@ impl SteamApp {
             // Share the generation with the single SDL reader on this egui
             // context. No global listener, second subscription or saved data.
             if let Some(m) = &monitor {
+                crate::odin_resume::Input::install_output_gate(&cc.egui_ctx);
                 cc.egui_ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, m.input()));
             }
             monitor
@@ -10393,7 +10395,8 @@ impl SteamApp {
         }
     }
 
-    fn spawn_readonly_wake_display_check(&mut self, ctx: &egui::Context, query_sway: bool) {
+    fn spawn_readonly_wake_display_check(&mut self, ctx: &egui::Context, query_sway: bool,
+        input_stamp: Option<crate::odin_resume::InputStamp>) {
         let (tx, rx) = mpsc::channel();
         self.wake_display_rx = Some(rx);
         let ctx = ctx.clone();
@@ -10414,7 +10417,7 @@ impl SteamApp {
             } else {
                 None
             };
-            let _ = tx.send(WakeDisplayReport { drm, sway, controller_health });
+            let _ = tx.send(WakeDisplayReport { input_stamp, drm, sway, controller_health });
             ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
@@ -10480,12 +10483,13 @@ impl SteamApp {
         &mut self,
         ctx: &egui::Context,
         effects: crate::odin_resume::recovery::WakeEffects,
+        input_stamp: Option<crate::odin_resume::InputStamp>,
     ) {
         use crate::odin_resume::recovery::{GameReconciliation, ROUTE_POLL_INTERVAL};
         debug_assert!(!effects.display.allow_dpms_toggle);
         self.apply_pad_refresh(effects.pad_refresh);
         if !self.exiting && effects.display.verify_drm_readonly {
-            self.spawn_readonly_wake_display_check(ctx, effects.display.verify_sway_outputs_readonly);
+            self.spawn_readonly_wake_display_check(ctx, effects.display.verify_sway_outputs_readonly, input_stamp);
         }
         match effects.reconciliation {
             GameReconciliation::GameExitedRestoreBigPicture { app_id }
@@ -10539,6 +10543,11 @@ impl SteamApp {
                 &mut self.pending_wake_focus_restore, &mut self.wake_display_rx) || paused;
         };
         let action = transition.action;
+        // Capture the exact consumed transition, not a newer watch action
+        // which may arrive before the UI completes its cleanup.
+        let observed_stamp = monitor.input().stamp();
+        let input_stamp = (!monitor.has_pending() && observed_stamp.is_action(action))
+            .then_some(observed_stamp);
         retire_old_wake_targets(&mut self.pending_wake_focus_restore, &mut self.wake_display_rx);
         self.bigpicture.invalidate_input(ctx, action.preparing());
         use crate::bigpicture::system::accessibility::reader::ResumeBoundary;
@@ -10622,17 +10631,20 @@ impl SteamApp {
                     current,
                     transition.overtook_prepare,
                 );
-                self.apply_wake_effects(ctx, effects);
+                self.apply_wake_effects(ctx, effects, input_stamp);
             }
             crate::odin_resume::Action::Reconnected => {
                 let effects = self.resume_recovery.on_reconnected(std::time::Instant::now(), current);
-                self.apply_wake_effects(ctx, effects);
+                self.apply_wake_effects(ctx, effects, input_stamp);
             }
             crate::odin_resume::Action::MonitorLost => {
                 self.resume_recovery.on_monitor_lost();
             }
         }
         self.recheck_viewport = action.needs_recheck() && !self.exiting;
+        if let Some(stamp) = input_stamp {
+            crate::odin_resume::Input::output_cleanup(ctx, stamp);
+        }
         true
     }
 
@@ -10652,7 +10664,11 @@ impl SteamApp {
             self.wake_display_rx = None;
             if let Ok(report) = result {
                 debug_assert_eq!(report.drm.dpms_writes_performed, 0);
-                if let Some(warning) = report.drm.advisory_warning() {
+                let drm_warning = report.drm.advisory_warning();
+                let output_ready = report.drm.has_ready_output() || report.sway.as_ref()
+                    .is_some_and(|s| s.internal_active || s.external_active);
+                let known_not_ready = drm_warning.is_some();
+                if let Some(warning) = drm_warning {
                     tracing::warn!("{warning}");
                 }
                 tracing::info!(
@@ -10683,6 +10699,9 @@ impl SteamApp {
                     if !self.demo {
                         client::pads::soft_reprobe_controllers();
                     }
+                }
+                if let Some(stamp) = report.input_stamp {
+                    crate::odin_resume::Input::output_witness(ctx, stamp, output_ready, known_not_ready);
                 }
             }
         }
@@ -11351,13 +11370,31 @@ impl eframe::App for SteamApp {
                     pads = self.bigpicture.pads, "Odin viewport after wake or reconnect"
                 );
             }
+            // A new focused viewport sample with real geometry is positive
+            // local output evidence, even if the advisory DRM read is absent.
+            // Hidden game/launcher routes use the exact read-only display
+            // receipt; an unavailable probe has only a bounded logical fallback.
+            if raw_input.viewport_id == egui::ViewportId::ROOT && raw_input.focused
+                && raw_input.viewports.get(&egui::ViewportId::ROOT).is_some_and(|v|
+                    v.inner_rect.is_some_and(|r| r.is_finite() && r.is_positive())
+                    && v.native_pixels_per_point.is_some_and(|x| x.is_finite() && x > 0.0))
+                && let Some(stamp) = crate::odin_resume::Input::current_stamp(_ctx)
+            {
+                crate::odin_resume::Input::output_witness(_ctx, stamp, true, false);
+            }
             let discard = std::mem::take(&mut self.discard_resume_input);
-            if paused || discard {
+            let blocked = paused || discard || crate::odin_resume::Input::output_blocked(_ctx);
+            crate::odin_resume::Input::filter_wake_touches(_ctx, raw_input, blocked);
+            if blocked {
                 if raw_input.viewport_id == egui::ViewportId::ROOT {
                     self.reset_voice_ptt();
                 }
                 crate::bigpicture::input::revoke_voice_input(_ctx);
-                raw_input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)));
+                // Keep only focus and genuine cancellation of old native
+                // contacts. Their pointer projections are never delivered.
+                raw_input.events.retain(|e| matches!(e, egui::Event::WindowFocused(_)
+                    | egui::Event::PointerGone
+                    | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
                 raw_input.events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
                 return;
             }

@@ -1388,7 +1388,12 @@ pub fn spawn(ctx: egui::Context) -> mpsc::Receiver<PadEvent> {
             }));
             ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, route));
         }
-        client::pads::subscribe_launcher_pads_stamped(input.map(|i| i.receiver()))
+        let output = Input::output_gate(&ctx);
+        client::pads::subscribe_launcher_pads_with_stamp(move || match (&input, &output) {
+            (Some(input), Some(output)) => output.capture(input),
+            (Some(input), None) => input.stamp(),
+            (None, _) => InputStamp::default(),
+        })
     };
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let frames = client::subscribe_launcher_pads();
@@ -2849,6 +2854,12 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut stamp = InputStamp::default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let output = Input::output_gate(&ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut wake_samples = Input::sample_track();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let mut output_was_ready = true;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let focus = ctx.data(|d| d.get_temp::<PadFocus>(egui::Id::NULL)).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let mut seen_focus = 0;
@@ -2890,15 +2901,22 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let frame = if let Some(input) = &input {
             let current = input.stamp();
-            if current != stamp {
+            let ready = input.accepts(current) && output.as_ref().is_none_or(|gate| gate.permits(current));
+            let changed = current != stamp;
+            let keep = !changed || wake_samples.transition(current);
+            if changed || (output_was_ready && !ready) {
                 paint_qam_fps_pad(&ctx, None);
                 pad_voice::arm(None);
                 revoked_force_quit = force_quit.revoke().or(revoked_force_quit);
                 force_quit_raw = client::LauncherPadFrame::default();
                 reader_view.retire();
                 stamp = current;
-                for pad in held.values_mut() {
-                    pad.rebaseline(pad.last_raw);
+                if keep {
+                    for pad in held.values_mut() {
+                        pad.rebaseline(pad.last_raw);
+                    }
+                } else {
+                    held.clear();
                 }
                 presses.clear();
                 connected = None;
@@ -2909,19 +2927,28 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 // Keep the last published visibility until the normal sender
                 // can publish the first valid false for this new input epoch.
             }
-            // SDL sends changes only. Remember the last raw state even while
-            // paused, never assume the first frame after wake is a baseline.
-            if let Ok((published, raw)) = &frame
-                && (*published != stamp || !input.accepts(stamp))
-            {
-                reader_view.retire();
-                let mut previous = std::mem::take(&mut held);
-                held.extend(raw.pads.iter().map(|p| {
-                    let mut state = previous.remove(&p.id).unwrap_or_default();
-                    state.rebaseline(*p);
-                    (p.id, state)
-                }));
-                publish_guide_family(&ctx, 0);
+            output_was_ready = ready;
+            // SDL sends changes only. A sample taken while the output fence
+            // was closed may establish physical levels, never an edge. Do
+            // not let a late prior generation overwrite an observed current
+            // pad, including a same-number replacement after rapid wakes.
+            if let Ok((published, raw)) = &frame {
+                match wake_samples.observe(*published, ready) {
+                    Some(true) => {}
+                    Some(false) => {
+                        reader_view.retire();
+                        let mut previous = std::mem::take(&mut held);
+                        held.extend(raw.pads.iter().map(|p| {
+                            let mut state = previous.remove(&p.id).unwrap_or_default();
+                            state.rebaseline(*p);
+                            (p.id, state)
+                        }));
+                        publish_guide_family(&ctx, 0);
+                        continue;
+                    }
+                    None => continue,
+                }
+            } else if !ready && matches!(&frame, Err(mpsc::RecvTimeoutError::Timeout)) {
                 continue;
             }
             frame.map(|(_, raw)| raw)
@@ -3014,6 +3041,9 @@ fn read_pads(frames: mpsc::Receiver<SampleFrame>, tx: mpsc::Sender<PadEvent>, ct
                 // Same lock order as invalidate_input: route, then watch.
                 let mut route = route.as_ref().map(|r| r.lock().unwrap_or_else(|e| e.into_inner()));
                 let Some(sent) = input.if_current(stamp, || {
+                    if output.as_ref().is_some_and(|gate| !gate.permits(stamp)) {
+                        return true;
+                    }
                     if let Some(route) = &mut route {
                         route.rotate(stamp);
                         deliver(&route.tx, e)
@@ -4692,6 +4722,91 @@ mod tests {
                 _ => None,
             }).collect();
             assert_eq!(presses, [Press::A]);
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn w52_resume_output_pending_sample_never_replays_held_chord_trigger_or_touch() {
+        use crate::odin_resume::Action;
+        let ctx = egui::Context::default();
+        let (input, publish) = Input::test_pair();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+        Input::install_output_gate(&ctx);
+        let gate = Input::output_gate(&ctx).unwrap();
+        let (send, frames) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let frame = |pad| LauncherPadFrame { connected: 1, pads: vec![pad] };
+        let mut held_pad = client::LauncherPadSample {
+            id: 1, buttons: BTN_GUIDE | BTN_B, lt: 0.9, rt: 0.8, ..Default::default()
+        };
+        held_pad.touchpads[0].down = true;
+        held_pad.touchpads[1].down = true;
+        send.send((gate.capture(&input), frame(held_pad))).unwrap();
+        // Two fast wakes overtake the reader; the old id is no witness for
+        // the replacement and the first held frame was captured pre-ready.
+        for _ in 0..2 {
+            publish(Action::PrepareForSleep);
+            publish(Action::Resume);
+        }
+        Input::output_cleanup(&ctx, input.stamp());
+        let pre_ready = gate.capture(&input);
+        assert!(!gate.permits(input.stamp()));
+        held_pad.id = 2;
+        Input::output_witness(&ctx, input.stamp(), true, false);
+        let ready = gate.capture(&input);
+        assert_ne!(pre_ready, ready);
+        // Consume the captured pre-ready frame only after readiness opened.
+        send.send((pre_ready, frame(held_pad))).unwrap();
+        send.send((ready, frame(held_pad))).unwrap();
+        send.send((ready, frame(client::LauncherPadSample { id: 2, ..Default::default() }))).unwrap();
+        send.send((ready, frame(client::LauncherPadSample { id: 2, buttons: BTN_B, ..Default::default() }))).unwrap();
+        send.send((ready, frame(client::LauncherPadSample { id: 2, ..Default::default() }))).unwrap();
+        drop(send);
+        read_pads(frames, tx, ctx);
+        let presses: Vec<_> = rx.try_iter().filter_map(|e| match e {
+            PadEvent::Press(p) => Some(p),
+            _ => None,
+        }).collect();
+        assert_eq!(presses, [Press::B]);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn w52_resume_output_ready_first_real_edge_survives_missing_intermediate_read() {
+        use crate::odin_resume::Action;
+        for id in [1, 2] {
+            let ctx = egui::Context::default();
+            let (input, publish) = Input::test_pair();
+            ctx.data_mut(|d| d.insert_temp(egui::Id::NULL, input.clone()));
+            Input::install_output_gate(&ctx);
+            let gate = Input::output_gate(&ctx).unwrap();
+            let (send, frames) = mpsc::channel();
+            let (tx, rx) = mpsc::channel();
+            let frame = |id, buttons| LauncherPadFrame {
+                connected: 1, pads: vec![client::LauncherPadSample { id, buttons, ..Default::default() }],
+            };
+            send.send((gate.capture(&input), frame(1, 0))).unwrap();
+            publish(Action::PrepareForSleep);
+            publish(Action::Resume);
+            Input::output_cleanup(&ctx, input.stamp());
+            Input::output_witness(&ctx, input.stamp(), true, false);
+            let ready = gate.capture(&input);
+            send.send((ready, frame(id, BTN_B))).unwrap();
+            send.send((ready, frame(id, 0))).unwrap();
+            if id != 1 {
+                // Unknown physical source requires one baseline/release,
+                // then its very first real new press is admitted.
+                send.send((ready, frame(id, BTN_B))).unwrap();
+                send.send((ready, frame(id, 0))).unwrap();
+            }
+            drop(send);
+            read_pads(frames, tx, ctx);
+            let presses: Vec<_> = rx.try_iter().filter_map(|e| match e {
+                PadEvent::Press(p) => Some(p),
+                _ => None,
+            }).collect();
+            assert_eq!(presses, [Press::B]);
         }
     }
 

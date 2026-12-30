@@ -15,6 +15,9 @@ pub(crate) struct InputStamp {
     // deliberately not emitted until the existing debounce window settles.
     clock_settling: bool,
     pub(super) action: Option<Action>,
+    // Set only on the private copy taken immediately before an SDL sample.
+    // The monitor watch and transition generation never carry this bit.
+    sampled_before_output: bool,
 }
 
 impl InputStamp {
@@ -57,9 +60,249 @@ impl InputStamp {
     pub(super) fn sleep_seq(self) -> u64 {
         self.sleep_seq
     }
+
+    pub(crate) fn is_action(self, action: Action) -> bool {
+        self.action == Some(action)
+    }
+
+    fn needs_output(self) -> bool {
+        matches!(self.action, Some(Action::Resume | Action::Reconnected))
+    }
+
+    fn boundary(mut self) -> Self {
+        self.sampled_before_output = false;
+        self
+    }
+
+    // An adjacent prepare/clock settle + wake can legitimately overtake
+    // the reader. Older cycles cannot establish continuity for a new seat.
+    fn accepts_baseline_from(self, prior: Self) -> bool {
+        let prior = prior.boundary();
+        let steps = self.generation.wrapping_sub(prior.generation);
+        if self.boundary() == prior { return true; }
+        if self.is_action(Action::Reconnected) || prior.is_action(Action::MonitorLost) {
+            return false;
+        }
+        steps == 1 ||
+            (steps == 2 && self.is_action(Action::Resume)
+                && prior.resume_seq.wrapping_add(1) == self.resume_seq
+                && (prior.sleep_seq == self.sleep_seq || prior.sleep_seq.wrapping_add(1) == self.sleep_seq)
+                && !prior.is_action(Action::MonitorLost))
+    }
+}
+
+// This is an input-only availability fence. It does not delay logind,
+// request output changes, or turn a probe into a hardware receipt.
+const OUTPUT_WITNESS_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+#[derive(Default)]
+struct WakeOutputState {
+    cleanup: Option<(InputStamp, std::time::Instant)>,
+    ready: bool,
+    known_not_ready: bool,
+}
+
+impl WakeOutputState {
+    fn clean(&mut self, stamp: InputStamp, now: std::time::Instant) {
+        if self.cleanup.is_none_or(|(old, _)| old != stamp) {
+            *self = Self { cleanup: Some((stamp, now)), ..Default::default() };
+        }
+    }
+
+    fn witness(&mut self, stamp: InputStamp, ready: bool, known_not_ready: bool) {
+        if self.cleanup.is_some_and(|(current, _)| current == stamp) {
+            self.ready |= ready;
+            self.known_not_ready |= known_not_ready;
+        }
+    }
+
+    fn permits(&self, stamp: InputStamp, now: std::time::Instant) -> bool {
+        if stamp.blocks_input() { return false; }
+        // Initial awake or MonitorLost retains the existing safe local exit.
+        if !stamp.needs_output() { return true; }
+        self.cleanup.is_some_and(|(current, since)| current == stamp
+            && (self.ready || (!self.known_not_ready
+                && now.saturating_duration_since(since) >= OUTPUT_WITNESS_BUDGET)))
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct WakeInputGate(std::sync::Arc<std::sync::Mutex<WakeOutputState>>);
+
+impl WakeInputGate {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeOutputState> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn permits(&self, stamp: InputStamp) -> bool {
+        self.lock().permits(stamp, std::time::Instant::now())
+    }
+
+    // Capture BEFORE the upstream service samples the pad. A pending sample
+    // must remain a baseline even if output becomes ready before dequeue.
+    pub(crate) fn capture(&self, input: &Input) -> InputStamp {
+        let mut stamp = input.stamp();
+        stamp.sampled_before_output = !self.permits(stamp);
+        stamp
+    }
+}
+
+// Per-reader continuity; neither an ancient frame nor a delayed old frame
+// after a current sample can overwrite the new physical baseline.
+#[derive(Default)]
+pub(crate) struct WakeSampleTrack {
+    current: InputStamp,
+    last_raw: Option<InputStamp>,
+    seen_current: bool,
+}
+
+impl WakeSampleTrack {
+    // Return whether the previously observed physical inventory may remain.
+    pub(crate) fn transition(&mut self, current: InputStamp) -> bool {
+        let keep = self.last_raw.is_some_and(|old| current.accepts_baseline_from(old));
+        if !keep { self.last_raw = None; }
+        self.current = current;
+        self.seen_current = false;
+        keep
+    }
+
+    // Some(true) dispatch, Some(false) baseline only, None discard. Only a
+    // current actual sample can lift a per-control release fence.
+    pub(crate) fn observe(&mut self, published: InputStamp, dispatch_ready: bool) -> Option<bool> {
+        let boundary = published.boundary();
+        if boundary == self.current {
+            self.last_raw = Some(boundary);
+            self.seen_current = true;
+            return Some(dispatch_ready && !published.sampled_before_output);
+        }
+        if !self.seen_current && self.current.accepts_baseline_from(boundary)
+            && self.last_raw.is_none_or(|old| boundary.accepts_baseline_from(old))
+        {
+            self.last_raw = Some(boundary);
+            return Some(false);
+        }
+        None
+    }
+}
+
+// The egui pointer reset does not clear its private touch-device state.
+// Remember actual contacts per viewport and cancel, never click, at wake.
+// A changed id or missing start is not a release for an old contact.
+type TouchKey = (egui::TouchDeviceId, egui::TouchId);
+#[derive(Clone, Default)]
+struct WakeRawTouches {
+    stamp: Option<InputStamp>,
+    active: Vec<(TouchKey, egui::Pos2)>,
+    fenced: Vec<TouchKey>,
+    retired: bool,
+    was_blocked: bool,
+}
+
+impl WakeRawTouches {
+    fn filter(&mut self, stamp: InputStamp, blocked: bool, events: &mut Vec<egui::Event>) {
+        use egui::{Event, TouchPhase};
+        let changed = self.stamp.map_or(stamp != InputStamp::default(), |old| old != stamp);
+        self.stamp = Some(stamp);
+        let mut cancel = Vec::new();
+        let closed = blocked && !self.was_blocked;
+        self.was_blocked = blocked;
+        if changed || closed {
+            self.retired = true;
+            for ((device_id, id), pos) in self.active.drain(..) {
+                if !self.fenced.contains(&(device_id,id)) { self.fenced.push((device_id,id)); }
+                cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+            }
+        }
+        let mut retired_batch = !cancel.is_empty();
+        events.retain(|event| {
+            let Event::Touch { device_id, id, phase, pos, .. } = *event else { return true; };
+            let key = (device_id,id);
+            let ended = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
+            if blocked || self.fenced.contains(&key) {
+                if ended {
+                    self.fenced.retain(|old| *old != key);
+                } else if !self.fenced.contains(&key) {
+                    self.fenced.push(key);
+                    cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+                }
+                retired_batch = true;
+                return false;
+            }
+            if phase == TouchPhase::Start {
+                self.active.retain(|(old,_)| *old != key);
+                self.active.push((key,pos));
+                return true;
+            }
+            if let Some((_, old_pos)) = self.active.iter_mut().find(|(old,_)| *old == key) {
+                *old_pos = pos;
+                if ended { self.active.retain(|(old,_)| *old != key); }
+                return true;
+            }
+            if self.retired {
+                // A touch already in progress when the native surface
+                // resumes has no admissible new Start.
+                if !ended { self.fenced.push(key); }
+                cancel.push(Event::Touch { device_id, id, phase: TouchPhase::Cancel, pos, force: None });
+                retired_batch = true;
+                return false;
+            }
+            true
+        });
+        if retired_batch {
+            // The projected primary pointer may correspond to any finger in
+            // a multi-contact raw batch. Retire that projection together.
+            events.retain(|e| !matches!(e, Event::PointerButton { .. } | Event::PointerMoved(_)));
+            events.push(Event::PointerGone);
+        }
+        events.extend(cancel);
+    }
 }
 
 impl Input {
+    pub(crate) fn filter_wake_touches(ctx: &egui::Context, raw: &mut egui::RawInput, blocked: bool) {
+        let Some(stamp) = Self::current_stamp(ctx) else { return; };
+        let key = egui::Id::unique(("odin-resume-raw-touches", raw.viewport_id));
+        let mut fence = ctx.data(|d| d.get_temp::<WakeRawTouches>(key)).unwrap_or_default();
+        fence.filter(stamp, blocked, &mut raw.events);
+        ctx.data_mut(|d| d.insert_temp(key, fence));
+    }
+
+    fn output_key() -> egui::Id {
+        egui::Id::unique("odin-resume-input-output-gate")
+    }
+
+    pub(crate) fn install_output_gate(ctx: &egui::Context) {
+        ctx.data_mut(|d| d.insert_temp(Self::output_key(), WakeInputGate::default()));
+    }
+
+    pub(crate) fn output_gate(ctx: &egui::Context) -> Option<WakeInputGate> {
+        ctx.data(|d| d.get_temp(Self::output_key()))
+    }
+
+    pub(crate) fn sample_track() -> WakeSampleTrack { WakeSampleTrack::default() }
+
+    pub(crate) fn current_stamp(ctx: &egui::Context) -> Option<InputStamp> {
+        ctx.data(|d| d.get_temp::<Self>(egui::Id::NULL)).map(|input| input.stamp())
+    }
+
+    // Watch read lock serializes against actual transition invalidation;
+    // gate lock has no route/UI calls while held.
+    pub(crate) fn output_cleanup(ctx: &egui::Context, stamp: InputStamp) {
+        if let (Some(input), Some(gate)) = (ctx.data(|d| d.get_temp::<Self>(egui::Id::NULL)), Self::output_gate(ctx)) {
+            let _ = input.if_current(stamp, || gate.lock().clean(stamp, std::time::Instant::now()));
+        }
+    }
+
+    pub(crate) fn output_witness(ctx: &egui::Context, stamp: InputStamp, ready: bool, known_not_ready: bool) {
+        if let (Some(input), Some(gate)) = (ctx.data(|d| d.get_temp::<Self>(egui::Id::NULL)), Self::output_gate(ctx)) {
+            let _ = input.if_current(stamp, || gate.lock().witness(stamp, ready, known_not_ready));
+        }
+    }
+
+    pub(crate) fn output_blocked(ctx: &egui::Context) -> bool {
+        Self::current_stamp(ctx).zip(Self::output_gate(ctx)).is_some_and(|(stamp, gate)| !gate.permits(stamp))
+    }
+
     #[cfg(test)]
     pub(crate) fn test_pair() -> (Self, impl Fn(Action)) {
         let (tx, rx) = watch::channel(InputStamp::default());
@@ -190,4 +433,107 @@ mod tests {
         drop(tx);
         assert!(!input.accepts(current));
     }
+    #[test]
+    fn w52_wake_output_gate_retires_pre_ready_queued_samples_and_old_reports() {
+        let at = std::time::Instant::now();
+        let mut stamp = InputStamp::default();
+        let mut output = WakeOutputState::default();
+        let mut reader = WakeSampleTrack::default();
+        assert_eq!(reader.observe(stamp, true), Some(true));
+        stamp.invalidate(Action::PrepareForSleep);
+        let sleep = stamp;
+        stamp.invalidate(Action::Resume);
+        let wake = stamp;
+        assert!(reader.transition(wake));
+        assert!(!output.permits(wake, at));
+        output.clean(wake, at);
+        let mut queued = wake;
+        queued.sampled_before_output = true;
+        output.witness(wake, true, false);
+        assert!(output.permits(wake, at));
+        assert_eq!(reader.observe(queued, true), Some(false));
+        assert_eq!(reader.observe(sleep, true), None);
+        assert_eq!(reader.observe(wake, true), Some(true));
+        stamp.invalidate(Action::PrepareForSleep);
+        stamp.invalidate(Action::Resume);
+        let second = stamp;
+        assert!(reader.transition(second));
+        output.clean(second, at);
+        output.witness(wake, true, false);
+        assert!(!output.permits(second, at));
+        output.witness(second, true, false);
+        assert_eq!(reader.observe(second, true), Some(true));
+    }
+
+    #[test]
+    fn w52_wake_output_gate_no_sample_is_not_permanent_and_known_negative_needs_witness() {
+        let at = std::time::Instant::now();
+        let mut stamp = InputStamp::default();
+        let mut output = WakeOutputState::default();
+        stamp.invalidate(Action::Resume);
+        assert!(!output.permits(stamp, at + OUTPUT_WITNESS_BUDGET));
+        output.clean(stamp, at);
+        assert!(!output.permits(stamp, at));
+        assert!(output.permits(stamp, at + OUTPUT_WITNESS_BUDGET));
+        stamp.invalidate(Action::PrepareForSleep);
+        stamp.invalidate(Action::Resume);
+        output.clean(stamp, at);
+        output.witness(stamp, false, true);
+        assert!(!output.permits(stamp, at + OUTPUT_WITNESS_BUDGET));
+        output.witness(stamp, true, false);
+        assert!(output.permits(stamp, at));
+        stamp.invalidate(Action::MonitorLost);
+        assert!(output.permits(stamp, at));
+    }
+
+    #[test]
+    fn w52_wake_native_contacts_cancel_old_multitouch_and_admit_new_start() {
+        use egui::{Event, TouchPhase, PointerButton, TouchDeviceId, TouchId};
+        let touch = |id, phase| Event::Touch { device_id: TouchDeviceId(1),
+            id: TouchId(id), phase, pos: egui::pos2(10.0, 20.0), force: None };
+        let pointer = || Event::PointerButton { pos: egui::pos2(10.0,20.0),
+            button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        let mut fence = WakeRawTouches::default();
+        let mut stamp = InputStamp::default();
+        let mut events = vec![touch(1, TouchPhase::Start),touch(2, TouchPhase::Start),pointer()];
+        fence.filter(stamp, false, &mut events);
+        assert_eq!(events.len(), 3);
+        stamp.invalidate(Action::PrepareForSleep);
+        events.clear();
+        fence.filter(stamp, true, &mut events);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::Touch { phase: TouchPhase::Cancel, .. })).count(), 2);
+        stamp.invalidate(Action::Resume);
+        events = vec![touch(1, TouchPhase::Move),touch(2, TouchPhase::Move),pointer()];
+        fence.filter(stamp, false, &mut events);
+        assert!(events.iter().all(|e| matches!(e, Event::PointerGone)));
+        events = vec![touch(1, TouchPhase::End),touch(2, TouchPhase::End),pointer()];
+        fence.filter(stamp, false, &mut events);
+        assert!(events.iter().all(|e| matches!(e, Event::PointerGone)));
+        events = vec![touch(1, TouchPhase::Start),pointer()];
+        fence.filter(stamp, false, &mut events);
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, .. })));
+        events = vec![touch(99, TouchPhase::Move),pointer()];
+        fence.filter(stamp, false, &mut events);
+        assert!(events.iter().all(|e| matches!(e, Event::PointerGone | Event::Touch { phase: TouchPhase::Cancel, .. })));
+        assert!(events.iter().any(|e| matches!(e, Event::Touch { id: TouchId(99), phase: TouchPhase::Cancel, .. })));
+    }
+
+    #[test]
+    fn w52_rapid_cycles_do_not_reseed_current_pad_from_ancient_generation() {
+        let mut stamp = InputStamp::default();
+        let old = stamp;
+        let mut reader = WakeSampleTrack::default();
+        assert_eq!(reader.observe(old, true), Some(true));
+        for _ in 0..2 {
+            stamp.invalidate(Action::PrepareForSleep);
+            stamp.invalidate(Action::Resume);
+        }
+        assert!(!reader.transition(stamp));
+        assert_eq!(reader.observe(old, true), None);
+        assert_eq!(reader.observe(stamp, false), Some(false));
+        assert_eq!(reader.observe(old, true), None);
+        assert_eq!(reader.observe(stamp, true), Some(true));
+    }
+
 }
