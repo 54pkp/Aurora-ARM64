@@ -1658,7 +1658,7 @@ mod tests {
         // Part 1: partially clipped right-edge caps must never paint text past panel_clip.
         let screen = Rect::from_min_size(pos2(17.37, 11.23), vec2(800.0, 480.0));
         let panel_clip = Rect::from_min_size(pos2(17.37, 240.0), vec2(620.0, 200.0));
-        let right_edge_caps = [
+        let right_edge_caps = || [
             (Rect::from_min_size(pos2(570.0, 250.0), vec2(110.0, 44.0)), SteamOskHostKey {
                 label: "Backspace", secondary_label: None, badge: Some(SteamGlyph::FaceX),
                 kind: SteamOskKeyKind::Modifier, compact_ime_face: false,
@@ -1678,7 +1678,7 @@ mod tests {
         ];
         let mut clipped_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             let p = ui.painter().with_clip_rect(panel_clip);
-            for (rect, cap) in right_edge_caps {
+            for (rect, cap) in right_edge_caps() {
                 paint_host_cap(&p, rect, cap, &colors, false, false, Some(GlyphFamily::Xbox), false, 1.5);
             }
         });
