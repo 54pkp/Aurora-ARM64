@@ -1494,6 +1494,36 @@ pub(crate) struct IntegrityCopy {
     pub volume: local::odin_storage::LibraryId,
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntegrityActivity {
+    Idle,
+    Waiting,
+    Running,
+    CancelSent,
+    Cancelling,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl IntegrityActivity {
+    fn from_readback(waiting: bool, cancel_sent: bool, phase: Option<&client::IntegrityVerifyPhase>) -> Self {
+        use client::IntegrityVerifyPhase as P;
+        if waiting {
+            return Self::Waiting;
+        }
+        match phase {
+            Some(P::Running) if cancel_sent => Self::CancelSent,
+            Some(P::Running) => Self::Running,
+            Some(P::CancelRequested) => Self::Cancelling,
+            _ => Self::Idle, // No active work; any terminal outcome is still in the readout.
+        }
+    }
+
+    pub(crate) fn worker_active(self) -> bool {
+        matches!(self, Self::Running | Self::CancelSent | Self::Cancelling)
+    }
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 #[derive(Clone)]
 pub(crate) struct IntegrityView {
@@ -1505,6 +1535,70 @@ pub(crate) struct IntegrityView {
     pub can_start: bool,
     pub can_cancel: bool,
     pub has_job: bool,
+    pub activity: IntegrityActivity,
+}
+
+#[cfg(any(test, all(target_os="linux",target_arch="aarch64")))]
+pub(crate) fn installed_verify_pending_label(activity: IntegrityActivity,
+    lang: i18n::Lang) -> Option<&'static str>
+{
+    use IntegrityActivity as A;
+    match activity {
+        A::Waiting => Some(t!("Waiting for verification acceptance", @lang lang)),
+        A::CancelSent => Some(t!("Cancellation requested. Waiting for confirmation.", @lang lang)),
+        A::Cancelling => Some(t!("Cancelling verification", @lang lang)),
+        A::Idle | A::Running => None,
+    }
+}
+
+#[cfg(any(test, all(target_os="linux",target_arch="aarch64")))]
+pub(crate) fn installed_verify_other_copy_label(active: bool, has_job: bool, lang: i18n::Lang) -> Option<&'static str> {
+    (active && !has_job).then(|| t!("Another installation copy is being verified.", @lang lang))
+}
+
+#[cfg(test)]
+#[test]
+fn m29yg_verify_pending_labels_and_other_copy_readout() {
+    use crate::builtin::downloads::IntegrityActivity as A;
+    for (lang, waiting, requested, cancelling, other) in [
+        (i18n::Lang::English, "Waiting for verification acceptance",
+            "Cancellation requested. Waiting for confirmation.", "Cancelling verification",
+            "Another installation copy is being verified."),
+        (i18n::Lang::SimplifiedChinese, "正在等待验证请求被受理",
+            "已请求取消，正在等待确认。", "正在取消验证", "正在验证另一个安装副本。"),
+    ] {
+        assert_eq!(installed_verify_pending_label(A::Waiting, lang), Some(waiting));
+        assert_eq!(installed_verify_pending_label(A::CancelSent, lang), Some(requested));
+        assert_eq!(installed_verify_pending_label(A::Cancelling, lang), Some(cancelling));
+        assert_eq!(installed_verify_pending_label(A::Idle, lang), None);
+        assert_eq!(installed_verify_pending_label(A::Running, lang), None);
+        assert_eq!(installed_verify_other_copy_label(true, false, lang), Some(other));
+        assert_eq!(installed_verify_other_copy_label(true, true, lang), None);
+        assert_eq!(installed_verify_other_copy_label(false, false, lang), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m29yg_integrity_activity_uses_current_request_and_worker_phase() {
+    use client::{IntegrityVerifyOutcome as O, IntegrityVerifyPhase as P};
+    let activity = IntegrityActivity::from_readback;
+    let running = P::Running;
+    let cancelling = P::CancelRequested;
+    let cancelled = P::Terminal(O::Cancelled);
+    let passed = P::Terminal(O::Passed { report: Default::default() });
+    let review = P::Terminal(O::NeedsReview { report: Default::default() });
+    let failed = P::Terminal(O::Failed { reason: "fixture".into() });
+    assert_eq!(activity(false, false, None), IntegrityActivity::Idle);
+    assert_eq!(activity(true, false, Some(&passed)), IntegrityActivity::Waiting);
+    assert_eq!(activity(false, false, Some(&running)), IntegrityActivity::Running);
+    assert_eq!(activity(false, true, Some(&running)), IntegrityActivity::CancelSent);
+    assert_eq!(activity(false, true, Some(&cancelling)), IntegrityActivity::Cancelling);
+    assert!(!IntegrityActivity::Waiting.worker_active());
+    for phase in [&cancelled, &passed, &review, &failed] {
+        assert_eq!(activity(false, true, Some(phase)), IntegrityActivity::Idle);
+        assert!(!activity(false, false, Some(phase)).worker_active());
+    }
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2791,7 +2885,8 @@ impl Downloads {
                 None,None,false)
         };
         IntegrityView { copy, title: game.name.clone(), status, fraction, ticket, can_start, can_cancel,
-            has_job: waiting || rejected.is_some() || snapshot.is_some() }
+            has_job: waiting || rejected.is_some() || snapshot.is_some(),
+            activity: IntegrityActivity::from_readback(waiting, cancel_sent, snapshot.map(|s| &s.phase)) }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]

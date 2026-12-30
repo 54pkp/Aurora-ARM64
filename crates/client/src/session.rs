@@ -1229,6 +1229,8 @@ struct PrefixWorkerLease {
     setup: Option<launch::odin_helper::Setup>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     files: Option<cloud_policy::CopyUse>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    progress_ticket: Option<crate::ShaderPreparationTicket>,
     started: bool,
     verified: bool,
 }
@@ -1292,6 +1294,7 @@ mod prefix_cleanup_receipt_tests {
         let setup = jobs.begin(scope.app_id).unwrap();
         PrefixWorkerLease { scope, instance: setup.instance(), setup: Some(setup),
             files: Some(cloud_policy::CopyUse::claim(scope.owner, scope.login_epoch, scope.app_id, dir).unwrap()),
+            progress_ticket: None,
             started: false, verified: false }
     }
 
@@ -10963,11 +10966,23 @@ async fn online(
                 let scope = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
                 let Some(ticket) = st.prefix_setups.begin(app_id) else { continue };
                 let instance = ticket.instance();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let progress_ticket = prefix_files.as_ref()
+                    .map(|files| st.preparation_ticket(app_id, files.key().path()));
                 let mut lease = PrefixWorkerLease { scope, instance, setup: Some(ticket),
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     files: prefix_files.take(),
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    progress_ticket,
                     started: false, verified: false };
+                // Retain the legacy presentation for non-Steam surfaces, but
+                // publish a scoped copy/turn readback for native Game Mode.
                 sink(Event::InstallScript { app_id, step: Some("Proton setup".into()) });
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(ticket) = &lease.progress_ticket {
+                    preparation_receipt(sink, ticket, &install_dir, 1,
+                        crate::LaunchPreparationStage::RuntimePreparing, false);
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 preparations.wait_for_files(app_id, turn);
                 let tx = prefix_tx.clone();
@@ -14428,6 +14443,15 @@ async fn online(
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if preparations.turn(app_id) == Some(scope.turn) { preparations.finish(app_id); }
                         continue;
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    if let Some(ticket) = &lease.progress_ticket
+                        && st.current_preparation(ticket)
+                    {
+                        // Retire the display, even if cleanup was unverified.
+                        // Existing launch failure/quarantine owns that decision.
+                        preparation_receipt(sink, ticket, &dir, 2,
+                            crate::LaunchPreparationStage::RuntimePreparationEnded, false);
                     }
                     let checked = result.map_err(PrefixJobError::message).and_then(|readback| {
                         let app = st.apps.get(&app_id).ok_or_else(|| "Game metadata changed during prefix setup.".to_string())?;
@@ -21852,6 +21876,7 @@ mod m27d_cloud_continue_build_tests {
                 instance: setup.instance(),
                 setup: Some(setup),
                 files: Some(cloud_policy::CopyUse::claim(scope.owner, scope.login_epoch, scope.app_id, &a).unwrap()),
+                progress_ticket: None,
                 started: false,
                 verified: false,
             };

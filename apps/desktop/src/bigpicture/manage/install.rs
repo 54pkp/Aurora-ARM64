@@ -2619,12 +2619,18 @@ fn retirement_affirmative_ready(ready:bool,clip:Rect,left:f32,y:f32,width:f32,sc
     ready && clip.is_finite() && rect.is_finite() && rect.is_positive() && clip.contains_rect(rect)
 }
 
+fn repair_action_rect(left: f32, y: f32, width: f32, scale: f32) -> Rect {
+    Rect::from_min_size(pos2(left, y), vec2(width, retirement_row_height(scale)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn repair_row_at(bp:&mut BigPicture,ui:&Ui,f:&Frame,left:f32,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool,danger:bool)->bool{
-    let rect=Rect::from_min_size(pos2(left,*y),vec2(width,(54.0*f.s).max(44.0)));
+    let rect=repair_action_rect(left,*y,width,f.s);
+    let clip=ui.clip_rect().intersect(f.view);
     let hit=super::steam_or_aurora_row(bp,ui,f,row,rect,icons::SHIELD,label,if enabled{""}else{t!("Busy")},false,danger);
     *y=rect.bottom()+6.0*f.s;
-    enabled && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog && bp.menu.is_none()
+    enabled && install_row_fully_visible(rect, clip)
+        && ui.is_enabled() && !bp.focus.moved && !bp.launch_dialog && bp.menu.is_none()
         && bp.quick_access.is_none() && super::super::handoff::focused(ui.ctx()) && ui.ctx().current_pass_index()==0 && hit.activated
 }
 fn repair_row(bp:&mut BigPicture,ui:&Ui,f:&Frame,y:&mut f32,width:f32,row:Id,label:&str,enabled:bool)->bool{
@@ -2674,6 +2680,26 @@ pub(in crate::bigpicture) fn properties_integrity_view(bp: &BigPicture, f: &mut 
     let mut exact = rows.into_iter().filter(|row| integrity_copy_matches(&row.copy, expected, owner, epoch, &volume));
     let row = exact.next()?;
     exact.next().is_none().then_some(row)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(in crate::bigpicture) fn properties_integrity_other_copy_active(bp: &BigPicture, f: &mut Frame,
+    expected: &model::InstalledGame) -> bool
+{
+    if !bp.installation(f.app, expected.app_id).is_some_and(|g| integrity_selected_copy_matches(g, expected)) {
+        return false;
+    }
+    let (owner, epoch) = (f.app.state.steam_id, f.app.state.launch_epoch);
+    if !f.app.state.integrity_verifies.get(&expected.app_id).is_some_and(|snap|
+        snap.ticket.matches_context(owner, epoch) && snap.phase.active()) {
+        return false;
+    }
+    // Require a different current path with its own exact, visible scan and
+    // active worker proof. A vanished or replaced selected mount is not
+    // evidence of a second copy. Never return the other row or its controls.
+    with_properties_verify(f, |dl, cx| dl.integrity_views(cx, Some(expected.app_id)))
+        .is_some_and(|rows| rows.into_iter().any(|row| row.activity.worker_active()
+            && (row.copy.library != expected.library || row.copy.install_dir != expected.install_dir)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2803,6 +2829,34 @@ pub(in crate::bigpicture) fn retire_properties_integrity_repair(bp: &mut BigPict
     });
 }
 
+const REPAIR_FILES_PER_PAGE: usize = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RepairPage {
+    index: usize,
+    total: usize,
+}
+
+impl RepairPage {
+    fn for_count(count: usize, requested: usize) -> Option<Self> {
+        let total = count.div_ceil(REPAIR_FILES_PER_PAGE);
+        Some(Self { index: requested.min(total.checked_sub(1)?), total })
+    }
+
+    fn previous(self) -> Option<usize> { self.index.checked_sub(1) }
+
+    fn next(self) -> Option<usize> {
+        (self.index < self.total - 1).then_some(self.index + 1)
+    }
+}
+
+fn repair_list_caption(count: usize, page: Option<RepairPage>) -> String {
+    match page {
+        Some(page) => format!("{}/{} · {}", page.index + 1, page.total, count),
+        None => t!("No complete repair file list is available. Recheck storage and verify again.").to_string(),
+    }
+}
+
 pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,busy:bool,y:&mut f32,width:f32)->bool{
     use local::manage::RepairFileState;
     let owner=f.app.state.steam_id;
@@ -2841,19 +2895,24 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
     if panel.rx.is_some(){repair_text(ui,f,y,width,t!("Checking…"));}
     else if panel.failed{repair_text(ui,f,y,width,t!("No complete repair file list is available. Recheck storage and verify again."));}
     else if let Some(plan)=panel.plan.as_ref(){
-        let files=plan.files();let pages=files.len().div_ceil(8);let page=panel.page.min(pages.saturating_sub(1));
-        repair_text(ui,f,y,width,&format!("{}/{} · {}",page+1,pages,files.len()));
-        for (path,state) in files.iter().skip(page*8).take(8) {
-            let kind=match state {RepairFileState::Missing=>t!("Missing"),RepairFileState::DamagedKeepOriginal=>t!("Damaged file (original kept)"),
-                RepairFileState::Protected=>t!("Protected file (not changed)")};
-            repair_text(ui,f,y,width,&format!("{kind}: {path}"));
-        }
-        if page>0 && repair_row(bp,ui,f,y,width,open.with("prev"),t!("Previous"),!fresh){panel.page-=1;}
-        if page+1<pages && repair_row(bp,ui,f,y,width,open.with("next"),t!("Next"),!fresh){panel.page+=1;}
-        if panel.approved {repair_text(ui,f,y,width,t!("Repair plan confirmed. File-scoped downloads are unavailable; no files were changed."));}
-        else if page+1==pages && repair_row(bp,ui,f,y,width,open.with("confirm"),t!("Confirm this file list (no changes)"),!fresh){
-            panel.confirming=true;panel.audit(f.app.local.steam_root.clone(),ui.ctx().clone());
-            panel.fresh=true;ui.ctx().request_repaint();
+        let files=plan.files();
+        let page=RepairPage::for_count(files.len(), panel.page);
+        repair_text(ui,f,y,width,&repair_list_caption(files.len(), page));
+        if let Some(page)=page {
+            for (path,state) in files.iter().skip(page.index*REPAIR_FILES_PER_PAGE).take(REPAIR_FILES_PER_PAGE) {
+                let kind=match state {RepairFileState::Missing=>t!("Missing"),RepairFileState::DamagedKeepOriginal=>t!("Damaged file (original kept)"),
+                    RepairFileState::Protected=>t!("Protected file (not changed)")};
+                repair_text(ui,f,y,width,&format!("{kind}: {path}"));
+            }
+            if let Some(previous)=page.previous()
+                && repair_row(bp,ui,f,y,width,open.with("prev"),t!("Previous"),!fresh) {panel.page=previous;}
+            if let Some(next)=page.next()
+                && repair_row(bp,ui,f,y,width,open.with("next"),t!("Next"),!fresh) {panel.page=next;}
+            if panel.approved {repair_text(ui,f,y,width,t!("Repair plan confirmed. File-scoped downloads are unavailable; no files were changed."));}
+            else if page.next().is_none() && repair_row(bp,ui,f,y,width,open.with("confirm"),t!("Confirm this file list (no changes)"),!fresh){
+                panel.confirming=true;panel.audit(f.app.local.steam_root.clone(),ui.ctx().clone());
+                panel.fresh=true;ui.ctx().request_repaint();
+            }
         }
     }
     bp.manage.repair=Some(panel);true
@@ -2862,6 +2921,58 @@ pub(super) fn repair_review(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,id:AppId,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m29yg_repair_review_clipped_rows_and_empty_paging() {
+        for scale in [1.0, 1.5] {
+            let clip = Rect::from_min_size(pos2(16.0, 20.0), vec2(310.0, 180.0));
+            let open = repair_action_rect(16.0, 20.0, 310.0, scale);
+            let confirm = repair_action_rect(16.0, clip.bottom() - retirement_row_height(scale), 310.0, scale);
+            for row in [open, confirm] {
+                assert!(install_row_fully_visible(row, clip));
+                assert!(!install_row_fully_visible(row.translate(vec2(0.25, 0.0)), clip));
+            }
+            assert!(!install_row_fully_visible(open.translate(vec2(0.0, -0.25)), clip));
+            assert!(!install_row_fully_visible(confirm.translate(vec2(0.0, 0.25)), clip));
+        }
+
+        let empty = RepairPage::for_count(0, 0);
+        assert!(empty.is_none(), "no confirmable page for an empty list");
+        let caption = repair_list_caption(0, empty);
+        assert_eq!(caption, t!("No complete repair file list is available. Recheck storage and verify again.").to_string());
+        assert!(!caption.contains("1/0"));
+        let first = RepairPage::for_count(17, 0).unwrap();
+        let second = RepairPage::for_count(17, first.next().unwrap()).unwrap();
+        let last = RepairPage::for_count(17, second.next().unwrap()).unwrap();
+        assert_eq!(first.previous(), None);
+        assert_eq!(second.previous(), Some(0));
+        assert_eq!(last.previous(), Some(1));
+        assert_eq!(last.next(), None, "confirm belongs only to the last nonempty page");
+        assert_eq!(repair_list_caption(17, Some(last)), "3/3 · 17");
+        assert_eq!(RepairPage::for_count(17, usize::MAX), Some(last));
+    }
+
+    #[test]
+    fn m29yg_repair_back_closes_panel_and_preserves_opener_focus() {
+        let (copy, game) = w30_verify_fixture(3);
+        let progress = Arc::new(local::manage::Progress::default());
+        let mut manage = ManageState::default();
+        manage.repair = Some(RepairPanel { owner: copy.owner, game, volume: copy.volume,
+            progress: progress.clone(), rx: None, plan: None, confirming: false, approved: false,
+            failed: false, fresh: false, page: 2 });
+        let opener = Id::unique(("bp-repair-audit", copy.app));
+        let mut focus = Focus::default();
+        focus.current = Some(opener.with("confirm"));
+        focus.by_pointer = true;
+
+        // The production Press::B route calls this inline consumer before page Back.
+        assert!(manage.cancel_inline_confirm(&mut focus));
+        assert!(manage.repair.is_none());
+        assert!(progress.cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(focus.current, Some(opener));
+        assert!(!focus.by_pointer);
+        assert!(!focus.take_press());
+    }
 
     fn w30_verify_fixture(mount: u64) -> (IntegrityCopy, model::InstalledGame) {
         let volume = serde_json::from_value(serde_json::json!({
@@ -2941,7 +3052,8 @@ mod tests {
         let (copy, _) = w30_verify_fixture(3);
         let mut row = IntegrityView { copy: copy.clone(), title: "synthetic".into(),
             status: "rejected".into(), fraction: None, ticket: None,
-            can_start: true, can_cancel: false, has_job: true };
+            can_start: true, can_cancel: false, has_job: true,
+            activity: crate::builtin::downloads::IntegrityActivity::Idle };
         assert_eq!(properties_integrity_intent(&row, true, true),
             Some(PropertiesIntegrityIntent::Start(copy, None)));
         assert_eq!(row.status, "rejected");

@@ -23,7 +23,8 @@ const LIBRARY_TYPES: &[&str] = &["game", "demo", "application", "tool", "music",
 // Preserve the Linux/Windows split when migrating the old negative cache.
 const PREVIOUS_PARSE_VERSION: u32 = if cfg!(target_os = "linux") { 5 } else { 4 };
 const PRE_STEAMOS_PROJECTION_VERSION: u32 = PREVIOUS_PARSE_VERSION + 16;
-const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 18;
+const PRE_BETA_MANIFEST_VERSION: u32 = PREVIOUS_PARSE_VERSION + 18;
+const PARSE_VERSION: u32 = PREVIOUS_PARSE_VERSION + 20;
 /// A full refresh at least this often, whatever the change numbers say.
 const FULL_EVERY: u64 = 7 * 24 * 60 * 60;
 
@@ -722,17 +723,22 @@ fn compatible_cache(mut cache: Cache) -> Option<Cache> {
         cache.package_changes.retain(|id, _| cache.packages.contains_key(id));
         cache.parse_version = PARSE_VERSION;
     }
-    matches!(cache.parse_version, PARSE_VERSION | PRE_STEAMOS_PROJECTION_VERSION).then_some(cache)
+    matches!(
+        cache.parse_version,
+        PARSE_VERSION | PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION
+    )
+    .then_some(cache)
 }
 
-// The previous version can contain projections written before SteamOS was
-// read, or before its category was validated before narrowing. Those rows
-// cannot be recovered from their cached numeric value alone (including 0).
+// The previous versions can contain projections written before SteamOS was
+// read, before its category was validated before narrowing, or before zero
+// beta-branch manifests / non-"1" pwdrequired flags were preserved. Those rows
+// cannot be recovered from their cached projection alone.
 // Keep memberships, other classifications and the watermark. Re-read only
 // the previously resolved app bodies once within this refresh; an incomplete
 // result still cannot publish a new checkpoint over the saved library.
 fn take_legacy_steamos_projections(cache: &mut Cache) -> HashSet<AppId> {
-    if cache.parse_version != PRE_STEAMOS_PROJECTION_VERSION {
+    if !matches!(cache.parse_version, PRE_STEAMOS_PROJECTION_VERSION | PRE_BETA_MANIFEST_VERSION) {
         return HashSet::new();
     }
     cache.parse_version = PARSE_VERSION;
@@ -3676,13 +3682,14 @@ fn parse_depots(info: &vdf::Obj) -> Vec<model::DepotInfo> {
             if let Some(m) = o.obj("manifests") {
                 for (branch, val) in m.iter() {
                     // New format: { "gid": .., "size": .. }; old: plain gid.
+                    // Preserve declared branch entries even when gid is 0 or
+                    // malformed so exact-branch beta checks distinguish a
+                    // zero/invalid manifest from a missing branch entry.
                     let (gid, size) = match val {
                         vdf::Value::Obj(x) => (x.u64("gid").unwrap_or(0), x.u64("size").unwrap_or(0)),
-                        vdf::Value::Str(s) => (s.parse().unwrap_or(0), 0),
+                        vdf::Value::Str(s) => (s.trim().parse().unwrap_or(0), 0),
                     };
-                    if gid != 0 {
-                        manifests.push((branch.to_string(), gid, size));
-                    }
+                    manifests.push((branch.to_string(), gid, size));
                 }
             }
             Some(model::DepotInfo {
@@ -3710,6 +3717,17 @@ pub(crate) fn valid_private_beta_name(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+fn branch_pwd_required(o: &vdf::Obj) -> bool {
+    o.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("pwdrequired")
+            && v.as_str().is_some_and(|raw| {
+                let trimmed = raw.trim();
+                trimmed.eq_ignore_ascii_case("true")
+                    || trimmed.parse::<i128>().is_ok_and(|n| n != 0)
+            })
+    })
+}
+
 fn parse_branches(info: &vdf::Obj) -> Vec<model::Branch> {
     let Some(branches) = info.path(&["depots", "branches"]) else { return Vec::new() };
     let mut out: Vec<model::Branch> = branches
@@ -3721,7 +3739,7 @@ fn parse_branches(info: &vdf::Obj) -> Vec<model::Branch> {
                 description: o.str("description").unwrap_or_default().to_string(),
                 build_id: o.u64("buildid").unwrap_or(0),
                 updated: o.u64("timeupdated").unwrap_or(0),
-                password: o.str("pwdrequired") == Some("1"),
+                password: branch_pwd_required(o),
             })
         })
         .collect();
@@ -4948,6 +4966,149 @@ mod tests {
         assert_eq!(d(431967).realm, "steamglobal");
         assert!(d(431967).is_global_realm());
     }
+
+    #[test]
+    fn parse_depots_preserves_zero_and_malformed_branch_manifests() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum BetaManifestCheck {
+            Ok(Vec<(u32, u64, u64)>),
+            ManifestMissing,
+            ManifestZero,
+        }
+        // Mirrors properties_betas::public_beta_manifest / download_builds::public_beta_manifests.
+        let check_exact_branch = |app: &model::OwnedApp, branch: &str| -> BetaManifestCheck {
+            let mut exact = Vec::new();
+            let mut zero = false;
+            for depot in app.depots.iter().filter(|d| {
+                d.dlc_app.is_none() && !d.shared_install && !d.low_violence && d.is_global_realm()
+            }) {
+                let mut entries = depot.manifests.iter().filter(|m| m.0 == branch);
+                if let Some((_, gid, bytes)) = entries.next() {
+                    if *gid == 0 {
+                        zero = true;
+                    } else {
+                        exact.push((depot.id, *gid, *bytes));
+                    }
+                }
+            }
+            if zero {
+                BetaManifestCheck::ManifestZero
+            } else if exact.is_empty() {
+                BetaManifestCheck::ManifestMissing
+            } else {
+                exact.sort_unstable();
+                BetaManifestCheck::Ok(exact)
+            }
+        };
+
+        // Single-depot: gid=0, non-numeric gid, missing gid, and legacy string forms stay as (branch, 0, size).
+        let single_text = r#""appinfo" { "appid" "7001" "common" { "name" "Single Depot Beta" "type" "Game" }
+            "depots" {
+                "101" {
+                    "manifests" {
+                        "public" { "gid" "555" "size" "4096" }
+                        "beta_zero" { "gid" "0" "size" "2048" }
+                        "beta_bad" { "gid" "not_a_number" "size" "1024" }
+                        "beta_missing_gid" { "size" "512" }
+                        "beta_legacy_zero" "0"
+                        "beta_legacy_bad" "abc"
+                        "beta_legacy_trimmed" " 777 "
+                    }
+                }
+            } }"#;
+        let single = super::parse_app(7001, single_text).unwrap();
+        assert_eq!(single.depots.len(), 1);
+        assert_eq!(
+            single.depots[0].manifests,
+            vec![
+                ("public".to_string(), 555, 4096),
+                ("beta_zero".to_string(), 0, 2048),
+                ("beta_bad".to_string(), 0, 1024),
+                ("beta_missing_gid".to_string(), 0, 512),
+                ("beta_legacy_zero".to_string(), 0, 0),
+                ("beta_legacy_bad".to_string(), 0, 0),
+                ("beta_legacy_trimmed".to_string(), 777, 0),
+            ]
+        );
+        // Declared zero/malformed branch entries must not silently fall back to public.
+        assert_eq!(single.depots[0].manifest("beta_zero"), Some((0, 2048)));
+        assert_eq!(single.depots[0].manifest("beta_bad"), Some((0, 1024)));
+        assert_eq!(single.depots[0].manifest("unlisted"), Some((555, 4096)));
+        assert_eq!(check_exact_branch(&single, "beta_zero"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&single, "beta_bad"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&single, "beta_missing_gid"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&single, "beta_legacy_zero"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&single, "beta_legacy_bad"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&single, "unlisted"), BetaManifestCheck::ManifestMissing);
+        assert_eq!(check_exact_branch(&single, "beta_legacy_trimmed"), BetaManifestCheck::Ok(vec![(101, 777, 0)]));
+
+        // Multi-depot: depot 11 has valid beta gid while depot 12 has gid=0 / non-numeric gid.
+        // Preserving depot 12's zero placeholder ensures exact-branch validation hits ManifestZero
+        // instead of approving a partial depot set.
+        let multi_text = r#""appinfo" { "appid" "7002" "common" { "name" "Multi Depot Beta" "type" "Game" }
+            "depots" {
+                "11" {
+                    "manifests" {
+                        "public" { "gid" "100" "size" "1024" }
+                        "preview" { "gid" "200" "size" "2048" }
+                    }
+                }
+                "12" {
+                    "manifests" {
+                        "public" { "gid" "101" "size" "1024" }
+                        "preview" { "gid" "0" "size" "512" }
+                        "broken" { "gid" "xyz" "size" "64" }
+                    }
+                }
+                "13" {
+                    "manifests" {
+                        "public" { "gid" "102" "size" "1024" }
+                        "broken" { "gid" "300" "size" "64" }
+                    }
+                }
+            } }"#;
+        let multi = super::parse_app(7002, multi_text).unwrap();
+        assert_eq!(check_exact_branch(&multi, "preview"), BetaManifestCheck::ManifestZero);
+        assert_eq!(check_exact_branch(&multi, "broken"), BetaManifestCheck::ManifestZero);
+        assert_eq!(
+            check_exact_branch(&multi, "public"),
+            BetaManifestCheck::Ok(vec![(11, 100, 1024), (12, 101, 1024), (13, 102, 1024)])
+        );
+    }
+
+    #[test]
+    fn parse_branches_handles_pwdrequired_variants() {
+        let info = vdf::parse(r#""depots" {
+            "branches" {
+                "public" { "buildid" "100" "timeupdated" "10" }
+                "open_zero" { "buildid" "101" "timeupdated" "9" "pwdrequired" "0" }
+                "open_spaced_zero" { "buildid" "102" "timeupdated" "8" "pwdrequired" " 0 " }
+                "open_false" { "buildid" "103" "timeupdated" "7" "pwdrequired" " FALSE " }
+                "open_empty" { "buildid" "104" "timeupdated" "6" "pwdrequired" "   " }
+                "locked_one" { "buildid" "105" "timeupdated" "5" "pwdrequired" "1" }
+                "locked_spaced_one" { "buildid" "106" "timeupdated" "4" "pwdrequired" "  1\t" }
+                "locked_nonzero" { "buildid" "107" "timeupdated" "3" "pwdrequired" "2" }
+                "locked_neg" { "buildid" "108" "timeupdated" "2" "pwdrequired" "-1" }
+                "locked_true_lower" { "buildid" "109" "timeupdated" "1" "pwdrequired" "true" }
+                "locked_true_mixed" { "buildid" "110" "timeupdated" "1" "pwdrequired" " True " }
+                "locked_duplicate" { "buildid" "111" "timeupdated" "1" "pwdrequired" "0" "pwdrequired" "true" }
+            }
+        }"#).unwrap();
+        let branches = super::parse_branches(&info);
+        let pwd = |name: &str| branches.iter().find(|b| b.name == name).unwrap().password;
+        assert!(!pwd("public"));
+        assert!(!pwd("open_zero"));
+        assert!(!pwd("open_spaced_zero"));
+        assert!(!pwd("open_false"));
+        assert!(!pwd("open_empty"));
+        assert!(pwd("locked_one"));
+        assert!(pwd("locked_spaced_one"));
+        assert!(pwd("locked_nonzero"));
+        assert!(pwd("locked_neg"));
+        assert!(pwd("locked_true_lower"));
+        assert!(pwd("locked_true_mixed"));
+        assert!(pwd("locked_duplicate"));
+    }
 }
 
 #[cfg(test)]
@@ -5115,6 +5276,32 @@ mod cache_tests {
             assert!(prepare_incremental_app_fetch(&mut reloaded, &HashSet::new(), &previous).is_empty());
             assert!(apply_app_metadata_sweep(&mut reloaded, &same_meta, &previous).0.is_empty());
         }
+    }
+
+    #[test]
+    fn w53_pre_beta_manifest_cache_refetched_once_without_losing_library_scope() {
+        let owner = (1u64 << 32) | 19;
+        let previous = HashSet::from([10, 11]);
+        let old = Cache {
+            owner,
+            parse_version: PRE_BETA_MANIFEST_VERSION,
+            language: "english".into(),
+            full_at: 42,
+            change_number: 100,
+            packages: BTreeMap::from([(1, vec![10, 11, 14])]),
+            package_changes: BTreeMap::from([(1, 141)]),
+            apps: vec![app(10), app(11)],
+            app_meta: [10, 11, 14].map(|id| (id, (70 + id, [id as u8; 20]))).into(),
+            others: BTreeSet::from([14]),
+            ..Default::default()
+        };
+        let mut cache = sweepable_cache(cache_for_owner(owner, old), "english").unwrap();
+        assert_eq!(cache.parse_version, PRE_BETA_MANIFEST_VERSION);
+        let dirty = prepare_incremental_app_fetch(&mut cache, &HashSet::new(), &previous);
+        assert_eq!(dirty, vec![10, 11]);
+        assert_eq!(cache.parse_version, PARSE_VERSION);
+        assert_eq!(cache.others, BTreeSet::from([14]));
+        assert_eq!(cache.change_number, 100);
     }
 
     #[test]
