@@ -1960,6 +1960,8 @@ pub(crate) struct HeaderBatteryDisplay {
     pub(crate) percent: Option<u8>,
     pub(crate) external: bool,
     pub(crate) critical: bool,
+    pub(crate) charge_limit: Option<u8>,
+    pub(crate) power_source: Option<bool>,
 }
 
 impl HeaderBatteryDisplay {
@@ -1994,7 +1996,32 @@ impl HeaderBatteryDisplay {
         };
         let critical = kind == Low && direction == Some(false)
             && percent.is_some_and(|pct| pct <= 5);
-        Self { kind, percent, external, critical }
+        Self { kind, percent, external, critical, charge_limit: None, power_source: ac }
+    }
+
+    /// Threshold, phase and input source must be the same worker receipt.
+    /// Stopped at the threshold is not proof of charge protection.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn from_active_charge(
+        percent: Option<u8>, low: bool, fault: bool,
+        readback: super::armada_power::ActiveChargeReadback,
+    ) -> Self {
+        use super::hardware_info::BatteryStatus;
+        let direction = match readback.status {
+            BatteryStatus::Charging => Some(true),
+            BatteryStatus::Discharging => Some(false),
+            _ => None,
+        };
+        let mut display = Self::from_observation(
+            percent, direction, readback.status == BatteryStatus::NotCharging,
+            readback.status == BatteryStatus::Full, readback.ac, low, fault,
+        );
+        if readback.status == BatteryStatus::Charging && readback.ac.is_none() && !fault {
+            // Explicit kernel phase, unknown input: no green charging bolt.
+            display.kind = HeaderBatteryKind::Charging;
+        }
+        display.charge_limit = Some(readback.threshold_pct);
+        display
     }
 }
 
@@ -2004,7 +2031,7 @@ pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatt
     {
         use super::telemetry::Battery;
         match status.health.battery {
-            Battery::Absent => return HeaderBatteryDisplay { kind: Absent, percent: None, external: false, critical: false },
+            Battery::Absent => return HeaderBatteryDisplay { kind: Absent, percent: None, external: false, critical: false, charge_limit: None, power_source: None },
             Battery::Present { percent, .. } => {
                 // Copy the same worker publication as QAM, gated by its
                 // original age/wake epoch. Do not join an old AC reading to a
@@ -2012,6 +2039,9 @@ pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatt
                 if let Some(pack) = super::SystemStatus::latest_qam_battery_readback()
                     .filter(|pack| pack.percent == percent)
                 {
+                    if let Some(receipt) = pack.active_charge {
+                        return HeaderBatteryDisplay::from_active_charge(pack.percent, pack.low, pack.fault, receipt);
+                    }
                     return HeaderBatteryDisplay::from_observation(
                         pack.percent, pack.direction, pack.stopped, pack.full,
                         pack.ac, pack.low, pack.fault,
@@ -2020,7 +2050,7 @@ pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatt
             }
             Battery::Unknown => {}
         }
-        HeaderBatteryDisplay { kind: Unknown, percent: None, external: false, critical: false }
+        HeaderBatteryDisplay { kind: Unknown, percent: None, external: false, critical: false, charge_limit: None, power_source: None }
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     {
@@ -2030,8 +2060,30 @@ pub(crate) fn header_battery_display(status: &super::SystemStatus) -> HeaderBatt
             percent,
             external: percent.is_some() && status.battery_charging,
             critical: false,
+            charge_limit: None,
+            power_source: None,
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w52_m24r_header_measured_limit_never_infers_protection() {
+    use super::armada_power::ActiveChargeReadback;
+    use super::hardware_info::BatteryStatus::*;
+    let make = |status, ac| HeaderBatteryDisplay::from_active_charge(Some(80), false, false,
+        ActiveChargeReadback { threshold_pct: 80, status, ac });
+    let stopped = make(NotCharging, Some(true));
+    assert_eq!(stopped.kind, HeaderBatteryKind::Stopped);
+    assert_eq!(stopped.charge_limit, Some(80));
+    assert_eq!(stopped.power_source, Some(true));
+    assert!(!stopped.green());
+    assert_eq!(make(Charging, Some(true)).kind, HeaderBatteryKind::Charging);
+    assert!(make(Charging, Some(true)).green());
+    assert_eq!(make(Charging, None).kind, HeaderBatteryKind::Charging);
+    assert!(!make(Charging, None).green());
+    assert_eq!(make(NotCharging, Some(false)).power_source, Some(false));
+    assert_eq!(make(Unknown, None).kind, HeaderBatteryKind::Unknown);
 }
 
 #[cfg(test)]

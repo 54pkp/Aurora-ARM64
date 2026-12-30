@@ -2185,7 +2185,7 @@ fn header_battery_reading(battery: HeaderBatteryDisplay) -> Option<String> {
     use HeaderBatteryKind::*;
     if !battery.visible() { return None; }
     if battery.kind == Legacy { return battery.percent.map(|pct| format!("{pct}%")); }
-    if battery.kind == Unknown && battery.percent.is_none() {
+    if battery.kind == Unknown && battery.percent.is_none() && battery.charge_limit.is_none() {
         return Some(t!("Battery unavailable").to_owned());
     }
     let level = battery.percent.map_or_else(|| t!("Level unknown").to_owned(), |pct| format!("{pct}%"));
@@ -2199,11 +2199,16 @@ fn header_battery_reading(battery: HeaderBatteryDisplay) -> Option<String> {
         Fault => t!("Battery fault"),
         Absent | Legacy => return None,
     };
-    Some(if battery.external {
-        format!("{level} · {condition} · {}", t!("AC"))
-    } else {
-        format!("{level} · {condition}")
-    })
+    let mut text = format!("{level} · {condition}");
+    if let Some(ac) = battery.power_source {
+        text.push_str(&format!(" · {}", if ac { t!("AC") } else { t!("Battery") }));
+    } else if battery.charge_limit.is_some() {
+        text.push_str(&format!(" · {}: {}", t!("Power source"), t!("Unknown")));
+    }
+    if let Some(limit) = battery.charge_limit {
+        text.push_str(&format!(" · {}: {limit}%", t!("Charge limit (current hardware reading)")));
+    }
+    Some(text)
 }
 
 /// Paint the state mark inside the battery icon's own clipped subcell. Do not
@@ -7329,7 +7334,7 @@ mod tests {
                         assert!(cell.is_positive() && layout.bell_rect.is_positive());
                         assert!(!cell.intersect(layout.bell_rect).is_positive());
                         assert!(!cell.intersect(layout.clock_rect).is_positive());
-                        let battery = HeaderBatteryDisplay { kind, percent, external, critical: false };
+                        let battery = HeaderBatteryDisplay { kind, percent, external, critical: false, charge_limit: None, power_source: Some(external) };
                         paint_header_battery_mark(ui.painter(), &layout, battery);
                         let icon = if text_on {
                             Rect::from_min_size(cell.min, vec2((30.0 * layout.status_unit).min(0.52 * cell.width()), cell.height()))
