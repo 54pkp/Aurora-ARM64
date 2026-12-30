@@ -100,15 +100,26 @@ pub(super) fn evaluate_renderer_toggle(
     ToggleDecision::Allow
 }
 
+/// A renderer restart has the same game launch; a new launch or account
+/// retires even a same-AppId achievement identity.
+#[derive(Clone, Copy)]
+pub(super) enum PresentationBoundary {
+    LaunchOrAccount,
+    Renderer,
+}
+
 /// One retirement path for launch, account and renderer generations. It must not
 /// focus a native window (which may now belong to a different game).
 pub(super) fn retire_presentation(
-    app: AppId,
+    app: AppId, boundary: PresentationBoundary,
     notices: &mut super::achievement_notifications::Notifications,
     receipts: &mut super::screenshot_receipts::ReceiptLog,
     (focused, had_focus, game_window): (&mut bool, &mut bool, &mut isize),
 ) {
-    notices.start(app);
+    match boundary {
+        PresentationBoundary::LaunchOrAccount => notices.start(app),
+        PresentationBoundary::Renderer => notices.restart_renderer(app),
+    }
     receipts.clear();
     *focused = false;
     *had_focus = false;
@@ -323,18 +334,61 @@ mod tests {
         let ctx = egui::Context::default();
         for (active, next) in [(7, 0), (7, 8), (7, 7)] { // Exit, switch, same-app generation.
             notices.start(active);
-            notices.enqueue_stored(active, &[model::Achievement::default()]);
+            notices.enqueue_stored(active, &[model::Achievement { unlocked: true, ..Default::default() }]);
             notices.update(true, &ctx);
             receipts.record_saved(active, 11, None);
             let (mut focused, mut had, mut window) = (true, true, 42);
             assert!(notices.visible() && receipts.latest_for(active, 11).is_some());
-            retire_presentation(next, &mut notices, &mut receipts, (&mut focused, &mut had, &mut window));
+            retire_presentation(next, PresentationBoundary::LaunchOrAccount,
+                &mut notices, &mut receipts, (&mut focused, &mut had, &mut window));
             assert!(!notices.visible() && receipts.latest_for(active, 11).is_none());
             assert!(receipts.latest_for(next, 12).is_none());
             assert_eq!((focused, had, window), (false, false, 0));
             notices.update(true, &ctx);
             assert!(!notices.visible());
         }
+    }
+
+    #[test]
+    fn w52_achievement_queue_renderer_boundary_keeps_same_launch_delivery_only() {
+        use super::super::{achievement_notifications::Notifications, screenshot_receipts::ReceiptLog};
+        let mut notices = Notifications::default();
+        let mut receipts = ReceiptLog::default();
+        let ctx = egui::Context::default();
+        let unlocked = model::Achievement { name: "Synthetic game A".into(),
+            icon: "game-a-art".into(), unlocked: true, ..Default::default() };
+        let (mut focused, mut had, mut window) = (true, true, 42);
+        notices.start(7);
+        notices.enqueue_stored(7, &[unlocked.clone()]);
+        notices.update(true, &ctx);
+        receipts.record_saved(7, 11, None);
+        assert!(notices.visible() && receipts.latest_for(7, 11).is_some());
+
+        retire_presentation(7, PresentationBoundary::Renderer, &mut notices,
+            &mut receipts, (&mut focused, &mut had, &mut window));
+        assert!(!notices.visible() && receipts.latest_for(7, 11).is_none());
+        assert_eq!((focused, had, window), (false, false, 0));
+        notices.enqueue_stored(7, &[unlocked.clone()]);
+        notices.update(true, &ctx);
+        assert!(!notices.visible(), "same-launch renderer recovery may not replay a retired card");
+        let independent = model::Achievement { name: "Fresh unlock".into(),
+            icon: "new-art".into(), ..unlocked.clone() };
+        notices.enqueue_stored(7, &[independent]);
+        notices.update(true, &ctx);
+        assert!(notices.visible());
+
+        retire_presentation(7, PresentationBoundary::LaunchOrAccount, &mut notices,
+            &mut receipts, (&mut focused, &mut had, &mut window));
+        notices.enqueue_stored(7, &[unlocked.clone()]);
+        notices.update(true, &ctx);
+        assert!(notices.visible(), "real same-AppId relaunch has a new delivery identity");
+        retire_presentation(0, PresentationBoundary::LaunchOrAccount, &mut notices,
+            &mut receipts, (&mut focused, &mut had, &mut window));
+        retire_presentation(7, PresentationBoundary::Renderer, &mut notices,
+            &mut receipts, (&mut focused, &mut had, &mut window));
+        notices.enqueue_stored(7, &[unlocked]);
+        notices.update(true, &ctx);
+        assert!(!notices.visible(), "renderer alone cannot resurrect a retired account session");
     }
 
     #[test]

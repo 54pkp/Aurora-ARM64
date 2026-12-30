@@ -2632,7 +2632,7 @@ impl Overlay {
         self.game = (app_id != 0).then(|| (app_id, Instant::now()));
         self.achievement_cues = AchievementCueGate { since: unix_now_secs(), ..Default::default() };
         self.screenshot_saves.clear();
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.asked = false;
         self.enabled = app_id != 0 && enabled;
         self.checked = None;
@@ -2753,7 +2753,7 @@ impl Overlay {
             repaint_fallback(ctx);
         }
         self.flush_notes();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.achievement_window_visible = false;
         self.achievements = Default::default();
         self.game = None;
@@ -3153,12 +3153,12 @@ impl Overlay {
         self.panels.active_pin_opacity(self.enabled)
     }
 
-    fn retire_presentation(&mut self, app_id: AppId) {
+    fn retire_presentation(&mut self, app_id: AppId, boundary: session_isolation::PresentationBoundary) {
         if let Some(s) = &self.ingame {
             release_overlay_focus(&s.ctx, true);
         }
         session_isolation::retire_presentation(
-            app_id, &mut self.achievement_notifications, &mut self.screenshot_receipts,
+            app_id, boundary, &mut self.achievement_notifications, &mut self.screenshot_receipts,
             (&mut self.focused, &mut self.had_focus, &mut self.game_window),
         );
         self.capture_gate = Default::default();
@@ -3333,7 +3333,7 @@ impl Overlay {
         self.fps = None;
         self.present_history.clear();
         let app_id = self.game.map_or(0, |(id, _)| id);
-        self.retire_presentation(app_id);
+        self.retire_presentation(app_id, session_isolation::PresentationBoundary::Renderer);
         self.screenshot_saves.clear();
         self.post_game_shots = Default::default();
         self.panels.clear_for_account();
@@ -3407,7 +3407,7 @@ impl Overlay {
         self.raise_pages = false;
         self.community = Default::default();
         self.achievements = Default::default();
-        self.retire_presentation(0);
+        self.retire_presentation(0, session_isolation::PresentationBoundary::LaunchOrAccount);
         self.timer = OverlayTimerState::new();
         self.guide_toc_open = false;
         self.guide_toc_selected = None;
@@ -9459,7 +9459,7 @@ mod overlay_page_tests {
         let ctx = egui::Context::default();
         let mut ach = achievement_notifications::Notifications::default();
         ach.start(7);
-        ach.enqueue_stored(7, &[model::Achievement::default()]);
+        ach.enqueue_stored(7, &[model::Achievement { unlocked: true, ..Default::default() }]);
         ach.update(true, &ctx);
         assert!(ach.visible());
         let mut hud = HudQuiet::default();
@@ -9511,7 +9511,7 @@ mod overlay_page_tests {
             sync_overlay_active_skin_ctx(&ctx, steam_skin);
             let mut achievements = achievement_notifications::Notifications::default();
             achievements.start(7);
-            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), ..Default::default() }]);
+            achievements.enqueue_stored(7, &[model::Achievement { name: "Achievement probe".into(), unlocked: true, ..Default::default() }]);
             achievements.update(true, &ctx);
             let render = || {
                 let mut occupied = None;
