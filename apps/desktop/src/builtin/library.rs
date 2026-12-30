@@ -9733,9 +9733,9 @@ impl Library {
         let owned = ctx.state.apps.as_ref().and_then(|a| a.get(&id));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let Some((language, branch, _)) = game_download_preferences(&s.language, &s.branch, installed, owned) else {
-            if !automatic {
-                ctx.toast(format!("{} · {}", t!("Language"), t!("Not confirmed")));
-            }
+            // Only explicit/manual installs enter this platform path; the
+            // `automatic` parameter and silent queue are Linux ARM64 only.
+            ctx.toast(format!("{} · {}", t!("Language"), t!("Not confirmed")));
             return false;
         };
         let request = client::download::InstallRequest {
@@ -16039,9 +16039,46 @@ mod themed_library_tests {
         lib.auto_update(&mut ctx);
         assert!(commands.try_recv().is_err());
         lib.queue_install(&mut ctx, 42, Some("synthetic-library".into()));
-        assert!(matches!(commands.try_recv(), Ok(Command::Install(request)) if request.app_id == 42));
+        assert!(matches!(commands.try_recv(), Ok(Command::Install(request)) if request.app_id == 42
+            && request.language == "english" && request.branch == "public"
+            && request.library == std::path::PathBuf::from("synthetic-library")));
         assert!(commands.try_recv().is_err());
+        drop(ctx);
+        assert!(matches!(actions.as_slice(), [extensions::Action::Toast(message)] if message == t!("Added to downloads")));
         assert!(!lib.flags.as_ref().unwrap().lock().unwrap().auto_updates);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_m29yu_unconfirmed_mounted_language_manual_toasts_auto_is_silent() {
+        // Missing mounted witness in synthetic installed content. The
+        // admission must stop BEFORE target resolution or any install command.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("steamapps/common/Game");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut local = local::LocalState::default();
+        local.games.push(InstalledGame {
+            app_id: 42, name:"Fixture".into(), install_dir:dir, library:tmp.path().into(),
+            size_on_disk:0, last_updated:None, last_update_bytes:None, last_played:None,
+            playtime_minutes:None, state:model::InstallState::Installed,
+        });
+        let state = client::State::default();
+        let theme = Theme::default();
+        let mut lib = Library::default();
+        for automatic in [false,true] {
+            let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+            let client=client::Client::from_sender(tx);
+            let mut registry=extensions::Registry::default();
+            let mut actions=Vec::new();
+            let mut ctx=Ctx::new(&state,&local,&theme,1.0,&client,&mut registry,&mut actions);
+            assert!(!lib.queue_install_as(&mut ctx,42,None,String::new(),None,automatic,None));
+            assert!(commands.try_recv().is_err());
+            drop(ctx);
+            if automatic { assert!(actions.is_empty()); }
+            else { assert!(matches!(actions.as_slice(),[extensions::Action::Toast(message)]
+                if message == &format!("{} · {}",t!("Language"),t!("Not confirmed")))); }
+        }
+        assert!(!tmp.path().join("steamapps/appmanifest_42.acf").exists());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
