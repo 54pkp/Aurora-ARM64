@@ -54,6 +54,34 @@ fn slot_layout(bounds: Rect, s: f32) -> Option<(Rect, Vec<Rect>, usize)> {
     None
 }
 
+type SlotGeometry = (Rect, Vec<Rect>, usize);
+
+fn fit_slot_layout(bounds: Rect, requested: f32) -> Option<(SlotGeometry, f32)> {
+    if let Some(layout) = slot_layout(bounds, requested) {
+        return Some((layout, requested));
+    }
+    if !requested.is_finite() || requested <= 1.0 {
+        return None;
+    }
+    // Space above the composer changes as the keyboard and draft preview
+    // reflow. Keep all eight phrases accessible where the normal-scale tray
+    // fits. Reduce only this tray's paint scale, not the saved view scale or
+    // the minimum physical hit target enforced by slot_layout.
+    let mut scale = 1.0;
+    let mut layout = slot_layout(bounds, scale)?;
+    let mut upper = requested;
+    for _ in 0..8 {
+        let trial = scale + (upper - scale) * 0.5;
+        if let Some(fit) = slot_layout(bounds, trial) {
+            scale = trial;
+            layout = fit;
+        } else {
+            upper = trial;
+        }
+    }
+    Some((layout, scale))
+}
+
 #[derive(Clone)]
 struct PaintedSlots {
     scope: Id,
@@ -133,7 +161,7 @@ pub(super) fn draw(
     }
     let bounds = Rect::from_min_max(pos2(left, top), pos2(right, bottom))
         .intersect(ui.clip_rect()).intersect(f.view);
-    let Some((header, slots, cols)) = slot_layout(bounds, f.s) else {
+    let Some(((header, slots, cols), s)) = fit_slot_layout(bounds, f.s) else {
         if first { forget(); }
         return None;
     };
@@ -142,11 +170,11 @@ pub(super) fn draw(
     p.rect_filled(Rect::from_min_max(header.min, pos2(bounds.right(), bounds.bottom())),
         egui::CornerRadius::ZERO, palette);
     let undo = bp.drafts.quick_chat_can_undo(&ctx);
-    let undo_width = if undo { (100.0 * f.s).min(header.width() * 0.4) } else { 0.0 };
-    paint::line(&p, pos2(header.left() + 12.0 * f.s, header.center().y), Align2::LEFT_CENTER,
-        t!("Quick Chat"), w::font_bold(17.0 * f.s),
+    let undo_width = if undo { (100.0 * s).min(header.width() * 0.4) } else { 0.0 };
+    paint::line(&p, pos2(header.left() + 12.0 * s, header.center().y), Align2::LEFT_CENTER,
+        t!("Quick Chat"), w::font_bold(17.0 * s),
         super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
-        (header.width() - undo_width - 24.0 * f.s).max(1.0));
+        (header.width() - undo_width - 24.0 * s).max(1.0));
     let undo_rect = Rect::from_min_size(pos2(header.right() - undo_width, header.top()),
         vec2(undo_width, header.height()));
     let controls: Vec<_> = slots.into_iter().enumerate()
@@ -214,18 +242,18 @@ pub(super) fn draw(
             (super::super::steam_skin::SpPalette::GREYNEUTRAL_7,
                 super::super::steam_skin::SpPalette::HIGH_EMPHASIS)
         };
-        p.rect_filled(rect, paint::radius(2.0 * f.s), bg);
-        let left = rect.left() + 10.0 * f.s;
+        p.rect_filled(rect, paint::radius(2.0 * s), bg);
+        let left = rect.left() + 10.0 * s;
         let indent = if index < 8 {
             // The slot ordinal is stable, while its phrase is private and
             // painted only here (not a text-bearing widget/accessibility ID).
             paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
-                &(index + 1).to_string(), w::font_bold(13.0 * f.s), fg, 24.0 * f.s);
-            28.0 * f.s
+                &(index + 1).to_string(), w::font_bold(13.0 * s), fg, 24.0 * s);
+            28.0 * s
         } else { 0.0 };
         paint::line(&p, pos2(left + indent, rect.center().y), Align2::LEFT_CENTER,
-            label, w::font_semibold(15.0 * f.s), if enabled { fg } else { fg.gamma_multiply(0.48) },
-            (rect.right() - left - indent - 8.0 * f.s).max(1.0));
+            label, w::font_semibold(15.0 * s), if enabled { fg } else { fg.gamma_multiply(0.48) },
+            (rect.right() - left - indent - 8.0 * s).max(1.0));
         if picked_slot(current, id, enabled && (activated || native_target == Some(id)), stable) {
             selected = Some(index);
         }
@@ -236,14 +264,14 @@ pub(super) fn draw(
             super::chat_emoticons::return_to_composer(bp);
             forget();
             ctx.request_repaint();
-            return Some(bottom - header.top() + 6.0 * f.s);
+            return Some(bottom - header.top() + 6.0 * s);
         }
     }
     if first {
         let focus = current.filter(|id| painted.iter().any(|(key, _, _)| key == id));
         ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap }));
     }
-    Some(bottom - header.top() + 6.0 * f.s)
+    Some(bottom - header.top() + 6.0 * s)
 }
 
 #[cfg(test)]
@@ -344,6 +372,136 @@ mod tests {
             let clipped = slot_id(target, 7 - cols);
             painted.retain(|(id, _, _)| *id != clipped);
             assert_eq!(choose(&painted, last, Dir::Up, true), Some(last));
+        }
+    }
+
+    #[test]
+    fn w52_quick_chat_compressed_tray_reveals_same_phrase_without_old_touch() {
+        use egui::{Event, TouchPhase};
+        let target = ChatTarget::Friend(101);
+        let original = slot_id(target, 7);
+        let tall = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 360.0));
+        let short = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
+        assert!(slot_layout(short, 1.5).is_none());
+        let ((_, original_rects, _), requested) = fit_slot_layout(tall, 1.5).unwrap();
+        let ((header, rects, cols), compact) = fit_slot_layout(short, 1.5).unwrap();
+        assert_eq!(requested, 1.5);
+        assert!((1.0..1.5).contains(&compact));
+        assert_eq!(rects.len(), 8);
+        assert_eq!(fit_slot_layout(short, 1.0).unwrap().1, 1.0);
+        assert!(fit_slot_layout(Rect::from_min_size(Pos2::ZERO, vec2(430.0, 80.0)), 1.5).is_none());
+        let paint = |rects: &[Rect]| rects.iter().enumerate()
+            .map(|(i, &rect)| (slot_id(target, i), rect, true)).collect::<Vec<_>>();
+        let original_painted = paint(&original_rects);
+        let compact_painted = paint(&rects);
+        let targets = |painted: &[(Id, Rect, bool)]| painted.iter()
+            .map(|&(id, rect, _)| (id, rect)).collect::<Vec<_>>();
+        let original_targets = targets(&original_painted);
+        let compact_targets = targets(&compact_painted);
+        let ctx = egui::Context::default();
+        let scope = Id::unique("synthetic-quick-chat-visit");
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(9), id: egui::TouchId(2), phase, pos, force: None,
+        };
+        let mut previous: Option<PaintedSlots> = None;
+        // Start on the old layout, release on the same slot after reflow,
+        // then issue one fresh press/release at the remeasured rectangle.
+        let mut accepted = Vec::new();
+        for (i, (event, controls, hits)) in [
+            (None, &original_painted, &original_targets),
+            (Some(touch(TouchPhase::Start, original_rects[7].center())), &original_painted, &original_targets),
+            (Some(touch(TouchPhase::End, rects[7].center())), &compact_painted, &compact_targets),
+            (Some(touch(TouchPhase::Start, rects[7].center())), &compact_painted, &compact_targets),
+            (Some(touch(TouchPhase::End, rects[7].center())), &compact_painted, &compact_targets),
+        ].into_iter().enumerate() {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(tall), events: event.into_iter().collect(), ..Default::default()
+            }, |ui| {
+                let bounds = if i < 2 { tall } else { short };
+                let painter = ui.painter().with_clip_rect(bounds);
+                let frame = ui.ctx().cumulative_frame_nr();
+                let prior = previous.as_ref().filter(|p| p.continues(scope, frame, controls));
+                let focus = tray_slot_focus(target, controls, Some(original),
+                    previous.as_ref().and_then(|p| p.focus), None, cols, prior.is_some());
+                assert_eq!(focus, Some(original));
+                let mut tap = prior.map_or_else(VisibleTap::default, |p| p.tap);
+                if prior.is_some() {
+                    let release = tap.release(ui, hits);
+                    if let Some(id) = ui.input(|input| native_popup_release(release, &input.raw.events))
+                        && picked_slot(focus, id, true, true)
+                    {
+                        accepted.push(id);
+                    }
+                }
+                for &(_, rect, _) in controls {
+                    assert!(popup_fully_visible(rect, bounds));
+                    assert!(rect.width() >= paint::MIN_HIT_TARGET_PX);
+                    assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                    painter.rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
+                }
+                previous = Some(PaintedSlots {
+                    scope, frame, painted: controls.to_vec(), focus, tap,
+                });
+            });
+            assert!(output.shapes.iter().filter(|shape| matches!(shape.shape, egui::Shape::Rect(_))).count() >= 8);
+            output.textures_delta.clear();
+        }
+        assert!(popup_fully_visible(header, short));
+        assert_eq!(accepted, [original]);
+    }
+
+    #[test]
+    fn w52_compact_chat_picker_respects_preedit_then_back_owns_only_the_picker() {
+        use crate::bigpicture::{Page, osk_prefs::quick_chat::synthetic_snapshot};
+        let target = ChatTarget::Friend(2);
+        let set = synthetic_snapshot(1, 1, "synthetic phrase");
+        let mut state = client::State::default();
+        state.steam_id = 1;
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.launch_epoch = 17;
+        state.friends.insert(2, model::Relationship::Friend);
+        let draft = "prefix e\u{301}\u{4e2d} suffix";
+        let ctx = egui::Context::default();
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 150.0));
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.drafts.bind(1);
+        bp.open(Page::Chat(target), 1.0);
+        bp.drafts.select(Some(target));
+        bp.chat_for = Some(target);
+        bp.drafts.text = draft.into();
+        bp.osk.caret = 7;
+        bp.osk.selected_all = true;
+        for frame in 0..2 {
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(compact), ..Default::default() }, |ui| {
+                bp.drafts.observe_reader(ui.ctx(), &state, 1, bp.page_focus_epoch, target, state.online());
+                if frame == 0 { return; }
+                assert!(bp.drafts.accepts_picker_edge(target, ui.ctx().cumulative_frame_nr()));
+                bp.drafts.system_preedit(true);
+                assert!(!bp.drafts.can_open_emoticons());
+                assert!(!bp.drafts.begin_quick_chat(ui.ctx(), &state, target, set.clone(),
+                    bp.osk.caret, bp.osk.selected_all));
+                bp.drafts.system_preedit(false);
+                assert!(bp.drafts.begin_quick_chat(ui.ctx(), &state, target, set.clone(),
+                    bp.osk.caret, bp.osk.selected_all));
+                let ((_, slots, _), _) = fit_slot_layout(compact, 1.5).unwrap();
+                for rect in slots {
+                    ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, egui::Color32::WHITE);
+                }
+                bp.chat_emoticon_picker = true;
+                bp.focus.redirect_direction(slot_id(target, 7));
+                bp.back(2.0);
+                assert_eq!(bp.page(), Page::Chat(target));
+                assert!(!bp.chat_emoticon_picker, "the first Back closes only the picker");
+                assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+                bp.drafts.close_quick_chat(ui.ctx());
+                assert_eq!(bp.drafts.text, draft);
+                assert_eq!(bp.osk.caret, 7);
+                assert!(bp.osk.selected_all);
+                assert!(bp.drafts.take_send(1, target, true, false).is_none());
+            });
+            output.textures_delta.clear();
         }
     }
 
