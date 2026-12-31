@@ -1399,6 +1399,168 @@ impl FamilySettingsRead {
     }
 }
 
+/// A refusal belongs to this admission only; it is never a MoveFinished
+/// event or a receipt for an older/newer worker on the same AppID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveAdmissionDenial {
+    Running,
+    Downloading,
+    FileBusy,
+    PendingTask,
+    SignIn,
+    StorageChanged,
+    Unavailable,
+}
+
+impl MoveAdmissionDenial {
+    /// Existing UI translation keys; do not attach the reason to an AppID.
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Running => "Available when no game is running",
+            Self::Downloading => "Wait for the download to finish first.",
+            Self::FileBusy => "Another operation is in progress. Please wait.",
+            Self::PendingTask => "Review the pending task in Downloads first.",
+            Self::SignIn => "Sign in",
+            Self::StorageChanged => "Storage or session changed. Review the move again.",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+}
+
+/// Transport/admission status is intentionally separate from worker progress.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveAdmissionView {
+    Clear,
+    Waiting,
+    OtherSource,
+    Rejected(MoveAdmissionDenial),
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl MoveAdmissionView {
+    pub fn blocks_move(self) -> bool {
+        matches!(self, Self::Waiting | Self::OtherSource)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+enum MoveAdmissionPhase {
+    Queued,
+    Claimed,
+    Accepted(odin_storage::MoveTicket),
+    Rejected(MoveAdmissionDenial),
+}
+
+/// A single UI-originated request with a shared, one-shot acceptance cell.
+/// The actor owns the cell's only terminal admission writes. An uncertain
+/// send remains occupied; neither an unrelated AppID event nor timeout
+/// authorizes a replay of the user's reviewed selection.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+pub struct MoveAdmissionRequest {
+    owner: SteamId,
+    login_epoch: u64,
+    attempt: u64,
+    game: model::InstalledGame,
+    destination: PathBuf,
+    selection: odin_storage::Selection,
+    phase: Arc<std::sync::Mutex<MoveAdmissionPhase>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl MoveAdmissionRequest {
+    fn matches_source(&self, game: &model::InstalledGame) -> bool {
+        let g = &self.game;
+        (g.app_id, &g.library, &g.install_dir, g.last_updated, g.size_on_disk, g.state)
+            == (game.app_id, &game.library, &game.install_dir, game.last_updated, game.size_on_disk, game.state)
+    }
+
+    pub(crate) fn claim(&self) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*phase, MoveAdmissionPhase::Queued) { return false; }
+        *phase = MoveAdmissionPhase::Claimed;
+        true
+    }
+
+    pub(crate) fn reject(&self, reason: MoveAdmissionDenial) {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*phase, MoveAdmissionPhase::Queued | MoveAdmissionPhase::Claimed) {
+            *phase = MoveAdmissionPhase::Rejected(reason);
+        }
+    }
+
+    pub(crate) fn accept(&self, ticket: &odin_storage::MoveTicket) -> bool {
+        let mut phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if !matches!(*phase, MoveAdmissionPhase::Claimed)
+            || !ticket.matches_session(self.owner, self.login_epoch)
+            || !ticket.matches_source(&self.game)
+            || ticket.selection() != &self.selection
+        {
+            return false;
+        }
+        *phase = MoveAdmissionPhase::Accepted(ticket.clone());
+        true
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Default)]
+struct MoveAdmissionRegistry {
+    scope: Option<(SteamId, u64)>,
+    next: u64,
+    jobs: std::collections::HashMap<AppId, MoveAdmissionRequest>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl MoveAdmissionRegistry {
+    fn observe(&mut self, state: &State) -> bool {
+        if state.phase != state::Phase::LoggedIn || state.steam_id == 0
+            || state.launch_epoch == 0 || state.account == "demo"
+        {
+            return false;
+        }
+        let scope = Some((state.steam_id, state.launch_epoch));
+        if self.scope != scope {
+            // The engine's next_launch_epoch is monotonic within this Client.
+            // A stale view must never roll the registry back to its old owner.
+            if self.scope.is_some_and(|(_, epoch)| state.launch_epoch <= epoch) {
+                return false;
+            }
+            // The old command retains its own cell and may still reply. It
+            // cannot write any entry of this new authenticated generation.
+            self.jobs.clear();
+            self.scope = scope;
+        }
+        true
+    }
+
+    fn view(&mut self, state: &State, game: &model::InstalledGame,
+        selected: impl FnOnce(&MoveAdmissionRequest) -> bool) -> MoveAdmissionView {
+        if !self.observe(state) { return MoveAdmissionView::Clear; }
+        let Some(request) = self.jobs.get(&game.app_id) else { return MoveAdmissionView::Clear; };
+        let phase = request.phase.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let MoveAdmissionPhase::Accepted(ref ticket) = phase
+            && state.move_status(game.app_id).is_some_and(|snapshot| &snapshot.ticket == ticket)
+        {
+            // Only the actual matching MoveAccepted reduction takes over.
+            // Until then, even a real actor acceptance cell is not UI progress.
+            self.jobs.remove(&game.app_id);
+            return MoveAdmissionView::Clear;
+        }
+        let exact = request.matches_source(game) && selected(request);
+        match phase {
+            MoveAdmissionPhase::Rejected(reason) => {
+                if exact { MoveAdmissionView::Rejected(reason) }
+                else { MoveAdmissionView::Clear }
+            }
+            _ if exact => MoveAdmissionView::Waiting,
+            _ => MoveAdmissionView::OtherSource,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -1789,6 +1951,9 @@ pub enum Command {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         selection: Result<odin_storage::Selection, local::odin_storage::StorageError>,
     },
+    /// Initial admission for the exact reviewed native move, not worker progress.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    MoveGameReviewed(MoveAdmissionRequest),
     CancelMove { app_id: AppId },
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     CancelMoveScoped { ticket: odin_storage::MoveTicket },
@@ -2302,6 +2467,8 @@ impl std::fmt::Debug for Command {
             Command::VerifyGameScoped { request } => f.debug_struct("VerifyGameScoped").field("request", request).finish(),
             Command::CancelVerifyScoped { ticket } => f.debug_struct("CancelVerifyScoped").field("ticket", ticket).finish(),
             Command::MoveGame { game, dest_library, .. } => f.debug_struct("MoveGame").field("app_id", &game.app_id).field("dest_library", dest_library).finish(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Command::MoveGameReviewed(request) => f.debug_struct("MoveGameReviewed").field("app_id", &request.game.app_id).field("attempt", &request.attempt).finish(),
             Command::CancelMove { app_id } => f.debug_struct("CancelMove").field("app_id", app_id).finish(),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Command::CancelMoveScoped { ticket } => f.debug_struct("CancelMoveScoped").field("app_id", &ticket.app()).field("job", &ticket.job()).finish(),
@@ -3713,7 +3880,9 @@ mod sleep_transfer_origin_tests {
         let (tx, rx) = mpsc::unbounded_channel();
         (Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
             transfer_origin: Default::default(), legacy_link_origin: Default::default(),
-            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default() }, rx)
+            generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            move_admissions: Default::default() }, rx)
     }
 
     fn grant(rx: &mut mpsc::UnboundedReceiver<session::Queued>) -> SleepGrant {
@@ -4595,6 +4764,8 @@ pub struct Client {
     voice_rooms: VoiceRooms,
     current_controller: input_config::community::CurrentControllerSlot,
     invite_lane: invite_receipt::InviteLane,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    move_admissions: Arc<std::sync::Mutex<MoveAdmissionRegistry>>,
 }
 
 #[derive(Clone)]
@@ -4612,13 +4783,17 @@ impl Client {
         let voice_rooms = VoiceRooms::default();
         rt.spawn(session::run(rx, sink, inbox.clone(), voice_rooms.clone()));
         Self { tx: ClientTx::Engine(tx, inbox), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default() }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms, current_controller: Default::default(), invite_lane: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            move_admissions: Default::default() }
     }
 
     /// Create a client whose commands go to a custom channel (e.g. demo mode or tests).
     pub fn from_sender(tx: mpsc::UnboundedSender<Command>) -> Self {
         Self { tx: ClientTx::Custom(tx), transfer_origin: Default::default(),
-            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default() }
+            legacy_link_origin: Default::default(), generations: Default::default(), voice_rooms: Default::default(), current_controller: Default::default(), invite_lane: Default::default(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            move_admissions: Default::default() }
     }
 
     /// Event-driven mirror of the actual GUI state revision, never a polling clock.
@@ -4626,6 +4801,8 @@ impl Client {
     /// An actor/UI race must not stamp a press with the actor's newer session.
     pub fn observe_recovery_state(&self, state: &State) {
         *self.legacy_link_origin.lock().unwrap_or_else(|e| e.into_inner()) = state.legacy_link_origin();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.move_admissions.lock().unwrap_or_else(|e| e.into_inner()).observe(state);
     }
 
     pub fn observe_playing_revision(&self, owner: SteamId, revision: u64) {
@@ -5190,7 +5367,51 @@ impl Client {
             && self.send_with_review(Command::CancelMoveScoped { ticket }, None)
     }
 
+    /// Passive read for the current source and its original selection. The
+    /// capture reads the already-discovered volume registry, not live disk.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn reviewed_move_admission(&self, state: &State, game: &model::InstalledGame) -> MoveAdmissionView {
+        self.reviewed_move_admission_with(state, game, |request| {
+            odin_storage::Selection::capture(&game.library, &request.destination).as_ref() == Ok(&request.selection)
+        })
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn reviewed_move_admission_with(&self, state: &State, game: &model::InstalledGame,
+        selected: impl FnOnce(&MoveAdmissionRequest) -> bool) -> MoveAdmissionView {
+        self.move_admissions.lock().unwrap_or_else(|e| e.into_inner()).view(state, game, selected)
+    }
+
+    /// Real reviewed UI path. A successful send installs the exact pending
+    /// lease under the same mutex that excludes the second destination.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn try_enqueue_reviewed_move_scoped(&self, state: &State, game: model::InstalledGame,
+        destination: PathBuf, selection: odin_storage::Selection) -> bool {
+        let ClientTx::Engine(tx, inbox) = &self.tx else { return false; };
+        let mut registry = self.move_admissions.lock().unwrap_or_else(|e| e.into_inner());
+        if !registry.observe(state) || game.app_id == 0
+            || selection.destination_requested() != destination.as_path()
+            || state.moving.contains_key(&game.app_id)
+            || registry.view(state, &game, |old| old.selection == selection).blocks_move()
+        {
+            return false;
+        }
+        let Some(attempt) = registry.next.checked_add(1) else { return false; };
+        registry.next = attempt;
+        let request = MoveAdmissionRequest {
+            owner: state.steam_id, login_epoch: state.launch_epoch, attempt,
+            game, destination, selection,
+            phase: Arc::new(std::sync::Mutex::new(MoveAdmissionPhase::Queued)),
+        };
+        if tx.send(session::Queued::new(Command::MoveGameReviewed(request.clone()), inbox)).is_err() {
+            return false; // No command was sent, no pending lease is installed.
+        }
+        registry.jobs.insert(request.game.app_id, request);
+        true
+    }
+
     /// Try to enqueue one already-reviewed move on the engine channel.
+    /// Compatibility transport helper; the launcher review uses the scoped API.
     /// True means enqueued in the transport, never a MoveAccepted or a transfer start.
     /// Actor admission and the mover's existing scope and lock checks stay authoritative.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5278,7 +5499,7 @@ impl Client {
             return;
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if matches!(&cmd, Command::ManualDownloadScoped(_)) { return; } // engine-owned manual API
+        if matches!(&cmd, Command::ManualDownloadScoped(_) | Command::MoveGameReviewed(_)) { return; } // engine-owned reviewed APIs
         if matches!(&cmd, Command::DecideFriendRequest(_) | Command::SetNicknameScoped(_)) { return; }
         if matches!(&cmd, Command::CheckAppBeta(_) | Command::PeerContentSettings(_) | Command::NotificationPreferences(_) | Command::WishlistCategoryNotifications(_) | Command::PrivateApps(_) | Command::ReadChatPolicy(_) | Command::ReadBigPictureGroup(_)) { return; } // use deliberate scoped APIs above
         if matches!(&cmd, Command::LogOut | Command::CancelLogin | Command::LoginQr | Command::LoginSaved { .. }
@@ -5612,6 +5833,132 @@ mod w13_explicit_admission_tests {
         assert!(!engine.try_enqueue_cancel_verify_scoped(newer));
         assert!(rx.try_recv().is_err());
     }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_move_transport_pending_blocks_second_review_until_scoped_admission() {
+        use MoveAdmissionView::*;
+        use MoveAdmissionDenial as Denial;
+        // Discovery identities are all synthetic; no mount lookup, filesystem,
+        // live actor, transfer or account is used by this delayed transport.
+        fn volume(root: &str, mount: u64) -> local::odin_storage::LibraryId {
+            serde_json::from_value(serde_json::json!({"root":root,"canonical":root,"boot":"fixture-boot",
+                "mount":mount,"unique_mount":mount,"mount_point":"/fixture","device":mount,
+                "root_inode":1,"apps_inode":2,"apps_device":mount})).unwrap()
+        }
+        let source="/fixture/source";
+        let game = model::InstalledGame { app_id: 42, name: "Fixture".into(), library: source.into(),
+            install_dir: "/fixture/source/steamapps/common/fixture".into(),
+            size_on_disk: 32, last_updated: Some(1), last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed };
+        let choose = |target: &str, mount| odin_storage::Selection::selected(
+            volume(source, 10), volume(target, mount)).unwrap();
+        let a = choose("/fixture/target-a", 20);
+        let b = choose("/fixture/target-b", 30);
+        let (custom_tx, _custom_rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Client { tx: ClientTx::Engine(tx, session::CloudInbox::default()),
+            ..Client::from_sender(custom_tx) };
+        let mut state = State::default();
+        state.steam_id = 10;
+        state.launch_epoch = 3;
+        state.phase = state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        client.observe_recovery_state(&state);
+        let submit = |client: &Client, state: &State, game: &model::InstalledGame, s: &odin_storage::Selection|
+            client.try_enqueue_reviewed_move_scoped(state,game.clone(), s.destination_requested().into(), s.clone());
+        let observe = |client: &Client, state: &State, g: &model::InstalledGame, s: &odin_storage::Selection|
+            client.reviewed_move_admission_with(state,g, |request| &request.selection == s);
+        let unwrap_request = |queued: session::Queued| {
+            let Command::MoveGameReviewed(request) = queued.transfer_parts().0 else { panic!("not scoped move"); };
+            request.clone()
+        };
+
+        assert_eq!(observe(&client,&state,&game,&a), Clear); // cancelled unsubmitted review
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(submit(&client,&state,&game,&a));
+        // A reopened Properties view/client clone must not send the same or a
+        // new selection while the original is still held in the receiver.
+        let reopened = client.clone();
+        assert_eq!(observe(&reopened,&state,&game,&a), Waiting);
+        assert!(!submit(&reopened,&state,&game,&a));
+        assert!(!submit(&reopened,&state,&game,&b));
+        let changed_mount = choose("/fixture/target-a", 99);
+        assert_eq!(observe(&reopened,&state,&game,&changed_mount), OtherSource);
+        assert!(!submit(&reopened,&state,&game,&changed_mount));
+        let mut other_source = game.clone();
+        other_source.install_dir = "/fixture/source/steamapps/common/other".into();
+        assert_eq!(observe(&client,&state,&other_source,&a), OtherSource);
+        assert!(!submit(&client,&state,&other_source,&b));
+        assert!(state.move_status(game.app_id).is_none());
+
+        let original = unwrap_request(rx.try_recv().unwrap());
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+        assert!(original.claim());
+        assert!(!original.claim());
+        // In-memory exact explicit rejection releases only this request.
+        original.reject(Denial::FileBusy);
+        assert_eq!(observe(&client,&state,&game,&a), Rejected(Denial::FileBusy));
+        assert_eq!(observe(&client,&state,&game,&b), Clear);
+        assert_eq!(observe(&client,&state,&other_source,&a), Clear);
+        let mut other_app = game.clone();
+        other_app.app_id = 43;
+        assert_eq!(observe(&client,&state,&other_app,&a), Clear);
+
+        assert!(submit(&client,&state,&game,&b)); // deliberate new reviewed action
+        let second = unwrap_request(rx.try_recv().unwrap());
+        original.reject(Denial::Unavailable); // old request cannot reject the successor
+        assert_eq!(observe(&client,&state,&game,&b), Waiting);
+        assert!(second.claim());
+        let unrelated = odin_storage::MoveTicket::new(10,3,42,1,a.clone(),&game);
+        let actual = odin_storage::MoveTicket::new(10,3,42,2,b.clone(),&game);
+        let wrong_login = odin_storage::MoveTicket::new(10,4,42,3,b.clone(),&game);
+        let wrong_app = odin_storage::MoveTicket::new(10,3,43,3,b.clone(),&other_app);
+        for wrong in [&unrelated, &wrong_login, &wrong_app] { assert!(!second.accept(wrong)); }
+        assert!(second.accept(&actual));
+        assert!(!second.accept(&actual));
+        second.reject(Denial::Unavailable); // acceptance cannot be rolled back by a denial
+
+        let progress = local::manage::Progress::default();
+        state.apply(&Event::MoveAccepted(odin_storage::MoveSnapshot::read(unrelated,&progress)));
+        assert_eq!(observe(&client,&state,&game,&b), Waiting); // only exact actor ticket consumes
+        state.apply(&Event::MoveAccepted(odin_storage::MoveSnapshot::read(actual.clone(),&progress)));
+        assert_eq!(observe(&client,&state,&game,&b), Clear);
+        assert_eq!(state.move_status(game.app_id).unwrap().ticket, actual);
+        assert!(!submit(&client,&state,&game,&a)); // established live worker still owns files
+        assert!(matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+        // New login cannot see/release the old request and a late old State
+        // cannot retire a new generation's pending entry.
+        let mut current = State::default();
+        current.steam_id = 10;
+        current.launch_epoch = 4;
+        current.phase = state::Phase::LoggedIn;
+        current.account = "fixture".into();
+        client.observe_recovery_state(&current);
+        assert_eq!(observe(&client,&current,&game,&a), Clear);
+        assert!(submit(&client,&current,&game,&a));
+        let third = unwrap_request(rx.try_recv().unwrap());
+        assert_eq!(observe(&client,&state,&game,&b), Clear);
+        assert!(!submit(&client,&state,&game,&b));
+        assert_eq!(observe(&client,&current,&game,&a), Waiting);
+        // Drop an uncertain receiver/request clone. No automatic retry and no
+        // synthetic move begins even on the same exact reviewed selection.
+        drop(third);
+        rx.close();
+        assert!(!submit(&client,&current,&game,&a));
+        assert_eq!(observe(&client,&current,&game,&a), Waiting);
+        assert!(current.move_status(game.app_id).is_none());
+        let mut after = State::default();
+        after.steam_id = 10;
+        after.launch_epoch = 5;
+        after.phase = state::Phase::LoggedIn;
+        after.account = "fixture".into();
+        assert!(!submit(&client,&after,&game,&a)); // first transport failure
+        assert_eq!(observe(&client,&after,&game,&a), Clear);
+    }
+
+
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]

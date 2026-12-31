@@ -1963,7 +1963,27 @@
 
             let signed_in = copy.account != 0 && f.app.state.phase == client::state::Phase::LoggedIn;
             let live_target = !move_libraries.is_empty();
-            let move_block = if !copy_live {
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let (admission_block, admission_reason) = {
+                use client::MoveAdmissionView;
+                let admission = f.app.client.reviewed_move_admission(&f.app.state, g);
+                if admission.blocks_move() {
+                    // Rejection has no global MoveFinished event. Observe the
+                    // exact cell even if the engine has nothing else to paint.
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                match admission {
+                    MoveAdmissionView::Waiting => (Some(t!("Waiting for confirmation")), Some(t!("Request sent."))),
+                    MoveAdmissionView::OtherSource => (Some(t!("Storage changed")), None),
+                    MoveAdmissionView::Rejected(reason) => (None, Some(i18n::tr(reason.label_key()))),
+                    MoveAdmissionView::Clear => (None, None),
+                }
+            };
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let (admission_block, admission_reason): (Option<&str>, Option<&str>) = (None, None);
+            let move_block = if let Some(block) = admission_block {
+                Some(block)
+            } else if !copy_live {
                 disk_reason
             } else if scan_pending {
                 Some(t!("Scan requested"))
@@ -2028,9 +2048,11 @@
                     manage::apply_uninstall_focus(&mut pending_focus, move_id,
                         &mut bp.preferred, &mut bp.focus.current);
                 }
+                let move_help = t!("Move this game's content to another folder or drive");
+                let move_help = admission_reason.map_or_else(|| move_help.to_owned(),
+                    |reason| format!("{move_help}\n{reason}"));
                 let (request, move_target) = draw_action(ui, &mut bp.focus, &mut y, move_id,
-                    t!("Move this game's content to another folder or drive"),
-                    t!("Move install folder"), move_block);
+                    &move_help, t!("Move install folder"), move_block);
                 // Storage Y authorizes only opening the current source's
                 // picker. Use this frame's measured action rectangle, not
                 // the old single-line row, and never preselect a destination.
@@ -2240,7 +2262,7 @@
                 bp.preferred = Some(move_back);
                 let close = action(ui, &mut bp.focus, &mut y, move_back,
                     t!("Move install folder"), t!("Cancel"), None) && fresh;
-                if close || busy {
+                if close || busy || admission_block.is_some() {
                     next_panel = None;
                     restore_installed_root(bp,&mut pending_focus,return_to(Some(move_id)));
                     ui.ctx().request_repaint();

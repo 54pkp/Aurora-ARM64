@@ -1102,15 +1102,53 @@ fn finish_dispatched_move_focus(
     ctx.request_repaint();
 }
 
+fn move_admission_text(view: client::MoveAdmissionView, lang: i18n::Lang) -> Option<String> {
+    let text = |key: &'static str| i18n::tr_for_language(lang, key);
+    match view {
+        client::MoveAdmissionView::Waiting => Some(format!("{} {}", text("Request sent."), text("Waiting for confirmation"))),
+        client::MoveAdmissionView::OtherSource => Some(text("Storage changed").into()),
+        client::MoveAdmissionView::Rejected(reason) => Some(text(reason.label_key()).into()),
+        client::MoveAdmissionView::Clear => None,
+    }
+}
+
+fn paint_move_admission_note(ui: &Ui, view: client::MoveAdmissionView, lang: i18n::Lang,
+    color: egui::Color32, scale: f32, y: &mut f32, left: f32, width: f32) -> bool {
+    if let Some(text) = move_admission_text(view, lang) {
+        *y = paint::wrapped(ui.painter(), pos2(left, *y), &text,
+            w::font(17.0 * scale), color, width, usize::MAX).bottom() + 8.0 * scale;
+    }
+    view.blocks_move()
+}
+
+fn move_admission_block(f: &Frame, g: &model::InstalledGame, ctx: &egui::Context) -> Option<&'static str> {
+    use client::MoveAdmissionView;
+    let view = f.app.client.reviewed_move_admission(&f.app.state, g);
+    if view.blocks_move() { ctx.request_repaint_after(std::time::Duration::from_millis(250)); }
+    match view {
+        MoveAdmissionView::Waiting => Some(t!("Waiting for confirmation")),
+        MoveAdmissionView::OtherSource => Some(t!("Storage changed")),
+        MoveAdmissionView::Clear | MoveAdmissionView::Rejected(_) => None,
+    }
+}
+
 fn dispatch_reviewed_move(bp: &mut BigPicture, ctx: &egui::Context, f: &mut Frame,
     g: &model::InstalledGame, mut r: StartMoveReview, visit: Visit, input: Option<&Input>,
 ) {
     if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    if move_admission_block(f, g, ctx).is_some() {
+        finish_dispatched_move_focus(bp, ctx, f.is_steam_skin(), g.app_id);
+        return;
+    }
     match consume_reviewed_move(&mut r, g, visit, f.app.local_rev, authenticated_move(f),
-        input, Selection::capture, |review| f.app.client.try_enqueue_reviewed_move(
-            g.clone(), review.destination.clone(), review.selection.clone()),
+        input, Selection::capture, |review| f.app.client.try_enqueue_reviewed_move_scoped(
+            &f.app.state, g.clone(), review.destination.clone(), review.selection.clone()),
     ) {
         Ok(()) => finish_dispatched_move_focus(bp, ctx, f.is_steam_skin(), g.app_id),
+        // A racing second review is occupied, not a failed transport or
+        // a reason to clear the first request's lease.
+        Err(_) if move_admission_block(f, g, ctx).is_some() =>
+            finish_dispatched_move_focus(bp, ctx, f.is_steam_skin(), g.app_id),
         Err((short, reason)) => show_move_failure(bp, ctx, f, &r, visit, short, reason),
     }
 }
@@ -3247,6 +3285,13 @@ pub(super) fn show_modal(
         ui.ctx().request_repaint();
         return None;
     };
+    if move_admission_block(f, &g, ui.ctx()).is_some() {
+        // Stop/StopReturn were handled above; only a new Start review
+        // is retired while the original transport admission is uncertain.
+        bp.manage.review = None;
+        finish_dispatched_move_focus(bp, ui.ctx(), f.is_steam_skin(), id);
+        return None;
+    }
     let title_active = is_title_active(&f.app.state, id);
     let soundtrack = is_soundtrack_target(&f.app.state, &f.app.local, &g);
     if soundtrack {
@@ -3344,6 +3389,16 @@ pub(super) fn show(
     if soundtrack {
         bp.manage.review = None;
         return;
+    }
+    let admission = f.app.client.reviewed_move_admission(&f.app.state, g);
+    let color = if f.is_steam_skin() { crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+    if paint_move_admission_note(ui, admission, i18n::language(), color, s, y, left, width) {
+        if matches!(bp.manage.review.as_ref(), Some(Review::Start(_))) {
+            bp.manage.review = None;
+            finish_dispatched_move_focus(bp, ui.ctx(), f.is_steam_skin(), id);
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        return; // no new destination hit, review, progress or Stop
     }
     let input = ui.ctx().data(|d| d.get_temp::<Input>(Id::NULL));
     let visit = Visit {
@@ -5803,6 +5858,63 @@ fn w53_m30w_compact_move_target_reveals_inline_margin_and_missing_source_full_pa
         textures.finish(&mut out);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn w53_move_pending_note_and_confirm_gate_at_english_chinese_text_scales() {
+    use client::MoveAdmissionDenial as Denial;
+    use client::MoveAdmissionView as View;
+    use super::super::focus::Place;
+    for (lang, request_sent, waiting, rejected) in [
+        (i18n::Lang::English, "Request sent.", "Waiting for confirmation",
+            "Another operation is in progress. Please wait."),
+        (i18n::Lang::SimplifiedChinese, "请求已发送。", "等待确认",
+            "另一项操作正在进行中，请稍候。"),
+    ] {
+        for personal_scale in [1.0_f32, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 650.0));
+            let target = Id::unique("pending-move-synthetic-target");
+            let rect = Rect::from_min_size(pos2(80.0, 240.0), vec2(320.0, 56.0));
+            for (view, expected, block) in [
+                (View::Waiting, Some(format!("{request_sent} {waiting}")), true),
+                (View::OtherSource, move_admission_text(View::OtherSource, lang), true),
+                (View::Rejected(Denial::FileBusy), Some(rejected.to_owned()), false),
+                (View::Clear, None, false),
+            ] {
+                let mut bp = BigPicture::default();
+                bp.focus.current = Some(target);
+                let mut performed = false;
+                let mut y = 100.0;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, true);
+                    // Same actual note and boolean that show() uses before
+                    // target list construction; no fabricated worker rows.
+                    let blocking = paint_move_admission_note(ui, view, lang, egui::Color32::WHITE,
+                        personal_scale, &mut y, 60.0, 900.0);
+                    assert_eq!(blocking, block);
+                    if blocking {
+                        finish_dispatched_move_focus(&mut bp, ui.ctx(), true, 42);
+                        assert!(!bp.focus.take_press());
+                    } else {
+                        performed = bp.focus.item(ui, target, rect, screen, Place::Page).activated;
+                    }
+                });
+                textures.finish(&mut out);
+                let text = expected.as_ref().is_some_and(|expected| out.shapes.iter().any(|s|
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == *expected)));
+                assert_eq!(text, expected.is_some(), "{lang:?}/{personal_scale}/{view:?}");
+                assert_eq!(performed, !block);
+                assert_eq!(y > 100.0, expected.is_some());
+                if block { assert!(bp.focus.current.is_none()); }
+            }
+        }
+    }
+}
+
+
 
 #[cfg(test)]
 #[test]
