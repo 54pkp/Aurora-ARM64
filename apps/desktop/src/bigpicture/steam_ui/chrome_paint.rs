@@ -92,6 +92,44 @@ fn header_height_with_text(screen: Rect, scale: f32, factor: f32) -> f32 {
     (base + 18.0 * primitives::sanitize_scale(scale) * (factor - 1.0)).min(screen.height() * 0.25)
 }
 
+const FOOTER_LABEL_LINE_HEIGHT_RATIO: f32 = 1.5;
+const FOOTER_MAX_SCREEN_HEIGHT_SHARE: f32 = 0.075;
+
+/// Bounded footer height derived from real glyph height (`25 * s`), scaled
+/// single-line label height (`12 * 1.5 * s * text_factor`), and official
+/// vertical margin (`16.5 * s` standard `.BasicFooter` / `15.0 * s` legacy 40px).
+/// Preserves 100% Auto 1.42x (`58.93px` @ 1080p) and the `width <= 720` 44pt
+/// touch floor while capping high view-scale / large-text combinations so the
+/// footer never crowds page content or bottom focus boundaries.
+pub(crate) fn footer_height_with_text(
+    screen: Rect,
+    scale: f32,
+    text_factor: f32,
+    standard: bool,
+) -> f32 {
+    let s = primitives::sanitize_scale(scale);
+    let tf = header_text_factor(text_factor);
+    let base_unit_h = if standard { 41.5 } else { SpMetrics::FOOTER_HEIGHT };
+    let glyph_h = SpMetrics::FOOTER_GLYPH_HEIGHT * s;
+    let label_h = SpTypography::FOOTER_LABEL * FOOTER_LABEL_LINE_HEIGHT_RATIO * s * tf;
+    let pad_y = (base_unit_h - SpMetrics::FOOTER_GLYPH_HEIGHT) * s;
+    let natural = glyph_h.max(label_h) + pad_y;
+    let touch_floor = if screen.width().is_finite() && screen.width() > 0.0 && screen.width() <= 720.0 {
+        paint::MIN_HIT_TARGET_PX
+    } else {
+        0.0
+    };
+    let desired = natural.max(touch_floor);
+    if screen.height().is_finite() && screen.height() > 0.0 {
+        let cap = (screen.height() * FOOTER_MAX_SCREEN_HEIGHT_SHARE)
+            .max(touch_floor)
+            .min(screen.height() * 0.25);
+        desired.min(cap).max(0.0)
+    } else {
+        desired.max(0.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) enum UserPresence {
     #[default]
@@ -2596,8 +2634,15 @@ fn paint_footer_chrome_with_text(
 
     // 3. Preserve keyboard and standalone footer geometry; unified SteamOS
     // controller legends share the measured 31 CSS px safe inset & 16 CSS gap.
+    // Fit `glyph_scale` to `bar_rect.height()` on both unified and !unified
+    // (high-contrast / in-game / standalone) bars so height-capped bars keep
+    // complete legible Confirm/Back hit targets instead of dropping all hits.
     let item_inset = if unified { 1.35 } else { 8.0 };
-    let glyph_scale = if unified { s.min(bar_rect.height()/30.0) } else { s };
+    let tf = header_text_factor(text_factor);
+    let min_bar_unit = SpMetrics::FOOTER_GLYPH_HEIGHT
+        .max(SpTypography::FOOTER_LABEL * 1.55 * tf)
+        + 5.0;
+    let glyph_scale = s.min(bar_rect.height() / min_bar_unit);
     let measured_controller = unified
         && (appearance.launcher_drawer() || appearance.overlay_suppressed || !opaque)
         && family != GlyphFamily::Keyboard;
@@ -2611,7 +2656,7 @@ fn paint_footer_chrome_with_text(
         let (inset, gap) = footer_legend_spacing(bar_rect.width(), glyph_scale, item_inset);
         (glyph_scale, inset, gap)
     } else {
-        (glyph_scale, footer_safe_inset(bar_rect.width(), s, unified || (home && !opaque)),
+        (glyph_scale, footer_safe_inset(bar_rect.width(), glyph_scale, unified || (home && !opaque)),
             if unified { 16.0 * glyph_scale } else { 12.0 * glyph_scale })
     };
     let inner = Rect::from_min_max(
@@ -2653,7 +2698,7 @@ fn paint_footer_chrome_with_text(
     let half_item = (SpMetrics::FOOTER_GLYPH_HEIGHT * 0.5 + 5.0) * s;
     let fits_height = cy - half_item >= inner.top() && cy + half_item <= inner.bottom();
     let mut label_galleys: Vec<_> = ordered.iter().map(|i| (!i.label.is_empty())
-        .then(||p.layout_job(footer_label_job(i.label,s,text_factor.max(1.0))))).collect();
+        .then(||p.layout_job(footer_label_job(i.label,s,tf)))).collect();
     let measures: Vec<_> = ordered.iter().zip(&label_galleys).map(|(i, galley)| {
         let min = glyphs::measure_prompt_item_inset(p,glyph_for(i),"",family,s,item_inset);
         let natural = galley.as_ref().map_or(min,|g|
@@ -2662,7 +2707,7 @@ fn paint_footer_chrome_with_text(
             | SteamGlyph::KeyCap("Enter" | "Esc" | "Escape" | "Return" | "←/→" | "←" | "→"));
         (min, natural, face)
     }).collect();
-    let keep = footer_flow::retained_hints(inner.width(), &measures);
+    let keep = footer_flow::retained_hints(inner.width(), item_gap, &measures);
     let left_count = keep.iter().take_while(|&&index| ordered[index].align_left).count();
     let visible_measures: Vec<_> = keep.iter().map(|&index| measures[index]).collect();
     let slots = footer_flow::legend(inner.width(), item_gap, &visible_measures, left_count);
@@ -2676,7 +2721,7 @@ fn paint_footer_chrome_with_text(
         let cell = clipped.with_clip_rect(clipped.clip_rect().intersect(slot));
         let style = style_for(item);
         let glyph = glyph_for(item);
-        let stock_label = text_factor <= 1.0 && galley.as_ref().is_none_or(|g|
+        let stock_label = tf <= 1.0 && galley.as_ref().is_none_or(|g|
             Rect::from_min_size(Pos2::ZERO,g.size()).contains_rect(primitives::chrome_galley_bounds(g)));
         let (visual, legible) = if fits_height && stock_label && natural <= slot.width()+0.01 {
             (glyphs::paint_prompt_item_inset(&cell,pos2(slot.left(),cy),glyph,item.label,family,style,s,item_inset), true)
@@ -2693,7 +2738,7 @@ fn paint_footer_chrome_with_text(
             } else if natural <= slot.width()+0.01 && galley.is_some() {
                 galley
             } else {
-                let mut job = footer_label_job(item.label,s,text_factor.max(1.0));
+                let mut job = footer_label_job(item.label,s,tf);
                 job.wrap.max_width=label_room;
                 job.wrap.max_rows=1;
                 job.wrap.break_anywhere=true;
@@ -2809,29 +2854,56 @@ mod footer_flow {
         Some(slots)
     }
 
-    /// If even the stock glyphs cannot coexist, fold optional decorations
-    /// before losing full-size Confirm/Back/Adjust ink. Preserve the source index
-    /// (and the real Press lookup) instead of compacting the action list.
-    pub(super) fn retained_hints(w: f32, measures: &[(f32, f32, bool)]) -> Vec<usize> {
-        let all = 0..measures.len();
-        if !w.is_finite() || !measures.iter().any(|m| m.2)
-            || measures.iter().map(|m| m.0).sum::<f32>() <= w
+    /// If keeping every hint cannot preserve minimum inter-item gaps and full
+    /// Confirm/Back/Adjust labels, fold optional decorations before losing
+    /// primary legibility or touch hits. Preserve the source index (and the
+    /// real Press lookup) instead of compacting the action list.
+    pub(super) fn retained_hints(w: f32, gap: f32, measures: &[(f32, f32, bool)]) -> Vec<usize> {
+        let n = measures.len();
+        let all = 0..n;
+        if n == 0 || !w.is_finite() || w <= 0.0 || !measures.iter().any(|m| m.2)
+            || measures.iter().any(|&(min, natural, _)| {
+                !min.is_finite() || !natural.is_finite() || min <= 0.0 || natural < min
+            })
         {
             return all.collect();
         }
+        let min_gap_for = |count: usize| {
+            if count <= 1 || !gap.is_finite() || gap <= 0.0 {
+                0.0
+            } else {
+                gap.min(w / (3.0 * count as f32)) * 0.25
+            }
+        };
+        let all_needed = measures
+            .iter()
+            .map(|&(min, natural, face)| if face { natural } else { min })
+            .sum::<f32>()
+            + min_gap_for(n) * n.saturating_sub(1) as f32;
+        if all_needed <= w {
+            return all.collect();
+        }
 
-        let mut room = (w - measures.iter().filter(|m| m.2).map(|m| m.1).sum::<f32>()).max(0.0);
+        let mut kept_count = measures.iter().filter(|m| m.2).count();
+        let mut used = measures.iter().filter(|m| m.2).map(|m| m.1).sum::<f32>();
         all.filter(|&i| {
             let (min, _, face) = measures[i];
             if face {
                 true
-            } else if min <= room {
-                room -= min;
-                true
             } else {
-                false
+                let next_count = kept_count + 1;
+                let next_used = used + min;
+                let next_gaps = min_gap_for(next_count) * kept_count as f32;
+                if next_used + next_gaps <= w {
+                    kept_count = next_count;
+                    used = next_used;
+                    true
+                } else {
+                    false
+                }
             }
-        }).collect()
+        })
+        .collect()
     }
 
     /// One slot per retained hint. Preserve normal geometry while it fits,
@@ -2939,6 +3011,32 @@ mod footer_flow {
             assert!(r.iter().zip(m).all(|(&(a,b),(min,_,_))| b-a >= min-0.01));
             assert!((r[2].1-r[2].0-55.0).abs()<0.01);
             assert!((r[3].1-r[3].0-54.0).abs()<0.01);
+
+            // Tight width where bare glyph sum (495) <= w (500), yet inter-item gaps +
+            // Confirm/Back readable label budget require folding optional hints so
+            // Confirm/Back keep full readable widths instead of starving text_room to ~0.
+            let crowded = [
+                (140.0, 320.0, false),
+                (135.0, 300.0, false),
+                (60.0, 170.0, false),
+                (85.0, 260.0, true),
+                (75.0, 150.0, true),
+            ];
+            let w = 500.0;
+            assert!(crowded.iter().map(|item| item.0).sum::<f32>() <= w);
+            let keep = retained_hints(w, 16.0, &crowded);
+            assert!(keep.contains(&3) && keep.contains(&4));
+            assert!(keep.len() < crowded.len());
+            let visible: Vec<_> = keep.iter().map(|&i| crowded[i]).collect();
+            let slots = legend(w, 16.0, &visible, 0);
+            assert!(slots.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+            for (&(a, b), &idx) in slots.iter().zip(&keep) {
+                if crowded[idx].2 {
+                    assert!((b - a - crowded[idx].1).abs() < 0.01);
+                } else {
+                    assert!(b - a >= crowded[idx].0 - 0.01);
+                }
+            }
         }
 
         #[test]
@@ -2948,7 +3046,7 @@ mod footer_flow {
                     (24.0, 55.0, true), (24.0, 54.0, true)];
                 let m = m.map(|(min, full, face)| (min * scale, full * scale, face));
                 let w = 116.0 * scale;
-                let keep = retained_hints(w, &m);
+                let keep = retained_hints(w, 16.0 * scale, &m);
                 assert_eq!(keep, [2, 3]);
                 let visible: Vec<_> = keep.iter().map(|&i| m[i]).collect();
                 let slots = legend(w, 16.0 * scale, &visible, 0);
@@ -2957,7 +3055,7 @@ mod footer_flow {
                     assert!(*a >= 0.0 && *b <= w);
                 }
                 assert!(slots[0].1 <= slots[1].0);
-                assert_eq!(retained_hints(200.0 * scale, &m), [0, 1, 2, 3]);
+                assert_eq!(retained_hints(200.0 * scale, 16.0 * scale, &m), [0, 1, 2, 3]);
             }
         }
 
@@ -3290,6 +3388,39 @@ mod chrome_footer_material_tests {
             assert_eq!(partial.iter().map(|h| h.0).collect::<Vec<_>>(), [12]);
             assert!(draw(view.with_max_y(bar.center().y)).0.is_empty());
         }
+        // Non-unified (high-contrast / in-game / standalone) height-capped bars
+        // must also fit glyph_scale to bar.height() instead of dropping all hits.
+        for (scale, text_factor) in [(1.42_f32, 1.0_f32), (1.42, 1.5), (1.5, 1.5)] {
+            let view = Rect::from_min_size(pos2(8.375, 7.625), vec2(1152.0, 128.0));
+            let h = footer_height(view, scale);
+            assert!(h < SpMetrics::FOOTER_GLYPH_HEIGHT * scale);
+            let bar = Rect::from_min_max(pos2(view.left(), view.bottom() - h), view.max);
+            let mut draw_hc = |clip: Rect| {
+                let mut hits = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    hits = paint_footer_chrome_with_text(
+                        &ui.painter().with_clip_rect(clip), bar, &prompts, GlyphFamily::Keyboard,
+                        scale, true, false, ChromeAppearance::from(None), None, text_factor,
+                    );
+                });
+                textures.finish(&mut out);
+                (hits, out.shapes)
+            };
+            let (hits, shapes) = draw_hc(view);
+            assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), [12, 7]);
+            assert!(hits.iter().all(|(_, r)| bar.contains_rect(*r)));
+            assert!(hits[0].1.right() < hits[1].1.left());
+            for ((_, target), prompt) in hits.iter().zip(&prompts) {
+                let caption = prompt.label.to_uppercase();
+                assert!(shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == caption
+                        && t.galley.rows[0].row.glyphs.iter().any(|g| g.chr.is_alphabetic())
+                        && target.contains(t.visual_bounding_rect().center())
+                        && bar.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                    "high-contrast capped {caption} at {scale}/{text_factor}");
+            }
+            assert!(draw_hc(view.with_max_y(bar.center().y)).0.is_empty());
+        }
     }
 
     #[test]
@@ -3363,6 +3494,194 @@ mod chrome_footer_material_tests {
                 assert!(!clipped.iter().any(|(id, _)| *id == 11 || *id == 19));
             }
         }
+        // Long keycap chords + localized labels under tight width at 1.42x and 150% text:
+        // fold optional keycaps before losing readable Confirm/Back hits.
+        let key_prompts = [
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Shift + Tab"), label: "Systemeinstellungen",
+                align_left: true, flashed: false, hint_index: 1 },
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Backspace"), label: "Inhalte entfernen",
+                align_left: false, flashed: false, hint_index: 2 },
+            FooterPrompt { glyph: SteamGlyph::key_chord("Shift+Ctrl+K").unwrap(), label: "Sortieren nach",
+                align_left: false, flashed: false, hint_index: 3 },
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Enter"), label: "Auswahl bestätigen",
+                align_left: false, flashed: false, hint_index: 4 },
+            FooterPrompt { glyph: SteamGlyph::KeyCap("Esc"), label: "Zurück",
+                align_left: false, flashed: false, hint_index: 5 },
+        ];
+        let tight = Rect::from_min_size(Pos2::ZERO, vec2(580.0, 320.0));
+        let tight_bar = Rect::from_min_size(pos2(0.0, 250.0), vec2(580.0, 70.0));
+        let mut tight_hits = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(tight), ..Default::default() }, |ui| {
+            tight_hits = paint_footer_chrome_with_text(
+                ui.painter(), tight_bar, &key_prompts, GlyphFamily::Keyboard,
+                1.42, false, false, Some(PageChrome::Library), None, 1.5,
+            );
+        });
+        textures.finish(&mut out);
+        let confirm = tight_hits.iter().find(|(id, _)| *id == 4).expect("Enter Confirm hit").1;
+        let back = tight_hits.iter().find(|(id, _)| *id == 5).expect("Esc Back hit").1;
+        assert!(confirm.right() <= back.left());
+        assert!(tight_hits.iter().all(|(_, r)| tight_bar.contains_rect(*r)));
+        for (target, label) in [(confirm, "AUSWAHL BESTÄTIGEN"), (back, "ZURÜCK")] {
+            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.job.text == label
+                    && t.galley.rows[0].row.glyphs.iter().any(|g| g.chr.is_alphabetic())
+                    && target.contains(t.visual_bounding_rect().center())
+                    && tight_bar.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                "long-keycap tight footer lost readable {label}");
+        }
+    }
+
+    #[test]
+    fn m30zo_long_keycaps_and_high_contrast_footer_retain_confirm_back_hits() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        super::install_chrome_footer_test_fonts(&ctx);
+        let ctx_handle = ctx.clone();
+
+        let locales: [(&str, [&str; 5]); 3] = [
+            ("zh-CN", ["菜单", "删除筛选条件", "排序方式选项", "确认选择", "返回"]),
+            ("de", ["Systemeinstellungen", "Eintrag entfernen", "Sortieren nach", "Auswahl bestätigen", "Zurück"]),
+            ("ru", ["Системное меню", "Удалить запись", "Сортировка списка", "Выбрать элемент", "Назад"]),
+        ];
+        let chord = SteamGlyph::key_chord("Shift+Ctrl+K").expect("valid key chord");
+
+        for (locale, labels) in locales {
+            for family in [GlyphFamily::SteamDeck, GlyphFamily::Xbox, GlyphFamily::Keyboard] {
+                let (g_menu, g_opt1, g_opt2, g_confirm, g_back) = if family == GlyphFamily::Keyboard {
+                    (
+                        SteamGlyph::KeyCap("Shift + Tab"),
+                        SteamGlyph::KeyCap("Backspace"),
+                        chord,
+                        SteamGlyph::KeyCap("Enter"),
+                        SteamGlyph::KeyCap("Esc"),
+                    )
+                } else {
+                    (
+                        SteamGlyph::Steam,
+                        SteamGlyph::Menu,
+                        SteamGlyph::QuickAccess,
+                        SteamGlyph::FaceConfirm,
+                        SteamGlyph::FaceBack,
+                    )
+                };
+                let prompts = [
+                    FooterPrompt { glyph: g_menu, label: labels[0], align_left: true, flashed: false, hint_index: 10 },
+                    FooterPrompt { glyph: g_opt1, label: labels[1], align_left: false, flashed: false, hint_index: 20 },
+                    FooterPrompt { glyph: g_opt2, label: labels[2], align_left: false, flashed: false, hint_index: 30 },
+                    FooterPrompt { glyph: g_confirm, label: labels[3], align_left: false, flashed: false, hint_index: 40 },
+                    FooterPrompt { glyph: g_back, label: labels[4], align_left: false, flashed: false, hint_index: 50 },
+                ];
+
+                for (mode, opaque, view_size, bar_h) in [
+                    (ChromeAppearance::from(Some(PageChrome::Library)), false, vec2(620.0, 360.0), 70.0),
+                    (ChromeAppearance::from(Some(PageChrome::Library)), false, vec2(1353.5, 761.0), 59.0),
+                    // High-contrast / !unified short viewport where bar_h < 25 * scale.
+                    (ChromeAppearance::from(None), true, vec2(680.0, 128.0), 32.0),
+                    (ChromeAppearance::from(None), true, vec2(1152.0, 120.0), 30.0),
+                ] {
+                    let view = Rect::from_min_size(Pos2::ZERO, view_size);
+                    let bar = Rect::from_min_max(pos2(0.0, view.bottom() - bar_h), view.max);
+                    for scale in [1.0_f32, 1.25, 1.42, 1.5] {
+                        for text_factor in [1.0_f32, 1.25, 1.5] {
+                            let mut hits = Vec::new();
+                            let mut out = ctx_handle.run_ui(
+                                egui::RawInput { screen_rect: Some(view), ..Default::default() },
+                                |ui| {
+                                    hits = paint_footer_chrome_with_text(
+                                        ui.painter(), bar, &prompts, family, scale, opaque,
+                                        false, mode, None, text_factor,
+                                    );
+                                },
+                            );
+                            textures.finish(&mut out);
+
+                            assert!(!hits.is_empty(), "{locale}/{family:?} s={scale} tf={text_factor} h={bar_h}");
+                            let confirm = hits.iter().find(|(id, _)| *id == 40)
+                                .unwrap_or_else(|| panic!("missing Confirm hit: {locale}/{family:?} s={scale} tf={text_factor} h={bar_h}")).1;
+                            let back = hits.iter().find(|(id, _)| *id == 50)
+                                .unwrap_or_else(|| panic!("missing Back hit: {locale}/{family:?} s={scale} tf={text_factor} h={bar_h}")).1;
+                            assert!(confirm.right() <= back.left() + 0.01);
+                            assert!(hits.iter().all(|(_, r)| r.is_positive() && bar.contains_rect(*r)));
+                            assert!(hits.windows(2).all(|pair| pair[0].1.right() <= pair[1].1.left() + 0.01));
+
+                            for (target, raw_label) in [(confirm, labels[3]), (back, labels[4])] {
+                                let upper = raw_label.to_uppercase();
+                                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                                    if t.galley.job.text == upper
+                                        && t.galley.rows.first().is_some_and(|row| row.row.glyphs.iter()
+                                            .any(|g| !g.chr.is_whitespace() && g.chr != '…'))
+                                        && target.contains(t.visual_bounding_rect().center())
+                                        && bar.expand(0.51).contains_rect(t.visual_bounding_rect())
+                                        && s.clip_rect.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                                    "unreadable/clipped {upper} at {locale}/{family:?} s={scale} tf={text_factor} h={bar_h}");
+                            }
+                            // Verify every emitted text shape stays finite, vertically within bar,
+                            // and clips all painted ink strictly inside bar.
+                            for s in &out.shapes {
+                                if let egui::Shape::Text(t) = &s.shape {
+                                    let b = t.visual_bounding_rect();
+                                    assert!(b.min.x.is_finite() && b.min.y.is_finite()
+                                        && b.max.x.is_finite() && b.max.y.is_finite());
+                                    assert!(
+                                        b.top() >= bar.top() - 0.51 && b.bottom() <= bar.bottom() + 0.51
+                                            && bar.expand(0.51).contains_rect(s.clip_rect)
+                                            && bar.expand(0.51).contains_rect(b.intersect(s.clip_rect)),
+                                        "ink escaped bar at {locale}/{family:?} s={scale} tf={text_factor} h={bar_h}: {b:?} clip={:?} vs {bar:?}",
+                                        s.clip_rect
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // KeyCap/KeyChord padding scales with constrained height (independent of unclamped scale),
+        // and non-finite mesh_bounds produce finite bounds with zero NaN.
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 200.0));
+        let mut out = ctx_handle.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+            let p = ui.painter();
+            for glyph in [SteamGlyph::KeyCap("Shift + Tab"), SteamGlyph::KeyCap("Backspace"), chord] {
+                let w_low_s = glyphs::measure_glyph(p, glyph, GlyphFamily::Keyboard, 18.0, 1.0);
+                let w_high_s = glyphs::measure_glyph(p, glyph, GlyphFamily::Keyboard, 18.0, 2.5);
+                let w_tall = glyphs::measure_glyph(p, glyph, GlyphFamily::Keyboard, 25.0, 2.5);
+                assert!((w_low_s - w_high_s).abs() < 1e-3,
+                    "height-constrained {glyph:?} width must not inflate with unclamped scale");
+                assert!(w_low_s < w_tall, "shorter {glyph:?} must measure narrower than full height");
+            }
+            // Whitespace-only label has Rect::NOTHING mesh_bounds in epaint.
+            let ws_w = glyphs::measure_prompt_item(p, SteamGlyph::KeyCap("Shift + Tab"), "   ", GlyphFamily::Keyboard, 1.42);
+            assert!(ws_w.is_finite() && ws_w > 0.0);
+            let ws_rect = glyphs::paint_prompt_item(
+                p, pos2(16.0, 40.0), SteamGlyph::KeyCap("Shift + Tab"), "   ",
+                GlyphFamily::Keyboard, GlyphStyle::FooterLight, 1.42,
+            );
+            assert!(primitives::rect_is_finite(ws_rect));
+        });
+        textures.finish(&mut out);
+
+        // Explicit non-finite mesh_bounds / size guard yields zero NaN or Inf.
+        for bad_mesh in [
+            Rect::NOTHING,
+            Rect::from_min_max(pos2(f32::NAN, 0.0), pos2(12.0, 12.0)),
+            Rect::from_min_max(pos2(0.0, f32::NEG_INFINITY), pos2(f32::INFINITY, 12.0)),
+        ] {
+            let r = glyphs::bounded_label_rect(vec2(48.0, 18.0), bad_mesh);
+            assert!(primitives::rect_is_finite(r));
+            assert_eq!(r, Rect::from_min_size(Pos2::ZERO, vec2(48.0, 18.0)));
+        }
+        let bad_size = glyphs::bounded_label_rect(vec2(f32::NAN, -1.0), Rect::NOTHING);
+        assert!(bad_size.min.x.is_finite() && bad_size.min.y.is_finite()
+            && bad_size.max.x.is_finite() && bad_size.max.y.is_finite());
+
+        // Preserve existing SteamDeck text pill and native controller family mappings.
+        let deck_mode = ChromeAppearance::from(Some(PageChrome::Home));
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::SteamDeck, deck_mode, false), SteamGlyph::Steam);
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::Xbox, deck_mode, false), SteamGlyph::XboxGuide);
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::PlayStation, deck_mode, false), SteamGlyph::Steam);
+        assert_eq!(footer_glyph(SteamGlyph::Steam, GlyphFamily::Nintendo, deck_mode, false), SteamGlyph::Steam);
     }
 
     #[test]
