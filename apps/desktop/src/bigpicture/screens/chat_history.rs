@@ -544,6 +544,9 @@ struct History {
     group_older_seen: Option<(u64, client::GroupHistoryStatus)>,
     prepend: Option<PrependPosition>,
     reading: Option<ReadingPosition>,
+    picker_origin_frame: Option<u64>,
+    picker_reading: Option<PickerReading>,
+    picker_read_hold: bool,
     interrupted_reading: bool,
     bookmark: Option<crate::app::chat_tab_restore::ReaderPosition>,
     bookmark_checked: bool,
@@ -574,6 +577,15 @@ struct ReadingPosition {
     pos: f32,
     anchors: VisibleAnchors,
     retried: bool,
+}
+
+// A continuous, actually painted ordinary picker can hide its parent history.
+// Only the last eligible painted read anchor is retained, never a gesture,
+// focus, message body, pending confirmation or request.
+#[derive(Clone, Copy)]
+struct PickerReading {
+    covered_frame: u64,
+    position: ReadingPosition,
 }
 
 // A viewport clamped to a short/replaced history is not a user request to
@@ -826,6 +838,46 @@ impl History {
         (reading.frame.checked_add(1) == Some(frame)).then_some(reading)
     }
 
+    fn mark_picker_origin(&mut self, frame: u64, eligible: bool) {
+        self.picker_origin_frame = (eligible && self.reading.is_some_and(|row|
+            row.frame == frame && !row.retried)).then_some(frame);
+    }
+
+    fn cover_reader_with_picker(&mut self, frame: u64, eligible: bool, reopened: bool) {
+        let origin = self.picker_origin_frame.take();
+        let painted = self.reading.take();
+        let previous = self.picker_reading.take();
+        if !eligible {
+            self.picker_read_hold = false;
+            return;
+        }
+        // Every hidden frame must witness this same ordinary tray. A new
+        // opener cannot inherit a different tray's suspended reading.
+        self.picker_reading = if let Some(held) = previous {
+            (!reopened && held.covered_frame.checked_add(1) == Some(frame))
+                .then_some(PickerReading { covered_frame: frame, ..held })
+        } else {
+            painted.filter(|row| !row.retried && origin == Some(row.frame)
+                && row.frame.checked_add(1) == Some(frame))
+                .map(|position| PickerReading { covered_frame: frame, position })
+        };
+        self.picker_read_hold = self.picker_reading.is_some();
+    }
+
+    fn take_picker_reading(&mut self, frame: u64, eligible: bool, interrupted: bool) -> Option<ReadingPosition> {
+        if interrupted { self.picker_read_hold = false; }
+        let held = self.picker_reading.take()?;
+        if !eligible || interrupted || held.covered_frame.checked_add(1) != Some(frame) {
+            self.picker_read_hold = false;
+            return None;
+        }
+        // An attempted restore can be clamped to the tail even if none of
+        // the old rows survive. Do not auto-ack unread on that geometry; a
+        // later explicit reader scroll/follow or new scope releases the hold.
+        self.picker_read_hold = true;
+        Some(held.position)
+    }
+
     fn interrupt(&mut self, scope: Option<super::Id>, was_reading: bool) {
         let interrupted_reading = scope.is_some() && self.scope == scope
             && (self.interrupted_reading || was_reading);
@@ -1037,9 +1089,32 @@ fn transcript_clip(ui: &super::Ui, area: egui::Rect) -> Option<(f32, f32)> {
     clip.is_positive().then(|| (clip.top() - area.top(), clip.bottom() - area.top()))
 }
 
+// Called only on a skipped history surface. The caller provides the proof
+// that removing the actual ordinary tray would make this same parent paint.
+pub(super) fn picker_history_gap(
+    bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
+    geometry_and_idle: bool, reopened: bool,
+) {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() { return; }
+    let key = history_key(bp, ctx);
+    let scope = visit_scope(bp, f, target);
+    let frame = ctx.cumulative_frame_nr();
+    let eligible = geometry_and_idle && !f.app.demo && !f.app.exiting
+        && is_signed_in(&f.app.state) && f.app.state.online() && !bp.chat_follow
+        && bp.chat_visible(target, ctx) && super::super::handoff::focused(ctx)
+        && ui.is_enabled() && ui.opacity() >= 0.99;
+    ctx.data_mut(|d| {
+        if let Some(mut history) = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope)) {
+            history.cover_reader_with_picker(frame, eligible, reopened);
+            d.insert_temp(key, history);
+        }
+    });
+}
+
 pub(super) fn restore_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
-    area: egui::Rect, keep_input: bool, explicit_scroll: bool,
+    area: egui::Rect, keep_input: bool, explicit_scroll: bool, picker_return: bool,
 ) -> Option<f32> {
     if f.app.demo || !is_signed_in(&f.app.state) { return None; }
     let ctx = ui.ctx();
@@ -1054,7 +1129,10 @@ pub(super) fn restore_prepend(
     // wins over restoration and a covered pass does not spend it.
     let current = f.app.chat_tab_restore_session.reader_position(
         &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
-    let bookmark = ctx.data_mut(|d| {
+    let first_pass = ctx.current_pass_index() == 0 && !ctx.will_discard();
+    let picker_eligible = picker_return && visible && f.app.state.online()
+        && transcript_clip(ui, area).is_some();
+    let (bookmark, picker) = ctx.data_mut(|d| {
         let mut history = d.get_temp::<History>(key).filter(|h| h.scope == Some(scope))?;
         let dormant = f.app.chat_tab_restore_session.has_dormant_reader(
             &f.app.state, &f.app.prefs.chat_tab_restore, target.into());
@@ -1065,9 +1143,13 @@ pub(super) fn restore_prepend(
             history.forget_prepend_origin();
         }
         let pending = history.bookmark_candidate(current, dormant, user_scroll);
+        let picker = if first_pass {
+            history.take_picker_reading(frame, picker_eligible && pending.is_none(),
+                keep_input || !f.app.state.online())
+        } else { None };
         d.insert_temp(key, history);
-        pending
-    });
+        Some((pending, picker))
+    })?;
     if let Some(bookmark) = bookmark {
         if !visible { return None; }
         let clip = transcript_clip(ui, area)?;
@@ -1091,7 +1173,7 @@ pub(super) fn restore_prepend(
         d.insert_temp(key, history);
         Some((prepend, reading))
     })?;
-    if prepend.is_none() && reading.is_none() { return None; }
+    if prepend.is_none() && reading.is_none() && picker.is_none() { return None; }
     let clip = transcript_clip(ui, area)?;
     let rows = laid_reader_rows(bp, &f.app.state, target, true);
     if let Some(anchors) = prepend
@@ -1099,6 +1181,12 @@ pub(super) fn restore_prepend(
             .and_then(|rows| relocated_scroll(rows.iter().copied(), anchors, clip))
     {
         return Some(offset);
+    }
+    if let Some(picker) = picker {
+        // Closed on this exact frame: the existing row key must still be
+        // unique. Missing/duplicate rows are never retried as a picker return.
+        return rows.as_deref().and_then(|rows|
+            relocated_reading(rows.iter().copied(), picker, clip)).flatten();
     }
     let reading = reading?;
     if let Some(offset) = rows.as_deref()
@@ -1124,15 +1212,17 @@ pub(super) fn reader_bookmark_pending(
     bp: &super::BigPicture, ctx: &egui::Context, f: &super::Frame, target: super::ChatTarget,
 ) -> bool {
     let scope = visit_scope(bp, f, target);
-    ctx.data(|d| d.get_temp::<History>(history_key(bp, ctx)))
+    let key = history_key(bp, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<History>(key))
         .is_some_and(|history| history.scope == Some(scope)
             && (history.bookmark.is_some() || history.bookmark_waiting || history.bookmark_read_hold
-                || history.reading_deferred(ctx.cumulative_frame_nr())))
+                || history.picker_read_hold || history.reading_deferred(frame)))
 }
 
 pub(super) fn record_prepend(
     bp: &super::BigPicture, ui: &super::Ui, f: &super::Frame, target: super::ChatTarget,
-    area: egui::Rect, pos: f32, following: bool, overflow: bool,
+    area: egui::Rect, pos: f32, following: bool, overflow: bool, picker_origin: bool,
 ) {
     if f.app.demo || !is_signed_in(&f.app.state) { return; }
     let ctx = ui.ctx();
@@ -1170,6 +1260,8 @@ pub(super) fn record_prepend(
     };
     let frame = ctx.cumulative_frame_nr();
     history.remember_reading(frame, pos, anchors, following || !visible || clip.is_none());
+    history.mark_picker_origin(frame, picker_origin && !following && visible
+        && clip.is_some() && f.app.state.online() && !f.app.exiting);
     let deferred = history.reading_deferred(frame);
     // Do not persist a transient clamped page as the paging origin or the
     // in-session bookmark until the old reader has had its one retry.
@@ -1177,7 +1269,7 @@ pub(super) fn record_prepend(
         history.remember_prepend(anchors);
     }
     if visible && ui.is_enabled() && ctx.current_pass_index() == 0 && !deferred
-        && history.bookmark.is_none() && !history.bookmark_waiting {
+        && !history.picker_read_hold && history.bookmark.is_none() && !history.bookmark_waiting {
         let position = (!following && pos.is_finite() && anchors.iter().any(Option::is_some))
             .then_some(crate::app::chat_tab_restore::ReaderPosition { pos, anchors });
         // An incomplete/non-tail projection cannot erase the last known
@@ -2334,6 +2426,275 @@ mod tests {
         history.remember_reading(26, 54.0, anchors, false);
         assert!(history.bind_scope(super::super::Id::unique("synthetic-reader-b")));
         assert!(history.take_reading(27, false).is_none(), "different friend/room/login has no old row");
+    }
+
+    #[test]
+    fn m36v_picker_close_relocates_exact_dm_and_group_reader_and_keeps_opener() {
+        use super::super::{BigPicture, ChatTarget, Page};
+        use super::super::super::chat_drafts::ChatOverlay;
+        let (owner, peer) = (1, 2);
+        let clip = (2.0, 100.0);
+        for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Chat(target), 1.0);
+            bp.chat_for = Some(target);
+            bp.chat_follow = false;
+            bp.drafts.bind(owner);
+            bp.drafts.select(Some(target));
+            let opener = super::super::Id::unique(("synthetic-picker-opener", target));
+            let scope = reader_scope(owner, 5, 6, target).with(bp.page_focus_epoch);
+            let row = |from, time, ordinal, top, height| AnchorRow {
+                key: match target {
+                    ChatTarget::Friend(_) => friend_anchor_key(owner, peer, peer, from, time),
+                    ChatTarget::Group(..) => Some(((u32::try_from(time).unwrap(), ordinal), from)),
+                }, top, height,
+            };
+            let a = row(peer, 30, 5, 10.0, 35.0);
+            let b = row(owner, 31, 5, 51.0, 75.0);
+            let c = row(peer, 32, 6, 140.0, 60.0);
+            let old = [a, b, c];
+            let anchors = visible_anchors(old.into_iter(), 63.0, clip);
+            assert_eq!(anchors[0].unwrap().row, b.key.unwrap());
+            let mut history = History::default();
+            history.bind_scope(scope);
+            history.remember_reading(10, 63.0, anchors, false);
+            history.mark_picker_origin(10, true);
+            bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, Some(opener));
+            bp.chat_emoticon_picker = true;
+            bp.focus.current = Some(super::super::chat_emoticons::first_item_id());
+            history.cover_reader_with_picker(11, true, true);
+            history.cover_reader_with_picker(12, true, false);
+            assert!(history.reading.is_none() && history.picker_read_hold);
+            // B and Esc use the same native Back route; only the picker closes.
+            bp.back(2.0);
+            assert!(!bp.chat_emoticon_picker);
+            assert_eq!(bp.page(), Page::Chat(target));
+            assert_eq!(bp.focus.current, Some(opener));
+            assert!(!bp.chat_follow);
+            // Earlier out-of-order message (or group ordinal) changes the
+            // measured prefix. Restore the same actual row and viewport inset.
+            let inserted = row(peer, if matches!(target, ChatTarget::Group(..)) { 30 } else { 29 },
+                4, 10.0, 100.0);
+            let shift = 110.0;
+            let changed = [inserted, AnchorRow { top: a.top + shift, ..a },
+                AnchorRow { top: b.top + shift, ..b }, AnchorRow { top: c.top + shift, ..c }];
+            let held = history.take_picker_reading(13, true, false).unwrap();
+            assert_eq!(held.anchors, anchors);
+            let pos = relocated_reading(changed.into_iter(), held, clip).flatten().unwrap();
+            assert_eq!(pos, 63.0 + shift);
+            assert_eq!(visible_anchors(changed.into_iter(), pos, clip)[0], anchors[0]);
+            assert!(history.picker_read_hold, "clamping is not an unread acknowledgement");
+            assert!(history.take_picker_reading(13, true, false).is_none(), "one shot");
+            history.take_picker_reading(14, false, true); // actual scroll/follow
+            assert!(!history.picker_read_hold);
+        }
+    }
+
+    #[test]
+    fn m36v_picker_return_real_chat_page_reorders_while_parent_is_unpainted() {
+        use super::super::{BigPicture, ChatTarget, Frame, Page, chat_page};
+        use super::super::super::{chat_drafts::ChatOverlay, steam_skin_switch::ActiveSkin};
+        use egui::{Rect, pos2, vec2};
+        // Real painter only in an isolated synthetic profile. The fixture
+        // never attaches a real client or installs a network image loader.
+        const CHILD: &str = "AURORA_M36V_PICKER_RETURN_CHILD";
+        const DONE: &str = "M36V_PICKER_RETURN_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::m36v_picker_return_real_chat_page_reorders_while_parent_is_unpainted");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let mut app = Box::new(crate::app::SteamApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()), None));
+        assert!(app.demo);
+        app.demo = false;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        let (owner, peer) = (76_561_000_000_000_041, 76_561_000_000_000_042);
+        let message = |i: u64| format!("synthetic-row-{i} {}", "synthetic words ".repeat(12));
+        let dm = |time, text| model::ChatMessage { friend: peer, from: peer, time, text,
+            invite: None, group_invite: None, media: vec![] };
+        let group = |time, ordinal, text| model::GroupMessage { group_id: 3, chat_id: 4,
+            from: peer, time, ordinal, text, invite: None, group_invite: None, deleted: false,
+            server_msg: None, reactions: vec![], mentioned_me: false, media: vec![] };
+        for target in [ChatTarget::Friend(peer), ChatTarget::Group(3, 4)] {
+            let mut proved = false;
+            // Geometry search over fixed short actual viewports, not timing or
+            // warm-up retries. Both kinds must have a real omitted parent paint.
+            for height in [440.0, 470.0, 500.0, 530.0, 560.0, 590.0] {
+                app.state = client::State::default();
+                app.state.steam_id = owner;
+                app.state.launch_epoch = 17;
+                app.state.phase = client::state::Phase::LoggedIn;
+                app.state.link = client::Link::Online;
+                app.state.friends.insert(peer, model::Relationship::Friend);
+                app.state.inventories.insert((owner, 753, 6), model::Inventory {
+                    steam_id: owner, app_id: 753, context_id: 6, ..Default::default()
+                });
+                match target {
+                    ChatTarget::Friend(_) => for i in 0..10 {
+                        app.state.chats.get_or_default(peer).push(dm(100 + i, message(i)));
+                    },
+                    ChatTarget::Group(..) => {
+                        app.state.chat_groups.insert(3, model::ChatGroup {
+                            id: 3, my_rank: 20, time_joined: 1, default_role_id: 7,
+                            role_actions: vec![model::ChatRoleActions { role_id: 7, can_view_history: true, ..Default::default() }],
+                            rooms: vec![model::ChatRoomChannel { id: 4, ..Default::default() }],
+                            ..Default::default()
+                        });
+                        app.state.group_more_history.insert((3, 4), false);
+                        for i in 0..10 {
+                            app.state.group_messages.get_or_default((3, 4)).push(group(100 + i, 2, message(i)));
+                        }
+                    }
+                }
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ctx.data_mut(|d| d.insert_temp(super::super::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                ui::install_fonts_with(&ctx, false);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = Box::new(BigPicture::default());
+                bp.active = true;
+                bp.open(Page::Chat(target), 0.0);
+                bp.chat_for = Some(target);
+                bp.chat_follow = false;
+                bp.drafts.bind(owner);
+                bp.drafts.select(Some(target));
+                let opener = super::super::chat_emoticons::button_id();
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(760.0, height));
+                let key = history_key(&bp, &ctx);
+                let scroll_key = format!("chat-{target:?}");
+                let mut step = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, seed: bool| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut actions = Vec::new();
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: true,
+                        time: Some(now), ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.5, view, pad: 12.0, now, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        if seed {
+                            // Previously completed synthetic cache read: the
+                            // normal timer is already elapsed, so Step::Ready
+                            // does not dispatch a new history request.
+                            let mut history = History::default();
+                            history.bind_scope(visit_scope(bp, &f, target));
+                            history.requested = Instant::now().checked_sub(RETRY_AFTER);
+                            history.bookmark_checked = true;
+                            ui.ctx().data_mut(|d| d.insert_temp(key, history));
+                        }
+                        chat_page(bp, ui, &mut f, 0.0, target);
+                        bp.focus.end(&[], opener);
+                    });
+                    textures.finish(&mut output);
+                    assert!(actions.is_empty());
+                    assert!(rx.try_recv().is_err(), "synthetic chat frame must not issue any client request");
+                    let history = ctx.data(|d| d.get_temp::<History>(key)).unwrap();
+                    (history, output)
+                };
+                let _ = step(&mut bp, &mut app, true);
+                let Some(layout) = bp.chat_layout_cache.as_ref().filter(|l| l.target == target) else { continue; };
+                let Some((top, ..)) = layout.laid.get(3) else { continue; };
+                let old_pos = (*top - 12.0).max(0.0);
+                let sc = bp.scroller(&scroll_key);
+                sc.pos = old_pos;
+                sc.target = old_pos;
+                bp.chat_follow = false;
+                let (painted, _) = step(&mut bp, &mut app, false);
+                let Some(reading) = painted.reading.filter(|r| painted.picker_origin_frame == Some(r.frame)) else { continue; };
+                assert!(reading.anchors.iter().any(Option::is_some));
+                bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, Some(opener));
+                bp.chat_emoticon_picker = true;
+                bp.focus.current = Some(super::super::chat_emoticons::first_item_id());
+                let (covered, _) = step(&mut bp, &mut app, false);
+                if covered.picker_reading.is_none() { continue; }
+                let (covered, _) = step(&mut bp, &mut app, false);
+                assert!(covered.picker_reading.is_some() && covered.reading.is_none());
+                assert!(bp.chat_emoticon_picker);
+                bp.back(2.0); // shared B / Esc return; no synthetic send or key packet
+                assert_eq!(bp.page(), Page::Chat(target));
+                assert_eq!(bp.focus.current, Some(opener));
+                assert!(!bp.chat_emoticon_picker);
+                let long = "earlier synthetic row ".repeat(55);
+                match target {
+                    ChatTarget::Friend(_) => app.state.chats.get_or_default(peer).insert(0, dm(99, long)),
+                    ChatTarget::Group(..) => app.state.group_messages.get_or_default((3, 4)).insert(0, group(100, 1, long)),
+                }
+                let (returned, _) = step(&mut bp, &mut app, false);
+                let new = returned.reading.expect("first uncovered parent really painted");
+                assert!(returned.picker_reading.is_none() && returned.picker_read_hold);
+                assert!(!bp.chat_follow);
+                assert!(new.pos > reading.pos + 25.0);
+                let old = reading.anchors[0].unwrap();
+                let restored = new.anchors.iter().flatten().find(|a| a.row == old.row)
+                    .expect("same unique visible row survived the earlier arrival");
+                assert!((restored.inset - old.inset).abs() <= 1.0);
+                assert_eq!(bp.focus.current, Some(opener));
+                proved = true;
+                break;
+            }
+            assert!(proved, "no actual short ordinary-picker-covered parent for {target:?}");
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn m36v_picker_reader_rejects_gap_reopen_scope_scroll_and_nonunique_row() {
+        let scope = super::super::Id::unique("synthetic-picker-reader");
+        let old = AnchorRow { key: Some(((30, 1), 7)), top: 25.0, height: 40.0 };
+        let clip = (2.0, 75.0);
+        let anchors = visible_anchors([old].into_iter(), 20.0, clip);
+        let fresh = |eligible| {
+            let mut h = History::default();
+            h.bind_scope(scope);
+            h.remember_reading(10, 20.0, anchors, false);
+            h.mark_picker_origin(10, eligible);
+            h
+        };
+        let mut held = fresh(true);
+        held.cover_reader_with_picker(11, true, true);
+        let reading = held.take_picker_reading(12, true, false).unwrap();
+        let twin = AnchorRow { top: 95.0, ..old };
+        assert!(relocated_reading([old, twin].into_iter(), reading, clip).is_none());
+        assert!(relocated_reading([AnchorRow { key: None, ..old }].into_iter(), reading, clip).is_none());
+        let tail = AnchorRow { key: Some(((99, 1), 7)), top: 100.0, height: 40.0 };
+        assert_eq!(relocated_reading([old, tail].into_iter(), reading, clip), Some(None));
+        assert!(held.take_picker_reading(13, true, false).is_none());
+
+        for (eligible, gap, reopened, close_ok, interrupt) in [
+            (false, 0, false, true, false), // never eligible origin (offline/tail/motion)
+            (true, 1, false, true, false), // unpainted frame
+            (true, 0, true, true, false), // different opener
+            (true, 0, false, false, false), // still covered / non-picker / focus loss
+            (true, 0, false, true, true), // actual scroll/follow/connection loss
+        ] {
+            let mut h = fresh(eligible);
+            h.cover_reader_with_picker(11, true, true);
+            h.cover_reader_with_picker(12 + gap, true, reopened);
+            assert!(h.take_picker_reading(13 + gap, close_ok, interrupt).is_none());
+            assert!(!h.picker_read_hold);
+        }
+        let mut h = fresh(true);
+        h.cover_reader_with_picker(11, false, false); // narrow window without tray proof
+        assert!(h.take_picker_reading(12, true, false).is_none());
+        let mut h = fresh(true);
+        h.cover_reader_with_picker(11, true, true);
+        h.bind_scope(scope.with("new-login-room-visit"));
+        assert!(h.take_picker_reading(12, true, false).is_none());
     }
 
     #[test]
