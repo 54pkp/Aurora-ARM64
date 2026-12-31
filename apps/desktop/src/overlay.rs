@@ -2123,10 +2123,10 @@ mod w15_managed_game_hud_tests {
                 assert!(viewport.contains_rect(panel));
                 assert_eq!(managed_hud_corner(level, saved), anchor);
                 if level == PerfOverlayLevel::HorizontalBar {
-                    assert!(panel.top() < viewport.center().y() && panel.width() > viewport.width() * 0.9);
+                    assert!(panel.top() < viewport.center().y && panel.width() > viewport.width() * 0.9);
                 } else {
-                    assert_eq!(panel.center().x() > viewport.center().x(), anchor != HudCorner::TopLeft);
-                    assert_eq!(panel.center().y() > viewport.center().y(), anchor == HudCorner::BottomRight);
+                    assert_eq!(panel.center().x > viewport.center().x, anchor != HudCorner::TopLeft);
+                    assert_eq!(panel.center().y > viewport.center().y, anchor == HudCorner::BottomRight);
                 }
                 if let Some(previous) = previous { assert_eq!(panel, previous); }
                 previous = Some(panel);
