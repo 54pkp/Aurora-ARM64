@@ -1752,6 +1752,45 @@ fn native_scaling_text(status: crate::odin_sway::game_scaling::Status) -> Option
     Some(note.to_owned())
 }
 
+/// The fallback that displays logical geometry has no authority to label the
+/// sampler. Use only this visit's already-scoped read, never a saved request.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn native_diagnostic_sample(
+    visit: Option<QamFrameGenKey>, owner: Option<(u64, u64)>,
+    read: Option<(crate::odin_sway::game_scaling::Scope, crate::odin_sway::game_scaling::Status)>,
+) -> Option<client::perf_profile::NativeTextureFilter> {
+    use crate::odin_sway::game_scaling::{Scope, Status};
+    let key = visit?;
+    let (scope, Status::Applied(receipt)) = read? else { return None };
+    if owner != Some((key.owner, key.login_epoch))
+        || Scope::new(key.owner, key.login_epoch, key.launch.0, key.launch.1) != Some(scope)
+    {
+        return None;
+    }
+    let context = client::perf_profile::NativePerfContext {
+        owner: key.owner, app: key.launch.0, playing_revision: key.launch.1,
+    };
+    // The same positive commit/lease and requested=configured=sampled proof
+    // as the native profile controls. This projection grants no edit action.
+    super::perf_profile::NativeFilterCommit::from_applied(context, receipt)?;
+    receipt.filter?.sampled
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn native_filter_status_row(
+    rows: &mut DrawerRows<'_>, sample: Option<client::perf_profile::NativeTextureFilter>, lang: i18n::Lang,
+) {
+    use client::perf_profile::NativeTextureFilter as Filter;
+    let value = match sample {
+        Some(Filter::Linear) => "Linear",
+        Some(Filter::Nearest) => "Pixel",
+        Some(Filter::Native) | None => "Not measured",
+    };
+    let label = format!("Sway · {}", i18n::tr_for_language(lang, "Scaling filter"));
+    status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &label,
+        i18n::tr_for_language(lang, value), false);
+}
+
 fn session_framegen_readout(
     snapshot: Option<&FrameGenSnapshot>,
     scanout: DirectScanoutStatus,
@@ -3288,10 +3327,8 @@ impl Panel {
         {
             let mode = format!("Sway · {}", t!("Scaling mode"));
             status_row(rows, "perf-native-game-scaling", icons::MONITOR, &mode, &value, false);
-            // Native geometry is not a filter receipt. In particular do not
-            // claim a launch preference or SGSR counters are the Sway filter.
-            let filter = format!("Sway · {}", t!("Scaling filter"));
-            status_row(rows, "perf-native-game-scaling-filter", icons::SLIDERS, &filter, t!("Not measured"), false);
+            let sample = native_diagnostic_sample(visit, owner, scaling_scope.zip(scaling));
+            native_filter_status_row(rows, sample, i18n::language());
         }
         let pacing_text = format_frame_pacing_summary(hud_selection, &view);
 
@@ -4362,6 +4399,139 @@ fn m4_safe_console_status_host_keeps_read_only_focus_and_exact_values() {
     }
 }
 
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
+fn m34u_native_filter_diagnostics_requires_a_sampled_commit_in_this_visit() {
+    use crate::odin_sway::game_scaling::{Failure, FailureKind, FilterReceipt, Mode, Receipt, Rect, Scope, Status, Ticket};
+    use client::perf_profile::NativeTextureFilter as F;
+
+    let key = QamFrameGenKey { owner: 17, login_epoch: 21, launch: (31, 43),
+        viewport: egui::ViewportId::ROOT, configure: 53, page: 59 };
+    let owner = Some((key.owner, key.login_epoch));
+    let scope = Scope::new(key.owner, key.login_epoch, key.launch.0, key.launch.1).unwrap();
+    let ticket = Ticket { connection_generation: 67, output_generation: 71, resource_generation: 73, seq: 79 };
+    let geometry = Rect { x: 0, y: 0, width: 120, height: 80 };
+    let mut receipt = Receipt { ticket, mode: Mode::Fit, filter: None, source: geometry,
+        destination: Rect { width: 240, height: 160, ..geometry }, commit: 83 };
+    let project = |status| native_diagnostic_sample(Some(key), owner, Some((scope, status)));
+
+    assert_eq!(project(Status::Applied(receipt)), None); // geometry-only v1/v2
+    for filter in [F::Linear, F::Nearest] {
+        receipt.filter = Some(FilterReceipt { requested: filter, configured: Some(filter), sampled: Some(filter) });
+        assert_eq!(project(Status::Applied(receipt)), Some(filter));
+        for bad in [
+            FilterReceipt { requested: filter, configured: Some(filter), sampled: None },
+            FilterReceipt { requested: filter, configured: None, sampled: Some(filter) },
+            FilterReceipt { requested: F::Native, configured: Some(filter), sampled: Some(filter) },
+            FilterReceipt { requested: F::Linear, configured: Some(F::Nearest), sampled: Some(F::Nearest) },
+            FilterReceipt { requested: F::Linear, configured: Some(F::Linear), sampled: Some(F::Nearest) },
+        ] {
+            assert_eq!(project(Status::Applied(Receipt { filter: Some(bad), ..receipt })), None);
+        }
+    }
+    for wrong in [
+        Ticket { connection_generation: 0, ..ticket }, Ticket { output_generation: 0, ..ticket },
+        Ticket { resource_generation: 0, ..ticket }, Ticket { seq: 0, ..ticket },
+    ] {
+        assert_eq!(project(Status::Applied(Receipt { ticket: wrong, ..receipt })), None);
+    }
+    assert_eq!(project(Status::Applied(Receipt { commit: 0, ..receipt })), None);
+    for status in [Status::Pending { ticket, mode: Mode::Fit }, Status::ResolutionPending, Status::Checking,
+        Status::Ready(ticket), Status::NoManagedForeground, Status::ProviderUnavailable,
+        Status::Failed { failure: Failure { ticket, mode: Mode::Fit, kind: FailureKind::Rejected },
+            retry_ready: Some(ticket) }] {
+        assert_eq!(project(status), None); // nothing persists from the accepted sample
+    }
+    let read = Some((scope, Status::Applied(receipt)));
+    for next in [None, Some(QamFrameGenKey { owner: 18, ..key }),
+        Some(QamFrameGenKey { login_epoch: 22, ..key }), Some(QamFrameGenKey { launch: (32, 43), ..key }),
+        Some(QamFrameGenKey { launch: (31, 44), ..key })] {
+        assert_eq!(native_diagnostic_sample(next, next.map(|k| (k.owner, k.login_epoch)), read), None);
+    }
+    assert_eq!(native_diagnostic_sample(Some(key), None, read), None);
+    assert_eq!(native_diagnostic_sample(Some(key), Some((99, 21)), read), None);
+    assert_eq!(native_diagnostic_sample(Some(key), owner, None), None);
+}
+
+#[test]
+fn m34u_native_filter_diagnostics_wraps_reveals_and_keeps_stock_back() {
+    use super::{Press, QuickAccess, Section, SectionState};
+    use crate::bigpicture::{focus::{Dir, Place}, steam_skin_switch::ActiveSkin};
+    use client::perf_profile::NativeTextureFilter as F;
+    use egui::{Id, Rangef, Rect, Shape};
+
+    fn shows(shape: &Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            Shape::Text(s) => s.galley.job.text == text && !s.galley.elided
+                && clip.expand(0.1).contains_rect(s.galley.rect.translate(s.pos.to_vec2())),
+            Shape::Vec(v) => v.iter().any(|s| shows(s, clip, text)),
+            _ => false,
+        }
+    }
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(540.0, 232.0));
+    let ids = [qa_id("perf-native-game-scaling"), qa_id("perf-native-game-scaling-filter")];
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            let theme = ui::Theme::daylight();
+            let mut section = SectionState::default();
+            section.focus.current = Some(ids[0]);
+            let mut time = 0.0;
+            let mut paint = |section: &mut SectionState, dir, press, sample| {
+                let mut height = 0.0;
+                time += 0.1;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), predicted_dt: 0.1, ..Default::default()
+                }, |ui| {
+                    section.scroll.step(ui);
+                    section.focus.begin_drawer(ui, dir, press, |_| false, false);
+                    let offset = section.scroll.pos;
+                    let mut rows = DrawerRows { ui, theme: &theme, focus: &mut section.focus, clip: screen,
+                        span: Rangef::new(210.0, 408.0), y: 112.0-offset, s: scale, active: true,
+                        place: Place::Page, open_style: true };
+                    status_row(&mut rows, "perf-native-game-scaling", icons::MONITOR, "Sway", "Fit", false);
+                    native_filter_status_row(&mut rows, sample, lang);
+                    height = rows.y + offset + super::STEAM_QAM_BOTTOM_SPACE * scale;
+                    section.focus.end(&ids, ids[0]);
+                });
+                textures.finish(&mut out);
+                (out, height)
+            };
+            let _ = paint(&mut section, None, false, None);
+            let (_, height) = paint(&mut section, Some(Dir::Down), false, None);
+            assert_eq!(section.focus.current, Some(ids[1]));
+            section.reveal_steam_row(screen, height, scale, false, None);
+            assert!(section.scroll.target > 0.0);
+            for _ in 0..30 { let _ = paint(&mut section, None, false, None); }
+            let label = format!("Sway · {}", i18n::tr_for_language(lang, "Scaling filter"));
+            for (sample, key) in [(Some(F::Linear), "Linear"), (Some(F::Nearest), "Pixel"),
+                (Some(F::Native), "Not measured"), (None, "Not measured")] {
+                let (out, _) = paint(&mut section, None, true, sample);
+                let rect = ctx.read_response(ids[1]).unwrap().rect;
+                let value = i18n::tr_for_language(lang, key);
+                assert_eq!(section.focus.current, Some(ids[1]));
+                assert!(screen.expand(0.1).contains_rect(rect), "{lang:?}, {scale}, {rect:?}");
+                for text in [&*label, value] {
+                    assert!(out.shapes.iter().any(|s| shows(&s.shape, s.clip_rect.intersect(rect), text)),
+                        "{lang:?}, {scale}, {text}");
+                }
+            }
+            let _ = paint(&mut section, Some(Dir::Up), false, None);
+            assert_eq!(section.focus.current, Some(ids[0]));
+            let _ = paint(&mut section, Some(Dir::Down), false, None);
+            assert_eq!(section.focus.current, Some(ids[1]));
+            let mut drawer = QuickAccess::new(1.0, Section::Performance);
+            drawer.steam_mode = true;
+            drawer.sections[Section::Performance.index()] = section;
+            drawer.input(&[(Press::B, false)], 2.0);
+            assert!(drawer.is_closing(), "read-only diagnostics do not intercept Back");
+        }
+    }
+}
+
 #[test]
 fn w52_pipeline_saved_and_failure_status_rows_keep_full_text_at_scale() {
     use crate::bigpicture::{focus::{Focus,Place},steam_skin_switch::ActiveSkin};
@@ -4655,14 +4825,19 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
     }
     let s = rows.s;
     let lane = (rows.span.span()-70.0*s).max(1.0);
-    let layout = |text: &str, size: f32| {
+    // On a narrow diagnostic card the sampler value has its own line.
+    // Keep the icon with the title instead of reserving its column below it.
+    let compact_filter = key == "perf-native-game-scaling-filter" && lane < 100.0*s;
+    let value_inset = if compact_filter { 16.0 } else { 54.0 };
+    let value_lane = if compact_filter { (rows.span.span()-32.0*s).max(1.0) } else { lane };
+    let layout = |text: &str, size: f32, width: f32| {
         let mut job = egui::text::LayoutJob::simple(text.to_owned(),w::font_semibold(size*s),
-            egui::Color32::PLACEHOLDER,lane);
+            egui::Color32::PLACEHOLDER,width);
         job.wrap.break_anywhere = true;
         rows.ui.painter().layout_job(job)
     };
-    let label_g = layout(label,15.5);
-    let value_g = layout(value,18.5);
+    let label_g = layout(label,15.5,lane);
+    let value_g = layout(value,18.5,value_lane);
     let height = if label_g.rows.len() <= 1 && value_g.rows.len() <= 1 { 66.0 }
         else { (label_g.size().y + value_g.size().y + 26.0*s).max(66.0*s)/s };
     let rect = rows.next_rect(height);
@@ -4695,7 +4870,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
         rows.theme.text
     };
     p.text(
-        rect.left_center() + vec2(26.0 * s, 0.0),
+        pos2(rect.left()+26.0*s, if compact_filter { rect.top()+22.0*s } else { rect.center().y }),
         Align2::CENTER_CENTER,
         icon,
         w::font(22.0 * s),
@@ -4703,7 +4878,7 @@ fn status_row(rows: &mut DrawerRows<'_>, key: &str, icon: &str, label: &str, val
     );
     let x = rect.left() + 54.0*s;
     let label_at = pos2(x,rect.top()+11.0*s);
-    let value_at = pos2(x,rect.bottom()-11.0*s-value_g.size().y);
+    let value_at = pos2(rect.left()+value_inset*s,rect.bottom()-11.0*s-value_g.size().y);
     p.galley(label_at,label_g,label_color);
     p.galley(value_at,value_g,value_color);
 }
