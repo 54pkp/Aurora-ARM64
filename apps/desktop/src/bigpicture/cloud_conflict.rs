@@ -450,21 +450,42 @@ pub(crate) fn issue_reason(issue: client::cloud::CloudIssue) -> &'static str {
 
 /// New verified report, not a late completion of the old choice.
 pub(crate) fn replacement_for_terminal_choice<'a>(state: &'a client::State,
-    old: &CloudReport, scope: client::LaunchScope, watch: &ChoiceWatch) -> Option<&'a CloudReport> {
-    replacement_for_choice(state,old,Some(scope),watch)
+    old: &CloudReport, scope: client::LaunchScope, watch: &ChoiceWatch) -> Option<(client::LaunchScope, &'a CloudReport)> {
+    let (origin, report) = replacement_for_choice(state, old, Some(scope), watch)?;
+    Some((origin?, report))
 }
-fn replacement_for_choice<'a>(state:&'a client::State,old:&CloudReport,origin:Option<client::LaunchScope>,watch:&ChoiceWatch)->Option<&'a CloudReport>{
-    if !watch.current(state)||!watch.terminal()||watch.ticket.origin()!=origin||!watch.ticket.matches_review_report(old){return None;}
-    let latest=state.cloud.get(&old.app_id)?;
-    if same_live_report(old,latest)||verified_origin(state,latest)!=Some(origin)
-        ||origin.is_some_and(|scope|!state.matches_applied_launch_outcome(&scope,&client::LaunchOutcome::HeldCloudReview)){return None;}
-    // Once a retry was sent, the retained watch can only be replaced by its
-    // same-copy, same-turn, exact request receipt, never a generic report.
+
+fn replacement_for_choice<'a>(state: &'a client::State, old: &CloudReport,
+    origin: Option<client::LaunchScope>, watch: &ChoiceWatch,
+) -> Option<(Option<client::LaunchScope>, &'a CloudReport)> {
+    if !watch.current(state) || !watch.terminal() || watch.ticket.origin() != origin
+        || !watch.ticket.matches_review_report(old)
+    {
+        return None;
+    }
+    // Once a held retry was sent, it belongs to its own exact same-turn
+    // request. A late generic report cannot stand in for that receipt.
+    let (next, latest) = match origin {
+        Some(scope) => {
+            let next = if watch.failed() && watch.held_retry.is_none() {
+                watch.accepted_successor(state, scope, old).unwrap_or(scope)
+            } else {
+                scope
+            };
+            (Some(next), current_held_review(state, next)?)
+        }
+        None => {
+            let report = state.cloud.get(&old.app_id)?;
+            if verified_origin(state, report) != Some(None) { return None; }
+            (None, report)
+        }
+    };
+    if same_live_report(old, latest) { return None; }
     if let Some(retry) = &watch.held_retry {
         let refreshed = retry.replacement(state, old, origin?)?;
         if !same_live_report(refreshed, latest) { return None; }
     }
-    Some(latest)
+    Some((next, latest))
 }
 /// State's current-account terminal inbox is consumed once, independent of
 /// modal lifetime or presentation mode. Never equate launch continuation with
@@ -735,6 +756,15 @@ impl ChoiceWatch {
     pub(crate) fn admitted_for(&self,scope:client::LaunchScope,report:&CloudReport)->bool{
         self.admitted&&self.ticket.origin()==Some(scope)&&self.ticket.matches_review_report(report)
     }
+    pub(crate) fn accepted_successor(&self, state: &client::State, origin: client::LaunchScope,
+        old: &CloudReport,
+    ) -> Option<client::LaunchScope> {
+        let next = state.launch_scope?;
+        (!self.bypass && self.current(state) && self.ticket.origin() == Some(origin)
+            && self.ticket.matches_review_report(old)
+            && state.cloud_choice_accepted(&self.ticket, Some(next), false)).then_some(next)
+    }
+
     pub(crate) fn bypass_mode(&self)->bool{self.bypass}
     pub(crate) fn bypass_admitted(&self)->bool{self.bypass&&self.admitted}
     pub(crate) fn terminal(&self)->bool{self.finished()||self.failed()}
@@ -892,6 +922,10 @@ impl ReviewReading {
             }) || old_cloud.get(key) != new_cloud.get(key)
         }).map(|c| c.name.clone()).collect();
 
+        // With no row-level metadata change, the actor's review_changed
+        // is evidence for the report, not enough to name a particular file.
+        let changed_without_row = next.review_changed && changed.is_empty()
+            && !same_live_report(old, next);
         let visible = self.reveal.as_deref().or(self.first_visible.as_deref());
         let retained = visible.filter(|name| current.contains(*name));
         let nearby = || {
@@ -906,7 +940,8 @@ impl ReviewReading {
             .or_else(|| next.conflicts.iter().find(|c| changed.contains(c.name.as_str()))
                 .map(|c| c.name.as_str()))
             .or(retained)
-            .or_else(nearby);
+            .or_else(nearby)
+            .or_else(|| changed_without_row.then(|| next.conflicts.first()).flatten().map(|c| c.name.as_str()));
         self.reveal = reveal.map(str::to_owned);
         if self.first_visible.as_deref().is_some_and(|name| !current.contains(name)) {
             self.first_visible = None;
@@ -946,6 +981,7 @@ pub(crate) struct ReviewSession {
     held_copy: Option<client::CloudReportSource>,
     manual_copy: Option<(client::CloudReportSource, u64, Option<u64>)>,
     manual_retry: Option<(u64, std::time::Instant)>,
+    legacy_manual_check: Option<(Option<u64>, std::time::Instant)>,
     manual_retry_unsent: bool,
     held_retry: Option<HeldRefresh>,
     family_block: Option<crate::builtin::library::FamilyLaunchBlock>,
@@ -988,6 +1024,7 @@ impl ReviewSession {
             held_copy: None,
             manual_copy: None,
             manual_retry: None,
+            legacy_manual_check: None,
             manual_retry_unsent: false,
             held_retry: None,
             family_block: None,
@@ -1030,7 +1067,9 @@ impl ReviewSession {
         // A distinct verified turn retires the presentation, not an old
         // receipt. Same-turn in-flight choice/cancel still owns its reply.
         state.launch_scope.is_some_and(|current|
-            !old.same_turn(&current) && current_held_review(state, current).is_some())
+            !old.same_turn(&current) && current_held_review(state, current).is_some()
+                && !self.watch.as_ref().is_some_and(|watch|
+                    watch.accepted_successor(state, old, &self.report) == Some(current)))
     }
 
     pub(crate) fn summary(&self) -> ConflictSummary {
@@ -1153,14 +1192,74 @@ impl ReviewSession {
         }
     }
 
+    fn start_legacy_manual_check(&mut self, state: &client::State, now: std::time::Instant, frame: u64) {
+        let floor = state.cloud_readout_stamp(self.app_id).map(|stamp| stamp.turn);
+        self.begin_resolving(ConflictAction::CheckAgain);
+        self.legacy_manual_check = Some((floor, now));
+        self.reset_controls(frame);
+    }
+
+    /// A token-less clean/error result is allowed to settle only this legacy
+    /// read, not a held launch, a typed manual read or an old cached report.
+    fn finish_legacy_manual_check(&mut self, state: &client::State, now: std::time::Instant,
+        frame: u64,
+    ) -> bool {
+        let Some((floor, began)) = self.legacy_manual_check else { return false; };
+        if self.origin.is_some() || self.manual_copy.is_some()
+            || self.owner != state.steam_id || self.login_epoch != state.launch_epoch
+            || !crate::offline_ui::cloud_live(state) || state.cloud_syncing.contains(&self.app_id)
+        {
+            return false;
+        }
+        let new_read = state.cloud_readout_stamp(self.app_id)
+            .is_some_and(|stamp| floor.is_none_or(|old| old != stamp.turn));
+        if !new_read {
+            if now.saturating_duration_since(began) >= std::time::Duration::from_secs(10) {
+                self.legacy_manual_check = None;
+                self.finish_manual_recheck_unconfirmed(frame, false);
+            }
+            return false;
+        }
+        let Some(report) = state.cloud.get(&self.app_id) else { return false; };
+        if report_ready(report) {
+            if verified_origin(state, report) != Some(None) { return false; }
+            self.legacy_manual_check = None;
+            self.resolving = None;
+            self.replace_presented_report(report.clone(), frame);
+            return false;
+        }
+        if report.review.is_some() { return false; }
+        self.legacy_manual_check = None;
+        if report.errors.is_empty() && report.conflicts.is_empty() && !report.review_changed && report.finished != 0 {
+            return true;
+        }
+        let issue = client::cloud::CloudIssue::from_report(report).map(issue_reason)
+            .unwrap_or(t!("Check the connection, then recheck both saves or cancel. Rechecking does not overwrite either copy."));
+        if let Some(res) = self.resolving.as_mut() { res.error = Some(issue.into()); }
+        self.reset_controls(frame);
+        false
+    }
+
+    fn replace_choice_report(&mut self, origin: Option<client::LaunchScope>, report: CloudReport, frame: u64) {
+        self.origin = origin;
+        self.watch = None;
+        self.resolving = None;
+        self.hold_cancel = None;
+        self.hold_cancel_failed = false;
+        self.hold_cancel_rejected = false;
+        self.held_retry = None;
+        self.replace_presented_report(report, frame);
+    }
+
     fn recheck_notice(&self, now: std::time::Instant) -> Option<(&'static str, bool)> {
         if self.manual_retry_unsent {
             Some((t!("The request could not be sent. Recheck the saves before submitting again."), true))
         } else if let Some(retry) = self.active_held_retry() {
             Some((retry.note_at(now), retry.failed()))
         } else {
-            self.manual_retry.map(|(_, began)|
-                (recheck_wait_note(now.saturating_duration_since(began)), false))
+            self.manual_retry.map(|(_, began)| began)
+                .or_else(|| self.legacy_manual_check.map(|(_, began)| began))
+                .map(|began| (recheck_wait_note(now.saturating_duration_since(began)), false))
         }
     }
 
@@ -2043,7 +2142,8 @@ pub(crate) fn sync_state(
     // Other existing manual entry points (e.g. Settings) must prove the
     // same worker copy before they can display or act on a generic report.
     if !app.demo && let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s|
-        s.held_launch.is_none() && s.manual_copy.is_none())
+        s.held_launch.is_none() && s.manual_copy.is_none() && s.legacy_manual_check.is_none()
+            && !s.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain))
     {
         session.manual_copy = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, &session.report)
             .map(|(source, read)| (source, read, None));
@@ -2082,6 +2182,7 @@ pub(crate) fn sync_state(
     }
     let mut retire = None;
     let mut finished = false;
+    let mut renewed_held = false;
     if let Some(session) = bp.cloud_conflict.session.as_mut() {
         if session.login_epoch == 0 { session.login_epoch = epoch; }
         // A receipt can turn Back from cancel to close (or expose retry).
@@ -2109,12 +2210,12 @@ pub(crate) fn sync_state(
             if finished{retire=session.origin.map(|scope|(scope,session.report.clone()));}
             if session.origin.is_some_and(|scope|app.state.launch_scope.is_some_and(|current|!scope.same_turn(&current))){finished=true;}
         } else if let Some(watch) = session.watch.as_mut() {
-            let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).and_then(|report| {
+            let replacement=replacement_for_choice(&app.state,&session.report,session.origin,watch).and_then(|(origin, report)| {
                 if let Some((source, _, _)) = &session.manual_copy {
                     let (issued, read) = app.state.cloud_source_for_manual_review(session.app_id, &session.install_dir, report)?;
-                    (issued == *source).then(|| (report.clone(), Some(read)))
+                    (issued == *source).then(|| (origin, report.clone(), Some(read)))
                 } else {
-                    Some((report.clone(), None))
+                    Some((origin, report.clone(), None))
                 }
             });
             // A late terminal for an old turn must not prevent a verified new
@@ -2127,16 +2228,15 @@ pub(crate) fn sync_state(
                 retire=session.origin.filter(|scope|watch.admitted_for(*scope,&session.report))
                     .map(|scope|(scope,session.report.clone()));
             }
-            if let Some((report, read)) = replacement {
+            if let Some((origin, report, read)) = replacement {
                 if let (Some(read), Some((_, current, _))) = (read, session.manual_copy.as_mut()) {
                     *current = read;
                     session.manual_retry_unsent = false;
                 }
-                session.watch = None;
-                session.resolving = None;
-                session.hold_cancel = None;
-                session.hold_cancel_rejected = false;
-                session.replace_presented_report(report, frame);
+                // Existing copy and drive were exact-checked above; only
+                // the actor-approved turn/report changes, not the install.
+                session.replace_choice_report(origin, report, frame);
+                renewed_held = origin.is_some();
             }
         }
     }
@@ -2162,7 +2262,9 @@ pub(crate) fn sync_state(
                 return false;
             }
             if watch.is_some() || cancel_wait.is_some() {
-                active_hold.is_none_or(|current| scope.same_turn(&current))
+                active_hold.is_none_or(|current| scope.same_turn(&current)
+                    || watch.as_ref().is_some_and(|watch|
+                        watch.accepted_successor(&app.state, *scope, report) == Some(current)))
             } else {
                 // A rejection alone can't resurrect a removed/replaced offer.
                 current_held_review(&app.state, *scope).is_some_and(|current| same_live_report(report, current))
@@ -2231,7 +2333,6 @@ pub(crate) fn sync_state(
                 }
             }
         }
-        if close_manual { bp.cloud_conflict.close(); }
         // A held retry without a choice watch (e.g. the earlier choice was
         // never enqueued) still requires a fresh exact scoped read receipt.
         if let Some(session) = bp.cloud_conflict.session.as_mut().filter(|s| s.watch.is_none()) {
@@ -2241,20 +2342,13 @@ pub(crate) fn sync_state(
                 session.resolving = None;
                 session.manual_retry_unsent = false;
                 session.replace_presented_report(report, frame);
-            } else if session.origin.is_none() && session.manual_copy.is_none()
-                && session.resolving.as_ref().is_some_and(|r| r.action == ConflictAction::CheckAgain) {
-                // Preserve the non-held legacy manual reader on its own route.
-                if let Some(rep) = app.state.cloud.get(&session.app_id).filter(|r|
-                    (!same_live_report(&session.report, r)
-                        || restore_space_changed(session.report.restore_space(), r.restore_space()))
-                        && verified_origin(&app.state, r) == Some(None)) {
-                    session.resolving = None;
-                    session.replace_presented_report(rep.clone(), frame);
-                }
+            } else if session.finish_legacy_manual_check(&app.state, std::time::Instant::now(), frame) {
+                close_manual = true;
             }
         }
+        if close_manual { bp.cloud_conflict.close(); }
     }
-    if !watching && live {
+    if !watching && live && !renewed_held {
         let hold = screens::with_library(app, actions, |lib, ctx| lib.scoped_cloud_hold_snapshot(ctx.state)).flatten();
         if let Some((scope, report, args)) = hold {
             let app_id = scope.app_id;
@@ -2842,6 +2936,10 @@ pub(crate) fn show(
         if note_text.is_empty() { scoped_bypass_reason().to_owned() }
         else { format!("{}\n{}", note_text, scoped_bypass_reason()) }
     } else { note_text.into_owned() };
+    let note_text = if session.report.review_changed && session.watch.is_none() && session.resolving.is_none() {
+        let changed = issue_reason(client::cloud::CloudIssue::ReviewChanged);
+        if note_text.is_empty() { changed.to_owned() } else { format!("{changed}\n{note_text}") }
+    } else { note_text };
     let note_galley = review_wrapped(p, &note_text, w::font(15.5 * text_s), note_color, inner_w - 26.0 * s);
     let backup_note_h = if note_text.is_empty() { 0.0 } else { note_galley.size().y.max(20.0 * s) + 6.0 * s };
     let file_gap = if ideal_files > 0 { 6.0 * s } else { 0.0 };
@@ -3305,10 +3403,14 @@ pub(crate) fn show(
                         if request.is_some() {
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                         }
-                    } else if let Some(cmd) = f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone()) {
-                        // Legacy non-held manual reader only.
-                        session.begin_resolving(ConflictAction::CheckAgain);
+                    } else if let Some(cmd @ client::Command::CloudSync { mode: client::cloud::Mode::Check, .. }) =
+                        f.app.state.cloud_recheck_command(session.app_id, session.install_dir.clone())
+                    {
+                        // Legacy non-held manual reader only. Its terminal
+                        // must have a new paired readout turn after this press.
+                        session.start_legacy_manual_check(&f.app.state, std::time::Instant::now(), frame);
                         f.app.client.send(cmd);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
                     }
                 }
             }
@@ -3423,6 +3525,15 @@ fn reading_comparison_cards(
     }
 }
 
+pub(crate) fn equal_metadata_conflict_note(c: &model::CloudConflict,
+    remote: Option<&model::CloudFile>,
+) -> Option<&'static str> {
+    (c.local_time != 0 && c.local_time == c.cloud_time && c.local_size == c.cloud_size
+        && remote.is_some_and(|file| file.time == c.cloud_time
+            && file.size_for_display() == Some(c.cloud_size)))
+        .then(|| t!("Same timestamp and size, different contents."))
+}
+
 fn paint_conflict_file(ui: &mut Ui, c: &model::CloudConflict, remote: Option<&model::CloudFile>,
     changed: bool, s: f32, text: Color32, dim: Color32, accent: Color32) -> Rect {
     ui.vertical(|ui| {
@@ -3435,6 +3546,10 @@ fn paint_conflict_file(ui: &mut Ui, c: &model::CloudConflict, remote: Option<&mo
         let name: String = c.name.chars().map(|v| if v.is_control() { ' ' } else { v }).collect();
         ui.add(egui::Label::new(egui::RichText::new(name)
             .font(w::font(14.5 * s)).color(text)).wrap().selectable(false));
+        if let Some(note) = equal_metadata_conflict_note(c, remote) {
+            ui.add(egui::Label::new(egui::RichText::new(note)
+                .font(w::font(14.5 * s)).color(accent)).wrap().selectable(false));
+        }
         // The exact current remote row distinguishes known zero from
         // unavailable size; keep this signed readback inside C54's anchor
         // and disambiguate colliding rounded sizes when bytes differ.
@@ -6691,6 +6806,167 @@ mod tests {
         assert!(!accepted.finished() && !accepted.current(&state));
         assert!(state.cloud_choice_receipts.is_empty());
     }
+    #[test]
+    fn m33c_cloud_accepted_successor_refresh_waits_for_both_hold_and_terminal() {
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, Event, LaunchOutcome as O, LaunchPhase, LaunchScope};
+        use ConflictAction::{Cancel, KeepLocalUpload};
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 440, turn: 11, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 12, ..scope };
+        let old = sample_report(true);
+        let mut report = old.clone();
+        report.review = Some(Arc::new(()));
+        report.review_changed = true;
+        let args = client::LaunchArgs::user(String::new());
+
+        for terminal_first in [false, true] {
+            for exact in [false, true] {
+                let mut state = client::State::default();
+                state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+                state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+                state.apply(&Event::Link(client::Link::Online));
+                state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+                state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                    report: old.review.clone().unwrap(), origin: Some(scope) });
+                state.apply(&Event::CloudReport { report: old.clone(), held_launch: Some(args.clone()) });
+                state.apply(&Event::LaunchScoped { scope, outcome: O::HeldCloudReview });
+
+                let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &old).unwrap();
+                let admitted = if exact { ticket.clone() } else {
+                    CloudChoiceTicket::prepare(7, 9, Some(scope), &old).unwrap()
+                };
+                let mut session = ReviewSession::open(7, 440, "fixture/game".into(), old.clone(),
+                    Some(args.clone()), DriveLocation::Internal, 11);
+                session.login_epoch = 9;
+                session.origin = Some(scope);
+                session.begin_resolving(KeepLocalUpload);
+                session.watch = Some(ChoiceWatch::new(ticket.clone()));
+                let failed = Event::CloudChoiceReceipt { ticket, status: S::Failed("synthetic".into()) };
+                let held = Event::LaunchScoped { scope: next, outcome: O::HeldCloudReview };
+                state.apply(&Event::LaunchScoped { scope: next, outcome: O::Begun });
+                state.apply(&Event::CloudChoiceReceipt { ticket: admitted, status: S::Accepted { scope: Some(next) } });
+                state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+                    report: report.review.clone().unwrap(), origin: Some(next) });
+                state.apply(&Event::CloudReport { report: report.clone(), held_launch: Some(args.clone()) });
+                state.apply(if terminal_first { &failed } else { &held });
+                let watch = session.watch.as_mut().unwrap();
+                watch.observe(&state);
+                assert!(replacement_for_terminal_choice(&state, &old, scope, watch).is_none());
+                state.apply(if terminal_first { &held } else { &failed });
+                assert_eq!(session.displaced_by_held_review(&state), !exact);
+                let watch = session.watch.as_mut().unwrap();
+                watch.observe(&state);
+                let refreshed = replacement_for_terminal_choice(&state, &old, scope, watch);
+                if !exact {
+                    assert!(refreshed.is_none(), "same app, token and turn are not an admitted ticket");
+                    continue;
+                }
+                let (accepted, refreshed) = refreshed.unwrap();
+                session.replace_choice_report(Some(accepted), refreshed.clone(), 20);
+                assert_eq!(session.origin, Some(next));
+                assert!(session.watch.is_none() && session.resolving.is_none());
+                assert_eq!(session.selected_source(), None);
+                assert_eq!(session.focused_control(), ReviewControl::Action(Cancel));
+                assert!(!session.armed(20));
+                assert!(session.armed(21));
+                assert!(same_live_report(&session.report, &report));
+                // There is no proof of which row's contents changed.
+                assert!(session.reading.changed.is_empty());
+                assert_eq!(session.reading.reveal.as_ref(), Some(&report.conflicts[0].name));
+            }
+        }
+    }
+
+    #[test]
+    fn m33c_legacy_cloud_check_finishes_only_a_new_paired_clean_or_error_read() {
+        use client::{Event, Link};
+        use ConflictAction::{Cancel, CheckAgain, KeepLocalUpload};
+        let report = sample_report(true);
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::CloudSyncing { app_id: 440 });
+        state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 440,
+            report: report.review.clone().unwrap(), origin: None });
+        state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        assert!(state.cloud_readout_stamp(440).is_some());
+        let mut session = ReviewSession::open(7, 440, "fixture/game".into(), report,
+            None, DriveLocation::Internal, 10);
+        session.login_epoch = 9;
+        let now = std::time::Instant::now();
+        let terminal = |errors| Event::CloudReport {
+            report: CloudReport { app_id: 440, finished: 20, errors, ..Default::default() },
+            held_launch: None,
+        };
+
+        session.start_legacy_manual_check(&state, now, 11);
+        state.apply(&terminal(Vec::new())); // Not paired with a new read.
+        assert!(!session.finish_legacy_manual_check(&state, now, 12));
+        assert!(session.legacy_manual_check.is_some());
+
+        state.apply(&Event::CloudSyncing { app_id: 440 });
+        assert!(!session.finish_legacy_manual_check(&state, now, 13));
+        state.apply(&terminal(vec![("private-path".into(), "network".into())]));
+        assert!(!session.finish_legacy_manual_check(&state, now, 14));
+        assert!(session.legacy_manual_check.is_none());
+        let error = session.resolving.as_ref().unwrap().error.as_deref().unwrap();
+        assert!(!error.contains("private-path"));
+        assert_eq!(session.focused_control(), ReviewControl::Action(Cancel));
+        assert_eq!(session.actions(), [Cancel, CheckAgain]);
+        assert!(!session.can_apply(KeepLocalUpload));
+        assert!(!session.armed(14));
+
+        session.start_legacy_manual_check(&state, now, 15);
+        state.apply(&Event::CloudSyncing { app_id: 440 });
+        state.apply(&terminal(Vec::new()));
+        assert!(session.finish_legacy_manual_check(&state, now, 16));
+        assert!(session.legacy_manual_check.is_none());
+    }
+
+    #[test]
+    fn m33c_equal_file_metadata_discloses_real_content_conflict() {
+        let mut report = sample_report(true);
+        report.conflicts[0].local_size = report.conflicts[0].cloud_size;
+        report.conflicts[0].local_time = report.conflicts[0].cloud_time;
+        let c = &report.conflicts[0];
+        let remote = &report.files[0];
+        assert!(equal_metadata_conflict_note(c, Some(remote)).is_some());
+        assert!(equal_metadata_conflict_note(c, None).is_none());
+        assert!(equal_metadata_conflict_note(c, Some(&CloudFile {
+            size_reported: false, ..remote.clone()
+        })).is_none());
+        assert!(equal_metadata_conflict_note(c, Some(&CloudFile {
+            time: remote.time + 1, ..remote.clone()
+        })).is_none());
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let note = equal_metadata_conflict_note(c, Some(remote)).unwrap();
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 400.0));
+                for scale in [1.0_f32, 1.42] {
+                    for present in [true, false] {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                            paint_conflict_file(ui, c, present.then_some(remote), false, scale,
+                                Color32::WHITE, Color32::GRAY, Color32::BLUE);
+                        });
+                        textures.finish(&mut out);
+                        let seen = out.shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.job.text.as_str() == note => {
+                                !text.galley.elided
+                                    && shape.clip_rect.contains_rect(Rect::from_min_size(text.pos, text.galley.size()))
+                            }
+                            _ => false,
+                        });
+                        assert_eq!(seen, present, "equal metadata note must be readable only with both copies");
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn w14_manual_watch_replaces_only_its_own_fresh_conflict_after_terminal(){
         use client::{CloudChoiceStatus as S,CloudChoiceTicket};

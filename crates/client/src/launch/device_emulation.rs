@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 pub const ENV_STEAM_DECK: &str = "SteamDeck";
 pub const ENV_STEAM_OS: &str = "SteamOS";
@@ -856,7 +856,76 @@ fn cold_policy_store(path: &Path) -> PolicyStore {
 static POLICIES: std::sync::LazyLock<Mutex<PolicyStore>> =
     std::sync::LazyLock::new(|| Mutex::new(cold_policy_store(&store_path())));
 
-static ACTIVE_EMULATION: Mutex<Option<DeviceEmulationState>> = Mutex::new(None);
+static ACTIVE_EMULATION: Mutex<Option<ActiveEmulation>> = Mutex::new(None);
+#[cfg(test)]
+pub(crate) static EMULATION_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct ActiveEmulation {
+    state: DeviceEmulationState,
+    owner: Option<LaunchOwner>,
+}
+
+struct LaunchOwner {
+    app: AppId,
+    generation: Arc<()>,
+    child: Option<u32>,
+}
+
+impl LaunchOwner {
+    fn new(app: AppId) -> Self {
+        Self { app, generation: Arc::new(()), child: None }
+    }
+
+    fn owns(&self, generation: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.generation, generation)
+    }
+
+    fn claim(&mut self, app: AppId, pid: u32) -> Option<Arc<()>> {
+        if self.app != app || self.child != Some(pid) { return None; }
+        self.child = None; // The owned Child has one terminal consumer.
+        Some(Arc::clone(&self.generation))
+    }
+}
+
+fn retire_owned(active: &mut Option<ActiveEmulation>, generation: &Arc<()>) {
+    if active.as_ref().and_then(|entry| entry.owner.as_ref()).is_some_and(|owner| owner.owns(generation)) {
+        *active = None;
+    }
+}
+
+/// Pre-spawn failures retire this publication. Successful spawns transfer
+/// that exact identity to the owned Child waiter.
+#[must_use]
+pub struct EmulationExit {
+    generation: Option<Arc<()>>,
+}
+
+impl EmulationExit {
+    pub(crate) fn spawned(mut self, child: &std::process::Child) {
+        let Some(generation) = self.generation.take() else { return; };
+        let mut active = ACTIVE_EMULATION.lock().unwrap();
+        if let Some(owner) = active.as_mut().and_then(|entry| entry.owner.as_mut())
+            .filter(|owner| owner.owns(&generation))
+        {
+            owner.child = Some(child.id());
+        }
+    }
+
+    /// Take only the publication bound to this live, owned Child, before the
+    /// waiter can reap it. AppID alone cannot identify a newer same-app run.
+    pub fn for_child(app: AppId, child: &std::process::Child) -> Option<Self> {
+        let generation = ACTIVE_EMULATION.lock().unwrap().as_mut()?.owner.as_mut()?.claim(app, child.id())?;
+        Some(Self { generation: Some(generation) })
+    }
+}
+
+impl Drop for EmulationExit {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation.take() {
+            retire_owned(&mut ACTIVE_EMULATION.lock().unwrap(), &generation);
+        }
+    }
+}
 
 pub fn load(values: BTreeMap<AppId, DeviceEmulationPolicy>) {
     POLICIES.lock().unwrap().load(values);
@@ -922,8 +991,19 @@ pub fn apply_for_launch(
         user_launch_options,
         cmd,
     );
-    *ACTIVE_EMULATION.lock().unwrap() = Some(state);
+    *ACTIVE_EMULATION.lock().unwrap() = Some(ActiveEmulation { state, owner: None });
     injected
+}
+
+pub(crate) fn apply_for_scoped_launch(
+    app_id: AppId, policy: &DeviceEmulationPolicy, user_launch_options: &str, cmd: &mut Command,
+) -> EmulationExit {
+    let mut state = DeviceEmulationState::new();
+    let _ = state.apply_to_command(format!("app:{app_id}"), policy, user_launch_options, cmd);
+    let owner = LaunchOwner::new(app_id);
+    let generation = Arc::clone(&owner.generation);
+    *ACTIVE_EMULATION.lock().unwrap() = Some(ActiveEmulation { state, owner: Some(owner) });
+    EmulationExit { generation: Some(generation) }
 }
 
 /// Clear active device-emulation launch state after `app_id` exits (or fails to
@@ -933,7 +1013,7 @@ pub fn clear_after_exit(app_id: AppId) {
     let mut guard = ACTIVE_EMULATION.lock().unwrap();
     if guard
         .as_ref()
-        .is_some_and(|state| state.active_game() == Some(expected.as_str()))
+        .is_some_and(|entry| entry.state.active_game() == Some(expected.as_str()))
     {
         *guard = None;
     }
@@ -941,17 +1021,52 @@ pub fn clear_after_exit(app_id: AppId) {
 
 /// Return a snapshot of the currently active device-emulation launch state.
 pub fn active_state_snapshot() -> DeviceEmulationState {
-    ACTIVE_EMULATION
-        .lock()
-        .unwrap()
-        .clone()
-        .unwrap_or_default()
+    ACTIVE_EMULATION.lock().unwrap().as_ref()
+        .map(|entry| entry.state.clone()).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[test]
+    fn m33c_emulation_exit_is_bound_to_the_exact_spawn_in_either_order() {
+        let entry = |app, pid| {
+            let mut owner = LaunchOwner::new(app);
+            owner.child = pid;
+            ActiveEmulation { state: DeviceEmulationState::new(), owner: Some(owner) }
+        };
+        for newer_first in [false, true] {
+            let mut old = entry(42, Some(7));
+            let old_owner = old.owner.as_mut().unwrap();
+            assert!(old_owner.claim(9, 7).is_none());
+            assert!(old_owner.claim(42, 8).is_none());
+            let old_waiter = old_owner.claim(42, 7).unwrap();
+            assert!(old_owner.claim(42, 7).is_none());
+            let mut active = Some(entry(42, Some(8)));
+            let current = active.as_mut().unwrap().owner.as_mut().unwrap();
+            let new_waiter = current.claim(42, 8).unwrap();
+            if newer_first {
+                retire_owned(&mut active, &new_waiter);
+                assert!(active.is_none());
+                retire_owned(&mut active, &old_waiter);
+            } else {
+                retire_owned(&mut active, &old_waiter);
+                assert!(active.as_ref().unwrap().owner.as_ref().unwrap().owns(&new_waiter));
+                retire_owned(&mut active, &new_waiter);
+            }
+            assert!(active.is_none());
+        }
+
+        let mut active = Some(entry(42, None));
+        let before_spawn = active.as_ref().unwrap().owner.as_ref().unwrap().generation.clone();
+        retire_owned(&mut active, &before_spawn);
+        assert!(active.is_none(), "a failed preflight and failed spawn use the same owner");
+        active = Some(entry(99, Some(9)));
+        retire_owned(&mut active, &before_spawn);
+        assert_eq!(active.unwrap().owner.unwrap().app, 99);
+    }
 
     fn baseline_with_protected_vars() -> BTreeMap<String, String> {
         BTreeMap::from([
@@ -1440,6 +1555,7 @@ mod tests {
 
     #[test]
     fn apply_for_launch_and_clear_after_exit_tracks_and_resets_state() {
+        let _serial = EMULATION_TEST_LOCK.lock().unwrap();
         let mut cmd = Command::new("/not-run");
         cmd.env("DXVK_HDR", "1")
             .env("PROTON_ENABLE_HDR", "1")

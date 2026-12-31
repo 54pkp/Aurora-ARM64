@@ -3763,6 +3763,50 @@ mod w52_initial_cloud_conflict_tests {
         }
     }
 
+    #[test]
+    fn m33c_library_retires_old_cloud_draft_for_verified_successor_only() {
+        use crate::bigpicture::cloud_conflict::{ChoiceWatch, ConflictAction};
+        use client::{CloudChoiceStatus as S, CloudChoiceTicket, LaunchOutcome as O, LaunchPhase, LaunchScope};
+        let mut state = logged_in();
+        let scope = LaunchScope { owner: 7, login_epoch: 9, app_id: 42, turn: 11, phase: LaunchPhase::Cloud };
+        let next = LaunchScope { turn: 12, ..scope };
+        let old = conflict(42);
+        let fresh = model::CloudReport { review_changed: true, ..conflict(42) };
+        let args = client::LaunchArgs::user(String::new());
+        state.apply(&Event::LaunchScoped { scope, outcome: O::Begun });
+        state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 42,
+            report: old.review.clone().unwrap(), origin: Some(scope) });
+        state.apply(&Event::CloudReport { report: old.clone(), held_launch: Some(args.clone()) });
+        state.apply(&Event::LaunchScoped { scope, outcome: O::HeldCloudReview });
+        let ticket = CloudChoiceTicket::prepare(7, 9, Some(scope), &old).unwrap();
+        let mut library = Library::default();
+        library.cloud_hold = Some(CloudHold { app: 42, scope, report: old, args: args.clone(),
+            watch: Some(ChoiceWatch::new(ticket.clone())), cancel_wait: None, cancel_rejected: false,
+            opened_frame: Some(15), draft: Some((ConflictAction::KeepLocalUpload, 15)) });
+        let events = [
+            Event::LaunchScoped { scope: next, outcome: O::Begun },
+            Event::CloudChoiceReceipt { ticket: ticket.clone(), status: S::Accepted { scope: Some(next) } },
+            Event::CloudReviewOrigin { owner: 7, epoch: 9, app_id: 42,
+                report: fresh.review.clone().unwrap(), origin: Some(next) },
+            Event::CloudReport { report: fresh.clone(), held_launch: Some(args) },
+            Event::LaunchScoped { scope: next, outcome: O::HeldCloudReview },
+            Event::CloudChoiceReceipt { ticket, status: S::Failed("synthetic".into()) },
+        ];
+        for (idx, event) in events.iter().enumerate() {
+            state.apply(event);
+            library.refresh_terminal_cloud_hold(&state);
+            if idx < events.len() - 1 {
+                assert_eq!(library.cloud_hold.as_ref().unwrap().scope, scope);
+                assert!(library.scoped_cloud_hold_snapshot(&state).is_none());
+            }
+        }
+        let (observed, report, _) = library.scoped_cloud_hold_snapshot(&state).unwrap();
+        assert_eq!(observed, next);
+        assert!(Arc::ptr_eq(report.review.as_ref().unwrap(), fresh.review.as_ref().unwrap()));
+        let hold = library.cloud_hold.as_ref().unwrap();
+        assert!(hold.watch.is_none() && hold.opened_frame.is_none() && hold.draft.is_none());
+    }
+
     fn apply_check(state: &mut State, read: u64, report: &model::CloudReport) {
         let app_id = report.app_id;
         state.apply(&Event::CloudSyncing { app_id });
@@ -3890,6 +3934,8 @@ struct AutoUpdateRules {
 struct AutoUpdateSchedule {
     rules: Option<AutoUpdateRules>,
     deadline: Option<std::time::SystemTime>,
+    // This is only a clock sample, never a displayed discovery/booking time.
+    clock_retry: Option<std::time::Instant>,
     // Changes made by the UI occur after the app's existing SetAutoDownloads
     // publication. Let one more existing tick pass through that publisher
     // before scanning, instead of sending AutoInstall to a stale actor gate.
@@ -3904,11 +3950,13 @@ impl AutoUpdateSchedule {
         if changed {
             self.rules = rules;
             self.deadline = None;
+            self.clock_retry = None;
             self.pending_scan = rules.is_some_and(|r| r.gate);
             return false;
         }
         if !rules.is_some_and(|r| r.gate) {
             self.deadline = None;
+            self.clock_retry = None;
             self.pending_scan = false;
             return false;
         }
@@ -3922,6 +3970,35 @@ impl AutoUpdateSchedule {
         } else {
             false
         }
+    }
+
+    fn discovery_scan(&mut self, rules: Option<AutoUpdateRules>, now: std::time::SystemTime,
+        monotonic: std::time::Instant, explicit_event: bool, read_clock: impl FnOnce() -> (String, u64),
+    ) -> (bool, Option<std::time::Duration>) {
+        use std::time::Duration;
+        let retry_due = self.clock_retry.is_some_and(|at| monotonic >= at);
+        if !self.should_scan(rules, now, explicit_event || retry_due) {
+            return (false, None);
+        }
+        if self.clock_retry.is_some_and(|at| monotonic < at) {
+            return (false, None); // Catalog bursts do not bypass the clock throttle.
+        }
+        self.clock_retry = None;
+        let Some(window) = rules.and_then(|r| r.window) else { return (true, None); };
+        if window.0 >= 24 || window.1 >= 24 || window.0 == window.1 {
+            return (false, None);
+        }
+        let (hm, seconds) = read_clock();
+        let Some(delay) = super::downloads::next_update_check(window, &hm, seconds) else {
+            // Only a known owner/epoch/rules gets one pending sample. Until a
+            // trusted clock arrives there is no library scan or actor dispatch.
+            let wait = Duration::from_secs(5);
+            self.clock_retry = monotonic.checked_add(wait);
+            return (false, self.clock_retry.map(|_| wait));
+        };
+        let wait = (!super::downloads::admits_update(Some(window), &hm)).then(|| Duration::from_secs(delay));
+        self.deadline = wait.and_then(|delay| now.checked_add(delay));
+        (true, wait)
     }
 
     fn wait(&self, current: Option<AutoUpdateRules>, now: std::time::SystemTime) -> Option<std::time::Duration> {
@@ -5411,6 +5488,7 @@ impl Extension for Library {
                 {
                     self.cloud_hold = None;
                 }
+                self.refresh_terminal_cloud_hold(ctx.state);
             }
             client::Event::CloudChoiceReceipt { .. } => {
                 self.refresh_terminal_cloud_hold(ctx.state);
@@ -6010,9 +6088,10 @@ impl Library {
         let Some(watch) = hold.watch.as_mut() else { return };
         watch.observe(state);
         let replacement = crate::bigpicture::cloud_conflict::replacement_for_terminal_choice(
-            state, &hold.report, hold.scope, watch).cloned();
-        if let Some(report) = replacement {
-            hold.report = report;
+            state, &hold.report, hold.scope, watch);
+        if let Some((scope, report)) = replacement {
+            hold.scope = scope;
+            hold.report = report.clone();
             hold.watch = None;
             hold.cancel_wait = None;
             hold.cancel_rejected = false;
@@ -6030,7 +6109,8 @@ impl Library {
 
     fn cloud_conflict_dialog(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         use crate::bigpicture::cloud_conflict::{ChoiceWatch, ConflictAction, ConflictSummary, DriveLocation,
-            file_count_label, timestamp_label, verified_origin, conflict_names, cloud_restore_choice};
+            file_count_label, timestamp_label, verified_origin, conflict_names, cloud_restore_choice,
+            equal_metadata_conflict_note};
         if self.cloud_hold.as_ref().is_some_and(|hold| hold.scope.owner != ctx.state.steam_id
             || hold.scope.login_epoch != ctx.state.launch_epoch || !crate::offline_ui::cloud_live(ctx.state))
         { self.cloud_hold = None; }
@@ -6089,6 +6169,9 @@ impl Library {
             });
             ui.add_space(6.0);
             ui.add(egui::Label::new(w::text(t!("Check that these saves belong to this account. Uploading local saves can replace files in Steam Cloud."), 13.5, t.text_dim)).wrap());
+            if hold.report.review_changed && hold.watch.is_none() {
+                ui.add(egui::Label::new(w::text(t!("The saves changed. Review the latest versions and choose again."), 13.5, t.away)).wrap());
+            }
             ui.add_space(8.0);
             w::panel(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -6113,11 +6196,15 @@ impl Library {
                     ui.set_width(ui.available_width());
                     let file = c.name.rsplit(['/', '%']).next().unwrap_or(&c.name);
                     ui.label(w::text_semibold(file, 13.5, t.text)).on_hover_text(&c.name);
+                    let remote = hold.report.files.iter().rev().find(|file| file.name == c.name);
+                    if let Some(note) = equal_metadata_conflict_note(c, remote) {
+                        ui.add(egui::Label::new(w::text(note, 12.5, t.away)).wrap());
+                    }
                     ui.columns(2, |cols| {
                         cols[0].label(w::caption_text(t, t!("ON THIS PC")));
                         cols[0].label(w::text(format!("{} · {}", timestamp_label(c.local_time), ui::bytes(c.local_size)), 12.5, t.text));
                         cols[1].label(w::caption_text(t, t!("IN STEAM CLOUD")));
-                        if hold.report.files.iter().any(|file| file.name == c.name) {
+                        if remote.is_some() {
                             cols[1].label(w::text(format!("{} · {}", timestamp_label(c.cloud_time), ui::bytes(c.cloud_size)), 12.5, t.text));
                         } else {
                             cols[1].label(w::text(t!("No cloud copy"), 12.5, t.away));
@@ -6716,41 +6803,19 @@ impl Library {
         {
             let rules = flags.and_then(|flags| self.auto_update_rules(ctx.state, flags));
             let event = std::mem::take(&mut self.auto_update_schedule.event_requested);
-            if !self.auto_update_schedule.should_scan(rules, now, explicit_event || event) {
-                if self.auto_update_schedule.pending_scan
-                    && let Some(egui) = &self.egui
-                {
-                    // One frame after a real change, never a periodic poll.
-                    egui.request_repaint();
-                }
-                return;
+            let (scan, wake) = self.auto_update_schedule.discovery_scan(rules, now,
+                std::time::Instant::now(), explicit_event || event, crate::bigpicture::system::local_clock_hm);
+            if let Some(egui) = &self.egui {
+                if self.auto_update_schedule.pending_scan { egui.request_repaint(); }
+                if let Some(wait) = wake { egui.request_repaint_after(wait); }
             }
+            if !scan { return; }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         if !explicit_event { return; }
         let Some(flags) = flags else { return };
         if !flags.auto_updates || ctx.state.apps.is_none() {
             return;
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        {
-            // Same local-window test and existing hour-boundary wake, no
-            // additional timer, OS alarm or scan when the rules are unchanged.
-            if let Some(window) = flags.auto_window {
-                let (hm, seconds) = crate::bigpicture::system::local_clock_hm();
-                if !super::downloads::admits_update(Some(window), &hm) {
-                    if let Some(delay) = super::downloads::next_update_check(window, &hm, seconds) {
-                        let wait = std::time::Duration::from_secs(delay);
-                        self.auto_update_schedule.deadline = now.checked_add(wait);
-                        if let Some(egui) = &self.egui {
-                            egui.request_repaint_after(wait);
-                        }
-                    } else { return; }
-                    // A genuine scheduler discovery may prepare exact eligible
-                    // releases, but only the actor can arm their individual timers.
-                    // A permission window alone still has no per-game deadline.
-                }
-            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let mut due: Vec<(AppId, std::path::PathBuf)> = {
@@ -9295,8 +9360,12 @@ impl Library {
         }
         let ctx = ctx.clone();
         ctx.request_repaint();
+        // Claim before the unique Child is moved/reaped. A late exit of an
+        // older launch of this AppID must not retire a newer launch's profile.
+        let emulation = launch.app_id.and_then(|id| client::device_emulation::EmulationExit::for_child(id, &child));
         std::thread::spawn(move || {
             let confirmed = wait_for_shortcut(child,lease);
+            drop(emulation);
             running.lock().unwrap().finished(key, launch.launch_id, confirmed);
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             wake.request();
@@ -16808,6 +16877,42 @@ mod themed_library_tests {
     fn fixture_update_rules() -> AutoUpdateRules {
         AutoUpdateRules { owner: 17, epoch: 10, gate: true, inherited: true,
             window: Some((23, 7)), per_game_revision: 0 }
+    }
+
+    #[test]
+    fn m31t_auto_discovery_rechecks_after_clock_returns_without_catalog_event() {
+        use std::time::{Duration, Instant, SystemTime};
+        let wall = SystemTime::UNIX_EPOCH + Duration::from_secs(200_000);
+        let at = Instant::now();
+        let retry = Duration::from_secs(5);
+        let original = AutoUpdateRules { window: Some((22, 6)), ..fixture_update_rules() };
+        let bad = || ("--:--".into(), 60);
+        let trusted = || ("22:01".into(), 60);
+        let never = || panic!("unarmed repaint must not sample the clock");
+        let mut schedule = AutoUpdateSchedule::default();
+        assert_eq!(schedule.discovery_scan(Some(original), wall, at, false, never), (false, None));
+        assert_eq!(schedule.discovery_scan(Some(original), wall, at, false, bad), (false, Some(retry)));
+        assert!(schedule.wait(Some(original), wall).is_none(), "retry is not a precise schedule");
+        for secs in 1..5 {
+            assert_eq!(schedule.discovery_scan(Some(original), wall, at + Duration::from_secs(secs),
+                secs == 2, never), (false, None));
+        }
+        assert_eq!(schedule.discovery_scan(Some(original), wall, at + retry, false, trusted), (true, None));
+        assert_eq!(schedule.discovery_scan(Some(original), wall, at + retry, false, never), (false, None));
+
+        assert_eq!(schedule.discovery_scan(Some(original), wall, at + retry, true, bad), (false, Some(retry)));
+        assert_eq!(schedule.discovery_scan(None, wall, at + retry * 2, true, never), (false, None));
+        assert!(schedule.clock_retry.is_none());
+        let reconnected = AutoUpdateRules { epoch: original.epoch + 1, ..original };
+        assert_eq!(schedule.discovery_scan(Some(reconnected), wall, at + retry * 2, false, never), (false, None));
+        assert_eq!(schedule.discovery_scan(Some(reconnected), wall, at + retry * 2, false, bad), (false, Some(retry)));
+        assert_eq!(schedule.discovery_scan(Some(reconnected), wall, at + retry * 3, false, bad), (false, Some(retry)));
+        let disabled = AutoUpdateRules { gate: false, ..reconnected };
+        assert_eq!(schedule.discovery_scan(Some(disabled), wall, at + retry * 4, false, never), (false, None));
+        assert!(schedule.clock_retry.is_none());
+        let switched = AutoUpdateRules { owner: original.owner + 1, epoch: original.epoch + 2, ..original };
+        assert_eq!(schedule.discovery_scan(Some(switched), wall, at + retry * 4, false, never), (false, None));
+        assert_eq!(schedule.discovery_scan(Some(switched), wall, at + retry * 4, false, trusted), (true, None));
     }
 
     #[test]

@@ -3339,7 +3339,7 @@ pub fn spawn(
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     apply_vela_npusr(&mut cmd, &opts, vela_npusr);
-    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd,
+    let (mut cmd, emulation) = finish(app, install_dir, &opts, &args.user, cmd,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &mut origin,
     );
@@ -3370,10 +3370,10 @@ pub fn spawn(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
-    ).map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    ).map(|child| {
+        emulation.spawned(&child);
+        child
+    }).map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
 /// Environment variables controlling Steam Input and controller bridging for
@@ -3437,7 +3437,7 @@ fn apply_device_emulation_and_face_layout(
     app_id: AppId,
     user_launch_options: &str,
     cmd: &mut Command,
-) {
+) -> device_emulation::EmulationExit {
     let saved_face = saved_face_layout_from_path(
         &crate::store::config_dir().join(crate::pads::virtual_controller_face::FILENAME),
         app_id,
@@ -3446,7 +3446,7 @@ fn apply_device_emulation_and_face_layout(
         device_emulation::effective_policy(app_id),
         saved_face,
     );
-    device_emulation::apply_for_launch(app_id, &policy, user_launch_options, cmd);
+    device_emulation::apply_for_scoped_launch(app_id, &policy, user_launch_options, cmd)
 }
 
 /// Extract the little-endian 16-bit vendor ID from a 32-hex-char SDL GUID.
@@ -3868,7 +3868,7 @@ pub(crate) fn spawn_with_steamclient_route(
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     apply_vela_npusr(&mut cmd, &opts, vela_npusr);
-    let mut cmd = finish(app, install_dir, &opts, &args.user, cmd,
+    let (mut cmd, emulation) = finish(app, install_dir, &opts, &args.user, cmd,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &mut origin,
     );
@@ -3939,10 +3939,10 @@ pub(crate) fn spawn_with_steamclient_route(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] args.detail_entry.is_some(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
-    ).map(|child|(child,native_readable)).map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    ).map(|child| {
+        emulation.spawned(&child);
+        (child, native_readable)
+    }).map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
 /// Start a non-Steam game the player added (program path, launch options).
@@ -4193,19 +4193,16 @@ fn spawn_non_steam_inner(
             apply_sdl_controller_env(&mut cmd, false);
         }
         crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
-        if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-            apply_device_emulation_and_face_layout(id, args, &mut cmd);
-        }
+        let emulation = steam_app_id.filter(|&id| id != 0)
+            .map(|id| apply_device_emulation_and_face_layout(id, args, &mut cmd));
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some(id) = steam_app_id.filter(|&id| id != 0) {
             attach_armada_game_launch_pre_exec(&mut cmd, id, &opts.wrapper);
         }
-        return cmd.spawn().map(Some).map_err(|e| {
-            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                device_emulation::clear_after_exit(id);
-            }
-            format!("couldn't start {}: {e}", exe.display())
-        });
+        return cmd.spawn().map(|child| {
+            if let Some(emulation) = emulation { emulation.spawned(&child); }
+            Some(child)
+        }).map_err(|e| format!("couldn't start {}: {e}", exe.display()));
     }
     #[cfg(windows)]
     {
@@ -4222,23 +4219,17 @@ fn spawn_non_steam_inner(
             let mut cmd = opts.wrap(cmd);
             apply_default_sdl_focus_loss_env(&mut cmd, &opts, |key| std::env::var_os(key));
             crate::perf_profile::apply_to_command(&mut cmd, steam_app_id);
-            if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                apply_device_emulation_and_face_layout(id, args, &mut cmd);
-            }
+            let emulation = steam_app_id.filter(|&id| id != 0)
+                .map(|id| apply_device_emulation_and_face_layout(id, args, &mut cmd));
             match cmd.spawn() {
-                Ok(child) => return Ok(Some(child)),
+                Ok(child) => {
+                    if let Some(emulation) = emulation { emulation.spawned(&child); }
+                    return Ok(Some(child));
+                }
                 // ERROR_ELEVATION_REQUIRED: the shell asks for admin rights.
-                Err(e) if e.raw_os_error() == Some(740) && scoped_pin.is_none() => {
-                    if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                        device_emulation::clear_after_exit(id);
-                    }
-                }
-                Err(e) => {
-                    if let Some(id) = steam_app_id.filter(|&id| id != 0) {
-                        device_emulation::clear_after_exit(id);
-                    }
-                    return Err(format!("couldn't start {}: {e}", exe.display()));
-                }
+                // The attempt guard drops before a handle-less shell fallback.
+                Err(e) if e.raw_os_error() == Some(740) && scoped_pin.is_none() => {}
+                Err(e) => return Err(format!("couldn't start {}: {e}", exe.display())),
             }
         }
         if !opts.args_only() {
@@ -4966,7 +4957,7 @@ fn apply_default_sdl_focus_loss_env(
 fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_options: &str, cmd: Command,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     origin: &mut managed_render_launch::CommandOrigin,
-) -> Command {
+) -> (Command, device_emulation::EmulationExit) {
     #[cfg(target_os = "linux")]
     let cmd = {
         let cfg = runtime_config::get(app.app_id);
@@ -5007,13 +4998,12 @@ fn finish(app: &OwnedApp, install_dir: &Path, opts: &UserOptions, user_launch_op
     ));
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     crate::perf_profile::apply_to_command(&mut cmd, Some(app.app_id));
-    apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
+    let emulation = apply_device_emulation_and_face_layout(app.app_id, user_launch_options, &mut cmd);
     #[cfg(target_os = "linux")]
     if colon::colon_folder(install_dir).is_some() && linux::plan(app, install_dir).is_ok_and(|p| !p.uses_proton()) {
-        return colon::redirect(cmd, install_dir);
+        return (colon::redirect(cmd, install_dir), emulation);
     }
-    let _ = app;
-    cmd
+    (cmd, emulation)
 }
 
 /// Track all descendants in the Aurora Wayland session, including launchers
@@ -5636,6 +5626,7 @@ pub(crate) fn wait_in_dir_cancellable(
     let job = win::JobGuard::attach(&child);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let render_child = managed_render_launch::tracked_root(app_id, child.id());
+    let _emulation = device_emulation::EmulationExit::for_child(app_id, &child);
     let started = Instant::now();
     wait_all_inner(&mut child, started, stop);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -5681,7 +5672,6 @@ pub(crate) fn wait_in_dir_cancellable(
     }
     #[cfg(not(windows))]
     let _ = install_dir;
-    device_emulation::clear_after_exit(app_id);
     app_id
 }
 
@@ -7055,7 +7045,7 @@ fn spawn_for_host(
         .env("SteamEnv", "1")
         .env("SteamAppUser", account)
         .env("SteamUser", account);
-    let mut cmd = finish(app, install_dir, &opts, user_args, cmd,
+    let (mut cmd, emulation) = finish(app, install_dir, &opts, user_args, cmd,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &mut origin,
     );
@@ -7074,10 +7064,10 @@ fn spawn_for_host(
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] false,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         &origin,
-    ).map_err(|e| {
-        device_emulation::clear_after_exit(app.app_id);
-        format!("could not start {}: {e}", app.name)
-    })
+    ).map(|child| {
+        emulation.spawned(&child);
+        child
+    }).map_err(|e| format!("could not start {}: {e}", app.name))
 }
 
 static OVERLAY_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -12660,6 +12650,30 @@ printf '%s\n' "$STEAM_COMPAT_APP_ID" "$SteamAppId" "$SteamGameId" "$SteamOverlay
         assert_eq!(empty_title, "Official Steam handoff failed");
         assert!(empty_body.contains("Official Steam handoff did not start. Returning focus to Aurora."));
         assert!(!empty_body.contains("()"));
+    }
+
+    #[test]
+    fn m33c_emulation_guard_retires_failed_pre_spawn_only_for_its_generation() {
+        use device_emulation::{apply_for_scoped_launch, active_state_snapshot, DeviceEmulationPolicy, EMULATION_TEST_LOCK};
+        let _serial = EMULATION_TEST_LOCK.lock().unwrap();
+        const APP: AppId = 4_000_000_124;
+        let policy = DeviceEmulationPolicy::native_odin3();
+        let mut command = Command::new("m33c_fixture_never_spawned");
+        let preflight = || -> Result<(), &'static str> {
+            let _attempt = apply_for_scoped_launch(APP, &policy, "", &mut Command::new("unused"));
+            assert_eq!(active_state_snapshot().active_game(), Some("app:4000000124"));
+            let checked: Result<(), &'static str> = Err("synthetic selected installation changed");
+            checked?;
+            Ok(())
+        };
+        assert!(preflight().is_err());
+        assert!(!active_state_snapshot().is_active());
+        let older = apply_for_scoped_launch(APP, &policy, "", &mut command);
+        let newer = apply_for_scoped_launch(APP, &policy, "", &mut command);
+        drop(older);
+        assert_eq!(active_state_snapshot().active_game(), Some("app:4000000124"));
+        drop(newer);
+        assert!(!active_state_snapshot().is_active());
     }
 
     #[test]
