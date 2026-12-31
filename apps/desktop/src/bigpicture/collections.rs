@@ -6195,209 +6195,276 @@ mod tests {
             for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { cmd.env(key, home.path()); }
             let output = cmd.output().unwrap();
-            assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains(DONE), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains(DONE),
+                "Hidden fixture {}\n{stdout}\n{}", output.status, String::from_utf8_lossy(&output.stderr));
             return;
         }
         m36p_hidden_tab_fixture();
         println!("{DONE}");
     }
 
+    const M38C_HIDDEN_OWNER: u64 = 76561197960349943;
+
+    // Stage the unpolled frame separately, as in the idle-picker regression.
+    // SteamApp contains a BigPicture; neither it nor the second page for the
+    // case should occupy an outer debug-stack return slot during real paint.
     #[inline(never)]
-    fn m36p_boxed_app() -> Box<crate::app::SteamApp> {
-        Box::new(crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), None))
+    fn m38c_hidden_frame<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    #[inline(never)]
+    fn m38c_hidden_with<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let mut frame = m38c_hidden_frame(make, visit);
+        assert!(frame.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
     }
 
     #[inline(never)]
     fn m36p_hidden_tab_fixture() {
-        use crate::bigpicture::{SteamSkinFrameGuard, Tab, screens, steam_skin_switch::ActiveSkin};
-        use crate::bigpicture::steam_ui::library::{self, CollectionKey, FilterScope, LibraryAction,
-            LibraryCollectionCard, LibraryModel, LibraryTab};
-        use crate::bigpicture::screens::library_search::{LibrarySortMode, SteamOsFilter};
-        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
-        use extensions::Extension;
-
-        const OWNER: u64 = 76561197960349943;
-        const OFFSET: f32 = 437.5;
         let profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
         store::disable_for_preview().unwrap();
-        let mut app = m36p_boxed_app();
+        m38c_hidden_with(|| {
+            eprintln!("M38C Hidden: entering SteamApp::new");
+            crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), None)
+        }, |app| {
+            eprintln!("M38C Hidden: SteamApp constructed");
+            let mut commands = m38c_hidden_prepare_host(app, profile.path());
+            m38c_hidden_cases(app);
+            assert!(commands.try_recv().is_err());
+        });
+    }
+
+    #[inline(never)]
+    fn m38c_hidden_apply_epoch(state: &mut client::State, owner: u64, epoch: u64) {
+        state.apply(&client::Event::LaunchEpoch { owner, epoch });
+    }
+
+    // Keep the State reset and synthetic provider events out of frame drawing.
+    #[inline(never)]
+    fn m38c_hidden_prepare_host(
+        app: &mut crate::app::SteamApp,
+        profile: &std::path::Path,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<client::Command> {
+        use extensions::Extension;
         assert!(app.demo);
         let (tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
         app.state = client::State::default();
-        app.local.steam_root = profile.path().to_path_buf();
+        app.local.steam_root = profile.to_path_buf();
         app.registry = extensions::Registry::default();
         app.demo = false;
-        let login = client::Event::LoggedIn { steam_id: OWNER, account: "synthetic".into() };
+        let login = client::Event::LoggedIn { steam_id: M38C_HIDDEN_OWNER, account: "synthetic".into() };
         app.state.apply(&login);
-        app.state.apply(&client::Event::LaunchEpoch { owner: OWNER, epoch: 9 });
+        m38c_hidden_apply_epoch(&mut app.state, M38C_HIDDEN_OWNER, 9);
         app.state.apply(&client::Event::Link(client::Link::Online));
         let mut provider = crate::builtin::library::Library::default();
-        provider.load(&serde_json::json!({"hidden":[10],"collections_base":[OWNER,{}],"collection_owner":OWNER}).to_string());
+        provider.load(&serde_json::json!({"hidden":[10],"collections_base":[M38C_HIDDEN_OWNER,{}],"collection_owner":M38C_HIDDEN_OWNER}).to_string());
         provider.on_event(&login, &mut extensions::Ctx::new(&app.state, &app.local, &ui::Theme::default(),
             1.0, &app.client, &mut app.registry, &mut Vec::new()));
-        assert!(provider.managed_hidden(OWNER, OWNER).unwrap().contains(&10));
+        assert!(provider.managed_hidden(M38C_HIDDEN_OWNER, M38C_HIDDEN_OWNER).unwrap().contains(&10));
         // A parked list survives login, but is not evidence for this visit's read-only root.
-        assert!(provider.managed_hidden_readonly(OWNER, OWNER).is_none());
+        assert!(provider.managed_hidden_readonly(M38C_HIDDEN_OWNER, M38C_HIDDEN_OWNER).is_none());
         let loaded = client::Event::SteamCollections(Ok(vec![model::SteamCollection {
             id: "hidden".into(), name: String::new(), games: vec![10], dynamic: false,
         }]));
         provider.on_event(&loaded, &mut extensions::Ctx::new(&app.state, &app.local, &ui::Theme::default(),
             1.0, &app.client, &mut app.registry, &mut Vec::new()));
-        assert_eq!(provider.managed_hidden_readonly(OWNER, OWNER), Some(&BTreeSet::from([10])));
-        assert!(provider.managed_hidden_readonly(OWNER, OWNER + 1).is_none());
+        assert_eq!(provider.managed_hidden_readonly(M38C_HIDDEN_OWNER, M38C_HIDDEN_OWNER), Some(&BTreeSet::from([10])));
+        assert!(provider.managed_hidden_readonly(M38C_HIDDEN_OWNER, M38C_HIDDEN_OWNER + 1).is_none());
         app.registry.register(provider);
         while commands.try_recv().is_ok() {}
+        commands
+    }
+
+    #[inline(never)]
+    fn m38c_hidden_cases(app: &mut crate::app::SteamApp) {
+        use crate::bigpicture::{SteamSkinFrameGuard, steam_skin_switch::ActiveSkin};
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         ui::install_fonts_with(&ctx, false);
         let mut textures = crate::test_textures::FrameTextures::default();
         let _skin = SteamSkinFrameGuard::enter(true);
         crate::bigpicture::steam_skin_switch::publish_active_skin(&ctx, ActiveSkin::SteamGameMode);
-        let root = Page::Tab(Tab::Library);
-        let child = Page::DeviceCollections(OWNER, Some(ACCOUNT_HIDDEN_DETAIL));
-        let opener = library_hidden_root_id();
 
+        let mut finished = 0;
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || for (mode, scale) in [
                 (ViewScalePreference::Auto { restore: 1.0 }, 1.42), (ViewScalePreference::Manual(1.5), 1.5),
             ] {
                 for edge in 0..5 { // LB, RB, pointer, real B, stale login
-                    let mut bp = BigPicture::default();
-                    bp.active = true;
-                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
-                    bp.tab = Tab::Library;
-                    bp.steam_library_tab = LibraryTab::Collections;
-                    bp.page_focus_epoch = ctx.cumulative_frame_nr() + 1;
-                    bp.settings.set_accessibility_for_test(crate::bigpicture::system::accessibility::AccessibilityConfig {
-                        ui_view_scale: Some(mode), ui_text_scale_pct: if edge % 2 == 0 { 100 } else { 150 },
-                        ..Default::default()
+                    m38c_hidden_with(|| {
+                        eprintln!("M38C Hidden {lang:?} {scale} edge {edge}: entering BigPicture::default");
+                        BigPicture::default()
+                    }, |bp| {
+                        eprintln!("M38C Hidden {lang:?} {scale} edge {edge}: page constructed");
+                        m38c_hidden_case(&ctx, &mut textures, app, bp, lang, mode, scale, edge);
                     });
-                    // Supply only synthetic presentation records; no installed software,
-                    // thumbnails, account projection or network discovery is needed.
-                    let cards: Vec<_> = (0..8).map(|i| LibraryCollectionCard {
-                        key: CollectionKey::AccountStatic { owner: OWNER, id: format!("fixture-{i}") },
-                        name: format!("Collection {i}"), count: 0, eligible_total: None, read_only_steam: true,
-                        collage_apps: vec![], typed_collage: vec![], typed_missing: 0,
-                    }).collect();
-                    let model = |bp: &BigPicture| std::sync::Arc::new(LibraryModel {
-                        filter_scope: Some(FilterScope { owner: OWNER, visit: bp.page_since.to_bits(), epoch: bp.page_focus_epoch }),
-                        ready_only: false, shortcut_view: Default::default(), shortcut_revision: 1, import_scope: None,
-                        active_tab: bp.steam_library_tab, counts: Default::default(), sort_mode: LibrarySortMode::Title,
-                        explicit_search_sort: None, active_filter_count: 0, search_open: false, search_query: String::new(),
-                        deck_filter: Default::default(), steamos_filter: SteamOsFilter::All, controller_full_only: false,
-                        install_scope: LibraryInstallScope::All, selected_tag: None, gap16_facets: Default::default(),
-                        gap16_languages: vec![], available_tags: vec![], drilled_collection: None, typed_members: Default::default(),
-                        games: vec![], collections: cards.clone(), shortcuts: vec![], can_manage_local_collections: true,
-                        remote_play_notice: None, loading_library: false, offline_library_empty: false,
-                    });
-                    let view = Rect::from_min_max(pos2(0.0, 64.0), pos2(1920.0, 1028.0));
-                    let unrelated = Id::unique("m36p-unrelated-memory");
-                    bp.memory.insert(Page::Notifications.key(), unrelated);
-                    let mut paint = |bp: &mut BigPicture, events, lb, rb, covered, select_root| {
-                        let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
-                        let mut actions = Vec::new();
-                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(
-                            egui::Pos2::ZERO, view.max)), time: Some(now), events, focused: true, ..Default::default() }, |ui| {
-                            ui.set_clip_rect(view);
-                            if covered { ui.disable(); }
-                            bp.preferred = None;
-                            bp.focus.begin(ui, None, false);
-                            let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                                s: scale, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
-                                lb, rb, start: false, stick_scroll: 0.0 };
-                            if edge == 4 && rb && !covered {
-                                let next = f.app.state.launch_epoch + 1;
-                                f.app.state.apply(&client::Event::LaunchEpoch { owner: OWNER, epoch: next });
-                            }
-                            if select_root { screens::apply_library_action(bp, ui, &mut f, LibraryAction::SelectTab(LibraryTab::Collections)); }
-                            let top = view.top() - bp.scroller("page").pos;
-                            if bp.page() == child {
-                                device_page(bp, ui, &mut f, top, OWNER, Some(ACCOUNT_HIDDEN_DETAIL));
-                            } else {
-                                let m = model(bp);
-                                let (_, action) = library::draw(bp, ui, &mut f, top, &m);
-                                if let Some(action) = action { screens::apply_library_action(bp, ui, &mut f, action); }
-                            }
-                        });
-                        textures.finish(&mut out);
-                        assert!(actions.is_empty());
-                    };
-                    let button = |pos, pressed| egui::Event::PointerButton { pos, pressed,
-                        button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
-                    bp.scroller("page").pos = OFFSET;
-                    bp.scroller("page").target = OFFSET;
-                    bp.focus.current = Some(opener);
-                    paint(&mut bp, vec![], false, false, false, false);
-                    assert_eq!(bp.page(), root);
-                    assert!(bp.focus.exists(opener), "the real root must register Hidden(1)");
-                    let point = bp.focus.focused().expect("actual root opener geometry").0.center();
-                    assert!(view.contains(point));
-                    paint(&mut bp, vec![egui::Event::PointerMoved(point), button(point,true)], false, false, false, false);
-                    paint(&mut bp, vec![button(point,false)], false, false, false, false);
-                    assert_eq!(bp.page(), child, "the real root button must open the bound preview");
-                    let visit = bp.local_groups.preview_visit.unwrap();
-                    assert_eq!((visit.parent, visit.opener(), visit.parent_scroll),
-                        (PreviewParent::LibraryRoot, opener, Some(OFFSET.to_bits())));
-                    // Covered shoulder and unarmed release cannot switch the child.
-                    paint(&mut bp, vec![], true, false, true, false);
-                    paint(&mut bp, vec![button(point,false)], false, false, false, false);
-                    assert_eq!(bp.local_groups.preview_visit, Some(visit));
-                    assert_eq!(bp.page(), child);
-                    paint(&mut bp, vec![], false, false, false, false);
-                    if edge == 4 {
-                        paint(&mut bp, vec![], false, true, false, false);
-                        assert_eq!((bp.page(), bp.steam_library_tab), (root.clone(), LibraryTab::Collections));
-                        let safe = bp.local_groups.preview_return.expect("stale login returns to the safe rail");
-                        assert_eq!((safe.opener_kind, safe.parent_scroll), (None, None));
-                        assert_ne!(safe.login, visit.login);
-                        assert_ne!(bp.memory.get(&root.key()), Some(&opener));
-                        assert_eq!(bp.memory.get(&Page::Notifications.key()), Some(&unrelated));
-                        continue;
-                    }
-                    if edge == 3 {
-                        bp.back(1.0 + ctx.cumulative_frame_nr() as f64 / 20.0);
-                        assert_eq!(bp.page(), root);
-                        assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
-                        bp.scroller("page").pos = 0.0;
-                        bp.scroller("page").target = 0.0;
-                        paint(&mut bp, vec![], false, false, false, false);
-                        assert_eq!(bp.focus.current, Some(opener));
-                        assert_eq!(bp.scroller("page").pos, OFFSET);
-                        assert_eq!(bp.scroller("page").target, OFFSET);
-                        assert!(bp.local_groups.preview_return.is_none());
-                        assert!(!bp.memory.contains_key(&root.key()));
-                        continue;
-                    }
-                    let target = if edge == 1 { LibraryTab::NonSteam } else { LibraryTab::Favorites };
-                    if edge == 2 {
-                        bp.focus.current = Some(target.id());
-                        paint(&mut bp, vec![], false, false, false, false);
-                        let pill = bp.focus.focused().expect("real neighbor tab rectangle").0.center();
-                        paint(&mut bp, vec![egui::Event::PointerMoved(pill), button(pill,true)], false, false, false, false);
-                        assert_eq!(bp.page(), child, "down does not commit a tab change");
-                        paint(&mut bp, vec![button(pill,false)], false, false, false, false);
-                    } else {
-                        paint(&mut bp, vec![], edge == 0, edge == 1, false, false);
-                    }
-                    assert_eq!((bp.page(), bp.steam_library_tab), (root.clone(), target));
-                    assert!(bp.local_groups.preview_visit.is_none() && bp.local_groups.preview_return.is_none());
-                    assert_ne!(bp.memory.get(&root.key()), Some(&opener));
-                    assert_ne!(bp.focus.current, Some(opener));
-                    assert_ne!(bp.preferred, Some(opener));
-                    assert_eq!(bp.memory.get(&Page::Notifications.key()), Some(&unrelated));
-                    paint(&mut bp, vec![], false, false, false, false);
-                    assert!(!bp.focus.exists(opener), "the neighbor must not register the old opener");
-                    paint(&mut bp, vec![], false, false, false, true);
-                    assert_eq!(bp.steam_library_tab, LibraryTab::Collections);
-                    assert_eq!(bp.focus.current, Some(LibraryTab::Collections.id()));
-                    assert_eq!(bp.scroller("page").pos, 0.);
-                    assert_eq!(bp.scroller("page").target, 0.);
-                    assert!(bp.local_groups.library_preview_recovery.is_none(), "a fresh root frame is not a return frame");
+                    finished += 1;
                 }
             });
         }
-        assert!(commands.try_recv().is_err());
+        assert_eq!(finished, 20, "every language, scale, and exit must finish a real page visit");
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn m38c_hidden_case(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut crate::app::SteamApp, bp: &mut BigPicture, lang: i18n::Lang,
+        mode: crate::bigpicture::system::display_ergonomics::ViewScalePreference, scale: f32, edge: usize,
+    ) {
+        use crate::bigpicture::{Tab, screens, steam_skin_switch::ActiveSkin};
+        use crate::bigpicture::steam_ui::library::{self, CollectionKey, FilterScope, LibraryAction,
+            LibraryCollectionCard, LibraryModel, LibraryTab};
+        use crate::bigpicture::screens::library_search::{LibrarySortMode, SteamOsFilter};
+
+        const OFFSET: f32 = 437.5;
+        let root = Page::Tab(Tab::Library);
+        let child = Page::DeviceCollections(M38C_HIDDEN_OWNER, Some(ACCOUNT_HIDDEN_DETAIL));
+        let opener = library_hidden_root_id();
+        bp.active = true;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Library;
+        bp.steam_library_tab = LibraryTab::Collections;
+        bp.page_focus_epoch = ctx.cumulative_frame_nr() + 1;
+        bp.settings.set_accessibility_for_test(crate::bigpicture::system::accessibility::AccessibilityConfig {
+            ui_view_scale: Some(mode), ui_text_scale_pct: if edge % 2 == 0 { 100 } else { 150 },
+            ..Default::default()
+        });
+        // Supply only synthetic presentation records; no installed software,
+        // thumbnails, account projection or network discovery is needed.
+        let cards: Vec<_> = (0..8).map(|i| LibraryCollectionCard {
+            key: CollectionKey::AccountStatic { owner: M38C_HIDDEN_OWNER, id: format!("fixture-{i}") },
+            name: format!("Collection {i}"), count: 0, eligible_total: None, read_only_steam: true,
+            collage_apps: vec![], typed_collage: vec![], typed_missing: 0,
+        }).collect();
+        let model = |bp: &BigPicture| std::sync::Arc::new(LibraryModel {
+            filter_scope: Some(FilterScope { owner: M38C_HIDDEN_OWNER, visit: bp.page_since.to_bits(), epoch: bp.page_focus_epoch }),
+            ready_only: false, shortcut_view: Default::default(), shortcut_revision: 1, import_scope: None,
+            active_tab: bp.steam_library_tab, counts: Default::default(), sort_mode: LibrarySortMode::Title,
+            explicit_search_sort: None, active_filter_count: 0, search_open: false, search_query: String::new(),
+            deck_filter: Default::default(), steamos_filter: SteamOsFilter::All, controller_full_only: false,
+            install_scope: LibraryInstallScope::All, selected_tag: None, gap16_facets: Default::default(),
+            gap16_languages: vec![], available_tags: vec![], drilled_collection: None, typed_members: Default::default(),
+            games: vec![], collections: cards.clone(), shortcuts: vec![], can_manage_local_collections: true,
+            remote_play_notice: None, loading_library: false, offline_library_empty: false,
+        });
+        let view = Rect::from_min_max(pos2(0.0, 64.0), pos2(1920.0, 1028.0));
+        let unrelated = Id::unique("m36p-unrelated-memory");
+        bp.memory.insert(Page::Notifications.key(), unrelated);
+        let mut paint = |bp: &mut BigPicture, events, lb, rb, covered, select_root| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 20.0;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_max(
+                egui::Pos2::ZERO, view.max)), time: Some(now), events, focused: true, ..Default::default() }, |ui| {
+                ui.set_clip_rect(view);
+                if covered { ui.disable(); }
+                bp.preferred = None;
+                bp.focus.begin(ui, None, false);
+                let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                    s: scale, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                    lb, rb, start: false, stick_scroll: 0.0 };
+                if edge == 4 && rb && !covered {
+                    let next = f.app.state.launch_epoch + 1;
+                    m38c_hidden_apply_epoch(&mut f.app.state, M38C_HIDDEN_OWNER, next);
+                }
+                if select_root { screens::apply_library_action(bp, ui, &mut f, LibraryAction::SelectTab(LibraryTab::Collections)); }
+                let top = view.top() - bp.scroller("page").pos;
+                if bp.page() == child {
+                    device_page(bp, ui, &mut f, top, M38C_HIDDEN_OWNER, Some(ACCOUNT_HIDDEN_DETAIL));
+                } else {
+                    let m = model(bp);
+                    let (_, action) = library::draw(bp, ui, &mut f, top, &m);
+                    if let Some(action) = action { screens::apply_library_action(bp, ui, &mut f, action); }
+                }
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty());
+        };
+        let button = |pos, pressed| egui::Event::PointerButton { pos, pressed,
+            button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE };
+        bp.scroller("page").pos = OFFSET;
+        bp.scroller("page").target = OFFSET;
+        bp.focus.current = Some(opener);
+        paint(bp, vec![], false, false, false, false);
+        eprintln!("M38C Hidden {lang:?} {scale} edge {edge}: first root paint consumed");
+        assert_eq!(bp.page(), root);
+        assert!(bp.focus.exists(opener), "the real root must register Hidden(1)");
+        let point = bp.focus.focused().expect("actual root opener geometry").0.center();
+        assert!(view.contains(point));
+        paint(bp, vec![egui::Event::PointerMoved(point), button(point,true)], false, false, false, false);
+        paint(bp, vec![button(point,false)], false, false, false, false);
+        assert_eq!(bp.page(), child, "the real root button must open the bound preview");
+        let visit = bp.local_groups.preview_visit.unwrap();
+        assert_eq!((visit.parent, visit.opener(), visit.parent_scroll),
+            (PreviewParent::LibraryRoot, opener, Some(OFFSET.to_bits())));
+        // Covered shoulder and unarmed release cannot switch the child.
+        paint(bp, vec![], true, false, true, false);
+        paint(bp, vec![button(point,false)], false, false, false, false);
+        assert_eq!(bp.local_groups.preview_visit, Some(visit));
+        assert_eq!(bp.page(), child);
+        paint(bp, vec![], false, false, false, false);
+        if edge == 4 {
+            paint(bp, vec![], false, true, false, false);
+            assert_eq!((bp.page(), bp.steam_library_tab), (root.clone(), LibraryTab::Collections));
+            let safe = bp.local_groups.preview_return.expect("stale login returns to the safe rail");
+            assert_eq!((safe.opener_kind, safe.parent_scroll), (None, None));
+            assert_ne!(safe.login, visit.login);
+            assert_ne!(bp.memory.get(&root.key()), Some(&opener));
+            assert_eq!(bp.memory.get(&Page::Notifications.key()), Some(&unrelated));
+            return;
+        }
+        if edge == 3 {
+            bp.back(1.0 + ctx.cumulative_frame_nr() as f64 / 20.0);
+            assert_eq!(bp.page(), root);
+            assert_eq!(bp.local_groups.preview_return, Some(PreviewReturn::from_visit(visit)));
+            bp.scroller("page").pos = 0.0;
+            bp.scroller("page").target = 0.0;
+            paint(bp, vec![], false, false, false, false);
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.scroller("page").pos, OFFSET);
+            assert_eq!(bp.scroller("page").target, OFFSET);
+            assert!(bp.local_groups.preview_return.is_none());
+            assert!(!bp.memory.contains_key(&root.key()));
+            return;
+        }
+        let target = if edge == 1 { LibraryTab::NonSteam } else { LibraryTab::Favorites };
+        if edge == 2 {
+            bp.focus.current = Some(target.id());
+            paint(bp, vec![], false, false, false, false);
+            let pill = bp.focus.focused().expect("real neighbor tab rectangle").0.center();
+            paint(bp, vec![egui::Event::PointerMoved(pill), button(pill,true)], false, false, false, false);
+            assert_eq!(bp.page(), child, "down does not commit a tab change");
+            paint(bp, vec![button(pill,false)], false, false, false, false);
+        } else {
+            paint(bp, vec![], edge == 0, edge == 1, false, false);
+        }
+        assert_eq!((bp.page(), bp.steam_library_tab), (root.clone(), target));
+        assert!(bp.local_groups.preview_visit.is_none() && bp.local_groups.preview_return.is_none());
+        assert_ne!(bp.memory.get(&root.key()), Some(&opener));
+        assert_ne!(bp.focus.current, Some(opener));
+        assert_ne!(bp.preferred, Some(opener));
+        assert_eq!(bp.memory.get(&Page::Notifications.key()), Some(&unrelated));
+        paint(bp, vec![], false, false, false, false);
+        assert!(!bp.focus.exists(opener), "the neighbor must not register the old opener");
+        paint(bp, vec![], false, false, false, true);
+        assert_eq!(bp.steam_library_tab, LibraryTab::Collections);
+        assert_eq!(bp.focus.current, Some(LibraryTab::Collections.id()));
+        assert_eq!(bp.scroller("page").pos, 0.);
+        assert_eq!(bp.scroller("page").target, 0.);
+        assert!(bp.local_groups.library_preview_recovery.is_none(), "a fresh root frame is not a return frame");
     }
 
     #[test]
