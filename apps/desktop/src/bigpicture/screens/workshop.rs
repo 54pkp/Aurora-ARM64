@@ -11,7 +11,7 @@ use client::{
     workshop::{
         FavoriteFailure, FavoriteOp, FavoriteRequest, FavoriteResult, FavoriteScope,
         UserVote, VoteDirection, VoteFailure, VoteOp, VoteRequest, VoteResult, VoteScope,
-        SyncBlock, SyncCopy, SyncResult, SyncTicket, SyncTrigger, WORKSHOP_VOTE_TIMEOUT,
+        ItemTransfer, SyncBlock, SyncCopy, SyncResult, SyncTicket, SyncTrigger, TransferCopyView, WORKSHOP_VOTE_TIMEOUT,
     },
 };
 use egui::{Align2, Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
@@ -795,6 +795,8 @@ pub(crate) struct History {
     detail_launch_epoch: u64,
     confirm_unsubscribe: Option<UnsubscribeTarget>,
     manual_syncs: BTreeMap<AppId, SyncTicket>,
+    transfer_local_revision: Option<u64>,
+    transfer_retired: u64,
     manual_sync_status: ReadCache<AppId, Option<SyncFailure>, 32>,
     sync_probe: Option<SyncProbe>,
     subscription_activation: SubscriptionActivation,
@@ -2482,6 +2484,39 @@ impl History {
         true
     }
 
+    fn observe_transfer_revision(&mut self, revision: u64) {
+        if self.transfer_local_revision.replace(revision).is_some_and(|old| old != revision) {
+            // No unstamped presentation token may survive a rescan/reinstall,
+            // including a replacement at the same path on the same mount.
+            for t in self.manual_syncs.values().chain(self.items.values().filter_map(|r| r.auto_pending.as_ref())) {
+                self.transfer_retired = self.transfer_retired.max(t.attempt());
+            }
+        }
+    }
+
+    fn transfer_ticket(&self, app: AppId, item: u64) -> Option<&SyncTicket> {
+        if self.disconnected || self.blocked.contains_key(&(app, item))
+            || self.unconfirmed(app, item).is_some() || self.is_subscribed_in_view(app, item) != Some(true) {
+            return None;
+        }
+        let row = self.items.get(&item);
+        if row.is_some_and(|r| r.app != app || r.pending.is_some()) { return None; }
+        let manual = self.manual_syncs.get(&app).filter(|t| row.is_none_or(|r|
+            t.attempt() > r.retired_manual_attempt && t.attempt() > r.auto_latest && r.auto_parent.is_none()));
+        // Choose the accepted attempt first, not the first one with bytes.
+        // Never fall back to a previously superseded receipt.
+        manual.into_iter().chain(row.and_then(|r| r.auto_pending.as_ref()))
+            .max_by_key(|t| t.attempt()).filter(|t| t.attempt() > self.transfer_retired)
+    }
+
+    fn projected_transfer(&self, app: AppId, item: u64, copy: Option<&TransferCopyView>,
+        now: Instant, ctx: &egui::Context) -> Option<ItemTransfer> {
+        let copy = copy?;
+        let ticket = self.transfer_ticket(app, item)?;
+        if !ticket.expired(now) { ctx.request_repaint_after(Duration::from_millis(250)); }
+        ticket.current_transfer(self.owner, self.detail_launch_epoch, app, item, copy, now)
+    }
+
     fn auto_sync_started(&mut self, ticket: &SyncTicket) {
         let SyncTrigger::Subscription(parent) = ticket.trigger() else { return };
         if !ticket.matches_session(self.owner, self.detail_launch_epoch)
@@ -2709,11 +2744,13 @@ impl History {
         }
     }
 
-    fn catalog_row_hint(
-        &self,
-        app: AppId,
-        entry: &WorkshopEntry,
-        dependency: Option<DependencyEvidence>,
+    #[cfg(test)]
+    fn catalog_row_hint(&self, app: AppId, entry: &WorkshopEntry, dependency: Option<DependencyEvidence>) -> String {
+        self.catalog_hint(app, entry, dependency, false)
+    }
+
+    fn catalog_hint(
+        &self, app: AppId, entry: &WorkshopEntry, dependency: Option<DependencyEvidence>, live_transfer: bool,
     ) -> String {
         if let Some(notice) = self.unconfirmed(app, entry.id)
             .map(Unconfirmed::notice)
@@ -2721,12 +2758,13 @@ impl History {
         {
             return notice.to_owned();
         }
-        let size_str = format_bytes(entry.size);
+        // This number is publication metadata, not bytes in the current attempt.
+        let size_str = if live_transfer { String::new() } else { format_bytes(entry.size) };
         let mut hint = if self.is_subscribed_in_view(app, entry.id) == Some(true) {
             if size_str.is_empty() {
                 t!("Subscribed").to_owned()
             } else {
-                format!("{} · {size_str}", t!("Subscribed"))
+                format!("{} · {}", t!("Subscribed"), t!("Published item size: {size}", size = size_str))
             }
         } else {
             size_str
@@ -2803,6 +2841,36 @@ impl History {
         let (missing, unknown) = self.dependency_gaps(app, id);
         (missing.len(), unknown)
     }
+}
+
+fn item_header_with_size(id: u64, status: &str, title: &str, metadata_size: u64, live: bool) -> String {
+    let mut header = format_detail_header(id, status, title);
+    if !live && metadata_size != 0 {
+        header.push_str(&format!(" · {}", t!("Published item size: {size}", size = format_bytes(metadata_size))));
+    }
+    header
+}
+
+fn transfer_text(transfer: ItemTransfer) -> String {
+    let (phase, size) = match transfer {
+        ItemTransfer::Downloading(size) => (t!("Downloading"), size),
+        ItemTransfer::UpdatePending(size) => (t!("Update pending"), size),
+    };
+    let measured = match size {
+        None => t!("Current transfer size unknown").to_owned(),
+        Some(n) => {
+            let bytes = if n == 0 { "0 B".to_owned() } else { format_bytes(n) };
+            t!("Current transfer size: {size}", size = bytes)
+        }
+    };
+    format!("{phase} · {measured}")
+}
+
+// Common row/detail presentation. One wrapped, inert line: no response,
+// focus ID, subscription/catalogue mutation, network request or control.
+fn paint_transfer_readout(p: &egui::Painter, pos: egui::Pos2, width: f32, scale: f32,
+    color: egui::Color32, transfer: ItemTransfer) -> Rect {
+    paint::wrapped(p, pos, &transfer_text(transfer), w::font(17.0 * scale), color, width.max(1.0), 3)
 }
 
 fn caption(ui: &Ui, f: &Frame, y: &mut f32, text: &str) {
@@ -2926,12 +2994,18 @@ fn workshop_item_layout(p:&egui::Painter,width:f32,s:f32,label:&str,hint:&str,st
     WorkshopItemLayout{height,stacked,title:Some(title),hint}
 }
 fn workshop_item_row(bp:&mut BigPicture,ui:&mut Ui,f:&Frame,id:Id,rect:Rect,label:&str,hint:&str,layout:WorkshopItemLayout)->super::Hit{
-    let Some(title)=layout.title else{return ws_row(bp,ui,f,id,rect,icons::CUBE,label,hint,QaAction::Item)};
+    if layout.title.is_none(){return ws_row(bp,ui,f,id,rect,icons::CUBE,label,hint,QaAction::Item);}
     let hit=bp.focus.item(ui,id,rect,ui.clip_rect(),Place::Page);
     qa_record(bp.workshop.qa_frame.as_mut(),ui,id,QaAction::Item,&hit);
     if hit.focused{bp.focus.hide_ring();}
-    let s=f.s;let p=ui.painter();let cy=rect.center().y;
-    let (fill,ink,sub_ink,border)=if hit.focused {
+    paint_measured_item(ui.painter(), rect, f.s, hit.focused, label, hint, layout);
+    hit
+}
+fn paint_measured_item(p:&egui::Painter, rect: Rect, s:f32, focused:bool,
+    label:&str, hint:&str, layout:WorkshopItemLayout) {
+    let Some(title) = layout.title else { return };
+    let cy=rect.center().y;
+    let (fill,ink,sub_ink,border)=if focused {
         (SpPalette::FOCUS_BG,SpPalette::FOCUS_INK,SpPalette::GREYNEUTRAL_6,SpPalette::FOCUS_BG)
     }else{(SpPalette::GREYNEUTRAL_6,SpPalette::GREYNEUTRAL_12,SpPalette::GREYNEUTRAL_11,SpPalette::GREYNEUTRAL_8)};
     let r=paint::radius(2.0*s);
@@ -2952,7 +3026,6 @@ fn workshop_item_row(bp:&mut BigPicture,ui:&mut Ui,f:&Frame,id:Id,rect:Rect,labe
             paint::line_galley(p,pos2(rect.right()-16.0*s,cy),Align2::RIGHT_CENTER,hint,g,sub_ink);
         }
     }
-    hit
 }
 
 fn item_row_id(owner: SteamId, app: AppId, id: u64) -> Id {
@@ -4102,10 +4175,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
         bp.workshop.sync_probe = None;
     }
     if let Some(probe) = &mut bp.workshop.sync_probe { probe.poll(now, ui.ctx()); }
-    let availability = match &bp.workshop.sync_probe {
-        Some(probe) => probe.result.as_ref().map_or(Err(SyncBlock::ScanUnknown), |r| r.as_ref().map(|_| ()).map_err(|e| *e)),
-        None => SyncCopy::availability(&f.app.local, app),
+    bp.workshop.observe_transfer_revision(f.app.local_rev);
+    let visible_copy = match &bp.workshop.sync_probe {
+        Some(probe) => probe.result.as_ref().map_or(Err(SyncBlock::ScanUnknown), |r| r.as_ref().map(SyncCopy::view).map_err(|e| *e)),
+        None => SyncCopy::visible_copy(&f.app.local, app),
     };
+    let availability = visible_copy.as_ref().map(|_| ()).map_err(|e| *e);
+    let transfer_view = if session_ready { visible_copy.as_ref().ok() } else { None };
     let syncing = bp.workshop.manual_syncs.contains_key(&app);
     let sync_id = Id::unique(("ws-sync", owner, app, selected));
     let sync_label = if syncing { t!("Syncing") } else { t!("Sync now") };
@@ -4313,6 +4389,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             .unwrap_or_default();
         let creator = detail.filter(|d| d.detail_cached).map_or(0, |d| d.creator);
 
+        let transfer = bp.workshop.projected_transfer(app, id, transfer_view, now, ui.ctx());
         let local_install = bp.workshop.detail_local_install(app, id);
         let has_item_details = detail.is_some() || catalog.is_some() || dependency.is_some();
         if !has_item_details && local_install != DetailLocalInstall::Verified {
@@ -4324,11 +4401,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 });
             }
         } else {
-            let mut header = format_detail_header(id, status_label, &display_name);
-            let size_str = format_bytes(size_bytes);
-            if !size_str.is_empty() {
-                header.push_str(&format!(" · {size_str}"));
-            }
+            let header = item_header_with_size(id, status_label, &display_name, size_bytes, transfer.is_some());
             let color = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
             let galley = workshop_detail_header_layout(ui.painter(), rw, s, &header, color);
             let height = galley.size().y;
@@ -4349,6 +4422,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
             if let Some(parent) = bp.workshop.uncached_dependency_parent(app, id) {
                 caption(ui, f, &mut y, &t!("Required by item #{parent}. No other details are cached.", parent = parent));
             }
+        }
+        if let Some(value) = transfer {
+            let color = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+            let readout = paint_transfer_readout(ui.painter(), pos2(x, y), rw, s, color, value);
+            y = readout.bottom() + 10.0 * s;
         }
         caption(ui, f, &mut y, local_install.label());
         // A matching ACF and folder are evidence of installation only.
@@ -4829,7 +4907,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 for (index,entry) in entries.iter().enumerate() {
                     let clean_name = title(&entry.title);
                     let label = format_item_label(entry.id, &clean_name);
-                    let hint = bp.workshop.catalog_row_hint(app, entry, dependencies.get(&entry.id).copied());
+                    let transfer = bp.workshop.projected_transfer(app, entry.id, transfer_view, now, ui.ctx());
+                    let hint = bp.workshop.catalog_hint(app, entry, dependencies.get(&entry.id).copied(), transfer.is_some());
                     let row_id=catalog_row_id(owner,app,tab,entry.id);
                     let layout=workshop_item_layout(ui.painter(),rw,s,&label,&hint,f.is_steam_skin());
                     let bounds=Rect::from_min_size(pos2(x,y),vec2(rw,layout.height));
@@ -4861,7 +4940,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                             DependencyIntent::Ignore=>{}
                         }
                     }
-                    y+=bounds.height()+(10.0*s).max(6.0);
+                    y += bounds.height();
+                    if let Some(value) = transfer {
+                        let inset = (16.0 * s).min(rw.max(0.0) / 4.0);
+                        let color = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text_dim };
+                        let line = paint_transfer_readout(ui.painter(), pos2(x + inset, y), rw - 2.0*inset, s, color, value);
+                        y = line.bottom();
+                    }
+                    y += (10.0*s).max(6.0);
                 }
                 // The renderer still clamps the outgoing list, so include the
                 // pager in its full height before navigating to a detail.
@@ -9064,10 +9150,10 @@ mod tests {
             assert!(h.unconfirmed(11, 7).is_none());
             assert_eq!(h.detail_status_label(11, 7), t!("Subscribed"));
             assert_eq!(h.history_row_hint(11, 7), t!("Subscribed"));
-            assert_eq!(h.catalog_row_hint(11, &row_entry, None), format!("{} · 4 KB", t!("Subscribed")));
+            assert_eq!(h.catalog_row_hint(11, &row_entry, None), format!("{} · {}", t!("Subscribed"), t!("Published item size: {size}", size="4 KB")));
             assert_eq!(
                 h.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Ready)),
-                format!("{} · 4 KB · {}", t!("Subscribed"), DependencyEvidence::Ready.label())
+                format!("{} · {} · {}", t!("Subscribed"), t!("Published item size: {size}", size="4 KB"), DependencyEvidence::Ready.label())
             );
             assert_eq!(
                 subscription_action_display(h.is_subscribed_in_view(11, 7), None, h.unconfirmed(11, 7)),
@@ -9138,6 +9224,118 @@ mod tests {
             assert!(h.unconfirmed(11, 8).is_none());
             assert_eq!(h.detail_status_label(11, 8), t!("Subscription unknown"));
             assert_eq!(h.catalog_row_hint(11, &row_entry, None), "4 KB");
+        }
+    }
+
+    #[test]
+    fn m35s_workshop_readout_list_detail_frames_keep_membership_focus_and_reject_late_press() {
+        use client::workshop::ItemTransfer::{Downloading, UpdatePending};
+        fn collect(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => texts.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(v) => for s in v { collect(s,texts); },
+                _ => {}
+            }
+        }
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut t = 0.0;
+                for (scale,width) in [(1.42_f32,340.0_f32),(1.0,340.0),(1.5,300.0),(1.0,900.0)] {
+                    let mut h = History::default();
+                    h.bind(41);
+                    h.set_language(lang.steam_name());
+                    h.reset_catalog_for_app(11);
+                    let name = "Long subscribed item / 已订阅的创意工坊项目 ".repeat(7);
+                    let entry = WorkshopEntry { id:7, title:name.clone(), size:8192, ..Default::default() };
+                    h.fixture_item(&Event::Hub(Response::Item {
+                        language:lang.steam_name().into(), file_id:7, result: Ok(Item {
+                            entry:file(7,11), subscribed:true, ..Default::default()
+                        })
+                    }));
+                    h.sub_items = vec![WorkshopEntry {id:8,..Default::default()}, entry.clone()];
+                    h.sub_total = 2;
+                    let id = catalog_row_id(41,11,WorkshopTab::Subscribed,7);
+                    let mut activation = ListActivation::default();
+                    let sequence = [Some(Downloading(Some(4096))), Some(UpdatePending(None)),
+                        Some(UpdatePending(Some(3072))), None];
+                    let mut old_pos = pos2(40.0,35.0);
+                    for (i,state) in sequence.into_iter().enumerate() {
+                        let canvas = Rect::from_min_size(pos2(0.0,0.0),vec2(width+40.0,900.0));
+                        let mut facts = None;
+                        let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(canvas),time:Some(t),
+                            ..Default::default()}, |ui| {
+                            let hint = h.catalog_hint(11,&entry,None,state.is_some());
+                            let label = format_item_label(7,&name);
+                            let layout = workshop_item_layout(ui.painter(),width,scale,&label,&hint,true);
+                            let bounds = Rect::from_min_size(pos2(12.0,22.0),vec2(width,layout.height));
+                            paint_measured_item(ui.painter(),bounds,scale,true,&label,&hint,layout);
+                            let header = item_header_with_size(7,h.detail_status_label(11,7),&name,entry.size,state.is_some());
+                            let g = workshop_detail_header_layout(ui.painter(),width,scale,&header,egui::Color32::WHITE);
+                            let header_size = g.size();
+                            ui.painter().galley(pos2(12.0,350.0),g,egui::Color32::WHITE);
+                            let readouts = state.map(|value| {
+                                let paint = |y| paint_transfer_readout(ui.painter(),pos2(12.0,y),
+                                    width,scale,egui::Color32::WHITE,value);
+                                [paint(bounds.bottom()),paint(350.0+header_size.y)]
+                            });
+                            let scope = ListRowScope { owner:41, app:11,tab:WorkshopTab::Subscribed,
+                                page:1,epoch:3,page_epoch:4,revision:8,item:7,subscription:Some(true),bounds,clip:canvas };
+                            let active = i != 2; // new receipt paints behind an input-covering overlay
+                            activation.begin(i as u64+1, active);
+                            if i == 1 {old_pos=bounds.center();}
+                            let edges: Vec<_> = if i == 1 || i == 3 {
+                                vec![egui::Event::Touch {device_id:egui::TouchDeviceId(1),id:egui::TouchId(7),
+                                    phase:if i==1 {egui::TouchPhase::Start} else {egui::TouchPhase::End},
+                                    pos:old_pos,force:None}]
+                            } else { vec![] };
+                            let intent = if active {
+                                activation.observe(scope,true,i==3,false,i==3,&edges)
+                            } else { DependencyIntent::Ignore };
+                            facts=Some((readouts,header_size,hint,header,intent));
+                        });
+                        textures.with_frame(&mut out, |_, output| {
+                            let (readouts,size,hint,header,intent)=facts.take().expect("real row and detail frame");
+                            assert_eq!(intent,DependencyIntent::Ignore);
+                            assert!(size.x <= width+1.0 && size.y > 0.0);
+                            let mut painted=Vec::new();
+                            for entry in &output.shapes { collect(&entry.shape,&mut painted); }
+                            if let Some(value)=state {
+                                let words=transfer_text(value);
+                                assert_eq!(painted.iter().filter(|p| **p==words).count(),2,"row and detail");
+                                assert!(!hint.contains("8 KB") && !header.contains("8 KB"));
+                                let [row,detail]=readouts.unwrap();
+                                assert!(row.width()<=width+1.0 && detail.width()<=width+1.0 && row.bottom()<detail.top());
+                                if i==1 {assert!(!words.contains("4 KB") && words.contains(t!("Current transfer size unknown")));}
+                            } else {
+                                assert!(readouts.is_none());
+                                let published = t!("Published item size: {size}", size = "8 KB");
+                                assert!(hint.contains(&published) && header.contains(&published));
+                                assert!(!painted.iter().any(|p| p==&transfer_text(Downloading(Some(4096)))
+                                    || p==&transfer_text(UpdatePending(None)) || p==&transfer_text(UpdatePending(Some(3072)))));
+                            }
+                            assert_eq!(h.sub_items.iter().map(|e|e.id).collect::<Vec<_>>(),[8,7]);
+                            assert_eq!(h.sub_total,2);
+                            assert_eq!(catalog_row_id(41,11,WorkshopTab::Subscribed,7),id);
+                            assert_eq!(h.is_subscribed_in_view(11,7),Some(true));
+                            assert!(h.detail(11,7).is_some_and(|r|r.pending.is_none()&&r.download.is_none()));
+                        });
+                        t+=0.1;
+                    }
+                    h.observe_transfer_revision(7);
+                    let first=h.begin_sync_fixture(11);
+                    assert!(h.transfer_ticket(11,7).is_some_and(|t|t.same_attempt(&first)));
+                    h.scoped_sync_finished(&first,&Err(SyncBlock::Unconfirmed),Instant::now());
+                    let next=h.begin_sync_fixture(11);
+                    h.scoped_sync_finished(&first,&Ok(client::workshop::Report::default()),Instant::now());
+                    assert!(h.transfer_ticket(11,7).is_some_and(|t|t.same_attempt(&next)));
+                    h.observe_transfer_revision(8);
+                    assert!(h.transfer_ticket(11,7).is_none(),"copy refresh invalidates the earlier accepted stamp");
+                    h.bind(42);
+                    assert!(h.transfer_ticket(11,7).is_none());
+                }
+            });
         }
     }
 

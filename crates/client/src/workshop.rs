@@ -132,10 +132,49 @@ pub struct SyncCopy {
     app: AppId,
 }
 
+/// Pure comparison input for this frame. The ordinary availability check
+/// already reads this mount; do not scan/restat on every row or poll the network.
+#[derive(Clone)]
+pub struct TransferCopyView {
+    app: AppId,
+    library: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    install_dir: PathBuf,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    mount: local::odin_storage::LibraryId,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    stamp: Option<[(u64, u64, i64, i64); 2]>,
+}
+
+impl TransferCopyView {
+    fn matches(&self, copy: &SyncCopy) -> bool {
+        if self.app != copy.app || self.library != copy.library { return false; }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        return self.install_dir == copy.install_dir && self.mount == copy.mount
+            && self.stamp.is_none_or(|stamp| stamp == copy.stamp);
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        true
+    }
+}
+
 impl SyncCopy {
     /// Cheap presentation test; use the uncollapsed scan, not LocalState.games.
     /// The input/actor boundary must still witness the mount and directories.
     pub fn availability(local: &local::LocalState, app: AppId) -> Result<(), SyncBlock> {
+        Self::visible_copy(local, app).map(|_| ())
+    }
+
+    pub fn view(&self) -> TransferCopyView {
+        TransferCopyView { app: self.app, library: self.library.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            install_dir: self.install_dir.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            mount: self.mount.clone(),
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            stamp: Some(self.stamp) }
+    }
+
+    pub fn visible_copy(local: &local::LocalState, app: AppId) -> Result<TransferCopyView, SyncBlock> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
             let row = unique_sync_row(app, &local.libraries,
@@ -144,7 +183,7 @@ impl SyncCopy {
             let mount = local::odin_storage::scanned_library(&row.library)
                 .map_err(|_| SyncBlock::ScanUnknown)?;
             if !mount.can_restore() { return Err(SyncBlock::ScanUnknown); }
-            Ok(())
+            Ok(TransferCopyView { app, library: row.library.clone(), install_dir: row.install_dir.clone(), mount, stamp: None })
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         {
@@ -234,6 +273,43 @@ impl SyncTrigger {
     }
 }
 
+/// Read-only, nonterminal observation: never subscription or install evidence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ItemTransfer {
+    Downloading(Option<u64>),
+    UpdatePending(Option<u64>),
+}
+
+#[derive(Clone)]
+enum TransferSource {
+    Seen(ItemTransfer),
+    Depot(std::sync::Weak<depot::Progress>),
+}
+
+impl TransferSource {
+    fn sample(&self) -> Option<ItemTransfer> {
+        match self {
+            Self::Seen(value) => Some(*value),
+            Self::Depot(weak) => {
+                use std::sync::atomic::Ordering::Relaxed;
+                let p = weak.upgrade()?;
+                // Read the real phase under its own lock; Preparing/Checking,
+                // terminal, pause or poisoned state are not Downloading.
+                let phase = p.phase.try_lock().ok()?;
+                if *phase != depot::Phase::Downloading || p.ended.load(Relaxed)
+                    || p.cancel.load(Relaxed) || p.paused.load(Relaxed) { return None; }
+                let size = p.download_total.load(Relaxed);
+                if size == 0 && p.downloaded.load(Relaxed) == 0 { return None; } // pure disk reuse is not transfer
+                Some(ItemTransfer::Downloading((size > 0).then_some(size)))
+            }
+        }
+    }
+}
+
+// Keep the actor's separately scanned, full copy witness (including inode
+// stamps). The view can suppress a sample but never create this authority.
+type TransferSlot = std::sync::Mutex<Option<(u64, TransferSource, Option<PublicationLease>, SyncCopy)>>;
+
 #[derive(Clone)]
 pub struct SyncTicket {
     owner: SteamId,
@@ -244,6 +320,7 @@ pub struct SyncTicket {
     copy: Result<SyncCopy, SyncBlock>,
     expires: std::time::Instant,
     claim: Arc<std::sync::atomic::AtomicBool>,
+    transfer: Arc<TransferSlot>,
 }
 
 impl std::fmt::Debug for SyncTicket {
@@ -278,7 +355,7 @@ impl SyncTicket {
         }
         let attempt = NEXT.fetch_update(Relaxed, Relaxed, |n| n.checked_add(1)).ok()?;
         let expires = now.checked_add(SYNC_RECEIPT_WINDOW)?;
-        Some(Self { owner, epoch, app, attempt, trigger, copy, expires, claim: Arc::new(AtomicBool::new(false)) })
+        Some(Self { owner, epoch, app, attempt, trigger, copy, expires, claim: Arc::new(AtomicBool::new(false)), transfer: Default::default() })
     }
 
     pub fn app_id(&self) -> AppId { self.app }
@@ -294,6 +371,22 @@ impl SyncTicket {
 
     pub fn matches_session(&self, owner: SteamId, epoch: u64) -> bool {
         owner != 0 && epoch != 0 && (self.owner, self.epoch) == (owner, epoch)
+    }
+
+    pub fn current_transfer(&self, owner: SteamId, epoch: u64, app: AppId, item: u64,
+        copy: &TransferCopyView, now: std::time::Instant) -> Option<ItemTransfer>
+    {
+        if !self.matches_session(owner, epoch) || self.app != app || item == 0 || self.expired(now)
+            || !self.trigger.is_native() || !copy.matches(self.copy().ok()?)
+            || matches!(self.trigger, SyncTrigger::Subscription(parent) if parent.file_id != item) {
+            return None;
+        }
+        let slot = self.transfer.try_lock().ok()?;
+        let (observed_item, source, lease, confirmed_copy) = slot.as_ref()?;
+        if *observed_item != item || confirmed_copy != self.copy().ok()? { return None; }
+        // The slot is last-value-only and belongs to this one immutable ticket.
+        // A retired write grant cannot authorize even presentation of stale progress.
+        match lease { Some(lease) => lease.while_current(|| source.sample()).flatten(), None => source.sample() }
     }
 
     pub fn same_attempt(&self, other: &Self) -> bool {
@@ -369,11 +462,46 @@ pub(crate) struct SyncGate {
     terminal: std::sync::Mutex<Option<SyncBlock>>,
     publication: Option<PublicationLease>,
     scan: Option<Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>>,
+    readback: Option<(SyncTicket, SyncCopy)>,
 }
 
 impl SyncGate {
     pub(crate) fn new(live: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
-        Self { live, terminal: std::sync::Mutex::new(None), scan: None, publication: None }
+        Self { live, terminal: std::sync::Mutex::new(None), scan: None, publication: None, readback: None }
+    }
+
+    pub(crate) fn with_readback(mut self, ticket: SyncTicket, checked_copy: SyncCopy) -> Self {
+        if ticket.trigger.is_native() && ticket.copy().ok() == Some(&checked_copy) {
+            self.readback = Some((ticket, checked_copy));
+        }
+        self
+    }
+
+    fn observe(&self, item: u64, source: Option<TransferSource>) {
+        let Some((ticket, checked_copy)) = &self.readback else { return };
+        if let Ok(mut slot) = ticket.transfer.lock() {
+            *slot = source.filter(|_| item != 0 &&
+                !matches!(ticket.trigger, SyncTrigger::Subscription(t) if t.file_id != item))
+                .map(|src| (item, src, self.publication.clone(), checked_copy.clone()));
+        }
+    }
+
+    fn observe_update(&self, item: u64, me: SteamId, local: Option<&Installed>, reason: UpdateReason) {
+        let pending = local.is_some_and(|r| r.subscribed_by == me) &&
+            matches!(reason, UpdateReason::ManifestChanged | UpdateReason::TimestampNewer
+                | UpdateReason::TimestampDrift | UpdateReason::LegacySizeChanged);
+        self.observe(item, pending.then_some(TransferSource::Seen(ItemTransfer::UpdatePending(None))));
+    }
+
+    fn response_headers(&self, item: u64, response_size: Option<u64>) {
+        let Some((ticket, _)) = &self.readback else { return };
+        if let Ok(mut slot) = ticket.transfer.lock()
+            && let Some((seen, TransferSource::Seen(ItemTransfer::UpdatePending(size)), _, _)) = slot.as_mut()
+            && *seen == item {
+            // A validated header can refine an independently confirmed update.
+            // Never publish the catalogue's fallback expected_size as wire data.
+            *size = response_size;
+        }
     }
 
     pub(crate) fn with_scan(mut self, scan: Arc<dyn Fn() -> Result<(), SyncBlock> + Send + Sync>) -> Self {
@@ -424,6 +552,15 @@ impl SyncGate {
     }
 }
 
+impl Drop for SyncGate {
+    fn drop(&mut self) { self.observe(0, None); }
+}
+
+struct EndItemReadback<'a>(Option<&'a SyncGate>);
+impl Drop for EndItemReadback<'_> {
+    fn drop(&mut self) { if let Some(gate) = self.0 { gate.observe(0, None); } }
+}
+
 // A check followed by a write is insufficient: admission can interleave in
 // that gap. Only short synchronous publication is serialized with retirement.
 fn commit_sync<T>(gate: Option<&SyncGate>, write: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
@@ -435,6 +572,94 @@ fn commit_sync<T>(gate: Option<&SyncGate>, write: impl FnOnce() -> Result<T, Str
 
 fn ensure_sync(gate: Option<&SyncGate>) -> Result<(), String> {
     match gate { Some(gate) => gate.check(), None => Ok(()) }
+}
+
+#[cfg(test)]
+fn readout_fixture_copy(name: &str) -> SyncCopy {
+    let root = Path::new(if cfg!(windows) { "X:/" } else { "/" }).join(name);
+    SyncCopy {
+        app: 42, library: root.clone(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        install_dir: root.join("steamapps/common/synthetic"),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        mount: serde_json::from_value(serde_json::json!({
+            "root":root, "canonical":root, "boot":"offline", "mount":1, "unique_mount":2,
+            "mount_point":"/", "device":3, "root_inode":4, "apps_inode":5, "apps_device":3
+        })).unwrap(),
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        stamp: [(1,2,3,4); 2],
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m35s_workshop_current_attempt_reads_real_progress_and_headers_never_catalogue_bytes() {
+    use ItemTransfer::{Downloading, UpdatePending};
+    use std::{sync::atomic::Ordering::Relaxed, time::Instant};
+    let now = Instant::now();
+    let copy = readout_fixture_copy("A");
+    let view = copy.view();
+    let ticket = SyncTicket::manual(77, 6, 42, Ok(copy.clone()), now).unwrap();
+    let gate = SyncGate::new(Arc::new(|| Ok(()))).with_readback(ticket.clone(), copy.clone());
+    let read = || ticket.current_transfer(77, 6, 42, 7, &view, now);
+    let old = Installed { size: 99_999, updated: 10, manifest: 11, subscribed_by: 77 };
+    let progress = workshop_progress(2, 0);
+    gate.observe(7, Some(TransferSource::Depot(Arc::downgrade(&progress))));
+    progress.download_total.store(4096, Relaxed);
+    assert_eq!(read(), None, "Preparing/Checking is not Update pending");
+    progress.set_phase(depot::Phase::Downloading);
+    assert_eq!(read(), Some(Downloading(Some(4096))));
+    assert_eq!(ticket.current_transfer(77,6,42,8,&view,now), None);
+    assert_eq!(ticket.current_transfer(77,6,43,7,&view,now), None);
+    assert_eq!(ticket.current_transfer(79,6,42,7,&view,now), None);
+    assert_eq!(ticket.current_transfer(77,7,42,7,&view,now), None);
+    assert_eq!(ticket.current_transfer(77,6,42,7,&readout_fixture_copy("B").view(),now), None);
+    assert_eq!(ticket.current_transfer(77,6,42,7,&view,now + SYNC_RECEIPT_WINDOW), None);
+    progress.paused.store(true, Relaxed);
+    assert_eq!(read(), None);
+    progress.paused.store(false, Relaxed);
+    progress.set_phase(depot::Phase::Done);
+    assert_eq!(read(), None, "terminal phase is not a completed-item receipt");
+    for (record,reason) in [(None, UpdateReason::ManifestChanged),
+        (Some(&old), UpdateReason::MissingOrEmptyLocalDir), (Some(&old), UpdateReason::CorruptLocalPath)] {
+        gate.observe_update(7,77,record,reason);
+        assert_eq!(read(),None);
+    }
+    gate.observe_update(7,41,Some(&old),UpdateReason::ManifestChanged);
+    assert_eq!(read(),None,"other owner");
+    let fresh = SyncTicket::manual(77,6,42,Ok(copy),now).unwrap();
+    assert!(!fresh.same_attempt(&ticket));
+    let wrong_gate = SyncGate::new(Arc::new(||Ok(()))).with_readback(fresh.clone(), readout_fixture_copy("B"));
+    wrong_gate.observe_update(7,77,Some(&old),UpdateReason::ManifestChanged);
+    assert_eq!(fresh.current_transfer(77,6,42,7,&view,now),None,"a mismatched worker witness cannot publish");
+    assert_eq!(fresh.current_transfer(77,6,42,7,&view,now),None,"a new attempt cannot inherit this slot");
+    for response_len in [None, Some(4)] {
+        progress.set_phase(depot::Phase::Downloading);
+        gate.observe(7,Some(TransferSource::Depot(Arc::downgrade(&progress))));
+        assert_eq!(read(),Some(Downloading(Some(4096))));
+        gate.observe_update(7,77,Some(&old),UpdateReason::ManifestChanged);
+        assert_eq!(read(),Some(UpdatePending(None)),"phase change revokes the prior counter");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let expected_metadata = Some(4);
+        let body = fetch_legacy_observed(LegacyDiagContext { app_id:42, publishedfileid:7 },
+            expected_metadata, true, Some(&gate), |_| {
+                let (seen,t,v) = (seen.clone(),ticket.clone(),view.clone());
+                let mut chunk = Some(vec![1,2,3,4]);
+                std::future::ready(Ok(LegacyResponse { status:200, content_length:response_len,
+                    content_range:None, etag:None, body:LegacyBody::Observe(Box::new(move || {
+                        seen.lock().unwrap().push(t.current_transfer(77,6,42,7,&v,now));
+                        Ok(chunk.take())
+                    })) }))
+            }).await.unwrap();
+        assert_eq!(body,[1,2,3,4]);
+        assert_eq!(*seen.lock().unwrap(),[Some(UpdatePending(response_len)),Some(Downloading(response_len))]);
+        assert_eq!(read(),None,"response ended");
+    }
+    gate.observe_update(7,77,Some(&old),UpdateReason::ManifestChanged);
+    let result = fetch_legacy_observed(LegacyDiagContext { app_id:42,publishedfileid:7 }, None,
+        false,Some(&gate), |_| std::future::ready(Err(LegacyFetchError::Fatal("fixture".into())))).await;
+    assert!(result.is_err());
+    assert_eq!(read(),None,"read failure never leaves pending or download progress behind");
 }
 
 #[cfg(test)]
@@ -1827,7 +2052,12 @@ where
             "workshop item requires update or install"
         );
         ensure_sync(gate)?;
+        // Only an identified earlier record and positive update reason are a
+        // pending update; no local files / a failed probe are not that evidence.
+        let _end_item = EndItemReadback(gate);
+        if let Some(gate) = gate { gate.observe_update(id, me, local_rec, reason); }
         let result = install_item(d.clone(), dir).await;
+        if let Some(gate) = gate { gate.observe(0, None); }
         ensure_sync(gate)?;
         match result {
             Ok(size) => {
@@ -2080,6 +2310,9 @@ async fn install_depot_manifest_guarded(
             old: old_manifest.clone(),
         };
         let progress = workshop_progress(concurrency, limit_kbps);
+        if let Some(gate) = gate {
+            gate.observe(publishedfileid, Some(TransferSource::Depot(Arc::downgrade(&progress))));
+        }
         let installed = match gate.and_then(|g| g.publication.clone()) {
             Some(lease) => depot::install::install_with_lease(cdn.clone(), dir, vec![job], progress, lease).await,
             None => depot::install(cdn.clone(), dir, vec![job], progress).await,
@@ -2461,6 +2694,8 @@ enum LegacyBody {
     Http { response: reqwest::Response, pool: &'static LegacyHttpPool, generation: u64 },
     #[cfg(test)]
     Chunks(std::collections::VecDeque<Result<Vec<u8>, String>>),
+    #[cfg(test)]
+    Observe(Box<dyn FnMut() -> Result<Option<Vec<u8>>, String> + Send + Sync>),
 }
 
 impl LegacyBody {
@@ -2479,6 +2714,8 @@ impl LegacyBody {
                     }
                     err.to_string()
                 }),
+            #[cfg(test)]
+            Self::Observe(read) => read(),
             #[cfg(test)]
             Self::Chunks(queue) => match queue.pop_front() {
                 Some(Ok(chunk)) => Ok(Some(chunk)),
@@ -2547,7 +2784,7 @@ fn parse_content_range(header: &str) -> Option<(u64, u64, u64)> {
     Some((start, end, total))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 async fn fetch_legacy_with_resume<F, Fut>(
     expected_size: Option<u64>,
     has_sha: bool,
@@ -2560,10 +2797,25 @@ where
     fetch_legacy_with_resume_ctx(LegacyDiagContext::default(), expected_size, has_sha, fetch).await
 }
 
+#[cfg(test)]
 async fn fetch_legacy_with_resume_ctx<F, Fut>(
     ctx: LegacyDiagContext,
     expected_size: Option<u64>,
     has_sha: bool,
+    fetch: F,
+) -> Result<Vec<u8>, String>
+where
+    F: FnMut(LegacyRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<LegacyResponse, LegacyFetchError>>,
+{
+    fetch_legacy_observed(ctx, expected_size, has_sha, None, fetch).await
+}
+
+async fn fetch_legacy_observed<F, Fut>(
+    ctx: LegacyDiagContext,
+    expected_size: Option<u64>,
+    has_sha: bool,
+    gate: Option<&SyncGate>,
     mut fetch: F,
 ) -> Result<Vec<u8>, String>
 where
@@ -2587,6 +2839,17 @@ where
     let mut last_err = String::from("Workshop item download failed");
 
     for attempt in 0..MAX_LEGACY_ATTEMPTS {
+        // An error/retry discards both the last phase and its byte source.
+        let _end_response = EndItemReadback(gate);
+        let mut first_body = true;
+        let mut body_observed = |size| {
+            if first_body {
+                if let Some(gate) = gate {
+                    gate.observe(ctx.publishedfileid, Some(TransferSource::Seen(ItemTransfer::Downloading(size))));
+                }
+                first_body = false;
+            }
+        };
         if attempt > 0 {
             // Give a transient proxy cut a bounded recovery window without
             // increasing the request budget or retrying a permanent error.
@@ -2682,6 +2945,8 @@ where
                 if bytes.capacity() < init_cap {
                     bytes.reserve(init_cap - bytes.capacity());
                 }
+                let response_size = resp.content_length;
+                if let Some(gate) = gate { gate.response_headers(ctx.publishedfileid, response_size); }
                 known_total = resp.content_length.or(expected_size);
                 validator_etag = strong_etag(resp.etag.as_deref());
 
@@ -2700,6 +2965,7 @@ where
                                 );
                                 return Err("Workshop item exceeded declared length".into());
                             }
+                            if !chunk.is_empty() { body_observed(response_size); }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -2804,6 +3070,8 @@ where
                     last_err = "Workshop partial response range mismatch".into();
                     continue;
                 };
+                let response_size = Some(total);
+                if let Some(gate) = gate { gate.response_headers(ctx.publishedfileid, response_size); }
                 known_total = Some(total);
 
                 let mut stream_err = None;
@@ -2816,6 +3084,7 @@ where
                                 overflowed = true;
                                 break;
                             }
+                            if !chunk.is_empty() { body_observed(response_size); }
                         }
                         Ok(None) => break,
                         Err(e) => {
@@ -2971,7 +3240,7 @@ async fn legacy_item_with_context(
     let has_sha = parse_expected_sha1(file_sha)?.is_some();
     let name = safe_legacy_filename(filename);
 
-    let bytes = fetch_legacy_with_resume_ctx(ctx, expected_size, has_sha, |req| {
+    let bytes = fetch_legacy_observed(ctx, expected_size, has_sha, gate, |req| {
         let url = parsed_url.clone();
         async move {
             let host = url.host_str().unwrap_or("steamusercontent.com");

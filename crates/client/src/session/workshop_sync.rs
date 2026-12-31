@@ -83,6 +83,7 @@ impl Worker {
         if current != original { return Err(SyncBlock::Stale); }
         let source = self.source.clone();
         let app = ticket.app_id();
+        let display_ticket = ticket.clone();
         let ticket = ticket.clone();
         let root = self.steam_root.clone().ok_or(SyncBlock::ScanUnknown)?;
         let same_copy = original.clone();
@@ -94,7 +95,7 @@ impl Worker {
         })).with_scan(Arc::new(move || {
             if SyncCopy::scan(&root, app)? != same_copy { return Err(SyncBlock::Stale); }
             Ok(())
-        })).with_item(self.item_attempt.as_ref());
+        })).with_item(self.item_attempt.as_ref()).with_readback(display_ticket, current);
         workshop::sync_guarded(&self.connection, self.owner, app, original.library(),
             self.cell, item.into_iter().collect(), self.options.clone(), &gate).await
     }
