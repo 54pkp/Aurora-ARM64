@@ -6492,8 +6492,19 @@ mod tests {
                 live_theme_css: Some(read_live_theme_css),
                 ..Default::default()
             };
+            let (tick_tx, tick_rx) = mpsc::channel(1);
+            let live_tick = || {
+                let tick_tx = tick_tx.clone();
+                async move {
+                    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+                    tick_tx.send(done_tx).await.expect("queue one live-state tick");
+                    tokio::time::timeout(Duration::from_secs(2), done_rx)
+                        .await.expect("live-state tick completed")
+                        .expect("serve acknowledged the actual tick");
+                }
+            };
             let task = tokio::spawn(async move {
-                runtime::serve_fixture_for_test(
+                runtime::serve_fixture_with_live_ticks_for_test(
                     &plugin_task,
                     info,
                     &client,
@@ -6501,6 +6512,7 @@ mod tests {
                     &write_tx,
                     &mut recv_rx,
                     hooks,
+                    Some(tick_rx),
                 )
                 .await
             });
@@ -6517,6 +6529,8 @@ mod tests {
             assert!(mount_css.contains("--aurora-ui-scale-pct: 125%;"));
             assert!(mount_css.contains("--decky-contrast: more;"));
             assert!(mount_css.contains("transition-duration: 0ms !important;"));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: pre-mount tick must not emit");
 
             recv_tx
                 .send(renderer::Event::Message(json!({"type": "mounted", "alwaysRender": true})))
@@ -6540,6 +6554,8 @@ mod tests {
             );
             assert!(panel.host.as_mut().unwrap().update(&ctx).is_none());
             assert!(panel.host.as_ref().unwrap().always_render());
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: unchanged active tick");
 
             let mut focus = Focus::default();
             focus.current = Some(qa_id("decky-back"));
@@ -6589,12 +6605,47 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
                 json!({"action": "visible", "data": false})
             );
+            // A real hidden tick must not emit or consume the intermediate
+            // revision. Repeated revision changes collapse to the last CSS.
+            let interim_prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, true, false, 100);
+            panel.publish_live_visual_state(&ctx, interim_prefs, false);
+            assert!(read_live_theme_css(&ctx).contains("--aurora-ui-scale-pct: 100%;"));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: intermediate hidden tick");
+
+            // Exercise a late queued SyncLiveTheme that arrives after hide.
+            // The matching repeated hide packet is a FIFO witness that the
+            // runtime already handled the preceding explicit sync.
+            let actions = panel.host.as_ref().unwrap().actions.as_ref().unwrap().clone();
+            actions.send(Action::SyncLiveTheme).await.unwrap();
+            actions.send(Action::Page(json!({"action": "visible", "data": false}))).await.unwrap();
+            drop(actions);
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false})
+            );
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: late hidden explicit sync");
             let resume_prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, false, true, 150);
             panel.publish_live_visual_state(&ctx, resume_prefs, false);
             let resume_css = read_live_theme_css(&ctx);
             assert!(resume_css.contains("--aurora-ui-scale-pct: 150%;"));
             assert!(resume_css.contains("--decky-contrast: more;"));
             assert!(!resume_css.contains("transition-duration: 0ms !important;"));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: latest hidden tick");
+
+            // Security state is not cosmetic: lock and unlock still travel
+            // on hidden ticks, without leaking/consuming the deferred CSS.
+            panel.publish_live_visual_state(&ctx, resume_prefs, true);
+            live_tick().await;
+            assert_eq!(write_rx.try_recv().unwrap(),
+                json!({"action": "update", "data": {"lockScreenActive": true}}));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: unchanged hidden lock");
+            panel.publish_live_visual_state(&ctx, resume_prefs, false);
+            live_tick().await;
+            assert_eq!(write_rx.try_recv().unwrap(),
+                json!({"action": "update", "data": {"lockScreenActive": false}}));
             for _ in 0..3 {
                 tokio::task::yield_now().await;
             }
@@ -6613,6 +6664,7 @@ mod tests {
             assert_eq!(pre_show, json!({"action": "update", "data": {"themeCss": resume_css}}));
             assert_eq!(show, json!({"action": "visible", "data": true}));
             assert!(!panel.host.as_ref().unwrap().paused);
+            live_tick().await;
             assert!(write_rx.try_recv().is_err());
             assert!(panel.host.as_mut().unwrap().input(Press::A));
             assert!(write_rx.try_recv().is_err());
@@ -6677,11 +6729,31 @@ mod tests {
             assert!(write_rx.try_recv().is_err());
             draw(&mut panel, &mut focus, &mut textures, 1.0);
 
+            // Repeated same-CSS hide/show emits just its visibility packets.
+            panel.host.as_mut().unwrap().pause();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false}));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err());
+            panel.host.as_mut().unwrap().resume();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": true}));
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err());
+
+            // Closing a hidden view must not flush a deferred theme.
+            panel.host.as_mut().unwrap().pause();
+            assert_eq!(tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false}));
+            panel.publish_live_visual_state(&ctx, resume_prefs, false);
+            live_tick().await;
+            assert!(write_rx.try_recv().is_err());
             panel.host = None;
             assert_eq!(
                 tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap(),
                 Ok(())
             );
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: hidden close must not flush CSS");
         }
     }
 
