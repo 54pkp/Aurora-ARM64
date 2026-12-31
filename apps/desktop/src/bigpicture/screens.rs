@@ -20919,7 +20919,8 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             ));
             // Resolve the exact returning product before a generic ordinal
             // fallback or its input fence can mask deliberate navigation.
-            store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
+            let returned = store_shelf::recover_home(bp,ui,f,shelf_scope.as_ref(),Some((featured,sections,&shown)),false);
+            let domain = store_shelf::home_rail_domain(bp, ui, f, shelf_scope.as_ref());
             if changed && bp.focus.current.is_some_and(|id| previous.contains(&id)) {
                 bp.focus.take_press();
                 bp.focus.retire_drawer_pointer_for_repaint();
@@ -20953,10 +20954,9 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             let mut order = 0;
             if !featured.is_empty() {
                 heading(ui, f, &mut y, t!("Featured"));
-                let tiles = shelf(bp, ui, f, &mut y, "featured", featured.len(), vec2(560.0 * s, 320.0 * s), |i| store_shelf::home_featured_id(featured[i].app_id));
-                for (i, r, hit) in tiles {
-                    store_tile(bp, ui, f, r, &hit, order + i, featured[i], shown.get(&featured[i].app_id).copied().flatten(), true);
-                }
+                draw_store_home_rail(bp, ui, f, &mut y, "featured", domain, returned, &featured,
+                    store_shelf::home_featured_id, true, order);
+                if bp.page() != Page::Tab(Tab::Store) { return y - top; }
                 order += 2;
                 y += 90.0 * s;
             }
@@ -20973,10 +20973,9 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 }
                 if items.is_empty() {continue;}
                 let key = format!("sec-{}", sec.id);
-                let tiles = shelf(bp, ui, f, &mut y, &key, items.len(), vec2(420.0 * s, 196.0 * s), |i| store_shelf::home_section_id(&sec.id, items[i].app_id));
-                for (i, r, hit) in tiles {
-                    store_tile(bp, ui, f, r, &hit, order + i, items[i], shown.get(&items[i].app_id).copied().flatten(), false);
-                }
+                draw_store_home_rail(bp, ui, f, &mut y, &key, domain, returned, &items,
+                    |app| store_shelf::home_section_id(&sec.id, app), false, order);
+                if bp.page() != Page::Tab(Tab::Store) { return y - top; }
                 order += 1;
                 y += 90.0 * s;
             }
@@ -20994,6 +20993,35 @@ fn store_tab(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         }
     }
     y - top + 20.0 * s
+}
+
+
+#[allow(clippy::too_many_arguments)]
+fn draw_store_home_rail(
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, y: &mut f32, key: &str,
+    domain: Option<Id>, returned: Option<Id>, items: &[&store::Item],
+    id: impl Fn(AppId) -> Id, large: bool, order: usize,
+) {
+    let tile = (if large { vec2(560.0, 320.0) } else { vec2(420.0, 196.0) }) * f.s;
+    let cards: Vec<_> = items.iter().map(|item| {
+        let price = &item.price;
+        store_shelf::HomeRailCard {
+            focus: id(item.app_id),
+            offer: Id::unique((price.initial, price.final_, price.discount, &price.currency)),
+        }
+    }).collect();
+    if let Some(tiles) = store_shelf::home_rail(
+        bp, ui, f.view, f.pad, f.s, y, key, tile, domain, &cards, returned, order,
+    ) {
+        for (i, r, hit, paint_order) in tiles {
+            // Only admitted IDs were used to form this committed rail.
+            store_tile(bp, ui, f, r, &hit, paint_order, items[i], Some(true), large);
+        }
+    } else {
+        for (i, r, hit) in shelf(bp, ui, f, y, key, cards.len(), tile, |i| cards[i].focus) {
+            store_tile(bp, ui, f, r, &hit, order + i, items[i], Some(true), large);
+        }
+    }
 }
 
 fn store_filtered_focus(current: Option<Id>, previous: &[Id], visible: &[Id], search: Id) -> Option<Id> {

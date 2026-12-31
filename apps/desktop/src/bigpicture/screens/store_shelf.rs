@@ -248,12 +248,12 @@ pub(super) fn remember_home(bp:&BigPicture,ui:&Ui,product:AppId,origin:Option<(I
 
 pub(super) fn recover_home(bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Option<&NativeShelfScope>,
     projection:Option<(&[store::Item],&[store::Section],&std::collections::HashMap<AppId,Option<bool>>)>,
-    complete:bool) {
+    complete:bool) -> Option<Id> {
     let key=home_return_key();
-    let Some(ticket)=ui.ctx().data(|d|d.get_temp::<HomeReturn>(key)) else{return;};
+    let ticket=ui.ctx().data(|d|d.get_temp::<HomeReturn>(key))?;
     // Do not consume the ticket on a discarded layout pass. A transient
     // paint-only return may arm the original opener, but cannot reveal it.
-    if ui.ctx().current_pass_index()!=0||ui.ctx().will_discard(){return;}
+    if ui.ctx().current_pass_index()!=0||ui.ctx().will_discard(){return None;}
     let domain=scope.filter(|_|home_owner_current(bp,f)&&crate::bigpicture::handoff::focused(ui.ctx())).map(home_domain);
     let (found,complete)=if ui.is_enabled()&&ui.is_visible(){
         projection.map_or((None,complete),|(featured,sections,shown)|home_projection(ticket,featured,sections,shown))
@@ -270,6 +270,186 @@ pub(super) fn recover_home(bp:&mut BigPicture,ui:&Ui,f:&Frame,scope:Option<&Nati
         }
     });
     if let Some(focus)=focus{super::store_editions::reveal_browse_focus(bp,ui,focus);}
+    focus
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct HomeRailCard {
+    pub focus: Id,
+    pub offer: Id,
+}
+
+#[derive(Clone)]
+struct HomeRailMemo {
+    domain: Option<Id>,
+    visit: u64,
+    frame: u64,
+    cards: Vec<HomeRailCard>,
+    // The last painted X and entry-animation order belong to the same card.
+    anchor: Option<(HomeRailCard, f32, usize)>,
+    manual_in_flight: bool,
+    retired_contact: bool,
+}
+
+pub(super) fn home_rail_domain(
+    bp: &BigPicture, ui: &Ui, f: &Frame, scope: Option<&NativeShelfScope>,
+) -> Option<Id> {
+    scope.filter(|_| home_current(bp, ui, f)).map(home_domain)
+}
+
+/// Only committed Store Home cards use this path. Library shelves and
+/// ordinary navigation keep their existing scroll/activation contract.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn home_rail(
+    bp: &mut BigPicture, ui: &mut Ui, view: Rect, pad: f32, scale: f32, y: &mut f32,
+    rail: &str, tile: Vec2, domain: Option<Id>, cards: &[HomeRailCard], returned: Option<Id>,
+    order: usize,
+) -> Option<Vec<(usize, Rect, Hit, usize)>> {
+    let ctx = ui.ctx();
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        return None;
+    }
+    let key = Id::unique(("bp-store-home-rail", ctx.viewport_id(), rail));
+    let previous = ctx.data(|d| d.get_temp::<HomeRailMemo>(key));
+    let frame = ctx.cumulative_frame_nr();
+    let visit = bp.page_focus_epoch;
+    let (sweep, down, pressed, released, hover_move) = ui.input(|i| {
+        (i.smooth_scroll_delta, i.pointer.primary_down(), i.pointer.primary_pressed(),
+         i.pointer.primary_released(), i.pointer.delta() != Vec2::ZERO)
+    });
+    let Some(domain) = domain else {
+        // Discard the verified witness, but drain an already-retired contact
+        // through release even if this frame uses the ordinary fallback.
+        if let Some(old) = previous {
+            let scope_retired = old.domain.is_some();
+            let (blocked, retired_contact) = super::store_editions::pointer_fence(
+                old.retired_contact, scope_retired, down, pressed, released,
+            );
+            if scope_retired {
+                *bp.scroller(rail) = Default::default();
+                if old.cards.iter().any(|card| Some(card.focus) == bp.focus.current) {
+                    let _ = bp.focus.take_press();
+                }
+            }
+            if blocked {
+                bp.focus.retire_drawer_pointer_for_repaint();
+            }
+            ui.ctx().data_mut(|d| {
+                if retired_contact {
+                    d.insert_temp(key, HomeRailMemo {
+                        domain: None, visit, frame, cards: Vec::new(), anchor: None,
+                        manual_in_flight: false, retired_contact,
+                    });
+                } else {
+                    d.remove::<HomeRailMemo>(key);
+                }
+            });
+        }
+        return None;
+    };
+    let uninterrupted = previous.as_ref().filter(|old| {
+        old.visit == visit && old.domain == Some(domain) && old.frame.wrapping_add(1) == frame
+    });
+    let retired = previous.is_some() && uninterrupted.is_none();
+    let reset_scroll = previous.as_ref().is_some_and(|old|
+        old.domain != Some(domain) || (old.visit == visit && retired));
+    let changed = retired || uninterrupted.is_some_and(|old| old.cards.as_slice() != cards);
+    let left = view.left() + pad;
+    let width = (view.width() - 2.0 * pad).max(0.0);
+    let gap = 26.0 * scale;
+    let pitch = tile.x + gap;
+    let content = (cards.len() as f32 * pitch - gap).max(0.0);
+    let row = Rect::from_min_max(pos2(view.left(), *y), pos2(view.right(), *y + tile.y));
+    let clip = ui.clip_rect().intersect(view);
+    let wheel = if ui.rect_contains_pointer(row) { sweep.x } else { 0.0 };
+    let directional = bp.focus.last_dir.is_some();
+    // A stale A or touch spanning the change is fenced below; neither is
+    // permission to move the rail. Actual navigation and scrolling are.
+    let deliberate = directional || sweep != Vec2::ZERO
+        || (hover_move && !down && !pressed && !released);
+    let focused = bp.focus.current;
+    let card_index = cards.iter().position(|card| Some(card.focus) == focused);
+    let witness = uninterrupted.and_then(|old| old.anchor)
+        .filter(|(card, _, _)| !deliberate
+            && !uninterrupted.is_some_and(|old| old.manual_in_flight)
+            && Some(card.focus) == focused)
+        .and_then(|(card, inset, old_order)| cards.iter().position(|next| *next == card)
+            .map(|i| (i, inset, old_order)));
+    let retained = witness.filter(|_| changed).map(|(i, inset, _)| (i, inset));
+    let exact_return = card_index.filter(|i| returned == Some(cards[*i].focus));
+    let (block_pointer, retired_contact) = super::store_editions::pointer_fence(
+        previous.as_ref().is_some_and(|old| old.retired_contact), changed, down, pressed, released,
+    );
+    if block_pointer {
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    if changed && (card_index.is_some() || previous.as_ref().is_some_and(|old|
+        old.cards.iter().any(|card| Some(card.focus) == focused)))
+    {
+        let _ = bp.focus.take_press();
+    }
+
+    let mut placed = false;
+    let pos = {
+        let sc = bp.scroller(rail);
+        if reset_scroll {
+            *sc = Default::default();
+        }
+        // Clamp before drawing or registering anything. The first frame of a
+        // shrink cannot use the former far-end offset.
+        sc.clamp(content, width);
+        if let Some((i, inset)) = retained.or(exact_return.map(|i| (i, pad)))
+            && clip.intersect(row).is_positive()
+        {
+            let aperture = clip.intersect(row);
+            let safe_left = aperture.left();
+            let safe_right = (aperture.right() - tile.x).max(safe_left);
+            let x = (safe_left + inset).clamp(safe_left, safe_right);
+            sc.target = left + i as f32 * pitch - x;
+            sc.pos = sc.target;
+            sc.clamp(content, width);
+            placed = true;
+        }
+        sc.pos
+    };
+
+    let mut tiles = Vec::new();
+    let mut anchor = None;
+    for (i, &card) in cards.iter().enumerate() {
+        let at = i as f32 * pitch;
+        let rect = Rect::from_min_size(pos2(left + at - pos, *y), tile);
+        let hit = bp.focus.item(ui, card.focus, rect, clip, Place::Page);
+        // Inserting cards must not restart the visible card's staggered
+        // entry animation at its new ordinal and hide the rebased artwork.
+        let paint_order = witness.filter(|(slot, _, _)| *slot == i)
+            .map_or(order + i, |(_, _, old_order)| old_order);
+        if hit.focused {
+            if rect.intersect(clip).is_positive() {
+                anchor = Some((card, rect.left() - clip.left(), paint_order));
+            }
+            if bp.focus.moved && !placed {
+                bp.scroller(rail).reveal(at, at + tile.x, width, tile.x * 0.6 + gap);
+            }
+        }
+        if rect.right() > clip.left() - tile.x && rect.left() < clip.right() + tile.x {
+            tiles.push((i, rect, hit, paint_order));
+        }
+    }
+    let sc = bp.scroller(rail);
+    sc.target -= wheel;
+    sc.clamp(content, width);
+    let manual = wheel != 0.0
+        || (!directional && uninterrupted.is_some_and(|old| old.manual_in_flight));
+    let moving = sc.step(ui);
+    // The last painted position is not a retention witness if this frame
+    // intentionally scrolled (including an instant/reduced-motion snap).
+    let anchor = if manual { None } else { anchor };
+    ui.ctx().data_mut(|d| d.insert_temp(key, HomeRailMemo {
+        domain: Some(domain), visit, frame, cards: cards.to_vec(), anchor,
+        manual_in_flight: manual && moving, retired_contact,
+    }));
+    *y += tile.y;
+    Some(tiles)
 }
 
 fn recover_return(bp:&mut BigPicture,ui:&Ui,snap:&NativeShelfPage,kind:NativeShelf,visit:u64,domain:Id) {
@@ -931,6 +1111,236 @@ mod tests {
                 different_epoch,Some(neighbor),deliberate,Some(next),true,fallback),(None,None));
         }
         assert_eq!(resolve_return(wait,kind,7,domain,1,Some(1000),epoch,Some(neighbor),false,None,true,fallback),(None,None));
+    }
+
+
+    #[test]
+    fn w53_native_store_rail_rebases_surviving_return_card_after_readback() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        const CHILD: &str = "AURORA_W53_NATIVE_STORE_RAIL_CHILD";
+        const DONE: &str = "W53_NATIVE_STORE_RAIL_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_native_store_rail_rebases_surviving_return_card_after_readback");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1")
+                .env("AURORA_ISOLATED_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        const E: AppId = 205;
+        const DENIED_RATING: AppId = 207;
+        const DENIED_TAG: AppId = 208;
+        const E_ART: &str = "https://store-home-fixture.invalid/card-e.jpg";
+        const NEW_ART: &str = "https://store-home-fixture.invalid/current-e.jpg";
+        struct Art([egui::TextureHandle; 2]);
+        impl TextureLoader for Art {
+            fn id(&self) -> &str { "w53-local-store-home-rail-fixture" }
+            fn load(&self, _: &egui::Context, uri: &str, _: egui::TextureOptions, _: SizeHint)
+                -> TextureLoadResult
+            {
+                let texture = match w::parse_sized(uri).map_or(uri, |(uri, ..)| uri) {
+                    E_ART => &self.0[0],
+                    NEW_ART => &self.0[1],
+                    _ => return Err(LoadError::NotSupported),
+                };
+                Ok(TexturePoll::Ready { texture: SizedTexture::new(texture.id(), vec2(16.0, 8.0)) })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 2 * 16 * 8 * 4 }
+        }
+
+        for (scale, width, lang, name) in [(1.0, 640.0, i18n::Lang::English, "Return card"),
+            (1.42, 515.0, i18n::Lang::French, "Produit retrouvé"),
+            (1.5, 455.0, i18n::Lang::SimplifiedChinese, "返回商品")]
+        {
+            i18n::set_language(lang);
+            let ctx = egui::Context::default();
+            let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+            assert!(app.demo && app.local.games.is_empty());
+            app.registry = extensions::Registry::default();
+            app.registry.register(Store::new(rt.handle().clone(), ctx.clone()));
+            // Real transport stays disabled. Only this demo client's view
+            // receives an in-memory, verified-looking synthetic session.
+            app.demo = false;
+            app.prefs.bigpicture_instant_menus = true;
+            app.state = client::State::default();
+            app.state.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic rail".into() });
+            app.state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+            app.state.apply(&client::Event::Link(client::Link::Online));
+            app.state.country = "US".into();
+            app.state.apply(&client::Event::Wallet { balance: 0, currency: 1, pending: 0 });
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            crate::bigpicture::steam_skin_switch::publish_active_skin(
+                &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode,
+            );
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let art = std::sync::Arc::new(Art([Color32::GREEN, Color32::BLUE].map(|color| {
+                ctx.load_texture("synthetic Store card", egui::ColorImage::filled([16, 8], color),
+                    egui::TextureOptions::LINEAR)
+            })));
+            ctx.add_texture_loader(art.clone());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            bp.switch_tab(Tab::Store, 1.0, true);
+            let retained = home_section_id("fixture-rail", E);
+            bp.focus.current = Some(retained);
+            bp.focus.set_first_page_entry(false);
+            let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(width * scale, 1500.0 * scale));
+            let mut sections = vec![store::Section {
+                id: "fixture-rail".into(), title: name.into(),
+                items: (201..=208).map(|app_id| store::Item {
+                    app_id, name: if app_id == E { name.into() } else { format!("Card {app_id}") },
+                    header: match app_id {
+                        E => E_ART.into(),
+                        DENIED_RATING | DENIED_TAG => NEW_ART.into(),
+                        _ => String::new(),
+                    },
+                    large: None, windows: true, price: store::Price {
+                        final_: Some(799), currency: "USD".into(), ..Default::default()
+                    },
+                }).collect(),
+            }];
+            let pending = [E, 206];
+            let approved = [201, 202, 203, 204, E, 206];
+            let mut tick = 1.0;
+            let mut frame = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                sections: &[store::Section], admitted: &[AppId], a: bool, events: Vec<Event>| {
+                let mut actions = Vec::new();
+                assert_eq!(with_store(app, &mut actions, |store, cx|
+                    store.fixture_seed_native_store_home(cx, sections.to_vec(), admitted, DENIED_RATING, DENIED_TAG)),
+                    Some(true));
+                let mut focus_rect = None;
+                tick += 0.1;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(clip), focused: true, time: Some(tick), events,
+                    ..Default::default()
+                }, |ui| {
+                    ui.set_clip_rect(clip);
+                    bp.focus.begin(ui, None, a);
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: scale, view: clip, pad: 24.0 * scale, now: tick,
+                        x: false, y: false, lt: false, rt: false, lb: false, rb: false,
+                        start: false, stick_scroll: 0.0 };
+                    super::super::store_tab(bp, ui, &mut f, 16.0 * scale);
+                    focus_rect = bp.focus.focused().map(|(rect, _)| rect);
+                    bp.focus.end(&[Id::unique("bp-store-search")], retained);
+                });
+                let painted = textures.with_frame(&mut out, |resident, output| {
+                    let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                    let mut paint_rects = [None, None];
+                    for (k, texture) in art.0.iter().enumerate() {
+                        let rect = output.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(rect) if rect.brush.as_ref()
+                                .is_some_and(|brush| brush.fill_texture_id == texture.id())
+                                && rect.rect.intersect(shape.clip_rect).is_positive() => Some(rect.rect),
+                            _ => None,
+                        });
+                        if let Some(rect) = rect {
+                            assert_eq!(resident.image(texture.id()).unwrap().pixels[0],
+                                [Color32::GREEN, Color32::BLUE][k]);
+                            assert!(meshes.iter().any(|p| matches!(&p.primitive,
+                                egui::epaint::Primitive::Mesh(m) if m.texture_id == texture.id()
+                                    && !m.indices.is_empty() && rect.intersect(p.clip_rect).is_positive())));
+                            paint_rects[k] = Some(rect);
+                        }
+                    }
+                    paint_rects
+                });
+                assert!(actions.is_empty(), "no extension action leaves the isolated harness");
+                (focus_rect, bp.page(), painted)
+            };
+            let touch = |point, down| {
+                let mut events = vec![Event::Touch { device_id: egui::TouchDeviceId(53),
+                    id: egui::TouchId(1), phase: if down { TouchPhase::Start } else { TouchPhase::End },
+                    pos: point, force: None }];
+                if down { events.push(Event::PointerMoved(point)); }
+                events.push(Event::PointerButton { pos: point, button: PointerButton::Primary,
+                    pressed: down, modifiers: Modifiers::NONE });
+                events
+            };
+
+            let home = Page::Tab(Tab::Store);
+            frame(&mut app, &mut bp, &sections, &pending, false, vec![]);
+            let (_, initial_open, _) = frame(&mut app, &mut bp, &sections, &pending, true, vec![]);
+            assert_eq!(initial_open, Page::StoreApp(E));
+            bp.back(1.21);
+            let (old_rect, first, old_paint) =
+                frame(&mut app, &mut bp, &sections, &pending, true, vec![]);
+            let old_rect = old_rect.unwrap();
+            assert_eq!(first, home);
+            assert!(clip.contains_rect(old_rect));
+            assert!(old_paint[0].is_some_and(|r| clip.contains_rect(r)));
+            assert!(old_paint[1].is_none(), "denied tag/rating must not paint");
+            assert!(!ctx.data(|d| d.get_temp::<HomeReturn>(home_return_key()).is_some()));
+            assert_eq!(bp.focus.current, Some(retained));
+
+            let point = old_rect.center();
+            frame(&mut app, &mut bp, &sections, &pending, false, touch(point, true));
+            let (new_rect, stale, new_paint) =
+                frame(&mut app, &mut bp, &sections, &approved, true, vec![]);
+            let new_rect = new_rect.unwrap();
+            assert_eq!(stale, home);
+            assert!(clip.contains_rect(new_rect));
+            assert!((new_rect.left() - old_rect.left()).abs() < 0.1, "{name}: retained card moved");
+            assert!(new_paint[0].is_some_and(|r| clip.contains_rect(r)));
+            assert!(new_paint[1].is_none(), "denied cards cannot inherit an old texture");
+            let (_, stale_release, _) =
+                frame(&mut app, &mut bp, &sections, &approved, false, touch(point, false));
+            assert_eq!(stale_release, home);
+            let (_, fresh_reordered, _) =
+                frame(&mut app, &mut bp, &sections, &approved, true, vec![]);
+            assert_eq!(fresh_reordered, Page::StoreApp(E));
+            assert_eq!(bp.stack.iter().filter(|page| *page == &Page::StoreApp(E)).count(), 1);
+            bp.back(1.71);
+            frame(&mut app, &mut bp, &sections, &approved, false, vec![]);
+
+            // The old far-end offset must clamp before the first shrink paint.
+            let (small_rect, shrink_a, small_paint) =
+                frame(&mut app, &mut bp, &sections, &pending, true, vec![]);
+            assert_eq!(shrink_a, home);
+            assert!(clip.contains_rect(small_rect.unwrap()));
+            assert!(small_paint[0].is_some_and(|r| clip.contains_rect(r)));
+            let (_, fresh, _) = frame(&mut app, &mut bp, &sections, &pending, true, vec![]);
+            assert_eq!(fresh, Page::StoreApp(E));
+            assert_eq!(bp.stack.iter().filter(|page| *page == &Page::StoreApp(E)).count(), 1);
+
+            bp.back(2.01);
+            frame(&mut app, &mut bp, &sections, &pending, false, vec![]);
+            let wheel = Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                delta: vec2(-12.0, 0.0), phase: TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel, modifiers: Modifiers::NONE };
+            let (manual_rect, page, _) = frame(&mut app, &mut bp, &sections, &approved, false,
+                vec![wheel]);
+            assert_eq!(page, home);
+            assert!(!manual_rect.unwrap().intersect(clip).is_positive());
+            assert_eq!(bp.focus.current, Some(retained), "manual scroll must not retarget focus");
+
+            frame(&mut app, &mut bp, &[], &pending, false, vec![]);
+            sections[0].items[4].header = NEW_ART.into();
+            app.state.country = "CA".into();
+            app.state.wallet = None;
+            let (_, retired, retired_paint) =
+                frame(&mut app, &mut bp, &sections, &pending, false, vec![]);
+            assert_eq!(retired, home);
+            assert_ne!(bp.focus.current, Some(retained), "a retired group cannot reclaim focus");
+            assert!(retired_paint[0].is_none()
+                && retired_paint[1].is_some_and(|rect| clip.contains_rect(rect)));
+        }
+        println!("{DONE}");
     }
 
     #[test]

@@ -1701,6 +1701,40 @@ impl Store {
         visible
     }
 
+
+    /// Seed in-memory provider and classification replies for the isolated
+    /// native Store Home test, without starting a transport or ratings worker.
+    #[cfg(test)]
+    pub(crate) fn fixture_seed_native_store_home(
+        &mut self, ctx: &Ctx, sections: Vec<Section>, admitted: &[AppId],
+        denied_rating: AppId, denied_tag: AppId,
+    ) -> bool {
+        if self.native_shelf_scope(ctx).is_none() {
+            return false;
+        }
+        self.prepare_recommendation_view(ctx);
+        self.hidden.insert(5);
+        self.recommendation_preference = RecommendationPreference::Known(Arc::from([88_001]));
+        *self.ratings_busy.lock().unwrap() = true;
+        self.ratings_pending.clear();
+        {
+            let mut ratings = self.ratings.lock().unwrap();
+            let mut tags = self.recommendation_item_tags.lock().unwrap();
+            ratings.clear();
+            tags.clear();
+            for &app in admitted {
+                ratings.insert(app, Vec::new());
+                tags.insert(app, vec![88_002]);
+            }
+            ratings.insert(denied_rating, vec![5]);
+            tags.insert(denied_rating, vec![88_002]);
+            ratings.insert(denied_tag, Vec::new());
+            tags.insert(denied_tag, vec![88_001]);
+        }
+        self.front = Some(Arc::new(Mutex::new(Load::Ready(Arc::new((Vec::new(), sections))))));
+        true
+    }
+
     /// Fetch content descriptors for everything that asked this frame.
     fn flush_ratings(&mut self) {
         if self.ratings_pending.is_empty() || *self.ratings_busy.lock().unwrap() {
