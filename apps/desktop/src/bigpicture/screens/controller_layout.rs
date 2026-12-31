@@ -16224,8 +16224,11 @@ mod tests {
                         "preset" {{ "name" "fixture" "group_source_bindings" {{}} }}
                     }}"#)).unwrap();
                     blank.remote_read(&a, Ok(authored));
-                    let author_line = format!("{} · {author}", t!("Author"));
+                    // The document deliberately contains a double space before
+                    // End. Display names fold whitespace but keep the full text.
+                    let author_line = format!("{} · M34E {}End", t!("Author"), "来源 About ".repeat(10));
                     let detail = blank.frame(Edges::default());
+                    assert!(!sees(&detail, &format!("{} · {author}", t!("Author"))));
                     assert!(sees(&detail, &author_line) && sees(&detail, t!("Read-only")));
                     let compact_id = format!("#{} · {}", a.id, t!("Read-only"));
                     let visible_bounds = |label: &str| blank.visible_galleys.iter()

@@ -17604,8 +17604,17 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
         id: "fixture-a".into(), name: "Same name".into(), family: client::ControllerFamily::Xbox,
         vendor_id: 1, product_id: 2, connection: client::ConnectionKind::Unknown, slot: Some(0),
         battery_percent: None, backend: "SDL3", has_rumble: false, has_gyro: false,
-        live: client::LiveInput { raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9, ..Default::default() },
+        live: client::LiveInput {
+            raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9,
+            pad_test: client::pads::PadTestObservation {
+                axes: [Some(true), Some(true), Some(true), Some(true), None, None],
+                ..Default::default()
+            },
+            ..Default::default()
+        },
     };
+    let mut unmapped = a.clone();
+    unmapped.live.pad_test.axes = [None; 6];
     let b = client::DetectedController { id: "fixture-b".into(), slot: Some(1),
         live: client::LiveInput { raw_lx: 0.75, raw_ly: 0.65, ..Default::default() }, ..a.clone() };
     let generation = |id: &str| (id == "fixture-a").then_some(31);
@@ -17651,6 +17660,8 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
                 let target = ticket.target.unwrap();
                 for (pads, replacement, proof_expired, present) in [
                     (vec![b.clone(), a.clone()], false, false, true),
+                    // Nonzero values from the right device still require mapping proof.
+                    (vec![b.clone(), unmapped.clone()], false, false, false),
                     (vec![b.clone()], false, false, false),
                     (vec![a.clone(), a.clone(), b.clone()], false, false, false),
                     (vec![a.clone(), b.clone()], true, false, false),
@@ -18584,11 +18595,14 @@ mod m30zp_screens_anchor_tests {
             let mut library = Library::default();
             let mut actions = Vec::new();
             let theme = ui::Theme::default();
-            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
-                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            // ARM64 parks restored profiles until the matching login claims them.
             library.load(&serde_json::json!({
                 "hidden":[10], "collections_base":[OWNER,{}], "collection_owner":OWNER,
             }).to_string());
+            assert!(library.managed_hidden(OWNER, OWNER).is_none());
+            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
+                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            assert!(library.managed_hidden(OWNER, OWNER + 1).is_none());
             assert!(library.managed_hidden(OWNER, OWNER).unwrap().contains(&10));
             app.registry.register(library);
             while commands.try_recv().is_ok() {}
@@ -18658,9 +18672,21 @@ mod m30zp_screens_anchor_tests {
             publish_active_skin(ctx,ActiveSkin::SteamGameMode);
             let seed=|app:&mut SteamApp,ids:&[AppId],cache_owner:u64| {
                 let mut actions=Vec::new();
-                with_library(app,&mut actions,|lib,_|lib.load(&serde_json::json!({
-                    "hidden":ids,"collections_base":[cache_owner,{}],"collection_owner":cache_owner,
-                }).to_string())).unwrap();
+                with_library(app, &mut actions, |lib, ctx| {
+                    lib.load(&serde_json::json!({
+                        "hidden":ids,"collections_base":[cache_owner,{}],"collection_owner":cache_owner,
+                    }).to_string());
+                    // Loading restores a parked profile on ARM64. A foreign
+                    // snapshot must stay unavailable, not become an empty list.
+                    if cache_owner == OWNER {
+                        lib.on_event(&event, ctx);
+                        let hidden = lib.managed_hidden(OWNER, OWNER).expect("reactivated fixture profile");
+                        assert_eq!(hidden.len(), ids.len());
+                        assert!(ids.iter().all(|id| hidden.contains(id)));
+                    } else {
+                        assert!(lib.managed_hidden(OWNER, OWNER).is_none());
+                    }
+                }).unwrap();
             };
             let read=|app:&mut SteamApp|{let mut actions=Vec::new();with_library(app,&mut actions,|lib,_|
                 lib.managed_hidden(OWNER,OWNER).cloned()).flatten()};
@@ -19660,14 +19686,17 @@ mod m30zp_screens_anchor_tests {
             let mut library = Library::default();
             let mut actions = Vec::new();
             let theme = ui::Theme::default();
-            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
-                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            // ARM64 parks restored profiles until the matching login claims them.
             library.load(&serde_json::json!({
                 "collections_base":[OWNER,{}], "collection_owner":OWNER,
                 "custom":[{"name":"Fixture Extra", "exe":"not-a-real-executable",
                     "steam_app_id":10, "owner_account_id":OWNER, "collection_import_owner":OWNER,
                     "shortcut_entity":"a".repeat(64)}],
             }).to_string());
+            assert!(library.managed_hidden(OWNER, OWNER).is_none());
+            library.on_event(&event, &mut extensions::Ctx::new(&app.state, &app.local,
+                &theme, 1.0, &app.client, &mut app.registry, &mut actions));
+            assert!(library.managed_hidden(OWNER, OWNER + 1).is_none());
             let projected = library.collection_shortcut_members(OWNER);
             assert_eq!(projected.len(), 1);
             let shortcut_key = projected[0].key;
