@@ -2463,6 +2463,7 @@ mod tests {
                     layout = paint_perf_hud_with_observation(ctx, level, &snap, HudCorner::TopRight,
                         HudLocale::En, None, true);
                 });
+                crate::test_textures::finish_frame(&ctx, &mut output);
                 let layout = layout.unwrap();
                 let is_short = height < 100.0;
                 assert_eq!(layout.sparkline_rect.is_none(), is_short, "{level:?}, {height}");
@@ -2479,7 +2480,6 @@ mod tests {
                 } else {
                     original = Some((layout.rows.len(), layout.panel_rect));
                 }
-                crate::test_textures::finish_frame(&ctx, &mut output);
             }
         }
     }
