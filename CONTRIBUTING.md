@@ -77,6 +77,13 @@ Run shape and layout assertions after `finish_frame(&ctx, &mut out)` or
 `textures.with_frame(&mut out, |frame, output| { ... })` on the same
 persistent cache so its drop guard drains the delta even if an assertion
 panics.
+Before any conditional, early exit or potentially panicking index into
+`shapes` or `viewport_output`, hand off the complete delta even when
+using a specialized renderer (not just `finish_frame`). A fixture should
+not reimplement an uploader by taking/draining both `set` and `free`.
+Keep texture lifetime management in the shared guard; sample pixels and
+retain real decode/validation within its protected callback or an actual
+renderer that takes ownership.
 
 Read the viewport ID and frame or pass counters before entering a
 `Context::data_mut` callback. Accessing the same Context there, including
