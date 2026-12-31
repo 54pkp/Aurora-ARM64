@@ -773,6 +773,9 @@ pub(crate) struct History {
     membership_check: Option<MembershipCheck>,
     membership_check_failed: Option<DetailVisit>,
     browse_page: u32,
+    // Navigation only. Until a fresh reply, this is not evidence that any
+    // row was shown on the recovered transport.
+    browse_resume_page: Option<u32>,
     browse_total: u64,
     browse_items: Vec<WorkshopEntry>,
     browse_receipt: CatalogReceipt,
@@ -1541,17 +1544,30 @@ impl History {
 
     fn clear_catalog_pages(&mut self) {
         self.forget_list_restore();
-        self.browse_revision = 0;
+        self.clear_browse_page();
         self.sub_revision = 0;
-        self.browse_page = 1;
-        self.browse_total = 0;
-        self.browse_items.clear();
-        self.browse_receipt = CatalogReceipt::default();
         self.sub_page = 1;
         self.sub_resume_page = None;
         self.sub_total = 0;
         self.sub_items.clear();
         self.sub_receipt = CatalogReceipt::default();
+    }
+
+    fn clear_browse_page(&mut self) {
+        self.browse_revision = 0;
+        self.browse_page = 1;
+        self.browse_resume_page = None;
+        self.browse_total = 0;
+        self.browse_items.clear();
+        self.browse_receipt = CatalogReceipt::default();
+    }
+
+    fn set_browse_sort(&mut self, sort: WorkshopSort) -> bool {
+        if self.sort == sort { return false; }
+        self.sort = sort;
+        self.forget_list_restore();
+        self.clear_browse_page();
+        true
     }
 
     fn defer_catalog_focus(&mut self, tab: WorkshopTab, page: u32) {
@@ -2272,12 +2288,15 @@ impl History {
             Event::Link(link) => {
                 if matches!(link, client::Link::Online) {
                     if self.disconnected {
-                        let resume = self.sub_resume_page;
+                        let browse_resume = self.browse_resume_page;
+                        let sub_resume = self.sub_resume_page;
                         self.reset_session(self.owner, true);
                         self.discard_search_osk();
                         if self.owner != 0 && self.catalog_app != 0 {
-                            self.sub_resume_page = resume;
-                            self.sub_page = resume.unwrap_or(1);
+                            self.browse_resume_page = browse_resume;
+                            self.browse_page = browse_resume.unwrap_or(1);
+                            self.sub_resume_page = sub_resume;
+                            self.sub_page = sub_resume.unwrap_or(1);
                             self.reconnect_login_echo = true;
                         }
                     }
@@ -2351,6 +2370,10 @@ impl History {
             Event::WorkshopResults { request_id, total, items } if *request_id != 0 => {
                 if self.browse_receipt.finish(*request_id, true) {
                     let pages = catalog_page_count(*total);
+                    // Only this matched success can change the reconnect
+                    // intent. A shrunk result bounds the page number, but
+                    // the surviving page still needs its own fresh reply.
+                    self.browse_resume_page = self.browse_receipt.shown_page().map(|page| page.min(pages));
                     if self.browse_receipt.shown_page().is_some_and(|page| page > pages) {
                         self.defer_catalog_focus(WorkshopTab::Browse, pages);
                         self.browse_page = pages;
@@ -4665,14 +4688,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     .collect();
                 if let Some(sort_idx) = draw_pill_row(bp, ui, f, x, rw, &mut y, &sort_pills) && active {
                     let chosen = WorkshopSort::ALL[sort_idx];
-                    if bp.workshop.sort != chosen {
-                        bp.workshop.sort = chosen;
-                        bp.workshop.forget_list_restore();
-                        bp.workshop.browse_revision = 0;
-                        bp.workshop.browse_receipt = CatalogReceipt::default();
-                        bp.workshop.browse_items.clear();
-                        bp.workshop.browse_total = 0;
-                        bp.workshop.browse_page = 1;
+                    if bp.workshop.set_browse_sort(chosen) {
                         refresh = true;
                         ui.ctx().request_repaint();
                     }
@@ -8242,6 +8258,11 @@ mod tests {
         let accepted = search_test_request(&mut bp.workshop, tab, true, false, 4, "portal");
         bp.workshop.event(&search_test_result(accepted, 404));
         assert_eq!(bp.workshop.sub_resume_page, Some(4));
+        bp.workshop.browse_page = 2;
+        let browse_accepted = search_test_request(
+            &mut bp.workshop, WorkshopTab::Browse, true, false, 2, "portal",
+        );
+        bp.workshop.event(&search_test_result(browse_accepted, 202));
         bp.workshop.sub_page = 5;
         let pending_page = search_test_request(&mut bp.workshop, tab, true, true, 5, "portal");
 
@@ -8262,6 +8283,9 @@ mod tests {
         assert_eq!(bp.workshop.sub_revision, 0);
         assert_eq!(bp.workshop.active_tab, tab);
         assert_eq!(bp.workshop.dependency_filter, DependencyFilter::Missing);
+        assert_eq!(bp.workshop.browse_page, 2);
+        assert!(bp.workshop.browse_receipt.needs_initial_load());
+        assert!(bp.workshop.browse_items.is_empty());
         assert_eq!(bp.workshop.sub_receipt.shown_page(), None);
         assert_eq!(shown_catalog_pager(bp.workshop.sub_receipt.shown_page(), bp.workshop.sub_total), None);
         assert!(recovered > pending_page);
@@ -8312,6 +8336,116 @@ mod tests {
         assert!(matches!(bp.workshop.list_query_command(app + 1, tab, "schinese", true, false),
             Some(Command::QueryNativeWorkshop { app_id, page: 1, ref search, .. })
                 if app_id == app + 1 && search.is_empty()));
+    }
+
+    #[test]
+    fn w53_browse_reconnect_restores_only_the_accepted_page() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Browse);
+        let mut bp = BigPicture::default();
+        bp.workshop.bind(owner);
+        bp.workshop.set_language("english");
+        bp.workshop.observe_detail_epoch(owner, 12);
+        bp.workshop.reset_catalog_for_app(app);
+        assert!(bp.workshop.set_browse_sort(WorkshopSort::Recent));
+        bp.workshop.browse_page = 4;
+        let accepted = search_test_request(&mut bp.workshop, tab, true, false, 4, "");
+        bp.workshop.event(&search_test_result(accepted, 404));
+
+        // Use the same navigation helper as the drawn Next Page control.
+        let Some(Command::QueryNativeWorkshop { request_id: pending, page: 5, .. }) =
+            step_catalog_page(&mut bp, app, tab, "english", true, 1)
+        else { panic!("missing Browse page turn"); };
+        bp.workshop.catalog_return = Some((tab, 4, ListAnchor {
+            owner, app, item: 404, neighbor: None,
+        }));
+        assert_eq!(bp.workshop.browse_receipt.shown_page(), Some(4));
+        bp.workshop.event(&Event::Link(client::Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        bp.workshop.event(&search_test_result(pending, 505));
+        assert!(bp.workshop.list_query_command(app, tab, "english", false, true).is_none());
+
+        bp.workshop.event(&Event::Link(client::Link::Online));
+        assert_eq!(bp.workshop.active_tab, tab);
+        assert_eq!(bp.workshop.sort, WorkshopSort::Recent);
+        assert!(bp.workshop.catalog_return.is_none() && bp.workshop.catalog_focus.is_none());
+        assert!(bp.workshop.browse_items.is_empty());
+        assert_eq!((bp.workshop.browse_total, bp.workshop.browse_revision), (0, 0));
+        assert_eq!(bp.workshop.browse_receipt.shown_page(), None);
+        assert!(bp.workshop.sub_receipt.needs_initial_load());
+        let restored = search_test_request(&mut bp.workshop, tab, true, false, 4, "");
+        assert!(restored > pending);
+
+        // The actor's same-account recovery echo must not discard the
+        // request issued by a frame between these ordered events.
+        bp.workshop.event(&Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+        bp.workshop.event(&Event::LaunchEpoch { owner, epoch: 13 });
+        bp.workshop.event(&search_test_result(pending, 506));
+        bp.workshop.event(&Event::WorkshopQueryFailed { request_id: pending, error: "late".into() });
+        assert!(bp.workshop.browse_receipt.loading() && !bp.workshop.browse_receipt.failed());
+        assert!(bp.workshop.list_query_command(app, tab, "english", true, true).is_none());
+        assert!(bp.workshop.browse_items.is_empty());
+
+        bp.workshop.event(&Event::WorkshopQueryFailed { request_id: restored, error: "offline".into() });
+        assert!(bp.workshop.browse_receipt.failed());
+        assert!(bp.workshop.list_query_command(app, tab, "english", true, false).is_none());
+        let retry = search_test_request(&mut bp.workshop, tab, true, true, 4, "");
+        bp.workshop.event(&Event::WorkshopResults { request_id: retry, total: 76, items: vec![] });
+        assert!(bp.workshop.browse_receipt.needs_initial_load());
+        assert_eq!(bp.workshop.browse_receipt.shown_page(), None);
+        let surviving = search_test_request(&mut bp.workshop, tab, true, false, 3, "");
+        bp.workshop.event(&Event::WorkshopResults { request_id: surviving, total: 76, items: vec![] });
+        assert_eq!(bp.workshop.browse_receipt.shown_page(), Some(3));
+        assert_eq!(shown_catalog_pager(bp.workshop.browse_receipt.shown_page(), bp.workshop.browse_total), Some(3));
+    }
+
+    #[test]
+    fn w53_browse_reconnect_page_intent_is_retired_on_scope_changes() {
+        let (owner, app, tab) = (41, 620, WorkshopTab::Browse);
+        // Same-term refresh is intentionally not a scope change. These are
+        // the actual entry points for the five changed query dimensions and
+        // the two distinct fresh-login transitions.
+        for change in ["owner", "app", "term", "sort", "language", "login", "epoch"] {
+            let mut h = History::default();
+            h.bind(owner);
+            h.set_language("english");
+            h.observe_detail_epoch(owner, 12);
+            h.reset_catalog_for_app(app);
+            h.set_browse_sort(WorkshopSort::Recent);
+            h.browse_page = 4;
+            let accepted = search_test_request(&mut h, tab, true, false, 4, "");
+            h.event(&search_test_result(accepted, 404));
+
+            let (mut request_app, mut language) = (app, "english");
+            h.event(&Event::Link(client::Link::Offline));
+            match change {
+                "owner" => {
+                    h.event(&Event::LoggedIn { steam_id: owner + 1, account: "other".into() });
+                    h.reset_catalog_for_app(app);
+                }
+                "app" => { request_app += 1; h.reset_catalog_for_app(request_app); }
+                "term" => {
+                    h.search_text = "portal".into();
+                    h.apply_catalog_search(CatalogSearchAction::Submit);
+                }
+                "sort" => { assert!(h.set_browse_sort(WorkshopSort::TopRated)); }
+                // Let the real command entry point observe the locale change.
+                "language" => { language = "schinese"; }
+                "login" => {
+                    h.event(&Event::LoggedIn { steam_id: owner, account: "fresh".into() });
+                    h.reset_catalog_for_app(app);
+                }
+                "epoch" => h.observe_detail_epoch(owner, 13),
+                _ => unreachable!(),
+            }
+            h.event(&Event::Link(client::Link::Online));
+            let Some(Command::QueryNativeWorkshop { request_id, page, app_id, .. }) =
+                h.list_query_command(request_app, tab, language, true, false)
+            else { panic!("missing first Browse query after {change}"); };
+            assert_eq!(page, 1, "{change}");
+            assert_eq!(app_id, request_app);
+            assert!(request_id > accepted && h.browse_resume_page.is_none());
+            h.event(&search_test_result(accepted, 999));
+            assert!(h.browse_items.is_empty() && h.browse_receipt.loading());
+        }
     }
 
     #[test]
@@ -8418,6 +8552,7 @@ mod tests {
         h.search_text = "paint".into();
         h.apply_catalog_search(CatalogSearchAction::Submit);
         assert_eq!(h.browse_receipt.shown_page(), Some(2));
+        assert_eq!(h.browse_resume_page, Some(2));
         assert_eq!(h.sub_receipt.shown_page(), Some(1));
         assert_eq!(catalog_return_target(h.catalog_return.unwrap().2, &[202]), Some(202));
         let refresh = search_test_request(&mut h, browse, true, true, 2, "paint");
@@ -9316,6 +9451,50 @@ mod tests {
             assert_eq!(rev2, req2);
             assert_eq!(shown_catalog_pager(shown2, 31), Some(2));
             assert_eq!(bp.workshop.catalog_entry(app, 31).map(|e| e.title.as_str()), Some("Public Card 31"));
+
+            // On reconnect the retained page number is only request intent:
+            // the real pager geometry must not appear until a fresh reply.
+            bp.workshop.event(&Event::Link(client::Link::Offline));
+            bp.workshop.event(&Event::Link(client::Link::Online));
+            let recovered = search_test_request(&mut bp.workshop, tab, true, false, 2, "");
+            for delivered in [false, true] {
+                if delivered {
+                    bp.workshop.event(&Event::WorkshopResults {
+                        request_id: recovered, total: 31, items: vec![card31.clone()],
+                    });
+                }
+                let (receipt, total) = if tab == WorkshopTab::Browse {
+                    (&bp.workshop.browse_receipt, bp.workshop.browse_total)
+                } else {
+                    (&bp.workshop.sub_receipt, bp.workshop.sub_total)
+                };
+                let pager = receipt.shown_page().and_then(|page| {
+                    shown_catalog_pager(Some(page), total).map(|pages| (page, pages))
+                });
+                let mut previous_presented = false;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), ..Default::default()
+                }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    if let Some((page, pages)) = pager {
+                        let text = t!("Page {page} of {pages}", page = page, pages = pages);
+                        paint::wrapped(ui.painter(), pos2(20.0, 60.0), &text, w::font(18.0),
+                            egui::Color32::WHITE, 800.0, 1);
+                        let _ = workshop_pill(
+                            &mut bp, ui, &theme, 1.0, prev_id, pos2(20.0, 100.0), 220.0,
+                            Some(icons::CARET_LEFT), t!("Previous"), paint::Kind::Secondary,
+                            QaAction::PreviousPage,
+                        );
+                    }
+                    previous_presented = bp.focus.exists(prev_id);
+                    bp.focus.end(&[prev_id], prev_id);
+                });
+                textures.finish(&mut output);
+                assert_eq!(pager, delivered.then_some((2, 2)));
+                assert_eq!(previous_presented, delivered);
+                assert_eq!(bp.workshop.catalog_entry(app, 31).is_some(), delivered);
+                time += 0.12;
+            }
 
             open_catalog_detail(
                 &mut bp,
