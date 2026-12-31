@@ -6920,12 +6920,64 @@ mod grants_tests {
 }
 
 #[cfg(test)]
-mod hardening_tests {
+mod management_test_fixtures {
     use super::super::inventory::Plugin;
+    use super::{StagePending, StageReply, Status, manage, mpsc};
+    use std::{fs, path::Path};
+
+    pub(super) fn write_package(dir: &Path, name: &str, version: &str, code: &str, root: bool) {
+        fs::create_dir_all(dir.join("dist")).unwrap();
+        let flags = if root { r#"["root"]"# } else { "[]" };
+        fs::write(
+            dir.join("plugin.json"),
+            format!(r#"{{"name":"{name}","api_version":1,"flags":{flags},"author":"Aurora QA"}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("package.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
+        fs::write(dir.join("dist/index.js"), code).unwrap();
+    }
+
+    pub(super) fn local_plugin(name: &str, version: &str) -> Plugin {
+        Plugin {
+            name: name.into(),
+            version: Some(version.into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some(version.into()),
+        }
+    }
+
+    pub(super) fn loader_entry(name: &str, version: &str, hidden: bool, disabled: bool) -> manage::Entry {
+        manage::Entry {
+            name: name.into(),
+            version: Some(version.into()),
+            hidden,
+            disabled,
+        }
+    }
+
+    pub(super) fn stage_job(writing: bool) -> (StagePending, mpsc::Sender<StageReply>) {
+        let (tx, rx) = mpsc::channel();
+        let task = tokio::spawn(std::future::pending::<()>());
+        (
+            StagePending {
+                task,
+                rx,
+                writing,
+                downloading: false,
+            },
+            tx,
+        )
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::management_test_fixtures::{loader_entry, local_plugin, stage_job, write_package};
     use super::*;
     use std::cell::RefCell;
     use std::fs;
-    use std::path::Path;
 
     struct TestGrantStore {
         entries: RefCell<Vec<grants::Entry>>,
@@ -6954,52 +7006,6 @@ mod hardening_tests {
                 grants::RevokeOutcome::NotFound
             }
         }
-    }
-
-    fn write_package(dir: &Path, name: &str, version: &str, code: &str, root: bool) {
-        fs::create_dir_all(dir.join("dist")).unwrap();
-        let flags = if root { r#"["root"]"# } else { "[]" };
-        fs::write(
-            dir.join("plugin.json"),
-            format!(r#"{{"name":"{name}","api_version":1,"flags":{flags},"author":"Aurora QA"}}"#),
-        )
-        .unwrap();
-        fs::write(dir.join("package.json"), format!(r#"{{"version":"{version}"}}"#)).unwrap();
-        fs::write(dir.join("dist/index.js"), code).unwrap();
-    }
-
-    fn local_plugin(name: &str, version: &str) -> Plugin {
-        Plugin {
-            name: name.into(),
-            version: Some(version.into()),
-            api_version: Some(1),
-            root: false,
-            status: Status::Loaded,
-            loaded_version: Some(version.into()),
-        }
-    }
-
-    fn loader_entry(name: &str, version: &str, hidden: bool, disabled: bool) -> manage::Entry {
-        manage::Entry {
-            name: name.into(),
-            version: Some(version.into()),
-            hidden,
-            disabled,
-        }
-    }
-
-    fn stage_job(writing: bool) -> (StagePending, mpsc::Sender<StageReply>) {
-        let (tx, rx) = mpsc::channel();
-        let task = tokio::spawn(std::future::pending::<()>());
-        (
-            StagePending {
-                task,
-                rx,
-                writing,
-                downloading: false,
-            },
-            tx,
-        )
     }
 
     fn grant_item(id: &str, plugin: &str) -> GrantItem {
@@ -7583,7 +7589,9 @@ mod hardening_tests {
 
 #[cfg(test)]
 mod health_and_rollback_tests {
+    use super::management_test_fixtures::{loader_entry, local_plugin, stage_job, write_package};
     use super::*;
+    use std::fs;
 
     #[test]
     fn quarantine_reset_review_starts_on_cancel_and_does_not_clear_other_plugins() {
@@ -7927,7 +7935,7 @@ mod health_and_rollback_tests {
                             place: Place::Page,
                             open_style: true,
                         };
-                        let res = p.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+                        let res = p.show_unconfirmed_stage(&mut rows, &ctx, false);
                         if ui.ctx().current_pass_index() == 0 {
                             nav = res;
                         }
@@ -9346,7 +9354,7 @@ mod m29c_stage_cancel_and_gating_tests {
                     place: Place::Page,
                     open_style: true,
                 };
-                let result = page.show_unconfirmed_stage(&mut rows, ui.ctx(), false);
+                let result = page.show_unconfirmed_stage(&mut rows, ctx, false);
                 if ui.ctx().current_pass_index() == 0 {
                     nav = result;
                 }
