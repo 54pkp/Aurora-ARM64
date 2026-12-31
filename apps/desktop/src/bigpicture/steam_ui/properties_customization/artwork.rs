@@ -1353,26 +1353,61 @@ mod tests {
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
                     Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
 
-                for dims in [[4096, 16], [16, 4096]] {
-                    let handle = ctx.load_texture("synthetic narrow clip",
-                        egui::ColorImage::filled(dims, Color32::GREEN), egui::TextureOptions::LINEAR);
+                for dims in [[4096_usize, 16], [16, 4096]] {
+                    // The source remains a 256:1 (or 1:256) asset. Its resident mip
+                    // has the same aspect but fits even the default headless upload limit.
+                    let mut source = egui::ColorImage::filled(dims, Color32::GREEN);
+                    *source.pixels.last_mut().unwrap() = Color32::BLUE;
+                    let mip = dims.map(|side| side / 2);
+                    let mut upload = egui::ColorImage::filled(mip, Color32::TRANSPARENT);
+                    for y in 0..mip[1] {
+                        for x in 0..mip[0] {
+                            // Include both ends of the original image, even on its short axis.
+                            let sx = x * (dims[0] - 1) / (mip[0] - 1);
+                            let sy = y * (dims[1] - 1) / (mip[1] - 1);
+                            upload.pixels[y * mip[0] + x] = source.pixels[sy * dims[0] + sx];
+                        }
+                    }
+                    let handle = ctx.load_texture("synthetic narrow clip", upload, egui::TextureOptions::LINEAR);
                     let texture = egui::load::SizedTexture::new(handle.id(), vec2(dims[0] as f32, dims[1] as f32));
                     let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(210.0, 90.0) * scale);
-                    let visible = Rect::from_min_size(bounds.min, vec2(20.0, 20.0) * scale);
-                    let mut result = None;
-                    let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
-                        let resolved = resolve_contained_texture(texture, bounds, visible);
-                        draw_preview(ui, bounds, visible, resolved.image(),
-                            if resolved.is_clipped() { "" } else { preview_placeholder(false, false) }, true, scale);
-                        result = Some(resolved);
-                    });
-                    textures.with_frame(&mut out, |frame, output| {
-                        assert!(matches!(result, Some(PreviewResolve::Clipped)));
-                        assert!(frame.image(handle.id()).is_some());
-                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
-                            if rect.rect == bounds && shape.clip_rect == visible)));
-                        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(_))));
-                    });
+                    let aperture = vec2(20.0, 20.0) * scale;
+                    for (visible, intersects_art) in [(Rect::from_min_size(bounds.min, aperture), false),
+                        (Rect::from_center_size(bounds.center(), aperture), true)] {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
+                            let resolved = resolve_contained_texture(texture, bounds, visible);
+                            draw_preview(ui, bounds, visible, resolved.image(),
+                                if resolved.is_clipped() { "" } else { preview_placeholder(false, false) }, true, scale);
+                            result = Some(resolved);
+                        });
+                        textures.with_frame(&mut out, |frame, output| {
+                            let image = frame.image(handle.id()).expect("the backing mip is resident");
+                            assert_eq!(image.size, mip);
+                            assert_eq!(image.pixels[0], Color32::GREEN);
+                            assert_eq!(image.pixels.last(), Some(&Color32::BLUE));
+                            assert_eq!(mip[0] * dims[1], dims[0] * mip[1]);
+                            if intersects_art {
+                                assert!(matches!(result, Some(PreviewResolve::Ready((found, target)))
+                                    if found.id == handle.id() && target.intersect(visible).is_positive()));
+                            } else {
+                                assert!(matches!(result, Some(PreviewResolve::Clipped)));
+                            }
+                            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                                if rect.rect == bounds && shape.clip_rect == visible)));
+                            assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(_))));
+                            assert_eq!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter()
+                                .any(|p| p.clip_rect == visible && matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                                    if m.texture_id == handle.id()
+                                        && m.vertices.iter().any(|v| v.uv == Pos2::ZERO)
+                                        && m.vertices.iter().any(|v| v.uv == pos2(1.0, 1.0)))), intersects_art);
+                        });
+                    }
+                    let retired = handle.id();
+                    drop(handle);
+                    let mut out = ctx.run_ui(Default::default(), |_| {});
+                    textures.finish(&mut out);
+                    assert!(textures.image(retired).is_none(), "free is applied after the last paint");
                 }
             });
         }
