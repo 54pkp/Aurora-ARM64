@@ -2935,6 +2935,37 @@ pub(super) struct SettingsDropdownLayout {
     pub(super) columns: SettingsDropdownColumns,
     pub(super) paint_scale: f32,
     pub(super) theme_swatch_left: Option<f32>,
+    theme_caption_above: bool,
+}
+
+impl SettingsDropdownLayout {
+    fn theme_card_height(self, inherited: f32, caption_height: f32) -> f32 {
+        if !self.theme_caption_above {
+            return inherited;
+        }
+        let controls = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT;
+        let padding = steam_skin_settings::SETTINGS_FIELD_PAD;
+        inherited.max(caption_height + (2.0 * padding + 6.0 + controls) * self.paint_scale)
+    }
+
+    // The selector and its independently focusable Preview target must use
+    // the same vertical band for painting, pointer admission and readback.
+    fn theme_controls(self, card: Rect) -> Rect {
+        if !self.theme_caption_above {
+            return card;
+        }
+        let bottom = card.bottom() - steam_skin_settings::SETTINGS_FIELD_PAD * self.paint_scale;
+        let top = bottom - steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * self.paint_scale;
+        Rect::from_min_max(pos2(card.left(), top), pos2(card.right(), bottom))
+    }
+
+    fn theme_caption_bounds(self, card: Rect) -> (f32, f32) {
+        if !self.theme_caption_above {
+            return (card.top(), card.bottom());
+        }
+        (card.top() + steam_skin_settings::SETTINGS_FIELD_PAD * self.paint_scale,
+         self.theme_controls(card).top() - 6.0 * self.paint_scale)
+    }
 }
 
 pub(super) fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32) -> SettingsDropdownLayout {
@@ -2949,6 +2980,7 @@ pub(super) fn settings_dropdown_layout(width: f32, s: f32, preferred_width: f32)
         columns: settings_dropdown_columns(width, paint_scale, preferred_width),
         paint_scale,
         theme_swatch_left: None,
+        theme_caption_above: false,
     }
 }
 
@@ -3008,11 +3040,19 @@ fn settings_keyboard_theme_layout_measured(
     let required = longest.max(86.0*s) + 52.0*s + side + 10.0*s + margin;
     let left = cols.selector_right - required;
     let label_min = cols.label_left + label_ink + 12.0*s + margin;
-    if !left.is_finite() || !label_min.is_finite() || left < label_min {
-        return inline; // Narrow/long text: keep the full selector and genuine separate button.
+    if !left.is_finite() || !label_min.is_finite() || left < cols.label_left {
+        return inline; // Even a dedicated controls band cannot fit both faces.
     }
-    cols.selector_left = cols.selector_left.min(left);
-    cols.label_right = cols.selector_left - 12.0*s;
+    if left < label_min {
+        // Keep both fully scaled controls on one line. A localized caption
+        // can use the full width above them without competing for that line.
+        cols.label_right = cols.selector_right;
+        cols.selector_left = cols.label_left;
+        widened.theme_caption_above = true;
+    } else {
+        cols.selector_left = cols.selector_left.min(left);
+        cols.label_right = cols.selector_left - 12.0*s;
+    }
     settings_keyboard_theme_layout(widened, longest, true)
 }
 
@@ -3345,6 +3385,68 @@ fn w53_m29sg_keyboard_theme_measured_inline_and_narrow_preview_have_real_faces()
         });
     }
 }
+
+#[test]
+fn w53_keyboard_theme_reflows_caption_and_keeps_both_painted_targets_together() {
+    use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+    for language in i18n::Lang::ALL {
+        crate::builtin::with_language(language, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for pct in [100, 150, 100] {
+                publish_native_text_scale(&ctx, pct);
+                let mut raw = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1353.5, 761.5))),
+                    ..Default::default()
+                };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.42);
+                let mut geometry = None;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let p = ui.painter();
+                    let base = settings_dropdown_layout(1006., 1.42, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+                    let font = settings_dropdown_value_font(p, base.paint_scale);
+                    let title = t!("Current Keyboard Theme");
+                    let label = p.layout_no_wrap(title.into(), font.clone(), Color32::WHITE);
+                    let value = OskThemePreset::ALL.iter().map(|preset| preset.display_name(language))
+                        .max_by(|a, b| paint::text_width(p, a, font.clone())
+                            .total_cmp(&paint::text_width(p, b, font.clone()))).unwrap();
+                    let layout = settings_keyboard_theme_layout_measured(p, base, value, title, "", &font, &font);
+                    let height = layout.theme_card_height(64. * base.paint_scale, label.size().y);
+                    let card = Rect::from_min_size(pos2(308.3, 62.), vec2(1006., height));
+                    let controls = layout.theme_controls(card);
+                    let face = settings_dropdown_box(controls, layout.paint_scale, layout.columns);
+                    let button = keyboard_preview::button_rect(controls, layout, 6.);
+                    let (top, bottom) = layout.theme_caption_bounds(card);
+                    let caption = Rect::from_min_max(pos2(card.left() + layout.columns.label_left, top),
+                        pos2(card.left() + layout.columns.label_right, bottom));
+                    steam_skin_settings::paint_settings_field_card(p, card, false, layout.paint_scale);
+                    p.with_clip_rect(caption).galley(pos2(caption.left(), caption.center().y - label.size().y * 0.5),
+                        label, Color32::WHITE);
+                    paint_settings_dropdown_box(p, face, value, false, layout.paint_scale);
+                    keyboard_preview::paint_button(p, button, false, true);
+                    geometry = Some((card, caption, face, button, value, layout.theme_caption_above));
+                });
+                textures.finish(&mut out);
+                let (card, caption, face, button, value, stacked) = geometry.unwrap();
+                assert!(card.contains_rect(caption) && card.contains_rect(face) && card.contains_rect(button));
+                assert!(!caption.intersects(face) && !caption.intersects(button) && !face.intersects(button));
+                assert_eq!(face.center().y, button.center().y);
+                if pct == 100 {
+                    assert!(!stacked, "ordinary text should return to a single line");
+                }
+                for (text, bounds) in [(t!("Current Keyboard Theme"), caption), (value, face)] {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Text(t) if t.galley.text() == text && !t.galley.elided
+                            && bounds.contains_rect(t.visual_bounding_rect())
+                            && shape.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                        "{language:?} {pct}%: expected full visible ink for {text:?} inside {bounds:?}");
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn w53_compatibility_selector_keeps_short_geometry_and_reflows_long_ink() {
     // These are synthetic *measured ink widths*, not invented tool options.
@@ -6085,6 +6187,11 @@ pub(super) fn draw_choice(
         // drawn selector; wrapping may need more than this floor.
         h = h.max((steam_skin_settings::SETTINGS_SELECTOR_HEIGHT
             + 2.0 * steam_skin_settings::SETTINGS_FIELD_PAD) * layout.paint_scale);
+        if layout.theme_caption_above {
+            let caption_height = label_g.size().y + note_height.map_or(0.0,
+                |height| settings_dropdown_note_gap(false, s) + height);
+            h = layout.theme_card_height(h, caption_height);
+        }
     }
     let r = Rect::from_min_size(pos2(x, y), vec2(width, h));
     y += h + row_gap;
@@ -6092,7 +6199,7 @@ pub(super) fn draw_choice(
     // own registered area; if measured text needs the full selector, use
     // the next row rather than steal label width or overlap a touch target.
     let preview = dropdown_layout.filter(|_| launcher_theme_row)
-        .map(|layout| keyboard_preview::button_rect(r, layout, row_gap));
+        .map(|layout| keyboard_preview::button_rect(layout.theme_controls(r), layout, row_gap));
     let theme_hit = preview.filter(|button| r.contains_rect(*button))
         .map_or(r, |button| Rect::from_min_max(r.min, pos2((button.left()-1.0).max(r.left()), r.bottom())));
     let (id, hit, shown) = if blocked_download_region {
@@ -6149,7 +6256,7 @@ pub(super) fn draw_choice(
         } else if compact_refresh {
             settings_display_refresh_selector_box(shown, layout.paint_scale, cols)
         } else {
-            settings_dropdown_box(shown, layout.paint_scale, cols)
+            settings_dropdown_box(layout.theme_controls(shown), layout.paint_scale, cols)
         };
         if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
             face.paint(q, selector, clip, hit.focused);
@@ -6167,7 +6274,7 @@ pub(super) fn draw_choice(
         }
         let x = shown.left() + cols.label_left;
         let (label_top, label_bottom) = measured_face.as_ref().filter(|face| face.stacked)
-            .map_or((shown.top(), shown.bottom()), |face| {
+            .map_or_else(|| layout.theme_caption_bounds(shown), |face| {
                 (shown.top() + face.padding(), selector.top() - face.gap())
             });
         let label_rect = Rect::from_min_max(
