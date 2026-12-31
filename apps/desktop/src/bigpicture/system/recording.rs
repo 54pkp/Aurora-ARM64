@@ -15751,6 +15751,153 @@ mod w33_qam_readback_tests {
     }
 
     #[test]
+    fn w53_recording_properties_explains_fresh_backend_failure_without_arming_review() {
+        use crate::bigpicture::settings::recording_property_input::{
+            recording_property_backend_failure as failure, recording_property_idle_backend as idle,
+            recording_property_scope_target, recording_property_unknown, RecordingPropertyInput, RecordingPropertyRows,
+        };
+        use crate::bigpicture::BigPicture;
+        use crate::app::client_lifecycle::RecentRecordingState;
+        const REASON: &str = "Recording unavailable: GStreamer pipewiresrc plugin not installed";
+        let (mut manager, scope) = fixture();
+        let healthy = manager.backend_override.take().unwrap();
+        let missing = BackendCaps {
+            unavailable_reason: BackendUnavailableReason::MissingPipeWirePlugin,
+            ..BackendCaps::default()
+        };
+        let probe = Mutex::new(ProbeCell::default());
+        manager.backend_override = Some(missing.clone());
+        let mut ctl = recording_property_unknown();
+        ctl.mode = RecordingMode::Manual;
+        ctl.app_id = Some(scope.app_id);
+        ctl.state = manager.try_state_for_scope(&scope);
+        ctl.can_review = manager.recording_review_ready();
+        assert!(!ctl.can_review);
+        assert_eq!(ctl.state, Some(RecordingState::Idle));
+        let mut lifecycle = crate::app::client_lifecycle::RecordingUiLifecycle::default();
+        let launch = Some((scope.account, scope.app_id, scope.session));
+        lifecycle.bind_session(Some(scope.account), 3, launch);
+        lifecycle.observe(&scope);
+        assert_eq!(recording_property_scope_target(&lifecycle, launch, 3, ctl.app_id), Some(&scope));
+        assert!(recording_property_scope_target(&lifecycle, launch, 4, ctl.app_id).is_none());
+        assert!(recording_property_scope_target(&lifecycle, None, 3, ctl.app_id).is_none());
+        assert!(recording_property_scope_target(&lifecycle,
+            Some((scope.account, scope.app_id, scope.session + 1)), 3, ctl.app_id).is_none());
+        manager.backend_override = None;
+        let project = |manager: &RecordingManager, ctl: &crate::bigpicture::RecordingControlSnapshot,
+                       scope: &RecordingScope, probe: &Mutex<ProbeCell>| {
+            failure(manager.config().mode, ctl, scope, manager.running_scope().as_ref(),
+                || manager.try_qam_readback_with_probe(scope, Some(probe)))
+        };
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        probe.lock().unwrap().finish(Instant::now(), Ok(BackendDiscovery {
+            caps: missing,
+            ..BackendDiscovery::default()
+        }));
+        let reason = project(&manager, &ctl, &scope, &probe);
+        assert_eq!(reason, Some(REASON));
+        assert_eq!(idle(true, false, &ctl, reason), (Some(REASON), false));
+        assert_eq!(RecordingPropertyInput { current: true, can_review: idle(true, false, &ctl, reason).1,
+            ..Default::default() }.rows(), RecordingPropertyRows::None);
+        for other in [
+            RecordingScope { account: scope.account + 1, ..scope.clone() },
+            RecordingScope { app_id: scope.app_id + 1, ..scope.clone() },
+            RecordingScope { session: scope.session + 1, ..scope.clone() },
+            RecordingScope { output: "replacement".into(), ..scope.clone() },
+        ] {
+            assert_eq!(failure(RecordingMode::Manual, &ctl, &other, Some(&scope),
+                || panic!("foreign scope must not read cache")), None);
+        }
+        assert_eq!(failure(RecordingMode::Off, &ctl, &scope, Some(&scope),
+            || panic!("master Off must not read cache")), None);
+        ctl.mode = RecordingMode::Off;
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        ctl.mode = RecordingMode::Manual;
+        assert_eq!(idle(false, false, &ctl, reason), (None, false));
+        assert_eq!(idle(true, true, &ctl, reason), (None, false));
+        ctl.recent = Some(RecentRecordingState::Saving);
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        ctl.recent = None;
+        ctl.reviewing = true;
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        ctl.reviewing = false;
+        ctl.state = Some(RecordingState::Saving);
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        ctl.state = Some(RecordingState::Idle);
+        assert_eq!(failure(RecordingMode::Manual, &ctl, &scope, Some(&scope),
+            || Some((RecordingState::Saving, Err(REASON)))), None);
+        manager.observed = Some((scope.clone(), Instant::now() - Duration::from_secs(2)));
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+        manager.observed = Some((scope.clone(), Instant::now()));
+        probe.lock().unwrap().checked.as_mut().unwrap().0 = Instant::now() - Duration::from_secs(60);
+        assert_eq!(project(&manager, &ctl, &scope, &probe), None);
+
+        // Paint the actual Properties manage card status, using the same
+        // language-safe reason mapper as capture_unavailable_label, without
+        // modifying process-wide locale during parallel tests.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            for scale in [1.0_f32, 1.5] {
+                for mode in [RecordingMode::Manual, RecordingMode::Background] {
+                    manager.config.mode = mode;
+                    ctl.mode = mode;
+                    manager.observed = Some((scope.clone(), Instant::now()));
+                    probe.lock().unwrap().finish(Instant::now(), Ok(BackendDiscovery {
+                        caps: BackendCaps {
+                            unavailable_reason: BackendUnavailableReason::MissingPipeWirePlugin,
+                            ..BackendCaps::default()
+                        },
+                        ..BackendDiscovery::default()
+                    }));
+                    let (reason, review) = idle(true, false, &ctl, project(&manager, &ctl, &scope, &probe));
+                    assert_eq!((reason, review), (Some(REASON), false));
+                    let label = capture_reason_for_language(reason.unwrap(), CaptureStatusKind::Unavailable, lang);
+                    assert_eq!(label, i18n::tr_for_language(lang, REASON));
+                    assert_ne!(label, REASON);
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 540.))),
+                        ..Default::default()
+                    }, |ui| {
+                        let card = BigPicture::measure_recording_manage_card(
+                            ui.painter(), egui::pos2(0., 0.), 610., scale, 96. * scale,
+                            i18n::tr_for_language(lang, "Game Recording"), label,
+                            i18n::tr_for_language(lang, "Existing recordings remain on this device."),
+                            i18n::tr_for_language(lang, "Manage Game Recording"),
+                            egui::FontId::proportional(16. * scale), egui::FontId::proportional(14. * scale));
+                        let full = !card.status.elided;
+                        let rect = crate::bigpicture::paint::line_galley(ui.painter(), card.status_at,
+                            egui::Align2::LEFT_TOP, label, card.status, egui::Color32::WHITE);
+                        painted = Some((full, card.card.contains_rect(rect),
+                            !card.button.intersects(rect)));
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        assert_eq!(painted, Some((true, true, true)));
+                        assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                        assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.job.text == label)));
+                    });
+                }
+            }
+        }
+        probe.lock().unwrap().finish(Instant::now(), Ok(BackendDiscovery {
+            caps: healthy.clone(), ..BackendDiscovery::default()
+        }));
+        manager.backend_override = Some(healthy);
+        manager.observed = Some((scope.clone(), Instant::now()));
+        ctl.can_review = manager.recording_review_ready();
+        assert!(ctl.can_review);
+        let reason = project(&manager, &ctl, &scope, &probe);
+        assert_eq!(idle(true, false, &ctl, reason), (None, true));
+        assert_eq!(RecordingPropertyInput { current: true, can_review: ctl.can_review,
+            ..Default::default() }.rows(), RecordingPropertyRows::Review);
+        assert!(manager.capture_scope.is_none());
+        assert!(manager.consent.is_none());
+    }
+
+    #[test]
     fn w33_qam_readback_returns_before_save_or_probe_lock_is_released() {
         for hold_probe in [false, true] {
             let (mut manager, scope) = fixture();

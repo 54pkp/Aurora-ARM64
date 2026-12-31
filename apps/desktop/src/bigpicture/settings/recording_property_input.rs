@@ -109,6 +109,51 @@ pub(in crate::bigpicture) fn try_recording_property_config() -> Option<(Recordin
         (manager.config().mode, manager.config().buffer_minutes))
 }
 
+/// Passive backend failure evidence is not a review grant. Require an exact,
+/// still-live output observation (not a covered/sealed scope) and an Idle
+/// read from the same manager. A second read can race worker transitions;
+/// only its own Idle failure qualifies.
+pub(in crate::bigpicture) fn recording_property_backend_failure(
+    master: RecordingMode,
+    ctl: &RecordingControlSnapshot,
+    target: &recording::RecordingScope,
+    live: Option<&recording::RecordingScope>,
+    read: impl FnOnce() -> Option<(RecordingState, Result<(), &'static str>)>,
+) -> Option<&'static str> {
+    if master == RecordingMode::Off || ctl.mode == RecordingMode::Off
+        || ctl.app_id != Some(target.app_id) || live != Some(target)
+        || !matches!(ctl.state.as_ref(), Some(RecordingState::Idle))
+        || ctl.reviewing || ctl.awaiting_return || ctl.review_elsewhere
+        || ctl.manual_ticket.is_some() || ctl.can_revoke || ctl.recent.is_some()
+    { return None; }
+    match read()? {
+        (RecordingState::Idle, Err(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
+/// A failed backend can explain the idle card even when no Review row is
+/// authorized. It never creates an action or changes the existing review gate.
+pub(in crate::bigpicture) fn recording_property_idle_backend(
+    current: bool, saving: bool, ctl: &RecordingControlSnapshot, failure: Option<&'static str>,
+) -> (Option<&'static str>, bool) {
+    let idle = current && matches!(ctl.state.as_ref(), Some(RecordingState::Idle));
+    let failure = failure.filter(|_| idle && !saving && !ctl.reviewing
+        && !ctl.awaiting_return && !ctl.review_elsewhere && ctl.manual_ticket.is_none());
+    let review_eligible = idle && !saving && ctl.can_review && failure.is_none();
+    (failure, review_eligible)
+}
+
+/// The same owner/login/launch witness as project_recording_controls is
+/// required for both passive reads. A matching app number alone is not proof.
+pub(in crate::bigpicture) fn recording_property_scope_target<'a>(
+    ui: &'a crate::app::client_lifecycle::RecordingUiLifecycle,
+    observed: Option<(u64, AppId, u64)>, login: u64, app_id: Option<AppId>,
+) -> Option<&'a recording::RecordingScope> {
+    let launch = observed.filter(|&(owner, _, _)| ui.matches_session(owner, login, observed));
+    ui.target(launch).filter(|scope| app_id == Some(scope.app_id))
+}
+
 pub(in crate::bigpicture) fn try_recording_property_snapshot(app: &SteamApp)
     -> Option<(RecordingMode, u16, RecordingControlSnapshot, RecordingPropertyReadback)>
 {
@@ -117,15 +162,13 @@ pub(in crate::bigpicture) fn try_recording_property_snapshot(app: &SteamApp)
         let ctl = project_recording_controls(app, RecordingSurface::Settings, manager, true)?;
         // Both reads remain passive and are bound to this exact projected target.
         let target = (!app.recording_private_surface() && !app.demo && !app.exiting)
-            .then(|| app.recording_ui.target(recording_identity(app))).flatten()
-            .filter(|scope| ctl.app_id == Some(scope.app_id));
+            .then(|| recording_property_scope_target(&app.recording_ui, recording_identity(app),
+                app.state.launch_epoch, ctl.app_id)).flatten();
         let source = target.and_then(|scope| manager.scope_capability_readback(scope));
-        let backend_unavailable = if matches!(ctl.state.as_ref(), Some(RecordingState::Idle))
-            && ctl.can_review && !ctl.reviewing && !ctl.awaiting_return
-            && !ctl.review_elsewhere && ctl.manual_ticket.is_none()
-        {
-            target.and_then(|scope| manager.try_qam_readback(scope).and_then(|(_, readiness)| readiness.err()))
-        } else { None };
+        let backend_unavailable = target.and_then(|scope| recording_property_backend_failure(
+            config.mode, &ctl, scope, manager.running_scope().as_ref(),
+            || manager.try_qam_readback(scope),
+        ));
         Some((config.mode, config.buffer_minutes, ctl, RecordingPropertyReadback { source, backend_unavailable }))
     }).flatten()
 }
