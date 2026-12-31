@@ -3092,6 +3092,7 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
 }
 
 const RECORDED_STORAGE_ENTRY: &str = "storage-recorded-across-libraries";
+const RECORDED_STORAGE_APP_PREFIX: &str = "storage-recorded-rank-app-";
 const RECORDED_STORAGE_LIMIT: usize = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3208,7 +3209,20 @@ fn recorded_storage_key(ctx: &egui::Context) -> Id {
     Id::unique(("bp-storage-recorded-rank-visit", ctx.viewport_id()))
 }
 fn recorded_storage_row(key: &str) -> Id { Id::unique(("bp-set-row", STORAGE, key)) }
-fn recorded_storage_app_key(id: model::AppId) -> String { format!("storage-recorded-rank-app-{id}") }
+fn recorded_storage_app_key(id: model::AppId) -> String { format!("{RECORDED_STORAGE_APP_PREFIX}{id}") }
+
+// Only the read-only ranking has Back first and no other actionable rows
+// except the AppID-keyed disclosures. The root uses the same key to open it.
+pub(super) fn recorded_rank_back_id(rows: &[Row]) -> Option<Id> {
+    let (Row::Button { key, icon, act: Act::Effect(_), .. }, tail) = rows.split_first()? else {
+        return None;
+    };
+    (key == RECORDED_STORAGE_ENTRY && *icon == icons::ARROW_LEFT && tail.iter().all(|row| match row {
+        Row::Info { .. } => true,
+        Row::Button { key, act: Act::Effect(_), .. } => key.starts_with(RECORDED_STORAGE_APP_PREFIX),
+        _ => false,
+    })).then(|| recorded_storage_row(RECORDED_STORAGE_ENTRY))
+}
 
 fn recorded_storage_visit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordedStorageVisit> {
     let key = recorded_storage_key(ctx);

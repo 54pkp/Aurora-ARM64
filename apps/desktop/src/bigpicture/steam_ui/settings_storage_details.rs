@@ -364,6 +364,7 @@ pub(super) struct StorageRootFocusRows {
     ids: Vec<Id>,
     layout: Vec<Id>,
     has_bar: bool,
+    recorded_back: Option<Id>,
     details_row: Option<Id>,
     media_rows: Vec<(StorageMediaAction, Id)>,
 }
@@ -371,6 +372,7 @@ impl StorageRootFocusRows {
     pub(super) fn from_rows(rows: &[super::Row]) -> Self {
         use super::{Act,Row};
         let mut out=Self::default();
+        out.recorded_back = super::downloads::recorded_rank_back_id(rows);
         for row in rows {
             if let Row::StorageTabs{tabs,selected}=row {
                 if out.selected.is_some() || !out.tabs.is_empty() {
@@ -503,6 +505,15 @@ impl StorageRootFocusRows {
             .filter(|id| self.contains(*id))
     }
     pub(super) fn focus_after_change(&self, old:Option<&Self>, requested:Option<Id>)->Option<Id> {
+        // A rank has no selected mount. Only a unique, still-present disclosure
+        // from the same adjacent visit may survive a new receipt or reordering.
+        if let Some(back) = self.recorded_back.filter(|id| self.contains(*id)) {
+            let id = requested?;
+            if id == back { return Some(back); }
+            let prior = old.filter(|p| p.recorded_back == Some(back) && p.contains(id))?;
+            if !prior.contains(back) { return None; }
+            return Some(if self.contains(id) { id } else { back });
+        }
         // A volume explicitly selected on the preceding frame is already the
         // exact current tab. Preserve it, not the previous volume's copy.
         if requested.is_some() && requested==self.selected_tab() {return requested;}
@@ -3481,6 +3492,38 @@ mod tests {
             key:copy.row_key(), icon:icons::DRIVES, label:"Fixture".into(), danger:false,
             checked:false, act:super::super::Act::InspectStorageCopy(copy.clone()) }));
         StorageRootFocusRows::from_rows(&rows)
+    }
+
+    #[test]
+    fn w53_recorded_rank_keeps_only_live_unique_focus_in_an_adjacent_visit() {
+        use super::super::{act, action_row};
+        let back = "storage-recorded-across-libraries";
+        let app = "storage-recorded-rank-app-42";
+        let other = "storage-recorded-rank-app-7";
+        let id = |key: &str| Id::unique(("bp-set-row", STORAGE, key));
+        let project = |keys: &[&str]| {
+            let mut rows = vec![action_row(back, icons::ARROW_LEFT, "Back", act(|_, _, _| {}))];
+            rows.extend(keys.iter().map(|key| action_row(key, icons::INFO, "Same", act(|_, _, _| {}))));
+            StorageRootFocusRows::from_rows(&rows)
+        };
+        let before = project(&[app, other]);
+        let after = project(&[other, app]);
+        let duplicate = project(&[app, app]);
+        let scope = StorageRootFocusScope { visit: 1, opened: 2, owner: Some(9), login: 3,
+            connection: Some(4), viewport: egui::ViewportId::ROOT };
+        let (visit, _, _) = StorageRootFocusVisit::advance(None, 12, scope, before, false, false);
+        let prior = visit.prior_rows(scope, 13);
+        let request = Some(id(app));
+        assert_eq!(after.focus_after_change(prior, request), request);
+        assert_eq!(project(&[other]).focus_after_change(prior, request), Some(id(back)));
+        assert_eq!(duplicate.focus_after_change(prior, request), Some(id(back)));
+        assert_eq!(after.focus_after_change(Some(&duplicate), request), None);
+        assert_eq!(after.focus_after_change(visit.prior_rows(scope, 14), request), None);
+        assert_eq!(after.focus_after_change(visit.prior_rows(StorageRootFocusScope {
+            login: 4, ..scope
+        }, 13), request), None);
+        assert_eq!(project(&[app, "other-control"]).focus_after_change(prior, request), None);
+        assert_eq!(after.focus_after_change(None, Some(id(back))), Some(id(back)));
     }
 
     #[test]
