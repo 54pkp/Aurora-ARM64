@@ -1381,11 +1381,11 @@ mod tests {
                 i18n::set_language(lang);
                 let ctx = egui::Context::default();
                 let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-                let mut app = crate::app::SteamApp::new(&cc, None);
+                let mut app = super::super::replay_host::app(&cc);
                 app.demo = false;
                 app.state = quick_chat_login(17, 3);
                 app.prefs.bigpicture_instant_menus = true;
-                let mut bp = BigPicture::default();
+                let mut bp = super::super::replay_host::page();
                 bp.active = true;
                 bp.settings.osk_prefs_loaded = true;
                 steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
@@ -1522,10 +1522,10 @@ mod tests {
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
         store::disable_for_preview().unwrap();
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = super::super::replay_host::app(&cc);
         app.demo = false;
         app.state = quick_chat_login(17, 3);
-        let mut bp = BigPicture::default();
+        let mut bp = super::super::replay_host::page();
         bp.active = true;
         bp.settings.osk_prefs_loaded = true;
         let ctx = egui::Context::default();
@@ -1635,7 +1635,7 @@ mod tests {
         let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
         store::disable_for_preview().unwrap();
         let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app=crate::app::SteamApp::new(&cc,None);app.demo=false;
+        let mut app=super::super::replay_host::app(&cc);app.demo=false;
         let screen = Rect::from_min_size(pos2(0., 0.), vec2(
             if case == QuickChatCase::RejectedInput { 960.0 } else { 1280.0 }, 720.0));
         let enter=||Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
@@ -1652,7 +1652,7 @@ mod tests {
             app.state = quick_chat_login(17, 3);
             let ctx=egui::Context::default();
             let mut textures=FrameTextures::default();
-            let mut bp=BigPicture::default();bp.active=true;
+            let mut bp=super::super::replay_host::page();bp.active=true;
             steam_skin_switch::publish_active_skin(&ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.sync_skin_with_ctx(&ctx);bp.open_settings_at(KEYBOARD,1.0);
             bp.settings.osk_prefs_loaded=true;
@@ -2062,7 +2062,7 @@ mod tests {
             .unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = super::super::replay_host::app(&cc);
         app.demo = false;
         app.state = client::State::default();
         for event in [
@@ -2085,7 +2085,7 @@ mod tests {
                     let requests = requests.clone();
                     move |info| requests.lock().unwrap().push(info.delay)
                 });
-                let mut bp = BigPicture::default();
+                let mut bp = super::super::replay_host::page();
                 bp.active = true;
                 steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
                 bp.sync_skin_with_ctx(&ctx);
@@ -2764,7 +2764,7 @@ mod tests {
             .unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = super::super::replay_host::app(&cc);
         app.demo = false;
 
         let mouse = |pos, pressed| Event::PointerButton {
@@ -2786,7 +2786,7 @@ mod tests {
             i18n::set_language(i18n::Lang::English);
             let ctx = egui::Context::default();
             let mut textures = FrameTextures::default();
-            let mut bp = BigPicture::default();
+            let mut bp = super::super::replay_host::page();
             bp.active = true;
             steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.sync_skin_with_ctx(&ctx);

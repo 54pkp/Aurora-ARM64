@@ -5310,6 +5310,22 @@ mod w52_osk_position_settings_tests {
 }
 
 #[cfg(test)]
+mod replay_host {
+    use super::BigPicture;
+
+    // Keep construction of the two large fixtures out of the layout stack.
+    #[inline(never)]
+    pub(super) fn app(cc: &eframe::CreationContext<'_>) -> Box<crate::app::SteamApp> {
+        Box::new(crate::app::SteamApp::new(cc, None))
+    }
+
+    #[inline(never)]
+    pub(super) fn page() -> Box<BigPicture> {
+        Box::default()
+    }
+}
+
+#[cfg(test)]
 mod w53_m29i_keyboard_visit_tests {
     use super::*;
 
@@ -5338,7 +5354,7 @@ mod w53_m29i_keyboard_visit_tests {
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = super::replay_host::app(&cc);
         app.prefs.bigpicture_instant_menus = true;
         run(&ctx, &mut app, &dir);
         println!("{DONE}");
@@ -5395,7 +5411,7 @@ mod w53_m29i_keyboard_visit_tests {
             assert_eq!(OskPreferences::default_store_path().as_deref(), Some(path.as_path()));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-            let mut bp = BigPicture::default();
+            let mut bp = super::replay_host::page();
             bp.active = true;
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.open_settings_at(KEYBOARD, 1.0);
@@ -5465,7 +5481,7 @@ mod w53_m29i_keyboard_visit_tests {
         with_isolated_keyboard_host(|ctx, app, _dir| {
             let store_path = OskPreferences::default_store_path().expect("isolated store path");
             let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-            let mut bp = BigPicture::default();
+            let mut bp = super::replay_host::page();
             bp.active = true;
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.open_settings_at(KEYBOARD, 1.0);
@@ -5622,7 +5638,7 @@ mod w53_m29i_keyboard_visit_tests {
                 let _ = std::fs::remove_file(&store_path);
                 let ctx = egui::Context::default();
                 ui::install_fonts(&ctx);
-                let mut bp = BigPicture::default();
+                let mut bp = super::replay_host::page();
                 bp.active = true;
                 apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
                 bp.sync_skin_with_ctx(&ctx);
@@ -5744,7 +5760,7 @@ mod w53_m29k_notify_policy_tests {
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = crate::app::SteamApp::new(&cc, None);
+        let mut app = super::replay_host::app(&cc);
         app.prefs.bigpicture_instant_menus = true;
         run(&ctx, &mut app);
         println!("{DONE}");
@@ -5814,7 +5830,7 @@ mod w53_m29k_notify_policy_tests {
             assert_eq!(client::store::config_dir_for_read().as_path(), root);
             assert_eq!(client::store::config_dir().as_path(), root);
             let path = root.join(NOTIF_RULES_FILENAME);
-            let mut bp = BigPicture::default();
+            let mut bp = super::replay_host::page();
             bp.active = true;
             apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(ctx);
@@ -5966,7 +5982,7 @@ mod w53_m29k_notify_policy_tests {
 
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 600.0));
             let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
-            let mut bp = BigPicture::default();
+            let mut bp = super::replay_host::page();
             bp.active = true;
             apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(ctx);
