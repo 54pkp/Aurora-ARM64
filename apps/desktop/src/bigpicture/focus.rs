@@ -208,15 +208,7 @@ pub struct Hit {
     pub response: Option<egui::Response>,
 }
 
-// ROOT viewport IDs and frame counters are only unique inside their egui
-// context. Keep an anonymous context-local token instead of retaining a
-// Context handle in every Focus (some controls themselves live in UI memory).
-pub(super) fn input_context_id(ctx: &egui::Context) -> u64 {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let id = Id::unique("w41-focus-context-owner");
-    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
-}
+pub(super) use super::frame_pacer::input_context_id;
 
 // Pointer retirement classification is shared with the actual drawer drag
 // reader; no fabricated pointer release or input injection is needed.

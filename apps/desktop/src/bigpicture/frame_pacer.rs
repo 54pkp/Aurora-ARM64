@@ -315,8 +315,18 @@ pub(super) fn enter_frame_cap_wait_at(
     )
 }
 
+// ROOT viewport IDs and frame counters are only unique inside their egui
+// context. Keep an anonymous context-local token instead of retaining a
+// Context handle in every Focus (some controls themselves live in UI memory).
+pub(super) fn input_context_id(ctx: &egui::Context) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let id = egui::Id::unique("w41-focus-context-owner");
+    ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || NEXT.fetch_add(1, Ordering::Relaxed)))
+}
+
 fn root_scroll_owner(ctx: &egui::Context) -> RootScrollOwner {
-    (super::focus::input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr())
+    (input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr())
 }
 
 pub(super) fn owns_root_scroll(ctx: &egui::Context) -> bool {
@@ -641,6 +651,60 @@ fn min_opt(current: Option<u64>, candidate: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_pacer_root_scroll_rejects_other_context_viewport_and_frame() {
+        use crate::test_textures::FrameTextures;
+
+        let ctx = egui::Context::default();
+        let clone = ctx.clone();
+        let independent = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let start = Instant::now();
+        let root = egui::ViewportId::ROOT;
+        let child = egui::ViewportId::from_hash_of("pacer-context-auxiliary");
+        let initial = root_scroll_owner(&ctx);
+        let mut owner_guard = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let current = ui.ctx();
+            assert_eq!(root_scroll_owner(current), initial);
+            owner_guard.get_or_insert_with(|| {
+                enter_frame_cap_wait_at(Some(current), Some(CAP_60FPS_INTERVAL), start)
+            });
+            assert!(owns_root_scroll(current));
+            assert!(owns_root_scroll(&clone));
+            let independent_owner = root_scroll_owner(&independent);
+            assert_eq!((independent_owner.1, independent_owner.2), (initial.1, initial.2));
+            assert_ne!(independent_owner.0, initial.0);
+            assert!(!owns_root_scroll(&independent));
+        });
+        textures.finish(&mut out);
+
+        let mut raw = egui::RawInput { viewport_id: child, ..Default::default() };
+        raw.viewports.entry(child).or_default().parent = Some(root);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let auxiliary = root_scroll_owner(ui.ctx());
+            assert_eq!((auxiliary.0, auxiliary.1, auxiliary.2), (initial.0, child, initial.2));
+            assert!(!owns_root_scroll(ui.ctx()));
+            let _auxiliary_guard = enter_frame_cap_wait_at(Some(ui.ctx()), None, start);
+            assert!(!owns_root_scroll(ui.ctx()));
+        });
+        textures.finish(&mut out);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let next = root_scroll_owner(ui.ctx());
+            assert_eq!((next.0, next.1), (initial.0, root));
+            assert!(next.2 > initial.2);
+            assert!(!owns_root_scroll(ui.ctx()));
+            let _new_guard = enter_frame_cap_wait_at(Some(ui.ctx()), None, start);
+            assert!(owns_root_scroll(ui.ctx()));
+            assert!(owns_root_scroll(&clone));
+        });
+        textures.finish(&mut out);
+        assert!(owner_guard.is_some());
+        drop(owner_guard);
+        assert!(!owns_root_scroll(&ctx));
+    }
 
     #[test]
     fn drawer_page_marker_is_scoped_and_restores_nested_passes() {
