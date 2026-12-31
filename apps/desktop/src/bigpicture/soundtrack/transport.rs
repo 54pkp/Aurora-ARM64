@@ -459,8 +459,15 @@ impl PlaybackEvents {
     }
 }
 
+enum ReadbackProbe {
+    Confirmed(bool, ClockValues, PlayerMix),
+    OutputAbsent,
+    Unavailable,
+}
+
 enum PlaybackRead {
     State(Option<(bool,ClockValues,PlayerMix)>),
+    OutputAbsent,
     Eof,
     PausedSeekEof,
 }
@@ -554,7 +561,7 @@ fn clock_values_peer<S: Read + Write>(
 
 fn readback_peer<S: Read + Write>(
     ipc: &mut BufReader<S>, serial: &mut u64, events: &mut PlaybackEvents,
-) -> io::Result<Option<(bool, ClockValues, PlayerMix)>> {
+) -> io::Result<ReadbackProbe> {
     let began = ClockStamp::now();
     let path = get_peer(ipc, serial, events, "path")?;
     if path.as_str() != Some("fd://0") {
@@ -568,7 +575,7 @@ fn readback_peer<S: Read + Write>(
                 return Err(denied());
             }
         }
-        return Ok(None);
+        return Ok(ReadbackProbe::Unavailable);
     }
     let ao = get_peer(ipc, serial, events, "current-ao")?;
     if ao.as_str() != Some("pipewire") {
@@ -579,18 +586,23 @@ fn readback_peer<S: Read + Write>(
                 events.end = Some(EndLatch::Invalid);
                 return Err(denied());
             }
+            return Ok(ReadbackProbe::Unavailable);
         }
-        return Ok(None);
+        return Ok(ReadbackProbe::OutputAbsent);
     }
     if !audio_output(&get_peer(ipc, serial, events, "audio-out-params")?) {
-        return Ok(None);
+        return Ok(ReadbackProbe::OutputAbsent);
     }
     let Some(paused) = get_peer(ipc, serial, events, "pause")?.as_bool() else {
-        return Ok(None);
+        return Ok(ReadbackProbe::Unavailable);
     };
     let values = clock_values_peer(ipc, serial, events)?;
     let mix = mixer_peer(ipc, serial, events)?;
-    Ok(ClockStamp::now().fresh_since(began).then_some((paused, values, mix)))
+    Ok(if ClockStamp::now().fresh_since(began) {
+        ReadbackProbe::Confirmed(paused, values, mix)
+    } else {
+        ReadbackProbe::Unavailable
+    })
 }
 
 fn truth_peer<S: Read + Write>(
@@ -609,9 +621,20 @@ fn truth_peer<S: Read + Write>(
         PlaybackEnd::PausedSeekEof => return Ok(PlaybackRead::PausedSeekEof),
         PlaybackEnd::None => {}
     }
-    let read = read?;
-    events.note_readback(read.map(|(paused, _, _)| paused), ClockStamp::now());
-    Ok(PlaybackRead::State(read))
+    match read? {
+        ReadbackProbe::Confirmed(paused, values, mix) => {
+            events.note_readback(Some(paused), ClockStamp::now());
+            Ok(PlaybackRead::State(Some((paused, values, mix))))
+        }
+        ReadbackProbe::OutputAbsent => {
+            events.note_readback(None, ClockStamp::now());
+            Ok(PlaybackRead::OutputAbsent)
+        }
+        ReadbackProbe::Unavailable => {
+            events.note_readback(None, ClockStamp::now());
+            Ok(PlaybackRead::State(None))
+        }
+    }
 }
 
 fn seek_peer<S: Read + Write>(
@@ -662,6 +685,34 @@ fn seek_peer<S: Read + Write>(
     }
 }
 
+fn apply_plan_setting(
+    plan: &mut PlaybackPlan,
+    intent: PlaybackIntent,
+    idx: usize,
+    change: SettingChange,
+) -> bool {
+    match change {
+        SettingChange::Repeat { from } => {
+            let album = intent == PlaybackIntent::Album;
+            if plan.repeat != from || (!album && from == RepeatMode::All) {
+                return false;
+            }
+            plan.repeat = from.next(album);
+            true
+        }
+        SettingChange::Shuffle { from } => {
+            if intent != PlaybackIntent::Album || plan.order.len() <= 1 || plan.shuffle != from {
+                return false;
+            }
+            use std::hash::BuildHasher;
+            let random = std::collections::hash_map::RandomState::new();
+            plan.set_shuffle(idx, !from, |entry| random.hash_one(entry));
+            true
+        }
+        SettingChange::Volume { .. } | SettingChange::Mute { .. } => false,
+    }
+}
+
 fn apply_player_setting_peer<S: Read + Write>(
     ipc: &mut BufReader<S>,
     serial: &mut u64,
@@ -676,7 +727,7 @@ fn apply_player_setting_peer<S: Read + Write>(
     match truth_peer(ipc, serial, events)? {
         PlaybackRead::Eof => Ok(PlaybackEnd::Eof),
         PlaybackRead::PausedSeekEof => Ok(PlaybackEnd::PausedSeekEof),
-        PlaybackRead::State(None) => Ok(PlaybackEnd::None),
+        PlaybackRead::State(None) | PlaybackRead::OutputAbsent => Ok(PlaybackEnd::None),
         PlaybackRead::State(Some((_, _, mix))) => {
             if can_write()? && change.admits(settings_for(mix)) {
                 match change {
@@ -688,13 +739,8 @@ fn apply_player_setting_peer<S: Read + Write>(
                     SettingChange::Mute { from } => {
                         let _accepted = set_mixer_peer(ipc, serial, events, "mute", json!(!from))?;
                     }
-                    SettingChange::Repeat { from } => {
-                        plan.repeat = from.next(intent == PlaybackIntent::Album);
-                    }
-                    SettingChange::Shuffle { from } => {
-                        use std::hash::BuildHasher;
-                        let random = std::collections::hash_map::RandomState::new();
-                        plan.set_shuffle(idx, !from, |entry| random.hash_one(entry));
+                    SettingChange::Repeat { .. } | SettingChange::Shuffle { .. } => {
+                        apply_plan_setting(plan, intent, idx, change);
                     }
                 }
                 return events.end_state(ClockStamp::now());
@@ -902,6 +948,44 @@ fn prepare_skip<H>(
     Some(PreparedSkip { idx, handle })
 }
 
+struct OutputMonitor {
+    since: ClockStamp,
+    confirmed: bool,
+    paused_for_loss: bool,
+}
+impl OutputMonitor {
+    fn new(now: ClockStamp) -> Self {
+        Self { since: now, confirmed: false, paused_for_loss: false }
+    }
+    fn observe_state(
+        &mut self,
+        confirmed_output: bool,
+        output_absent: bool,
+        now: ClockStamp,
+        pause_on_loss: impl FnOnce() -> io::Result<bool>,
+    ) -> io::Result<()> {
+        if confirmed_output {
+            self.since = now;
+            self.confirmed = true;
+            self.paused_for_loss = false;
+            return Ok(());
+        }
+        // Once PipeWire output has been confirmed, device loss pauses the managed
+        // player and keeps the session suspended so reconnect preserves queue/mode.
+        if output_absent && self.confirmed {
+            if !self.paused_for_loss && pause_on_loss()? {
+                self.paused_for_loss = true;
+            }
+            self.since = now;
+            return Ok(());
+        }
+        if !now.within(self.since, Duration::from_secs(4)) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+}
+
 struct Playing {
     token: u64,
     grant: Grant,
@@ -912,7 +996,7 @@ struct Playing {
     player: Player,
     plan: PlaybackPlan,
     mix: PlayerMix,
-    since: Instant,
+    output: OutputMonitor,
 }
 impl Playing {
     fn start(
@@ -969,7 +1053,7 @@ impl Playing {
             idx,
             generation,
             player, plan, mix,
-            since: Instant::now(),
+            output: OutputMonitor::new(ClockStamp::now()),
         })
     }
     fn advance(self, s: &Shared) -> io::Result<Option<Self>> {
@@ -1025,16 +1109,32 @@ impl Playing {
         // its clock under the same path after a rescan, or treat its EOF as
         // permission to advance. The worker retires this generation on error.
         self.verify_source()?;
-        let read = match truth {
-            PlaybackRead::State(read) => read,
+        let (read, output_absent) = match truth {
+            PlaybackRead::State(read) => (read, false),
+            PlaybackRead::OutputAbsent => (None, true),
             PlaybackRead::PausedSeekEof => {
                 return self.reload_paused_after_seek_eof(s, None).map(Some);
             }
             PlaybackRead::Eof => {
-                let defer = s.lock().map_err(|_| denied())?.as_mut().is_some_and(|a| {
-                    a.retire_started_for_eof(self.token, &self.grant, self.generation);
-                    a.defer_album_end_for_skip(self.token, &self.grant, self.generation, ClockStamp::now())
-                });
+                let now = ClockStamp::now();
+                let (defer, plan_change) = {
+                    let mut slot = s.lock().map_err(|_| denied())?;
+                    if let Some(a) = slot.as_mut() {
+                        a.retire_started_for_eof(self.token, &self.grant, self.generation);
+                        let plan_change = a.take_unstarted_plan_change_for_eof(
+                            self.token, &self.grant, self.generation, now,
+                        );
+                        let defer = a.defer_album_end_for_skip(
+                            self.token, &self.grant, self.generation, now,
+                        );
+                        (defer, plan_change)
+                    } else {
+                        (false, None)
+                    }
+                };
+                if let Some(change) = plan_change {
+                    apply_plan_setting(&mut self.plan, self.intent, self.idx, change);
+                }
                 if defer {
                     // The original command is already queued. Let the same
                     // worker consume it normally; do not send or retarget it.
@@ -1043,6 +1143,9 @@ impl Playing {
                 return self.advance(s);
             }
         };
+        self.output.observe_state(read.is_some(), output_absent, ClockStamp::now(), || {
+            self.player.pause(true)
+        })?;
         let mut v = s.lock().map_err(|_| denied())?;
         let a = v
             .as_mut()
@@ -1066,12 +1169,8 @@ impl Playing {
         if let Some((_,_,mix)) = read {
             self.mix = mix;
             a.worker_settings_readback(self.token, &self.grant, self.generation, self.settings(mix), seen);
-            self.since = Instant::now();
-        } else if a.latest_generation == Some(self.generation) && a.pending.is_none() {
-            a.output_unknown = Some((self.generation, seen));
-        }
-        if self.since.elapsed() > Duration::from_secs(4) {
-            return Err(denied());
+        } else {
+            a.note_output_unknown(self.token, &self.grant, self.generation, seen);
         }
         Ok(Some(self))
     }
@@ -1255,7 +1354,8 @@ impl Playing {
             Player::start(handle, track.format, s, token, mix, was_paused, live, before_spawn)
         })?;
         Ok(Self {
-            token, grant, intent, album, idx, generation, player, plan, mix, since: Instant::now(),
+            token, grant, intent, album, idx, generation, player, plan, mix,
+            output: OutputMonitor::new(ClockStamp::now()),
         })
     }
 }
@@ -2017,5 +2117,241 @@ mod tests {
         events.bind_entry(Some(7));
         events.note_readback(Some(true), ClockStamp::now());
         assert!(seek_peer(&mut ipc, &mut serial, &mut events, 59_999, true, |_| true).is_err());
+    }
+
+    #[test]
+    fn m31x_output_loss_pauses_suspends_past_4s_and_recovers_or_stops() {
+        struct FakePeer {
+            replies: io::Cursor<Vec<u8>>,
+            requests: Vec<u8>,
+        }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.requests.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let peer = |lines: &[String]| {
+            let mut body = lines.join("\n");
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            BufReader::new(FakePeer {
+                replies: io::Cursor::new(body.into_bytes()),
+                requests: Vec::new(),
+            })
+        };
+        let confirmed_lines = |base: u64, paused: bool| {
+            vec![
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":\"fd://0\"}}", base + 1),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":\"pipewire\"}}", base + 2),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":{{\"format\":\"s16\",\"samplerate\":48000,\"channel-count\":2}}}}", base + 3),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":{paused}}}", base + 4),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":12.5}}", base + 5),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":60.0}}", base + 6),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":true}}", base + 7),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":40.0}}", base + 8),
+                format!("{{\"request_id\":{},\"error\":\"success\",\"data\":false}}", base + 9),
+            ]
+        };
+
+        let start = Instant::now();
+        let at = |mono_ms, boot_ms| ClockStamp {
+            mono: start + Duration::from_millis(mono_ms),
+            boot: Some(Duration::from_millis(boot_ms)),
+        };
+
+        // Cold start without ever confirming output still fails closed after 4s (including CLOCK_BOOTTIME jump).
+        let mut cold = OutputMonitor::new(at(0, 1_000));
+        assert!(cold.observe_state(false, true, at(4_000, 5_000), || panic!("cold start should not pause")).is_ok());
+        assert!(cold.observe_state(false, true, at(4_001, 5_001), || panic!("cold start should not pause")).is_err());
+        let mut cold_suspend = OutputMonitor::new(at(0, 1_000));
+        assert!(cold_suspend.observe_state(false, true, at(50, 5_001), || panic!("boottime jump fails cold start")).is_err());
+
+        // Confirmed playback -> PipeWire output loss (current-ao: null, then audio-out-params: null)
+        // pauses mpv once, stays suspended past 4s preserving plan/queue, allows Stop, and recovers.
+        let mut lines = confirmed_lines(0, false); // req 1..=9
+        // First loss: current-ao returns null (req 10, 11), then pause_peer sends set_property pause true (req 12).
+        lines.push("{\"request_id\":10,\"error\":\"success\",\"data\":\"fd://0\"}".into());
+        lines.push("{\"request_id\":11,\"error\":\"success\",\"data\":null}".into());
+        lines.push("{\"request_id\":12,\"error\":\"success\"}".into());
+        // Second loss > 4s later: audio-out-params returns null (req 13, 14, 15); already paused, no duplicate pause.
+        lines.push("{\"request_id\":13,\"error\":\"success\",\"data\":\"fd://0\"}".into());
+        lines.push("{\"request_id\":14,\"error\":\"success\",\"data\":\"pipewire\"}".into());
+        lines.push("{\"request_id\":15,\"error\":\"success\",\"data\":null}".into());
+        // Recovery at +10s: confirmed paused readback (req 16..=24).
+        lines.extend(confirmed_lines(15, true));
+
+        let mut ipc = peer(&lines);
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        let mut monitor = OutputMonitor::new(at(0, 1_000));
+        let mut plan = PlaybackPlan::new(3);
+        plan.repeat = RepeatMode::All;
+        plan.set_shuffle(1, true, |idx| (3 - idx) as u64);
+
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let path = Path::new("disc-1/02.flac");
+        let mut active = Active::new(grant.clone(), 5);
+        active.grant_seen_at = at(0, 1_000);
+
+        // 1. Confirmed readback.
+        let PlaybackRead::State(Some((paused, vals, _mix))) = truth_peer(&mut ipc, &mut serial, &mut events).unwrap() else {
+            panic!("expected confirmed readback");
+        };
+        assert!(!paused);
+        assert!(monitor.observe_state(true, false, at(10, 1_010), || panic!("no pause")).is_ok());
+        assert!(monitor.confirmed && !monitor.paused_for_loss);
+        let snap = Snapshot { app_id: 4, title: "Track 2".into(), paused, can_next: true, can_previous: true, generation: 6 };
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(snap), path, Some(vals), at(10, 1_010)));
+
+        // 2. Output loss with pending command still marks output_unknown and pauses mpv once.
+        active.pending = Some(PendingTransport {
+            generation: 6, action: Transport::Seek(30_000), queued_at: at(20, 1_020), started_at: Some(at(20, 1_020)),
+        });
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::OutputAbsent));
+        assert!(monitor.observe_state(false, true, at(100, 1_100), || {
+            pause_peer(&mut ipc, &mut serial, &mut events, true)
+        }).is_ok());
+        assert!(monitor.paused_for_loss);
+        assert!(events.playing_at.is_none());
+        assert!(active.worker_clock_readback(5, &grant, 6, None, path, None, at(100, 1_100)));
+        assert!(active.note_output_unknown(5, &grant, 6, at(100, 1_100)));
+        assert!(active.output_unconfirmed_at(at(150, 1_150)));
+        assert!(active.admits_transport(6, Transport::Stop, at(150, 1_150)));
+
+        // 3. Past 4s (+6s) with audio-out-params null: stays alive, does not re-send pause, preserves plan.
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::OutputAbsent));
+        assert!(monitor.observe_state(false, true, at(6_100, 7_100), || {
+            panic!("already paused for output loss")
+        }).is_ok());
+        assert_eq!(plan.repeat, RepeatMode::All);
+        assert!(plan.shuffle);
+
+        // 4. Recovery at +10s: confirmed paused readback clears paused_for_loss and restores active view.
+        let PlaybackRead::State(Some((paused, vals, _mix))) = truth_peer(&mut ipc, &mut serial, &mut events).unwrap() else {
+            panic!("expected recovered readback");
+        };
+        assert!(paused);
+        assert!(monitor.observe_state(true, false, at(10_100, 11_100), || panic!("no pause")).is_ok());
+        assert!(!monitor.paused_for_loss);
+        active.retire_pending();
+        let recovered = Snapshot { app_id: 4, title: "Track 2".into(), paused: true, can_next: true, can_previous: true, generation: 6 };
+        assert!(active.worker_clock_readback(5, &grant, 6, Some(recovered), path, Some(vals), at(10_100, 11_100)));
+        assert!(!active.output_unconfirmed_at(at(10_110, 11_110)));
+        assert_eq!(active.published_view_at(at(10_110, 11_110)).map(|v| v.paused), Some(true));
+
+        let sent = String::from_utf8_lossy(&ipc.get_ref().requests);
+        assert_eq!(sent.matches("\"set_property\",\"pause\",true").count(), 1);
+    }
+
+    #[test]
+    fn m31x_eof_applies_unstarted_repeat_and_shuffle_before_advance() {
+        struct FakePeer {
+            replies: io::Cursor<Vec<u8>>,
+        }
+        impl Read for FakePeer {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.replies.read(buf)
+            }
+        }
+        impl Write for FakePeer {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let eof_peer = || {
+            let body = "{\"event\":\"end-file\",\"playlist_entry_id\":7,\"reason\":\"eof\"}\n{\"request_id\":1,\"error\":\"property unavailable\"}\n";
+            BufReader::new(FakePeer { replies: io::Cursor::new(body.as_bytes().to_vec()) })
+        };
+
+        let grant = Grant {
+            owner: 1, epoch: 2, catalog_turn: 3, app_id: 4,
+            root: "synthetic".into(), installed: (1, None, None),
+        };
+        let path = Path::new("disc-2/03.flac");
+        let make_active = |repeat: RepeatMode, shuffle: bool| {
+            let mut active = Active::new(grant.clone(), 5);
+            let now = active.grant_seen_at;
+            let view = Snapshot {
+                app_id: 4, title: "Track 3".into(), paused: false,
+                can_next: false, can_previous: true, generation: 6,
+            };
+            let vals = ClockValues::new(Some(59_900), Some(60_000), true);
+            assert!(active.worker_clock_readback(5, &grant, 6, Some(view), path, Some(vals), now));
+            let settings = PlayerSettings {
+                mix: PlayerMix { volume: Some(50), muted: Some(false) },
+                repeat,
+                shuffle,
+                album: true,
+                can_shuffle: true,
+            };
+            assert!(active.worker_settings_readback(5, &grant, 6, settings, now));
+            active
+        };
+
+        // 1. Last track (idx=2 of 3) reaches EOF with unstarted Repeat Off -> All pending.
+        let mut active = make_active(RepeatMode::Off, false);
+        let now = active.grant_seen_at;
+        active.pending = Some(PendingTransport {
+            generation: 6,
+            action: Transport::Player(SettingChange::Repeat { from: RepeatMode::Off }),
+            queued_at: now,
+            started_at: None,
+        });
+        let mut ipc = eof_peer();
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), now);
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::Eof));
+
+        let mut plan = PlaybackPlan::new(3);
+        let change = active.take_unstarted_plan_change_for_eof(5, &grant, 6, now).unwrap();
+        assert!(!active.defer_album_end_for_skip(5, &grant, 6, now));
+        assert!(apply_plan_setting(&mut plan, PlaybackIntent::Album, 2, change));
+        assert_eq!(plan.repeat, RepeatMode::All);
+        assert_eq!(plan.after(PlaybackIntent::Album, 2), Some(0));
+        assert!(active.claim_album_end(5, &grant, now));
+
+        // 2. Track 0 of 3 reaches EOF with unstarted Shuffle false -> true pending.
+        let mut active = make_active(RepeatMode::Off, false);
+        let now = active.grant_seen_at;
+        active.pending = Some(PendingTransport {
+            generation: 6,
+            action: Transport::Player(SettingChange::Shuffle { from: false }),
+            queued_at: now,
+            started_at: None,
+        });
+        let mut ipc = eof_peer();
+        let mut serial = 0;
+        let mut events = PlaybackEvents::default();
+        events.bind_entry(Some(7));
+        events.note_readback(Some(false), now);
+        assert!(matches!(truth_peer(&mut ipc, &mut serial, &mut events).unwrap(), PlaybackRead::Eof));
+
+        let mut plan = PlaybackPlan::new(3);
+        let change = active.take_unstarted_plan_change_for_eof(5, &grant, 6, now).unwrap();
+        assert!(!active.defer_album_end_for_skip(5, &grant, 6, now));
+        assert!(apply_plan_setting(&mut plan, PlaybackIntent::Album, 0, change));
+        assert!(plan.shuffle);
+        assert_eq!(plan.order[0], 0);
+        assert_eq!(plan.after(PlaybackIntent::Album, 0), Some(plan.order[1]));
+        assert!(active.claim_album_end(5, &grant, now));
     }
 }
