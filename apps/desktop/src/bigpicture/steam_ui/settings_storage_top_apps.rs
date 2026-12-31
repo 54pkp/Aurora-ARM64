@@ -281,19 +281,37 @@ impl RootOrder {
 /// Borrow this frame's already localized PICS records. Never put an
 /// account-dependent title into the volume scan or a copy's action key.
 #[derive(Clone, Copy, Default)]
-pub(super) struct VolumeTitles<'a>(Option<&'a BTreeMap<AppId, model::OwnedApp>>);
+pub(super) struct VolumeTitles<'a> {
+    rows: Option<&'a BTreeMap<AppId, model::OwnedApp>>,
+    // Connection and catalogue turn, in the enclosing owner's launch epoch.
+    // Only display provenance: never an ownership/copy/action permission.
+    pub(super) kind_receipt: Option<(u64, u64)>,
+}
 
 impl<'a> VolumeTitles<'a> {
     pub(super) fn current(state: &'a client::State, steam: bool) -> Self {
         if !steam || state.launch_epoch == 0 || crate::offline_ui::session_owner(state).is_none() {
             return Self::default();
         }
-        Self(state.apps.as_ref())
+        // The login preview and the fresh PICS catalogue use the same Apps
+        // event. The actor publishes the scoped completion *after* the accepted
+        // catalogue replaces that preview. A begin or failed fetch can leave
+        // the old rows visible; neither is a type witness. An empty personal
+        // licence set is fine: membership never supplies (or restricts) kind.
+        let kind_receipt = state.store_preferences_connection().and_then(|connection| {
+            let p = state.current_catalog_license.as_ref()?;
+            (p.owner == state.steam_id && p.epoch == state.launch_epoch && p.turn != 0
+                && p.turn != state.catalog_license_retired_turn
+                && (p.apps.is_some()
+                    || state.store_os_coverage() == client::StoreOsCoverage::Complete))
+                .then_some((connection, p.turn))
+        });
+        Self { rows: state.apps.as_ref(), kind_receipt }
     }
 
     fn current_app(self, id: AppId) -> Option<&'a model::OwnedApp> {
         if id == 0 || model::art::is_shortcut_app_id(id) { return None; }
-        self.0?.get(&id).filter(|app| app.app_id == id)
+        self.rows?.get(&id).filter(|app| app.app_id == id)
     }
 
     /// The ordinary manifest list includes soundtracks and unknown app types.
@@ -301,6 +319,7 @@ impl<'a> VolumeTitles<'a> {
     /// installation, not a same-name folder, another disk, or the byte count.
     /// Only inspect the received path; never probe the filesystem here.
     fn installed_game_kind(self, root: &Path, copy: &CachedCopy) -> Option<DetailGameKind> {
+        self.kind_receipt?;
         if self.current_app(copy.app_id)?.kind != "game" { return None; }
         let relative = copy.install_dir.strip_prefix(root).ok()?;
         let folder = relative.file_name()?.to_str()?;
