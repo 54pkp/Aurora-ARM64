@@ -1038,8 +1038,54 @@ fn w52_picker_session_notice_only_uses_fixed_terminal_copy() {
     }
 }
 
-/// Called for every engine event, before the state snapshot changes.
-pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
+fn settle_saved_connection_error(
+    app: &mut SteamApp,
+    card: &ConnectionError,
+    one_time: bool,
+    cache_ready: impl FnOnce(u64, &str) -> bool,
+) {
+    let account = &card.account;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if !one_time && !app.login.manual_connection_retry
+        && app.defer_resume_connection_error(account, &card.message, card.offline_ready)
+    {
+        app.login.retire_recovery_card();
+        return;
+    }
+    if one_time {
+        let owner = recovery_owner(app, account);
+        if let Some(owner) = owner.filter(|id| cache_ready(*id, account)) {
+            let client = &app.client;
+            app.login.enqueue_recovery(account.clone(), owner, RecoveryIntent::OneTimeOffline,
+                |cmd| client.try_login_recovery(cmd));
+        } else {
+            app.login.recovery_notice = Some(if owner.is_none() { RecoveryNotice::AccountChanged }
+                else { RecoveryNotice::CacheUnavailable });
+            if let Some(card) = app.login.connection_error.as_mut() { card.offline_ready = false; }
+        }
+    } else if card.offline_ready && app.prefs.auto_offline
+        && !(client::STANDALONE_ARM && app.login.manual_connection_retry)
+        && let Some(visit) = app.login.connection_visit()
+    {
+        choose_connection(app, card, visit, ConnectionChoice::Offline);
+    }
+    // Queue admission is not an offline session or a usable library. Only the
+    // actor's real link/login events establish either state.
+}
+
+pub(crate) fn finish_startup_connection_error(app: &mut SteamApp, owner: u64, ready: bool) {
+    let Some(card) = app.login.connection_error.as_mut() else { return; };
+    card.offline_ready = ready;
+    let card = card.clone();
+    // This exact current visit just received a full cache validation for this
+    // owner/account. Do not repeat that I/O on ROOT to enqueue the one-time
+    // fallback. The actor rechecks the actual cache when entering offline.
+    settle_saved_connection_error(app, &card, ready, |candidate, _| candidate == owner);
+}
+
+/// Called for every admitted engine event, before the state snapshot changes.
+/// A startup attempt id is provided only for an admitted scoped actor error.
+pub fn on_event(app: &mut SteamApp, e: &Event, now: f64, startup_attempt: Option<u64>) {
     use crate::bigpicture::quick_access::{observe_offline_choice, retire_offline_choice};
     if !app.demo {
         let next = sign_in_notice_after(&app.state, &app.login, e);
@@ -1086,35 +1132,17 @@ pub fn on_event(app: &mut SteamApp, e: &Event, now: f64) {
             if app.state.phase == client::state::Phase::LoggedIn { return; }
             let one_time = app.login.can_boot_offline(client::STANDALONE_ARM,
                 account, app.prefs.auto_login.as_deref(), *offline_ready);
-            let auto_pref = *offline_ready && app.prefs.auto_offline
-                && !(client::STANDALONE_ARM && app.login.manual_connection_retry);
+            let wait = !one_time && client::STANDALONE_ARM && *offline_ready
+                && startup_attempt.is_some_and(|attempt| app.startup_offline_waits_for_error(account, attempt));
             let card = ConnectionError {
-                account: account.clone(), message: message.clone(), offline_ready: *offline_ready,
+                account: account.clone(), message: message.clone(), offline_ready: *offline_ready && !wait,
             };
             app.login.finish_failed_recovery(card.clone());
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            if !one_time && !app.login.manual_connection_retry
-                && app.defer_resume_connection_error(account, message, *offline_ready)
-            {
-                app.login.retire_recovery_card();
+            if wait && let Some(visit) = app.login.connection_visit() {
+                app.bind_startup_offline_error(visit);
                 return;
             }
-            if one_time {
-                let owner = recovery_owner(app, account);
-                if let Some(owner) = owner.filter(|id| offline_cache_ready(*id, account)) {
-                    let client = &app.client;
-                    app.login.enqueue_recovery(account.clone(), owner, RecoveryIntent::OneTimeOffline,
-                        |cmd| client.try_login_recovery(cmd));
-                } else {
-                    app.login.recovery_notice = Some(if owner.is_none() { RecoveryNotice::AccountChanged }
-                        else { RecoveryNotice::CacheUnavailable });
-                    if let Some(card) = app.login.connection_error.as_mut() { card.offline_ready = false; }
-                }
-            } else if auto_pref && let Some(visit) = app.login.connection_visit() {
-                choose_connection(app, &card, visit, ConnectionChoice::Offline);
-            }
-            // Queue admission is not an offline session or a usable library.
-            // The actor's real link/login events remain the only receipts.
+            settle_saved_connection_error(app, &card, one_time, offline_cache_ready);
         }
         Event::LoggedIn { .. } => app.login.retire_recovery_card(),
         Event::Link(link) => {
