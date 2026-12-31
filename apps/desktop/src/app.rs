@@ -4947,10 +4947,14 @@ mod popup_policy_tests {
                 ctx.set_zoom_factor(scale);
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 840.0));
-                let mut paint = |cards: &mut Vec<Toast>, now: f64| {
+                let mut paint = |cards: &mut Vec<Toast>, now: f64, in_game: bool| {
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                         time: Some(now), focused: true, ..Default::default() }, |ui| {
-                        crate::shell::render_controller_view_toasts_for_test(cards, ui.ctx(), 1.0, true, now);
+                        if in_game {
+                            crate::overlay::render_game_shot_hud_for_test(cards, ui.ctx(), now);
+                        } else {
+                            crate::shell::render_controller_view_toasts_for_test(cards, ui.ctx(), 1.0, true, now);
+                        }
                     });
                     textures.finish(&mut out);
                     (title_count(&out.shapes, saved), title_count(&out.shapes, &failed))
@@ -4962,8 +4966,9 @@ mod popup_policy_tests {
                 Toast::mark_saved_shots_before_stop(&mut cards, &state, launch, epochs.0,
                     &Event::GameStopped { app_id: 99 }, 2.0);
                 assert!(matches!(cards[0].kind, ToastKind::ScopedScreenshotSaved(_, None)));
-                let _ = paint(&mut cards, 2.0);
-                assert_eq!(paint(&mut cards, 2.1), (1, 1));
+                let _ = paint(&mut cards, 2.0, false);
+                assert_eq!(paint(&mut cards, 2.1, false), (1, 1));
+                assert_eq!(paint(&mut cards, 2.15, true), (1, 1), "both live cards reach the game HUD");
                 let mut blocked = vec![make()];
                 let mut expired = vec![make()];
                 expired[0].until = 2.2;
@@ -4990,8 +4995,8 @@ mod popup_policy_tests {
                 off.screenshots = false;
                 Toast::refresh_visible_with(&mut blocked, &state, |_| off, false, true);
                 assert!(blocked.is_empty(), "an exact stop does not override the current notification rule");
-                let _ = paint(&mut cards, 2.3);
-                assert_eq!(paint(&mut cards, 2.4), (1, 0));
+                let _ = paint(&mut cards, 2.3, false);
+                assert_eq!(paint(&mut cards, 2.4, false), (1, 0));
                 assert!(!cards[0].screenshot_scope_current(&state, None, (epochs.0 + 1, epochs.1)));
                 state.steam_id = 8;
                 assert!(!cards[0].screenshot_scope_current(&state, None, epochs));
@@ -5004,7 +5009,7 @@ mod popup_policy_tests {
                     state.apply(&Event::GameStopped { app_id });
                     assert!(!cards[0].screenshot_scope_current(&state, None, epochs));
                 }
-                assert_eq!(paint(&mut cards, 6.0), (0, 0), "original expiry, not stop time plus five");
+                assert_eq!(paint(&mut cards, 6.0, false), (0, 0), "original expiry, not stop time plus five");
                 assert!(cards.is_empty());
             }
         }

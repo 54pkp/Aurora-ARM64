@@ -9836,6 +9836,16 @@ fn render_toasts_hud(
 }
 
 #[cfg(test)]
+pub(crate) fn render_game_shot_hud_for_test(
+    cards: &[crate::app::Toast], ctx: &egui::Context, main_now: f64,
+) {
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+    let placement = ToastPlacement::from_policy(ctx.content_rect(), ToastCorner::TopRight, false);
+    render_toasts_hud(cards, false, true, ctx, &Theme::default(), main_now, true,
+        placement, true, false);
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn render_toasts_hud_view(
     toasts: HudView<'_>, hide_chat_previews: bool, steam_skin: bool,
