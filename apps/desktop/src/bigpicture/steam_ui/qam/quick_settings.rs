@@ -3376,20 +3376,26 @@ mod tests {
                         "a wrong-polarity or previous-frame stamp cannot clear the latch");
                     h.fresh_direction = Some(1);
                     assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
-                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
-
-                    h.volume_endpoint = Some(4);
-                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
                     let arrow = |pressed, repeat| egui::Event::Key {
                         key: egui::Key::ArrowRight, physical_key: Some(egui::Key::ArrowRight),
                         pressed, repeat, modifiers: egui::Modifiers::NONE,
                     };
+                    // egui derives repeat from its held key set. Start the
+                    // real keyboard hold on the old endpoint before replacing it.
+                    assert_eq!(h.frame_with_events(0.0, Some(Dir::Right), false, false,
+                        vec![arrow(true, false)]).2, Some(SetVolume(57)));
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, Some(SetVolume(57)));
+
+                    h.volume_endpoint = Some(4);
+                    assert_eq!(h.frame(0.0, Some(Dir::Right), false, false).2, None);
                     assert_eq!(h.frame_with_events(0.0, Some(Dir::Right), false, false,
                         vec![arrow(true, true)]).2, None);
                     assert_eq!(h.frame_with_events(0.0, None, false, false,
                         vec![arrow(false, false)]).2, None);
                     assert_eq!(h.frame_with_events(0.0, Some(Dir::Right), false, false,
                         vec![arrow(true, false)]).2, Some(SetVolume(57)));
+                    assert_eq!(h.frame_with_events(0.0, None, false, false,
+                        vec![arrow(false, false)]).2, None);
 
                     // Mic remains the same logical row across a short
                     // unavailable gap and a new readback for the same face.
@@ -4169,7 +4175,12 @@ mod tests {
                 touch(TouchPhase::End, point), primary(false, point), Event::PointerGone,
             ], 1).0, (None, true, true));
             assert_eq!(frame(&model, ready, Some(2), vec![], 0).0, (None, true, true));
-            assert_eq!(frame(&model, ready, Some(2), vec![], 1).0,
+            // A neutral frame and a bare step are not new user input.
+            assert_eq!(frame(&model, ready, Some(2), vec![], 1).0, (None, true, true));
+            let new_right = Event::Key { key: egui::Key::ArrowRight,
+                physical_key: Some(egui::Key::ArrowRight), pressed: true, repeat: false,
+                modifiers: Modifiers::NONE };
+            assert_eq!(frame(&model, ready, Some(2), vec![new_right], 1).0,
                 (Some(QuickSettingsSectionIntent::SetMicrophone(46)), true, true));
             assert_eq!(frame(&model, QuickSettingsAvailability {
                 microphone_disabled: Some(t!("Read-only")), ..ready }, None, vec![], 1).0,
@@ -4191,12 +4202,15 @@ mod tests {
             airplane_mode: Some(false), wifi_enabled: Some(true), bluetooth_enabled: Some(false),
             night_mode: Some(false), auto_scale_ui: Some(false),
         };
-        let mut frame = |opacity, delta| {
+        let mut frame = |opacity, delta, fresh| {
             let mut intent = None;
             let mut out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), ..Default::default()
             }, |ui| {
                 ui.set_opacity(opacity);
+                if fresh {
+                    crate::bigpicture::quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), delta);
+                }
                 focus.current = Some(id);
                 focus.begin(ui, None, false);
                 (_, intent) = draw_quick_settings_sections(ui, &mut focus, Some(id), delta,
@@ -4205,10 +4219,11 @@ mod tests {
             crate::test_textures::finish_frame(&ctx, &mut out);
             intent
         };
-        assert_eq!(frame(1.0, 0), None);
-        assert_eq!(frame(0.4, 1), None, "faded input is paint only");
-        assert_eq!(frame(1.0, 1), None, "do not replay a step across the transition");
-        assert_eq!(frame(1.0, 1), Some(QuickSettingsSectionIntent::SetBrightness(53)));
+        assert_eq!(frame(1.0, 0, false), None);
+        assert_eq!(frame(0.4, 1, true), None, "faded input is paint only");
+        assert_eq!(frame(1.0, 1, false), None, "do not replay a step across the transition");
+        assert_eq!(frame(1.0, 1, false), None, "stable paint is not a new press");
+        assert_eq!(frame(1.0, 1, true), Some(QuickSettingsSectionIntent::SetBrightness(53)));
         assert_eq!(model.brightness_pct, Some(48), "an intent does not replace backend readback");
     }
 
