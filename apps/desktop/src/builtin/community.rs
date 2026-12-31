@@ -4,6 +4,8 @@ use super::chat_image_picker::{
     AttachmentSurface, IMAGE_EXTENSIONS, ImagePicker, PickerResult, image_draft,
     observe_attachment_surface, replace_image_draft, review_error_id,
 };
+// Visit-owned local preview, reusable by the native launcher without any send API.
+pub(crate) use super::chat_image_picker::LocalImageReview;
 use super::group_chat::{self, ChatTarget, GroupUiState};
 use ui::widgets::EditMenu;
 use i18n::t;
@@ -543,9 +545,10 @@ pub(super) fn attachment_menu_choice(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum AttachmentReview {
+pub(crate) enum AttachmentReview {
     Keep,
     Unavailable,
+    PickAgain,
     Cancel,
     Submit,
 }
@@ -558,9 +561,9 @@ fn review_decision(can_submit: bool, send: bool, cancel: bool, dismissed: bool) 
 
 /// Shared confirmation UI. Escape, outside dismissal and Cancel win even if
 /// a stale Send response occurs in the same pass.
-pub(super) fn attachment_review(
+pub(crate) fn attachment_review(
     ui: &mut Ui, t: &Theme, id: egui::Id, attachment: &ChatAttachment,
-    can_submit: bool, offline: Option<&'static str>,
+    mut image: Option<&mut LocalImageReview>, can_submit: bool, offline: Option<&'static str>,
 ) -> AttachmentReview {
     let description = match attachment {
         ChatAttachment::Image(path) => {
@@ -570,37 +573,77 @@ pub(super) fn attachment_review(
         ChatAttachment::LastScreenshot => t!("Send your most recent local Steam or Aurora screenshot to this chat?").to_string(),
         ChatAttachment::TradeOfferUrl => t!("Share your Steam trade offer URL with this chat?").to_string(),
     };
-    let ctx = ui.ctx();
-    let error_id = review_error_id(ctx);
-    let unavailable = ctx.data(|d| d.get_temp::<egui::Id>(error_id) == Some(id));
-    let can_submit = can_submit && !unavailable;
+    let ctx = ui.ctx().clone();
+    let error_id = review_error_id(&ctx);
+    let is_image = matches!(attachment, ChatAttachment::Image(_));
+    // Even the shared launcher-facing helper fails closed if supplied an
+    // unrelated candidate. Only the visit owner may review this exact path.
+    if let ChatAttachment::Image(path) = attachment {
+        image = image.filter(|review| review.owns_path(&ctx, path));
+    } else {
+        image = None;
+    }
+    // A decode becoming Ready in this pass does not inherit a pointer/key
+    // edge from an earlier Loading frame.
+    let already_ready = image.as_deref().is_some_and(|image| image.texture().is_some());
+    if let Some(image) = image.as_deref_mut() { image.poll(&ctx); }
+    let unavailable = is_image && image.as_deref().is_none_or(LocalImageReview::unavailable);
+    let can_submit = can_submit && (!is_image || (already_ready && !unavailable));
     let mut send = false;
     let mut cancel = false;
-    let modal = w::modal(ctx, id).show(ctx, |ui| {
-        ui.set_max_width(340.0);
+    let mut pick_again = false;
+    let modal = w::modal(&ctx, id).show(&ctx, |ui| {
+        ui.set_max_width((ctx.content_rect().width() - 48.0).clamp(160.0, 340.0));
         ui.label(w::text_bold(t!("Send attachment"), 18.0, t.text));
         ui.label(w::text(description, 13.0, t.text_dim));
         if let Some(reason) = offline { ui.label(w::text(reason, 12.0, t.text_dim)); }
-        if unavailable { ui.label(w::text(t!("Image is no longer available"), 12.0, t.text_dim)); }
-        ui.horizontal(|ui| {
+        if is_image {
+            if let Some(texture) = image.as_deref().and_then(LocalImageReview::texture) {
+                let max = vec2(ui.available_width().clamp(80.0, 300.0),
+                    (ctx.content_rect().height() - 190.0).clamp(40.0, 200.0));
+                let original = texture.size_vec2();
+                let scale = (max.x / original.x).min(max.y / original.y).min(1.0);
+                ui.add(egui::Image::new((texture.id(), original * scale)));
+            } else if unavailable {
+                ui.label(w::text(t!("Image is no longer available"), 12.0, t.text_dim));
+            } else {
+                ui.label(w::text(t!("Loading…"), 12.0, t.text_dim));
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
             send = ui.add_enabled_ui(can_submit, |ui| {
                 w::button(ui, t, Some(icons::SEND), t!("Send"), w::Kind::Primary, w::Size::Sm).clicked()
             }).inner;
             cancel = w::button(ui, t, None, t!("Cancel"), w::Kind::Ghost, w::Size::Sm).clicked();
+            if is_image {
+                pick_again = w::button(ui, t, None, t!("Upload an image"), w::Kind::Ghost, w::Size::Sm).clicked();
+            }
         });
     });
-    let decision = review_decision(can_submit, send, cancel, modal.should_close());
-    if decision == AttachmentReview::Submit
-        && let ChatAttachment::Image(path) = attachment
-        && (!path.is_file() || std::fs::File::open(path).is_err())
-    {
-        // Only recheck a user-selected path on an explicit Send. The actor
-        // still performs the actual bounded read/validation before upload.
-        ctx.data_mut(|d| d.insert_temp(error_id, id));
-        ctx.request_repaint();
+    let decision = review_decision(can_submit, send && !pick_again, cancel, modal.should_close());
+    if decision == AttachmentReview::Cancel {
+        if let Some(image) = image { image.rollback(&ctx); }
+        ctx.data_mut(|d| d.remove::<egui::Id>(error_id));
+        return decision;
+    }
+    if pick_again && is_image {
+        if let Some(image) = image { image.rollback(&ctx); }
+        ctx.data_mut(|d| d.remove::<egui::Id>(error_id));
+        return AttachmentReview::PickAgain;
+    }
+    if unavailable || (decision == AttachmentReview::Submit && is_image
+        && !image.as_deref_mut().is_some_and(LocalImageReview::recheck)) {
+        if let Some(image) = image { image.rollback(&ctx); }
+        let newly_unavailable = ctx.data_mut(|d| {
+            let changed = d.get_temp::<egui::Id>(error_id) != Some(id);
+            d.insert_temp(error_id, id);
+            changed
+        });
+        if newly_unavailable { ctx.request_repaint(); }
         return AttachmentReview::Unavailable;
     }
-    if unavailable && decision == AttachmentReview::Cancel {
+    if decision == AttachmentReview::Submit {
+        if let Some(image) = image { image.submitted(&ctx); }
         ctx.data_mut(|d| d.remove::<egui::Id>(error_id));
     }
     decision
@@ -622,12 +665,31 @@ fn direct_attachment_open(ui: &Ui, id: egui::Id) -> bool {
         || d.get_temp::<ChatAttachment>(id).is_some())
 }
 
+// Used by both picker selection edges. Replacing the stage never reuses the
+// previous job, texture, or selection-frame confirmation gate.
+fn stage_direct_attachment(ctx: &egui::Context, id: egui::Id, state: &State,
+    recipient: ChatRecipient, attachment: ChatAttachment, frame: u64,
+) {
+    let image = match &attachment {
+        ChatAttachment::Image(path) => Some(LocalImageReview::stage(
+            ctx, state.steam_id, state.launch_epoch, recipient, path.clone())),
+        _ => None,
+    };
+    ctx.data_mut(|d| {
+        d.remove::<LocalImageReview>(id.with("local-image-review"));
+        if let Some(image) = image { d.insert_temp(id.with("local-image-review"), image); }
+        d.insert_temp(id, attachment);
+        d.insert_temp(id.with("selected-frame"), frame);
+    });
+}
+
 fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sender, recipient: ChatRecipient, in_overlay: bool, draft_id: egui::Id) -> bool {
     let ctx = ui.ctx().clone();
     let frame = ctx.cumulative_frame_nr();
     let picker_id = draft_id.with("image-picker");
     let selected_id = draft_id.with("selected-frame");
     let pending_image = image_draft(&ctx, state.steam_id, state.launch_epoch, recipient);
+    let image_review_id = draft_id.with("local-image-review");
     if state.steam_id == 0 || state.launch_epoch == 0 {
         ui.add_enabled_ui(false, |ui| w::icon_button(ui, t, icons::PAPERCLIP, t!("Attachments"), false, 0));
         return false;
@@ -641,13 +703,7 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
                 ctx.data_mut(|d| d.insert_temp(picker_id, picker));
             }
             AttachmentChoice::Preview(attachment) => {
-                if let ChatAttachment::Image(path) = &attachment {
-                    replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
-                }
-                ctx.data_mut(|d| {
-                    d.insert_temp(draft_id, attachment);
-                    d.insert_temp(selected_id, frame);
-                });
+                stage_direct_attachment(&ctx, draft_id, state, recipient, attachment, frame);
             }
             AttachmentChoice::RemoveDraft => {
                 replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, None);
@@ -661,11 +717,7 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
         match picker.show(ui, t, picker_id) {
             PickerResult::Pending => {}
             PickerResult::Picked(path) => {
-                replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, Some(path.clone()));
-                ctx.data_mut(|d| {
-                    d.insert_temp(draft_id, ChatAttachment::Image(path));
-                    d.insert_temp(selected_id, frame);
-                });
+                stage_direct_attachment(&ctx, draft_id, state, recipient, ChatAttachment::Image(path), frame);
                 ctx.request_repaint();
             }
             PickerResult::Canceled => {
@@ -676,20 +728,28 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
     }
     let Some((attachment, selected_frame)) = ctx.data(|d| d.get_temp::<ChatAttachment>(draft_id).zip(d.get_temp::<u64>(selected_id))) else { return false };
     let offline = attachment_offline_reason(state);
+    let old = ctx.data_mut(|d| d.remove_temp::<LocalImageReview>(image_review_id));
+    let mut image = match &attachment {
+        ChatAttachment::Image(path) => old.filter(|image|
+            image.matches(&ctx, state.steam_id, state.launch_epoch, recipient, path))
+            .or_else(|| Some(LocalImageReview::stage(&ctx, state.steam_id, state.launch_epoch, recipient, path.clone()))),
+        _ => None,
+    };
     let result = attachment_review(ui, t, draft_id.with(("review", selected_frame)), &attachment,
-        offline.is_none() && frame > selected_frame, offline);
-    if result != AttachmentReview::Keep && matches!(&attachment, ChatAttachment::Image(_)) {
-        replace_image_draft(&ctx, state.steam_id, state.launch_epoch, recipient, None);
-    }
+        image.as_mut(), offline.is_none() && frame > selected_frame, offline);
     if result == AttachmentReview::Submit {
         client.send(Command::SendChatAttachment { recipient, attachment });
     }
-    if matches!(result, AttachmentReview::Cancel | AttachmentReview::Submit) {
+    if matches!(result, AttachmentReview::Cancel | AttachmentReview::Submit | AttachmentReview::PickAgain) {
+        let picker = (result == AttachmentReview::PickAgain).then(ImagePicker::new);
         ctx.data_mut(|d| {
             d.remove::<ChatAttachment>(draft_id);
             d.remove::<u64>(selected_id);
+            if let Some(picker) = picker { d.insert_temp(picker_id, picker); }
         });
         ctx.request_repaint();
+    } else if let Some(image) = image {
+        ctx.data_mut(|d| d.insert_temp(image_review_id, image));
     }
     true // even a dismissed modal owns this frame's input
 }
@@ -1808,7 +1868,9 @@ mod tests {
         });
         crate::test_textures::finish_frame(&ctx, &mut out);
 
-        let path = std::path::PathBuf::from("synthetic.png");
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("synthetic.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([20, 50, 90, 255])).save(&path).unwrap();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let id = direct_attachment_id(ui, &state, peer);
             let frame = ui.ctx().cumulative_frame_nr();
@@ -1832,6 +1894,152 @@ mod tests {
                 assert!(image_draft(ui.ctx(), 1, 4, ChatRecipient::Friend(3)).is_none());
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+    }
+
+    #[test]
+    fn w53_chat_overlay_image_replace_cancel_preserves_prior_draft_and_preview_state() {
+        use super::super::chat_image_picker::{
+            assert_local_texture, local_texture_painted, review_send_center, test_click, test_key,
+        };
+        struct LocalCommands(std::cell::RefCell<Vec<ChatRecipient>>);
+        impl Sender for LocalCommands {
+            fn send(&self, cmd: Command) {
+                if let Command::SendChatAttachment { recipient, .. } = cmd {
+                    self.0.borrow_mut().push(recipient);
+                }
+            }
+        }
+        let fixtures = tempfile::tempdir().unwrap();
+        let a = fixtures.path().join("A.png");
+        let b = fixtures.path().join("B.png");
+        let broken = fixtures.path().join("broken.png");
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([70, 40, 20, 255])).save(&a).unwrap();
+        image::RgbaImage::from_pixel(20, 16, image::Rgba([10, 80, 170, 255])).save(&b).unwrap();
+        std::fs::write(&broken, b"not a decoded image").unwrap();
+        for (lang, zoom, width) in [(i18n::Lang::English, 1.0, 640.0),
+            (i18n::Lang::SimplifiedChinese, 1.5, 400.0)] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.set_zoom_factor(zoom);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let t = Theme::default();
+                let mut state = State::default();
+                state.steam_id = 1;
+                state.launch_epoch = 4;
+                state.phase = client::state::Phase::LoggedIn;
+                state.link = client::Link::Online;
+                let peer = ChatRecipient::Friend(2);
+                let commands = LocalCommands(std::cell::RefCell::new(Vec::new()));
+                let mut input = "draft".to_owned();
+                let mut frame_no = 0_u64;
+                let mut render = |state: &State, friend: SteamId, selected: Option<&std::path::Path>,
+                    events: Vec<egui::Event>, color: Option<egui::Color32>, input: &mut String| {
+                    frame_no += 1;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 620.0))),
+                        time: Some(frame_no as f64 * 0.05), focused: true, events, ..Default::default()
+                    };
+                    let mut texture = None;
+                    let mut unavailable = false;
+                    let mut open = false;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let id = direct_attachment_id(ui, state, ChatRecipient::Friend(friend));
+                        if let Some(path) = selected {
+                            stage_direct_attachment(&ctx, id, state, ChatRecipient::Friend(friend),
+                                ChatAttachment::Image(path.to_path_buf()), ctx.cumulative_frame_nr());
+                        }
+                        let _ = chat_body_visible(ui, &t, state, &commands, friend, input, 300.0, true);
+                        open = direct_attachment_open(ui, id);
+                        if let Some(review) = ui.data(|d| d.get_temp::<LocalImageReview>(id.with("local-image-review"))) {
+                            texture = review.texture().map(egui::TextureHandle::id);
+                            unavailable = review.unavailable();
+                        }
+                    });
+                    let rendered = textures.with_frame(&mut out, |frame, output| {
+                        if let Some(id) = texture.filter(|id| local_texture_painted(output, *id)) {
+                            if let Some(color) = color { assert_local_texture(&ctx, frame, output, id, color); }
+                            Some(id)
+                        } else { None }
+                    });
+                    (rendered, unavailable, open, review_send_center(&out))
+                };
+                let color_a = egui::Color32::from_rgb(70, 40, 20);
+                let color_b = egui::Color32::from_rgb(10, 80, 170);
+                let _ = render(&state, 2, Some(&a), vec![], Some(color_a), &mut input);
+                // Leave the visit; only the local draft survives, not the decode or send state.
+                let _ = render(&state, 3, None, vec![], None, &mut input);
+                assert!(!render(&state, 2, None, vec![], None, &mut input).2);
+                assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+                let _ = render(&state, 2, Some(&b), vec![], Some(color_b), &mut input);
+                let mut ready_b = None;
+                for _ in 0..150 {
+                    let painted = render(&state, 2, None, vec![], Some(color_b), &mut input).0;
+                    if painted.is_some() { ready_b = painted; break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(ready_b.is_some(), "replacement B never painted its decoded pixels");
+                assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+                let cancel = vec![test_key(Key::Enter, true), test_key(Key::Escape, true)];
+                assert!(!render(&state, 2, None, cancel, None, &mut input).2);
+                assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+                let _ = render(&state, 2, None, vec![test_key(Key::Enter, false),
+                    test_key(Key::Escape, false)], None, &mut input);
+                assert_eq!(input, "draft");
+                // Recovered focus must preserve a nonterminal cursor through
+                // a second modal, not merely keep the string contents.
+                let _ = render(&state, 2, None, vec![test_key(Key::Home, true)], None, &mut input);
+                let _ = render(&state, 2, None, vec![test_key(Key::Home, false)], None, &mut input);
+
+                let _ = render(&state, 2, Some(&broken), vec![], None, &mut input);
+                let mut failed = false;
+                for _ in 0..150 {
+                    if render(&state, 2, None, vec![], None, &mut input).1 { failed = true; break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(failed, "corrupt replacement must become unavailable, not Ready");
+                assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+                assert!(!render(&state, 2, None, vec![test_key(Key::Escape, true)], None, &mut input).2);
+                let _ = render(&state, 2, None, vec![test_key(Key::Escape, false),
+                    egui::Event::Text("!".into())], None, &mut input);
+                assert_eq!(input, "!draft");
+
+                // Rapid B -> A -> A (same path) cannot inherit an old decoded
+                // texture nor an old confirm input, even if the B worker is late.
+                let _ = render(&state, 2, Some(&b), vec![], None, &mut input);
+                let _ = render(&state, 2, Some(&a), vec![], Some(color_a), &mut input);
+                state.link = client::Link::Offline;
+                let _ = render(&state, 2, Some(&a), vec![], Some(color_a), &mut input);
+                let mut send = None;
+                for _ in 0..150 {
+                    let (paint, _, _, pos) = render(&state, 2, None, vec![], Some(color_a), &mut input);
+                    if let (Some(id), Some(pos)) = (paint, pos) {
+                        assert_ne!(Some(id), ready_b);
+                        send = Some(pos); break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                let pos = send.expect("offline preview should show local decoded pixels");
+                let _ = render(&state, 2, None, test_click(pos, true), Some(color_a), &mut input);
+                let _ = render(&state, 2, None, test_click(pos, false), Some(color_a), &mut input);
+                assert!(commands.0.borrow().is_empty());
+                assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+                state.link = client::Link::Online;
+                let (_, _, _, send) = render(&state, 2, None, vec![], Some(color_a), &mut input);
+                let pos = send.expect("online review Send");
+                let _ = render(&state, 2, None, test_click(pos, true), Some(color_a), &mut input);
+                let _ = render(&state, 2, None, test_click(pos, false), None, &mut input);
+                let _ = render(&state, 2, None, vec![], None, &mut input);
+                assert_eq!(&*commands.0.borrow(), &[peer]);
+                assert!(image_draft(&ctx, 1, 4, peer).is_none());
+                assert_eq!(input, "!draft");
+                // Login changes retire drafts and the current review, never dispatch.
+                let _ = render(&state, 2, Some(&a), vec![], None, &mut input);
+                state.launch_epoch += 1;
+                assert!(!render(&state, 2, None, vec![], None, &mut input).2);
+                assert!(image_draft(&ctx, 1, 5, peer).is_none());
+                assert_eq!(&*commands.0.borrow(), &[peer]);
+            });
         }
     }
 

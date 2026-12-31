@@ -71,6 +71,229 @@ pub(super) fn replace_image_draft(ctx: &egui::Context, owner: u64, login: u64,
     });
 }
 
+
+// Local, explicitly selected images only. Keep this separate from remote
+// image caches and from the actor's outgoing command.
+const MAX_REVIEW_BYTES: u64 = 30 * 1024 * 1024;
+const MAX_REVIEW_DIM: u32 = 8192;
+const MAX_REVIEW_ALLOC: u64 = 96 * 1024 * 1024;
+const MAX_LOCAL_DECODES: usize = 2;
+static ACTIVE_DECODES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn file_stamp(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    (meta.is_file() && meta.len() > 0 && meta.len() <= MAX_REVIEW_BYTES).then_some(())?;
+    Some(FileStamp { len: meta.len(), modified: meta.modified().ok()? })
+}
+
+fn decode_local_image(path: &Path) -> Option<(FileStamp, egui::ColorImage)> {
+    use std::io::Read as _;
+    use image::ImageDecoder as _;
+    // Never walk a directory, follow a picker row that isn't selected, or
+    // retain the source bytes in egui or a cache.
+    let file = std::fs::File::open(path).ok()?;
+    let stamp = file_stamp(&file.metadata().ok()?)?;
+    let mut bytes = Vec::new();
+    (&file).take(MAX_REVIEW_BYTES + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 != stamp.len || file_stamp(&file.metadata().ok()?) != Some(stamp) {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    if !matches!(reader.format(), Some(image::ImageFormat::Png | image::ImageFormat::Jpeg |
+        image::ImageFormat::Gif | image::ImageFormat::WebP)) {
+        return None;
+    }
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_REVIEW_DIM);
+    limits.max_image_height = Some(MAX_REVIEW_DIM);
+    limits.max_alloc = Some(MAX_REVIEW_ALLOC);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder().ok()?;
+    limits.reserve(decoder.total_bytes()).ok()?;
+    decoder.set_limits(limits).ok()?;
+    let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    if image.width() == 0 || image.height() == 0 { return None; }
+    let thumb = image.thumbnail(320, 240).to_rgba8();
+    if file_stamp(&std::fs::metadata(path).ok()?) != Some(stamp) { return None; }
+    Some((stamp, egui::ColorImage::from_rgba_unmultiplied(
+        [thumb.width() as usize, thumb.height() as usize], thumb.as_raw(),
+    )))
+}
+
+type WorkResult = std::sync::Arc<std::sync::Mutex<Option<Option<(FileStamp, egui::ColorImage)>>>>;
+
+struct DecodePermit;
+impl DecodePermit {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        ACTIVE_DECODES.fetch_update(Ordering::AcqRel, Ordering::Acquire,
+            |n| (n < MAX_LOCAL_DECODES).then_some(n + 1)).ok()?;
+        Some(Self)
+    }
+}
+impl Drop for DecodePermit {
+    fn drop(&mut self) {
+        ACTIVE_DECODES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone)]
+enum ReviewPixels {
+    Waiting,
+    Loading(WorkResult),
+    Ready(FileStamp, egui::TextureHandle),
+    Unavailable,
+}
+
+/// A visit-owned candidate. The only persistable part is the prior or initial
+/// local path in ImageDrafts. Dropping a transaction retires its result sink
+/// and texture; a worker for an earlier choice cannot populate a new review.
+#[derive(Clone)]
+pub(crate) struct LocalImageReview {
+    owner: u64,
+    login: u64,
+    recipient: ChatRecipient,
+    viewport: egui::ViewportId,
+    path: PathBuf,
+    prior: Option<PathBuf>,
+    pixels: ReviewPixels,
+    rolled_back: bool,
+}
+
+impl LocalImageReview {
+    /// Caller must own the *current* conversation visit. Do not keep this
+    /// object on navigation or use it to dispatch a command.
+    pub(crate) fn stage(ctx: &egui::Context, owner: u64, login: u64,
+        recipient: ChatRecipient, path: PathBuf) -> Self {
+        let prior = image_draft(ctx, owner, login, recipient);
+        if prior.is_none() {
+            // Preserve the first local candidate on leaving a conversation,
+            // but never replace an existing draft until explicit submission.
+            replace_image_draft(ctx, owner, login, recipient, Some(path.clone()));
+        }
+        Self { owner, login, recipient, viewport: ctx.viewport_id(), path, prior,
+            pixels: ReviewPixels::Waiting, rolled_back: false }
+    }
+
+    pub(crate) fn matches(&self, ctx: &egui::Context, owner: u64, login: u64,
+        recipient: ChatRecipient, path: &Path) -> bool {
+        self.owner == owner && self.login == login && self.recipient == recipient
+            && self.viewport == ctx.viewport_id() && self.path == path
+    }
+
+    pub(crate) fn owns_path(&self, ctx: &egui::Context, path: &Path) -> bool {
+        self.path == path && self.viewport == ctx.viewport_id()
+            && self.owner != 0 && self.login != 0
+            && ctx.data(|data| data.get_temp::<ImageDrafts>(image_drafts_id())
+                .is_some_and(|drafts| drafts.account == (self.owner, self.login)))
+    }
+
+    pub(crate) fn poll(&mut self, ctx: &egui::Context) {
+        if !self.owns_path(ctx, &self.path) { self.pixels = ReviewPixels::Unavailable; return; }
+        if matches!(self.pixels, ReviewPixels::Waiting) {
+            // Fail deterministically for stale rows and non-regular/oversize
+            // paths without ever scheduling a decoder for them.
+            if std::fs::metadata(&self.path).ok().and_then(|m| file_stamp(&m)).is_none() {
+                self.pixels = ReviewPixels::Unavailable;
+                return;
+            }
+            let Some(permit) = DecodePermit::acquire() else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                return;
+            };
+            let job: WorkResult = Default::default();
+            let sink = std::sync::Arc::downgrade(&job);
+            let path = self.path.clone();
+            let wake = ctx.clone();
+            let viewport = self.viewport;
+            // Weak sink: no stale data/texture can be published into another
+            // transaction even for a repeated selection of the same path.
+            let thread = std::thread::Builder::new().name("chat-local-preview".into()).spawn(move || {
+                let _permit = permit;
+                if sink.strong_count() == 0 { return; }
+                let result = std::panic::catch_unwind(|| decode_local_image(&path)).ok().flatten();
+                if let Some(sink) = sink.upgrade() {
+                    if let Ok(mut target) = sink.lock() { *target = Some(result); }
+                    wake.request_repaint_of(viewport);
+                }
+            });
+            self.pixels = if thread.is_ok() { ReviewPixels::Loading(job) } else { ReviewPixels::Unavailable };
+        }
+        let result = match &self.pixels {
+            ReviewPixels::Loading(job) => job.lock().ok().and_then(|mut result| result.take()),
+            _ => None,
+        };
+        if let Some(result) = result {
+            self.pixels = match result {
+                Some((stamp, image)) => ReviewPixels::Ready(stamp, ctx.load_texture(
+                    "chat-local-image-preview", image, egui::TextureOptions::LINEAR)),
+                None => ReviewPixels::Unavailable,
+            };
+            // Require a visible Ready frame before any enabled Send edge.
+            ctx.request_repaint();
+        }
+    }
+
+    pub(crate) fn texture(&self) -> Option<&egui::TextureHandle> {
+        match &self.pixels { ReviewPixels::Ready(_, texture) => Some(texture), _ => None }
+    }
+
+    pub(crate) fn unavailable(&self) -> bool { matches!(self.pixels, ReviewPixels::Unavailable) }
+
+    /// Recheck only on a fresh, explicit submit. The original actor still
+    /// validates the actual bounded file read before it uploads anything.
+    pub(crate) fn recheck(&mut self) -> bool {
+        let valid = match &self.pixels {
+            ReviewPixels::Ready(stamp, _) => std::fs::File::open(&self.path).ok()
+                .and_then(|f| file_stamp(&f.metadata().ok()?)) == Some(*stamp),
+            _ => false,
+        };
+        if !valid { self.pixels = ReviewPixels::Unavailable; }
+        valid
+    }
+
+    /// Cancel/failure only retire the current candidate. Preserve a different
+    /// prior path untouched; a stale path equal to the candidate must not be
+    /// retained. Never overwrite a different current draft.
+    pub(crate) fn rollback(&mut self, ctx: &egui::Context) {
+        if self.rolled_back || self.viewport != ctx.viewport_id() { return; }
+        self.rolled_back = true;
+        let prior = self.prior.clone().filter(|prior| prior != &self.path
+            || (!self.unavailable() && prior.is_file()));
+        let key = ImageDraftKey { recipient: self.recipient, viewport: self.viewport };
+        let account = (self.owner, self.login);
+        ctx.data_mut(|data| {
+            let drafts = data.get_temp_mut_or_default::<ImageDrafts>(image_drafts_id());
+            if drafts.account == account && drafts.get(key).as_deref() == Some(self.path.as_path()) {
+                drafts.replace(key, prior);
+            }
+        });
+    }
+
+    pub(crate) fn submitted(&mut self, ctx: &egui::Context) {
+        if self.viewport == ctx.viewport_id() {
+            let key = ImageDraftKey { recipient: self.recipient, viewport: self.viewport };
+            let account = (self.owner, self.login);
+            ctx.data_mut(|data| {
+                let drafts = data.get_temp_mut_or_default::<ImageDrafts>(image_drafts_id());
+                let current = drafts.get(key);
+                if drafts.account == account &&
+                    (current.as_deref() == Some(self.path.as_path()) || current == self.prior) {
+                    drafts.replace(key, None);
+                }
+            });
+        }
+        self.rolled_back = true;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum AttachmentSurface {
     Direct(Id),
@@ -113,6 +336,7 @@ pub(super) fn observe_attachment_surface(ctx: &egui::Context, surface: Attachmen
                 data.remove::<ImagePicker>(id.with("image-picker"));
                 data.remove::<client::ChatAttachment>(id);
                 data.remove::<u64>(id.with("selected-frame"));
+                data.remove::<LocalImageReview>(id.with("local-image-review"));
             }
         }
         data.insert_temp(key, AttachmentPaint(surface, frame));
@@ -375,6 +599,58 @@ fn is_image(path: &Path) -> bool {
     })
 }
 
+
+#[cfg(test)]
+pub(super) fn local_texture_painted(output: &egui::FullOutput, texture: egui::TextureId) -> bool {
+    fn has_brush(shape: &egui::Shape, id: egui::TextureId) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == id),
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_brush(shape, id)),
+            _ => false,
+        }
+    }
+    output.shapes.iter().any(|shape| has_brush(&shape.shape, texture))
+}
+
+#[cfg(test)]
+pub(super) fn review_send_center(output: &egui::FullOutput) -> Option<egui::Pos2> {
+    fn find(shape: &egui::Shape, label: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.job.text == label =>
+                Some(text.galley.mesh_bounds.translate(text.pos.to_vec2()).center()),
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| find(shape, label)),
+            _ => None,
+        }
+    }
+    let label = format!("{}  {}", icons::SEND, t!("Send"));
+    output.shapes.iter().find_map(|shape| find(&shape.shape, &label))
+}
+
+#[cfg(test)]
+pub(super) fn test_click(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+    vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+    }]
+}
+#[cfg(test)]
+pub(super) fn test_key(key: Key, pressed: bool) -> egui::Event {
+    egui::Event::Key { key, physical_key: None, pressed, repeat: false,
+        modifiers: egui::Modifiers::NONE }
+}
+
+#[cfg(test)]
+pub(super) fn assert_local_texture(
+    ctx: &egui::Context, textures: &crate::test_textures::FrameTextures,
+    output: &egui::FullOutput, texture: egui::TextureId, color: egui::Color32,
+) {
+    let resident = textures.image(texture).expect("selected local preview must have uploaded pixels");
+    assert!(!resident.pixels.is_empty() && resident.pixels.iter().all(|pixel| *pixel == color));
+    assert!(local_texture_painted(output, texture));
+    assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter().any(|item|
+        matches!(&item.primitive, egui::epaint::Primitive::Mesh(mesh)
+            if mesh.texture_id == texture && !mesh.indices.is_empty())));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +685,61 @@ mod tests {
         assert!(drafts.get(a).is_none());
         assert!(!drafts.access(0, 0));
         assert!(drafts.entries.is_empty());
+    }
+
+    #[test]
+    fn local_review_scope_rollback_and_submit_recheck_do_not_reuse_prior_proof() {
+        let ctx = egui::Context::default();
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("A.png");
+        let b = temp.path().join("B.png");
+        for path in [&a, &b] {
+            image::RgbaImage::from_pixel(12, 8, image::Rgba([1, 2, 3, 255])).save(path).unwrap();
+        }
+        let peer = ChatRecipient::Friend(2);
+        let alternate = ChatRecipient::Friend(3);
+        let mut initial = LocalImageReview::stage(&ctx, 1, 4, peer, a.clone());
+        assert!(initial.matches(&ctx, 1, 4, peer, &a));
+        assert!(!initial.matches(&ctx, 1, 5, peer, &a));
+        assert!(!initial.matches(&ctx, 1, 4, alternate, &a));
+        initial.rollback(&ctx);
+        assert!(image_draft(&ctx, 1, 4, peer).is_none());
+        replace_image_draft(&ctx, 1, 4, peer, Some(a.clone()));
+        let mut review = LocalImageReview::stage(&ctx, 1, 4, peer, b.clone());
+        // Populate Ready through the actual bounded decoder and a real
+        // texture upload, then change the selected source before recheck.
+        let (stamp, image) = decode_local_image(&b).expect("valid synthetic B");
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut out = ctx.run_ui(Default::default(), |_| {
+            review.pixels = ReviewPixels::Ready(stamp,
+                ctx.load_texture("synthetic-local", image.clone(), egui::TextureOptions::LINEAR));
+        });
+        textures.finish(&mut out);
+        std::fs::write(&b, b"changed after review").unwrap();
+        assert!(!review.recheck());
+        assert!(review.unavailable());
+        review.rollback(&ctx);
+        assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        textures.finish(&mut out);
+        let mut stale = LocalImageReview::stage(&ctx, 1, 4, peer, a.clone());
+        let other = egui::ViewportId::from_hash_of("other-local-review");
+        let mut raw = egui::RawInput { viewport_id: other, ..Default::default() };
+        raw.viewports.entry(other).or_default();
+        let mut exact = true;
+        let mut out = ctx.run_ui(raw, |ui| {
+            exact = stale.matches(ui.ctx(), 1, 4, peer, &a);
+            stale.rollback(ui.ctx()); // cannot mutate the root draft
+        });
+        textures.finish(&mut out);
+        assert!(!exact);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        textures.finish(&mut out);
+        assert_eq!(image_draft(&ctx, 1, 4, peer), Some(a.clone()));
+        replace_image_draft(&ctx, 1, 5, peer, Some(b.clone()));
+        stale.rollback(&ctx); // old login must not clear the new one
+        assert_eq!(image_draft(&ctx, 1, 5, peer), Some(b.clone()));
+        assert!(decode_local_image(&b).is_none());
     }
 
     #[test]

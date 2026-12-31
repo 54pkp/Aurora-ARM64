@@ -3,7 +3,7 @@
 //! Reused across Community, the undocked Friends & Chat window, and the overlay.
 
 use super::chat_image_picker::{
-    AttachmentSurface, ImagePicker, PickerOutcome, clear_review_error, image_draft,
+    AttachmentSurface, ImagePicker, LocalImageReview, PickerOutcome, clear_review_error, image_draft,
     observe_attachment_surface, replace_image_draft,
 };
 use super::community::{AttachmentChoice, AttachmentReview, Sender, attachment_menu_choice, attachment_offline_reason, attachment_review, chat_message_continuation, chat_message_group, format_time, game_invite_card};
@@ -122,6 +122,7 @@ struct GroupAttachments {
     frame: Option<u64>,
     generation: u64,
     stage: Option<AttachmentStage>,
+    image_review: Option<LocalImageReview>,
     menu_frame: Option<u64>,
 }
 
@@ -131,6 +132,7 @@ impl GroupAttachments {
         let retained = continuous && self.visit.map(|visit| visit.scope) == scope && scope.is_some();
         if !retained {
             self.stage = None;
+            self.image_review = None;
             self.menu_frame = None;
             self.visit = None;
             if let Some(scope) = scope && let Some(generation) = self.generation.checked_add(1) {
@@ -152,8 +154,22 @@ impl GroupAttachments {
     /// dialog's delayed result must not acquire authority for a later visit.
     fn stage_preview(&mut self, visit: AttachmentVisit, frame: u64, attachment: ChatAttachment) -> bool {
         if !self.current(visit, frame) { return false; }
+        self.image_review = None;
         self.stage = Some(AttachmentStage::Preview { attachment, selected_frame: frame });
         true
+    }
+
+    fn stage_attachment(&mut self, ctx: &egui::Context, visit: AttachmentVisit, frame: u64,
+        attachment: ChatAttachment,
+    ) {
+        let path = match &attachment {
+            ChatAttachment::Image(path) => Some(path.clone()),
+            _ => None,
+        };
+        if self.stage_preview(visit, frame, attachment) && let Some(path) = path {
+            self.image_review = Some(LocalImageReview::stage(ctx, visit.scope.owner, visit.scope.login,
+                ChatRecipient::Group { group_id: visit.scope.group, chat_id: visit.scope.room }, path));
+        }
     }
 
     fn confirm(
@@ -162,6 +178,7 @@ impl GroupAttachments {
     ) -> Option<ChatAttachment> {
         if !self.current(visit, frame) { return None; }
         if dismiss {
+            self.image_review = None;
             self.stage = None;
             return None;
         }
@@ -171,6 +188,7 @@ impl GroupAttachments {
         if matches!(&self.stage, Some(AttachmentStage::Preview { selected_frame, .. }) if frame > *selected_frame)
             && let Some(AttachmentStage::Preview { attachment, .. }) = self.stage.take()
         {
+            self.image_review = None;
             return Some(attachment);
         }
         None
@@ -197,9 +215,7 @@ impl GroupAttachments {
             match picker.draw(ui, t, id.with("picker")) {
                 PickerOutcome::Pending(picker) => self.stage = Some(AttachmentStage::Picker(picker)),
                 PickerOutcome::Picked(path) => {
-                    if self.stage_preview(visit, frame, ChatAttachment::Image(path.clone())) {
-                        replace_image_draft(ui.ctx(), owner, login, recipient, Some(path));
-                    }
+                    self.stage_attachment(ui.ctx(), visit, frame, ChatAttachment::Image(path));
                     ui.ctx().request_repaint();
                 }
                 PickerOutcome::Canceled => {
@@ -210,9 +226,22 @@ impl GroupAttachments {
         }
         if let Some(AttachmentStage::Preview { attachment, selected_frame }) = &self.stage {
             let enabled = offline.is_none() && frame > *selected_frame;
-            let review = attachment_review(ui, t, id.with(("preview", *selected_frame)), attachment, enabled, offline);
-            if review != AttachmentReview::Keep && matches!(attachment, ChatAttachment::Image(_)) {
-                replace_image_draft(ui.ctx(), owner, login, recipient, None);
+            if let ChatAttachment::Image(path) = attachment {
+                let current = self.image_review.as_ref().is_some_and(|image|
+                    image.matches(ui.ctx(), owner, login, recipient, path));
+                if !current {
+                    self.image_review = Some(LocalImageReview::stage(ui.ctx(), owner, login, recipient, path.clone()));
+                }
+            } else {
+                self.image_review = None;
+            }
+            let review = attachment_review(ui, t, id.with(("preview", *selected_frame)),
+                attachment, self.image_review.as_mut(), enabled, offline);
+            if review == AttachmentReview::PickAgain {
+                self.image_review = None;
+                self.stage = Some(AttachmentStage::Picker(ImagePicker::new()));
+                ui.ctx().request_repaint();
+                return None;
             }
             if matches!(review, AttachmentReview::Cancel | AttachmentReview::Submit) {
                 ui.ctx().request_repaint();
@@ -225,13 +254,7 @@ impl GroupAttachments {
             match choice {
                 AttachmentChoice::Picker => self.stage = Some(AttachmentStage::Picker(ImagePicker::new())),
                 AttachmentChoice::Preview(attachment) => {
-                    let path = match &attachment {
-                        ChatAttachment::Image(path) => Some(path.clone()),
-                        _ => None,
-                    };
-                    if self.stage_preview(visit, frame, attachment) && let Some(path) = path {
-                        replace_image_draft(ui.ctx(), owner, login, recipient, Some(path));
-                    }
+                    self.stage_attachment(ui.ctx(), visit, frame, attachment);
                 }
                 AttachmentChoice::RemoveDraft => replace_image_draft(ui.ctx(), owner, login, recipient, None),
                 AttachmentChoice::Canceled => {}
@@ -3208,6 +3231,146 @@ mod tests {
         // Online + permitted + text channel allows dispatch.
         state.link = client::Link::Online;
         assert_eq!(check_group_send(&state, true, true, "hello"), Ok(()));
+    }
+
+    #[test]
+    fn w53_chat_overlay_image_replace_cancel_preserves_prior_draft_and_preview_state_group() {
+        use super::super::chat_image_picker::{assert_local_texture, local_texture_painted,
+            review_send_center, test_click, test_key};
+        struct Commands(std::cell::RefCell<Vec<ChatRecipient>>);
+        impl Sender for Commands {
+            fn send(&self, cmd: Command) {
+                if let Command::SendChatAttachment { recipient, .. } = cmd {
+                    self.0.borrow_mut().push(recipient);
+                }
+            }
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let a = fixture.path().join("A.png");
+        let b = fixture.path().join("B.png");
+        let broken = fixture.path().join("broken.png");
+        image::RgbaImage::from_pixel(24, 16, image::Rgba([40, 90, 150, 255])).save(&a).unwrap();
+        image::RgbaImage::from_pixel(16, 20, image::Rgba([180, 20, 70, 255])).save(&b).unwrap();
+        std::fs::write(&broken, b"invalid png").unwrap();
+        for (lang, zoom, width) in [(i18n::Lang::English, 1.0, 700.0),
+            (i18n::Lang::SimplifiedChinese, 1.5, 440.0)] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.set_zoom_factor(zoom);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let t = Theme::default();
+                let mut state = State::default();
+                let me = 76561197960265729;
+                state.steam_id = me;
+                state.account = "synthetic".into();
+                state.launch_epoch = 4;
+                state.phase = client::state::Phase::LoggedIn;
+                state.link = client::Link::Online;
+                state.apply(&client::Event::ChatGroups(vec![ChatGroup {
+                    id: 42, name: "Synthetic".into(), default_chat_id: 1, full_loaded: true,
+                    my_rank: 50,
+                    rooms: vec![
+                        model::ChatRoomChannel { id: 1, name: "general".into(), ..Default::default() },
+                        model::ChatRoomChannel { id: 2, name: "random".into(), ..Default::default() },
+                    ],
+                    ..Default::default()
+                }]));
+                let mut view = GroupUiState::default();
+                view.chat_id = Some(1);
+                view.show_members = false;
+                let recipient = ChatRecipient::Group { group_id: 42, chat_id: 1 };
+                let commands = Commands(std::cell::RefCell::new(Vec::new()));
+                let mut frame_no = 0_u64;
+                let mut render = |state: &State, view: &mut GroupUiState,
+                    selected: Option<&std::path::Path>, events: Vec<egui::Event>, color: Option<egui::Color32>| {
+                    frame_no += 1;
+                    let raw = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 640.0))),
+                        time: Some(frame_no as f64 * 0.05), focused: true, events, ..Default::default()
+                    };
+                    let mut texture = None;
+                    let mut unavailable = false;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        if let Some(path) = selected {
+                            if let (Some(visit), Some(frame)) = (view.attachments.visit, view.attachments.frame) {
+                                view.attachments.stage_attachment(ui.ctx(), visit, frame,
+                                    ChatAttachment::Image(path.to_path_buf()));
+                            }
+                        }
+                        let mut actions = Vec::new();
+                        group_view(ui, &t, state, &commands, 42, view, &mut actions, true, 360.0);
+                        if let Some(review) = &view.attachments.image_review {
+                            texture = review.texture().map(egui::TextureHandle::id);
+                            unavailable = review.unavailable();
+                        }
+                    });
+                    let painted = textures.with_frame(&mut out, |frame, output| {
+                        texture.filter(|id| local_texture_painted(output, *id)).inspect(|id| {
+                            if let Some(color) = color { assert_local_texture(&ctx, frame, output, *id, color); }
+                        })
+                    });
+                    (painted, unavailable, view.attachments.opened(), review_send_center(&out))
+                };
+                let _ = render(&state, &mut view, None, vec![], None);
+                *view.input.select(me, (42, 1)) = "room draft".to_owned();
+                let ca = egui::Color32::from_rgb(40, 90, 150);
+                let cb = egui::Color32::from_rgb(180, 20, 70);
+                assert!(render(&state, &mut view, Some(&a), vec![], Some(ca)).2);
+                view.chat_id = Some(2);
+                assert!(!render(&state, &mut view, None, vec![], None).2);
+                view.chat_id = Some(1);
+                assert!(!render(&state, &mut view, None, vec![], None).2);
+                assert_eq!(image_draft(&ctx, me, 4, recipient), Some(a.clone()));
+                let _ = render(&state, &mut view, Some(&b), vec![], Some(cb));
+                let mut b_pixels = None;
+                for _ in 0..150 {
+                    let (painted, _, _, _) = render(&state, &mut view, None, vec![], Some(cb));
+                    if painted.is_some() { b_pixels = painted; break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(b_pixels.is_some(), "group replacement B must paint real local pixels");
+                assert_eq!(image_draft(&ctx, me, 4, recipient), Some(a.clone()));
+                assert!(!render(&state, &mut view, None,
+                    vec![test_key(Key::Enter, true), test_key(Key::Escape, true)], None).2);
+                let _ = render(&state, &mut view, None,
+                    vec![test_key(Key::Enter, false), test_key(Key::Escape, false)], None);
+                assert_eq!(view.input.select(me, (42, 1)).as_str(), "room draft");
+                assert_eq!(image_draft(&ctx, me, 4, recipient), Some(a.clone()));
+
+                let _ = render(&state, &mut view, Some(&broken), vec![], None);
+                let mut failed = false;
+                for _ in 0..150 {
+                    if render(&state, &mut view, None, vec![], None).1 { failed = true; break; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(failed);
+                assert_eq!(image_draft(&ctx, me, 4, recipient), Some(a.clone()));
+                assert!(!render(&state, &mut view, None, vec![test_key(Key::Escape, true)], None).2);
+                let _ = render(&state, &mut view, None, vec![test_key(Key::Escape, false)], None);
+                let _ = render(&state, &mut view, Some(&b), vec![], None);
+                let _ = render(&state, &mut view, Some(&a), vec![], Some(ca));
+                let _ = render(&state, &mut view, Some(&a), vec![], Some(ca));
+                let mut send = None;
+                for _ in 0..150 {
+                    let (painted, _, _, pos) = render(&state, &mut view, None, vec![], Some(ca));
+                    if let (Some(id), Some(pos)) = (painted, pos) {
+                        assert_ne!(Some(id), b_pixels); send = Some(pos); break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(commands.0.borrow().is_empty());
+                let pos = send.expect("group Ready review should expose a fresh Send");
+                // Let Ready own a distinct visible frame before accepting a click.
+                let (_, _, _, stable) = render(&state, &mut view, None, vec![], Some(ca));
+                let pos = stable.unwrap_or(pos);
+                let _ = render(&state, &mut view, None, test_click(pos, true), Some(ca));
+                let _ = render(&state, &mut view, None, test_click(pos, false), None);
+                let _ = render(&state, &mut view, None, vec![], None);
+                assert_eq!(&*commands.0.borrow(), &[recipient]);
+                assert!(image_draft(&ctx, me, 4, recipient).is_none());
+                assert_eq!(view.input.select(me, (42, 1)).as_str(), "room draft");
+            });
+        }
     }
 
     #[test]
