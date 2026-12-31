@@ -3093,6 +3093,7 @@ impl Drawer {
                     nav_sound::play_with_policy(nav_sound::Cue::Confirm, policy);
                 }
                 if let Some(qa) = &mut bp.quick_access {
+                    qa.capture_report_text(ui.ctx(), None);
                     qa.capture_receipt_text(ui.ctx(), None);
                 }
                 let s = bp.compute_scale(ui.ctx(), screen, view_multiplier);
@@ -3177,6 +3178,7 @@ impl Drawer {
                 && !bp.is_lock_screen_active() && app.state.phase == client::state::Phase::LoggedIn)
                 .then_some(app.state.steam_id);
             let web_route = bp.quick_access.as_mut().map_or(KeyboardRouteMode::Normal, |qa| {
+                qa.capture_report_text(ui.ctx(), receipt_owner);
                 qa.capture_receipt_text(ui.ctx(), receipt_owner);
                 qa.sync_web_input_shield(ui.ctx(), shield_now)
             });
@@ -3187,7 +3189,9 @@ impl Drawer {
                 self.native_decky_input.arm(shield_now);
             }
             let shielded = web_route != KeyboardRouteMode::Normal || self.native_decky_input.blocked();
-            let owned = sound_front && drawer_focus && !shielded
+            let report_input_owned = bp.quick_access.as_ref()
+                .is_some_and(quick_access::QuickAccess::report_owns_input);
+            let owned = sound_front && drawer_focus && !shielded && !report_input_owned
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active();
             let source = drawer_sound_policy(bp.nav_sound_policy(app), owned);
             let policy = nav_sound::set_input_policy(ui.ctx(), source);
@@ -3205,6 +3209,7 @@ impl Drawer {
                 owned && !probe && physical.is_empty() && self.keys.as_slice() == [press]);
             let mut presses: Vec<_> = physical.into_iter().map(|p| (p, true)).collect();
             presses.extend(self.keys.drain(..).map(|p| (p, false)));
+            let guide_osk_chord = presses.iter().any(|(press, _)| *press == Press::ToggleOsk);
             quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), 0);
             let decky_back_scope = bp.quick_access.as_ref()
                 .is_some_and(quick_access::QuickAccess::native_decky_back_scope);
@@ -3220,7 +3225,7 @@ impl Drawer {
             // The controller drain alone cannot see the stamped seat Escape.
             // Snapshot the ordinary owner's eligibility after both shields, not
             // after another edge has switched the panel or retired the visit.
-            let ordinary_back_scope = !shielded && !decky_back_scope
+            let ordinary_back_scope = !shielded && !decky_back_scope && !report_input_owned
                 && !battery_owner && !shortcut_battery_owner
                 && self.mapped && self.input_epoch != 0 && qa_front && drawer_focus
                 && bp.surface == PictureSurface::Drawer && !probe && !app.demo && !app.exiting
@@ -3232,14 +3237,20 @@ impl Drawer {
                     _ => true,
                 };
             prioritize_native_drawer_frame_back(&mut presses, bp, ordinary_back_scope);
-            if let Some((_, from_keyboard)) = presses.last() {
+            if !report_input_owned && let Some((_, from_keyboard)) = presses.last() {
                 bp.device = if *from_keyboard { Device::Keyboard } else { Device::Pad };
             }
+            // Capture the whole post-shield producer batch before consuming
+            // any Guide; a same-batch ToggleOsk cannot become a reopen.
+            let mut guide_batch = NativeGuideBatch::new(bp, &presses);
+            // A filtered chord suffix never grants the preceding Guide a
+            // permission which the whole physical/keyboard batch lacked.
+            guide_batch.toggle_osk |= guide_osk_chord;
             let mut open_cued = false;
             let mut tab_cued = false;
             let instant_menus = super::paint::is_reduced_motion_ctx(ui.ctx()) || merged_rm;
             let was_open = bp.menu.is_some() || bp.quick_access.is_some();
-            for (press, keyboard) in presses {
+            for (press, keyboard) in presses.iter().copied() {
                 if !self.native_decky_input.permits(press, keyboard, shield_now) { continue; }
                 if web_exclusive && press != Press::QuickAccess {
                     if drawer_focus && let Some(qa) = bp.quick_access.as_mut()
@@ -3249,23 +3260,21 @@ impl Drawer {
                     }
                     continue;
                 }
-                if matches!(press, Press::Guide | Press::Start) && bp.quick_access.as_ref()
-                    .is_some_and(|qa| qa.blocks_menu_hijack(ui.ctx(), shield_now))
+                if native_report_blocks_menu(press, report_input_owned || bp.quick_access.as_ref()
+                    .is_some_and(quick_access::QuickAccess::report_owns_input))
+                    || matches!(press, Press::Guide | Press::Start) && bp.quick_access.as_ref()
+                        .is_some_and(|qa| qa.blocks_menu_hijack(ui.ctx(), shield_now))
                 {
+                    continue;
+                }
+                if press == Press::Guide {
+                    guide_batch.route(bp, ui.ctx(), keyboard, drawer_focus, now, instant_menus,
+                        &mut self.drawer_opened_at, &mut open_cued, policy);
                     continue;
                 }
                 let before = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
                 match press {
-                    Press::Guide if drawer_focus && bp.menu.as_ref()
-                        .is_some_and(|menu| menu.wants_guide_reopen(&[(press, keyboard)])) =>
-                    {
-                        // Preserve the physical Guide edge over the same mapped layer.
-                        // Genuine Back and Start still take the existing menu path.
-                        bp.open_menu(now);
-                        play_drawer_cue_once(&mut open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
-                        ui.ctx().request_repaint();
-                    }
-                    Press::Guide | Press::Start if bp.menu.is_none() => {
+                    Press::Start if bp.menu.is_none() => {
                         let opened = drawer_open_timestamp(now, instant_menus);
                         bp.open_menu(opened);
                         let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
@@ -3304,12 +3313,9 @@ impl Drawer {
                         }
                     }
                     _ if bp.menu.is_some() => {
-                        // Guide toggles this in-game layer. Never exit Big
-                        // Picture or switch sessions from a repeated Guide.
-                        let key = if press == Press::Guide { Press::B } else { press };
                         if let Some(m) = &mut bp.menu {
                             // Menu owns the accepted edge and its local mute.
-                            m.input_for_frame(&[(key, keyboard)], now, policy);
+                            m.input_for_frame(&[(press, keyboard)], now, policy);
                         }
                     }
                     _ => {
@@ -6776,6 +6782,61 @@ fn native_drawer_side(has_menu: bool, has_qam: bool) -> Option<NativeDrawerSide>
     }
 }
 
+fn native_report_blocks_menu(press: Press, report_owned: bool) -> bool {
+    report_owned && matches!(press, Press::Guide | Press::Start)
+}
+
+// One qualified Guide edge belongs to this entire producer batch, not
+// to each element. Snapshot reopen capability before any edge can close
+// or replace its menu, and leave a Guide+X chord to the actual OSK route.
+struct NativeGuideBatch<'a> {
+    presses: &'a [(Press, bool)],
+    toggle_osk: bool,
+    reopen: bool,
+    spent: bool,
+}
+
+impl<'a> NativeGuideBatch<'a> {
+    fn new(bp: &BigPicture, presses: &'a [(Press, bool)]) -> Self {
+        Self {
+            presses,
+            toggle_osk: presses.iter().any(|(press, _)| *press == Press::ToggleOsk),
+            reopen: bp.menu.as_ref().is_some_and(|menu| menu.wants_guide_reopen(presses)),
+            spent: false,
+        }
+    }
+
+    fn route(&mut self, bp: &mut BigPicture, ctx: &egui::Context, keyboard: bool,
+        drawer_focus: bool, now: f64, instant_menus: bool, clock: &mut Option<f64>,
+        open_cued: &mut bool, policy: nav_sound::PlaybackPolicy)
+    {
+        if self.spent || self.toggle_osk || bp.quick_access.as_ref()
+            .is_some_and(quick_access::QuickAccess::report_owns_input)
+        {
+            return;
+        }
+        self.spent = true;
+        if drawer_focus && self.reopen && bp.menu.as_ref()
+            .is_some_and(|menu| menu.wants_guide_reopen(self.presses))
+        {
+            bp.open_menu(now);
+            play_drawer_cue_once(open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+            ctx.request_repaint();
+        } else if bp.menu.is_none() {
+            let before = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
+            let opened = drawer_open_timestamp(now, instant_menus);
+            bp.open_menu(opened);
+            let after = native_drawer_side(bp.menu.is_some(), bp.quick_access.is_some());
+            if commit_drawer_open(clock, before, after, NativeDrawerSide::Guide, opened) {
+                play_drawer_cue_once(open_cued, nav_sound::Cue::Confirm, policy, nav_sound::play_with_policy);
+            }
+        } else if let Some(m) = &mut bp.menu {
+            // Real menu owns the Back action/cue and closing timestamp.
+            m.input_for_frame(&[(Press::B, keyboard)], now, policy);
+        }
+    }
+}
+
 // A still-retracting panel does not accept ordinary Back. Keep existing
 // reopen/reversal semantics and do not borrow a temporary child or another side.
 fn prioritize_native_drawer_frame_back(
@@ -8157,6 +8218,56 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             }
         );
+    }
+
+    #[test]
+    fn w53_ingame_guide_same_batch_dedupes_toggle_and_blocks_toggle_osk_reopen() {
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture { active: true, deck_preview: true, ..Default::default() };
+        bp.skin.set_skin(super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        let policy = nav_sound::PlaybackPolicy { ui_nav_sounds: true, do_not_disturb: false,
+            system_muted: false, volume_percent: Some(80) };
+        let mut clock = None;
+        let mut route = |bp: &mut BigPicture, presses: &[(Press, bool)], now| {
+            let mut guide = NativeGuideBatch::new(bp, presses);
+            let mut open_cued = false;
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                for &(press, keyboard) in presses {
+                    if native_report_blocks_menu(press, bp.quick_access.as_ref()
+                        .is_some_and(quick_access::QuickAccess::report_owns_input)) { continue; }
+                    if press == Press::Guide {
+                        guide.route(bp, &ctx, keyboard, true, now, false, &mut clock, &mut open_cued, policy);
+                    } else if let Some(m) = &mut bp.menu {
+                        m.input_for_frame(&[(press, keyboard)], now, policy);
+                    } else if let Some(qa) = &mut bp.quick_access {
+                        qa.input(&[(press, keyboard)], now);
+                    }
+                }
+            });
+            cues
+        };
+        let double = [(Press::Guide, false), (Press::Guide, false)];
+        let fresh = [(Press::Guide, false)];
+        let closing = |bp: &BigPicture| bp.menu.as_ref().is_some_and(|m| m.wants_guide_reopen(&fresh));
+        bp.open_menu(1.0);
+        assert_eq!(route(&mut bp, &double, 1.1), vec![nav_sound::Cue::Back]);
+        assert!(closing(&bp));
+        assert!(route(&mut bp, &[(Press::Guide, false), (Press::ToggleOsk, false)], 1.2).is_empty());
+        assert!(closing(&bp), "same-batch chord cannot reverse closing");
+        assert_eq!(route(&mut bp, &fresh, 1.3), vec![nav_sound::Cue::Confirm]);
+        assert!(bp.menu.is_some() && !closing(&bp), "fresh later batch may reverse smoothly");
+        bp.menu = None;
+        assert_eq!(route(&mut bp, &double, 1.4), vec![nav_sound::Cue::Confirm]);
+        assert!(bp.menu.is_some() && !closing(&bp), "same-batch second Guide may not immediately close");
+
+        bp.menu = None;
+        let mut qam = quick_access::QuickAccess::new(1.5, quick_access::Section::System);
+        qam.w53_test_open_report_editor(0);
+        bp.quick_access = Some(qam);
+        assert!(route(&mut bp, &[(Press::Guide, false), (Press::Start, false)], 1.6).is_empty());
+        assert!(bp.menu.is_none() && bp.quick_access.as_ref().unwrap().report_owns_input());
+        let _ = route(&mut bp, &[(Press::QuickAccess, false)], 1.7);
+        assert!(bp.menu.is_none() && bp.quick_access.as_ref().unwrap().is_closing());
     }
 
     #[test]

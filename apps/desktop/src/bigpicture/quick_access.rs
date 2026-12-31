@@ -5849,14 +5849,36 @@ impl QuickAccess {
         self.stop.0 = None;
     }
 
+    /// The active or retiring local report is a distinct all-platform input
+    /// owner. Its text must be consumed before ROOT and native menu routing.
+    pub(super) fn report_owns_input(&self) -> bool {
+        self.report.owns_input()
+    }
+
+    #[cfg(test)]
+    pub(super) fn w53_test_open_report_editor(&mut self, frame: u64) {
+        self.help_active = true;
+        self.help_visit = HelpVisit::Report { draft: String::new(), preview: false };
+        self.report.observe(Some(help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 }), true);
+        assert!(self.report.open());
+        self.report.restore_draft("synthetic report draft".into());
+        self.report.edit(frame);
+    }
+
+    pub(super) fn capture_report_text(&mut self, ctx: &egui::Context, owner: Option<u64>) {
+        if !self.report_owns_input() { return; }
+        let valid = self.help_active && self.closing.is_none() && super::handoff::focused(ctx)
+            && self.report.scope().is_some_and(|s| owner == Some(s.account));
+        self.report.capture_text(ctx, valid);
+        self.pending = PendingInput::default();
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn capture_receipt_text(&mut self, ctx: &egui::Context, owner: Option<u64>) {
-        if self.report.owns_input() {
-            let valid = self.help_active && self.closing.is_none() && super::handoff::focused(ctx)
-                && self.report.scope().is_some_and(|s| owner == Some(s.account));
-            self.report.capture_text(ctx, valid);
+        if self.report_owns_input() {
+            // The report's own pre-route capture already ran; do not also
+            // grant this frame to the Linux-only Decky receipt editor.
             self.receipt_text_shield = true;
-            self.pending = PendingInput::default();
             return;
         }
         let owner = owner.filter(|_| {
@@ -10538,8 +10560,8 @@ fn show_with_geometry(
         let valid = focused && bp.active && !close && !animating && drawer.help_active
             && drawer.closing.is_none() && !body_input_blocked && modal_clear && !f.app.exiting
             && drawer.report.scope() == report_scope && report_scope.is_some();
-        // On Linux pre-map capture already consumed the raw text; on other
-        // hosts this handles the editor's real physical input directly.
+        // All platform hosts already captured the pre-route physical text;
+        // this pass also safely handles any newly owned input on first paint.
         drawer.report.capture_text(ui.ctx(), valid);
         drawer.report.draw_editor(ui, screen, s, &theme, now, valid);
         drawer.pending = PendingInput { block_activate: true, ..Default::default() };
@@ -11882,7 +11904,7 @@ fn qam_perf_fps_edit<T>(
         (i.pointer.primary_down(), i.pointer.primary_released(), release, held, fresh, repeated)
     });
     let viewport = ctx.viewport_id();
-    let (number, eligible, stable, touch, delta, physical) = ctx.data_mut(|data| {
+    let (number, eligible, stable, register_pad, touch, delta, physical) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         paint.visible = paint.visible.intersect(frame.viewport);
@@ -11920,7 +11942,12 @@ fn qam_perf_fps_edit<T>(
         });
         let touch = frame.input.touch && !frame.input.a && delta == 0
             && before.and_then(|before| before.fps).is_some_and(|old| old.selected == paint.selected);
-        Some((frame.number, eligible, stable, touch, if step_allowed { delta } else { 0 }, physical))
+        // The row can become focused while frame.input.focus is still the
+        // previous row. Schedule its one settling paint before any fresh pad
+        // edge; do not grant a scope or inherited hold on this transition.
+        let register_pad = frame.input.track_pad && focused && !focus_matches
+            && frame.fps_pad_scope.is_none();
+        Some((frame.number, eligible, stable, register_pad, touch, if step_allowed { delta } else { 0 }, physical))
     })?;
 
     let pad_hold = physical.flatten().and_then(|(owner, before, dir, held)| {
@@ -11929,7 +11956,7 @@ fn qam_perf_fps_edit<T>(
     let delta = if physical.is_some() && pad_hold.is_none() { 0 } else { delta };
     let grab = paint.bar.expand2(vec2(12.0 * rows.s, 15.0 * rows.s)).intersect(paint.visible);
     let over_rail = grab.is_positive() && rows.ui.rect_contains_pointer(grab);
-    if eligible && !stable && (focused || over_rail) {
+    if eligible && ((!stable && (focused || over_rail)) || register_pad) {
         ctx.request_repaint();
     }
     // One bounded capture per rail. Any owner/profile/geometry interruption
@@ -20393,7 +20420,14 @@ fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav,
         HelpNav::ReportFocus { id, .. } => {
             if matches!(visit, HelpVisit::Report { .. }) {
                 // Apply after focus.end, once the old stage no longer owns
-                // the focus choice. Keep the measured scroll continuation.
+                // the focus choice. A return to the short Home or Confirm
+                // must reset the previous long draft before the NEXT draw,
+                // not after that draw's rows have already been clipped.
+                if ["help-report-open", "help-report-copy", "help-report-copy-confirm"]
+                    .into_iter().any(|key| id == qa_id(key))
+                {
+                    state.scroll = Scroller::default();
+                }
                 state.focus.current = Some(id);
                 state.focus.by_pointer = false;
                 state.steam_manual_row = None;
@@ -21114,6 +21148,10 @@ fn draw_scoped_help_report(
     };
     help_caption(rows, &HelpEntry::Report.label());
     let stage = report.stage;
+    // These actions belong to the stage that was actually drawn, and must
+    // never run if its Back row is accepted later in the same paint.
+    enum StageAction { Open, Edit, Review, Confirm, Revise }
+    let mut stage_action = None;
     let mut copy = None;
     let mut open_discussions = false;
     let draw_link = |rows: &mut DrawerRows<'_>, report: &mut help_report::Flow, key: &str| {
@@ -21162,7 +21200,7 @@ fn draw_scoped_help_report(
             if report.scope().is_some() {
                 draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
                 if action(rows, "help-report-open", t!("Edit local draft"), true).0 {
-                    report.open();
+                    stage_action = Some(StageAction::Open);
                 }
             } else if !logged_in {
                 draw_qam_recording_note(rows, t!("Sign in to edit a local draft."));
@@ -21176,11 +21214,13 @@ fn draw_scoped_help_report(
             draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
             report_text(rows, report.draft());
             if action(rows, "help-report-edit", t!("Edit report"), true).0 {
-                report.edit(frame);
+                stage_action = Some(StageAction::Edit);
             }
             let can_review = !report.owns_input() && !report.draft().trim().is_empty();
-            if action(rows, "help-report-review", t!("Review report"), can_review).0 {
-                report.review();
+            if action(rows, "help-report-review", t!("Review report"), can_review).0
+                && stage_action.is_none()
+            {
+                stage_action = Some(StageAction::Review);
             }
         }
         Stage::Review => {
@@ -21190,17 +21230,19 @@ fn draw_scoped_help_report(
             let active = rows.active;
             if rows.ui.ctx().current_pass_index() == 0 {
                 report.presented(frame, active && full, active && activated, neutral);
-                if active && activated { report.confirm(frame); }
+                if active && activated { stage_action = Some(StageAction::Confirm); }
             }
-            if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                report.edit_from_review();
+            if action(rows, "help-report-revise", t!("Edit report"), true).0
+                && stage_action.is_none()
+            {
+                stage_action = Some(StageAction::Revise);
             }
         }
         Stage::Confirm => {
             draw_qam_recording_note(rows, t!("Your optional draft stays local and is not submitted."));
             copy = draw_link(rows, report, "help-report-copy-confirm");
             if action(rows, "help-report-revise", t!("Edit report"), true).0 {
-                report.edit_from_review();
+                stage_action = Some(StageAction::Revise);
             }
         }
     }
@@ -21208,7 +21250,7 @@ fn draw_scoped_help_report(
         help_discussions::present_entry(rows.ui.ctx(),None,None,false,false,false,false);
     }
     let clicked_back = action(rows, "help-detail-back", t!("Back"), !report.owns_input()).0;
-    if pending_back || clicked_back || report.stage!=stage || copy.is_some() {
+    if pending_back || clicked_back || stage_action.is_some() || copy.is_some() {
         help_discussions::present_entry(rows.ui.ctx(),None,None,false,false,false,false);
     }
     rows.active = before;
@@ -21229,8 +21271,17 @@ fn draw_scoped_help_report(
         };
         return Some(HelpNav::ReportFocus { id, back: true });
     }
-    // Copy is intentionally deferred until all competing Back/route actions
-    // have been checked. Only the fixed public URL may ever be emitted.
+    // Stage changes and opening the local editor are also deferred until
+    // both the physical and independently clicked Back paths have won.
+    match stage_action {
+        Some(StageAction::Open) => { report.open(); }
+        Some(StageAction::Edit) => report.edit(frame),
+        Some(StageAction::Review) => { report.review(); }
+        Some(StageAction::Confirm) => { report.confirm(frame); }
+        Some(StageAction::Revise) => report.edit_from_review(),
+        None => {}
+    }
+    // Only the fixed public URL may ever be emitted.
     if open_discussions && report.stage == stage && copy.is_none() {
         return Some(HelpNav::OpenDiscussions);
     }
@@ -21243,6 +21294,227 @@ fn draw_scoped_help_report(
         id: scoped_help_report_focus(report),
         back: false,
     })
+}
+
+#[test]
+fn w53_qam_report_back_wins_over_simultaneous_stage_action_and_long_draft_return_lands_visible() {
+    use help_report::Stage;
+    use egui::{Event, Modifiers, PointerButton, Pos2, RawInput};
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1080.0));
+    let clip = Rect::from_min_max(pos2(30.0, 30.0), pos2(710.0, 1040.0));
+    let theme = Theme::daylight();
+    let scope = help_report::Scope { account: 7, login: 2, drawer: 3, visit: 4 };
+    let link_visit = help_discussions::Visit {
+        owner: Some((7, 2)), transport: 1, drawer: 3, visit: 4, page: 5,
+        viewport: egui::ViewportId::ROOT, online: true,
+    };
+    let back = qa_id("help-detail-back");
+    let long = "x0123\n".repeat(170) + "xxxx";
+    assert_eq!(long.chars().count(), 1024);
+    let click = |pos, pressed| Event::PointerButton {
+        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+    };
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for scale in [1.0, 1.5] {
+                for (stage, action, expected) in [
+                    (Stage::Home, "help-report-open", Stage::Home),
+                    (Stage::Editing, "help-report-edit", Stage::Home),
+                    (Stage::Review, "help-report-confirm", Stage::Editing),
+                    (Stage::Confirm, "help-report-copy-confirm", Stage::Review),
+                ] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    let mut state = SectionState::default();
+                    let mut visit = HelpVisit::Report { draft: String::new(), preview: false };
+                    let mut report = help_report::Flow::default();
+                    report.observe(Some(scope), true);
+                    report.observe_discussions(Some(link_visit));
+                    report.restore_draft(long.clone());
+                    if stage != Stage::Home { assert!(report.open()); }
+                    if matches!(stage, Stage::Review | Stage::Confirm) { assert!(report.review()); }
+                    if stage == Stage::Confirm {
+                        report.presented(1, true, false, true);
+                        report.presented(2, true, true, false);
+                        assert!(report.confirm(2));
+                    }
+                    let mut paint = |state: &mut SectionState, report: &mut help_report::Flow,
+                        id: Id, press: bool, events: Vec<Event>| {
+                        state.focus.current = Some(id);
+                        let mut nav = None;
+                        let mut focus_rect = None;
+                        let mut out = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen), focused: true, events, ..Default::default()
+                        }, |ui| {
+                            let child = clipped_child(ui, clip, clip);
+                            state.focus.begin(&child, None, press);
+                            let mut rows = DrawerRows {
+                                ui: &child, theme: &theme, focus: &mut state.focus, clip,
+                                span: clip.x_range(), y: clip.top() - state.scroll.pos,
+                                s: 1.495 * scale, active: true, place: Place::Page, open_style: true,
+                            };
+                            nav = draw_scoped_help_report(&mut rows, None, report, true, true, false, !press, None);
+                            rows.focus.end(&[id], id);
+                            focus_rect = rows.focus.focused().map(|(r, _)| r);
+                        });
+                        textures.finish(&mut out);
+                        let copied = out.platform_output.commands.iter()
+                            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)));
+                        (nav, focus_rect.expect("actual stage row"), copied)
+                    };
+                    // Measure real Back geometry; for a long stage scroll to
+                    // its bottom before the genuine pointer down/release.
+                    let (_, measured, copied) = paint(&mut state, &mut report, back, false, vec![]);
+                    assert!(!copied);
+                    state.scroll.pos = (measured.bottom() - clip.bottom() + 12.0).max(0.0);
+                    state.scroll.target = state.scroll.pos;
+                    if matches!(stage, Stage::Editing | Stage::Review) {
+                        assert!(state.scroll.pos > 1000.0, "long draft did not reach the real scroller");
+                    }
+                    let (_, target, _) = paint(&mut state, &mut report, back, false, vec![]);
+                    assert!(clip.contains_rect(target), "real Back row must be visible");
+                    let point = target.center();
+                    let (_, _, copied) = paint(&mut state, &mut report, qa_id(action), false,
+                        vec![Event::PointerMoved(point), click(point, true)]);
+                    assert!(!copied && report.stage == stage);
+                    let (nav, _, copied) = paint(&mut state, &mut report, qa_id(action), true,
+                        vec![click(point, false)]);
+                    assert_eq!(report.stage, expected, "{lang:?} {scale} {stage:?}");
+                    assert!(!copied && !report.copy_requested() && !report.editor_open());
+                    assert_eq!(report.draft(), long);
+                    let nav = nav.expect("accepted physical Back, never the competing A");
+                    apply_help_nav(&mut visit, &mut state, nav, HelpSupport::Offline);
+                    if stage == Stage::Home {
+                        assert_eq!(nav, HelpNav::Back);
+                        assert!(matches!(visit, HelpVisit::Root));
+                    } else if stage == Stage::Editing {
+                        let destination = qa_id("help-report-open");
+                        assert_eq!(nav, HelpNav::ReportFocus { id: destination, back: true });
+                        assert_eq!((state.scroll.pos, state.scroll.target), (0.0, 0.0));
+                        let (_, first, copied) = paint(&mut state, &mut report, destination, false, vec![]);
+                        assert!(clip.contains_rect(first) && !copied, "return row must be fully visible on first paint");
+                        assert_eq!(report.draft(), long);
+                    }
+                }
+
+                // Forward Review -> Confirm also leaves a long scroll. Arm
+                // the actual review Presentation by painting neutral then A.
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let mut state = SectionState::default();
+                let mut visit = HelpVisit::Report { draft: String::new(), preview: false };
+                let mut report = help_report::Flow::default();
+                report.observe(Some(scope), true);
+                    report.observe_discussions(Some(link_visit));
+                assert!(report.open());
+                report.restore_draft(long.clone());
+                assert!(report.review());
+                let mut paint = |state: &mut SectionState, report: &mut help_report::Flow, id, press| {
+                    state.focus.current = Some(id);
+                    let mut nav = None;
+                    let mut rect = None;
+                    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                        let body = clipped_child(ui, clip, clip);
+                        state.focus.begin(&body, None, press);
+                        let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut state.focus,
+                            clip, span: clip.x_range(), y: clip.top() - state.scroll.pos,
+                            s: 1.495 * scale, active: true, place: Place::Page, open_style: true };
+                        nav = draw_scoped_help_report(&mut rows, None, report, true, true, false, !press, None);
+                        rows.focus.end(&[id], id);
+                        rect = rows.focus.focused().map(|(r, _)| r);
+                    });
+                    textures.finish(&mut out);
+                    assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))));
+                    (nav, rect.unwrap())
+                };
+                let confirm = qa_id("help-report-confirm");
+                let (_, measured) = paint(&mut state, &mut report, confirm, false);
+                state.scroll.pos = (measured.bottom() - clip.bottom() + 15.0).max(0.0);
+                state.scroll.target = state.scroll.pos;
+                assert!(state.scroll.pos > 1000.0);
+                let (_, anchored) = paint(&mut state, &mut report, confirm, false);
+                assert!(clip.contains_rect(anchored));
+                let (nav, _) = paint(&mut state, &mut report, confirm, true);
+                let dest = qa_id("help-report-copy-confirm");
+                assert_eq!(nav, Some(HelpNav::ReportFocus { id: dest, back: false }));
+                apply_help_nav(&mut visit, &mut state, nav.unwrap(), HelpSupport::Offline);
+                assert_eq!((state.scroll.pos, state.scroll.target), (0.0, 0.0));
+                let (_, first) = paint(&mut state, &mut report, dest, false);
+                assert!(clip.contains_rect(first));
+                assert!(report.copy_available(), "short target is an enabled public link, not a hidden/disabled placeholder");
+                assert_eq!(report.draft(), long);
+                assert!(!report.copy_requested());
+            }
+        });
+    }
+}
+
+#[test]
+fn w53_qam_report_editor_fences_root_menu_shortcut_and_hint_modality() {
+    use crate::bigpicture::{input, steam_ui::glyphs::HintInputContext as Source};
+    use egui::{Event, Key, Modifiers, RawInput};
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+    let theme = Theme::daylight();
+    let mut bp = BigPicture { active: true, deck_preview: true, ..Default::default() };
+    bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+    bp.steam_hint_context = Source::Pad;
+    let mut qam = QuickAccess::new(1.0, Section::System);
+    qam.w53_test_open_report_editor(0);
+    bp.quick_access = Some(qam);
+    let scope = crate::app::ScreenshotUiScope::synthetic(7, 2, Some(3));
+    let chords = input::menu_chords::MenuChords::default();
+    let route = Some((scope, &chords));
+    let key = |pressed| Event::Key { key: Key::Tab, physical_key: Some(Key::Tab), pressed,
+        repeat: false, modifiers: if pressed { Modifiers::SHIFT } else { Modifiers::NONE } };
+    let mut run = |bp: &mut BigPicture, time: f64, events, cancel: bool, expect_owned: bool| {
+        let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, time: Some(time),
+            events, ..Default::default() }, |ui| {
+            bp.quick_access.as_mut().unwrap().capture_report_text(ui.ctx(), Some(7));
+            assert_eq!(bp.quick_access.as_ref().unwrap().report_owns_input(), expect_owned);
+            let shortcut = bp.take_configured_root_menu(ui.ctx(), route);
+            bp.observe_steam_hint_input(ui.ctx());
+            if expect_owned {
+                assert!(shortcut.is_none());
+                assert_eq!(bp.steam_hint_context, Source::Pad);
+                assert!(!ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Text(_) | Event::Paste(_)))));
+                bp.queued.extend([Press::Guide, Press::Start]);
+                let keys = input::keyboard_root(ui.ctx(), true, true);
+                let p = bp.drain_presses(keys, time);
+                assert!(!p.iter().any(|(p, _)| matches!(p, Press::Guide | Press::Start)));
+                assert_eq!(bp.steam_hint_context, Source::Pad);
+            }
+            let qam = bp.quick_access.as_mut().unwrap();
+            if cancel { qam.report.cancel_editor(); }
+            qam.report.draw_editor(ui, screen, 1.495, &theme, time, true);
+            if cancel {
+                assert!(qam.report_owns_input() && !qam.report.editor_open());
+                // Additional paint in this same frame still fences the root.
+                qam.report.draw_editor(ui, screen, 1.495, &theme, time, true);
+                assert!(qam.report_owns_input());
+            }
+        });
+        textures.finish(&mut out);
+    };
+    let _ = run(&mut bp, 1.1, vec![], false, true);
+    let pointer = |pressed| Event::PointerButton { pos: pos2(20.0, 20.0),
+        button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let _ = run(&mut bp, 1.2, vec![key(true), Event::Text("synthetic local".into()),
+        Event::PointerMoved(pos2(20.0, 20.0)), pointer(true)], true, true);
+    let _ = run(&mut bp, 1.3, vec![key(false), Event::ModifiersChanged(Modifiers::NONE), pointer(false)], false, true);
+    assert!(!bp.quick_access.as_ref().unwrap().report_owns_input(), "next retirement paint releases the owner");
+    let _ = run(&mut bp, 1.4, vec![], false, false);
+    let mut recovered = None;
+    let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), focused: true, time: Some(1.5),
+        events: vec![key(true)], ..Default::default() }, |ui| {
+        recovered = bp.take_configured_root_menu(ui.ctx(), route).map(|edge| edge.press);
+    });
+    textures.finish(&mut out);
+    assert_eq!(recovered, Some(Press::Guide), "a fresh ROOT chord resumes after editor retirement");
 }
 
 #[test]
