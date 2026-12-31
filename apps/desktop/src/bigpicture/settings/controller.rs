@@ -57,6 +57,18 @@ fn take_qam_reorder_focus(ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("bp_qam_reorder_focus"))).unwrap_or(false)
 }
 
+// This is a global Steam setting, not a capability of a particular gamepad.
+// The native controller model has no idle-timeout readback or writer. A passive
+// row must not turn a reference screenshot's example into a local preference.
+fn advanced_idle_timeout_readout(advanced: bool, lang: i18n::Lang) -> Option<Row> {
+    advanced.then(|| Row::Info {
+        label: i18n::steam_loc_for_lang(
+            lang, "#ControllerSettings_TurnOffTimeout", "Idle Gamepad Shutdown Timeout",
+        ),
+        value: t!("Not available in Aurora", @lang lang).into(),
+    })
+}
+
 fn reorder_unavailable() -> Row {
     Row::Info {
         label: t!("Reorder controllers").into(),
@@ -657,6 +669,9 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
         ),
         controller_toggle("ctrl-gyro", t!("Enable gyroscope & motion sensors"), cal.gyro_enabled, |c| &mut c.calibration.gyro_enabled),
     ];
+    if steam_skin {
+        out.extend(advanced_idle_timeout_readout(bp.settings.gap18_advanced_parent.is_some(), i18n::language()));
+    }
     if !bp.in_game() {
         out.insert(2, pad_details::shortcuts(ctx, swap));
     }
@@ -2442,6 +2457,96 @@ mod ui_w06_settings_controller {
         apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
         bp.sync_skin_with_ctx(&ctx);
         bp
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn w53_idle_timeout_is_one_global_readout_across_hotplug_back_and_reentry() {
+        // The full controller root reads existing global profile fields. Use a
+        // private demo profile in a fresh process, never the developer's config.
+        const CHILD: &str = "AURORA_W53_IDLE_READOUT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let name = concat!(module_path!(), "::w53_idle_timeout_is_one_global_readout_across_hotplug_back_and_reentry");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name.split_once("::").unwrap().1, "--test-threads=1"])
+                .env(CHILD, "1").env_remove("AURORA_ODIN_SESSION").output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+            .unwrap().expect("isolated private profile");
+        assert_eq!(client::store::config_dir(), profile.path());
+        crate::builtin::with_language(i18n::Lang::English, || {
+            let mut bp = fixture_page();
+            let ctx = egui::Context::default();
+            let title = "Idle Gamepad Shutdown Timeout";
+            let project = |bp: &mut BigPicture, pads: &[client::DetectedController]| {
+                let advanced = bp.settings.gap18_advanced_parent.is_some();
+                let devices = client::DetectionSnapshot { controllers: pads.to_vec(), ..Default::default() };
+                // No owner/order scope, so the root cannot poll for live reorder data.
+                let rows = controller_root_rows(bp, &ctx, true, &Default::default(),
+                    &Default::default(), &devices, None);
+                gap18_inventory::project(settings_rows_for_skin(bp, rows, true), advanced)
+            };
+            let mut twins = [fixture_pad("a"), fixture_pad("b")];
+            for count in [0, 1, 2, 1, 0] {
+                assert!(project(&mut bp, &twins[..count]).iter().all(|r|
+                    !matches!(r, Row::Info { label, .. } if label == title)));
+                gap18_inventory::enter(&mut bp);
+                let rows = project(&mut bp, &twins[..count]);
+                let shown: Vec<_> = rows.iter().filter_map(|r| match r {
+                    Row::Info { label, value } if label == title => Some(value.as_str()),
+                    _ => None,
+                }).collect();
+                assert_eq!(shown, ["Not available in Aurora"]);
+                assert!(!rows.iter().any(|r| matches!(r, Row::Choice { label, .. }
+                    | Row::Button { label, .. } | Row::Toggle { label, .. } if label == title)));
+                assert!(bp.settings.listed_dropdown.opened.is_none());
+                assert!(gap18_inventory::back(&mut bp));
+                assert_eq!(bp.focus.current, Some(controller_calibration_row_id(gap18_inventory::ADVANCED)));
+                twins.reverse(); // Same name, different surviving connection.
+            }
+        });
+    }
+
+    #[test]
+    fn w53_idle_timeout_native_info_wraps_zh_en_in_narrow_auto_and_manual_layouts() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut metrics = Vec::new();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                let Some(Row::Info { label, value }) = advanced_idle_timeout_readout(true, lang)
+                    else { continue };
+                for (width, scale) in [(176.0, 1.0), (220.0, 1.25), (248.0, 1.5)] {
+                    let inset = steam_skin_settings::settings_field_inset(width, scale);
+                    let inner = (width - 2.0 * inset).max(1.0);
+                    let font = egui::FontId::proportional(16.0 * scale);
+                    let title = layout_wrapped(ui.painter(), &label, font.clone(),
+                        steam_skin_settings::COLOR_INFO_LABEL, inner, usize::MAX);
+                    let status = layout_wrapped(ui.painter(), &value, font,
+                        steam_skin_settings::COLOR_INFO_VALUE, inner, usize::MAX);
+                    let height = SettingsPageLayout::steam_wrapped_info_row_height(
+                        title.size().y, status.size().y, scale);
+                    let row = Rect::from_min_size(pos2(4.0, 4.0), vec2(width, height));
+                    let gap = 6.0 * scale;
+                    let top = row.center().y - (title.size().y + gap + status.size().y) / 2.0;
+                    let origin = pos2(row.left() + inset, top);
+                    let top_bounds = Rect::from_min_size(origin, title.size());
+                    let bottom_bounds = Rect::from_min_size(
+                        pos2(origin.x, top_bounds.bottom() + gap), status.size());
+                    metrics.push((title.job.text == label && status.job.text == value,
+                        !title.elided && !status.elided,
+                        row.contains_rect(top_bounds) && row.contains_rect(bottom_bounds)
+                            && top_bounds.bottom() < bottom_bounds.top()));
+                    steam_skin_settings::paint_wrapped_settings_info(ui.painter(), row, inset, title, status, scale);
+                }
+            }
+        });
+        crate::test_textures::finish_frame(&ctx, &mut output);
+        assert_eq!(metrics, vec![(true, true, true); 6]);
     }
 
     #[test]
