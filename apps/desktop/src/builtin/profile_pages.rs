@@ -395,11 +395,16 @@ impl Profile {
     fn reviews_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
         // Profile::on_navigate resets the page when opening a different profile.
         let page = self.review_page.max(1);
+        let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
+        ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
+        if !super::profile_session_live(ctx.state) {
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim)).wrap());
+            return;
+        }
         if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert((id, Section::Reviews, page)) {
             ctx.send(Command::LoadReviews { steam_id: id, page });
         }
-        let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
-        ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         let reviews = match ctx.state.reviews.get(&(id, page)).cloned() {
             None => return skeleton_rows(ui, t, 120.0),
             Some(Err(e)) => {
@@ -872,6 +877,135 @@ mod tests {
         assert!(stale_empty.show_bar);
         assert!(stale_empty.can_prev);
         assert_eq!(stale_empty.prev_page, 1);
+    }
+
+    #[test]
+    fn w53_m31p_reviews_list_offline_gates_load_and_recovers_retry() {
+        use client::{Command, Event, Link};
+        use extensions::Extension;
+
+        const VIEWER: SteamId = 76561198000000011;
+        const SUBJECT: SteamId = 76561198000000022;
+        let offline_notice = t!("This page needs a connection to Steam.");
+        let retry_label = t!("Retry");
+
+        for zoom in [1.0_f32, 1.42] {
+            let egui = egui::Context::default();
+            egui.set_zoom_factor(zoom);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let theme = Theme::default();
+            let local = local::LocalState::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let mut state = client::State::default();
+            let mut profile = Profile::default();
+
+            let apply = |profile: &mut Profile, state: &mut client::State,
+                registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>, event: Event|
+            {
+                state.apply(&event);
+                let mut ctx = Ctx::new(state, &local, &theme, zoom, &client, registry, actions);
+                profile.on_event(&event, &mut ctx);
+            };
+
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::LoggedIn { steam_id: VIEWER, account: "fixture".into() });
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::LaunchEpoch { owner: VIEWER, epoch: 1 });
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::Link(Link::Offline));
+
+            profile.review_page = 2;
+            state.reviews.insert((SUBJECT, 2), Ok(model::UserReviews {
+                items: vec![model::UserReview { text: "stale synthetic review".into(), ..Default::default() }],
+                total: 12,
+            }));
+
+            let draw = |egui: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+                profile: &mut Profile, state: &client::State, registry: &mut extensions::Registry,
+                actions: &mut Vec<extensions::Action>, events: Vec<egui::Event>| -> (Vec<String>, Option<egui::Pos2>)
+            {
+                let mut ctx = Ctx::new(state, &local, &theme, zoom, &client, registry, actions);
+                let mut output = egui.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(760.0, 600.0))),
+                    events,
+                    ..Default::default()
+                }, |ui| {
+                    profile.reviews_list(ui, &theme, &mut ctx, SUBJECT, "fixture", false);
+                });
+                textures.finish(&mut output);
+                let mut labels = Vec::new();
+                let mut retry_pos = None;
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        let s = text.galley.text().to_owned();
+                        if s == retry_label {
+                            retry_pos = Some(text.pos + text.galley.rect.center().to_vec2());
+                        }
+                        if !s.is_empty() {
+                            labels.push(s);
+                        }
+                    }
+                }
+                (labels, retry_pos)
+            };
+
+            // Offline: no LoadReviews, explicit offline notice, stale cache withheld.
+            let (labels, retry_pos) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(rx.try_recv().is_err(), "offline must not send LoadReviews");
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            assert!(labels.iter().any(|s| s == offline_notice), "offline notice must be shown");
+            assert!(!labels.iter().any(|s| s.contains("stale synthetic review")), "stale cache must not render offline");
+            assert!(retry_pos.is_none());
+
+            // Online with empty cache: requests page 2 once, then Reconnecting clears request slot.
+            state.reviews.clear();
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Online));
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            assert!(rx.try_recv().is_err());
+            assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::Link(Link::Reconnecting { attempt: 1, retry_in: 3 }));
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            let (labels, _) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(rx.try_recv().is_err(), "reconnecting must not send LoadReviews");
+            assert!(labels.iter().any(|s| s == offline_notice));
+
+            // Back online: automatically re-fetches page 2.
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Online));
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            assert!(rx.try_recv().is_err());
+
+            // Error receipt clears in-flight slot and exposes Retry.
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("synthetic timeout".into()) });
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            let (_, retry_pos) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            let hit = retry_pos.expect("Retry button must be visible after error");
+            let pointer = |pressed| egui::Event::PointerButton {
+                pos: hit, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![egui::Event::PointerMoved(hit)]);
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![pointer(true)]);
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![pointer(false)]);
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            assert!(rx.try_recv().is_err());
+            assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+
+            // Interrupted retry recovers Retry button after Offline -> Online.
+            let (_, during_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(during_retry.is_none());
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Offline));
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Online));
+            let (_, recovered_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(recovered_retry.is_some(), "Retry must recover after offline interruption");
+        }
     }
 
     #[test]
