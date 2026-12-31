@@ -309,7 +309,7 @@ fn sdr_frame(editor: &mut Editor, bp: &mut BigPicture, ctx: &egui::Context, key:
                 publish_display_readback(&mut bp.settings, ctx, observed);
                 bp.settings.color_loaded = true; editor.verified = true;
             } else {
-                // Leave the previous confirmed colors visible and noneditable.
+                // Do not authorize edits or present a cached value as a new read.
                 editor.verified = false; editor.read_after = now + COLOR_READ_RETRY;
                 ctx.request_repaint_after(COLOR_READ_RETRY);
             }
@@ -468,14 +468,15 @@ fn rail_segment(target: Rect, unit: f32) -> (egui::Pos2, egui::Pos2, f32) {
 }
 
 fn paint_rail(painter: &egui::Painter, control: Control, target: Rect, unit: f32,
-    colors: color_pass::DisplayColorSettings, enabled: bool)
+    colors: Option<color_pass::DisplayColorSettings>, enabled: bool)
 {
-    let (idx, count) = index(control, colors);
-    let ratio = idx as f32 / (count - 1) as f32;
     let (start, end, r) = rail_segment(target, unit);
     if end.x > start.x {
-        let thumb = start.lerp(end, ratio);
         painter.line_segment([start, end], egui::Stroke::new(4.0 * unit, Color32::from_gray(75)));
+        // An unverified rail has a track, but neither a selected range nor a thumb.
+        let Some(colors) = colors else { return; };
+        let (idx, count) = index(control, colors);
+        let thumb = start.lerp(end, idx as f32 / (count - 1) as f32);
         painter.line_segment([start, thumb], egui::Stroke::new(4.0 * unit,
             if enabled { Color32::from_rgb(29, 161, 242) } else { Color32::from_gray(118) }));
         painter.circle_filled(thumb, r, if enabled { Color32::WHITE } else { Color32::from_gray(138) });
@@ -693,7 +694,18 @@ fn draw_with_observation(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     child.set_clip_rect(area);
     let painter = child.painter().clone();
     painter.rect_filled(area, 0.0, Color32::from_rgb(21, 24, 29));
-    let captions = Control::ALL.map(|control| caption(control, colors));
+    // A preference cached in Settings can outlive this editor visit. Only
+    // a fresh read or the same witnessed basis already allowed for a pending
+    // model may populate its value-bearing controls. Keep this separate from
+    // editability: an HDR-protected, verified saved setting remains read-only.
+    let current_values = editor.verified && status.is_none();
+    let show_values = current_values || model_allowed;
+    let captions = Control::ALL.map(|control| {
+        let (title, value) = caption(control, colors);
+        if value.is_empty() || current_values { (title, value) }
+        else if model_allowed { (title, format!("{}: {}", t!("Last confirmed"), value)) }
+        else { (title, t!("Not confirmed").to_owned()) }
+    });
     // The saved preset below is not a current applied HDR mapping. Display
     // both existing broker readouts together, including honest unknowns.
     let mut readouts = format!("{}\n{}", shown_witness.feedback.signaling_readout(),
@@ -854,7 +866,7 @@ fn draw_with_observation(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
         if unscrolled.values[i].is_positive() {
             // Rail parameters and their swatches are speculative. Keep the
             // saved preset label committed, and do not move the hit layout.
-            if preview.is_some() && control.rail() {
+            if current_values && preview.is_some() && control.rail() {
                 let (_, value) = caption(control, visual_colors);
                 put_text(unscrolled.values[i].translate(offset), &value, ink);
             } else {
@@ -862,7 +874,7 @@ fn draw_with_observation(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
             }
         }
         if control.rail() {
-            paint_rail(&painter, control, target, unit, visual_colors, enabled);
+            paint_rail(&painter, control, target, unit, show_values.then_some(visual_colors), enabled);
         }
     }
     shown.focus = actual_focus.or_else(|| Control::ALL.into_iter().find(|c| bp.focus.current == Some(c.id())));
@@ -2819,7 +2831,7 @@ mod tests {
                         visual = preview_settings(original, gate.preview(shown, pointer));
                         gate.finish(shown);
                         paint_chart(ui, chart, &chart_params(engine, visual, &appearance), shown.witness.editable, &w::font(12.0 * unit));
-                        paint_rail(ui.painter(), control, target, unit, visual, shown.witness.editable);
+                        paint_rail(ui.painter(), control, target, unit, Some(visual), shown.witness.editable);
                     });
                     textures.finish(&mut output);
                     let thumb = output.shapes.iter().find_map(|s| match &s.shape {
@@ -3022,6 +3034,10 @@ mod tests {
                             (w,reason)
                         });
                     });
+                    if $open || read_fails {
+                        assert!(output.shapes.iter().all(|s| !matches!(&s.shape, egui::Shape::Circle(_))),
+                            "a new visit or failed read must not paint either old rail thumb");
+                    }
                     (actions,sample(output))
                 }}; }
                 let (_,initial) = tick!(true,vec![]);
@@ -3082,6 +3098,150 @@ mod tests {
                 assert_unconfirmed(&failed_read);
                 assert_eq!(failed_read.0.as_slice(), &original.0[..8]);
                 assert!(actions.is_empty() && jobs.is_empty(), "failed read cannot dispatch a write");
+                close(bp,ctx);
+            }
+        });
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_sdr_reset_reopen_read_failure_has_no_selected_control_values() {
+        isolated_color_fixture(module_path!(), "w53_sdr_reset_reopen_read_failure_has_no_selected_control_values", |ctx,app,bp| {
+            let key = editor_id(ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let click = |pos, pressed| egui::Event::PointerButton { pos, pressed,
+                button: egui::PointerButton::Primary, modifiers: Default::default() };
+            // Inspect actual painted text and geometry, not an independent rendering of the expected model.
+            let check = |out: &egui::FullOutput, c: Control, expected: &str, known: bool| {
+                let shown = ctx.data(|d| d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                let i = c.index();
+                let track = shown.targets[i];
+                let card = shown.geometry.cards[i].translate(track.min - shown.geometry.targets[i].min);
+                assert!(shown.geometry.area.contains_rect(card), "must inspect a visible card: {c:?}, {card:?}");
+                let text: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(text) if card.contains(text.pos) => {
+                        assert!(card.expand(1.0).contains_rect(text.visual_bounding_rect()), "value escaped its card");
+                        Some(text.galley.text())
+                    }
+                    _ => None,
+                }).collect();
+                assert_eq!(text, [caption(c, shown.witness.prefs.settings.for_controls()).0, expected]);
+                if c.rail() {
+                    let (a,b,_) = rail_segment(track,shown.geometry.unit);
+                    let strokes: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::LineSegment {points, ..} if points[0] == a => Some(points[1]),
+                        _ => None,
+                    }).collect();
+                    assert!(strokes.contains(&b), "unknown is an empty track, not a missing control");
+                    assert_eq!(strokes.len(), if known {2} else {1}, "selected span");
+                    let thumbs: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Circle(circle) if track.contains(circle.center) => Some(circle.center),
+                        _ => None,
+                    }).collect();
+                    let (n,m) = index(c, shown.witness.prefs.settings.for_controls());
+                    let wanted: Vec<_> = known.then(|| a.lerp(b,n as f32/(m-1) as f32)).into_iter().collect();
+                    assert_eq!(thumbs,wanted,"no placeholder thumb or fallback position");
+                }
+            };
+            for (lang,width,scale,text_pct,error) in [
+                (i18n::Lang::English, 980.0, 1.0, 100, std::io::ErrorKind::PermissionDenied),
+                (i18n::Lang::SimplifiedChinese, 420.0, 1.5, 150, std::io::ErrorKind::InvalidData),
+            ] {
+                i18n::set_language(lang);
+                bp.settings.accessibility_cfg.ui_text_scale_pct = text_pct;
+                let temp = tempfile::tempdir().unwrap();
+                let path = temp.path().join(DISPLAY_COLOR_FILENAME);
+                let mut before = DisplayColorPersist::default();
+                before.color_settings.set_vibrancy(1.35);
+                before.color_settings.set_temperature_k(4300);
+                display_ergonomics::save_json_atomic_private(&path,&serde_json::to_string(&before).unwrap()).unwrap();
+                let mut jobs: Vec<SdrJob> = Vec::new();
+                macro_rules! paint { ($open:expr, $anchor:expr, $pin:expr, $events:expr) => {{
+                    let (actions,out) = color_fixture_output(ctx,&mut textures,app,bp,$events,|bp,ui,f| {
+                        f.s = scale; f.view = Rect::from_min_size(pos2(0.0,0.0),vec2(width,840.0));
+                        if $open { open(bp,f,ui.ctx()); }
+                        let anchor: Option<Control> = $anchor;
+                        if let (Some(c),Some(prior)) = (anchor,ctx.data(|d| d.get_temp::<Editor>(key)).and_then(|e| e.gate.prior)) {
+                            let y = (prior.geometry.cards[c.index()].center().y - f.view.center().y).max(0.);
+                            let scroll = bp.scroller("rows"); scroll.pos = y; scroll.target = y;
+                        }
+                        // Keep a read-only probe at its observed card if labels reflow.
+                        // Never synthesize scrolling for a frame that submits input.
+                        if $pin { f.stick_scroll = f32::EPSILON; }
+                        draw_with(bp,ui,f,|_,_,_,job| jobs.push(job));
+                    });
+                    assert!(actions.is_empty(),"fixture must not dispatch a system action");
+                    out
+                }}; }
+                let _ = paint!(true,None,false,vec![]);
+                let initial = jobs.pop().unwrap();
+                assert!(matches!(initial.work,SdrWork::Read));
+                assert!(initial.reply.set(initial.perform(||read_display_color_from_path(&path),|_,_|panic!("read wrote"))).is_ok());
+                for _ in 0..5 { let _ = paint!(false,Some(Control::Reset),false,vec![]); }
+                let shown = ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                assert!(shown.active && shown.witness.editable && shown.visible[Control::Reset.index()]);
+                let pos = shown.targets[Control::Reset.index()].center();
+                let _ = paint!(false,Some(Control::Reset),false,vec![egui::Event::PointerMoved(pos)]);
+                let _ = paint!(false,Some(Control::Reset),false,vec![click(pos,true)]);
+                let _ = paint!(false,Some(Control::Reset),false,vec![click(pos,false)]);
+                assert_eq!(jobs.len(),1);
+                let reset = jobs.pop().unwrap();
+                let SdrWork::Save { expected,desired,.. } = reset.work else { panic!("expected real Reset"); };
+                assert_eq!(expected,before);
+                assert_eq!(desired.color_settings,DisplayColorPersist::default().color_settings);
+                let reply = reset.perform(||panic!("successful reset does not reread"),|old,new|
+                    persist_display_color_at(&path,old,new,||reset.editor_current(ctx,key)));
+                assert_eq!(reply.result.as_ref().unwrap(),&desired); // commit crossed, UI receipt still withheld
+                for c in [Control::Vibrance,Control::Temperature,Control::Preset] {
+                    let out = paint!(false,Some(c),true,vec![]);
+                    let v = caption(c,expected.color_settings.for_controls()).1;
+                    check(&out,c,&format!("{}: {}",t!("Last confirmed"),v),true);
+                }
+                assert!(consume_active_settings_back(bp));
+                let _ = paint!(true,None,false,vec![]);
+                assert!(!reset.editor_current(ctx,key) && jobs.is_empty());
+                for c in [Control::Vibrance,Control::Temperature,Control::Preset] {
+                    let out = paint!(false,Some(c),true,vec![]);
+                    check(&out,c,t!("Not confirmed"),false);
+                }
+                assert!(reset.reply.set(reply).is_ok());
+                let _ = paint!(false,Some(Control::Preset),true,vec![]);
+                assert_eq!(jobs.len(),1);
+                let read = jobs.pop().unwrap();
+                assert!(matches!(read.work,SdrWork::Read));
+                assert!(read.reply.set(read.perform(||Err(error.into()),|_,_|panic!("read wrote"))).is_ok());
+                let failed = paint!(false,Some(Control::Preset),true,vec![]);
+                check(&failed,Control::Preset,t!("Not confirmed"),false);
+                assert!(jobs.is_empty(),"no replay or immediate retry on failed read");
+                // Keep the failure visible while inspecting both scrolled rails,
+                // even when the debug harness takes more than one retry period.
+                ctx.data_mut(|d| {
+                    let mut e = d.get_temp::<Editor>(key).unwrap();
+                    assert!(!e.verified);
+                    e.read_after += std::time::Duration::from_secs(3600); d.insert_temp(key,e);
+                });
+                for c in [Control::Temperature,Control::Vibrance] {
+                    let out = paint!(false,Some(c),true,vec![]);
+                    check(&out,c,t!("Not confirmed"),false);
+                }
+                assert_eq!(bp.settings.color_edit_witness().settings,before.color_settings.sanitized(),"old receipt never published");
+                // Advance only the existing retry deadline; no test sleeps or product retry bypass.
+                ctx.data_mut(|d| {
+                    let mut e = d.get_temp::<Editor>(key).unwrap();
+                    assert!(!e.verified); e.read_after=std::time::Instant::now(); d.insert_temp(key,e);
+                });
+                let _ = paint!(false,Some(Control::Vibrance),true,vec![]);
+                assert_eq!(jobs.len(),1);
+                let retry = jobs.pop().unwrap();
+                assert!(matches!(retry.work,SdrWork::Read));
+                let read_path = if error == std::io::ErrorKind::InvalidData { temp.path().join("absent.json") } else { path };
+                assert!(retry.reply.set(retry.perform(||read_display_color_from_path(&read_path),|_,_|panic!("read wrote"))).is_ok());
+                for c in [Control::Vibrance,Control::Temperature,Control::Preset] {
+                    let out = paint!(false,Some(c),true,vec![]);
+                    check(&out,c,&caption(c,desired.color_settings.for_controls()).1,true);
+                }
+                assert_eq!(bp.settings.color_edit_witness().settings,desired.color_settings);
+                assert!(jobs.is_empty());
                 close(bp,ctx);
             }
         });
