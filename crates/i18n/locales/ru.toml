@@ -7895,3 +7895,9 @@
 "No trackpads" = "Трекпадов нет"
 "Trackpads unverified" = "Трекпады не проверены"
 "Trackpad input unavailable" = "Ввод с трекпада недоступен"
+
+"Global fallback while playing: allow background downloads" = "По общей настройке загрузки в фоне во время игры разрешены"
+"Global fallback while playing: pause background downloads" = "По общей настройке загрузки в фоне во время игры приостановлены"
+"Global fallback while playing: unknown" = "Общая настройка для загрузок во время игры неизвестна"
+"Follows the schedule; does not start a download." = "По расписанию. Загрузка не начнётся."
+"Prioritizes eligible updates; does not start a download." = "Доступные обновления в приоритете. Загрузка не начнётся."

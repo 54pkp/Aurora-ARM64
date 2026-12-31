@@ -6402,25 +6402,14 @@ fn property_update_review(f:&mut Frame<'_>,owner:model::SteamId,id:AppId)->Optio
     })
 }
 
-// Keep this narrowly scoped copy in the properties module. If a locale later
-// supplies the key, its translation wins; Simplified Chinese has a local fallback.
-fn property_update_note(english: &'static str, chinese: &'static str) -> &'static str {
-    let lang = i18n::language();
-    let translated = i18n::tr_for_language(lang, english);
-    if lang == i18n::Lang::SimplifiedChinese && translated == english { chinese } else { translated }
-}
-
 fn property_background_update_label(mode:u8,global:Option<bool>)->(&'static str,Option<&'static str>) {
     if mode > 2 {
         // The engine falls back to the observed global setting for an unknown
         // byte. The stored per-game choice itself remains unavailable and unchecked.
         let fallback = match global {
-            Some(true) => property_update_note(
-                "Global fallback while playing: allow background downloads", "游戏期间的全局回退：允许后台下载"),
-            Some(false) => property_update_note(
-                "Global fallback while playing: pause background downloads", "游戏期间的全局回退：暂停后台下载"),
-            None => property_update_note(
-                "Global fallback while playing: unknown", "游戏期间的全局回退：未知"),
+            Some(true) => t!("Global fallback while playing: allow background downloads"),
+            Some(false) => t!("Global fallback while playing: pause background downloads"),
+            None => t!("Global fallback while playing: unknown"),
         };
         return (t!("Unavailable"), Some(fallback));
     }
@@ -6453,10 +6442,8 @@ fn update_picker_labels(kind: PropertiesDropdownKind, review: UpdatePolicyReview
         AUTO_UPDATE_MODES.into_iter().map(|mode| {
             let (primary, subtitle) = property_auto_update_readout(mode, review.global_auto, review.hard_gate);
             let subtitle = subtitle.or_else(|| match (mode, review.hard_gate) {
-                (3, Some(true)) => Some(property_update_note(
-                    "Follows the schedule; does not start a download.", "按计划调度；选择此项不会开始下载。")),
-                (2, Some(true)) => Some(property_update_note(
-                    "Prioritizes eligible updates; does not start a download.", "仅将已符合条件的更新排在前面；选择此项不会开始下载。")),
+                (3, Some(true)) => Some(t!("Follows the schedule; does not start a download.")),
+                (2, Some(true)) => Some(t!("Prioritizes eligible updates; does not start a download.")),
                 _ => None,
             });
             stack(primary, subtitle)

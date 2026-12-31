@@ -7771,3 +7771,9 @@
 "No trackpads" = "Sin paneles táctiles"
 "Trackpads unverified" = "Paneles táctiles sin verificar"
 "Trackpad input unavailable" = "Entrada del panel táctil no disponible"
+
+"Global fallback while playing: allow background downloads" = "Ajuste global al jugar: permitir descargas en segundo plano"
+"Global fallback while playing: pause background downloads" = "Ajuste global al jugar: pausar descargas en segundo plano"
+"Global fallback while playing: unknown" = "Ajuste global al jugar desconocido"
+"Follows the schedule; does not start a download." = "Sigue el horario. Esta opción no inicia una descarga."
+"Prioritizes eligible updates; does not start a download." = "Prioriza las actualizaciones aptas. No inicia la descarga."

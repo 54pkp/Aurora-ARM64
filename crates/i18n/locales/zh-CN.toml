@@ -7882,3 +7882,9 @@
 "No trackpads" = "无触控板"
 "Trackpads unverified" = "触控板状态未核实"
 "Trackpad input unavailable" = "触控板输入不可用"
+
+"Global fallback while playing: allow background downloads" = "游戏期间的全局回退：允许后台下载"
+"Global fallback while playing: pause background downloads" = "游戏期间的全局回退：暂停后台下载"
+"Global fallback while playing: unknown" = "游戏期间的全局回退：未知"
+"Follows the schedule; does not start a download." = "按计划调度；选择此项不会开始下载。"
+"Prioritizes eligible updates; does not start a download." = "仅将已符合条件的更新排在前面；选择此项不会开始下载。"

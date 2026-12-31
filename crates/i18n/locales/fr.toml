@@ -7771,3 +7771,9 @@
 "No trackpads" = "Aucun pavé tactile"
 "Trackpads unverified" = "Pavés tactiles non vérifiés"
 "Trackpad input unavailable" = "Saisie sur pavé tactile indisponible"
+
+"Global fallback while playing: allow background downloads" = "En jeu, le réglage global autorise les téléchargements en arrière-plan"
+"Global fallback while playing: pause background downloads" = "En jeu, le réglage global suspend les téléchargements en arrière-plan"
+"Global fallback while playing: unknown" = "Le réglage global appliqué en jeu est inconnu"
+"Follows the schedule; does not start a download." = "Suit le calendrier. Aucun téléchargement lancé."
+"Prioritizes eligible updates; does not start a download." = "Priorité aux mises à jour admissibles. Aucun téléchargement lancé."
