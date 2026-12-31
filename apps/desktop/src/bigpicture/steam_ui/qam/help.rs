@@ -1151,8 +1151,61 @@ mod tests {
         assert_eq!(focus.current, Some(id(0)));
     }
 
+    fn has_visible_exact_text(shape: &Shape, clip: Rect, text: &str) -> bool {
+        match shape {
+            Shape::Text(g) => {
+                let ink = g.galley.mesh_bounds.translate(g.pos.to_vec2());
+                g.galley.job.text == text
+                    && !g.galley.elided
+                    && ink.is_positive()
+                    && clip.contains_rect(ink)
+            }
+            Shape::Vec(children) => children
+                .iter()
+                .any(|child| has_visible_exact_text(child, clip, text)),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn m35b_help_heading_requires_visible_unelided_localized_text() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 540.0));
+        let heading = Rect::from_min_size(pos2(40.0, 40.0), vec2(310.0, 44.0));
+        let source = i18n::tr_for_code("fr", "STEAM Shortcuts");
+        let title = "RACCOURCIS STEAM";
+
+        for (header, clip, should_be_visible) in [
+            (heading, screen, true),
+            (Rect::from_min_size(heading.min, vec2(36.0, 44.0)), screen, false),
+            (heading, Rect::from_min_max(screen.min, pos2(76.0, screen.bottom())), false),
+        ] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    primitives::sp_section_header(&ui.painter().with_clip_rect(clip), header, source, 1.5);
+                },
+            );
+            textures.finish(&mut out);
+            assert!(out.shapes.iter().any(|s| has_text(&s.shape, title)));
+            assert!(!out.shapes.iter().any(|s| has_text(&s.shape, source)));
+            assert_eq!(
+                out.shapes
+                    .iter()
+                    .any(|s| has_visible_exact_text(&s.shape, s.clip_rect, title)),
+                should_be_visible
+            );
+        }
+    }
+
     #[test]
     fn m4_help_alternates_paint_real_glyphs_and_never_register_unavailable_rows() {
+        let title = t!("STEAM Shortcuts").to_uppercase();
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 540.0));
@@ -1201,6 +1254,13 @@ mod tests {
             );
         }
 
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| has_visible_exact_text(&s.shape, s.clip_rect, &title)),
+            "Controller sheet did not paint the full shortcut title: {title}"
+        );
+
         m.family = GlyphFamily::Keyboard;
         let mut out = ctx.run_ui(
             egui::RawInput {
@@ -1227,8 +1287,13 @@ mod tests {
         assert!((0..7).all(|i| !focus.exists(id(i))));
         assert!(!focus.exists(guide_row_id(SAVE_CLIP_UNAVAILABLE)));
         assert!(!out.shapes.iter().any(|shape| has_text(&shape.shape, "Guide")));
+        assert!(
+            out.shapes
+                .iter()
+                .any(|s| has_visible_exact_text(&s.shape, s.clip_rect, &title)),
+            "Keyboard sheet did not paint the full shortcut title: {title}"
+        );
         for label in [
-            t!("STEAM Shortcuts").to_owned(),
             format!("F2 · {}", t!("Quick Access")),
             format!("Esc · {}", t!("Back")),
         ] {
