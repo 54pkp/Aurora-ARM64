@@ -19398,24 +19398,22 @@ fn qam_incoming_rows(
 ) -> bool {
     let cards = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
     let state = &f.app.state;
-    // A service row, if it actually correlates, already links to this card.
-    // Remaining local typed records require no fabricated notification/read state.
-    use super::steam_ui::qam::activity;
-    let window: Vec<_> = state.notifications.as_ref().map_or_else(Vec::new, |n| {
-        if notice_limit == activity::MAX_NOTIFICATIONS {
-            activity::notice_window_indices(&n.items, notice_limit, |n| n.time)
-                .into_iter().map(|i| &n.items[i]).collect()
-        } else {
-            // Legacy drawer still paints its original bounded source rows.
-            n.items.iter().take(notice_limit).collect()
-        }
-    });
-    let notices = || window.iter().copied();
+    // Legacy drawer still paints its original bounded prefix of source rows.
+    let notices = || state.notifications.iter().flat_map(|n| n.items.iter().take(notice_limit));
     let index = QamInviteNoticeIndex::new(state, notices());
-    let covered: Vec<_> = notices().filter(|_| state.notification_live())
+    let covered = notices().filter(|_| state.notification_live())
         .filter_map(|n| match index.resolve(n, &cards) {
             QamInviteNotice::Card(card) => Some(card.identity), _ => None,
         }).collect();
+    paint_qam_incoming_rows(rows, bp, f, privacy, cards, &covered)
+}
+
+fn paint_qam_incoming_rows(
+    rows: &mut DrawerRows<'_>, bp: &mut BigPicture, f: &mut Frame<'_>,
+    privacy: QamChatPrivacy, cards: Vec<QamIncomingInvite>, covered: &std::collections::HashSet<Id>,
+) -> bool {
+    // A service row, if it actually correlates, already links to this card.
+    // Remaining local typed records require no fabricated notification/read state.
     let mut remaining = cards.into_iter().filter(|c| !covered.contains(&c.identity)).take(8).peekable();
     if remaining.peek().is_some() {
         rows.separator();
@@ -19470,11 +19468,8 @@ fn steam_notification_rows(
     let flags = *shared.lock().unwrap_or_else(|e| e.into_inner());
     let privacy = QamChatPrivacy::current(flags.hide_chat_previews);
     let incoming = chat_invites::qam_incoming(&*f.app, rows.ui.ctx(), bp.in_game());
-    let window = data.map_or_else(Vec::new, |n| activity::notice_window_indices(
-        &n.items, activity::MAX_NOTIFICATIONS, |n| n.time));
-    let visible_slots: std::collections::HashSet<_> = window.iter().copied().collect();
-    let invite_index = QamInviteNoticeIndex::new(state,
-        data.into_iter().flat_map(|n| window.iter().map(move |&i| &n.items[i])));
+    let window = activity::NoticeWindow::new(data);
+    let invite_index = QamInviteNoticeIndex::new(state, window.rows().map(|(_, notice)| notice));
     let read_scope = QamNotificationReadScope::capture(state);
     let unread = data.map_or(0, |inbox| inbox.unread);
     if *preferences_open {
@@ -19486,69 +19481,66 @@ fn steam_notification_rows(
         }
     }
     let mut invite_alias_slots = std::collections::HashSet::new();
+    let mut covered_invites = std::collections::HashSet::new();
+    let live = state.notification_live();
     let can_open_invites = read_scope.current(state) && !f.app.demo && !f.app.exiting;
     let model = NotificationsModel {
         owner_epoch: (actor != 0 && state.launch_epoch != 0).then_some((actor, state.launch_epoch)),
         refresh: state.notification_refresh,
         unread,
-        can_mark_all: activity::mark_all_allowed(read_scope.current(state), state.notification_live(), f.app.demo, unread)
+        can_mark_all: activity::mark_all_allowed(read_scope.current(state), live, f.app.demo, unread)
             && qam_notification_read_ready(state, None)
-            && data.is_some_and(activity::unread_cohort_in_notice_window),
+            && window.complete_unread(),
         do_not_disturb: flags.do_not_disturb,
         toast_messages: flags.toast_messages,
         hide_chat_previews: privacy.hidden(),
         pending_gifts: data.map_or(0, |inbox| inbox.pending_gifts),
         pending_friends: data.map_or(0, |inbox| inbox.pending_friends),
         confirmations: data.map_or(0, |inbox| inbox.confirmations),
-        // Preserve every original slot/ID for duplicate detection and
-        // selection validation, but do not resolve content outside the window.
-        items: data.into_iter().flat_map(|inbox| &inbox.items).enumerate()
-            .map(|(index, notice)| {
-                if !visible_slots.contains(&index) {
-                    return NotificationRowItem {
-                        id: notice.id, index, time: notice.time, read: notice.read,
-                        is_chat: notice.kind == 13, invite_identity: None,
-                        preview_text: String::new(), age_label: String::new(),
-                    };
-                }
-                let invite = invite_index.resolve(notice, &incoming);
-                if can_open_invites && matches!(invite, QamInviteNotice::Card(_))
+        // Keep the original slot, but allocate row text only for the bounded
+        // window. The window's ID proof still covers service rows outside it.
+        items: window.rows().map(|(index, notice)| {
+            let invite = invite_index.resolve(notice, &incoming);
+            if let QamInviteNotice::Card(card) = invite {
+                if live { covered_invites.insert(card.identity); }
+                if can_open_invites
                     && state.notification_read_status(Some(notice.id)) != client::NotificationReadStatus::Unknown
                 {
                     invite_alias_slots.insert(index);
                 }
-                let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
-                let age = ui::ago(notice.time);
-                NotificationRowItem {
-                    id: notice.id,
-                    index,
-                    time: notice.time,
-                    is_chat: notice.kind == 13,
-                    invite_identity: invite.identity(),
-                    preview_text,
-                    age_label: match qam_notification_read_note(state, Some(notice.id)) {
-                        Some(note) if !notice.read => format!("{age} · {note}"),
-                        _ => age,
-                    },
-                    read: notice.read,
-                }
-            })
-            .collect(),
+            }
+            let (_, preview_text) = qam_invite_preview(state, notice, invite, privacy);
+            let age = ui::ago(notice.time);
+            NotificationRowItem {
+                id: notice.id,
+                index,
+                time: notice.time,
+                is_chat: notice.kind == 13,
+                invite_identity: invite.identity(),
+                preview_text,
+                age_label: match qam_notification_read_note(state, Some(notice.id)) {
+                    Some(note) if !notice.read => format!("{age} · {note}"),
+                    _ => age,
+                },
+                read: notice.read,
+            }
+        }).collect(),
         invite_alias_slots,
         service_available: data.is_some(),
     };
     let theme = rows.theme;
     let scale = rows.s;
-    let (next_y, action) = activity::draw_notifications(
+    let (next_y, action) = activity::draw_notifications_in_window(
         rows.ui, rows.focus, rows.clip, rows.span, rows.y, scale, rows.active, rows.place,
-        &model, *preferences_open,
+        &model, &window, *preferences_open,
         |ui, id, index, rect| {
-            if let Some(notice) = data.and_then(|inbox| activity::matching_visible_notice(
-                actor == state.steam_id, &inbox.items, id, index,
-            )).filter(|notice| !privacy.hides_preview(notice.kind)
-                && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
+            if let Some(notice) = window.matching_picture(actor == state.steam_id, id, index)
+                .filter(|notice| !privacy.hides_preview(notice.kind)
+                    && invite_index.resolve(notice, &incoming) != QamInviteNotice::Uncertain)
             {
                 let (icon, _) = crate::shell::notification_preview_text(state, notice, false);
+                #[cfg(test)]
+                activity::note_notice_frame_picture(id, index, rect, ui.clip_rect());
                 crate::shell::notification_picture_scaled(
                     ui, theme, state, notice, icon, rect, scale, false,
                 );
@@ -19563,7 +19555,7 @@ fn steam_notification_rows(
         || model.refresh != f.app.state.notification_refresh
     { return false; }
     if action.is_none() && !*preferences_open {
-        return qam_incoming_rows(rows, bp, f, privacy, activity::MAX_NOTIFICATIONS);
+        return paint_qam_incoming_rows(rows, bp, f, privacy, incoming, &covered_invites);
     }
     let Some(effect) = action.and_then(|action| qam_notice_effect(actor, &f.app.state, f.app.demo, action)) else {
         return false;
@@ -19619,7 +19611,8 @@ fn steam_notification_rows(
                 return false;
             };
             let route = invite_index.resolve(notice, &incoming);
-            if model.items.get(index).is_none_or(|row| row.invite_identity != route.identity()) {
+            if model.items.iter().find(|row| (row.id, row.index) == (id, index))
+                .is_none_or(|row| row.invite_identity != route.identity()) {
                 return false;
             }
             let navigated = match route {
@@ -19649,6 +19642,222 @@ fn steam_notification_rows(
             navigated
         }
     }
+}
+
+#[test]
+fn w53_native_qam_notice_window_is_once_per_paint_and_controls_exact_media() {
+    use super::steam_ui::qam::activity::{self, ActivityAction as A, MAX_NOTIFICATIONS as CAP};
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+
+    const NAME: &str = "w53_native_qam_notice_window_is_once_per_paint_and_controls_exact_media";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+
+    struct Painted {
+        opened: bool,
+        actions: Vec<Action>,
+        focus_rect: Option<Rect>,
+        mark_all: bool,
+        first_registered: bool,
+        second_registered: bool,
+    }
+
+    for (lang, scale, title) in [
+        (i18n::Lang::English, 1.0, "Synthetic offline fixture with a very long localized game title "),
+        (i18n::Lang::SimplifiedChinese, 1.5, "离线合成的超长游戏标题，用于验证双行通知和视口裁剪"),
+    ] {
+        crate::builtin::with_language(lang, || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut app = qam_painter_test_app(&ctx);
+            app.state.apply(&client::Event::Link(client::Link::Online));
+            let owner = app.state.steam_id;
+            app.state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".into() });
+            let epoch = 2;
+            app.state.apply(&client::Event::LaunchEpoch { owner, epoch });
+            {
+                // Private in-memory fixture flag; there is no persistence or
+                // actual account, persona, game asset, URL or client transport.
+                let flags = app.shared_flags();
+                flags.lock().unwrap_or_else(|e| e.into_inner()).hide_chat_previews = true;
+            }
+            let ticket = std::sync::Arc::new(());
+            let publish = |state: &mut client::State, refresh, data| {
+                state.apply(&client::Event::NotificationSnapshot {
+                    owner, login_epoch: epoch, refresh, ticket: std::sync::Arc::downgrade(&ticket), data,
+                });
+            };
+            let proof = |state: &mut client::State, refresh, ids| {
+                state.apply(&client::Event::NotificationReadCohort {
+                    owner, login_epoch: epoch, refresh, ticket: std::sync::Arc::downgrade(&ticket), ids,
+                });
+            };
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+            let pane = Rect::from_min_max(pos2(620.0, 80.0), pos2(1180.0, 740.0));
+            let span = Rangef::new(642.0, 1158.0);
+            let theme = Theme::daylight();
+            let mut bp = BigPicture { active: true, ..Default::default() };
+            let mut focus = Focus::default();
+            let mut time = 1.0;
+            let id = |notice: u64, index: usize| Id::unique(("bp-qa-notification", notice, index));
+            let rail = SteamRailTab::Notifications.tab_id();
+            let mut frame = |app: &mut crate::app::SteamApp, bp: &mut BigPicture, focus: &mut Focus,
+                start, preferences_open, pressed, events: Vec<Event>, probe: [Id; 2]| {
+                let _ = activity::take_notice_frame_work();
+                time += 0.04;
+                let mut captured = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), focused: true, events, ..Default::default()
+                }, |root| {
+                    let child = clipped_child(root, pane, pane);
+                    focus.begin(&child, None, pressed);
+                    let mut rows = DrawerRows {
+                        ui: &child, theme: &theme, focus, clip: pane, span, y: start, s: scale,
+                        active: true, place: Place::Page, open_style: true,
+                    };
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app, actions: &mut actions, t: theme.clone(), s: scale, view: screen, pad: 0.0,
+                        now: time, x: false, y: false, lt: false, rt: false, lb: false, rb: false,
+                        start: false, stick_scroll: 0.0,
+                    };
+                    let mut preferences = preferences_open;
+                    let opened = steam_notification_rows(&mut rows, bp, &mut f, &mut preferences, &mut None);
+                    captured = Some(Painted {
+                        opened, actions, focus_rect: rows.focus.focused().map(|(rect, _)| rect),
+                        mark_all: rows.focus.exists(qa_id("mark-all")),
+                        first_registered: rows.focus.exists(probe[0]),
+                        second_registered: rows.focus.exists(probe[1]),
+                    });
+                });
+                let labels = textures.with_frame(&mut out, |_, output| {
+                    output.shapes.iter().filter_map(|entry| match &entry.shape {
+                        egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                        _ => None,
+                    }).collect::<Vec<_>>()
+                });
+                (captured.unwrap(), activity::take_notice_frame_work(), labels)
+            };
+            let assert_work = |work: &activity::NoticeFrameWork, expected_rows, count_sorts| {
+                assert_eq!(work.sorts, count_sorts, "one sort for native present-only passes");
+                assert_eq!(work.days, expected_rows, "convert dates for the selected rows, never the discarded tail");
+                assert!(work.pictures.iter().all(|(_, _, rect, clip)| {
+                    rect.is_positive() && pane.contains_rect(*rect) && clip.contains_rect(*rect)
+                }), "only wholly painted card media may reach the actual shell renderer");
+            };
+            let top = pane.top();
+            app.state.notifications = None;
+            let (empty, work, labels) = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![], [rail; 2]);
+            assert_work(&work, 0, 0);
+            assert!(work.pictures.is_empty() && !empty.mark_all && empty.actions.is_empty());
+            assert!(labels.iter().any(|label| label == t!("Notifications unavailable")));
+
+            publish(&mut app.state, 1, model::Notifications { unread: 1, ..Default::default() });
+            let (empty, work, labels) = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![], [rail; 2]);
+            assert_work(&work, 0, 1);
+            assert!(work.pictures.is_empty() && !empty.mark_all);
+            assert!(labels.iter().any(|label| label == &t!("{n} unread", n = 1)));
+            assert!(labels.iter().any(|label| label == t!("Readback unavailable")));
+            assert!(!labels.iter().any(|label| label == t!("You're all caught up.")));
+
+            let midnight = 1_767_225_600;
+            let make = |id, time, read| model::Notification {
+                id, time, read, kind: 7, text: Some(title.repeat(4)), ..Default::default()
+            };
+            let one = make(11, midnight, false);
+            publish(&mut app.state, 2, model::Notifications {
+                unread: 1, items: vec![one], ..Default::default()
+            });
+            let (before_proof, work, _) = frame(&mut app, &mut bp, &mut focus, top, true, false, vec![], [id(11, 0), rail]);
+            assert_work(&work, 1, 1);
+            assert!(before_proof.first_registered && !before_proof.mark_all);
+            proof(&mut app.state, 2, vec![11]);
+            let (after_proof, work, _) = frame(&mut app, &mut bp, &mut focus, top, true, false, vec![], [id(11, 0), rail]);
+            assert_work(&work, 1, 1);
+            assert!(after_proof.mark_all && after_proof.actions.is_empty() && !after_proof.opened);
+
+            let mut batch = model::Notifications {
+                unread: 0,
+                items: (0..CAP).map(|slot| make(1000 + slot as u64,
+                    if slot < 2 { midnight - 1 } else { midnight - slot as u64 }, true)).collect(),
+                ..Default::default()
+            };
+            publish(&mut app.state, 3, batch.clone());
+            let tracked = id(1000, 0);
+            focus.current = Some(tracked);
+            let (_, work, _) = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![], [tracked, rail]);
+            assert_work(&work, CAP, 1);
+            let (initial, work, _) = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![], [tracked, id(1511, 511)]);
+            assert_work(&work, CAP, 1);
+            assert!(initial.first_registered && initial.second_registered && initial.actions.is_empty());
+            assert_eq!(work.pictures.first().map(|&(id, slot, _, _)| (id, slot)), Some((1000, 0)));
+            assert!(work.pictures.len() < 12 && work.pictures.iter().all(|&(id, _, _, _)| id != 1511));
+            let pos = initial.focus_rect.unwrap().center();
+            let contact = |down| vec![
+                Event::PointerButton { pos, pressed: down, button: PointerButton::Primary, modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(5), id: TouchId(1), pos, force: None,
+                    phase: if down { TouchPhase::Start } else { TouchPhase::End } },
+            ];
+            let _ = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![Event::PointerMoved(pos)], [rail; 2]);
+            let (down, _, _) = frame(&mut app, &mut bp, &mut focus, top, false, false, contact(true), [rail; 2]);
+            assert!(down.actions.is_empty() && !down.opened);
+
+            batch.items.insert(0, make(2000, midnight - 1, true));
+            batch.items.push(make(2001, midnight + 2, true));
+            batch.items.push(model::Notification { kind: 13, ..make(2002, midnight + 1, true) });
+            batch.items.push(make(2003, 0, true));
+            publish(&mut app.state, 4, batch.clone());
+            // Native receives the model's exact supplied source slots. Use an
+            // intentionally unsorted synthetic cache to test late hot arrivals.
+            app.state.notifications = Some(batch.clone());
+            let moved = id(1000, 1);
+            let tail = id(1508, 509);
+            let (changed, work, _) = frame(&mut app, &mut bp, &mut focus, top, false, true, contact(false), [moved, tail]);
+            assert_work(&work, CAP, 1);
+            assert!(changed.actions.is_empty() && !changed.opened, "old touch/A must not enter the new roster");
+            assert_eq!(focus.current, Some(moved));
+            assert!(changed.first_registered && changed.second_registered);
+            assert_eq!(work.pictures.first().map(|&(id, slot, _, _)| (id, slot)), Some((2001, CAP + 1)));
+            assert!(work.pictures.iter().all(|&(id, _, _, _)| id != 2002), "masked chat has no media request");
+            let old = A::OpenNotification { id: 1000, index: 0 };
+            let current = A::OpenNotification { id: 1000, index: 1 };
+            assert_eq!(qam_notice_effect(owner, &app.state, false, old), None);
+            assert_eq!(qam_notice_effect(owner + 1, &app.state, false, current), None);
+            assert_eq!(qam_notice_effect(owner, &app.state, false, current),
+                Some(QamNoticeEffect::OpenRow { id: 1000, index: 1, mark_one: false }));
+
+            focus.current = Some(tail);
+            let (offscreen, work, _) = frame(&mut app, &mut bp, &mut focus, top, false, true, vec![], [tail, rail]);
+            assert_work(&work, CAP, 1);
+            assert!(offscreen.first_registered && offscreen.actions.is_empty());
+            let tail_rect = offscreen.focus_rect.unwrap();
+            assert!(tail_rect.top() > pane.bottom());
+            let scrolled = top - (tail_rect.center().y - pane.center().y);
+            let (visible, work, _) = frame(&mut app, &mut bp, &mut focus, scrolled, false, false, vec![], [tail, rail]);
+            assert_work(&work, CAP, 1);
+            assert!(pane.contains_rect(visible.focus_rect.unwrap()));
+            assert!(work.pictures.iter().any(|&(id, index, _, _)| (id, index) == (1508, 509)));
+            let (opened, _, _) = frame(&mut app, &mut bp, &mut focus, scrolled, false, true, vec![], [tail, rail]);
+            assert!(opened.opened);
+            assert!(matches!(opened.actions.as_slice(), [Action::Navigate { page, .. }] if page == "library"));
+
+            // Even an ambiguity in an older row outside the capped window
+            // must revoke the matching visible row. The other slots survive.
+            let duplicate = batch.items.last_mut().unwrap();
+            duplicate.id = 2001;
+            app.state.notifications = Some(batch);
+            let (ambiguous, work, _) = frame(&mut app, &mut bp, &mut focus, top, false, false, vec![],
+                [id(2001, CAP + 1), id(1000, 1)]);
+            assert_work(&work, CAP, 1);
+            assert!(!ambiguous.first_registered && ambiguous.second_registered);
+            assert!(work.pictures.iter().all(|&(id, _, _, _)| id != 2001));
+            assert!(ambiguous.actions.is_empty() && !ambiguous.opened);
+        });
+    }
+    println!("W53_QAM_PAINTER_OK:{NAME}");
 }
 
 #[cfg(test)]
