@@ -662,6 +662,30 @@ struct HomeRailInput {
     press_at: Option<Pos2>,
     released: bool,
     released_card: Option<Id>,
+    // Only the live friend rails opt in. Other rails keep their own input state.
+    friend_guard: bool,
+    friend_reveal: Option<Id>,
+    friend_trace: Option<Id>,
+}
+
+#[derive(Clone)]
+struct LiveFriendRailTrace {
+    session: FriendReaderSession,
+    visit: u64,
+    frame: u64,
+    row: Rect,
+    clip: Rect,
+    scale: f32,
+    ids: Vec<Id>,
+    anchor: Option<Id>,
+    need_neutral: bool,
+}
+
+fn playing_group_ids(group: &HomePlayingGroup<'_>) -> impl Iterator<Item=Id> {
+    let app = group.first.game_app_id.filter(|&id| id != 0);
+    let member_ids=group.avatars.map(|member| app.zip(member)
+        .map(|(app,member)|home_playing_member_id(app,member.steam_id)));
+    std::iter::once(home_friend_row_id(group.first)).chain(member_ids.into_iter().flatten())
 }
 
 impl HomeRailInput {
@@ -703,7 +727,82 @@ impl HomeRailInput {
         Self {
             key, row, clip, scroll, manual, moving,
             press_at: pressed.filter(|_| pointer_ok), released, released_card,
+            friend_guard: false, friend_reveal: None, friend_trace: None,
         }
+    }
+
+    // Apply only to online/playing Home friends; a prior visible, neutral
+    // registration is required for passive reveal. The receipt contains just
+    // opaque IDs and current scope/geometry, never names or avatars.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_friend(
+        bp: &mut BigPicture, ui: &Ui, key: &'static str, row: Rect, clip: Rect,
+        content_w: f32, scale: f32, owner: Option<SteamId>, ids: Vec<Id>,
+    ) -> Self {
+        let mut input = Self::begin(bp, ui, key, row, clip, content_w, scale, false);
+        let ctx = ui.ctx();
+        let trace_key = Id::unique(("bp-home-live-friend-rail", ctx.viewport_id(), key));
+        let session_key = friend_reader_session_key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        let (old, session) = ctx.data(|d| (
+            d.get_temp::<LiveFriendRailTrace>(trace_key),
+            d.get_temp::<FriendReaderSession>(session_key),
+        ));
+        let identity = session.filter(|s| Some(s.owner)==owner && s.owner!=0);
+        let scoped = identity.filter(|_| home_art_interaction_allowed(bp,ui) && ui.is_visible()
+            && input.clip.is_positive() && input.clip.is_finite()
+            && ctx.current_pass_index()==0 && !ctx.will_discard());
+        let contact = ui.input(|i| i.pointer.primary_down() || i.pointer.primary_pressed()
+            || i.pointer.primary_released() || i.smooth_scroll_delta != egui::Vec2::ZERO
+            || i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
+        let current = bp.focus.current;
+        let pressed = current.is_some_and(|id| bp.focus.controller_press_on(id));
+        let same_scope = old.as_ref().zip(identity).is_some_and(|(o,s)|
+            o.session==s && o.visit==bp.page_focus_epoch);
+        let continuous = old.as_ref().is_some_and(|o| o.frame.checked_add(1)==Some(frame));
+        let changed = old.as_ref().is_some_and(|o| scoped.is_none() || !same_scope || !continuous
+            || o.ids!=ids || o.row!=row || o.clip!=input.clip || o.scale!=scale)
+            || (old.is_none() && identity.is_some());
+        let needs_neutral = changed || old.as_ref().is_some_and(|o| o.need_neutral);
+        if needs_neutral {
+            // Retire old controller/contact at the model/geometry boundary.
+            // Preserve registration, but no old press can activate a row.
+            input.friend_guard = true;
+            input.press_at = None;
+            input.released_card = None;
+            let pointer = Self::pointer_id(ui,key);
+            let gesture = Id::unique(("bp-home-news-gesture",key));
+            ctx.data_mut(|d| { d.remove::<(Id,u64)>(pointer); d.remove::<NewsGesture>(gesture); });
+            let was_here = old.as_ref().is_some_and(|o| current.is_some_and(|id| o.ids.contains(&id)));
+            if was_here || current.is_some_and(|id| ids.contains(&id)) {
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+            }
+            if was_here && !same_scope {
+                bp.focus.redirect_direction(HomeTab::Friends.id());
+            }
+        }
+        if changed && scoped.is_some() && same_scope && continuous
+            && !bp.focus.moved && !contact && !input.manual
+            && let Some(id) = current.filter(|id| old.as_ref().is_some_and(|o| o.anchor==Some(*id)))
+            && ids.iter().filter(|&&candidate| candidate==id).count()==1
+        {
+            input.friend_reveal = Some(id);
+        }
+        if let Some(session) = scoped {
+            // A neutral transition/settle paint is enough to rearm; a held
+            // contact or repeated confirm remains retired until released.
+            let need_neutral = needs_neutral && (contact || pressed);
+            if needs_neutral && !need_neutral {ctx.request_repaint();}
+            let visit = bp.page_focus_epoch;
+            ctx.data_mut(|d| d.insert_temp(trace_key,LiveFriendRailTrace {
+                session,visit,frame,row,clip:input.clip,scale,ids,anchor:None,need_neutral,
+            }));
+            input.friend_trace=Some(trace_key);
+        } else {
+            ctx.data_mut(|d| d.remove::<LiveFriendRailTrace>(trace_key));
+        }
+        input
     }
 
     fn pointer_id(ui: &Ui, key: &str) -> Id {
@@ -716,7 +815,7 @@ impl HomeRailInput {
         let visible = rect.intersect(self.clip);
         let offscreen_x = self.clip.width() > 0.0
             && (rect.right() <= self.clip.left() || rect.left() >= self.clip.right());
-        let blocked = self.manual || self.moving;
+        let blocked = self.manual || self.moving || self.friend_guard;
         let controller = bp.focus.controller_press_on(id);
         let reveal_only = controller && (blocked || offscreen_x);
         // Keep the existing focus registration, but consume a guarded A here:
@@ -735,7 +834,7 @@ impl HomeRailInput {
             let _ = ui.interact(visible, id, egui::Sense::click());
         }
         let hit = bp.focus.item(ui, id, rect, if blocked { Rect::NOTHING } else { self.clip }, Place::Page);
-        if ui.is_enabled() && !self.manual
+        if ui.is_enabled() && !self.manual && !self.friend_guard
             && (hit.focused && bp.focus.moved || reveal_only && offscreen_x)
         {
             let (left, width) = if self.clip.width() > 0.0 {
@@ -745,6 +844,32 @@ impl HomeRailInput {
             };
             bp.scroller(self.key).reveal(rect.left() - left + self.scroll,
                 rect.right() - left + self.scroll, width, margin);
+        }
+        if self.friend_reveal==Some(id) && bp.focus.current==Some(id)
+            && rect.is_finite() && rect.is_positive() && self.clip.is_positive()
+            && rect.top()>=self.clip.top() && rect.bottom()<=self.clip.bottom()
+            && rect.width()<=self.clip.width() && !self.clip.contains_rect(rect)
+        {
+            // Minimal horizontal reveal, not a reset or a neighbor selection.
+            bp.scroller(self.key).reveal(rect.left()-self.clip.left()+self.scroll,
+                rect.right()-self.clip.left()+self.scroll,self.clip.width(),0.0);
+            ui.ctx().request_repaint();
+        }
+        if let Some(key)=self.friend_trace
+            && !blocked && hit.focused && bp.focus.current==Some(id)
+            && !bp.focus.moved && !controller && self.clip.contains_rect(rect)
+            && ui.input(|i| !i.pointer.primary_down() && !i.pointer.primary_pressed()
+                && !i.pointer.primary_released() && i.smooth_scroll_delta==egui::Vec2::ZERO
+                && !i.events.iter().any(|e| matches!(e,egui::Event::Touch { .. })))
+        {
+            ui.ctx().data_mut(|d| {
+                if let Some(mut trace)=d.get_temp::<LiveFriendRailTrace>(key)
+                    && trace.ids.iter().filter(|&&candidate|candidate==id).count()==1
+                {
+                    trace.anchor=Some(id);
+                    d.insert_temp(key,trace);
+                }
+            });
         }
         let press_inside = visible.is_positive()
             && self.press_at.is_some_and(|pos| visible.contains(pos));
@@ -6263,7 +6388,8 @@ fn draw_friends_panel_calibrated(
         let gap = 10.0 * css;
         let row = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
         let content_w = (online_only.len() as f32 * (card_w + gap) - gap).max(0.0);
-        let input = HomeRailInput::begin(bp, ui, "steam-home-friends-online", row, clip, content_w, css, false);
+        let input = HomeRailInput::begin_friend(bp, ui, "steam-home-friends-online", row, clip,
+            content_w, css, model.friend_owner, online_only.iter().map(|f|home_friend_row_id(f)).collect());
         for (i, friend) in online_only.iter().enumerate() {
             let local_x = i as f32 * (card_w + gap);
             let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, cursor_y), vec2(card_w, card_h));
@@ -6338,7 +6464,8 @@ fn draw_friends_panel_calibrated(
         let gap = 10.0 * css;
         let row = Rect::from_min_size(pos2(left, cursor_y), vec2(width, card_h));
         let content_w = (playing.len() as f32 * (card_w + gap) - gap).max(0.0);
-        let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, css, false);
+        let input = HomeRailInput::begin_friend(bp, ui, "steam-home-friends", row, clip,
+            content_w, css, model.friend_owner, playing.iter().flat_map(playing_group_ids).collect());
         for (i, group) in playing.iter().enumerate() {
             let friend = group.first;
             let local_x = i as f32 * (card_w + gap);
@@ -6398,7 +6525,10 @@ fn draw_friends_panel_calibrated(
 
             let text_x = rect.left() + 108.0 * css;
             let max_text_w = (rect.right() - text_x - 12.0 * css).max(1.0);
-            let title_text = if friend.status_text.is_empty() {
+            let title_text = if group.count>1 {
+                members.iter().flatten().find(|(_,_,focused)|*focused).map(|(member,_,_)|member.name.as_str())
+                    .unwrap_or_else(|| if friend.status_text.is_empty(){friend.name.as_str()}else{friend.status_text.as_str()})
+            } else if friend.status_text.is_empty() {
                 friend.name.as_str()
             } else {
                 friend.status_text.as_str()
@@ -6497,7 +6627,8 @@ fn draw_friends_panel(
         .collect::<Vec<_>>();
     let row = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     let content_w = (rows.len() as f32 * (card_w + gap) - gap).max(0.0);
-    let input = HomeRailInput::begin(bp, ui, "steam-home-friends", row, clip, content_w, s, false);
+    let input = HomeRailInput::begin_friend(bp, ui, "steam-home-friends", row, clip,
+        content_w, s, model.friend_owner, rows.iter().flat_map(playing_group_ids).collect());
     for (i, group) in rows.iter().enumerate() {
         let (friend, count) = (group.first, group.count);
         let local_x = i as f32 * (card_w + gap);
@@ -6513,33 +6644,38 @@ fn draw_friends_panel(
             bp.focus.current = Some(id);
             action = Some(home_friend_game_action(friend));
         }
-        // As in the calibrated layout, the game and its visible player are
-        // different destinations. The single-player footer labels that person;
-        // in a group only the painted avatar identifies an individual.
-        let av_side = 36.0 * s;
-        let member_focused = app.is_some_and(|app| {
-            let member_id = home_playing_member_id(app, friend.steam_id);
-            let member_rect = if count == 1 {
-                Rect::from_min_max(pos2(rect.left(), split), rect.max)
-            } else {
-                Rect::from_min_size(pos2(rect.left() + 12.0 * s, split + (footer_h - av_side) * 0.5),
-                    vec2(av_side, av_side))
-            };
-            let (member_hit, open) = input.item(bp, ui, member_id, member_rect, card_w * 0.35 + gap);
-            if let Some(response) = &member_hit.response {
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &friend.name));
+        // The grouped footer is a fixed row of distinct visible targets.
+        // Game hit stays above it; focused member exposes its own name.
+        let grouped = app.is_some() && count>1;
+        let av_side = (if grouped {28.0} else {36.0})*s;
+        let mut members = [None; HOME_PLAYING_AVATARS];
+        let mut focused_member = None;
+        if let Some(app)=app {
+            for (index,member) in group.avatars.iter().flatten().enumerate() {
+                let avatar=Rect::from_min_size(
+                    pos2(rect.left()+12.0*s+index as f32*(av_side+5.0*s),
+                        if grouped {split+29.0*s}else{split+(footer_h-av_side)*0.5}),
+                    vec2(av_side,av_side));
+                let member_id=home_playing_member_id(app,member.steam_id);
+                let member_rect=if grouped {avatar}else{Rect::from_min_max(pos2(rect.left(),split),rect.max)};
+                let (member_hit,open)=input.item(bp,ui,member_id,member_rect,card_w*0.35+gap);
+                if let Some(response)=&member_hit.response {
+                    response.widget_info(||egui::WidgetInfo::labeled(egui::Role::Button,ui.is_enabled(),&member.name));
+                }
+                if open && action.is_none() {
+                    bp.focus.current=Some(member_id);
+                    action=Some(HomeAction::OpenFriend(member.steam_id));
+                }
+                if member_hit.focused {focused_member=Some(member);}
+                members[index]=Some((member,avatar,member_hit.focused));
             }
-            if open && action.is_none() {
-                bp.focus.current = Some(member_id);
-                action = Some(HomeAction::OpenFriend(friend.steam_id));
-            }
-            member_hit.focused
-        });
+        }
 
         if rect.right() < clip.left() - 40.0 * s || rect.left() > clip.right() + 40.0 * s {
             continue;
         }
-        let shown = primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion);
+        // Grouped member art must coincide with registered hit geometry.
+        let shown = if grouped {rect}else{primitives::sp_capsule_card_rect(rect,hit.glow,reduced_motion)};
         let surface = if hit.focused {
             SpPalette::GREYNEUTRAL_7
         } else {
@@ -6562,7 +6698,37 @@ fn draw_friends_panel(
             paint_art_placeholder(ui.painter(), banner_rect, cr);
         }
 
-        // Square `36×36` avatar + presence border in the bottom strip.
+        // Group member paint uses the registered rectangles. The focused
+        // name and count stay within their own clipped footer cells.
+        if grouped {
+            let p=ui.painter().with_clip_rect(rect.intersect(clip));
+            let title=focused_member.map(|member|member.name.as_str()).unwrap_or_else(||
+                if friend.status_text.is_empty(){friend.name.as_str()}else{friend.status_text.as_str()});
+            paint::line(&p,pos2(rect.left()+12.0*s,split+4.0*s),Align2::LEFT_TOP,
+                title,w::font_semibold(15.0*s),SpPalette::HIGH_EMPHASIS,
+                (rect.width()-24.0*s).max(1.0));
+            let mut after=rect.left()+12.0*s;
+            for (member,avatar,focused) in members.into_iter().flatten() {
+                let av_url=art::avatar(member.avatar_hash.as_deref());
+                if !w::paint_cover_first(ui,avatar,&[av_url.as_str()],cr) {
+                    p.rect_filled(avatar,cr,SpPalette::GREYNEUTRAL_5);
+                    p.text(avatar.center(),Align2::CENTER_CENTER,icons::USER,
+                        w::font(14.0*s),SpPalette::FIELD_LABEL);
+                }
+                p.rect_stroke(avatar,cr,Stroke::new((2.0*s).clamp(1.0,2.5),SpPalette::FRIEND_IN_GAME),StrokeKind::Inside);
+                if focused {bp.focus.ring_around_clipped(avatar,SpMetrics::RADIUS_SM*s,clip);}
+                after=avatar.right()+6.0*s;
+            }
+            let caption=home_playing_caption(count);
+            paint::line(&p,pos2(after,split+43.0*s),Align2::LEFT_CENTER,
+                &caption,w::font(SpTypography::ACTIVITY_META*s),SpPalette::FRIEND_IN_GAME,
+                (rect.right()-after-10.0*s).max(1.0));
+            p.rect_stroke(rect,cr,Stroke::new(1.0,SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)),StrokeKind::Inside);
+            if hit.focused {bp.focus.ring_around(shown,SpMetrics::RADIUS_SM*s);}
+            continue;
+        }
+
+        // Single or unknown game: retain the existing footer and route.
         let footer_cy = (banner_rect.bottom() + shown.bottom()) * 0.5;
         let av_rect = Rect::from_min_size(
             pos2(shown.left() + 12.0 * s, footer_cy - av_side * 0.5),
@@ -6625,7 +6791,7 @@ fn draw_friends_panel(
         );
         if hit.focused {
             bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
-        } else if member_focused {
+        } else if focused_member.is_some() {
             bp.focus.ring_around_clipped(av_rect, SpMetrics::RADIUS_SM * s, clip);
         }
     }
@@ -12790,6 +12956,202 @@ mod tests {
                 crate::test_textures::finish_frame(&ctx, &mut out);
             }
         }
+    }
+
+
+    #[test]
+    fn w53_m34n_live_friend_reorder_reveals_exact_previously_visible_id() {
+        let key="steam-home-friends-online";
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1100.0,720.0));
+        for variant in 0..4 {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            paint::set_reduced_motion_ctx(&ctx,true);
+            let mut bp=BigPicture::default();
+            bp.tab=crate::bigpicture::Tab::Home;
+            bp.steam_home_tab=HomeTab::Friends;
+            bp.page_focus_epoch=7;
+            let mut model=sample_home_model(HomeTab::Friends);
+            model.friend_owner=Some(7);
+            model.friends=(1..=20).map(|steam_id|HomeFriendCard {
+                steam_id,name:format!("Fixture {steam_id}"),status_text:String::new(),
+                game_app_id:None,owns_game:false,avatar_hash:None,in_game:false,
+            }).collect();
+            let target=home_friend_row_id(&model.friends[8]);
+            bp.focus.current=Some(target);
+            let offset=8.0*216.0-20.0;
+            bp.scroller(key).pos=offset;
+            bp.scroller(key).target=offset;
+            let session_id=friend_reader_session_key(&ctx);
+            let mut frame=|bp:&mut BigPicture,model:&HomeModel,owner:SteamId,press:bool| {
+                ctx.data_mut(|d|d.insert_temp(session_id,FriendReaderSession {
+                    owner,launch:3,login:4,language:"english",
+                }));
+                let mut observed=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui| {
+                    ui.set_clip_rect(screen);
+                    bp.focus.begin(ui,None,press);
+                    let (_,action)=draw_friends_panel_calibrated(bp,ui,30.0,60.0,600.0,screen,model,1.0,None);
+                    observed=Some((action,bp.focus.current,bp.focus.focused().map(|(rect,_)|rect)));
+                    bp.focus.end(&[],HomeTab::Friends.id());
+                });
+                textures.finish(&mut out);
+                observed.expect("real friend rail")
+            };
+            assert_eq!(frame(&mut bp,&model,7,false).0,None);
+            let (action,focused,rect)=frame(&mut bp,&model,7,false);
+            assert_eq!(action,None);
+            assert_eq!(focused,Some(target));
+            assert!(rect.is_some_and(|r|r.left()>=30.0&&r.right()<=630.0));
+            if variant==1 {
+                // Deliberately move the previously focused card out of view.
+                bp.scroller(key).pos=offset+650.0;
+                bp.scroller(key).target=offset+650.0;
+                assert_eq!(frame(&mut bp,&model,7,false).0,None);
+            }
+            if variant==3 {model.friends.retain(|f|f.steam_id!=9);}
+            model.friends.drain(0..4);
+            if variant==2 {model.friend_owner=Some(8);}
+            let before=bp.scroller(key).target;
+            let (action,_,_)=frame(&mut bp,&model,model.friend_owner.unwrap(),true);
+            assert_eq!(action,None,"old confirm on changed roster is never an action");
+            if variant==0 {
+                assert_eq!(bp.scroller(key).target,4.0*216.0);
+                assert!(bp.scroller(key).target<before);
+                assert_eq!(frame(&mut bp,&model,7,true).0,None,"held confirm stays retired");
+                assert_eq!(frame(&mut bp,&model,7,false).0,None);
+                let (action,focused,rect)=frame(&mut bp,&model,7,false);
+                assert_eq!(action,None);
+                assert_eq!(focused,Some(target));
+                assert!(rect.is_some_and(|r|r.left()>=29.5&&r.right()<=630.5));
+                assert_eq!(frame(&mut bp,&model,7,true).0,Some(HomeAction::OpenFriend(9)));
+            } else {
+                // No old-visible anchor, different owner, or removed target:
+                // clamping is allowed but no passive reveal to index four.
+                assert_ne!(bp.scroller(key).target,4.0*216.0);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m34n_scaled_friend_members_keep_four_distinct_visible_targets() {
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let mut bp=BigPicture::default();
+        bp.tab=crate::bigpicture::Tab::Home;
+        bp.steam_home_tab=HomeTab::Friends;
+        bp.page_focus_epoch=7;
+        let mut model=sample_home_model(HomeTab::Friends);
+        model.friend_owner=Some(7);
+        let app=246;
+        model.friends=(1..=6).map(|steam_id|HomeFriendCard{
+            steam_id,name:format!("Fixture {steam_id} 合成好友名称 {}", "long bilingual ".repeat(8)),
+            status_text:"Synthetic game".into(),game_app_id:Some(app),owns_game:false,
+            avatar_hash:None,in_game:true,
+        }).collect();
+        let game=home_friend_row_id(&model.friends[0]);
+        let target=home_playing_member_id(app,2);
+        let hidden=home_playing_member_id(app,5);
+        bp.focus.current=Some(target);
+        let session_id=friend_reader_session_key(&ctx);
+        ctx.data_mut(|d|d.insert_temp(session_id,FriendReaderSession{owner:7,launch:3,login:4,language:"english"}));
+        let mut frame=|bp:&mut BigPicture,model:&HomeModel,scaled:bool,press:bool| {
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui| {
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui,None,press);
+                let (_,action)=if scaled {
+                    draw_friends_panel(bp,ui,30.0,60.0,1100.0,screen,model,true,1.25)
+                } else {
+                    draw_friends_panel_calibrated(bp,ui,30.0,60.0,1100.0,screen,model,1.0,None)
+                };
+                let members=(1..=4).all(|id|bp.focus.exists(home_playing_member_id(app,id)));
+                result=Some((action,bp.focus.current,bp.focus.focused().map(|(rect,_)|rect),
+                    members,bp.focus.exists(game),bp.focus.exists(hidden)));
+                bp.focus.end(&[],HomeTab::Friends.id());
+            });
+            textures.finish(&mut out);
+            result.expect("real friend group")
+        };
+        assert_eq!(frame(&mut bp,&model,false,false).0,None);
+        assert_eq!(frame(&mut bp,&model,false,false).1,Some(target));
+        assert_eq!(frame(&mut bp,&model,true,true).0,None,"old layout confirm cannot open");
+        assert_eq!(frame(&mut bp,&model,true,false).0,None);
+        let stable=frame(&mut bp,&model,true,false);
+        assert_eq!(stable.1,Some(target));
+        assert!(stable.3&&stable.4&&!stable.5);
+        let member2=stable.2.expect("member 2 has geometry");
+        assert!(screen.contains_rect(member2));
+        assert_eq!(frame(&mut bp,&model,true,true).0,Some(HomeAction::OpenFriend(2)));
+        bp.focus.current=Some(game);
+        let game_rect=frame(&mut bp,&model,true,false).2.expect("game hit");
+        assert!(game_rect.bottom()<=member2.top(),"member target does not overlap game");
+        assert_eq!(frame(&mut bp,&model,true,true).0,Some(HomeAction::OpenStoreApp(app)));
+        bp.focus.current=Some(home_playing_member_id(app,3));
+        let member3=frame(&mut bp,&model,true,false).2.expect("member 3 hit");
+        assert!(member2.right()<member3.left()&&screen.contains_rect(member3));
+        assert_eq!(frame(&mut bp,&model,true,true).0,Some(HomeAction::OpenFriend(3)));
+        // Reorder within the rendered four. Old input is fenced, new A stays exact.
+        model.friends.swap(1,2);
+        assert_eq!(frame(&mut bp,&model,true,true).0,None);
+        assert_eq!(frame(&mut bp,&model,true,false).0,None);
+        assert_eq!(frame(&mut bp,&model,true,false).1,Some(home_playing_member_id(app,3)));
+        assert_eq!(frame(&mut bp,&model,true,true).0,Some(HomeAction::OpenFriend(3)));
+    }
+
+
+    #[test]
+    fn w53_m34n_scaled_friend_reorder_retires_old_touch_and_rearms_exact_member() {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1100.0,720.0));
+        paint::set_reduced_motion_ctx(&ctx,true);
+        let mut bp=BigPicture::default();
+        bp.tab=crate::bigpicture::Tab::Home;
+        bp.steam_home_tab=HomeTab::Friends;
+        bp.page_focus_epoch=7;
+        let mut model=sample_home_model(HomeTab::Friends);
+        model.friend_owner=Some(7);
+        let app=246;
+        model.friends=(1..=4).map(|steam_id|HomeFriendCard{
+            steam_id,name:format!("Fixture {steam_id}"),status_text:"Synthetic game".into(),
+            game_app_id:Some(app),owns_game:true,avatar_hash:None,in_game:true,
+        }).collect();
+        let id=home_playing_member_id(app,2);
+        bp.focus.current=Some(id);
+        let session_id=friend_reader_session_key(&ctx);
+        ctx.data_mut(|d|d.insert_temp(session_id,FriendReaderSession{owner:7,launch:3,login:4,language:"english"}));
+        let mut now=0.0;
+        let mut frame=|bp:&mut BigPicture,model:&HomeModel,events:Vec<egui::Event>| {
+            now+=0.1;
+            let mut result=None;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(now),events,..Default::default()},|ui|{
+                ui.set_clip_rect(screen);
+                bp.focus.begin(ui,None,false);
+                let (_,action)=draw_friends_panel(bp,ui,30.0,60.0,800.0,screen,model,true,1.25);
+                result=Some((action,bp.focus.focused().map(|(rect,_)|rect)));
+                bp.focus.end(&[],HomeTab::Friends.id());
+            });
+            textures.finish(&mut out);
+            result.expect("real grouped rail")
+        };
+        let edge=|pos,pressed|vec![egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+            phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+            egui::Event::PointerMoved(pos),egui::Event::PointerButton{
+                pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}];
+        assert_eq!(frame(&mut bp,&model,vec![]).0,None);
+        let old=frame(&mut bp,&model,vec![]).1.expect("second visible member").center();
+        assert_eq!(frame(&mut bp,&model,edge(old,true)).0,None);
+        model.friends.swap(1,2);
+        assert_eq!(frame(&mut bp,&model,edge(old,false)).0,None,"old rectangle now belongs to another member");
+        bp.focus.current=Some(id);
+        assert_eq!(frame(&mut bp,&model,vec![]).0,None);
+        let new=frame(&mut bp,&model,vec![]).1.expect("exact member after reorder").center();
+        assert!(new.x>old.x);
+        assert_eq!(frame(&mut bp,&model,edge(new,true)).0,None);
+        assert_eq!(frame(&mut bp,&model,edge(new,false)).0,Some(HomeAction::OpenFriend(2)));
     }
 
     #[test]
