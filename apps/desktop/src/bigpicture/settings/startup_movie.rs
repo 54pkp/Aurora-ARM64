@@ -1239,8 +1239,7 @@ fn movie_intro_copy(status: Option<&str>) -> String {
 
 fn movie_toggle_note(shuffle: bool, unavailable: Option<&str>) -> String {
     let help = if shuffle {
-        loc("#Settings_Customization_StartupVideo_Shuffle_Desc",
-            "Choose a random movie each time Steam starts")
+        t!("Choose a random movie at startup and on wake if Use as Wake Movie is on.").into()
     } else {
         loc("#Settings_Customization_StartupVideo_Resume_Desc",
             "Play the selected movie when resuming from sleep")
@@ -1251,13 +1250,12 @@ fn movie_toggle_note(shuffle: bool, unavailable: Option<&str>) -> String {
     }
 }
 
-fn wake_toggle_note(playable: bool, saved: bool) -> String {
-    if playable {
-        movie_toggle_note(false, None)
-    } else if saved {
-        t!("Saved, but no movie is playable.").into()
-    } else {
-        t!("Choose a playable movie first.").into()
+fn wake_toggle_note(mode: LaunchMode, saved: bool) -> String {
+    match mode {
+        LaunchMode::Shuffle => t!("Play a random movie when resuming from sleep.").into(),
+        LaunchMode::Fixed(_) => movie_toggle_note(false, None),
+        _ if saved => t!("Saved, but no movie is playable.").into(),
+        _ => t!("Choose a playable movie first.").into(),
     }
 }
 
@@ -1270,9 +1268,14 @@ impl SettingsPageLayout {
         rendered_height: f32,
         mut measure: impl FnMut(&str) -> f32,
     ) -> f32 {
-        [(true, false), (false, true), (false, false)]
+        [
+            movie_toggle_note(false, None),
+            wake_toggle_note(LaunchMode::Shuffle, false),
+            wake_toggle_note(LaunchMode::Fallback, true),
+            wake_toggle_note(LaunchMode::Default, false),
+        ]
             .into_iter()
-            .map(|(playable, saved)| measure(&wake_toggle_note(playable, saved)))
+            .map(|note| measure(&note))
             .fold(rendered_height, f32::max)
     }
 }
@@ -1325,7 +1328,7 @@ fn append_online_movie_rows(
     let can_toggle_resume = observed.can_set_resume(current, !resume_on);
     // Keep the official title + description geometry without a third line.
     let shuffle_note = movie_toggle_note(true, None);
-    let resume_note = wake_toggle_note(current.id != 0 || current.shuffle, resume_on);
+    let resume_note = wake_toggle_note(mode, resume_on);
     out.push(toggle_enabled(
         fixed_movie_control_key(scope, "shuffle"),
         &shuffle_title,
@@ -1767,7 +1770,10 @@ mod tests {
                 if value == &movie_intro_copy(Some(expected_intro))));
             assert!(matches!(&rows[2], Row::Toggle {
                 on: true, enabled: true, note, ..
-            } if note == &wake_toggle_note(catalog.has_playable(), true)));
+            } if note == &wake_toggle_note(
+                saved.launch_mode(saved.effective(scope.owner, &catalog), catalog.available),
+                true,
+            )));
             let preview_present = rows.iter().any(|r| matches!(r,
                 Row::Button { key, .. } if key.ends_with(&format!("-preview-{id}"))));
             assert_eq!(preview_present, catalog.has_playable());
@@ -1809,7 +1815,7 @@ mod tests {
             &catalog, catalog.stamp(), LoadGate::default(), default, 0.0, None, false,
             true, &HashMap::new());
         assert!(matches!(&rows[2], Row::Toggle { on: false, enabled: false, note, .. }
-            if note == &wake_toggle_note(false, false)));
+            if note == &wake_toggle_note(LaunchMode::Default, false)));
     }
 
     #[test]
@@ -2296,6 +2302,73 @@ mod tests {
         assert!(missing.next(11, &verified, &Change::Shuffle(true)).unwrap().resume);
         assert!(!missing.next(12, &verified, &choose).unwrap().resume);
         assert!(!missing.next(11, &verified, &Change::Choose(None)).unwrap().resume);
+    }
+
+    #[test]
+    fn m35w_movie_rows_explain_shuffle_wake_without_rechecking_preview_or_default() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let mut verified = synthetic_catalog();
+        let mut second = verified.rows[0].clone();
+        second.id = 18;
+        second.name = "Synthetic B".into();
+        let second_identity = second.playable.as_mut().unwrap();
+        second_identity.id = 18;
+        second_identity.url = "https://fixture.invalid/movie_b.mp4".into();
+        verified.rows.push(second);
+        let pending = Catalog::default();
+        let missing = Catalog::from_inventory(Some(&[]));
+
+        let selected = Selection { owner: scope.owner, id: 9, ..Selection::default() };
+        let shuffled = selected.next(scope.owner, &verified, &Change::Shuffle(true)).unwrap();
+        let waking = shuffled.next(scope.owner, &verified, &Change::Resume(true)).unwrap();
+        let fixed = waking.next(scope.owner, &verified, &Change::Shuffle(false)).unwrap();
+        let default = waking.next(scope.owner, &verified, &Change::Choose(None)).unwrap();
+        assert_eq!((fixed.id, fixed.resume, fixed.shuffle), (9, true, false));
+        assert_eq!((default.id, default.resume, default.shuffle), (0, false, false));
+
+        let random_note = t!("Play a random movie when resuming from sleep.").to_owned();
+        let fixed_note = movie_toggle_note(false, None);
+        let saved_unavailable = t!("Saved, but no movie is playable.").to_owned();
+        let choose_first = t!("Choose a playable movie first.").to_owned();
+        for online in [false, true] {
+            for (selection, catalog, expected, wake_on, wake_enabled, checked) in [
+                (shuffled, &verified, &random_note, false, true, Some(9)),
+                (waking, &verified, &random_note, true, true, Some(9)),
+                (Selection { id: 77, ..waking }, &verified, &random_note, true, true, None),
+                (fixed, &verified, &fixed_note, true, true, Some(9)),
+                (Selection { id: 77, ..fixed }, &verified, &saved_unavailable, true, true, None),
+                (default, &verified, &choose_first, false, false, Some(0)),
+                (waking, &pending, &saved_unavailable, true, true, None),
+                (waking, &missing, &saved_unavailable, true, true, None),
+                (Selection { owner: 99, ..waking }, &verified, &choose_first, false, false, Some(0)),
+            ] {
+                let mut rows = Vec::new();
+                append_online_movie_rows(&mut rows, "Fixture startup movie".into(), scope,
+                    catalog, catalog.stamp(), LoadGate::default(), selection, 0.0, None,
+                    false, online, &HashMap::new());
+                assert!(matches!(&rows[1], Row::Toggle { key, note, .. }
+                    if key == &fixed_movie_control_key(scope, "shuffle")
+                        && note == t!("Choose a random movie at startup and on wake if Use as Wake Movie is on.")));
+                assert!(matches!(&rows[2], Row::Toggle { key, on, enabled, note, .. }
+                    if key == &fixed_movie_control_key(scope, "resume")
+                        && (*on, *enabled) == (wake_on, wake_enabled) && note == expected));
+                let checked_keys = rows.iter().filter_map(|row| match row {
+                    Row::Button { checked: true, key, .. } => Some(key.clone()),
+                    _ => None,
+                }).collect::<Vec<_>>();
+                assert_eq!(checked_keys, match checked {
+                    Some(0) => vec![fixed_movie_control_key(scope, "default")],
+                    Some(9) => vec![verified.rows[0].key(scope, "select")],
+                    _ => vec![],
+                });
+                if std::ptr::eq(catalog, &verified) {
+                    assert!(rows.iter().any(|row| matches!(row, Row::Button { checked: false, key, .. }
+                        if key == &verified.rows[1].key(scope, "preview"))));
+                }
+            }
+        }
+        assert!(preview_admitted(waking, waking, &verified, verified.identity(18).unwrap()));
+        assert_eq!((waking.id, waking.shuffle, waking.resume), (9, true, true));
     }
 
     #[test]
@@ -2825,7 +2898,9 @@ mod tests {
             ("empty", empty_cat, ready_gate, default_sel, 6.0, Some(t!("You don't own any yet. They're in the Points Shop.")), false),
             ("unavail-only", unavail_only, ready_gate, default_sel, 6.0, Some(t!("No verified playable startup movie.")), true),
             ("mixed-default", mixed_cat.clone(), ready_gate, default_sel, 6.0, None, true),
-            ("mixed-selected", mixed_cat, ready_gate, fixed_sel, 6.0, None, true),
+            ("mixed-selected", mixed_cat.clone(), ready_gate, fixed_sel, 6.0, None, true),
+            ("mixed-shuffled", mixed_cat, ready_gate, Selection { shuffle: true, ..fixed_sel },
+                6.0, None, true),
         ];
 
         let mut recorded_notes: Vec<(String, String)> = Vec::new();
@@ -2861,10 +2936,10 @@ mod tests {
             assert_eq!(sk, &fixed_movie_control_key(scope, "shuffle"));
             assert_eq!(rk, &fixed_movie_control_key(scope, "resume"));
             assert_eq!(sn, &shuffle_help, "{name}: shuffle note must stay two-line");
-            let expected_wake = if name == "mixed-selected" {
-                resume_help.clone()
-            } else {
-                wake_toggle_note(false, false)
+            let expected_wake = match name {
+                "mixed-selected" => resume_help.clone(),
+                "mixed-shuffled" => t!("Play a random movie when resuming from sleep.").into(),
+                _ => wake_toggle_note(LaunchMode::Default, false),
             };
             assert_eq!(rn, &expected_wake, "{name}: resume note must stay two-line");
             for note in [sn, rn] {
@@ -2929,8 +3004,9 @@ mod tests {
                     };
                     let expected_wake_note_height = [
                         measure_note(&resume_help),
-                        measure_note(&wake_toggle_note(false, true)),
-                        measure_note(&wake_toggle_note(false, false)),
+                        measure_note(&wake_toggle_note(LaunchMode::Shuffle, true)),
+                        measure_note(&wake_toggle_note(LaunchMode::Fallback, true)),
+                        measure_note(&wake_toggle_note(LaunchMode::Default, false)),
                     ].into_iter().fold(0.0, f32::max);
                     let measure = |title: &str, note: &str, reserve_wake: bool| {
                         let lg = super::super::layout_wrapped(
@@ -2957,7 +3033,7 @@ mod tests {
                         measure(&s_title, sn, false),
                         measure(&r_title, rn, true),
                     )).collect::<Vec<_>>();
-                    let saved = measure(&r_title, &wake_toggle_note(false, true), true);
+                    let saved = measure(&r_title, &wake_toggle_note(LaunchMode::Fallback, true), true);
                     samples.push((scale, width, expected_wake_note_height, pairs, saved));
                 }
             }

@@ -2324,6 +2324,8 @@
 "Branch choice: save unconfirmed." = "分支选择尚未确认保存。"
 "Cached; this format isn't supported offline." = "已缓存，离线时不支持此格式。"
 "Choose a playable movie first." = "请先选择可播放的启动动画。"
+"Choose a random movie at startup and on wake if Use as Wake Movie is on." = "启动时随机播放启动动画；开启用作唤醒动画后，唤醒时也随机播放。"
+"Play a random movie when resuming from sleep." = "从睡眠唤醒时随机播放启动动画。"
 "Connect to Steam to confirm your startup movie list." = "请连接 Steam 以确认启动动画列表。"
 "Controller type compatibility unknown" = "控制器类型兼容性未知"
 "Curators" = "鉴赏家"
