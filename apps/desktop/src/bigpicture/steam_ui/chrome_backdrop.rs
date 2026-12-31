@@ -9,7 +9,7 @@ use eframe::{
 use egui::{Context, Id, PaintCallback, PaintCallbackInfo, Painter, Rect};
 use std::{
     cell::RefCell,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::{AtomicBool, Ordering}},
 };
 
 fn enabled_key() -> Id {
@@ -29,9 +29,82 @@ fn same_home_buffer(read: u32, draw: u32) -> bool {
     read == draw && matches!(draw, glow::BACK | glow::FRONT | glow::BACK_LEFT | glow::BACK_RIGHT | glow::FRONT_LEFT | glow::FRONT_RIGHT)
 }
 
+/// Captured while ROOT is being laid out. Its counters advance at end_pass
+/// and run_ui completion, before egui_glow paints the submitted shapes.
+struct FooterRoot {
+    completed_frame: u64,
+    completed_pass: u64,
+    size_px: [u32; 2],
+    ppp_bits: u32,
+    attempted: AtomicBool,
+}
+
+impl FooterRoot {
+    fn at_layout(ctx: &Context) -> Option<Self> {
+        if ctx.viewport_id() != egui::ViewportId::ROOT {
+            return None;
+        }
+        let ppp = ctx.pixels_per_point();
+        let rect = ctx.input(|i| i.viewport_rect());
+        if !rect.is_finite() || !rect.is_positive() || rect.min != egui::Pos2::ZERO
+            || !ppp.is_finite() || ppp <= 0.0
+        {
+            return None;
+        }
+        let to_px = |points| {
+            let px = (f64::from(points) * f64::from(ppp)).round();
+            (1.0..f64::from(i32::MAX)).contains(&px).then_some(px as u32)
+        };
+        Some(Self {
+            completed_frame: ctx.cumulative_frame_nr().checked_add(1)?,
+            completed_pass: ctx.cumulative_pass_nr().checked_add(1)?,
+            size_px: [to_px(rect.width())?, to_px(rect.height())?],
+            ppp_bits: ppp.to_bits(),
+            attempted: AtomicBool::new(false),
+        })
+    }
+
+    fn claim(&self, ctx: &Context, size_px: [u32; 2], ppp: f32) -> bool {
+        // Also consume a failed attempt: restoring the old dimensions must
+        // not resurrect a callback that has already seen a different target.
+        !self.attempted.swap(true, Ordering::AcqRel)
+            && self.size_px == size_px && self.ppp_bits == ppp.to_bits()
+            && self.completed_frame == ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT)
+            && self.completed_pass == ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT)
+    }
+}
+
+fn root_attachment(read: u32, draw: u32, embedded: bool) -> Option<u32> {
+    if !same_home_buffer(read, draw) { return None; }
+    if embedded { return (draw == glow::BACK).then_some(glow::BACK); }
+    Some(match draw {
+        glow::BACK => glow::BACK_LEFT,
+        glow::FRONT => glow::FRONT_LEFT,
+        exact => exact,
+    })
+}
+
+unsafe fn current_attachment(gl: &glow::Context) -> Option<u32> {
+    unsafe {
+        if gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING).is_some()
+            || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING).is_some()
+            || gl.get_parameter_i32(glow::SAMPLES) != 0
+        {
+            return None;
+        }
+        root_attachment(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
+            gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32, gl.version().is_embedded)
+    }
+}
+
+// Copying display-space values through RGBA8 is safe only when the final
+// write will not encode them a second time. Unknown encoding fails closed.
+fn permits_footer_encoding(embedded: bool, srgb_write: bool, query: impl FnOnce() -> Option<u32>) -> bool {
+    !(embedded || srgb_write) || query() == Some(glow::LINEAR)
+}
+
 pub(super) fn paint(p: &Painter, bar: Rect) {
     if !enabled(p.ctx())
-        || p.ctx().viewport_id() != egui::ViewportId::ROOT
         || p.opacity() < 0.999
         || !bar.is_positive()
         || !bar.is_finite()
@@ -39,12 +112,12 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
     {
         return;
     }
-    let expected_ppp = p.ctx().pixels_per_point();
+    let ctx = p.ctx().clone();
+    let Some(root) = FooterRoot::at_layout(&ctx) else { return };
     p.with_clip_rect(bar).add(PaintCallback {
         rect: bar,
         callback: Arc::new(CallbackFn::new(move |info, painter| {
-            // A layout callback from the preceding scale may still be queued.
-            if expected_ppp.to_bits() != info.pixels_per_point.to_bits() {
+            if !root.claim(&ctx, info.screen_size_px, info.pixels_per_point) {
                 return;
             }
             let Some((radius, kernel)) = footer_blur_kernel(info.pixels_per_point) else {
@@ -55,23 +128,26 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
             };
             let gl = painter.gl();
             // The active application surface is the only acceptable source.
-            unsafe {
+            let attachment = unsafe {
                 if gl.version().major < 3
-                    || gl
-                        .get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING)
-                        .is_some()
-                    || gl
-                        .get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING)
-                        .is_some()
-                    || !same_home_buffer(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
-                        gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32)
-                    || gl.get_parameter_i32(glow::SAMPLES) != 0
                     || gl.get_parameter_i32(glow::PIXEL_UNPACK_BUFFER_BINDING) != 0
                     || gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE) < region.width.max(region.height)
                 {
                     return;
                 }
-            }
+                let Some(attachment) = current_attachment(gl) else { return };
+                let embedded = gl.version().is_embedded;
+                let srgb_write = !embedded && gl.is_enabled(glow::FRAMEBUFFER_SRGB);
+                if !permits_footer_encoding(embedded, srgb_write, || {
+                    let encoding = gl.get_framebuffer_attachment_parameter_i32(
+                        glow::READ_FRAMEBUFFER, attachment, glow::FRAMEBUFFER_ATTACHMENT_COLOR_ENCODING,
+                    ) as u32;
+                    (gl.get_error() == glow::NO_ERROR).then_some(encoding)
+                }) {
+                    return;
+                }
+                attachment
+            };
             CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
                 let owner = Arc::downgrade(gl);
@@ -79,7 +155,7 @@ pub(super) fn paint(p: &Painter, bar: Rect) {
                     *cache = Some((owner, Glass::new(gl)));
                 }
                 if let Some((_, Some(glass))) = cache.as_mut() {
-                    glass.draw(gl, &info, region, radius as i32, &kernel[radius as usize..]);
+                    glass.draw(gl, &info, region, attachment, radius as i32, &kernel[radius as usize..]);
                 }
             });
         })),
@@ -183,6 +259,7 @@ impl Glass {
         gl: &glow::Context,
         info: &PaintCallbackInfo,
         region: Region,
+        attachment: u32,
         radius: i32,
         kernel: &[f32],
     ) {
@@ -224,12 +301,7 @@ impl Glass {
             }
             // Recheck immediately before sampling; never relocate the read selector
             // or use a previous frame on split/ambiguous/default multisample buffers.
-            if gl.get_parameter_framebuffer(glow::READ_FRAMEBUFFER_BINDING).is_some()
-                || gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING).is_some()
-                || gl.get_parameter_i32(glow::SAMPLES) != 0
-                || !same_home_buffer(gl.get_parameter_i32(glow::READ_BUFFER) as u32,
-                    gl.get_parameter_i32(glow::DRAW_BUFFER0) as u32)
-            { return; }
+            if current_attachment(gl) != Some(attachment) { return; }
             // Copy current, already painted application pixels to a GL texture.
             gl.bind_texture(glow::TEXTURE_2D, Some(source));
             gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, region.width, region.height);
@@ -440,4 +512,82 @@ fn home_underlay_never_samples_a_different_or_ambiguous_buffer() {
     assert!(!same_home_buffer(glow::FRONT, glow::NONE));
     assert!(!same_home_buffer(glow::NONE, glow::NONE));
     assert!(!same_home_buffer(glow::FRONT_AND_BACK, glow::FRONT_AND_BACK));
+}
+
+#[cfg(test)]
+mod m32i_footer_tests {
+    use super::*;
+    use crate::test_textures::FrameTextures;
+    use egui::{Pos2, RawInput, vec2};
+
+    fn root_input(width: f32, height: f32) -> RawInput {
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn m32i_footer_rejects_same_dpr_rotation_resize_stale_frame_and_replay() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut stamps = [const { None }; 5];
+        let mut out = ctx.run_ui(root_input(1280.0, 800.0), |ui| {
+            stamps = std::array::from_fn(|_| FooterRoot::at_layout(ui.ctx()));
+        });
+        textures.finish(&mut out);
+        let [valid, rotated, resized, scale, old_frame] = stamps.map(Option::unwrap);
+        assert!(valid.claim(&ctx, [1280, 800], 1.0));
+        assert!(!valid.claim(&ctx, [1280, 800], 1.0));
+        assert!(!rotated.claim(&ctx, [800, 1280], 1.0));
+        assert!(!rotated.claim(&ctx, [1280, 800], 1.0));
+        assert!(!resized.claim(&ctx, [1281, 800], 1.0));
+        assert!(!scale.claim(&ctx, [1280, 800], f32::from_bits(1.0f32.to_bits() + 1)));
+
+        let mut portrait = None;
+        let mut next = ctx.run_ui(root_input(800.0, 1280.0), |ui| {
+            portrait = FooterRoot::at_layout(ui.ctx());
+        });
+        textures.finish(&mut next);
+        // Even presenting the old mapping cannot authorize sampling a new frame.
+        assert!(!old_frame.claim(&ctx, [1280, 800], 1.0));
+        assert!(portrait.unwrap().claim(&ctx, [800, 1280], 1.0));
+    }
+
+    #[test]
+    fn m32i_footer_discarded_pass_cannot_claim_final_root() {
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let mut passes = Vec::new();
+        let mut out = ctx.run_ui(root_input(1280.0, 800.0), |ui| {
+            passes.push(FooterRoot::at_layout(ui.ctx()));
+            if passes.len() == 1 {
+                ui.ctx().request_discard("synthetic footer relayout");
+            }
+        });
+        textures.finish(&mut out);
+        assert_eq!(passes.len(), 2);
+        let mut passes = passes.into_iter().map(Option::unwrap);
+        assert!(!passes.next().unwrap().claim(&ctx, [1280, 800], 1.0));
+        assert!(passes.next().unwrap().claim(&ctx, [1280, 800], 1.0));
+    }
+
+    #[test]
+    fn m32i_footer_only_linear_root_for_gles_or_desktop_srgb_writes() {
+        assert_eq!(root_attachment(glow::BACK, glow::BACK, true), Some(glow::BACK));
+        assert_eq!(root_attachment(glow::BACK, glow::BACK, false), Some(glow::BACK_LEFT));
+        assert_eq!(root_attachment(glow::FRONT, glow::FRONT, false), Some(glow::FRONT_LEFT));
+        assert_eq!(root_attachment(glow::BACK_RIGHT, glow::BACK_RIGHT, false), Some(glow::BACK_RIGHT));
+        assert_eq!(root_attachment(glow::FRONT, glow::FRONT, true), None);
+        assert_eq!(root_attachment(glow::FRONT_LEFT, glow::BACK_LEFT, false), None);
+        assert_eq!(root_attachment(glow::FRONT_AND_BACK, glow::FRONT_AND_BACK, false), None);
+        for (embedded, srgb_write) in [(true, false), (false, true)] {
+            assert!(permits_footer_encoding(embedded, srgb_write, || Some(glow::LINEAR)));
+            assert!(!permits_footer_encoding(embedded, srgb_write, || Some(glow::SRGB)));
+            assert!(!permits_footer_encoding(embedded, srgb_write, || None));
+        }
+        // With no hardware write conversion, the copy path retains display-space RGB.
+        assert!(permits_footer_encoding(false, false, || panic!("unexpected attachment query")));
+    }
 }
