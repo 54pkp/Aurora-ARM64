@@ -21,6 +21,82 @@ impl Drop for Permit<'_> {
     }
 }
 
+pub(super) trait CatalogEnv: Send + Sync {
+    fn live_pin(&self, id: AppId) -> Option<String>;
+    fn live_global(&self) -> Option<String>;
+    fn read_source(&self, seed: &Result<SourceSeed, Issue>) -> Result<Result<Source, Issue>, Issue>;
+    fn seed_mount_current(&self, seed: &Result<SourceSeed, Issue>) -> bool;
+    fn steam_root(&self) -> Option<PathBuf>;
+    fn discover_candidates(&self, root: &Path) -> Vec<CompatTool>;
+    fn watched_tool_dirs(&self, root: &Path) -> Vec<PathBuf>;
+    #[cfg(test)]
+    fn after_discover(&self, _root: &Path) {}
+    #[cfg(test)]
+    fn after_inspect(&self, _root: &Path) {}
+    #[cfg(test)]
+    fn after_registry(&self, _root: &Path) {}
+}
+
+pub(super) struct LiveCatalogEnv;
+pub(super) static LIVE_CATALOG_ENV: LiveCatalogEnv = LiveCatalogEnv;
+
+fn live_compat_tool_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![root.join("compatibilitytools.d")];
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        dirs.push(xdg.join("wine-cellar"));
+        dirs.push(xdg.join("Steam").join("compatibilitytools.d"));
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+    {
+        let local_share = home.join(".local").join("share");
+        dirs.push(local_share.join("wine-cellar"));
+        dirs.push(local_share.join("Steam").join("compatibilitytools.d"));
+    }
+    dirs.push(PathBuf::from("/usr/share/steam/compatibilitytools.d"));
+    dirs.push(PathBuf::from("/usr/local/share/steam/compatibilitytools.d"));
+    dirs.push(PathBuf::from("/usr/share/wine-cellar"));
+    dedup_paths(dirs)
+}
+
+impl CatalogEnv for LiveCatalogEnv {
+    fn live_pin(&self, id: AppId) -> Option<String> {
+        client::app_proton(id)
+    }
+
+    fn live_global(&self) -> Option<String> {
+        client::proton_override()
+    }
+
+    fn read_source(&self, seed: &Result<SourceSeed, Issue>) -> Result<Result<Source, Issue>, Issue> {
+        match seed {
+            Ok(seed) if seed.mount_current() => Ok(seed.read()),
+            Ok(_) => Err(Issue::Storage),
+            Err(issue) => Ok(Err(*issue)),
+        }
+    }
+
+    fn seed_mount_current(&self, seed: &Result<SourceSeed, Issue>) -> bool {
+        seed.as_ref().is_ok_and(|seed| seed.mount_current()) || seed.is_err()
+    }
+
+    fn steam_root(&self) -> Option<PathBuf> {
+        local::find_steam_root()
+    }
+
+    fn discover_candidates(&self, root: &Path) -> Vec<CompatTool> {
+        compat::compat_registration_candidates(root)
+    }
+
+    fn watched_tool_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        live_compat_tool_dirs(root)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Request {
     pub(super) id: AppId,
@@ -29,8 +105,42 @@ pub(super) struct Request {
     pub(super) seed: Result<SourceSeed, Issue>,
     // Only a read-only unavailable review Refresh supplies this old draft.
     pub(super) review: Option<Check>,
+    #[cfg(test)]
+    env: Option<Arc<dyn CatalogEnv>>,
 }
 impl Request {
+    pub(super) fn new(
+        id: AppId,
+        current: Option<String>,
+        global: Option<String>,
+        seed: Result<SourceSeed, Issue>,
+        review: Option<Check>,
+    ) -> Self {
+        Self {
+            id,
+            current,
+            global,
+            seed,
+            review,
+            #[cfg(test)]
+            env: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_env(mut self, env: Arc<dyn CatalogEnv>) -> Self {
+        self.env = Some(env);
+        self
+    }
+
+    fn env(&self) -> &dyn CatalogEnv {
+        #[cfg(test)]
+        if let Some(env) = &self.env {
+            return env.as_ref();
+        }
+        &LIVE_CATALOG_ENV
+    }
+
     pub(super) fn matches(&self, current: &Option<String>, global: &Option<String>,
         seed: &Result<SourceSeed, Issue>) -> bool {
         &self.current == current && &self.global == global && match (&self.seed, seed) {
@@ -41,40 +151,69 @@ impl Request {
     }
 
     fn read(&self) -> Result<Snapshot, Issue> {
-        if client::app_proton(self.id) != self.current
-            || client::proton_override() != self.global {
+        let env = self.env();
+        if env.live_pin(self.id) != self.current
+            || env.live_global() != self.global {
             return Err(Issue::Storage);
         }
-        let checked = match &self.seed {
-            Ok(seed) if seed.mount_current() => seed.read(),
-            Ok(_) => return Err(Issue::Storage),
-            Err(issue) => Err(*issue),
-        };
+        let checked = env.read_source(&self.seed)?;
         let native = checked.as_ref().ok().and_then(|s| s.native);
-        let saved = Check::read_with_global(self.id, checked.clone(), self.current.clone(),
-            || self.global.clone());
-        let default_check = native.is_some_and(|(_,win)|win).then(||
-            Check::read_with_global(self.id,checked.clone(),Some(client::DEFAULT_PROTON.into()),
-                || self.global.clone()))
-            .filter(|check|check.issue.is_none()&&check.tool.is_some());
-        let default = default_check.as_ref().and_then(|check|check.tool.as_ref().map(|tool|
-            catalog_label(tool,check.witness.as_ref().is_some_and(|w|w.arm64))));
-        let catalog = if let Ok(current_source)=&checked
-            && !matches!(native,Some((_,false))) && let Some(root)=local::find_steam_root() {
-            let registry = client::runtime_config::discovered_tools();
-            catalog_rows(&root,current_source,compat::compat_tools(&root),&registry)
-        } else { Vec::new() };
-        let builds = catalog.iter().filter_map(|r|
-            r.check.choice.clone().map(|name|(name,r.label.clone()))).collect();
-        let review = self.review.as_ref().map(|old|
-            Check::read_with_global(self.id, checked.clone(), old.choice.clone(),
-                || self.global.clone()));
-        if self.seed.as_ref().is_ok_and(|seed| !seed.mount_current())
-            || client::app_proton(self.id) != self.current
-            || client::proton_override() != self.global {
+        let needs_catalog = checked.is_ok() && !matches!(native, Some((_, false)));
+        let needs_tool = |choice: Option<&str>| {
+            checked.is_ok() && matches!(route(choice, native), Route::Default | Route::Named(_))
+        };
+        let needs_observation = needs_catalog
+            || needs_tool(self.current.as_deref())
+            || self.review.as_ref().is_some_and(|old| needs_tool(old.choice.as_deref()));
+
+        let (saved, catalog, default_check, default, builds, review, revision) =
+            if needs_observation {
+                let source = checked.as_ref().expect("observation requires verified source");
+                let obs = CatalogObservation::capture(env, self.id)?;
+                let saved = obs.check(source.clone(), self.current.clone(), self.global.as_deref());
+                let default_check = native
+                    .is_some_and(|(_, win)| win)
+                    .then(|| {
+                        obs.check(
+                            source.clone(),
+                            Some(client::DEFAULT_PROTON.into()),
+                            self.global.as_deref(),
+                        )
+                    })
+                    .filter(|check| check.issue.is_none() && check.tool.is_some());
+                let default = default_check.as_ref().and_then(|check| {
+                    check.tool.as_ref().map(|tool| {
+                        catalog_label(tool, check.witness.as_ref().is_some_and(|w| w.arm64))
+                    })
+                });
+                let catalog = if needs_catalog {
+                    obs.catalog_rows(source)
+                } else {
+                    Vec::new()
+                };
+                let builds = catalog
+                    .iter()
+                    .filter_map(|r| r.check.choice.clone().map(|name| (name, r.label.clone())))
+                    .collect();
+                let review = self.review.as_ref().map(|old| {
+                    obs.check(source.clone(), old.choice.clone(), self.global.as_deref())
+                });
+                (saved, catalog, default_check, default, builds, review, Some(obs.revision))
+            } else {
+                let saved = check_without_catalog(checked.clone(), self.current.clone());
+                let review = self
+                    .review
+                    .as_ref()
+                    .map(|old| check_without_catalog(checked.clone(), old.choice.clone()));
+                (saved, Vec::new(), None, None, Vec::new(), review, None)
+            };
+
+        if !env.seed_mount_current(&self.seed)
+            || env.live_pin(self.id) != self.current
+            || env.live_global() != self.global {
             return Err(Issue::Storage);
         }
-        Ok(Snapshot { saved, catalog, default_check, native, default, builds, review })
+        Ok(Snapshot { saved, catalog, default_check, native, default, builds, review, revision })
     }
 }
 
@@ -87,6 +226,15 @@ pub(super) struct Snapshot {
     pub(super) default: Option<String>,
     pub(super) builds: Vec<(String,String)>,
     pub(super) review: Option<Check>,
+    pub(super) revision: Option<CatalogRevision>,
+}
+
+impl Snapshot {
+    pub(super) fn revision_admissible(&self, env: &dyn CatalogEnv) -> bool {
+        self.revision
+            .as_ref()
+            .is_none_or(|rev| rev.publish_still_current(env))
+    }
 }
 
 pub(super) fn unchanged_review(old: Option<&Check>, fresh: Option<Check>) -> Option<Check> {
@@ -166,6 +314,28 @@ impl Job {
         }
     }
 
+    pub(super) fn admit_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        frame: u64,
+        current: &Option<String>,
+        global: &Option<String>,
+        live_pin: &Option<String>,
+        live_global: &Option<String>,
+        fresh: &Result<SourceSeed, Issue>,
+    ) -> Option<Snapshot> {
+        if live_pin == current
+            && live_global == global
+            && self.request.matches(live_pin, live_global, fresh)
+            && snapshot.revision_admissible(self.request.env())
+        {
+            Some(snapshot)
+        } else {
+            self.fail(Issue::Storage, frame);
+            None
+        }
+    }
+
     pub(super) fn poll(&mut self, rt: &tokio::runtime::Runtime, ctx: &egui::Context,
         frame: u64, may_start: bool) -> Option<Snapshot> {
         let now = Instant::now();
@@ -228,8 +398,7 @@ pub(super) fn observe_page(ctx: &egui::Context, key: Id, picker_key: Id, origin_
 mod tests {
     use super::*;
     fn request() -> Request {
-        Request { id: 42, current: Some("synthetic".into()), global: None,
-            seed: Err(Issue::Library), review: None }
+        Request::new(42, Some("synthetic".into()), None, Err(Issue::Library), None)
     }
 
     fn seed(mount: u64, executable: &str) -> SourceSeed {
@@ -253,7 +422,7 @@ mod tests {
 
     fn synthetic_snapshot() -> Snapshot {
         Snapshot { saved:synthetic_check(), catalog:Vec::new(),
-            default_check:None,native:None,default:None,builds:Vec::new(),review:None }
+            default_check:None,native:None,default:None,builds:Vec::new(),review:None,revision:None }
     }
 
     fn in_flight(job: &mut Job) -> Receipt {
@@ -414,5 +583,766 @@ mod tests {
         replaced.source.as_mut().unwrap().volume = seed(2,"fixture.exe").volume;
         assert!(unchanged_review(Some(&old),Some(replaced)).is_none());
         assert!(unchanged_review(Some(&old),None).is_none());
+    }
+
+    static TEST_SCAN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn elf64_payload(machine: u16) -> [u8; 120] {
+        let mut buf = [0u8; 120];
+        buf[0..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes());
+        buf[18..20].copy_from_slice(&machine.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+        buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+        buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes());
+        buf
+    }
+
+    fn write_custom_tool(
+        base: &Path,
+        folder: &str,
+        key: &str,
+        display: &str,
+        version: &str,
+        machine: u16,
+    ) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base.join(folder);
+        let wine_dir = dir.join("files").join("bin-arm64");
+        std::fs::create_dir_all(&wine_dir).unwrap();
+        let vdf = format!(
+            "\"compatibilitytools\"\n{{\n  \"compat_tools\"\n  {{\n    \"{key}\"\n    {{\n      \"install_path\" \".\"\n      \"display_name\" \"{display}\"\n      \"from_oslist\" \"windows\"\n      \"to_oslist\" \"linux\"\n    }}\n  }}\n}}\n"
+        );
+        std::fs::write(dir.join("compatibilitytool.vdf"), vdf).unwrap();
+        let script = dir.join("proton");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(dir.join("version"), version.as_bytes()).unwrap();
+        std::fs::write(wine_dir.join("wine"), elf64_payload(machine)).unwrap();
+        dir
+    }
+
+    fn write_valve_x86_proton(root: &Path, app_id: AppId, folder: &str, display: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let steamapps = root.join("steamapps");
+        let dir = steamapps.join("common").join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(
+            "\"AppState\"\n{{\n  \"appid\" \"{app_id}\"\n  \"name\" \"{display}\"\n  \"installdir\" \"{folder}\"\n}}\n"
+        );
+        std::fs::write(steamapps.join(format!("appmanifest_{app_id}.acf")), manifest).unwrap();
+        let script = dir.join("proton");
+        std::fs::write(&script, b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    }
+
+    fn init_synthetic_steam_root(root: &Path) {
+        std::fs::create_dir_all(root.join("steamapps")).unwrap();
+        std::fs::create_dir_all(root.join("compatibilitytools.d")).unwrap();
+        std::fs::create_dir_all(root.join("wine-cellar")).unwrap();
+    }
+
+    struct SyntheticCatalogEnv {
+        pin: std::sync::Mutex<Option<String>>,
+        global: std::sync::Mutex<Option<String>>,
+        root: std::sync::Mutex<Option<PathBuf>>,
+        mount_ok: AtomicBool,
+        discover_calls: std::sync::atomic::AtomicUsize,
+        on_after_discover: std::sync::Mutex<Option<Box<dyn FnOnce(&Path) + Send>>>,
+        on_after_inspect: std::sync::Mutex<Option<Box<dyn FnOnce(&Path) + Send>>>,
+        on_after_registry: std::sync::Mutex<Option<Box<dyn FnOnce(&Path) + Send>>>,
+    }
+
+    impl SyntheticCatalogEnv {
+        fn new(root: Option<PathBuf>, pin: Option<&str>, global: Option<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                pin: std::sync::Mutex::new(pin.map(String::from)),
+                global: std::sync::Mutex::new(global.map(String::from)),
+                root: std::sync::Mutex::new(root),
+                mount_ok: AtomicBool::new(true),
+                discover_calls: std::sync::atomic::AtomicUsize::new(0),
+                on_after_discover: std::sync::Mutex::new(None),
+                on_after_inspect: std::sync::Mutex::new(None),
+                on_after_registry: std::sync::Mutex::new(None),
+            })
+        }
+
+        fn reset_discover_calls(&self) {
+            self.discover_calls.store(0, Ordering::SeqCst);
+        }
+
+        fn discover_count(&self) -> usize {
+            self.discover_calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl CatalogEnv for SyntheticCatalogEnv {
+        fn live_pin(&self, _id: AppId) -> Option<String> {
+            self.pin.lock().unwrap().clone()
+        }
+
+        fn live_global(&self) -> Option<String> {
+            self.global.lock().unwrap().clone()
+        }
+
+        fn read_source(&self, seed: &Result<SourceSeed, Issue>) -> Result<Result<Source, Issue>, Issue> {
+            match seed {
+                Ok(seed) if self.mount_ok.load(Ordering::SeqCst) => Ok(Ok(Source {
+                    volume: seed.volume.clone(),
+                    native: Some((false, true)),
+                })),
+                Ok(_) => Err(Issue::Storage),
+                Err(issue) => Ok(Err(*issue)),
+            }
+        }
+
+        fn seed_mount_current(&self, seed: &Result<SourceSeed, Issue>) -> bool {
+            seed.is_err() || self.mount_ok.load(Ordering::SeqCst)
+        }
+
+        fn steam_root(&self) -> Option<PathBuf> {
+            self.root.lock().unwrap().clone()
+        }
+
+        fn discover_candidates(&self, root: &Path) -> Vec<CompatTool> {
+            self.discover_calls.fetch_add(1, Ordering::SeqCst);
+            compat::compat_registration_candidates_in(root, self.watched_tool_dirs(root))
+        }
+
+        fn watched_tool_dirs(&self, root: &Path) -> Vec<PathBuf> {
+            vec![root.join("compatibilitytools.d"), root.join("wine-cellar")]
+        }
+
+        fn after_discover(&self, root: &Path) {
+            if let Some(hook) = self.on_after_discover.lock().unwrap().take() {
+                hook(root);
+            }
+        }
+
+        fn after_inspect(&self, root: &Path) {
+            if let Some(hook) = self.on_after_inspect.lock().unwrap().take() {
+                hook(root);
+            }
+        }
+
+        fn after_registry(&self, root: &Path) {
+            if let Some(hook) = self.on_after_registry.lock().unwrap().take() {
+                hook(root);
+            }
+        }
+    }
+
+    fn run_job_to_settlement(
+        rt: &tokio::runtime::Runtime,
+        ctx: &egui::Context,
+        job: &mut Job,
+        frame: u64,
+    ) -> Option<Snapshot> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(snapshot) = job.poll(rt, ctx, frame, true) {
+                return Some(snapshot);
+            }
+            if job.failure().is_some() {
+                return None;
+            }
+            assert!(Instant::now() < deadline, "catalog worker did not settle in time");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn register_and_restore_focus(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        visit: Id,
+        opener: Id,
+        rows: &[Id],
+        refresh_id: Id,
+    ) -> Option<Id> {
+        let origin_key = visit.with("origin-test");
+        let bounds = Rect::from_min_size(pos2(24.0, 40.0), vec2(420.0, 360.0));
+        let initial = Rect::from_min_size(pos2(24.0, 88.0), vec2(420.0, 44.0));
+        let origin = ReviewOrigin::capture(visit, opener, initial, bounds).unwrap();
+        let mut bp = BigPicture::default();
+        let mut restored = None;
+        let mut out = ctx.run_ui(
+            egui::RawInput { screen_rect: Some(bounds), ..Default::default() },
+            |ui| {
+                ui.ctx().data_mut(|d| d.insert_temp(origin_key, origin));
+                bp.focus.current = Some(visit.with("review-refresh"));
+                bp.focus.begin(ui, None, true);
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
+                let mut y = bounds.top() + 8.0;
+                for &id in rows {
+                    let r = Rect::from_min_size(pos2(bounds.left(), y), vec2(bounds.width(), 44.0));
+                    let _ = bp.focus.item(ui, id, r, bounds, Place::Page);
+                    y += 48.0;
+                }
+                let refresh_rect = Rect::from_min_size(pos2(bounds.left(), y), vec2(bounds.width(), 44.0));
+                let _ = bp.focus.item(ui, refresh_id, refresh_rect, bounds, Place::Page);
+                restore_review_origin(&mut bp, ui, visit, opener, refresh_id, origin_key, bounds);
+                restored = bp.focus.current;
+            },
+        );
+        textures.finish(&mut out);
+        restored
+    }
+
+    #[test]
+    fn w53_runtime_catalog_single_observation_stable_and_dual_version_coexistence() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_synthetic_steam_root(root);
+
+        let arm_dir = write_custom_tool(
+            &root.join("compatibilitytools.d"),
+            "ge-arm64",
+            "GE-Proton11-7-arm64",
+            "Proton 11",
+            "11.0-1",
+            183,
+        );
+        let _alt_dir = write_custom_tool(
+            &root.join("wine-cellar"),
+            "wc-arm64",
+            "WC-Proton11-7-arm64",
+            "Proton 11",
+            "11.0-2",
+            183,
+        );
+        let _x86_dir = write_valve_x86_proton(root, 4_628_710, "Proton 11.0", "Proton 11.0");
+
+        let pin = Some("GE-Proton11-7-arm64".to_owned());
+        let env = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin.as_deref(), None);
+        let install_seed = Ok(seed(1, "game.exe"));
+        let visit = Id::new(("stable-dual", 42_u32));
+        let req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+        let mut job = Job::new(visit, 1, None, false, req);
+        let raw_snapshot = run_job_to_settlement(&rt, &ctx, &mut job, 2).expect("stable catalog snapshot");
+        assert_eq!(env.discover_count(), 1);
+        let snapshot = job
+            .admit_snapshot(raw_snapshot, 2, &pin, &None, &pin, &None, &install_seed)
+            .expect("stable revision admitted");
+        assert_eq!(job.failure(), None);
+        assert_eq!(snapshot.saved.issue, None);
+        assert_eq!(snapshot.saved.choice, pin);
+        assert_eq!(snapshot.catalog.len(), 3);
+
+        let matching_row = snapshot
+            .catalog
+            .iter()
+            .find(|r| r.check.choice.as_deref() == Some("GE-Proton11-7-arm64"))
+            .expect("pinned tool present in catalog");
+        assert_eq!(snapshot.saved.witness, matching_row.check.witness);
+        assert_eq!(snapshot.saved.tool, matching_row.check.tool);
+        let def = snapshot
+            .default_check
+            .as_ref()
+            .expect("default tool resolved from same observation");
+        let def_row = snapshot
+            .catalog
+            .iter()
+            .find(|r| r.check.choice.as_deref() == def.tool.as_ref().map(|t| t.name.as_str()))
+            .expect("default tool matches catalog row");
+        assert_eq!(def.witness, def_row.check.witness);
+
+        let native = snapshot.native;
+        let default_label = snapshot.default.clone();
+        let builds = snapshot.builds.clone();
+        let state = client::State::default();
+        let picker = Picker::from_snapshot(visit, 2, &job, snapshot, &state, &[], &[]);
+        let view = PickerListView::build(&picker, native, default_label.as_deref(), &builds, visit, &state, &[], &[]);
+        assert!(view.warning.is_none());
+        assert!(view.reset_id.is_none());
+        assert!(view.summary.contains(t!("Selected")));
+        assert!(view.summary.contains("GE-Proton11-7-arm64"));
+
+        let selected_rows: Vec<_> = view.rows.iter().filter(|r| r.selected).collect();
+        assert_eq!(selected_rows.len(), 1);
+        assert_eq!(selected_rows[0].choice.as_deref(), Some("GE-Proton11-7-arm64"));
+        let opener = selected_rows[0].item;
+        assert_eq!(
+            opener,
+            catalog_focus_id(visit, Some("GE-Proton11-7-arm64"), picker.saved.witness.as_ref())
+        );
+
+        let alt_row = view
+            .rows
+            .iter()
+            .find(|r| r.choice.as_deref() == Some("WC-Proton11-7-arm64"))
+            .expect("coexisting ARM64 version present");
+        assert_ne!(selected_rows[0].label, alt_row.label);
+        assert!(!alt_row.unavailable);
+        let x86_row = view
+            .rows
+            .iter()
+            .find(|r| r.choice.as_deref() == Some("proton_11"))
+            .expect("coexisting x86 version listed as incompatible");
+        assert!(x86_row.unavailable);
+        assert!(x86_row.label.contains("x86-64") && !x86_row.label.contains("ARM64"));
+        assert!(x86_row.status.contains(issue_text(Issue::Architecture)));
+
+        let row_ids: Vec<_> = view.rows.iter().map(|r| r.item).collect();
+        assert_eq!(
+            register_and_restore_focus(&ctx, &mut textures, visit, opener, &row_ids, view.refresh_id),
+            Some(opener)
+        );
+
+        // Read-only unavailable review Refresh reopens the exact unchanged x86 review.
+        let x86_check = picker
+            .catalog
+            .iter()
+            .find(|r| r.check.choice.as_deref() == Some("proton_11"))
+            .unwrap()
+            .check
+            .clone();
+        assert!(!x86_check.can_apply());
+        env.reset_discover_calls();
+        let review_req = Request::new(42, pin.clone(), None, install_seed.clone(), Some(x86_check.clone()))
+            .with_env(env.clone());
+        let mut review_job = Job::new(visit, 3, Some(x86_row.item), false, review_req);
+        let review_snap = run_job_to_settlement(&rt, &ctx, &mut review_job, 4).unwrap();
+        assert_eq!(env.discover_count(), 1);
+        let review_snap = review_job
+            .admit_snapshot(review_snap, 4, &pin, &None, &pin, &None, &install_seed)
+            .unwrap();
+        let review_picker = Picker::from_snapshot(visit, 4, &review_job, review_snap, &state, &[], &[]);
+        assert_eq!(review_picker.draft, Some(x86_check));
+        assert!(!review_picker.changed);
+
+        // Apply live freshness check is NOT weakened: live Check::read_with_env
+        // passes while unchanged and rejects after version changes on disk.
+        let live_source = Ok(Source { volume: seed(1, "game.exe").volume, native: Some((false, true)) });
+        let fresh_same = Check::read_with_env(42, live_source.clone(), pin.clone(), env.as_ref(), || None);
+        assert_eq!(apply_review(&picker.saved, &fresh_same, &pin, &pin, || true), ApplyReview::Saved);
+        std::fs::write(arm_dir.join("version"), b"11.0-99").unwrap();
+        let fresh_changed = Check::read_with_env(42, live_source, pin.clone(), env.as_ref(), || None);
+        assert_eq!(
+            apply_review(&picker.saved, &fresh_changed, &pin, &pin, || {
+                panic!("changed tool version must not apply")
+            }),
+            ApplyReview::Changed
+        );
+        assert_eq!(env.live_pin(42), pin);
+    }
+
+    #[test]
+    fn w53_runtime_catalog_mid_read_uninstall_rename_and_same_key_replacement_fail_closed_and_retry() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let state = client::State::default();
+        let install_seed = Ok(seed(1, "game.exe"));
+
+        // Case A: Mid-read external uninstall of the pinned tool (install & pin untouched).
+        {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            init_synthetic_steam_root(root);
+            let removed_dir = write_custom_tool(
+                &root.join("compatibilitytools.d"),
+                "ge-10-34",
+                "GE-Proton10-34",
+                "GE-Proton 10-34",
+                "10-34",
+                183,
+            );
+            let _keeper = write_custom_tool(
+                &root.join("compatibilitytools.d"),
+                "ge-11-7",
+                "GE-Proton11-7",
+                "GE-Proton 11-7",
+                "11-7",
+                183,
+            );
+            let pin = Some("GE-Proton10-34".to_owned());
+            let env = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin.as_deref(), None);
+            let visit = Id::new(("mid-uninstall", 42_u32));
+
+            // Capture baseline opener and an old unavailable review draft.
+            let base_req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut base_job = Job::new(visit, 1, None, false, base_req);
+            let base_snap = run_job_to_settlement(&rt, &ctx, &mut base_job, 2).unwrap();
+            let old_opener = catalog_focus_id(visit, pin.as_deref(), base_snap.saved.witness.as_ref());
+            let mut old_review = base_snap.saved.clone();
+            old_review.issue = Some(Issue::Runtime);
+
+            // Inject uninstall between candidate discovery and inspection/seal.
+            env.reset_discover_calls();
+            let rm_target = removed_dir.clone();
+            *env.on_after_discover.lock().unwrap() = Some(Box::new(move |_| {
+                std::fs::remove_dir_all(&rm_target).unwrap();
+            }));
+            let req = Request::new(42, pin.clone(), None, install_seed.clone(), Some(old_review.clone()))
+                .with_env(env.clone());
+            let mut job = Job::new(visit, 3, Some(old_opener), false, req);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job, 4).is_none());
+            assert_eq!(env.discover_count(), 1);
+            assert_eq!(job.failure(), Some((Issue::Storage, 4)));
+            assert_eq!(env.live_pin(42), pin); // Pin preserved; zero writes.
+            // Failed read renders only Refresh; return focus falls back to Refresh.
+            let refresh_id = visit.with("refresh");
+            assert_eq!(
+                register_and_restore_focus(&ctx, &mut textures, visit, old_opener, &[], refresh_id),
+                Some(refresh_id)
+            );
+
+            // Bounded Retry on the now-stable post-uninstall disk produces one
+            // consistent snapshot: saved is Missing with Reset banner, list omits
+            // GE-Proton10-34, old review is retired, and focus returns to Refresh.
+            env.reset_discover_calls();
+            let retry_req = Request::new(42, pin.clone(), None, install_seed.clone(), Some(old_review))
+                .with_env(env.clone());
+            let mut retry_job = Job::new(visit, 5, Some(old_opener), false, retry_req);
+            let retry_snap = run_job_to_settlement(&rt, &ctx, &mut retry_job, 6).unwrap();
+            assert_eq!(env.discover_count(), 1);
+            let retry_snap = retry_job
+                .admit_snapshot(retry_snap, 6, &pin, &None, &pin, &None, &install_seed)
+                .unwrap();
+            assert_eq!(retry_snap.saved.issue, Some(Issue::Missing));
+            assert!(retry_snap.saved.tool.is_none());
+            assert!(retry_snap.catalog.iter().all(|r| r.check.choice.as_deref() != Some("GE-Proton10-34")));
+            let native = retry_snap.native;
+            let def = retry_snap.default.clone();
+            let builds = retry_snap.builds.clone();
+            let picker = Picker::from_snapshot(visit, 6, &retry_job, retry_snap, &state, &[], &[]);
+            assert!(picker.draft.is_none());
+            assert!(picker.changed);
+            let view = PickerListView::build(&picker, native, def.as_deref(), &builds, visit, &state, &[], &[]);
+            assert!(view.warning.as_ref().is_some_and(|w| w.contains("GE-Proton10-34")));
+            assert!(view.reset_id.is_some());
+            assert!(view.summary.contains(issue_text(Issue::Missing)));
+            assert!(view.rows.iter().all(|r| !r.selected));
+            assert!(view.rows.iter().all(|r| r.choice.as_deref() != Some("GE-Proton10-34")));
+            let row_ids: Vec<_> = view.rows.iter().map(|r| r.item).collect();
+            assert_eq!(
+                register_and_restore_focus(&ctx, &mut textures, visit, old_opener, &row_ids, view.refresh_id),
+                Some(view.refresh_id)
+            );
+            assert_eq!(env.live_pin(42), pin);
+        }
+
+        // Case B: Mid-read external rename (in-place compatibilitytool.vdf rename
+        // AND folder rename) fails closed, then Retry exposes only the renamed real row.
+        {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            init_synthetic_steam_root(root);
+            let tool_dir = write_custom_tool(
+                &root.join("compatibilitytools.d"),
+                "tool-slot",
+                "Tool-Old",
+                "Tool Old",
+                "1.0",
+                183,
+            );
+            let pin = Some("Tool-Old".to_owned());
+            let env = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin.as_deref(), None);
+            let visit = Id::new(("mid-rename", 42_u32));
+
+            let base_req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut base_job = Job::new(visit, 1, None, false, base_req);
+            let base_snap = run_job_to_settlement(&rt, &ctx, &mut base_job, 2).unwrap();
+            let old_opener = catalog_focus_id(visit, pin.as_deref(), base_snap.saved.witness.as_ref());
+
+            // In-place same-length VDF rename between discovery and inspection/seal.
+            env.reset_discover_calls();
+            let vdf_path = tool_dir.join("compatibilitytool.vdf");
+            *env.on_after_discover.lock().unwrap() = Some(Box::new(move |_| {
+                let raw = std::fs::read_to_string(&vdf_path).unwrap();
+                let renamed = raw.replace("Tool-Old", "Tool-New").replace("Tool Old", "Tool New");
+                std::fs::write(&vdf_path, renamed).unwrap();
+            }));
+            let req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut job = Job::new(visit, 3, Some(old_opener), false, req);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job, 4).is_none());
+            assert_eq!(env.discover_count(), 1);
+            assert_eq!(job.failure(), Some((Issue::Storage, 4)));
+            assert_eq!(env.live_pin(42), pin);
+
+            // Folder rename mid-read also fails closed.
+            env.reset_discover_calls();
+            let from_dir = tool_dir.clone();
+            let to_dir = root.join("compatibilitytools.d").join("tool-renamed");
+            *env.on_after_discover.lock().unwrap() = Some(Box::new(move |_| {
+                std::fs::rename(&from_dir, &to_dir).unwrap();
+            }));
+            let req2 = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut job2 = Job::new(visit, 5, Some(old_opener), false, req2);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job2, 6).is_none());
+            assert_eq!(env.discover_count(), 1);
+            assert_eq!(job2.failure(), Some((Issue::Storage, 6)));
+
+            // Retry reflects single consistent post-rename revision.
+            env.reset_discover_calls();
+            let retry_req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut retry_job = Job::new(visit, 7, Some(old_opener), false, retry_req);
+            let retry_snap = run_job_to_settlement(&rt, &ctx, &mut retry_job, 8).unwrap();
+            assert_eq!(env.discover_count(), 1);
+            let retry_snap = retry_job
+                .admit_snapshot(retry_snap, 8, &pin, &None, &pin, &None, &install_seed)
+                .unwrap();
+            let native = retry_snap.native;
+            let def = retry_snap.default.clone();
+            let builds = retry_snap.builds.clone();
+            let picker = Picker::from_snapshot(visit, 8, &retry_job, retry_snap, &state, &[], &[]);
+            let view = PickerListView::build(&picker, native, def.as_deref(), &builds, visit, &state, &[], &[]);
+            assert_eq!(picker.saved.issue, Some(Issue::Missing));
+            assert!(view.warning.as_ref().is_some_and(|w| w.contains("Tool-Old")));
+            assert!(view.summary.contains(issue_text(Issue::Missing)));
+            assert!(view.rows.iter().all(|r| !r.selected));
+            assert!(view.rows.iter().any(|r| r.choice.as_deref() == Some("Tool-New")));
+            assert!(view.rows.iter().all(|r| r.choice.as_deref() != Some("Tool-Old")));
+            let row_ids: Vec<_> = view.rows.iter().map(|r| r.item).collect();
+            assert_eq!(
+                register_and_restore_focus(&ctx, &mut textures, visit, old_opener, &row_ids, view.refresh_id),
+                Some(view.refresh_id)
+            );
+            assert_eq!(env.live_pin(42), pin);
+        }
+
+        // Case C: Same-key replacement mid-read AND post-read-pre-publish, then Retry.
+        {
+            let fixture = tempfile::tempdir().unwrap();
+            let root = fixture.path();
+            init_synthetic_steam_root(root);
+            let same_dir = write_custom_tool(
+                &root.join("compatibilitytools.d"),
+                "proton-same",
+                "proton_same",
+                "Proton Same",
+                "11.0-1",
+                183,
+            );
+            let pin = Some("proton_same".to_owned());
+            let env = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin.as_deref(), None);
+            let visit = Id::new(("mid-same-key", 42_u32));
+
+            let base_req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(env.clone());
+            let mut base_job = Job::new(visit, 1, None, false, base_req);
+            let base_snap = run_job_to_settlement(&rt, &ctx, &mut base_job, 2).unwrap();
+            let old_witness = base_snap.saved.witness.clone().unwrap();
+            let old_opener = catalog_focus_id(visit, pin.as_deref(), Some(&old_witness));
+            let mut old_review = base_snap.saved.clone();
+            old_review.issue = Some(Issue::Runtime);
+
+            // Replace Wine payload with x86-64 ELF + bump version mid-read (after inspect).
+            env.reset_discover_calls();
+            let replace_dir = same_dir.clone();
+            *env.on_after_inspect.lock().unwrap() = Some(Box::new(move |_| {
+                std::fs::write(replace_dir.join("version"), b"11.0-200").unwrap();
+                std::fs::write(replace_dir.join("files").join("bin-arm64").join("wine"), elf64_payload(62)).unwrap();
+            }));
+            let req = Request::new(42, pin.clone(), None, install_seed.clone(), Some(old_review.clone()))
+                .with_env(env.clone());
+            let mut job = Job::new(visit, 3, Some(old_opener), false, req);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job, 4).is_none());
+            assert_eq!(env.discover_count(), 1);
+            assert_eq!(job.failure(), Some((Issue::Storage, 4)));
+            assert_eq!(env.live_pin(42), pin);
+
+            // Clean read followed by replacement BEFORE publish must be rejected by admit_snapshot.
+            env.reset_discover_calls();
+            let req2 = Request::new(42, pin.clone(), None, install_seed.clone(), Some(old_review.clone()))
+                .with_env(env.clone());
+            let mut job2 = Job::new(visit, 5, Some(old_opener), false, req2);
+            let pre_pub_snap = run_job_to_settlement(&rt, &ctx, &mut job2, 6).unwrap();
+            assert_eq!(env.discover_count(), 1);
+            std::fs::write(same_dir.join("version"), b"11.0-3").unwrap();
+            assert!(
+                job2.admit_snapshot(pre_pub_snap, 6, &pin, &None, &pin, &None, &install_seed)
+                    .is_none()
+            );
+            assert_eq!(job2.failure(), Some((Issue::Storage, 6)));
+
+            // Retry publishes one consistent post-replacement snapshot: saved and
+            // catalog row share the new witness & Issue::Architecture, old review
+            // is retired, and focus returns to Refresh (never the replacement row).
+            env.reset_discover_calls();
+            let retry_req = Request::new(42, pin.clone(), None, install_seed.clone(), Some(old_review))
+                .with_env(env.clone());
+            let mut retry_job = Job::new(visit, 7, Some(old_opener), false, retry_req);
+            let retry_snap = run_job_to_settlement(&rt, &ctx, &mut retry_job, 8).unwrap();
+            assert_eq!(env.discover_count(), 1);
+            let retry_snap = retry_job
+                .admit_snapshot(retry_snap, 8, &pin, &None, &pin, &None, &install_seed)
+                .unwrap();
+            assert_eq!(retry_snap.saved.issue, Some(Issue::Architecture));
+            assert_ne!(retry_snap.saved.witness.as_ref(), Some(&old_witness));
+            let cat_row = retry_snap
+                .catalog
+                .iter()
+                .find(|r| r.check.choice.as_deref() == Some("proton_same"))
+                .unwrap();
+            assert_eq!(cat_row.check.witness, retry_snap.saved.witness);
+            assert_eq!(cat_row.check.issue, Some(Issue::Architecture));
+            let native = retry_snap.native;
+            let def = retry_snap.default.clone();
+            let builds = retry_snap.builds.clone();
+            let picker = Picker::from_snapshot(visit, 8, &retry_job, retry_snap, &state, &[], &[]);
+            assert!(picker.draft.is_none());
+            assert!(picker.changed);
+            let view = PickerListView::build(&picker, native, def.as_deref(), &builds, visit, &state, &[], &[]);
+            assert!(view.warning.as_ref().is_some_and(|w| w.contains("proton_same")));
+            assert!(view.summary.contains(issue_text(Issue::Architecture)));
+            let new_row = view
+                .rows
+                .iter()
+                .find(|r| r.choice.as_deref() == Some("proton_same"))
+                .unwrap();
+            assert!(new_row.selected && new_row.unavailable);
+            assert!(new_row.status.contains(issue_text(Issue::Architecture)));
+            assert_ne!(new_row.item, old_opener);
+            let row_ids: Vec<_> = view.rows.iter().map(|r| r.item).collect();
+            assert_eq!(
+                register_and_restore_focus(&ctx, &mut textures, visit, old_opener, &row_ids, view.refresh_id),
+                Some(view.refresh_id)
+            );
+            assert_eq!(env.live_pin(42), pin);
+        }
+
+        // Case D: Missing Steam root or mid-read root swap preserves pin and fails closed.
+        {
+            let root1 = tempfile::tempdir().unwrap();
+            let root2 = tempfile::tempdir().unwrap();
+            init_synthetic_steam_root(root1.path());
+            init_synthetic_steam_root(root2.path());
+            write_custom_tool(
+                &root1.path().join("compatibilitytools.d"),
+                "ge-a",
+                "GE-Proton10-34",
+                "GE-Proton 10-34",
+                "10-34",
+                183,
+            );
+            let pin = Some("GE-Proton10-34".to_owned());
+            let visit = Id::new(("root-invalid", 42_u32));
+
+            let missing_env = SyntheticCatalogEnv::new(None, pin.as_deref(), None);
+            let req = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(missing_env.clone());
+            let mut job = Job::new(visit, 1, None, false, req);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job, 2).is_none());
+            assert_eq!(job.failure(), Some((Issue::Storage, 2)));
+            assert_eq!(missing_env.live_pin(42), pin);
+
+            let swap_env = SyntheticCatalogEnv::new(Some(root1.path().to_path_buf()), pin.as_deref(), None);
+            let swap_clone = swap_env.clone();
+            let next_root = root2.path().to_path_buf();
+            *swap_env.on_after_discover.lock().unwrap() = Some(Box::new(move |_| {
+                *swap_clone.root.lock().unwrap() = Some(next_root);
+            }));
+            let req2 = Request::new(42, pin.clone(), None, install_seed.clone(), None).with_env(swap_env.clone());
+            let mut job2 = Job::new(visit, 3, None, false, req2);
+            assert!(run_job_to_settlement(&rt, &ctx, &mut job2, 4).is_none());
+            assert_eq!(job2.failure(), Some((Issue::Storage, 4)));
+            assert_eq!(swap_env.live_pin(42), pin);
+        }
+    }
+
+    #[test]
+    fn w53_runtime_catalog_isolated_late_disposal_retires_worker_and_releases_permit() {
+        let _guard = TEST_SCAN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path();
+        init_synthetic_steam_root(root);
+        write_custom_tool(
+            &root.join("compatibilitytools.d"),
+            "ge-v1",
+            "GE-Proton-V1",
+            "GE-Proton V1",
+            "1.0",
+            183,
+        );
+
+        let key = Id::new("isolated-late-disposal");
+        let catalog_key = key.with("catalog");
+        let origin_key = key.with("origin");
+        let visit1 = key.with(("app", 42_u32, 1_u64));
+        let visit2 = key.with(("app", 43_u32, 2_u64));
+        let opener1 = visit1.with("opener");
+        let pin1 = Some("GE-Proton-V1".to_owned());
+        let install_seed = Ok(seed(1, "game.exe"));
+
+        let env1 = SyntheticCatalogEnv::new(Some(root.to_path_buf()), pin1.as_deref(), None);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        *env1.on_after_discover.lock().unwrap() = Some(Box::new(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }));
+        *env1.on_after_registry.lock().unwrap() = Some(Box::new(move |_| {
+            let _ = done_tx.send(());
+        }));
+
+        let req1 = Request::new(42, pin1.clone(), None, install_seed.clone(), None).with_env(env1.clone());
+        let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(120.0, 44.0));
+        let origin = ReviewOrigin::capture(visit1, opener1, rect, rect).unwrap();
+        let mut poll_pending = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let frame = ui.ctx().cumulative_frame_nr();
+            observe_page(ui.ctx(), catalog_key, key, origin_key);
+            let mut job1 = Job::new(visit1, frame, Some(opener1), false, req1.clone());
+            poll_pending = job1.poll(&rt, ui.ctx(), frame, true).is_none();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(catalog_key, job1);
+                d.insert_temp(origin_key, origin);
+            });
+        });
+        textures.finish(&mut out);
+        assert!(poll_pending);
+
+        // Worker 1 is now running in flight; leave the picker unpainted (Back).
+        started_rx.recv_timeout(Duration::from_secs(5)).expect("worker 1 started");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut out);
+        assert!(ctx.data(|d| d.get_temp::<Job>(catalog_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<ReviewOrigin>(origin_key)).is_none());
+
+        // Let the retired worker finish; its Weak receipt is dead and its Permit drops.
+        let _ = release_tx.send(());
+        done_rx.recv_timeout(Duration::from_secs(5)).expect("worker 1 finished");
+        let permit_deadline = Instant::now() + Duration::from_secs(5);
+        while SCAN_ACTIVE.load(Ordering::Acquire) {
+            assert!(Instant::now() < permit_deadline, "retired worker did not release scan permit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Visit 2 starts cleanly on a fresh Job and sees only Visit 2's snapshot.
+        let env2 = SyntheticCatalogEnv::new(Some(root.to_path_buf()), None, None);
+        let req2 = Request::new(43, None, None, install_seed.clone(), None).with_env(env2.clone());
+        let mut job2 = Job::new(visit2, 3, None, false, req2);
+        let snap2 = run_job_to_settlement(&rt, &ctx, &mut job2, 4).expect("visit 2 completed");
+        assert_eq!(env2.discover_count(), 1);
+        let snap2 = job2
+            .admit_snapshot(snap2, 4, &None, &None, &None, &None, &install_seed)
+            .expect("visit 2 admitted");
+        assert_eq!(snap2.saved.choice, None);
+        assert_eq!(snap2.saved.issue, None);
+        assert!(ctx.data(|d| d.get_temp::<Picker>(key)).is_none());
     }
 }

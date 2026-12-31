@@ -245,6 +245,7 @@ fn registration_issue(
     }
 }
 
+#[cfg(test)]
 fn inspect_registration(
     root: &Path, registry: &[DiscoveredTool], tool: &CompatTool, requested: &str, missing: Issue,
 ) -> (Option<PathBuf>, ToolWitness, Option<Issue>) {
@@ -252,6 +253,662 @@ fn inspect_registration(
     let (runtime, mut witness, issue) = inspect_tool(root, tool, missing);
     witness.arm64 = admission.is_none();
     (runtime, witness, admission.or(issue))
+}
+
+const PAYLOAD_CANDIDATES: [&str; 5] = [
+    "files/bin-arm64/wine",
+    "files/bin/wine",
+    "files/bin/wine64",
+    "dist/bin/wine",
+    "dist/bin/wine64",
+];
+
+fn root_io_issue(err: std::io::Error) -> Issue {
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        Issue::Access
+    } else {
+        Issue::Storage
+    }
+}
+
+fn dedup_paths(dirs: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut unique = Vec::new();
+    let mut seen = Vec::new();
+    for dir in dirs {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let key = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if !seen.iter().any(|existing| existing == &key) {
+            seen.push(key);
+            unique.push(dir);
+        }
+    }
+    unique
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ObservedRoot {
+    canonical: PathBuf,
+    root_stamp: FileStamp,
+    steamapps_stamp: FileStamp,
+}
+
+impl ObservedRoot {
+    fn capture(root: Option<PathBuf>) -> Result<Self, Issue> {
+        let root = root.ok_or(Issue::Storage)?;
+        let canonical = std::fs::canonicalize(&root).map_err(root_io_issue)?;
+        let root_meta = std::fs::metadata(&canonical).map_err(root_io_issue)?;
+        if !root_meta.is_dir() {
+            return Err(Issue::Storage);
+        }
+        let steamapps = canonical.join("steamapps");
+        let steamapps_meta = std::fs::metadata(&steamapps).map_err(root_io_issue)?;
+        if !steamapps_meta.is_dir() {
+            return Err(Issue::Storage);
+        }
+        Ok(Self {
+            canonical,
+            root_stamp: FileStamp::of(&root_meta),
+            steamapps_stamp: FileStamp::of(&steamapps_meta),
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileSeal {
+    stamp: FileStamp,
+    digest: Option<[u8; 32]>,
+}
+
+fn read_file_seal(path: &Path, max_bytes: usize) -> Option<FileSeal> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let Ok(mut file) = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    else {
+        return Some(FileSeal { stamp: FileStamp::of(&meta), digest: None });
+    };
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.is_file() {
+        return None;
+    }
+    let stamp = FileStamp::of(&open_meta);
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 4096];
+    let mut remaining = max_bytes;
+    while remaining > 0 {
+        let want = remaining.min(buf.len());
+        match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                remaining -= n;
+            }
+            Err(_) => return Some(FileSeal { stamp, digest: None }),
+        }
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    Some(FileSeal { stamp, digest: Some(digest) })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirChildSeal {
+    name: std::ffi::OsString,
+    stamp: Option<FileStamp>,
+    vdf: Option<FileSeal>,
+    manifest: Option<FileSeal>,
+    version: Option<FileSeal>,
+    proton: Option<FileSeal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DirSeal {
+    path: PathBuf,
+    stamp: Option<FileStamp>,
+    entries: Vec<std::ffi::OsString>,
+    children: Vec<DirChildSeal>,
+}
+
+impl DirSeal {
+    fn capture(path: PathBuf, inspect_tool_children: bool) -> Self {
+        let stamp = FileStamp::read(&path);
+        let mut entries = std::fs::read_dir(&path)
+            .ok()
+            .map(|rd| rd.flatten().map(|e| e.file_name()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        entries.sort();
+        let children = if inspect_tool_children {
+            entries
+                .iter()
+                .map(|name| {
+                    let child = path.join(name);
+                    DirChildSeal {
+                        name: name.clone(),
+                        stamp: FileStamp::read(&child),
+                        vdf: read_file_seal(&child.join("compatibilitytool.vdf"), 64 * 1024),
+                        manifest: read_file_seal(&child.join("toolmanifest.vdf"), 64 * 1024),
+                        version: read_file_seal(&child.join("version"), 4 * 1024),
+                        proton: read_file_seal(&child.join("proton"), 64),
+                    }
+                })
+                .collect()
+        } else {
+            entries
+                .iter()
+                .filter(|name| {
+                    let s = name.to_string_lossy();
+                    s.starts_with("appmanifest_") && s.ends_with(".acf")
+                })
+                .map(|name| {
+                    let child = path.join(name);
+                    DirChildSeal {
+                        name: name.clone(),
+                        stamp: FileStamp::read(&child),
+                        vdf: None,
+                        manifest: None,
+                        version: None,
+                        proton: None,
+                    }
+                })
+                .collect()
+        };
+        Self { path, stamp, entries, children }
+    }
+}
+
+fn capture_watched_dirs(env: &dyn catalog::CatalogEnv, root: &Path) -> Vec<DirSeal> {
+    let mut dirs = Vec::new();
+    let libs = dedup_paths(
+        std::iter::once(root.to_path_buf())
+            .chain(local::library_folders(root).unwrap_or_default()),
+    );
+    for lib in libs {
+        dirs.push(DirSeal::capture(lib.join("steamapps"), false));
+    }
+    for tool_dir in dedup_paths(env.watched_tool_dirs(root)) {
+        dirs.push(DirSeal::capture(tool_dir, true));
+    }
+    dirs
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntrySeal {
+    dir: PathBuf,
+    directory_stamp: Option<FileStamp>,
+    script: Option<(PathBuf, Option<FileSeal>)>,
+    command_args: Vec<String>,
+    version_seal: Option<FileSeal>,
+    manifest_seal: Option<FileSeal>,
+    vdf_seals: Vec<(PathBuf, Option<FileSeal>)>,
+    appmanifest_seal: Option<(PathBuf, Option<FileSeal>)>,
+    payload_seals: [Option<FileSeal>; 5],
+    runtime_app: Option<AppId>,
+    runtime_entry: Option<(PathBuf, Option<FileSeal>)>,
+}
+
+impl EntrySeal {
+    fn capture(root: &Path, tool: &CompatTool) -> Self {
+        let directory_stamp = FileStamp::read(&tool.dir);
+        let (script, command_args) = match tool.commandline() {
+            Some((path, args)) => {
+                let seal = read_file_seal(&path, 64);
+                (Some((path, seal)), args)
+            }
+            None => (None, Vec::new()),
+        };
+        let version_seal = read_file_seal(&tool.dir.join("version"), 4 * 1024);
+        let manifest_seal = read_file_seal(&tool.dir.join("toolmanifest.vdf"), 64 * 1024);
+        let vdf_seals = tool
+            .dir
+            .ancestors()
+            .take(3)
+            .map(|anc| {
+                let p = anc.join("compatibilitytool.vdf");
+                let seal = read_file_seal(&p, 64 * 1024);
+                (p, seal)
+            })
+            .collect();
+        let appmanifest_seal = tool.app_id.and_then(|app_id| {
+            let steamapps = tool.dir.parent()?.parent()?;
+            let path = steamapps.join(format!("appmanifest_{app_id}.acf"));
+            let seal = read_file_seal(&path, 64 * 1024);
+            Some((path, seal))
+        });
+        let payload_seals = PAYLOAD_CANDIDATES.map(|rel| read_file_seal(&tool.dir.join(rel), 64));
+        let runtime_app = tool.runtime_app.filter(|&app| app != 0);
+        let runtime_entry = runtime_app.and_then(|app| compat::app_dir(root, app)).map(|p| {
+            let entry = p.join("_v2-entry-point");
+            let seal = read_file_seal(&entry, 64);
+            (entry, seal)
+        });
+        Self {
+            dir: tool.dir.clone(),
+            directory_stamp,
+            script,
+            command_args,
+            version_seal,
+            manifest_seal,
+            vdf_seals,
+            appmanifest_seal,
+            payload_seals,
+            runtime_app,
+            runtime_entry,
+        }
+    }
+
+    fn still_current(&self, root: &Path) -> bool {
+        if FileStamp::read(&self.dir) != self.directory_stamp {
+            return false;
+        }
+        if !self.script.as_ref().is_none_or(|(p, s)| &read_file_seal(p, 64) == s) {
+            return false;
+        }
+        if read_file_seal(&self.dir.join("version"), 4 * 1024) != self.version_seal
+            || read_file_seal(&self.dir.join("toolmanifest.vdf"), 64 * 1024) != self.manifest_seal
+        {
+            return false;
+        }
+        if !self.vdf_seals.iter().all(|(p, s)| &read_file_seal(p, 64 * 1024) == s) {
+            return false;
+        }
+        if !self.appmanifest_seal.as_ref().is_none_or(|(p, s)| &read_file_seal(p, 64 * 1024) == s) {
+            return false;
+        }
+        if !PAYLOAD_CANDIDATES
+            .iter()
+            .zip(&self.payload_seals)
+            .all(|(rel, s)| &read_file_seal(&self.dir.join(rel), 64) == s)
+        {
+            return false;
+        }
+        let current_runtime = self
+            .runtime_app
+            .and_then(|app| compat::app_dir(root, app))
+            .map(|p| {
+                let entry = p.join("_v2-entry-point");
+                let seal = read_file_seal(&entry, 64);
+                (entry, seal)
+            });
+        current_runtime == self.runtime_entry
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogRevision {
+    root: ObservedRoot,
+    library_folders_seal: Option<FileSeal>,
+    config_vdf_seal: Option<FileSeal>,
+    watched_dirs: Vec<DirSeal>,
+    entries: Vec<EntrySeal>,
+}
+
+impl CatalogRevision {
+    fn publish_still_current(&self, env: &dyn catalog::CatalogEnv) -> bool {
+        let Ok(root) = ObservedRoot::capture(env.steam_root()) else {
+            return false;
+        };
+        if root != self.root {
+            return false;
+        }
+        let library_folders_seal =
+            read_file_seal(&root.canonical.join("steamapps").join("libraryfolders.vdf"), 64 * 1024);
+        let config_vdf_seal =
+            read_file_seal(&root.canonical.join("config").join("config.vdf"), 256 * 1024);
+        if library_folders_seal != self.library_folders_seal
+            || config_vdf_seal != self.config_vdf_seal
+            || capture_watched_dirs(env, &root.canonical) != self.watched_dirs
+        {
+            return false;
+        }
+        self.entries.iter().all(|seal| seal.still_current(&root.canonical))
+    }
+}
+
+fn arm64_alias_app_id(name: &str) -> Option<AppId> {
+    match name.to_ascii_lowercase().as_str() {
+        "proton11_arm64" | "proton_11_arm64" | "proton-11-arm64" | "proton_11-arm64" => Some(4_628_740),
+        "proton_experimental_arm64"
+        | "proton_experimental-arm64"
+        | "proton-experimental-arm64"
+        | "protonexperimental_arm64" => Some(4_427_310),
+        _ => None,
+    }
+}
+
+fn is_auto_proton_candidate(tool: &CompatTool, canon_dir: &Path) -> bool {
+    if tool.is_android_runtime() {
+        return false;
+    }
+    if tool.app_id.is_some() {
+        return true;
+    }
+    let oslist = tool.from_oslist();
+    if !oslist.is_empty() && !oslist.iter().any(|os| os == "windows") {
+        return false;
+    }
+    std::fs::canonicalize(tool.dir.join("proton"))
+        .is_ok_and(|p| p.starts_with(canon_dir) && p.is_file())
+}
+
+struct ObservedEntry {
+    tool: CompatTool,
+    canon_dir: PathBuf,
+    canon_script: PathBuf,
+    runtime: Option<PathBuf>,
+    witness: ToolWitness,
+    tool_issue: Option<Issue>,
+    raw_arm64: bool,
+    auto_proton_candidate: bool,
+    seal: EntrySeal,
+}
+
+impl ObservedEntry {
+    fn inspect(root: &Path, tool: CompatTool) -> Result<Self, Issue> {
+        let (runtime, witness, tool_issue) = inspect_tool(root, &tool, Issue::Missing);
+        if tool_issue != Some(Issue::Access)
+            && (witness.directory_stamp.is_none() || witness.script.is_none())
+        {
+            return Err(Issue::Storage);
+        }
+        let canon_dir = std::fs::canonicalize(&tool.dir).map_err(root_io_issue)?;
+        let canon_script = match &witness.script {
+            Some((path, _)) => std::fs::canonicalize(path).map_err(root_io_issue)?,
+            None => PathBuf::new(),
+        };
+        let raw_arm64 = witness.arm64;
+        let auto_proton_candidate = is_auto_proton_candidate(&tool, &canon_dir);
+        let seal = EntrySeal::capture(root, &tool);
+        Ok(Self {
+            tool,
+            canon_dir,
+            canon_script,
+            runtime,
+            witness,
+            tool_issue,
+            raw_arm64,
+            auto_proton_candidate,
+            seal,
+        })
+    }
+
+    fn project(
+        &self,
+        registry: &[DiscoveredTool],
+        requested: &str,
+        missing: Issue,
+    ) -> (Option<PathBuf>, ToolWitness, Option<Issue>) {
+        let admission = registration_issue(registry, &self.tool, requested, missing);
+        let mut witness = self.witness.clone();
+        witness.arm64 = admission.is_none();
+        (self.runtime.clone(), witness, admission.or(self.tool_issue))
+    }
+}
+
+fn build_inventory_indices(entries: &[ObservedEntry]) -> Vec<usize> {
+    let mut indices: Vec<usize> = Vec::new();
+    let mut seen_builtin_dirs: Vec<&Path> = Vec::new();
+    let mut seen_custom_specs: Vec<(&Path, &Path, &[String])> = Vec::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let dup_name = indices
+            .iter()
+            .any(|&i| entries[i].tool.name.eq_ignore_ascii_case(&entry.tool.name));
+        if let Some(app_id) = entry.tool.app_id {
+            let dup_id = indices.iter().any(|&i| entries[i].tool.app_id == Some(app_id));
+            let dup_dir = seen_builtin_dirs.iter().any(|&d| d == entry.canon_dir.as_path());
+            if dup_id || dup_name || dup_dir {
+                continue;
+            }
+            seen_builtin_dirs.push(entry.canon_dir.as_path());
+            seen_custom_specs.push((entry.canon_dir.as_path(), entry.canon_script.as_path(), &[]));
+            indices.push(idx);
+        } else {
+            let spec = (
+                entry.canon_dir.as_path(),
+                entry.canon_script.as_path(),
+                entry.witness.command_args.as_slice(),
+            );
+            let dup_spec = !entry.canon_script.as_os_str().is_empty()
+                && seen_custom_specs.iter().any(|existing| existing == &spec);
+            if dup_name || dup_spec {
+                continue;
+            }
+            if !entry.canon_script.as_os_str().is_empty() {
+                seen_custom_specs.push(spec);
+            }
+            indices.push(idx);
+        }
+    }
+    indices
+}
+
+// One read-only catalog observation proves root, watched directories, config,
+// candidates, registry evidence and tool witnesses belong to one revision.
+// Saved, default, catalog list and unavailable review are all pure projections.
+struct CatalogObservation {
+    mapped: Option<String>,
+    registry: Vec<DiscoveredTool>,
+    entries: Vec<ObservedEntry>,
+    inventory_indices: Vec<usize>,
+    revision: CatalogRevision,
+}
+
+impl CatalogObservation {
+    fn capture(env: &dyn catalog::CatalogEnv, id: AppId) -> Result<Self, Issue> {
+        let root_before = ObservedRoot::capture(env.steam_root())?;
+        let library_folders_before = read_file_seal(
+            &root_before.canonical.join("steamapps").join("libraryfolders.vdf"),
+            64 * 1024,
+        );
+        let config_vdf_before =
+            read_file_seal(&root_before.canonical.join("config").join("config.vdf"), 256 * 1024);
+        let mapped_before = compat::mapped_tool(&root_before.canonical, id).map(|(name, _)| name);
+        let watched_before = capture_watched_dirs(env, &root_before.canonical);
+
+        let candidates = env.discover_candidates(&root_before.canonical);
+        #[cfg(test)]
+        env.after_discover(&root_before.canonical);
+
+        let mut entries = Vec::with_capacity(candidates.len());
+        for tool in &candidates {
+            entries.push(ObservedEntry::inspect(&root_before.canonical, tool.clone())?);
+        }
+        #[cfg(test)]
+        env.after_inspect(&root_before.canonical);
+
+        let registry = client::runtime_config::wine_cellar_catalog_from_candidates(candidates).tools;
+        #[cfg(test)]
+        env.after_registry(&root_before.canonical);
+
+        let root_after = ObservedRoot::capture(env.steam_root())?;
+        if root_after != root_before {
+            return Err(Issue::Storage);
+        }
+        let library_folders_after = read_file_seal(
+            &root_after.canonical.join("steamapps").join("libraryfolders.vdf"),
+            64 * 1024,
+        );
+        let config_vdf_after =
+            read_file_seal(&root_after.canonical.join("config").join("config.vdf"), 256 * 1024);
+        let mapped_after = compat::mapped_tool(&root_after.canonical, id).map(|(name, _)| name);
+        let watched_after = capture_watched_dirs(env, &root_after.canonical);
+        if library_folders_after != library_folders_before
+            || config_vdf_after != config_vdf_before
+            || mapped_after != mapped_before
+            || watched_after != watched_before
+        {
+            return Err(Issue::Storage);
+        }
+        let mut entry_seals = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let after = EntrySeal::capture(&root_after.canonical, &entry.tool);
+            if after != entry.seal {
+                return Err(Issue::Storage);
+            }
+            entry_seals.push(after);
+        }
+        let inventory_indices = build_inventory_indices(&entries);
+        let revision = CatalogRevision {
+            root: root_before,
+            library_folders_seal: library_folders_before,
+            config_vdf_seal: config_vdf_before,
+            watched_dirs: watched_before,
+            entries: entry_seals,
+        };
+        Ok(Self {
+            mapped: mapped_before,
+            registry,
+            entries,
+            inventory_indices,
+            revision,
+        })
+    }
+
+    fn inventory_entries(&self) -> impl Iterator<Item = &ObservedEntry> {
+        self.inventory_indices.iter().map(|&idx| &self.entries[idx])
+    }
+
+    fn find_entry(&self, name: &str) -> Option<&ObservedEntry> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.inventory_entries()
+            .find(|entry| entry.tool.name.eq_ignore_ascii_case(name))
+            .or_else(|| {
+                let id = arm64_alias_app_id(name).or_else(|| name.parse().ok())?;
+                self.inventory_entries().find(|entry| entry.tool.app_id == Some(id))
+            })
+    }
+
+    fn default_entry(&self) -> Option<&ObservedEntry> {
+        if let Some(mapped) = self.mapped.as_deref()
+            && let Some(entry) = self.find_entry(mapped)
+        {
+            return Some(entry);
+        }
+        self.inventory_entries()
+            .filter(|entry| entry.auto_proton_candidate)
+            .max_by_key(|entry| {
+                let native = entry.raw_arm64 == cfg!(target_arch = "aarch64");
+                if matches!(entry.tool.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
+                    return (native, 2u8, 0u32);
+                }
+                let name = entry.tool.name.strip_suffix("-arm64").unwrap_or(&entry.tool.name);
+                let n: u32 = name.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
+                (native, u8::from(n > 0), n)
+            })
+    }
+
+    fn check(&self, source: Source, choice: Option<String>, global: Option<&str>) -> Check {
+        let mut result = Check {
+            choice,
+            tool: None,
+            runtime: None,
+            witness: None,
+            linux: false,
+            issue: None,
+            source: None,
+        };
+        let request = route(result.choice.as_deref(), source.native);
+        result.source = Some(source);
+        match request {
+            Route::Linux => result.linux = true,
+            Route::WrongBuild => result.issue = Some(Issue::Platform),
+            Route::Default | Route::Named(_) => {
+                let (name, missing) = match request {
+                    Route::Named(name) => (Some(name), Issue::Missing),
+                    _ if global.is_some() => (global, Issue::Global),
+                    _ => (None, Issue::Empty),
+                };
+                let entry = match name {
+                    Some(name) => self.find_entry(name),
+                    None => self.default_entry(),
+                };
+                if let Some(entry) = entry {
+                    let requested = name.unwrap_or(&entry.tool.name);
+                    let (runtime, witness, issue) = entry.project(&self.registry, requested, missing);
+                    result.runtime = runtime;
+                    result.witness = Some(witness);
+                    result.issue = issue;
+                    result.tool = Some(entry.tool.clone());
+                } else {
+                    result.issue = Some(missing);
+                }
+            }
+        }
+        result
+    }
+
+    fn catalog_rows(&self, source: &Source) -> Vec<CatalogChoice> {
+        let mut seen = std::collections::HashSet::new();
+        let rows: Vec<_> = self
+            .inventory_entries()
+            .filter(|entry| {
+                !matches!(entry.tool.name.as_str(), "" | client::NATIVE | client::DEFAULT_PROTON)
+                    && safe_tool_label(&entry.tool.name).is_some()
+                    && seen.insert(entry.tool.name.to_ascii_lowercase())
+            })
+            .map(|entry| {
+                let (runtime, witness, issue) =
+                    entry.project(&self.registry, &entry.tool.name, Issue::Missing);
+                let label = catalog_label(&entry.tool, witness.arm64);
+                CatalogChoice {
+                    check: Check {
+                        choice: Some(entry.tool.name.clone()),
+                        tool: Some(entry.tool.clone()),
+                        runtime,
+                        witness: Some(witness),
+                        linux: false,
+                        issue,
+                        source: Some(source.clone()),
+                    },
+                    label,
+                }
+            })
+            .collect();
+        finish_catalog_rows(rows)
+    }
+}
+
+fn check_without_catalog(source: Result<Source, Issue>, choice: Option<String>) -> Check {
+    let mut result = Check {
+        choice,
+        tool: None,
+        runtime: None,
+        witness: None,
+        linux: false,
+        issue: None,
+        source: None,
+    };
+    let source = match source {
+        Ok(source) => source,
+        Err(error) => {
+            result.issue = Some(error);
+            return result;
+        }
+    };
+    match route(result.choice.as_deref(), source.native) {
+        Route::Linux => {
+            result.source = Some(source);
+            result.linux = true;
+        }
+        Route::WrongBuild => {
+            result.source = Some(source);
+            result.issue = Some(Issue::Platform);
+        }
+        Route::Default | Route::Named(_) => {
+            result.issue = Some(Issue::Storage);
+        }
+    }
+    result
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -267,51 +924,38 @@ struct Check {
 
 impl Check {
     fn read(id: AppId, source: Result<Source, Issue>, choice: Option<String>) -> Self {
-        Self::read_with_global(id, source, choice, client::proton_override)
+        Self::read_with_env(id, source, choice, &catalog::LIVE_CATALOG_ENV, client::proton_override)
     }
 
-    fn read_with_global(id: AppId, source: Result<Source, Issue>, choice: Option<String>,
-        global_choice: impl FnOnce() -> Option<String>) -> Self {
-        let mut result = Self { choice, tool: None, runtime: None, witness:None, linux: false, issue: None, source: None };
+    fn read_with_env(
+        id: AppId,
+        source: Result<Source, Issue>,
+        choice: Option<String>,
+        env: &dyn catalog::CatalogEnv,
+        global_choice: impl FnOnce() -> Option<String>,
+    ) -> Self {
         let source = match source {
             Ok(source) => source,
-            Err(error) => {
-                result.issue = Some(error);
-                return result;
-            }
+            Err(error) => return check_without_catalog(Err(error), choice),
         };
-        let request = route(result.choice.as_deref(), source.native);
-        result.source = Some(source);
-        match request {
-            Route::Linux => result.linux = true,
-            Route::WrongBuild => result.issue = Some(Issue::Platform),
+        match route(choice.as_deref(), source.native) {
+            Route::Linux | Route::WrongBuild => check_without_catalog(Ok(source), choice),
             Route::Default | Route::Named(_) => {
-                let root = local::find_steam_root();
                 let global = global_choice();
-                let (name, missing) = match request {
-                    Route::Named(name) => (Some(name), Issue::Missing),
-                    _ if global.is_some() => (global.as_deref(), Issue::Global),
-                    _ => (None, Issue::Empty),
-                };
-                let tool = root.as_ref().and_then(|root| match name {
-                    Some(name) => compat::named_tool(root, name),
-                    None => compat::tool_for(root, id),
-                });
-                if let (Some(tool),Some(root)) = (tool,root.as_deref()) {
-                    let registry = client::runtime_config::discovered_tools();
-                    let requested = name.unwrap_or(&tool.name);
-                    let (runtime, witness, issue) =
-                        inspect_registration(root, &registry, &tool, requested, missing);
-                    result.runtime=runtime;
-                    result.witness=Some(witness);
-                    result.issue=issue;
-                    result.tool=Some(tool);
-                } else {
-                    result.issue = Some(missing);
+                match CatalogObservation::capture(env, id) {
+                    Ok(obs) => obs.check(source, choice, global.as_deref()),
+                    Err(issue) => Check {
+                        choice,
+                        tool: None,
+                        runtime: None,
+                        witness: None,
+                        linux: false,
+                        issue: Some(issue),
+                        source: None,
+                    },
                 }
             }
         }
-        result
     }
 
     fn matches(&self, key: Option<&str>) -> bool {
@@ -413,6 +1057,7 @@ fn catalog_label(tool:&CompatTool,arm64:bool)->String {
     label
 }
 
+#[cfg(test)]
 fn catalog_rows(
     root: &Path, source: &Source, tools: Vec<CompatTool>, registry: &[DiscoveredTool],
 ) -> Vec<CatalogChoice> {
@@ -470,6 +1115,157 @@ struct Picker {
     aux_return: Option<AuxReturn>,
     dependency_visit: Id,
     draft_dependency: Option<Id>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShownCheck {
+    Default,
+    Catalog(usize),
+}
+
+struct PickerRowView {
+    choice: Option<String>,
+    label: String,
+    item: Id,
+    selected: bool,
+    shown: Option<ShownCheck>,
+    work: RuntimeWork,
+    unavailable: bool,
+    status: String,
+}
+
+struct PickerListView {
+    warning: Option<String>,
+    reset_id: Option<Id>,
+    summary: String,
+    dependency_notice: Option<&'static str>,
+    rows: Vec<PickerRowView>,
+    preferred: Option<Id>,
+    refresh_id: Id,
+}
+
+impl Picker {
+    fn from_snapshot(
+        visit: Id,
+        frame: u64,
+        job: &catalog::Job,
+        snapshot: catalog::Snapshot,
+        state: &client::State,
+        installed: &[model::InstalledGame],
+        copies: &[model::InstalledGame],
+    ) -> Self {
+        // An unavailable review recheck is read-only. Keep a byte-equivalent
+        // draft (with a fresh input fence) or retire it to the updated list;
+        // never rebind/auto-apply a replacement registration.
+        let draft = catalog::unchanged_review(job.request.review.as_ref(), snapshot.review);
+        let changed = job.changed || (job.request.review.is_some() && draft.is_none());
+        let mut picker = Self {
+            visit,
+            first_frame: frame,
+            seen_frame: frame,
+            review_opened: frame,
+            opener: job.opener,
+            review_scroll: 0.0,
+            saved: snapshot.saved,
+            catalog: snapshot.catalog,
+            default_check: snapshot.default_check,
+            draft,
+            changed,
+            save_failed: false,
+            device_error: false,
+            aux_return: None,
+            dependency_visit: Id::new("runtime-dependencies-unset"),
+            draft_dependency: None,
+        };
+        picker.dependency_visit = picker_dependencies(&picker, state, installed, copies);
+        if let Some(draft) = &picker.draft {
+            let (work, stamp) = runtime_work(draft, state, installed, copies);
+            if work.active() {
+                picker.draft = None;
+                picker.changed = true;
+            } else {
+                picker.draft_dependency = Some(stamp);
+            }
+        }
+        picker
+    }
+}
+
+impl PickerListView {
+    fn build(
+        picker: &Picker,
+        native: Option<(bool, bool)>,
+        default: Option<&str>,
+        builds: &[(String, String)],
+        visit: Id,
+        state: &client::State,
+        installed: &[model::InstalledGame],
+        copies: &[model::InstalledGame],
+    ) -> Self {
+        let refresh_id = visit.with("refresh");
+        let (saved_work, _) = runtime_work(&picker.saved, state, installed, copies);
+        let warning = missing_compat_tool_warning(&picker.saved).filter(|_| !saved_work.active());
+        let reset_id = warning.as_ref().map(|_| visit.with("reset-to-automatic"));
+        let mut preferred = reset_id;
+        let summary = format!(
+            "{} · {}",
+            runtime_row_status(None, saved_work, true),
+            description(&picker.saved),
+        );
+        let dependency_notice = dependency_notice(picker.saved.issue, state.link);
+        let choices = if picker.saved.source.is_some() {
+            compatibility_choices(native, default, builds)
+        } else {
+            preferred = Some(refresh_id);
+            Vec::new()
+        };
+        let mut rows = Vec::with_capacity(choices.len());
+        for (choice, label) in choices {
+            let selected = picker.saved.matches(choice);
+            let shown_kind = if choice == Some(client::DEFAULT_PROTON) {
+                picker.default_check.as_ref().map(|_| ShownCheck::Default)
+            } else {
+                picker
+                    .catalog
+                    .iter()
+                    .position(|r| r.check.choice.as_deref() == choice)
+                    .map(ShownCheck::Catalog)
+            };
+            let shown = shown_kind.and_then(|kind| match kind {
+                ShownCheck::Default => picker.default_check.as_ref(),
+                ShownCheck::Catalog(idx) => picker.catalog.get(idx).map(|r| &r.check),
+            });
+            let item = catalog_focus_id(visit, choice, shown.and_then(|r| r.witness.as_ref()));
+            if picker.saved.prefer_choice(choice) {
+                preferred = Some(item);
+            }
+            let status_check = shown.or_else(|| selected.then_some(&picker.saved));
+            let work = status_check.map_or(RuntimeWork::Idle, |check| {
+                runtime_work(check, state, installed, copies).0
+            });
+            let unavailable = status_check.is_some_and(|r| r.issue.is_some());
+            let status = runtime_row_status(status_check, work, selected);
+            rows.push(PickerRowView {
+                choice: choice.map(String::from),
+                label,
+                item,
+                selected,
+                shown: shown_kind,
+                work,
+                unavailable,
+                status,
+            });
+        }
+        Self {
+            warning,
+            reset_id,
+            summary,
+            dependency_notice,
+            rows,
+            preferred,
+            refresh_id,
+        }
+    }
 }
 
 fn source_still_current(painted: Option<&Source>, fresh: Option<&Source>) -> bool {
@@ -1239,10 +2035,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                 if opener.is_none() { take_review_origin(ui, origin_key); }
                 // Snapshot the existing live copy witness once, never issue a
                 // registry/compat-tools/script scan from a UI paint.
-                let request = catalog::Request {
-                    id, current: current.clone(), global: global.clone(),
-                    seed: source_seed(bp, f, id, dir), review: None,
-                };
+                let request = catalog::Request::new(
+                    id, current.clone(), global.clone(),
+                    source_seed(bp, f, id, dir), None,
+                );
                 catalog::Job::new(visit, frame, opener, changed, request)
             }
             None => {
@@ -1255,19 +2051,13 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
         job.seen_frame = frame;
         let snapshot = job.poll(&f.app._rt, ui.ctx(), frame, may_start);
         let snapshot = snapshot.and_then(|snapshot| {
-            // The receipt is only admitted on an active matching visit and
-            // the exact live owner's mount/build metadata and preference.
-            // Never substitute a current path for a replaced copy.
+            // The receipt is only admitted on an active matching visit, the
+            // exact live owner's mount/build metadata and preference, and an
+            // unchanged single-revision catalog root/directory observation.
             let fresh = source_seed(bp, f, id, dir);
             let live_pin = client::app_proton(id);
             let live_global = client::proton_override();
-            if live_pin == current && live_global == global
-                && job.request.matches(&live_pin, &live_global, &fresh) {
-                Some(snapshot)
-            } else {
-                job.fail(Issue::Storage, frame);
-                None
-            }
+            job.admit_snapshot(snapshot, frame, &current, &global, &live_pin, &live_global, &fresh)
         });
         let Some(snapshot) = snapshot else {
             if let Some((issue, failed_frame)) = job.failure() {
@@ -1305,31 +2095,16 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
             return false;
         };
         ui.ctx().data_mut(|d| d.remove::<catalog::Job>(catalog_key));
-        bp.compat_cache = Some((id, snapshot.native, snapshot.default, snapshot.builds));
-        // An unavailable review recheck is read-only. Keep a byte-equivalent
-        // draft (with a fresh input fence) or retire it to the updated list;
-        // never rebind/auto-apply a replacement registration.
-        let draft = catalog::unchanged_review(job.request.review.as_ref(), snapshot.review);
-        let changed = job.changed || (job.request.review.is_some() && draft.is_none());
-        let mut picker = Picker {
-            visit, first_frame: frame, seen_frame: frame, review_opened: frame,
-            opener: job.opener, review_scroll: 0.0, saved: snapshot.saved,
-            catalog: snapshot.catalog, default_check: snapshot.default_check, draft,
-            changed, save_failed: false, device_error: false, aux_return: None,
-            dependency_visit: Id::new("runtime-dependencies-unset"), draft_dependency: None,
-        };
-        picker.dependency_visit = picker_dependencies(&picker, &f.app.state,
-            &f.app.local.games, &f.app.local.installations);
-        if let Some(draft) = &picker.draft {
-            let (work, stamp) = runtime_work(draft, &f.app.state, &f.app.local.games, &f.app.local.installations);
-            if work.active() {
-                picker.draft = None;
-                picker.changed = true;
-            } else {
-                picker.draft_dependency = Some(stamp);
-            }
-        }
-        picker
+        bp.compat_cache = Some((id, snapshot.native, snapshot.default.clone(), snapshot.builds.clone()));
+        Picker::from_snapshot(
+            visit,
+            frame,
+            &job,
+            snapshot,
+            &f.app.state,
+            &f.app.local.games,
+            &f.app.local.installations,
+        )
     };
 
     let mut refresh = false;
@@ -1491,10 +2266,10 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
             // Refresh is not Apply. Read the exact old draft through the
             // same bounded worker; the receipt may only reopen an unchanged
             // unavailable review, never authorize a newly usable tool.
-            let request = catalog::Request {
-                id, current: current.clone(), global: global.clone(),
-                seed: source_seed(bp, f, id, dir), review: Some(draft.clone()),
-            };
+            let request = catalog::Request::new(
+                id, current.clone(), global.clone(),
+                source_seed(bp, f, id, dir), Some(draft.clone()),
+            );
             let job = catalog::Job::new(visit, frame, picker.opener, picker.changed, request);
             ui.ctx().data_mut(|d| d.insert_temp(catalog_key, job));
             refresh = true;
@@ -1544,11 +2319,21 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
         if picker.save_failed {
             note(ui, f, y, t!("Launch options could not be saved; try again."));
         }
-        let (saved_work, _) = runtime_work(&picker.saved, &f.app.state, &f.app.local.games, &f.app.local.installations);
-        if let Some(warning) = missing_compat_tool_warning(&picker.saved).filter(|_| !saved_work.active()) {
-            paint_missing_tool_banner(ui, f, y, &warning);
-            let reset_id = visit.with("reset-to-automatic");
-            bp.preferred = Some(reset_id);
+        let view = PickerListView::build(
+            &picker,
+            native,
+            default.as_deref(),
+            &builds,
+            visit,
+            &f.app.state,
+            &f.app.local.games,
+            &f.app.local.installations,
+        );
+        if let Some(preferred) = view.preferred {
+            bp.preferred = Some(preferred);
+        }
+        if let (Some(warning), Some(reset_id)) = (&view.warning, view.reset_id) {
+            paint_missing_tool_banner(ui, f, y, warning);
             if row(bp, ui, f, y, reset_id, icons::RESTORE, t!("Reset to Automatic"), "", input_ready) {
                 // The named tool may have reappeared, the pin changed, or the SD
                 // library disappeared since this panel opened. Never clear a stale view.
@@ -1567,9 +2352,8 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                 }
             }
         }
-        let selected = format!("{} · {}", runtime_row_status(None, saved_work, true), description(&picker.saved));
-        note(ui, f, y, &selected);
-        if let Some(text) = dependency_notice(picker.saved.issue, f.app.state.link) {
+        note(ui, f, y, &view.summary);
+        if let Some(text) = view.dependency_notice {
             note(ui, f, y, text);
         }
         if !has_app {
@@ -1584,48 +2368,57 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
             ),
         );
         section_heading(ui, f, y, t!("Launch preference"), false);
-        let choices = if picker.saved.source.is_some() {
-            compatibility_choices(native, default.as_deref(), &builds)
-        } else {
-            bp.preferred = Some(visit.with("refresh"));
-            Vec::new()
-        };
         let mut installed_group = false;
-        for (choice, label) in choices {
-            if !installed_group && choice.is_some_and(|tool| !matches!(tool, client::NATIVE | client::DEFAULT_PROTON)) {
+        for entry in view.rows {
+            if !installed_group
+                && entry
+                    .choice
+                    .as_deref()
+                    .is_some_and(|tool| !matches!(tool, client::NATIVE | client::DEFAULT_PROTON))
+            {
                 section_heading(ui, f, y, t!("Installed Proton versions"), false);
                 installed_group = true;
             }
-            let selected = picker.saved.matches(choice);
-            let shown=if choice==Some(client::DEFAULT_PROTON){picker.default_check.as_ref()}
-                else {picker.catalog.iter().find(|r|r.check.choice.as_deref()==choice).map(|r|&r.check)};
-            let item=catalog_focus_id(visit,choice,shown.and_then(|r|r.witness.as_ref()));
-            if picker.saved.prefer_choice(choice) {
-                bp.preferred = Some(item);
-            }
-            let status_check = shown.or_else(|| selected.then_some(&picker.saved));
-            let work = status_check.map_or(RuntimeWork::Idle, |check|
-                runtime_work(check, &f.app.state, &f.app.local.games, &f.app.local.installations).0);
-            let unavailable=status_check.is_some_and(|r|r.issue.is_some());
-            let icon = if work.active() || unavailable {icons::WARNING}
-                else if selected {icons::CHECK} else {icons::GEAR};
-            let status=runtime_row_status(status_check, work, selected);
-            if row_with_selection(bp, ui, f, y, item, icon, &label, &status, selected, input_ready && !work.active())
-                && !selected {
-                let fresh = Check::read(id, source(bp, f, id, dir), choice.map(String::from));
-                picker.opener = Some(item);
+            let icon = if entry.work.active() || entry.unavailable {
+                icons::WARNING
+            } else if entry.selected {
+                icons::CHECK
+            } else {
+                icons::GEAR
+            };
+            if row_with_selection(
+                bp,
+                ui,
+                f,
+                y,
+                entry.item,
+                icon,
+                &entry.label,
+                &entry.status,
+                entry.selected,
+                input_ready && !entry.work.active(),
+            ) && !entry.selected
+            {
+                let fresh = Check::read(id, source(bp, f, id, dir), entry.choice.clone());
+                picker.opener = Some(entry.item);
                 let origin = match bp.focus.focused() {
-                    Some((rect, Place::Page)) if bp.focus.current == Some(item) =>
-                        ReviewOrigin::capture(visit, item, rect, clip),
+                    Some((rect, Place::Page)) if bp.focus.current == Some(entry.item) => {
+                        ReviewOrigin::capture(visit, entry.item, rect, clip)
+                    }
                     _ => None,
                 };
                 ui.ctx().data_mut(|d| {
                     d.remove::<ReviewOrigin>(origin_key);
                     if let Some(origin) = origin { d.insert_temp(origin_key, origin); }
                 });
+                let shown = entry.shown.and_then(|kind| match kind {
+                    ShownCheck::Default => picker.default_check.as_ref(),
+                    ShownCheck::Catalog(idx) => picker.catalog.get(idx).map(|r| &r.check),
+                });
                 let same_source = source_still_current(picker.saved.source.as_ref(), fresh.source.as_ref());
+                let still_shown = selection_still_shown(shown, &fresh, same_source);
                 let (fresh_work, stamp) = runtime_work(&fresh, &f.app.state, &f.app.local.games, &f.app.local.installations);
-                if !fresh_work.active() && selection_still_shown(shown, &fresh, same_source) {
+                if !fresh_work.active() && still_shown {
                     picker.draft_dependency = Some(stamp);
                     picker.changed = false;
                     picker.save_failed = false;
@@ -1641,7 +2434,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, id: AppId, dir: 
                 break;
             }
         }
-        let refresh_id = visit.with("refresh");
+        let refresh_id = view.refresh_id;
         if picker.draft.is_none() && !refresh
             && row(bp, ui, f, y, refresh_id, icons::REFRESH, t!("Refresh"), "", input_ready)
         {
