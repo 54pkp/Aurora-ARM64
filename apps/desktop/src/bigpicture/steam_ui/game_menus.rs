@@ -2337,11 +2337,7 @@ fn gear_rows_for_language(
             hide.checked = Some(model.hidden);
             let mut rows = vec![hide];
             if let Some(private) = model.private {
-                let mut row = gear_row("private", if private {
-                    caption("unprivate", t!("Unmark as private", @lang language))
-                } else {
-                    t!("Mark as private", @lang language)
-                });
+                let mut row = gear_row("private", &gear_local_privacy_label(private, language));
                 row.checked = Some(private);
                 rows.push(row);
             }
@@ -2412,6 +2408,11 @@ fn can_open_remove_collections(model: &GameGearMenuModel) -> bool {
 
 fn can_remove_local_collection(model: &GameGearMenuModel) -> bool {
     model.can_manage_local_collections && model.local_collections.iter().any(|col| col.is_member)
+}
+
+fn gear_local_privacy_label(private: bool, language: i18n::Lang) -> String {
+    let state = if private { t!("On", @lang language) } else { t!("Off", @lang language) };
+    format!("{}: {state}", t!("Local privacy", @lang language))
 }
 
 fn gear_row(key: &'static str, label: &str) -> GearMenuRowSpec {
@@ -18958,7 +18959,8 @@ mod tests {
             egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
             _ => None,
         }).unwrap();
-        let title = lookup(t!("Mark as private"));
+        let local_label = gear_local_privacy_label(false, i18n::language());
+        let title = lookup(local_label.as_str());
         let scope = lookup(t!("Local only"));
         assert!((title.y - scope.y).abs() < 0.01 && scope.x > title.x + 100.0);
         let indicators = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -19506,6 +19508,76 @@ mod tests {
     }
 
     #[test]
+    fn w53_gear_local_privacy_label_and_press_stay_independent_of_account_readback() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let mut model = sample_game_gear_model(false, true);
+                let view = GearMenuView::Manage;
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                let ready = AccountPrivacyStatus::Ready { private: true, dlc: 1, mixed: false };
+                let restricted = AccountPrivacyStatus::Unavailable;
+                for (local, projection) in [
+                    (false, None), // offline/local only
+                    (false, Some((ready, 3, true))),
+                    (true, Some((restricted, 4, false))),
+                ] {
+                    model.private = Some(local);
+                    let label = gear_local_privacy_label(local, lang);
+                    let state_label = if local { t!("On", @lang lang) } else { t!("Off", @lang lang) };
+                    assert_eq!(label, format!("{}: {state_label}", t!("Local privacy", @lang lang)));
+                    let mut state = w29_gear_fixture(&model, view, "private");
+                    state.account_privacy_projection = projection;
+                    if projection.is_some() {
+                        state.account_privacy_scope = Some(AccountPrivacyScope {
+                            owner: model.steam_account, epoch: 1, app: model.app_id,
+                            visit: Id::new(("synthetic-privacy-face", local)),
+                        });
+                        state.account_privacy_origin = Some((23, 45));
+                    }
+                    let mut now = 1.0 + ctx.cumulative_frame_nr() as f64;
+                    let mut frame = |state: &mut GameGearMenuState, press| {
+                        now += 0.1;
+                        if press { let _ = state.handle_press(Press::A, now); }
+                        let mut actual = (None, false);
+                        let mut rows = None;
+                        let mut output = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(now), ..Default::default()
+                        }, |ui| {
+                            rows = Some(cached_gear_rows_with_privacy(ui, &model, view, state.account_privacy_projection));
+                            actual = draw_gear_menu(state, ui, screen, 1.0, now, 0.0, &model);
+                        });
+                        textures.finish(&mut output);
+                        (actual, rows.unwrap())
+                    };
+                    let (opening, rows) = frame(&mut state, false);
+                    assert_eq!(opening, (None, false));
+                    let local_row = rows.rows.iter().find(|row| row.key == "private").unwrap();
+                    assert_eq!(local_row.label, label);
+                    assert_eq!(local_row.checked, Some(local));
+                    let account = rows.rows.iter().find(|row| row.key == "account_privacy");
+                    assert_eq!(account.is_some(), projection.is_some());
+                    if let Some(account) = account {
+                        assert!(account.label.starts_with(t!("Steam game privacy", @lang lang)));
+                        assert!(account.checked.is_none());
+                        assert_eq!(account.unavailable, local);
+                    }
+
+                    assert_eq!(frame(&mut state, true).0, (Some(GameGearAction::TogglePrivate(model.app_id)), true));
+                    assert!(state.account_privacy_read.is_none());
+                    let mut changed = w29_gear_fixture(&model, view, "private");
+                    let _ = frame(&mut changed, false);
+                    changed.observe_login(model.steam_account + 1, 2);
+                    assert_eq!(frame(&mut changed, true).0, (None, true));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w52_account_privacy_gear_ready_route_needs_same_visible_accepted_edge_and_retires() {
         let mut model = sample_game_gear_model(false, false);
         model.host = Some(GearHostModel {
@@ -19720,8 +19792,9 @@ mod tests {
     fn game_manage_draws_and_activates_privacy_controller_and_developer_routes() {
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 680.0));
         let model = sample_game_gear_model(false, true);
+        let local_label = gear_local_privacy_label(false, i18n::language());
         for (key, label, expected) in [
-            ("private", t!("Mark as private"), Some(GameGearAction::TogglePrivate(440))),
+            ("private", local_label.as_str(), Some(GameGearAction::TogglePrivate(440))),
             ("controller", t!("Controller layout"), Some(GameGearAction::OpenControllerLayout(440))),
             ("developer", t!("Developer"), None),
         ] {
