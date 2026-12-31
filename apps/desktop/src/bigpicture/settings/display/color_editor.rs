@@ -2205,6 +2205,34 @@ fn isolated_color_fixture(module: &str, test: &str, run: impl FnOnce(&egui::Cont
 }
 
 #[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w53_color_editor_releases_pending_work_without_waiting_for_another_paint() {
+    isolated_color_fixture(module_path!(), "w53_color_editor_releases_pending_work_without_waiting_for_another_paint",
+        |ctx, app, bp| {
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut actions = Vec::new();
+            for edge in ["navigation", "login", "exit"] {
+                bp.open_settings_at(DISPLAY, 1.0);
+                color_fixture_frame(ctx, &mut textures, app, bp, vec![], |bp, ui, f| {
+                    open(bp, f, ui.ctx());
+                });
+                let old = std::sync::Arc::downgrade(
+                    bp.settings.display_color_editor_lease.as_ref().expect("active color editor"));
+                bp.on_event(&client::Event::Link(client::Link::Online), &app.client, 7, &mut actions);
+                assert!(old.upgrade().is_some(), "an online tick must preserve the current edit");
+                match edge {
+                    "navigation" => bp.arrive(3.0, 0.0),
+                    "login" => bp.on_event(&client::Event::Connecting, &app.client, 7, &mut actions),
+                    _ => bp.leave_unchecked(ctx),
+                }
+                assert!(old.upgrade().is_none(), "{edge} left the previous editor live");
+                assert!(bp.settings.display_color_readout_parent.is_none());
+                assert!(!bp.settings.display_color_readout_focus_pending);
+            }
+        });
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
 fn color_fixture_frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
     app: &mut crate::app::SteamApp, bp: &mut BigPicture, events: Vec<egui::Event>,
     body: impl FnMut(&mut BigPicture, &mut Ui, &mut Frame)) -> Vec<Action> {

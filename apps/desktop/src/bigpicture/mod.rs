@@ -2491,12 +2491,17 @@ impl BigPicture {
 
     pub fn on_event(&mut self, event: &client::Event, client: &client::Client, my_id: SteamId, actions: &mut Vec<Action>) {
         self.bind_chat_account_with_notice(my_id, actions);
-        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+        let session_changed = matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::Connecting | client::Event::ConnectingScoped { .. }
             | client::Event::LoginFailed(_) | client::Event::LoginCancelled
             | client::Event::ConnectionError { .. } | client::Event::ConnectionErrorScoped { .. }
             | client::Event::LaunchEpoch { .. })
-            || matches!(event, client::Event::Link(link) if *link != client::Link::Online) {
+            || matches!(event, client::Event::Link(link) if *link != client::Link::Online);
+        if session_changed || matches!(event, client::Event::GameStarted { .. }) {
+            // The editor may never receive another frame after this handoff.
+            self.settings.retire_color_navigation();
+        }
+        if session_changed {
             self.chat_tab_restore_view = None;
             self.chat_tab_restore_open = None;
             self.chat_tab_restore_input = None;
@@ -3230,6 +3235,7 @@ impl BigPicture {
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
         self.retire_launcher_magnifier(ctx);
+        self.settings.retire_color_navigation();
         self.chat_tab_restore_view = None;
         self.chat_tab_restore_open = None;
         self.chat_tab_restore_input = None;
@@ -4110,6 +4116,7 @@ impl BigPicture {
         }
         let voice_destination = matches!(self.page(), Page::Voice(..));
         input::retire_voice_visit(&mut self.voice_navigation_visit, voice_destination);
+        self.settings.retire_color_navigation();
         self.chat_tab_restore_view = None;
         self.chat_tab_restore_open = None;
         self.settings.retire_chat_filter_visit();
