@@ -2772,6 +2772,13 @@ mod tests {
             (bp, origin)
         }
 
+        // This fixture supplies a completed read, not a live client profile.
+        // Keep the production retirement path and authenticate the exact visit.
+        fn fixture_current(bp: &BigPicture, key: &ReadKey, state: ReadState) -> bool {
+            bp.settings.layout_view.active.as_ref()
+                .is_some_and(|view| view.read_key() == *key && view.read == Some(state))
+        }
+
         use client::pads::ConnectionKind::{Wired, Wireless};
         struct LangGuard(i18n::Lang);
         impl Drop for LangGuard {
@@ -2861,6 +2868,7 @@ mod tests {
 
             let scope = bp.settings.layout_view.active.as_ref().unwrap().scope;
             let desktop_tab = scope.surface_id(ViewSurface::Desktop);
+            let ready_key = ReadKey { origin: origin.clone(), choice: choice.clone(), generation: scope.generation };
 
             // Adding, re-generating, and removing bystander B preserves Desktop tab, focus, and scroll.
             for roster in [&only_a, &a_and_b1, &a_and_b2, &only_a, &a_and_b2] {
@@ -2870,7 +2878,10 @@ mod tests {
                         Some(DeviceWitness::Current),
                     );
                     bp.focus.begin(ui, None, false);
-                    assert!(draw_active(&mut bp, ui, Some(&origin), &choice, 32.0, 48.0, 1289.0, scale).is_some());
+                    assert!(draw_active_with(
+                        &mut bp, ui, Some(&origin), &choice, 32.0, 48.0, 1289.0, scale,
+                        |bp, _| fixture_current(bp, &ready_key, ReadState::Ready),
+                    ).is_some());
                     assert!(is_open(&bp));
                     assert!(bp.focus.exists(desktop_tab));
                     assert_eq!(bp.focus.current, Some(desktop_tab));
@@ -2900,6 +2911,35 @@ mod tests {
             });
             finish_frame(&ctx, &mut back);
 
+            // Same game, choice, device and payload, but the previous visit's
+            // authenticated read cannot keep a reopened view alive.
+            let mut reopened = ctx.run_ui(frame_input(), |ui| {
+                assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
+                let view = bp.settings.layout_view.active.as_mut().unwrap();
+                view.devices = Some(only_a.clone());
+                view.read = Some(ReadState::Ready);
+                assert_eq!(view.origin, ready_key.origin);
+                assert_eq!(view.choice, ready_key.choice);
+                assert_ne!(view.scope.generation, ready_key.generation);
+            });
+            finish_frame(&ctx, &mut reopened);
+            let mut stale = ctx.run_ui(frame_input(), |ui| {
+                bp.focus.begin(ui, None, false);
+                let mut refreshed = false;
+                let height = draw_active_with(
+                    &mut bp, ui, Some(&origin), &choice, 32.0, 48.0, 1289.0, scale,
+                    |bp, _| {
+                        refreshed = true;
+                        fixture_current(bp, &ready_key, ReadState::Ready)
+                    },
+                );
+                assert!(refreshed);
+                assert_eq!(height, Some(0.0));
+                assert!(!is_open(&bp));
+                assert!(transition_frame(&bp, ui.ctx()));
+            });
+            finish_frame(&ctx, &mut stale);
+
             // Empty-source (ReadState::Missing) with explicit A survives B churn, while A's own loss retires.
             let (mut bp_empty, origin_empty) = roster_host(&ctx);
             let mut open_empty = ctx.run_ui(frame_input(), |ui| {
@@ -2911,13 +2951,21 @@ mod tests {
             finish_frame(&ctx, &mut open_empty);
             let empty_scope = bp_empty.settings.layout_view.active.as_ref().unwrap().scope;
             let gamepad_tab = empty_scope.surface_id(ViewSurface::Gamepad);
+            let missing_key = ReadKey {
+                origin: origin_empty.clone(), choice: choice.clone(), generation: empty_scope.generation,
+            };
+            assert!(!fixture_current(&bp_empty, &missing_key, ReadState::Ready));
             let mut empty_churn = ctx.run_ui(frame_input(), |ui| {
                 assert_eq!(
                     reconcile_device_witness(&mut bp_empty, Some(&origin_empty), &a_and_b1, Some(("sdl-a", 7)), true, true),
                     Some(DeviceWitness::Current),
                 );
                 bp_empty.focus.begin(ui, None, false);
-                assert!(draw_active(&mut bp_empty, ui, Some(&origin_empty), &choice, 32.0, 48.0, 1289.0, scale).is_some());
+                assert!(draw_active_with(
+                    &mut bp_empty, ui, Some(&origin_empty), &choice, 32.0, 48.0, 1289.0, scale,
+                    |bp, _| fixture_current(bp, &missing_key, ReadState::Missing),
+                ).is_some());
+                assert!(is_open(&bp_empty));
                 assert!(bp_empty.focus.exists(gamepad_tab));
                 assert_eq!(bp_empty.focus.current, Some(gamepad_tab));
                 assert_eq!(
