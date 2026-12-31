@@ -931,6 +931,21 @@ fn layout_with_pack(
     rates: HudRates,
     window_interval_ms: Option<f32>,
 ) -> Option<PerfHudLayout> {
+    let scale = (viewport.height() / 1080.0).clamp(0.65, 2.0);
+    layout_with_pack_at_scale(level, snapshot, pack, viewport, corner, locale, rates, window_interval_ms, scale)
+}
+
+fn layout_with_pack_at_scale(
+    level: PerfOverlayLevel,
+    snapshot: &PerfHudSnapshot,
+    pack: PackReadout,
+    viewport: Rect,
+    corner: HudCorner,
+    locale: HudLocale,
+    rates: HudRates,
+    window_interval_ms: Option<f32>,
+    scale: f32,
+) -> Option<PerfHudLayout> {
     if !level.is_visible()
         || !viewport.is_positive()
         || !viewport.min.x.is_finite()
@@ -945,12 +960,6 @@ fn layout_with_pack(
 
     let l = labels_for(locale);
     let battery = rates.live_battery.unwrap_or_else(|| HudBatteryValues::from_snapshot(snapshot, pack));
-    let raw_scale = viewport.height() / 1080.0;
-    let scale = if raw_scale.is_finite() {
-        raw_scale.clamp(0.65, 2.0)
-    } else {
-        1.0
-    };
     let margin = (14.0 * scale).round().min(viewport.width().min(viewport.height()) * 0.25);
     let pad_x = (12.0 * scale).round();
     let pad_y = (8.0 * scale).round();
@@ -1295,12 +1304,7 @@ fn native_passive_hud_paint(ctx: &egui::Context) -> Option<NativePassiveHudPaint
 fn place_hud_away_from(
     layout: &mut PerfHudLayout, viewport: Rect, occupied: [Option<Rect>; 2],
 ) -> bool {
-    let gap = (8.0 * layout.scale).round();
-    let blocked = occupied.map(|rect| rect
-        .filter(|r| r.is_finite() && r.is_positive())
-        .map(|r| r.intersect(viewport))
-        .filter(|r| r.is_positive())
-        .map(|r| r.expand(gap)));
+    let blocked = hud_exclusions(viewport, layout.scale, occupied);
     let clear = |panel: Rect| blocked.iter().flatten()
         .all(|r| !panel.intersect(*r).is_positive());
     let panel = layout.panel_rect;
@@ -1342,6 +1346,132 @@ fn place_hud_away_from(
     layout.content_rect = layout.content_rect.translate(delta);
     layout.sparkline_rect = layout.sparkline_rect.map(|r| r.translate(delta));
     true
+}
+
+fn hud_exclusions(viewport: Rect, scale: f32, occupied: [Option<Rect>; 2]) -> [Option<Rect>; 2] {
+    let gap = (8.0 * scale).round();
+    occupied.map(|rect| rect
+        .filter(|r| r.is_finite() && r.is_positive())
+        .map(|r| r.intersect(viewport))
+        .filter(|r| r.is_positive())
+        .map(|r| r.expand(gap)))
+}
+
+/// Maximal safe rectangles. The four strips deliberately overlap: a good
+/// aperture can span a blocker without fitting a disjoint corner partition.
+/// Two painted bounds produce at most sixteen rectangles before pruning.
+fn hud_free_apertures(safe: Rect, blocked: [Option<Rect>; 2]) -> Vec<Rect> {
+    let mut apertures = vec![safe];
+    for blocker in blocked.into_iter().flatten() {
+        let mut next = Vec::new();
+        for rect in apertures {
+            let overlap = rect.intersect(blocker);
+            let strips = if overlap.is_positive() {
+                [
+                    Rect::from_min_max(rect.min, pos2(overlap.left(), rect.bottom())),
+                    Rect::from_min_max(pos2(overlap.right(), rect.top()), rect.max),
+                    Rect::from_min_max(rect.min, pos2(rect.right(), overlap.top())),
+                    Rect::from_min_max(pos2(rect.left(), overlap.bottom()), rect.max),
+                ]
+            } else {
+                [rect, Rect::NOTHING, Rect::NOTHING, Rect::NOTHING]
+            };
+            for strip in strips.into_iter().filter(|r| r.is_positive()) {
+                if !next.iter().any(|r: &Rect| r.contains_rect(strip)) {
+                    next.retain(|r: &Rect| !strip.contains_rect(*r));
+                    next.push(strip);
+                }
+            }
+        }
+        apertures = next;
+    }
+    apertures
+}
+
+fn aperture_readings(ctx: &egui::Context, layout: &PerfHudLayout) -> (usize, usize) {
+    let clip = hud_text_rect(layout);
+    let ppp = ctx.pixels_per_point();
+    let guard = hud_raster_guard(ppp);
+    let height_per_row = clip.height() / layout.rows.len().max(1) as f32;
+    let bar = layout.level == PerfOverlayLevel::HorizontalBar;
+    let row_height = if bar { height_per_row } else { layout.row_height.min(height_per_row) };
+    let room = vec2(clip.width() - 2.0_f32.max(2.0 * guard), row_height - 2.0 * guard);
+    let preferred = layout.font_size.min((0.8 * row_height).floor());
+    if preferred < 5.0 || room.x <= 0.0 || room.y <= 0.0 { return (0, 0); }
+
+    let scale = layout.scale;
+    let px = 1.0 / ppp.max(0.25);
+    ctx.fonts_mut(|fonts| {
+        let mut core = 0;
+        let mut total = 0;
+        for row in &layout.rows {
+            let mut measure_row = |size: f32| {
+                let mut height = 0.0_f32;
+                let font = FontId::monospace(size);
+                let ratio = size / preferred;
+                let label_gap = ((4.0 * scale).round() * ratio).max(px);
+                let group_gap = (((if bar { 14.0 } else { 10.0 }) * scale).round() * ratio).max(px);
+                let mut measure = |text: &str, color| {
+                    let bounds = hud_galley_bounds(&fonts.layout_no_wrap(text.to_owned(), font.clone(), color));
+                    height = height.max(bounds.height());
+                    bounds.width()
+                };
+                let sep = if bar { measure("|", HUD_SEPARATOR_COLOR) } else { 0.0 };
+                let mut width = row.segments.len().saturating_sub(1) as f32 * (group_gap + sep);
+                for seg in &row.segments {
+                    if !seg.label.is_empty() { width += measure(&seg.label, HUD_LABEL_COLOR) + label_gap; }
+                    width += measure(&seg.value, seg.tone.color());
+                }
+                vec2(width, height)
+            };
+            let size = hud_fit_row_font(preferred, ppp, room, &mut measure_row);
+            let ink = measure_row(size);
+            if ink.x <= room.x && ink.y <= room.y {
+                core += row.segments.iter().filter(|seg| seg.gameplay_reading).count();
+                total += row.segments.len();
+            }
+        }
+        (core, total)
+    })
+}
+
+fn reflow_hud_in_free_aperture(
+    ctx: &egui::Context,
+    viewport: Rect,
+    menu: [Option<Rect>; 2],
+    normal: &PerfHudLayout,
+    text_factor: f32,
+    corner: HudCorner,
+    mut measured_at: impl FnMut(Rect, f32) -> Option<PerfHudLayout>,
+) -> Option<PerfHudLayout> {
+    let margin = (14.0 * normal.scale).round().min(viewport.width().min(viewport.height()) * 0.25);
+    let safe = hud_safe_viewport(viewport, margin);
+    let blocked = hud_exclusions(viewport, normal.scale, menu);
+    let mut best: Option<((usize, usize, bool), f32, PerfHudLayout)> = None;
+    for aperture in hud_free_apertures(safe, blocked) {
+        // The layout helpers already apply the HUD inset. Restore that
+        // breathing space to their measuring viewport without changing scale.
+        let budget = aperture.expand(margin);
+        let Some(mut candidate) = measured_at(budget, normal.scale) else { continue; };
+        apply_hud_text_factor(&mut candidate, budget, corner, text_factor);
+        reflow_hud_rows(ctx, &mut candidate, budget, corner);
+        if !fit_short_hud_rows(ctx, &mut candidate)
+            || !aperture.expand(0.001).contains_rect(candidate.panel_rect)
+            || !safe.expand(0.001).contains_rect(candidate.panel_rect)
+            || blocked.iter().flatten().any(|r| candidate.panel_rect.intersect(*r).is_positive())
+        {
+            continue;
+        }
+
+        let (core, total) = aperture_readings(ctx, &candidate);
+        if core == 0 { continue; }
+        let quality = (core, total, candidate.sparkline_rect.is_some());
+        let distance = (candidate.panel_rect.min - normal.panel_rect.min).length_sq();
+        if best.as_ref().is_none_or(|(score, old, _)| quality > *score || (quality == *score && distance < *old)) {
+            best = Some((quality, distance, candidate));
+        }
+    }
+    best.map(|(_, _, layout)| layout)
 }
 
 /// Paints the Performance Overlay HUD without registering an egui input surface.
@@ -1580,7 +1710,8 @@ fn paint_perf_hud_with_observation_and_menu(
     )?;
     // Use this paint's passive text receipt or real ROOT chrome, not an old
     // viewport or draft. Viewport/DPR scaling remains independent.
-    apply_hud_text_factor(&mut layout, viewport, corner, super::level_hud::passive_hud_text_factor(ctx));
+    let text_factor = super::level_hud::passive_hud_text_factor(ctx);
+    apply_hud_text_factor(&mut layout, viewport, corner, text_factor);
     reflow_hud_rows(ctx, &mut layout, viewport, corner);
     if !fit_short_hud_rows(ctx, &mut layout) { return None; }
     if let Some(scope) = native {
@@ -1588,9 +1719,15 @@ fn paint_perf_hud_with_observation_and_menu(
         let _ = place_hud_away_from(&mut layout, viewport, scope.reserved);
     }
     if menu.iter().any(Option::is_some) && !place_hud_away_from(&mut layout, viewport, menu) {
-        // Never submit an overlapping foreground mesh over menu controls.
-        // Without a receipt in the next pass the normal corner is restored.
-        return None;
+        // Whole-panel relocation loses to a bounded reflow only when the
+        // current painted controls leave no room for the original geometry.
+        // Reuse the same sampled values and never retain a budget across passes.
+        layout = reflow_hud_in_free_aperture(
+            ctx, viewport, menu, &layout, text_factor, corner, |budget, scale| {
+                layout_with_pack_at_scale(level, snapshot, snapshot.pack, budget, corner, locale,
+                    rates, estimate, scale)
+            },
+        )?;
     }
     // Draw absolute geometry in the current pass. An Area retains sizing
     // across level switches and can hide the first pass of a new HUD behind
@@ -4384,6 +4521,236 @@ mod tests {
                     _ => unreachable!(),
                 }
                 assert_eq!(clicked, step == 4, "restored HUD must never own touch");
+            }
+        }
+    }
+
+    #[test]
+    fn m33i_hud_aperture_exact_guidedrawer_budget_and_impossible_guard() {
+        let viewport = Rect::from_min_size(pos2(7.25, 11.5), vec2(760.0, 500.0));
+        let scale = 0.65;
+        let safe = hud_safe_viewport(viewport, 9.0);
+        let strip = Rect::from_min_max(viewport.min, pos2(viewport.right(), viewport.top() + 76.0));
+        let drawer = Rect::from_min_max(
+            strip.left_bottom(),
+            pos2(viewport.left() + 320.0, viewport.bottom()),
+        );
+        let occupied = hud_exclusions(viewport, scale, [Some(strip), Some(drawer)]);
+        let expected = Rect::from_min_max(
+            pos2(drawer.right() + 5.0, strip.bottom() + 5.0),
+            safe.max,
+        );
+        assert_eq!(hud_free_apertures(safe, occupied), vec![expected]);
+        assert!(hud_free_apertures(safe, hud_exclusions(viewport, scale, [Some(viewport), None])).is_empty());
+        assert_eq!(hud_free_apertures(safe, hud_exclusions(viewport, scale, [None; 2])), vec![safe]);
+    }
+
+    #[test]
+    fn m33i_hud_aperture_overlapping_rectangles_have_no_gaps_or_obstruction() {
+        let safe = Rect::from_min_max(pos2(10.0, 10.0), pos2(42.0, 34.0));
+        for dx in [-4.0, 0.0, 7.0, 20.0] {
+            for dy in [-9.0, 0.0, 5.0, 16.0] {
+                let blocked = [
+                    Some(Rect::from_min_max(pos2(4.0, 16.0), pos2(28.0, 29.0))),
+                    Some(Rect::from_min_size(pos2(28.0 + dx, 15.0 + dy), vec2(12.0, 7.0))),
+                ];
+                let apertures = hud_free_apertures(safe, blocked);
+                assert!(apertures.len() <= 16);
+                for rect in &apertures {
+                    assert!(safe.contains_rect(*rect));
+                    assert!(blocked.into_iter().flatten().all(|b| !rect.intersect(b).is_positive()));
+                }
+                for x in 10..42 {
+                    for y in 10..34 {
+                        let p = pos2(x as f32 + 0.5, y as f32 + 0.5);
+                        assert_eq!(
+                            apertures.iter().any(|r| r.contains(p)),
+                            blocked.into_iter().flatten().all(|b| !b.contains(p)),
+                            "free-point disagreement at {p:?}, {blocked:?}",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m32p_managed_l2_real_drawer_free_aperture_preserves_readings() {
+        use super::super::steam_skin_overlay::{InGameOverlaySpec, paint_ingame_overlay_drawer};
+
+        use PerfOverlayLevel::{DetailVertical, FpsOnly, FullVertical, HorizontalBar, Off};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut measured = sample_snapshot();
+        measured.framegen_output_fps = Some(99.7);
+        measured.generated_frames = Some(12);
+        measured.direct_scanout = Some(false);
+        let unknown = PerfHudSnapshot::default();
+        let corner = HudCorner::TopRight;
+        let fill = Color32::from_rgba_unmultiplied(12, 16, 22, 212);
+        let plot_fill = Color32::from_rgba_unmultiplied(6, 9, 13, 190);
+        let strip_height = 76.0; // Native managed top_strip reservation.
+
+        for (ppp, text_factor, locale) in [
+            (1.0, 1.0, HudLocale::En),
+            (1.42, 1.5, HudLocale::Fr),
+            (1.5, 1.5, HudLocale::Ru),
+            (1.42, 1.5, HudLocale::ZhCn),
+            (1.5, 1.5, HudLocale::Es),
+        ] {
+            let width = if text_factor > 1.0 { 760.0 } else { 900.0 };
+            let viewport = Rect::from_min_size(pos2(7.25, 11.5), vec2(width, 500.0));
+            let (mut full, mut horizontal) = (None, None);
+            let mut full_text = Vec::new();
+            let mut saw_fallback = false;
+            for (step, (level, drawer, missing)) in [
+                (FullVertical, false, false),
+                (HorizontalBar, false, false),
+                (FullVertical, true, false),
+                (HorizontalBar, true, false),
+                (HorizontalBar, true, true),
+                (DetailVertical, true, false),
+                (FpsOnly, true, false),
+                (Off, true, false),
+                (FullVertical, false, false),
+                (HorizontalBar, false, false),
+                (HorizontalBar, false, false),
+                (HorizontalBar, false, false),
+            ].into_iter().enumerate() {
+                let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+                raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(ppp);
+                if step >= 10 {
+                    let point = horizontal.as_ref().map(|l: &PerfHudLayout| l.panel_rect.center()).unwrap();
+                    let pressed = step == 10;
+                    raw.events.extend([
+                        egui::Event::Touch {
+                            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2),
+                            phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                            pos: point, force: None,
+                        },
+                        egui::Event::PointerMoved(point),
+                        egui::Event::PointerButton {
+                            pos: point, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ]);
+                }
+                let snapshot = if missing { &unknown } else { &measured };
+                let mut shown = None;
+                let mut occupied = [None; 2];
+                let mut independent = None;
+                let mut relocated_full = None;
+                let mut clicked = false;
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let bounds = ui.ctx().content_rect().intersect(ui.clip_rect());
+                    clicked = ui.interact(bounds, Id::unique("m32p-hud-underlay"), egui::Sense::click()).clicked();
+                    super::super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
+                    if drawer {
+                        // Match the m27r managed fixture: paint the top
+                        // reservation and the real Guide drawer, not a mock
+                        // panel or the fully covered scrim.
+                        let strip = Rect::from_min_max(bounds.min, pos2(bounds.right(), bounds.top() + strip_height));
+                        ui.painter().rect_filled(strip, 0, Color32::BLUE);
+                        let region = Rect::from_min_max(strip.left_bottom(), bounds.max);
+                        let spec = InGameOverlaySpec::new("Synthetic game".to_owned(), "1:03".to_owned());
+                        let left = paint_ingame_overlay_drawer(ui.painter(), region, &spec).panel_rect.intersect(region);
+                        occupied = [Some(strip), Some(left)];
+                        if level == HorizontalBar && !missing {
+                            if let Some(normal) = &horizontal {
+                                let mut before = normal.clone();
+                                relocated_full = Some(place_hud_away_from(&mut before, bounds, occupied));
+                                let margin = (14.0 * normal.scale).round();
+                                let gap = (8.0 * normal.scale).round();
+                                let right = Rect::from_min_max(
+                                    pos2(left.right() + gap, strip.bottom() + gap),
+                                    bounds.max - vec2(margin, margin),
+                                );
+                                let budget = right.expand(margin);
+                                let rates = HudRates::from_snapshot(snapshot, None);
+                                if let Some(mut narrow) = layout_with_pack_at_scale(
+                                    level, snapshot, snapshot.pack, budget, corner, locale,
+                                    rates, window_interval_ms(rates.native_fps), normal.scale,
+                                ) {
+                                    apply_hud_text_factor(&mut narrow, budget, corner, text_factor);
+                                    reflow_hud_rows(ui.ctx(), &mut narrow, budget, corner);
+                                    independent = Some((right, narrow));
+                                }
+                            }
+                        }
+                    }
+                    // The exact implementation used by the managed entry,
+                    // with the locale explicit and no global language mutation.
+                    shown = paint_perf_hud_with_observation_and_menu(
+                        ui.ctx(), level, snapshot, corner, locale, None, true, occupied,
+                    );
+                });
+                textures.finish(&mut out);
+
+                let plates: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) if r.fill == fill => Some((r.rect, s.clip_rect)),
+                    _ => None,
+                }).collect();
+                assert_eq!(plates, shown.iter().map(|l| (l.panel_rect, l.panel_rect)).collect::<Vec<_>>());
+                assert_eq!(clicked, step == 11, "the HUD never consumes a tap");
+                if level == Off {
+                    assert!(shown.is_none());
+                    continue;
+                }
+                let layout = shown.expect("this fixture leaves a usable aperture");
+                let text_clip = hud_text_rect(&layout);
+                let mut painted = Vec::new();
+                for shape in &out.shapes {
+                    if shape.clip_rect != text_clip { continue; }
+                    if let Shape::Text(text) = &shape.shape {
+                        if text.galley.text() == "|" { continue; }
+                        assert!(text_clip.expand(0.001).contains_rect(text.visual_bounding_rect()));
+                        assert!(layout.panel_rect.contains_rect(shape.clip_rect));
+                        painted.push(text.galley.text().to_owned());
+                    }
+                }
+                assert!(occupied.into_iter().flatten().all(|r| !r.intersect(layout.panel_rect).is_positive()));
+                match step {
+                    0 => { full = Some(layout.clone()); full_text = painted.clone(); }
+                    1 => horizontal = Some(layout.clone()),
+                    8 => {
+                        assert_eq!(Some(&layout), full.as_ref());
+                        assert_eq!(painted, full_text);
+                    }
+                    9..=11 => assert_eq!(Some(&layout), horizontal.as_ref()),
+                    _ => {}
+                }
+                if missing {
+                    assert!(painted.iter().any(|text| text == MISSING_METRIC));
+                    assert!(layout.sparkline_rect.is_none());
+                    assert!(!out.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r) if r.fill == plot_fill)));
+                }
+                if let Some((right, narrow)) = independent {
+                    assert!(right.expand(0.001).contains_rect(narrow.panel_rect));
+                    if relocated_full == Some(false) {
+                        saw_fallback = true;
+                        assert!(right.expand(0.001).contains_rect(layout.panel_rect));
+                        assert!(layout.rows.len() > 1);
+                        assert_eq!(layout.scale, horizontal.as_ref().unwrap().scale);
+                        assert_eq!(layout.text_factor, text_factor);
+                    }
+                    let plot = layout.sparkline_rect.expect("admitted history must paint in viable space");
+                    assert!(layout.panel_rect.contains_rect(plot) && !text_clip.intersect(plot).is_positive());
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                        Shape::Path(path) if s.clip_rect == plot && path.points.len() == 5
+                            && path.points.iter().all(|p| plot.contains(*p)))));
+                    let mut expected = Vec::new();
+                    for segment in horizontal.as_ref().unwrap().rows.iter().flat_map(|r| &r.segments) {
+                        if !segment.label.is_empty() { expected.push(segment.label.clone()); }
+                        expected.push(segment.value.clone());
+                    }
+                    painted.sort();
+                    expected.sort();
+                    assert_eq!(painted, expected, "all complete original label/value galleys are present");
+                }
+            }
+            if text_factor == 1.5 {
+                assert!(saw_fallback, "the translated whole envelope does not fit this scaled drawer");
             }
         }
     }
