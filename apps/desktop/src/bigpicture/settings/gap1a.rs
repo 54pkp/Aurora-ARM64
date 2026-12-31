@@ -1385,6 +1385,8 @@ pub(super) mod rail {
             for lang in [Lang::English, Lang::SimplifiedChinese, Lang::French] {
                 for manual_scale in [0.85_f32, 1.25_f32] {
                     let ctx = egui::Context::default();
+                    ctx.options_mut(|opts| opts.max_passes = 2.try_into().unwrap());
+                    ui::install_fonts(&ctx);
                     let s = 1.38 * manual_scale;
                     let layout = steam_settings_paint_layout(view, s, true, None);
                     let nav_h = layout.rail_row_height(1.0);
@@ -1424,8 +1426,7 @@ pub(super) mod rail {
                                      override_scope: Option<focus_reader::Scope>,
                                      qam_cover: bool|
                      -> (focus_reader::Effect, Option<focus_reader::Effect>) {
-                        let mut effect = focus_reader::Effect::None;
-                        let mut discarded = None;
+                        let mut pass_effects = Vec::new();
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
                             |ui| {
@@ -1477,6 +1478,15 @@ pub(super) mod rail {
                                     let hit_clip = launcher_hit_clip(r, nav_clip);
                                     let hit = bp.focus.item(&nav_child, id, r, hit_clip, Place::Bar);
                                     let cat = section_to_steam_category(i);
+                                    steam_skin_settings::paint_settings_rail_row_with_reference(
+                                        &np, r, cat, lang,
+                                        steam_skin_settings::SettingsRailRowState {
+                                            selected: bp.settings.section == i,
+                                            focused: hit.focused,
+                                            launcher_reference_icons: true,
+                                        },
+                                        layout.rail_scale, screen.width(), layout.calibrated_rail,
+                                    );
                                     offer_public_rail_reader_label(
                                         bp, &nav_child, np.clip_rect(), id, i, cat, lang,
                                         r, hit_clip, hit.focused, bp.settings.section == i, host_allowed,
@@ -1486,28 +1496,47 @@ pub(super) mod rail {
                                 bp.focus.item(ui, body_target.0, body_rect, view, Place::Page);
                                 bp.focus.end(&[nav_id(bp.settings.section)], nav_id(bp.settings.section));
 
-                                if qam_cover {
+                                let visible = bp.focus.reader_visible_focus(ui.ctx());
+                                let selected = if qam_cover {
                                     let qam_scope = focus_reader::Scope {
                                         layer: focus_reader::Layer::Qam, ..scope
                                     };
                                     focus_reader::begin_layer(ui.ctx(), Some(qam_scope));
-                                    let _ = focus_reader::select_public(ui.ctx(), Some(qam_scope), None, None);
+                                    focus_reader::select_public(ui.ctx(), Some(qam_scope), None, None)
                                 } else {
                                     let final_scope = override_scope.or(Some(scope));
-                                    let _ = focus_reader::select_public(
-                                        ui.ctx(), final_scope, bp.focus.current,
-                                        bp.focus.reader_visible_focus(ui.ctx()),
-                                    );
-                                }
-                                let pass_effect = focus_reader::end(ui.ctx(), true);
-                                if discard_first_pass && pass_idx == 0 {
-                                    discarded = Some(pass_effect);
-                                } else {
-                                    effect = pass_effect;
-                                }
+                                    focus_reader::select_public(ui.ctx(), final_scope, bp.focus.current, visible)
+                                };
+                                let ended = focus_reader::end(ui.ctx(), true);
+                                pass_effects.push((pass_idx, ui.ctx().will_discard(), visible, selected, ended));
                             },
                         );
                         crate::test_textures::finish_frame(&ctx, &mut out);
+                        // Model the actual dispatch ordering: select_public
+                        // can immediately Cancel, and then end coalesces it.
+                        // Neither effect may be dropped or sent twice.
+                        assert_eq!(pass_effects.len(), if discard_first_pass { 2 } else { 1 });
+                        let mut discarded = None;
+                        let mut effect = focus_reader::Effect::None;
+                        for (pass_idx, provisional, visible, selected, ended) in pass_effects {
+                            assert_eq!(provisional, discard_first_pass && pass_idx == 0);
+                            assert!(matches!(&selected, focus_reader::Effect::None | focus_reader::Effect::Cancel));
+                            let accepted = if selected != focus_reader::Effect::None {
+                                assert_eq!(ended, focus_reader::Effect::None);
+                                selected
+                            } else {
+                                ended
+                            };
+                            if provisional {
+                                // The actual egui discarded paint contributes
+                                // no visible focus, and cannot Speak/Recover.
+                                assert!(visible.is_none());
+                                assert!(matches!(&accepted, focus_reader::Effect::None | focus_reader::Effect::Cancel));
+                                discarded = Some(accepted);
+                            } else {
+                                effect = accepted;
+                            }
+                        }
                         (effect, discarded)
                     };
 
@@ -1563,21 +1592,20 @@ pub(super) mod rail {
                         focus_reader::Effect::Speak(disp_title.clone()),
                     );
                     let clipped_rail = Rect::from_min_size(layout.list.min, vec2(layout.list.width(), (nav_h * 0.5).max(1.0)));
-                    assert!(matches!(
+                    assert_eq!(
                         run_frame(&mut bp, clipped_rail, (disp_body_id, disp_body_label), false, false, None, false).0,
-                        focus_reader::Effect::Cancel | focus_reader::Effect::CancelClipped
-                    ));
+                        focus_reader::Effect::CancelClipped
+                    );
 
-                    // 6. Provisional/discarded pass never speaks; final retained pass speaks.
+                    // 6. The exact clipped pickup survives only the provisional pass;
+                    // the fully visible retained paint must recover it once.
                     let (retained_after_discard, pass0_discarded) =
                         run_frame(&mut bp, layout.list, (disp_body_id, disp_body_label), true, false, None, false);
                     assert_eq!(pass0_discarded, Some(focus_reader::Effect::None));
-                    assert!(matches!(
+                    assert_eq!(
                         retained_after_discard,
-                        focus_reader::Effect::Speak(ref spoken)
-                            | focus_reader::Effect::RecoverClipped(ref spoken)
-                            if spoken == &disp_title
-                    ));
+                        focus_reader::Effect::RecoverClipped(disp_title.clone())
+                    );
 
                     // 7. QAM cover revokes live Display rail speech.
                     bp.quick_access = Some(QuickAccess::new(1.0, QamSection::System));
