@@ -6664,6 +6664,7 @@
 "Selection audio unavailable" = "Звук выбранного фрагмента недоступен"
 "Cancellation requested. Waiting for confirmation." = "Запрошена отмена. Ожидание подтверждения."
 "Another installation copy is being verified." = "Проверяется другая установленная копия."
+"Another installation copy is waiting for verification acceptance." = "Запрос на проверку другой установленной копии ожидает принятия."
 "Cancelling verification" = "Отмена проверки"
 "Checking" = "Проверка"
 "File integrity verification" = "Проверка целостности файлов"

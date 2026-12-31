@@ -6556,6 +6556,7 @@
 "Selection audio unavailable" = "Son de la sélection indisponible"
 "Cancellation requested. Waiting for confirmation." = "Annulation demandée. En attente de confirmation."
 "Another installation copy is being verified." = "Une autre copie installée est en cours de vérification."
+"Another installation copy is waiting for verification acceptance." = "La demande de vérification d’une autre copie installée est en attente d’acceptation."
 "Cancelling verification" = "Annulation de la vérification"
 "Checking" = "Contrôle en cours"
 "File integrity verification" = "Vérification de l’intégrité des fichiers"

@@ -6537,6 +6537,7 @@
 "Selection audio unavailable" = "所选片段的音频不可用"
 "Cancellation requested. Waiting for confirmation." = "已请求取消，正在等待确认。"
 "Another installation copy is being verified." = "正在验证另一个安装副本。"
+"Another installation copy is waiting for verification acceptance." = "另一个安装副本的验证请求正在等待受理。"
 "Cancelling verification" = "正在取消验证"
 "Checking" = "正在检查"
 "File integrity verification" = "文件完整性验证"
