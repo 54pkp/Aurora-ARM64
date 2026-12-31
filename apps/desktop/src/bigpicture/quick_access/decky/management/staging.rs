@@ -1625,6 +1625,11 @@ impl PluginLifecycle {
         }
 
         if live_identity != record.active { return Err(StageError::PreconditionChanged); }
+        ensure_no_duplicate_name(
+            &self.plugins_root,
+            &live_identity.name,
+            Some(&record.dir_name),
+        )?;
         let live_id = Some(dir_id(&live_dir)?);
         let backup_dir = self.staging_root.join(BACKUPS_DIR).join(&backup.backup_id);
         match fs::symlink_metadata(&backup_dir) {
@@ -1726,6 +1731,7 @@ impl PluginLifecycle {
         if live_identity.name != plugin_name {
             return Err(StageError::PluginIdentityMismatch);
         }
+        ensure_no_duplicate_name(&self.plugins_root, &live_identity.name, Some(&dir_name))?;
 
         let requests_root = live_identity.root;
         Ok(StagedPlan {
@@ -5570,5 +5576,69 @@ with zipfile.ZipFile(sys.argv[1], "w", zipfile.ZIP_DEFLATED) as zf:
         drop(prep2);
         assert!(backup2.exists());
         assert_eq!(compute_package_digest(&backup2).unwrap(), digest_v1);
+    }
+
+    #[test]
+    fn preview_uninstall_and_rollback_reject_duplicate_plugin_name_with_state_record() {
+        let (tmp, lifecycle) = setup_homebrew();
+        let store = MockGrantStore::new();
+        let owner = 76561198000000101u64;
+
+        // Install v1 and upgrade to v2 so StagingState records both active state and a rollback backup.
+        let src_v1 = tmp.path().join("src-dup-v1");
+        write_plugin_fixture(&src_v1, "DupGuardDemo", "1.0.0", false, "export default 'v1';");
+        let digest_v1 = compute_package_digest(&src_v1).unwrap();
+        lifecycle
+            .preview_install(&src_v1, "dupguard", &digest_v1)
+            .unwrap()
+            .commit_with_grants(Some(owner), &store)
+            .unwrap();
+
+        let src_v2 = tmp.path().join("src-dup-v2");
+        write_plugin_fixture(&src_v2, "DupGuardDemo", "2.0.0", false, "export default 'v2';");
+        let digest_v2 = compute_package_digest(&src_v2).unwrap();
+        let upgraded = lifecycle
+            .preview_upgrade(&src_v2, "dupguard", &digest_v2)
+            .unwrap()
+            .commit_with_grants(Some(owner), &store)
+            .unwrap();
+        assert!(upgraded.backup.is_some());
+        assert!(lifecycle.load_state().unwrap().plugins.contains_key("DupGuardDemo"));
+
+        // Introduce a sibling plugin directory declaring the same plugin.json name.
+        let sibling_dup = tmp.path().join("plugins/dupguard-copy");
+        write_plugin_fixture(
+            &sibling_dup,
+            "DupGuardDemo",
+            "1.0.0",
+            false,
+            "export default 'dup';",
+        );
+
+        assert_eq!(
+            lifecycle.preview_uninstall("DupGuardDemo").err(),
+            Some(StageError::DuplicatePluginName)
+        );
+        assert_eq!(
+            lifecycle.preview_rollback("DupGuardDemo").err(),
+            Some(StageError::DuplicatePluginName)
+        );
+
+        let work_dir = tmp.path().join(".aurora-stage").join(WORK_DIR);
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+
+        // Removing the ambiguous sibling restores both read-only previews cleanly.
+        fs::remove_dir_all(&sibling_dup).unwrap();
+        let uninstall_plan = lifecycle.preview_uninstall("DupGuardDemo").unwrap();
+        assert_eq!(uninstall_plan.preview().operation, Operation::Uninstall);
+        assert_eq!(uninstall_plan.preview().dir_name, "dupguard");
+        drop(uninstall_plan);
+
+        let rollback_plan = lifecycle.preview_rollback("DupGuardDemo").unwrap();
+        assert_eq!(rollback_plan.preview().operation, Operation::Rollback);
+        assert_eq!(rollback_plan.preview().dir_name, "dupguard");
+        assert_eq!(rollback_plan.preview().target.version, "1.0.0");
+        drop(rollback_plan);
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
     }
 }

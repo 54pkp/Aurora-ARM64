@@ -390,9 +390,6 @@ impl Community {
             ctx.send(Command::LoadHistory { friend: id });
             self.history = Some((id, std::time::Instant::now()));
         }
-        if ctx.state.unread.contains_key(&id) {
-            ctx.act(Action::MarkRead(id));
-        }
         let p = ctx.state.persona(id);
         egui::Frame::new().fill(t.chrome).inner_margin(Margin::symmetric(24, 14)).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -436,7 +433,23 @@ impl Community {
             let h = ui.available_height();
             let (action, proof) = chat_body_visible(ui, t, ctx.state, &client_of(ctx), id,
                 self.input.select(ctx.state.steam_id, id), h, false);
-            if self.selected == Some(ChatTarget::Friend(id)) { self.notice_direct = proof; }
+            if self.selected == Some(ChatTarget::Friend(id)) {
+                self.notice_direct = proof;
+                let viewport_readable = ui.input(|i| {
+                    i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
+                });
+                if online
+                    && ctx.state.phase == client::state::Phase::LoggedIn
+                    && viewport_readable
+                    && self.group_ui.modal.is_none()
+                    && !super::chat_render::lightbox_open(ui.ctx())
+                    && proof.is_some_and(|r| r.uncovered(ui.ctx()))
+                    && ctx.state.chats.contains_key(&id)
+                    && ctx.state.unread.get(&id).is_some_and(|n| *n > 0)
+                {
+                    ctx.act(Action::MarkRead(id));
+                }
+            }
             if let Some(a) = action { ctx.act(a); }
         });
     }
@@ -2183,5 +2196,141 @@ mod tests {
         assert!(!invite_joinable(&state, 100, &valid));
         state.friends.insert(200, model::Relationship::Blocked);
         assert!(!invite_joinable(&state, 200, &valid));
+    }
+
+    #[test]
+    fn w53_community_dm_mark_read_requires_online_focused_visible_transcript() {
+        let owner = 76561197960265729;
+        let peer = owner + 1;
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.launch_epoch = 2;
+        state.connection_attempt_floor = 3;
+        state.friends.insert(peer, model::Relationship::Friend);
+        state.unread.insert(peer, 2);
+
+        let local = local::LocalState::default();
+        let theme = Theme::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut community = Community::default();
+        community.selected = Some(ChatTarget::Friend(peer));
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let viewport = egui::ViewportId::ROOT;
+        let mut raw = egui::RawInput {
+            viewport_id: viewport,
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 640.0))),
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            viewport,
+            egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() },
+        );
+
+        let has_mark_read = |actions: &[Action]| {
+            actions.iter().filter(|a| matches!(a, Action::MarkRead(id) if *id == peer)).count()
+        };
+
+        // 1. Offline and reconnecting: clears history timer and never emits MarkRead.
+        for link in [client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 5 }] {
+            state.link = link;
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                community.conversation(ui, &theme, &mut c, peer);
+            });
+            textures.finish(&mut out);
+            assert_eq!(has_mark_read(&actions), 0);
+            assert!(community.history.is_none());
+            assert!(rx.try_recv().is_err());
+        }
+
+        // 2. Online & focused before history is loaded: requests LoadHistory once, no MarkRead.
+        state.link = client::Link::Online;
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 0);
+        assert!(community.history.is_some());
+        assert!(matches!(rx.try_recv(), Ok(Command::LoadHistory { friend }) if friend == peer));
+        assert!(rx.try_recv().is_err());
+
+        // Populate synthetic loaded history.
+        state.chats.insert(
+            peer,
+            vec![model::ChatMessage {
+                friend: peer,
+                from: peer,
+                text: "synthetic ping".into(),
+                time: 1_700_000_456,
+                invite: None,
+                group_invite: None,
+                media: Vec::new(),
+            }],
+        );
+
+        // 3. Unfocused or minimized window: must not emit MarkRead.
+        raw.focused = false;
+        raw.viewports.get_mut(&viewport).unwrap().focused = Some(false);
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 0);
+
+        raw.focused = true;
+        raw.viewports.get_mut(&viewport).unwrap().focused = Some(true);
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(true);
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 0);
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(false);
+
+        // 4. Group modal open or direct attachment picker open: must not emit MarkRead.
+        community.group_ui.modal = Some(group_chat::GroupModal::JoinByLink { input: String::new() });
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 0);
+        community.group_ui.modal = None;
+
+        // Direct attachment picker suppresses visible proof so MarkRead cannot fire.
+        let mut proof_while_picking = true;
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let attach_id = direct_attachment_id(ui, &state, ChatRecipient::Friend(peer));
+            ui.data_mut(|d| d.insert_temp(attach_id.with("image-picker"), ImagePicker::default()));
+            let mut draft = String::new();
+            let (_, proof) = chat_body_visible(ui, &theme, &state, &NoSend, peer, &mut draft, 300.0, false);
+            proof_while_picking = proof.is_some();
+            ui.data_mut(|d| d.remove::<ImagePicker>(attach_id.with("image-picker")));
+        });
+        textures.finish(&mut out);
+        assert!(!proof_while_picking);
+
+        // 5. Online, focused, visible, uncovered with loaded history: emits MarkRead(peer).
+        actions.clear();
+        let mut out = ctx.run_ui(raw, |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 1);
+        assert!(rx.try_recv().is_err());
     }
 }

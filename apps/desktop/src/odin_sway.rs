@@ -1385,7 +1385,7 @@ async fn run_drm_attempt(
                     // neither retry Sway nor bounce to another desktop.
                     Ok(())
                 },
-                End::App(status, None) if managed_generation && !lifecycle.ready => {
+                End::App(status, None) if managed_generation && !lifecycle.ever_ready() => {
                     eprintln!("aurora-sway: replacement never completed ready: {status:?}");
                     // The monitor has already emitted the failure receipt. Never
                     // count a failed user-requested replacement as a new boot.

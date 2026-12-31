@@ -1925,7 +1925,7 @@ impl<S: CommandSocket> Events<S> {
                         launcher_restore_pending = false;
                     }
                     BoundedAction::Ok(false) => {
-                        if original_home.is_none() && view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -1938,7 +1938,7 @@ impl<S: CommandSocket> Events<S> {
                             &mut self.reconnect_commands_override,
                         )
                         .await;
-                        if original_home.is_none() && view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
+                        if view.is_some_and(|v| v.pid != pid) && !watch.has_real_game_windows() {
                             launcher_restore_pending = true;
                         }
                     }
@@ -4634,6 +4634,217 @@ mod tests {
         direct["nodes"][1]["nodes"][0]["focus"]=json!([99]);
         direct["nodes"][1]["nodes"][0]["nodes"][0]["id"]=json!(99);
         assert_eq!(original_home_scene(&direct,&witness),None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn w53_original_home_close_during_menu_or_timeout_arms_launcher_restore_on_menu_close() {
+        const APP: u32 = 57;
+        const GAME: u32 = 201;
+        let ok = json!([{"success": true}]);
+        let seat_exclusive = json!([{"name": "seat0", "focus": 999}]);
+        let seat_ws = json!([{"name": "seat0", "focus": 3}]);
+        let seat_home = json!([{"name": "seat0", "focus": 7}]);
+        let game = json!({
+            "type": "con",
+            "id": 8,
+            "pid": GAME,
+            "shell": "xdg_shell",
+            "app_id": "steam_app_42",
+            "fullscreen_mode": 0,
+            "focused": false,
+            "visible": false,
+            "floating": "auto_off",
+            "sticky": false,
+            "border": "none",
+            "deco_rect": {"height": 0},
+            "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
+            "nodes": [],
+            "floating_nodes": []
+        });
+        let mut promote_tree = w130_home(true, 1);
+        let home_fs = promote_tree["nodes"][1]["nodes"][0]["nodes"][0].clone();
+        promote_tree["nodes"][1]["nodes"][0]["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .push(game.clone());
+        promote_tree["nodes"][1]["nodes"][0]["focus"] = json!([7, 8]);
+        let unfocused_home = w130_home(false, 0);
+        let focused_home = w130_home(true, 0);
+        let mut title_gap_home = w130_home(false, 0);
+        title_gap_home["nodes"][1]["nodes"][0]["nodes"][0]["rect"] =
+            json!({"x": 0, "y": 54, "width": 1920, "height": 1026});
+        let home_urgent = json!({
+            "change": "urgent",
+            "container": {
+                "id": 7, "pid": APP, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "urgent": true, "visible": true,
+                "focused": false, "fullscreen_mode": 0
+            }
+        });
+        let home_focus = json!({
+            "change": "focus",
+            "container": {
+                "id": 7, "pid": APP, "type": "con", "shell": "xdg_shell",
+                "app_id": "SteamInRust", "visible": true,
+                "focused": false, "fullscreen_mode": 0
+            }
+        });
+
+        for case in [
+            "menu_urgent",
+            "menu_focus",
+            "timeout_urgent",
+            "timeout_focus",
+            "title_gap",
+        ] {
+            let (mut compositor, stream) = tokio::io::duplex(64 * 1024);
+            let (mut control1, commands1) = tokio::io::duplex(64 * 1024);
+            let (mut control2, commands2) = tokio::io::duplex(64 * 1024);
+            let mut replacement = Some(commands2);
+            let mut events = Events::mock_connection(stream, commands1)
+                .with_command_reconnector(move || replacement.take());
+            let mut watch = Watch::new(APP, |pid| {
+                (pid == GAME)
+                    .then(|| Process::test_game("app.slice/app-aurora-game42-57.scope", 17))
+            });
+            watch.enable_original_home();
+
+            let scenario = async {
+                // Promote native game from fullscreen Home so original_home witness is remembered.
+                compositor
+                    .write_all(&ipc_packet(
+                        WINDOW,
+                        &json!({"change": "focus", "container": home_fs}),
+                    ))
+                    .await
+                    .unwrap();
+                compositor
+                    .write_all(&ipc_packet(
+                        WINDOW,
+                        &json!({"change": "new", "container": game}),
+                    ))
+                    .await
+                    .unwrap();
+                for _ in 0..2 {
+                    ipc_exchange(&mut control1, GET_TREE, "", &promote_tree).await;
+                }
+                ipc_exchange(
+                    &mut control1,
+                    RUN_COMMAND,
+                    "[con_id=8 pid=201] border none, fullscreen enable",
+                    &ok,
+                )
+                .await;
+
+                // Game closes abnormally, consuming the one-shot original_home witness.
+                compositor
+                    .write_all(&ipc_packet(
+                        WINDOW,
+                        &json!({"change": "close", "container": game}),
+                    ))
+                    .await
+                    .unwrap();
+                match case {
+                    "menu_urgent" | "menu_focus" => {
+                        ipc_exchange(&mut control1, GET_TREE, "", &unfocused_home).await;
+                        ipc_exchange(&mut control1, 101, "", &seat_exclusive).await;
+                    }
+                    "timeout_urgent" | "timeout_focus" => {
+                        let mut stalled_hdr = [0u8; 14];
+                        tokio::time::timeout(
+                            Duration::from_secs(2),
+                            control1.read_exact(&mut stalled_hdr),
+                        )
+                        .await
+                        .unwrap()
+                        .unwrap();
+                        assert_eq!(&stalled_hdr[..6], MAGIC);
+                        assert_eq!(
+                            u32::from_ne_bytes(stalled_hdr[6..10].try_into().unwrap()),
+                            0
+                        );
+                        assert_eq!(
+                            u32::from_ne_bytes(stalled_hdr[10..14].try_into().unwrap()),
+                            GET_TREE
+                        );
+                        tokio::time::sleep(IPC_READ_TIMEOUT + Duration::from_millis(60)).await;
+                    }
+                    "title_gap" => {
+                        ipc_exchange(&mut control1, GET_TREE, "", &title_gap_home).await;
+                    }
+                    _ => unreachable!(),
+                }
+
+                let active_control = if matches!(case, "timeout_urgent" | "timeout_focus") {
+                    &mut control2
+                } else {
+                    &mut control1
+                };
+
+                if case == "title_gap" {
+                    // Neither urgent_native_home nor fullscreen_mode==0 focus may issue
+                    // seat queries or focus commands when workspace 1 has a title gap.
+                    for wake in [&home_urgent, &home_focus] {
+                        compositor
+                            .write_all(&ipc_packet(WINDOW, wake))
+                            .await
+                            .unwrap();
+                        ipc_exchange(active_control, GET_TREE, "", &title_gap_home).await;
+                    }
+                    assert!(
+                        tokio::time::timeout(Duration::from_millis(40), active_control.read_u8())
+                            .await
+                            .is_err(),
+                        "title-gap Home must never receive a focus command"
+                    );
+                    return;
+                }
+
+                // Menu closes: urgent_native_home or fullscreen_mode==0 focus wakes
+                // restore_launcher_if_needed -> focus_titleless_home on stacked ws 1.
+                let wake = if matches!(case, "menu_urgent" | "timeout_urgent") {
+                    &home_urgent
+                } else {
+                    &home_focus
+                };
+                compositor
+                    .write_all(&ipc_packet(WINDOW, wake))
+                    .await
+                    .unwrap();
+                ipc_exchange(active_control, GET_TREE, "", &unfocused_home).await;
+                ipc_exchange(active_control, 101, "", &seat_ws).await;
+                ipc_exchange(active_control, GET_TREE, "", &unfocused_home).await;
+                ipc_exchange(active_control, 101, "", &seat_ws).await;
+                ipc_exchange(
+                    active_control,
+                    RUN_COMMAND,
+                    r#"[con_id=7 pid=57 workspace="^1$" tiling] focus"#,
+                    &ok,
+                )
+                .await;
+                ipc_exchange(active_control, GET_TREE, "", &focused_home).await;
+                ipc_exchange(active_control, 101, "", &seat_home).await;
+
+                // launcher_restore_pending must now be disarmed; a trailing urgent emits no IPC.
+                compositor
+                    .write_all(&ipc_packet(WINDOW, &home_urgent))
+                    .await
+                    .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(40), active_control.read_u8())
+                        .await
+                        .is_err(),
+                    "{case}: expected no extra IPC after Home focus recovery"
+                );
+            };
+
+            tokio::select! {
+                state = events.run_with(APP, watch, false) => {
+                    panic!("observer ended early ({case}): {state:?}");
+                }
+                done = tokio::time::timeout(Duration::from_secs(3), scenario) => done.unwrap(),
+            }
+        }
     }
 
     // W126: real event loop continuation with no subsequent title/focus event.
