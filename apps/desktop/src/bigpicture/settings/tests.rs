@@ -6416,6 +6416,7 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                     bp.focus.end(&[category], super::super::top_search_id());
                     // end_pass swaps widget registries. A post-pass read_response
                     // can pair the current scale with the previous Keyboard row.
+                    let ctx = ui.ctx();
                     let rail = ctx.viewport(|v| v.this_pass.widgets.get(category)
                         .map(|w| (w.id, w.rect, w.interact_rect, w.enabled)));
                     let sample = (ctx.viewport_id(), ctx.cumulative_pass_nr(), rail);
