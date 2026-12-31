@@ -5745,7 +5745,7 @@ mod row_renderer {
                 && settings_paint::account_email_matrix_geometry(column.row(0.0,1.0),control_scale).is_some();
             let list_rows=notifications::account_notification_layout(list_rows,can_account);
             if steam_skin&&steam_launcher&&section==NOTIFICATIONS&&body_input.active&&!skin_overlay {
-                notification_provider::notification_email::restore_matrix_focus(bp,f,child.ctx());
+                notification_provider::notification_email::restore_matrix_focus(bp,f,child.ctx(),body_input.scrolling);
             }
             let account_key=account_matrix_receipt_key(child.ctx().viewport_id());
             let bookmark_key=account_matrix_bookmark_key(child.ctx().viewport_id());
@@ -5851,10 +5851,22 @@ mod row_renderer {
                             column.row(0.0,1.0),control_scale) else{continue;};
                         let ink=steam_skin_settings::COLOR_SETTING_LABEL;
                         let label_g=layout_wrapped(&q,label,field_label_font.clone(),ink,geometry.label.width(),usize::MAX);
-                        // Pending/linked state is shown on the checkbox and
-                        // its short reason, not N duplicate paragraphs that
-                        // change row height and move the control mid-contact.
-                        let h=field_height(label_g.size().y,0.0,false).max((44.0*control_scale).max(44.0));
+                        // Only the already-focused passive failure gets an
+                        // inline reason, while the ordinary disabled cell keeps
+                        // its existing read-only semantics and no action.
+                        let note_ink=SpPalette::HIGH_EMPHASIS;
+                        let passive_note=match &email {
+                            AccountEmailCell::Optional(Some(cell)) if body_input.active && child.is_enabled()
+                                && child.is_visible() && !skin_overlay && !child.ctx().will_discard()
+                                && bp.focus.current==Some(Id::unique(("bp-set-row",section,cell.key.as_str()))) =>
+                                notification_provider::notification_email::passive_matrix_reason(
+                                    bp,f,child.ctx(),&cell.key),
+                            _=>None,
+                        };
+                        let note_g=passive_note.map(|reason|layout_wrapped(&q,reason,field_note_font.clone(),
+                            note_ink,geometry.label.width(),usize::MAX));
+                        let note_h=note_g.as_ref().map_or(0.0,|g|g.size().y);
+                        let h=field_height(label_g.size().y,note_h,note_g.is_some()).max((44.0*control_scale).max(44.0));
                         let row=column.next(&mut y,h,row_gap);
                         let Some(geometry)=settings_paint::account_email_matrix_geometry(row,control_scale)
                             else{continue;};
@@ -5873,8 +5885,15 @@ mod row_renderer {
                             }
                         }
                         steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
-                        q.with_clip_rect(geometry.label.intersect(row_clip)).galley(
-                            pos2(geometry.label.left(),geometry.label.center().y-label_g.size().y*0.5),label_g,ink);
+                        let gap=if note_g.is_some(){3.0*control_scale}else{0.0};
+                        let top=geometry.label.center().y-(label_g.size().y+gap+note_h)*0.5;
+                        let label_h=label_g.size().y;
+                        let labels=q.with_clip_rect(geometry.label.intersect(
+                            if note_g.is_some(){cell_clip}else{row_clip}));
+                        labels.galley(pos2(geometry.label.left(),top),label_g,ink);
+                        if let Some(note)=note_g {
+                            labels.galley(pos2(geometry.label.left(),top+label_h+gap),note,note_ink);
+                        }
                         let account_body=dropdowns::W21BodyInput{
                             native:body_input.native,
                             active:body_input.active && account_scope.is_some(),
@@ -11286,7 +11305,8 @@ mod columns {
             let mail_deliberate = mail_navigation || selected || pointer;
             mail_focus::retire_moved_reentry_anchor(bp,f,ctx,mail_navigation);
             let mail_return = mail_focus::finish_reentry_focus(bp,f,ctx,mail_deliberate);
-            let mail_anchor = mail_focus::email_reentry_anchor(bp,f,ctx,entry.is_some(),mail_deliberate);
+            let passive_retry = mail_focus::finish_passive_retry(bp,f,ctx,mail_deliberate || entry.is_some());
+            let mail_anchor = passive_retry.or_else(||mail_focus::email_reentry_anchor(bp,f,ctx,entry.is_some(),mail_deliberate));
             let bounds = |target| rendered_rows.iter().find(|(id,_,_)| *id == target).copied();
             let mut mail_anchor_reveal = false;
             if let Some(found) = mail_return.and_then(bounds) {
