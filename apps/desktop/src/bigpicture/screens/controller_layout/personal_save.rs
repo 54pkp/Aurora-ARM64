@@ -101,6 +101,22 @@ struct Request {
     startup:Option<String>,
 }
 impl Request {
+    fn author_readback_matches(planned:&LayoutDocument,planned_key:&str,
+        readback:&ActionSetContext,revision:u64,digest:&str,key:&str)->bool {
+        readback.document==*planned && readback.revision==revision && readback.digest==digest && planned_key==key
+    }
+    fn author_plan(&self,author:&action_set_editor::Operation,source:&ActionSetContext)
+        ->Result<(LayoutDocument,String),&'static str>{
+        let mut doc=source.document.clone();
+        let key=author.edit(&mut doc,&self.draft)?;
+        Ok((doc,key))
+    }
+    fn author_success(&self,readback:&ActionSetContext,key:String)->PrivateSetResult {
+        if let PrivateSetOperation::Author(action_set_editor::Operation::AddLayer{parent})=&self.op {
+            PrivateSetResult::LayerAdded(AddedLayerReceipt{parent:parent.clone(),key,revision:readback.revision,
+                digest:readback.digest.clone(),identity:readback.scope.clone()})
+        } else { PrivateSetResult::AuthorSaved }
+    }
     fn capture(edit:&PrivateSetEdit)->Self{
         Self{proof:edit.proof.clone(),source:edit.source.clone(),op:edit.op.clone(),
             draft:edit.draft.clone(),startup:edit.startup_choice.clone()}
@@ -249,8 +265,7 @@ fn work(request:&Request,lease:&Lease)->Receipt{
     if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op
         && author_selected.as_deref()!=Some(parent.as_str()){return Receipt::rejected();}
     let author_plan=if let PrivateSetOperation::Author(author)=&request.op{
-        let mut draft=current.document.clone();
-        let Ok(key)=author.edit(&mut draft,&request.draft)else{return Receipt::rejected();};
+        let Ok((draft,key))=request.author_plan(author,&current)else{return Receipt::rejected();};
         if let action_set_editor::Operation::CopyBase{parent}=author {
             let (_,sets)=client::parse_vdf_summary(&draft.write());
             if !copy_projection_matches(&sets,parent,&key,&request.draft){return Receipt::rejected();}
@@ -290,7 +305,7 @@ fn work(request:&Request,lease:&Lease)->Receipt{
     let post=||request.selection_current(revision,lease)
         && client::preferences_revision()==readback.preferences;
     let base_index=if let Some((draft,planned_key))=author_plan{
-        if readback.document!=draft || readback.revision!=revision || readback.digest!=digest || planned_key!=key{
+        if !Request::author_readback_matches(&draft,&planned_key,&readback,revision,&digest,&key){
             return unconfirmed();
         }
         if let PrivateSetOperation::Author(action_set_editor::Operation::CopyBase{parent})=&request.op
@@ -323,7 +338,9 @@ fn work(request:&Request,lease:&Lease)->Receipt{
             let Some((index,_))=indices.next()else{return unconfirmed();};
             if indices.next().is_some() || !post() || !save_selection(request,&readback,index,lease){return unconfirmed();}
         }
-        PrivateSetResult::AuthorSaved
+        // All confirmations (including the stable plan key and independent
+        // document reread) passed. No title/index reconstruction on return.
+        request.author_success(&readback,key)
     };
     if !post(){return unconfirmed();}
     Receipt{result,revision:Some(revision)}
@@ -1380,6 +1397,85 @@ impl RenamePending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_private_new_layer_returns_to_exact_saved_key_not_add_again(){
+        use action_set_editor::{Operation, AuthorRow};
+        use crate::bigpicture::focus::{Focus,Scroller};
+        let visit=Visit{owner:76561197960265729,game:42,opened:5};
+        let choice=BindingChoice::Custom(client::LayoutId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap());
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"} "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let op=Operation::AddLayer{parent:"Walk".into()};
+        for name in ["First","Second","Third"] { op.edit(&mut doc,name).unwrap(); }
+        let (_,sets)=client::parse_vdf_summary(&doc.write());
+        let src=ActionSetContext{document:doc,digest:"before".into(),device:None,endpoint:None,sets,
+            choice:choice.clone(),revision:6,scope:serde_json::json!({"game":42,"layout_sha256":"before"}),
+            root:PathBuf::from("offline"),install:None,preferences:2,actor_login:4,ui_login:9};
+        let proof=DisplayKey{visit,actor_login:4,ui_login:9,preferences:2,revision:6,root:src.root.clone(),
+            copy:None,choice,selected:None,endpoint:None,roster:vec![],auto_source:None,personal_turn:None};
+        let request=Request{proof:proof.clone(),source:src.clone(),op:PrivateSetOperation::Author(op.clone()),
+            draft:"Nouvelle couche".into(),startup:None};
+        let (plan,key)=request.author_plan(&op,&src).unwrap();
+        let mut observed=src.clone();
+        observed.document=LayoutDocument::parse(&plan.write()).unwrap();
+        observed.sets=client::parse_vdf_summary(&observed.document.write()).1;
+        observed.digest="after".into();observed.revision=7;observed.scope["layout_sha256"]="after".into();
+        assert!(Request::author_readback_matches(&plan,&key,&observed,7,"after",&key));
+        assert!(!Request::author_readback_matches(&plan,&key,&observed,6,"after",&key));
+        assert!(!Request::author_readback_matches(&plan,&key,&observed,7,"after","another"));
+        assert!(!Request::author_readback_matches(&plan,&key,&src,7,"after",&key));
+        let PrivateSetResult::LayerAdded(layer)=request.author_success(&observed,key.clone())else{panic!("no layer receipt")};
+        let mut rows=action_set_editor::rows(&observed);
+        let target=Operation::RenameLayer{parent:"Walk".into(),key:key.clone()};
+        // Captions may collide and checked rows can reorder; keys never do.
+        for (_,label,_) in &mut rows { *label="same title".into(); }
+        rows.reverse();
+        assert_eq!(layer.resolve(&proof,visit,&observed,&rows),Some(target.clone()));
+        assert!(layer.resolve(&proof,Visit{opened:6,..visit},&observed,&rows).is_none());
+        let mut other=observed.clone();other.ui_login+=1;
+        assert!(layer.resolve(&proof,visit,&other,&rows).is_none());
+        other=observed.clone();other.scope["layout_sha256"]="different".into();
+        assert!(layer.resolve(&proof,visit,&other,&rows).is_none());
+        let mut missing=rows.clone();missing.retain(|(r,_,_)|r!=&target);
+        assert!(layer.resolve(&proof,visit,&observed,&missing).is_none());
+        let mut ambiguous=rows;ambiguous.push((target.clone(),"same title".into(),true));
+        assert!(layer.resolve(&proof,visit,&observed,&ambiguous).is_none());
+
+        for scale in [1.0_f32,1.5] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();let mut scroll=Scroller::default();
+            let screen=Rect::from_min_size(pos2(0.,0.),vec2(460.,210.));
+            let id=Id::unique(("bp-private-author",visit.owner,visit.game,visit.opened,3u64,target.stable_id()));
+            let mut accepted=0;
+            for n in 0..5 {
+                let mut activated=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    focus.begin(ui,None,n==0||n==4);
+                    let y=340.*scale-scroll.pos;
+                    let base=Rect::from_min_size(pos2(4.,y),vec2(440.,46.*scale));
+                    let row=AuthorRow::measure(ui.painter(),base,scale,"Nouvelle couche / \u{65b0}\u{5c42}");
+                    let control=cfg_paint::BindingRowControlLayout::compute(row.card,scale).inline_action_btn;
+                    if n==0 {
+                        focus.take_press();focus.suppress_drawer_pointer();
+                        scroll.reveal(control.top(),control.bottom(),screen.height(),4.*scale);
+                    }
+                    let hit=focus.item(ui,id,control,screen,Place::Page);
+                    row.paint(ui.painter(),scale,hit.focused,"Rename",cfg_paint::ControlVisualState::Normal,egui::Color32::WHITE);
+                    activated=hit.activated && hit.response.as_ref().is_some_and(|r|editor_control_fully_visible(control,screen,r.rect));
+                    focus.end(&[id],id);
+                });
+                textures.finish(&mut out);
+                assert_eq!(activated,n==4);
+                if activated {accepted+=1;}
+                scroll.pos=scroll.target;
+            }
+            assert!(scroll.target>0.0);
+            assert_eq!(accepted,1);
+        }
+    }
 
     #[test]
     fn m28u_duplicate_target_isolates_game_owner_device_and_rejects_ambiguous() {
