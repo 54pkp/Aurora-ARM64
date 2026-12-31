@@ -2334,10 +2334,14 @@ pub(super) fn append_observed_rows_phase(
         usage.omitted_copies, retained, false, !played.is_empty());
     let mut games = view.games;
     titles.sort(&mut games, order, played);
-    let local = CopyProjection::new(entry);
-    let index = projection.filter(|p| std::ptr::eq(p.entry, entry)).unwrap_or(&local);
+    let shared = projection.filter(|p| std::ptr::eq(p.entry, entry));
+    let local = shared.is_none().then(|| CopyProjection::new(entry));
     append_ranked_volume_items(out, games, media, order, |game| {
-        let Some(copy) = index.get(game.app_id) else {
+        let copy = match shared {
+            Some(index) => index.get(game.app_id),
+            None => local.as_ref().and_then(|index| index.get(game.app_id)),
+        };
+        let Some(copy) = copy else {
             // An exact accounted secondary root can display its copies but
             // cannot grant the legacy Inspect/Manage action or publish cards.
             return Row::Info { label: game.name, value: list_amount(game.bytes) };
