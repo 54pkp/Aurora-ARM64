@@ -308,6 +308,17 @@ pub(crate) fn show_settings_options(
     show_settings_catalog(ui, focus, screen, id, options, selected, css, scale, None, cancel)
 }
 
+/// The guard belongs to this exact source on this frame. Cancel is never
+/// a guarded device; read-only choices remain navigable to read their reason.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_guarded_settings_options(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, css: f32, scale: f32, cancel: Option<usize>, denied: &[Option<String>],
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
+        None, cancel, true, CompatPickerPass::Guarded(denied))
+}
+
 /// Nested Settings catalogue: More is a navigation row, not a saved option,
 /// and a child deliberately has neither More nor a fictitious Cancel row.
 #[allow(clippy::too_many_arguments)]
@@ -332,7 +343,8 @@ pub(crate) fn show_compatibility_tool_options(
 /// Distinct native entry points: clipped Settings rows reveal before a new
 /// confirmation; a fenced Properties repaint can retain a witnessed row only.
 #[derive(Clone, Copy)]
-enum CompatPickerPass {
+enum CompatPickerPass<'a> {
+    Guarded(&'a [Option<String>]),
     Normal,
     RevealClipped,
     WitnessedRepaint(Option<usize>),
@@ -342,8 +354,10 @@ enum CompatPickerPass {
 fn show_catalog_impl(
     ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, menu: Menu, options: &[&str],
     selected: Option<usize>, unit: f32, scale: f32, title: &str,
-    submenu: Option<usize>, cancel: Option<usize>, settings: bool, pass: CompatPickerPass,
+    submenu: Option<usize>, cancel: Option<usize>, settings: bool, pass: CompatPickerPass<'_>,
 ) -> SpDropdownOutcome {
+    let available = |i: usize| match pass { CompatPickerPass::Guarded(guards) if cancel != Some(i) =>
+        matches!(guards.get(i), Some(None)), _ => true };
     let compatibility_reveal = matches!(pass, CompatPickerPass::RevealClipped);
     let compat_repaint = match pass {
         CompatPickerPass::WitnessedRepaint(candidate) => Some(candidate),
@@ -562,9 +576,13 @@ fn show_catalog_impl(
         let target_fits = visible.is_positive() && visible.height() + 0.01 >= min_hit;
         // Keep all IDs in the controller's order, but give pointer input only
         // to a real-sized visible target, never to clipped slivers or drags.
+        let allowed = available(i);
         let hit = focus.item(ui, row_id(i), rect,
-            if target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
-        if let Some(response) = &hit.response {
+            if allowed && target_fits && !scrolling { body } else { Rect::NOTHING }, Place::Page);
+        // Keep a readable real widget at the same geometry. Do not register a
+        // click target or play a confirmation cue for a disabled choice.
+        let passive = (!allowed && visible.is_positive()).then(|| ui.interact(visible, row_id(i), egui::Sense::hover()));
+        if let Some(response) = hit.response.as_ref().or(passive.as_ref()) {
             response.widget_info(|| {
                 let navigation = submenu == Some(i) || cancel == Some(i);
                 if settings && submenu == Some(i) {
@@ -574,11 +592,11 @@ fn show_catalog_impl(
                 } else {
                     egui::WidgetInfo::selected(
                         if navigation { egui::WidgetType::Button } else { egui::WidgetType::RadioButton },
-                        ui.is_enabled(), selected == Some(i), *label)
+                        ui.is_enabled() && available(i), selected == Some(i), *label)
                 }
             });
         }
-        if hit.activated && !scrolling && !wheel_reflow && !reveal_only {
+        if hit.activated && available(i) && !scrolling && !wheel_reflow && !reveal_only {
             let pointer_pick = hit.response.as_ref().is_some_and(|response| response.clicked());
             let fully_revealed = rect.top() + 0.01 >= body.top()
                 && rect.bottom() - 0.01 <= body.bottom();
@@ -600,7 +618,9 @@ fn show_catalog_impl(
         if !visible.is_positive() { continue; }
         let checked = selected == Some(i);
         let focused = focus.current == Some(row_id(i));
-        let ink = if focused { colors.focus_ink } else { colors.ink };
+        let ink = if focused { colors.focus_ink } else if !available(i) && !access.contrast {
+            colors.ink.gamma_multiply(0.78)
+        } else { colors.ink };
         if focused {
             p.rect_filled(rect, 0, colors.focus);
         } else if settings {

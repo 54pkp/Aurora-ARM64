@@ -419,7 +419,7 @@ fn native_region_catalog(regions: Vec<(String, String)>) -> Vec<(String, String)
 // shape. An empty entry list cannot commit, including stale modal callbacks.
 fn unavailable_download_choice(key: &str, label: &str, note: &str, value: String) -> Row {
     choice(key, label, note, value, true, true, StepAct {
-        menu: Some(ChoiceOptions { entries: Vec::new(), selected: None }),
+        menu: Some(ChoiceOptions { entries: Vec::new(), selected: None, denied: None }),
         run: Box::new(|_, _, _, _| {}),
     })
 }

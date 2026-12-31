@@ -509,6 +509,13 @@ struct BtForgetObservation {
 
 #[cfg(any(test, target_os = "linux"))]
 impl BtForgetObservation {
+    fn scan_controller(&self) -> Option<ScanController> {
+        // Device1 metadata completeness is only relevant to paired-device removal, not to the controller itself.
+        if !self.powered || !self.owner.starts_with(':') || self.adapter != DEFAULT_ADAPTER { return None; }
+        Some(ScanController { owner: self.owner.clone(), path: format!("/org/bluez/{}", self.adapter),
+            address: normalize_mac(self.adapter_address.as_deref()?).ok()? })
+    }
+
     fn same_complete_controller(&self, expected: &BtDeviceWitness) -> bool {
         self.complete && self.powered && self.owner == expected.owner
             && self.adapter == expected.adapter
@@ -2048,6 +2055,50 @@ pub(crate) enum DiscoveryStatus {
     Terminal(DiscoveryOutcome),
 }
 
+// Controller evidence is independent of Device1 rows: a verified, empty
+// inventory is valid; missing owner/address or ambiguous rfkill is not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanController {
+    owner: String,
+    path: String,
+    address: String,
+}
+
+#[cfg(test)]
+pub(crate) fn offline_scan_controller(owner: &str, address: &str) -> Option<ScanController> {
+    BtForgetObservation { owner: owner.into(), adapter: DEFAULT_ADAPTER.into(),
+        adapter_address: Some(address.into()), powered: true, complete: true, target_path_present: false,
+        witnesses: Vec::new() }.scan_controller()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScanOrigin {
+    controller: ScanController,
+    radio: RfkillEntry,
+}
+
+impl ScanOrigin {
+    pub(crate) fn from_inventory(controller: Option<&ScanController>, rows: &[RfkillEntry]) -> Option<Self> {
+        let radio = find_bluetooth_rfkill(rows)?;
+        if radio.soft_blocked || radio.hard_blocked { return None; }
+        let controller = controller?;
+        if controller.path != format!("/org/bluez/{}", radio.name) { return None; }
+        Some(Self { controller: controller.clone(), radio: radio.clone() })
+    }
+
+    fn bind_worker(&self, rows: &[RfkillEntry], request: &BluetoothDiscovery, binding: DiscoveryBinding)
+        -> Result<(), DiscoveryOutcome> {
+        let Some(radio) = find_bluetooth_rfkill(rows) else { return Err(DiscoveryOutcome::AdapterChanged); };
+        if radio.index != self.radio.index || radio.name != self.radio.name || radio.kind != self.radio.kind
+            || self.controller.owner != binding.owner || self.controller.path != binding.adapter
+            || self.controller.address != binding.adapter_address {
+            return Err(DiscoveryOutcome::AdapterChanged);
+        }
+        if radio.soft_blocked || radio.hard_blocked { return Err(DiscoveryOutcome::Blocked); }
+        request.bind(binding).then_some(()).ok_or(DiscoveryOutcome::Cancelled)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DiscoveryBinding {
     generation: u64,
@@ -2484,11 +2535,12 @@ pub(crate) mod native {
     }
 
     pub(crate) async fn bound_snapshot(bus: &Connection, name: &str)
-        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>), BtNativeFailure>
+        -> Result<(BluetoothAdapterState, Vec<BluetoothDeviceInfo>, Vec<BtDeviceWitness>, Option<ScanController>), BtNativeFailure>
     {
         let (adapter, mut devices, observations) = observe_inventory(bus, name, None).await?;
         devices.sort_by(cmp_devices_for_settings);
-        Ok((adapter, devices, observations.witnesses))
+        let controller = observations.scan_controller();
+        Ok((adapter, devices, observations.witnesses, controller))
     }
 
     async fn observe_inventory(bus: &Connection, name: &str, expected: Option<&BtDeviceWitness>)
@@ -3001,45 +3053,52 @@ pub(crate) mod native {
     }
 
     pub(crate) async fn scan(
-        name: &str,
+        origin: &ScanOrigin,
+        rfkill: impl std::future::Future<Output = Vec<RfkillEntry>> + Send,
         request: &BluetoothDiscovery,
         changed: impl Fn() + Send,
     ) -> DiscoveryOutcome {
         use futures_util::StreamExt;
         use zbus::Proxy;
 
-        let Ok(adapter) = hci_path(name) else { return DiscoveryOutcome::Unavailable };
+        if request.was_stopped() { return DiscoveryOutcome::Cancelled; }
+        let Ok(adapter) = hci_path(&origin.radio.name) else { return DiscoveryOutcome::Unavailable };
         let expiry = tokio::time::Instant::from_std(request.startup_deadline());
         let setup = tokio::time::timeout_at(expiry, async {
             // A unique client connection for this request only. Scope loss or
             // a missing Stop reply drops it to release only its own discovery.
-            let bus = Connection::system().await.map_err(|_| ())?;
-            let owner = bluez_owner(&bus).await?;
+            let bus = Connection::system().await.map_err(|_| DiscoveryOutcome::Unavailable)?;
+            let owner = bluez_owner(&bus).await.map_err(|_| DiscoveryOutcome::Unavailable)?;
+            if owner.as_str() != origin.controller.owner { return Err(DiscoveryOutcome::AdapterChanged); }
             let object_manager = Proxy::new(&bus, owner.as_str(), "/",
-                "org.freedesktop.DBus.ObjectManager").await.map_err(|_| ())?;
+                "org.freedesktop.DBus.ObjectManager").await.map_err(|_| DiscoveryOutcome::Unavailable)?;
             let props = Proxy::new(&bus, owner.as_str(), adapter.as_str(), PROPS)
-                .await.map_err(|_| ())?;
+                .await.map_err(|_| DiscoveryOutcome::Unavailable)?;
             let dbus = Proxy::new(&bus, "org.freedesktop.DBus", "/org/freedesktop/DBus",
-                "org.freedesktop.DBus").await.map_err(|_| ())?;
-            let removed = object_manager.receive_signal("InterfacesRemoved").await.map_err(|_| ())?;
+                "org.freedesktop.DBus").await.map_err(|_| DiscoveryOutcome::Unavailable)?;
+            let removed = object_manager.receive_signal("InterfacesRemoved").await.map_err(|_| DiscoveryOutcome::Unavailable)?;
             let power = props.receive_signal_with_args("PropertiesChanged", &[(0, ADAPTER)])
-                .await.map_err(|_| ())?;
+                .await.map_err(|_| DiscoveryOutcome::Unavailable)?;
             let owners = dbus.receive_signal_with_args("NameOwnerChanged", &[(0, SERVICE)])
-                .await.map_err(|_| ())?;
+                .await.map_err(|_| DiscoveryOutcome::Unavailable)?;
             let reply = bus.call_method(Some(owner.as_str()), adapter.as_str(), Some(PROPS),
-                "GetAll", &(ADAPTER,)).await.map_err(|_| ())?;
-            let values: Properties = reply.body().deserialize().map_err(|_| ())?;
+                "GetAll", &(ADAPTER,)).await.map_err(|_| DiscoveryOutcome::Unavailable)?;
+            let values: Properties = reply.body().deserialize().map_err(|_| DiscoveryOutcome::Unavailable)?;
             if values.get("Powered").and_then(|v| bool::try_from(v).ok()) != Some(true) {
-                return Err(());
+                return Err(DiscoveryOutcome::Unavailable);
             }
             let adapter_address = values.get("Address").and_then(|v| <&str>::try_from(v).ok())
-                .and_then(|mac| normalize_mac(mac).ok()).ok_or(())?;
-            if bluez_owner(&bus).await? != owner { return Err(()); }
-            Ok((bus, owner, adapter_address, removed, power, owners))
+                .and_then(|mac| normalize_mac(mac).ok()).ok_or(DiscoveryOutcome::Unavailable)?;
+            if adapter_address != origin.controller.address { return Err(DiscoveryOutcome::AdapterChanged); }
+            let rows = rfkill.await;
+            if bluez_owner(&bus).await.map_err(|_| DiscoveryOutcome::Unavailable)? != owner {
+                return Err(DiscoveryOutcome::AdapterChanged);
+            }
+            Ok((bus, owner, adapter_address, rows, removed, power, owners))
         }).await;
-        let (bus, owner, adapter_address, mut removed, mut power, mut owners) = match setup {
+        let (bus, owner, adapter_address, rows, mut removed, mut power, mut owners) = match setup {
             Ok(Ok(bound)) => bound,
-            Ok(Err(())) => return DiscoveryOutcome::Unavailable,
+            Ok(Err(reason)) => return reason,
             Err(_) => return DiscoveryOutcome::StartTimedOut,
         };
         let Some(connection) = bus.unique_name() else { return DiscoveryOutcome::Unavailable };
@@ -3050,7 +3109,7 @@ pub(crate) mod native {
             owner: owner.as_str().to_owned(),
             connection: connection.as_str().to_owned(),
         };
-        if !request.bind(binding.clone()) { return DiscoveryOutcome::Cancelled; }
+        if let Err(outcome) = origin.bind_worker(&rows, request, binding.clone()) { return outcome; }
         let scope_lost = async {
             loop {
                 tokio::select! {
@@ -3597,6 +3656,59 @@ mod w22_bluetooth_discovery_tests {
             DiscoveryStatus::Terminal(DiscoveryOutcome::TimedOut));
     }
 
+    fn scan_inventory(owner: &str, address: &str) -> BtForgetObservation {
+        BtForgetObservation { owner: owner.into(), adapter: DEFAULT_ADAPTER.into(),
+            adapter_address: Some(address.into()), powered: true, complete: true,
+            target_path_present: false, witnesses: Vec::new() }
+    }
+
+    #[test]
+    fn w53_bt_scan_request_requires_click_controller_before_start() {
+        let mut rows = sample_rfkill();
+        rows[0].soft_blocked = false;
+        let a = scan_inventory(":1.100", "02:00:00:00:00:01");
+        let b = scan_inventory(":1.101", "02:00:00:00:00:02");
+        let origin = |inv: &BtForgetObservation| ScanOrigin::from_inventory(inv.scan_controller().as_ref(), &rows);
+        assert!(a.witnesses.is_empty());
+        let shown = origin(&a).unwrap();
+        let mut unknown = scan_inventory(":1.100", "02:00:00:00:00:01");
+        unknown.complete = false;
+        assert!(origin(&unknown).is_some(), "device-level attribution is not controller identity");
+        unknown.adapter_address = None;
+        assert!(origin(&unknown).is_none());
+        assert!(ScanOrigin::from_inventory(a.scan_controller().as_ref(), &[]).is_none());
+        let mut changed_radio = rows.clone();
+        changed_radio[0].index += 1;
+        for (owner, address, radio) in [
+            (":1.101", "02:00:00:00:00:01", rows.as_slice()),
+            (":1.100", "02:00:00:00:00:02", rows.as_slice()),
+            (":1.100", "02:00:00:00:00:01", changed_radio.as_slice()),
+        ] {
+            let visit = BluetoothScanSession::new_default();
+            let req = visit.worker();
+            let mut found = binding(&req, ":1.42");
+            found.owner = owner.into(); found.adapter_address = address.into();
+            assert_eq!(shown.bind_worker(radio, &req, found.clone()), Err(DiscoveryOutcome::AdapterChanged));
+            assert!(!req.can_start(&found) && !req.claim_stop(&found));
+            req.finish(DiscoveryOutcome::AdapterChanged);
+            assert_eq!(visit.status_at(Instant::now()), DiscoveryStatus::Terminal(DiscoveryOutcome::AdapterChanged));
+        }
+        for inv in [a, b] {
+            let visit = BluetoothScanSession::new_default();
+            let req = visit.worker();
+            let mut found = binding(&req, ":1.43");
+            found.owner = inv.owner.clone(); found.adapter_address = inv.adapter_address.clone().unwrap();
+            let clicked = origin(&inv).unwrap();
+            assert_eq!(clicked.bind_worker(&rows, &req, found.clone()), Ok(()));
+            assert!(clicked.bind_worker(&rows, &req, found.clone()).is_err());
+            assert!(req.can_start(&found));
+            assert_eq!(visit.status_at(Instant::now()), DiscoveryStatus::Starting);
+            assert!(req.accept_started(&found, Instant::now()).is_some());
+            assert!(req.claim_stop(&found));
+            assert!(!req.claim_stop(&found));
+        }
+    }
+
     #[tokio::test]
     async fn fake_bus_late_start_on_cancel_or_leave_stops_only_its_own_connection_once() {
         use std::sync::atomic::AtomicUsize;
@@ -3604,7 +3716,11 @@ mod w22_bluetooth_discovery_tests {
             let scan = BluetoothScanSession::new_default();
             let request = scan.worker();
             let own = binding(&request, ":1.8");
-            assert!(request.bind(own.clone()));
+            let mut rows = sample_rfkill();
+            rows[0].soft_blocked = false;
+            let observed = scan_inventory(&own.owner, &own.adapter_address);
+            let click = ScanOrigin::from_inventory(observed.scan_controller().as_ref(), &rows).unwrap();
+            assert_eq!(click.bind_worker(&rows, &request, own.clone()), Ok(()));
             let other = BluetoothScanSession::new_default();
             let other_worker = other.worker();
             assert!(other_worker.bind(binding(&other_worker, ":1.9")));

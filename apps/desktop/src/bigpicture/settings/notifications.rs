@@ -4162,6 +4162,7 @@ mod notif_persist_tests {
             section, row: Id::new(("synthetic-notification-option", section)),
             title: "Fixture".into(), value: "First".into(),
             options: ChoiceOptions {
+                denied: None,
                 entries: vec![("one".into(), "First".into()), ("two".into(), "Second".into())],
                 selected: Some(0),
             },
