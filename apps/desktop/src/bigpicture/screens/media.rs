@@ -876,6 +876,7 @@ struct Album {
     path: PathBuf,
     game_shots: Vec<(Arc<File>, PathBuf)>,
     incomplete_game_shots: bool,
+    recording_read: RecordingRead,
     recordings_dir: Option<Arc<File>>,
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
@@ -1246,7 +1247,7 @@ fn scan_filtered(
     current: &impl Fn() -> bool,
 ) -> std::io::Result<Option<(Album, Option<ViewerIndex>)>> {
     scan_filtered_in_recordings(root,owner,game,shared,order,tab,viewer,foreground,
-        recording::default_recordings_dir(),current)
+        private_recording_source(shared, tab, recording::default_recordings_dir), current)
 }
 
 fn scan_filtered_in_recordings(
@@ -1380,6 +1381,46 @@ impl GameShotReadCoverage {
     }
 }
 
+// Coverage is presentation only. These rows still pass all existing
+// account, signed-asset, path, file identity and payload checks below.
+fn private_recording_source<T>(shared: bool, tab: MediaTab, source: impl FnOnce() -> Option<T>) -> Option<T> {
+    (!shared && tab != MediaTab::Screenshots).then(source).flatten()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingRead { Complete, Unavailable, Incomplete }
+
+fn read_recording_directory<D, E, I: IntoIterator<Item = std::io::Result<E>>>(
+    open: impl FnOnce() -> std::io::Result<Option<D>>,
+    list: impl FnOnce(&D) -> std::io::Result<I>,
+    current: impl Fn() -> bool,
+) -> std::io::Result<(RecordingRead, Option<(D, Vec<E>)>)> {
+    let check = || if current() { Ok(()) } else { Err(std::io::ErrorKind::Interrupted) };
+    check()?;
+    let dir = match open() {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Ok((RecordingRead::Complete, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((RecordingRead::Complete, None)),
+        Err(_) => return Ok((RecordingRead::Unavailable, None)),
+    };
+    check()?;
+    let iter = match list(&dir) {
+        Ok(iter) => iter,
+        Err(_) => return Ok((RecordingRead::Unavailable, None)),
+    };
+    let mut coverage = RecordingRead::Complete;
+    let mut entries = Vec::new();
+    for result in iter {
+        check()?;
+        match result {
+            Ok(entry) => entries.push(entry),
+            Err(_) => coverage = RecordingRead::Incomplete,
+        }
+    }
+    check()?;
+    Ok((coverage, Some((dir, entries))))
+}
+
 fn game_shot_dir_still_named(dir: &File, path: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let held = dir.metadata()?;
@@ -1403,6 +1444,19 @@ fn scan_filtered_with_game_dir_open(
     dirs: &mut ViewerDirs,
     current: &impl Fn() -> bool,
     open_child: &impl Fn(&Path) -> std::io::Result<File>,
+) -> std::io::Result<Option<Album>> {
+    scan_filtered_with_readers(root, owner, game, shared, order, tab, recordings_root,
+        owner_assets, dirs, current, open_child, &open_dir_no_symlinks, &|p| std::fs::read_dir(p))
+}
+
+fn scan_filtered_with_readers<I: IntoIterator<Item = std::io::Result<std::fs::DirEntry>>>(
+    root: &Path, owner: u64, game: AppId, shared: bool, order: SortOrder, tab: MediaTab,
+    recordings_root: Option<&Path>,
+    owner_assets: Option<&std::collections::BTreeMap<PathBuf, recording::RecordingAssetReceipt>>,
+    dirs: &mut ViewerDirs, current: &impl Fn() -> bool,
+    open_child: &impl Fn(&Path) -> std::io::Result<File>,
+    open_recordings: &impl Fn(&Path) -> std::io::Result<Option<File>>,
+    read_recordings: &impl Fn(&Path) -> std::io::Result<I>,
 ) -> std::io::Result<Option<Album>> {
     viewer_checkpoint(current)?;
     let (base, path) = source(root, owner, game, shared, || {
@@ -1575,20 +1629,19 @@ fn scan_filtered_with_game_dir_open(
     // `All` and `Clips` tabs with strict `O_NOFOLLOW` checks (Steam VDFs stay 100% read-only).
     let mut recordings_dir = None;
     let mut recordings_path = None;
-    if !shared
-        && tab != MediaTab::Screenshots
-        && let Some(rec_root) = recordings_root
-        && rec_root.is_absolute()
-        && let Ok(Some(rec_fd)) = open_dir_no_symlinks(rec_root)
+    let mut recording_read = RecordingRead::Complete;
+    if !shared && tab != MediaTab::Screenshots
+        && let Some(rec_root) = recordings_root.filter(|p| p.is_absolute())
     {
-        let before = dirs.opened(&rec_fd);
-        if let Ok(iter) = std::fs::read_dir(fd(&rec_fd)) {
-            let mut entries = Vec::new();
-            for entry in iter.flatten() {
-                viewer_checkpoint(current)?;
-                entries.push(entry);
-            }
-            viewer_checkpoint(current)?;
+        let (coverage, listing) = read_recording_directory(
+            || open_recordings(rec_root).map(|dir| dir.map(|dir| {
+                let before = dirs.opened(&dir);
+                (dir, before)
+            })),
+            |(dir, _)| read_recordings(&fd(dir)), current,
+        )?;
+        recording_read = coverage;
+        if let Some(((rec_fd, before), mut entries)) = listing {
             entries.sort_unstable_by_key(|entry| entry.file_name());
             let mut seen = std::collections::HashSet::new();
             for entry in entries {
@@ -1655,15 +1708,17 @@ fn scan_filtered_with_game_dir_open(
                     source: EntrySource::Recordings,
                 });
             }
+            dirs.recordings = dirs.unchanged(&rec_fd, before);
+            recordings_dir = Some(rec_fd);
+            recordings_path = Some(rec_root.to_path_buf());
         }
-        dirs.recordings = dirs.unchanged(&rec_fd, before);
-        recordings_dir = Some(rec_fd);
-        recordings_path = Some(rec_root.to_path_buf());
     }
 
     viewer_checkpoint(current)?;
-    let incomplete_game_shots = game_shot_coverage.finish(!files.is_empty())?;
-    if primary_dir.is_none() && files.is_empty() && !incomplete_game_shots {
+    // Keep independent recording failure in the same scoped reply even if
+    // the screenshot scan was also incomplete.
+    let incomplete_game_shots = game_shot_coverage.finish(!files.is_empty() || recording_read != RecordingRead::Complete)?;
+    if primary_dir.is_none() && files.is_empty() && !incomplete_game_shots && recording_read == RecordingRead::Complete {
         return Ok(None);
     }
 
@@ -1682,6 +1737,7 @@ fn scan_filtered_with_game_dir_open(
         path,
         game_shots,
         incomplete_game_shots,
+        recording_read,
         recordings_dir: recordings_dir.map(Arc::new),
         recordings_path,
         names,
@@ -2194,7 +2250,7 @@ impl Album {
         &self, had_previous_path: bool, previous_index: Option<usize>,
         was_inspected: bool, origin: Option<&MediaD01Origin>,
     ) -> bool {
-        self.incomplete_game_shots && had_previous_path
+        (self.incomplete_game_shots || self.recording_read != RecordingRead::Complete) && had_previous_path
             && match origin {
                 Some(old) => old.requested_index(self).is_none(),
                 None => was_inspected || previous_index.is_none(),
@@ -3399,6 +3455,24 @@ fn all_game_shot_scan_notice(same: bool, game: AppId, tab: MediaTab, failed: boo
     else { None }
 }
 
+fn local_scan_notice(same: bool, game: AppId, shared: bool, tab: MediaTab, failed: bool,
+    album: Option<&Album>) -> Option<String>
+{
+    let shots = all_game_shot_scan_notice(same, game, tab, failed, album)
+        .map(|message| format!("{} · {message}", t!("Screenshots")));
+    let recording = if same && !shared && tab != MediaTab::Screenshots {
+        album.and_then(|a| match a.recording_read {
+            RecordingRead::Unavailable => Some(t!("Unavailable")),
+            RecordingRead::Incomplete => Some(t!("Scan incomplete")),
+            RecordingRead::Complete => None,
+        }).map(|message| format!("{} · {message}", t!("Game Recording")))
+    } else { None };
+    match (shots, recording) {
+        (Some(shots), Some(recording)) => Some(format!("{shots} / {recording}")),
+        (shots, recording) => shots.or(recording),
+    }
+}
+
 fn cloud_coverage_message(coverage: CloudGalleryCoverage) -> Option<String> {
     match coverage {
         CloudGalleryCoverage::Offline => Some(format!("{} · {}", t!("Cloud screenshots"), t!("Offline"))),
@@ -3470,6 +3544,132 @@ fn steam_shelf_input_fence(fenced: &mut bool, projection_changed: bool, contact_
     let block = *fenced || projection_changed;
     *fenced = block && contact_busy;
     block
+}
+
+// A newly painted retry is a focus destination, not authority for the
+// previous frame's A or an existing physical contact. Keep its actual slot,
+// source and visit rather than matching a label or an ordinal.
+struct RecordingRetryPaint<K> {
+    key: Option<K>,
+    last: Option<u64>,
+    first: Option<u64>,
+    fenced: bool,
+}
+impl<K> Default for RecordingRetryPaint<K> {
+    fn default() -> Self { Self { key: None, last: None, first: None, fenced: false } }
+}
+impl<K: PartialEq> RecordingRetryPaint<K> {
+    fn admits(&mut self, key: Option<K>, frame: u64, contact: bool, returning: bool) -> bool {
+        let adjacent = self.last.is_some_and(|last| last == frame || last.checked_add(1) == Some(frame));
+        let tracking = key.is_some() || self.key.is_some() || self.fenced || self.first == Some(frame);
+        self.last = Some(frame);
+        if !tracking { return true; } // no recording target has been involved
+        if !adjacent || self.key != key || (key.is_some() && returning) { self.first = Some(frame); }
+        self.key = key;
+        !steam_shelf_input_fence(&mut self.fenced, self.first == Some(frame), contact)
+    }
+}
+
+// Reserve room for the full localized message. A sliver is not a retry target.
+fn recording_notice_columns(width: f32, scale: f32, wants_retry: bool) -> (f32, f32) {
+    let width = width.max(0.0);
+    let button = (150.0 * scale).min(width * 0.4);
+    if !wants_retry || !button.is_finite() || button < 44.0 {
+        return (width, 0.0);
+    }
+    ((width - button - 8.0 * scale).max(1.0), button)
+}
+
+#[cfg(test)]
+mod m35l_recording_read_contract {
+    use super::*;
+    use std::io::{Error, ErrorKind, Result};
+    use std::cell::Cell;
+
+    #[test]
+    fn w53_m35l_zoomed_and_narrow_notice_does_not_offer_a_sliver_as_retry() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for width in [0.0, 76.0, 109.0, 110.0, 280.0, 500.0, 1280.0] {
+                for retry in [false, true] {
+                    let (label, button) = recording_notice_columns(width, scale, retry);
+                    assert!(label >= 0.0 && label + button <= width);
+                    if retry && width >= 110.0 {
+                        assert!(button >= 44.0);
+                        assert!(label >= width * 0.6 - 8.0 * scale - 0.001);
+                    } else {
+                        assert_eq!((label, button), (width, 0.0));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m35l_recording_source_scope_does_not_probe_shared_or_screenshots() {
+        for tab in [MediaTab::All, MediaTab::Screenshots, MediaTab::Clips] {
+            assert_eq!(private_recording_source(true, tab, || -> Option<u8> { panic!("shared") }), None);
+        }
+        assert_eq!(private_recording_source(false, MediaTab::Screenshots, || -> Option<u8> { panic!("screenshots") }), None);
+        for tab in [MediaTab::All, MediaTab::Clips] {
+            assert_eq!(private_recording_source(false, tab, || Some(3)), Some(3));
+            assert_eq!(private_recording_source(false, tab, || None::<u8>), None);
+        }
+    }
+
+    #[test]
+    fn w53_m35l_reader_distinguishes_missing_denied_empty_and_interrupted_entries() {
+        let no_list = |_: &()| -> Result<Vec<Result<u8>>> { panic!("unopened source listed") };
+        for absent in [Ok(None), Err(ErrorKind::NotFound.into())] {
+            assert_eq!(read_recording_directory(|| absent, no_list, || true).unwrap(), (RecordingRead::Complete, None));
+        }
+        assert_eq!(read_recording_directory(|| Err(ErrorKind::PermissionDenied.into()), no_list, || true).unwrap(),
+            (RecordingRead::Unavailable, None));
+        assert_eq!(read_recording_directory(|| Ok(Some(())), |_| -> Result<Vec<Result<u8>>> {
+            Err(ErrorKind::PermissionDenied.into()) }, || true).unwrap(), (RecordingRead::Unavailable, None));
+        assert_eq!(read_recording_directory(|| Ok(Some(())), |_| Ok(Vec::<Result<u8>>::new()), || true).unwrap(),
+            (RecordingRead::Complete, Some(((), vec![]))));
+        let results = vec![Ok(1u8), Err(Error::other("fixture I/O")), Ok(2), Err(ErrorKind::Interrupted.into())];
+        assert_eq!(read_recording_directory(|| Ok(Some(())), |_| Ok(results), || true).unwrap(),
+            (RecordingRead::Incomplete, Some(((), vec![1, 2]))));
+        assert_eq!(read_recording_directory(|| Ok(Some(())), |_| Ok(vec![Err::<u8, _>(Error::other("fixture I/O"))]), || true).unwrap(),
+            (RecordingRead::Incomplete, Some(((), vec![]))));
+    }
+
+    #[test]
+    fn w53_m35l_reader_retires_before_open_or_during_enumeration() {
+        assert_eq!(read_recording_directory(|| -> Result<Option<()>> { panic!("retired open") },
+            |_| -> Result<Vec<Result<u8>>> { panic!("retired list") }, || false).unwrap_err().kind(), ErrorKind::Interrupted);
+        let checks = Cell::new(0);
+        let current = || { let n = checks.get(); checks.set(n + 1); n < 3 };
+        assert_eq!(read_recording_directory(|| Ok(Some(())), |_| Ok(vec![Ok(1u8), Ok(2)]),
+            current).unwrap_err().kind(), ErrorKind::Interrupted);
+        assert_eq!(checks.get(), 4);
+    }
+
+    #[test]
+    fn w53_m35l_retry_requires_current_target_on_consecutive_paints_and_new_contact() {
+        let mut gate = RecordingRetryPaint::default();
+        let a = Some((7, 1, 1, 44));
+        let new_visit = Some((7, 2, 1, 44));
+        let list_zoomed = Some((7, 2, 2, 66));
+        assert!(!gate.admits(a, 10, false, false)); // old A cannot follow first paint
+        assert!(!gate.admits(a, 10, false, false)); // same frame layout pass
+        assert!(gate.admits(a, 11, false, false));
+        assert!(!gate.admits(new_visit, 12, true, false));
+        assert!(!gate.admits(new_visit, 13, true, false)); // held contact or release event
+        assert!(!gate.admits(new_visit, 14, false, false)); // neutral frame
+        assert!(gate.admits(new_visit, 15, false, false));
+        assert!(!gate.admits(list_zoomed, 16, true, false));
+        assert!(!gate.admits(None, 17, true, false)); // pending or clipped, no clickable target
+        assert!(!gate.admits(list_zoomed, 18, true, true)); // return to painted retry, never replay
+        assert!(!gate.admits(list_zoomed, 19, false, false));
+        assert!(gate.admits(list_zoomed, 20, false, false));
+        assert!(!gate.admits(list_zoomed, 23, false, false)); // page not painted in between
+        assert!(!gate.admits(None, 24, true, false)); // recovery cannot replay into an unrelated retry
+        assert!(!gate.admits(None, 24, true, false));
+        assert!(!gate.admits(None, 25, false, false));
+        assert!(gate.admits(None, 26, false, false)); // ordinary action resumes after release
+    }
 }
 
 fn steam_shelf_fence_input(
@@ -5780,6 +5980,8 @@ pub(in crate::bigpicture) struct Gallery {
     steam_shelf_signature: Option<u64>,
     steam_list_sections: Vec<MediaListBreak>,
     steam_shelf_pointer_fence: bool,
+    recording_retry_paint: RecordingRetryPaint<(MediaD01Scope, MediaTab, steam_skin_views::MediaViewMode,
+        RecordingRead, Id, Rect)>,
     steam_shelf_anchor: Option<(Id, f32)>,
     steam_shelf_focus_anchor: Option<(Id, f32)>,
     steam_shelf_focus_origin: Option<(Id, MediaD01Origin, usize)>,
@@ -8732,7 +8934,8 @@ impl Gallery {
             let mut proof = None;
             // Bind both the already admitted gallery and its metadata count
             // to this exact recording-root snapshot, not a later lookup.
-            let recording_root = recording::default_recordings_dir();
+            // Shared and screenshot-only shelves must not resolve a private root.
+            let recording_root = private_recording_source(shared, tab, recording::default_recordings_dir);
             let album = match option_snapshot {
                 Some(a) => Ok(Some(a)),
                 None => scan_filtered_in_recordings(&root, owner, id, shared, order, tab, viewer_scope, front, recording_root.clone(), &current)
@@ -10382,6 +10585,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.refresh = true;
     }
 
+    // This legacy stage retains its existing action; recording errors use an
+    // explicit Y refresh, not a newly actionable generic stage.
     let retry_shot_scan = bp.media.pending.is_none()
         && all_game_shot_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref()).is_some();
     if same && hit.activated && !bp.focus.moved {
@@ -10468,8 +10673,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     let gallery = &mut bp.media;
     gallery.update(f.app, ui.ctx(), id, toggle, cycle_sort, next_tab);
-    let local_scan_status = all_game_shot_scan_notice(
-        gallery.same_scope(f.app, id), id, gallery.tab, gallery.failed, gallery.album.as_ref(),
+    let local_scan_status = local_scan_notice(
+        gallery.same_scope(f.app, id), id, gallery.shared, gallery.tab, gallery.failed, gallery.album.as_ref(),
     );
     let p = ui.painter().with_clip_rect(stage_area.intersect(ui.clip_rect()));
     let title = f
@@ -10481,7 +10686,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let title = if gallery.shared { t!("Shared local screenshots") } else { title };
     let y = stage_area.top() + 23.0 * s;
     paint::line(&p, pos2(stage_area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
-    let retry_label = local_scan_status.filter(|_| gallery.pending.is_none())
+    let retry_label = local_scan_status.as_deref().filter(|_| gallery.pending.is_none())
         .map(|message| format!("{} · {} ({})", message, t!("Retry"), "Y"));
     paint::line(
         &p,
@@ -10562,7 +10767,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     } else {
         let text = if gallery.pending.is_some() {
             t!("Loading…")
-        } else if let Some(message) = local_scan_status {
+        } else if let Some(message) = local_scan_status.as_deref() {
             message
         } else if gallery.failed {
             t!("Unable to load local screenshots")
@@ -10732,7 +10937,7 @@ impl MediaD01Origin {
         // occupant of the anchored path. Even a second conflicting version of
         // that path is ambiguous, not a reason to pick the matching copy.
         let len = album.names.len();
-        if album.incomplete_game_shots
+        if album.incomplete_game_shots || album.recording_read != RecordingRead::Complete
             || [album.sources.len(), album.thumb_stamps.len(), album.modified.len(),
                 album.display_times.len(), album.sizes.len(), album.durations.len()]
                 .into_iter().any(|n| n != len)
@@ -11642,10 +11847,21 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let view_mode = bp.media.view_mode;
     let partial_cloud = !page_items.is_empty() && matches!(cloud_coverage,
         CloudGalleryCoverage::Offline | CloudGalleryCoverage::Pending(_) | CloudGalleryCoverage::Failed(_) | CloudGalleryCoverage::Bounded { .. });
-    let local_status = all_game_shot_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref());
+    let local_status = local_scan_notice(same, id, bp.media.shared, bp.media.tab, bp.media.failed, bp.media.album.as_ref());
     let local_status_row = !page_items.is_empty() && local_status.is_some();
+    let rec_read = bp.media.album.as_ref().filter(|_| same && !bp.media.shared && bp.media.tab != MediaTab::Screenshots)
+        .map_or(RecordingRead::Complete, |album| album.recording_read);
+    let local_retry = media_retry_enabled(
+        browse, same, bp.media.pending.is_some(), bp.media.failed || local_status.is_some(), bp.media.shot_error,
+    );
+    let (recording_text_width, recording_button_width) =
+        recording_notice_columns(area.width() - 2.0 * pad_x, scale, local_retry);
+    let recording_galley = local_status.as_ref().filter(|_| local_status_row && rec_read != RecordingRead::Complete)
+        .map(|text| p.layout(text.to_owned(), w::font(16.0 * scale),
+            steam_skin_views::STEAM_TEXT_SECONDARY, recording_text_width.max(1.0)));
     let status_rows = usize::from(partial_cloud) + usize::from(local_status_row);
     let status_row_h = (44.0 * scale).max(44.0)
+        .max(recording_galley.as_ref().map_or(0.0, |g| g.size().y + 4.0 * scale))
         .min(area.height().max(0.0) / status_rows.max(1) as f32);
     let status_h = status_rows as f32 * status_row_h;
     let grid_area = Rect::from_min_max(pos2(area.left(), area.top() + status_h), area.max);
@@ -11663,37 +11879,59 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let grid_p = p.with_clip_rect(grid_clip);
     // Return focus and paint use the same visible Retry button admission.
     let cloud_failed = matches!(cloud_coverage, CloudGalleryCoverage::Failed(_));
-    let local_retry = media_retry_enabled(
-        browse, same, bp.media.pending.is_some(), bp.media.failed || local_status.is_some(), bp.media.shot_error,
-    );
     let cloud_retry = browse && same && cloud_failed;
     let mut retry_cloud_requested = false;
     let mut retry_local_requested = false;
-    let retry_rect = (page_items.is_empty() && (local_retry || cloud_retry))
+    let loading_empty = use_steam_media_loading_grid(same, bp.media.pending.is_some(), bp.media.failed, bp.media.shot_error);
+    let retry_rect = (page_items.is_empty() && !loading_empty && (local_retry || cloud_retry))
         .then(|| {
             let size = vec2((260.0 * scale).min(viewport.width()), (48.0 * scale).max(44.0));
             let center = pos2(viewport.center().x,
                 (viewport.center().y + 48.0 * scale).min(viewport.bottom() - size.y / 2.0));
             Rect::from_center_size(center, size)
-        }).filter(|rect| media_d01_visible(ui, *rect, grid_clip));
+        }).filter(|rect| media_d01_visible(ui, *rect, grid_clip)
+            && (rec_read == RecordingRead::Complete || (rect.width() >= 44.0 && rect.height() >= 44.0)));
 
+    let status_rect = Rect::from_min_size(pos2(viewport.left(), area.top()),
+        vec2(viewport.width(), status_row_h));
+    let status_clip = status_rect.intersect(p.clip_rect());
+    let retry_width = if rec_read == RecordingRead::Complete { (150.0 * scale).min(status_rect.width() * 0.40) }
+        else { recording_button_width };
+    let row_retry = Rect::from_min_max(pos2(status_rect.right() - retry_width, status_rect.top()), status_rect.max);
+    let visible_row_retry = local_status_row && local_retry && media_d01_visible(ui, row_retry, status_clip)
+        && (rec_read == RecordingRead::Complete || (row_retry.width() >= 44.0 && row_retry.height() >= 44.0));
+    let row_retry_id = Id::unique(("bp-local-shot-scan-retry", scope.owner, scope.login, scope.visit, scope.game, bp.media.tab));
+    let rec_retry_target = (rec_read != RecordingRead::Complete && local_retry).then(|| {
+        if visible_row_retry { Some((row_retry_id, row_retry)) }
+        else { retry_rect.map(|rect| (shot_focus_id(), rect)) }
+    }).flatten();
+    let retry_returning = bp.media.steam_shelf_return.is_some() || bp.media.steam_grid_focus.is_some_and(|(old, _)|
+        bp.focus.current == Some(old) && steam_shelf_position(&page_items, old).is_none());
+    let contact = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let recording_key = rec_retry_target.map(|(target, rect)| (scope, bp.media.tab, view_mode, rec_read, target, rect));
+    let stable_retry = bp.media.recording_retry_paint.admits(recording_key, frame, contact, retry_returning);
+    let recording_input_ok = stable_retry && (rec_read == RecordingRead::Complete || rec_retry_target.is_some());
+    let neutral_focus = rec_retry_target.map_or_else(|| steam_shelf_neutral_focus(retry_rect.is_some()), |(id, _)| id);
     if local_status_row {
-        let status_rect = Rect::from_min_size(pos2(viewport.left(), area.top()),
-            vec2(viewport.width(), status_row_h));
-        let clip = status_rect.intersect(p.clip_rect());
-        let message = format!("{} · {}", t!("Screenshots"), local_status.unwrap_or_default());
-        let retry_width = (150.0 * scale).min(status_rect.width() * 0.40);
-        let retry = Rect::from_min_max(pos2(status_rect.right() - retry_width, status_rect.top()), status_rect.max);
-        let show_retry = local_retry && media_d01_visible(ui, retry, clip);
+        let clip = status_clip;
+        let message = local_status.as_deref().unwrap_or_default();
+        let retry = row_retry;
+        let show_retry = visible_row_retry;
         let message_width = if show_retry { retry.left() - status_rect.left() } else { status_rect.width() };
-        paint::line(&p.with_clip_rect(clip), status_rect.left_center(), Align2::LEFT_CENTER, &message,
-            w::font(16.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, message_width);
+        let row_painter = p.with_clip_rect(clip);
+        if let Some(galley) = recording_galley {
+            paint::line_galley(&row_painter, status_rect.left_center(), Align2::LEFT_CENTER,
+                message, galley, steam_skin_views::STEAM_TEXT_SECONDARY);
+        } else {
+            paint::line(&row_painter, status_rect.left_center(), Align2::LEFT_CENTER, message,
+                w::font(16.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, message_width);
+        }
         if show_retry {
             // Separate from cloud Retry and retired when owner/login/visit changes.
-            let retry_id = Id::unique(("bp-local-shot-scan-retry", scope.owner, scope.login, scope.visit));
+            let retry_id = row_retry_id;
             let hit = super::super::steam_ui::primitives::sp_button(ui, &mut bp.focus, retry_id,
                 retry, clip, None, t!("Retry"), super::super::steam_ui::primitives::SpButtonKind::Neutral, None, scale);
-            retry_local_requested = hit.activated && !bp.focus.moved && !f.lb && !f.rb
+            retry_local_requested = recording_input_ok && hit.activated && !bp.focus.moved && !f.lb && !f.rb
                 && !f.x && !f.y && !f.start && f.lt == f.rt;
         }
     }
@@ -11724,7 +11962,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let returning = if same && browse && grid_clip.is_finite() && grid_clip.is_positive() {
         bp.media.steam_shelf_return.take().map(|plan| {
             if plan.live_for(bp.page_focus_epoch) {
-                plan.resolve(&page_items, retry_rect.is_some())
+                let (target, pos, fraction) = plan.resolve(&page_items, retry_rect.is_some());
+                (if pos.is_none() { neutral_focus } else { target }, pos, fraction)
             } else {
                 (steam_shelf_neutral_focus(retry_rect.is_some()), None, None)
             }
@@ -11772,14 +12011,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let gone = bp.focus.current;
         focused_pos = bp.media.steam_shelf_focus_origin.as_ref()
             .filter(|(id, _, _)| Some(*id) == gone).and_then(|(_, origin, previous)| {
-                let album = bp.media.album.as_ref().filter(|a| !a.incomplete_game_shots)?;
+                let album = bp.media.album.as_ref().filter(|a| !a.incomplete_game_shots && a.recording_read == RecordingRead::Complete)?;
                 let candidate = origin.exact_or_distinct(album, *previous)?;
                 steam_shelf_position(&page_items, album.tile_focus_id(candidate.requested_index(album)?))
             });
         neighbor_fraction = bp.media.steam_shelf_focus_anchor
             .filter(|(id, _)| Some(*id) == gone).map(|(_, y)| y);
         let target = focused_pos.map(|pos| page_items[pos].focus_id())
-            .unwrap_or_else(|| steam_shelf_neutral_focus(retry_rect.is_some()));
+            .unwrap_or(neutral_focus);
         restore_focus(&mut bp.focus, target);
         bp.preferred = Some(target);
         ui.ctx().request_repaint();
@@ -12109,12 +12348,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if retry_rect.is_some() {bp.preferred=Some(shot_id);}
         // Noninteractive loading/empty panels never supply a focus or touch hitbox.
         let empty_hit=shelf_hit(false,||unreachable!());
-        let show_loading_grid = use_steam_media_loading_grid(
-            same,
-            bp.media.pending.is_some(),
-            bp.media.failed,
-            bp.media.shot_error,
-        );
+        let show_loading_grid = loading_empty;
         if show_loading_grid && view_mode == steam_skin_views::MediaViewMode::Grid {
             steam_skin_views::paint_media_loading_grid(&grid_p, area, empty_hit.focused, scale);
         } else {
@@ -12135,9 +12369,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         if let Some(retry_rect) = retry_rect {
             let h=super::super::steam_ui::primitives::sp_button(ui,&mut bp.focus,shot_id,retry_rect,grid_clip,
                 None,t!("Retry"),super::super::steam_ui::primitives::SpButtonKind::Neutral,None,scale);
-            if h.activated && !bp.focus.moved {
+            if recording_input_ok && h.activated && !bp.focus.moved {
                 if local_retry { retry_local_requested = true; }
-                if cloud_retry && requested_tab.is_none() && !f.x && !f.y && !f.start && f.lt == f.rt {
+                if cloud_retry && rec_read == RecordingRead::Complete && requested_tab.is_none()
+                    && !f.x && !f.y && !f.start && f.lt == f.rt {
                     retry_cloud_requested = true;
                 }
             }
@@ -12145,7 +12380,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let local_text = if show_loading_grid {
             Some(t!("Loading…"))
         } else if local_status.is_some() {
-            local_status
+            local_status.as_deref()
         } else if same && (bp.media.failed || bp.media.shot_error.is_some()) {
             Some(steam_media_empty_message(bp.media.tab, false, bp.media.failed, bp.media.shot_error))
         } else { None };
@@ -12156,15 +12391,20 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             (None, None) if id != 0 || bp.media.tab != MediaTab::All => t!("No results").to_owned(),
             (None, None) => steam_media_empty_message(bp.media.tab, false, false, None).to_owned(),
         };
-        paint::line(
-            &p,
-            empty_rect.center(),
-            Align2::CENTER_CENTER,
-            &text,
-            w::font(18.0 * scale),
-            steam_skin_views::STEAM_TEXT_SECONDARY,
-            (empty_rect.width() - 24.0 * scale).max(1.0),
-        );
+        let text_width = (empty_rect.width() - 24.0 * scale).max(1.0);
+        if rec_read != RecordingRead::Complete && !show_loading_grid {
+            let label_clip = Rect::from_min_max(empty_rect.min, pos2(empty_rect.right(),
+                retry_rect.map_or(empty_rect.bottom(), |r| (r.top() - 4.0 * scale).max(empty_rect.top()))))
+                .intersect(grid_clip);
+            let galley = p.layout(text.clone(), w::font(18.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, text_width);
+            let cy = empty_rect.center().y.min(label_clip.bottom() - galley.size().y * 0.5)
+                .max(label_clip.top() + galley.size().y * 0.5);
+            paint::line_galley(&p.with_clip_rect(label_clip), pos2(empty_rect.center().x, cy),
+                Align2::CENTER_CENTER, &text, galley, steam_skin_views::STEAM_TEXT_SECONDARY);
+        } else {
+            paint::line(&p, empty_rect.center(), Align2::CENTER_CENTER, &text, w::font(18.0 * scale),
+                steam_skin_views::STEAM_TEXT_SECONDARY, text_width);
+        }
     }
 
     let mut toggle = false;
@@ -14497,7 +14737,7 @@ mod tests {
             let album = Album {
                 // Only a synthetic root handle is needed for constructing identity paths.
                 dir: Some(Arc::new(inert_gallery_handle())), path: "/synthetic".into(),
-                incomplete_game_shots: false,
+                incomplete_game_shots: false, recording_read: RecordingRead::Complete,
                 game_shots: vec![], recordings_dir: None, recordings_path: None,
                 names: vec!["a.png".into(), "z.png".into()], thumb_stamps: vec![Some(newest),Some(oldest)],
                 modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(5),SystemTime::UNIX_EPOCH],
@@ -14656,7 +14896,7 @@ mod tests {
     fn w52_media_duplicate_title_is_stable_after_reorder_without_path_disclosure() {
         let mut album = Album {
             dir: Some(Arc::new(tempfile::tempfile().unwrap())), path: PathBuf::from("synthetic-private-root"),
-            incomplete_game_shots: false,
+            incomplete_game_shots: false, recording_read: RecordingRead::Complete,
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["frame.png".into(), "frame\u{200b}.png".into()],
             thumb_stamps: vec![Some(FileStamp(1, 2, 3, 4, 5, (0,0))), Some(FileStamp(1, 3, 3, 4, 5, (0,0)))],
@@ -14730,7 +14970,7 @@ mod tests {
     #[test]
     fn w33_media_d01_gallery_origin_rechecks_the_original_stamp_after_reorder() {
         let mut album = Album {
-            dir: None, path: PathBuf::new(), incomplete_game_shots: false, game_shots: Vec::new(), recordings_dir: None,
+            dir: None, path: PathBuf::new(), incomplete_game_shots: false, recording_read: RecordingRead::Complete, game_shots: Vec::new(), recordings_dir: None,
             recordings_path: None, names: vec!["old".into(), "card".into()],
             thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(), display_times: vec![MediaTime::Unknown; 2],
             sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
@@ -14748,7 +14988,7 @@ mod tests {
         use super::*;
         Album {
             dir: Some(Arc::new(File::open(root).unwrap())), path: root.to_path_buf(),
-            incomplete_game_shots: false,
+            incomplete_game_shots: false, recording_read: RecordingRead::Complete,
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["a.mp4".into(), "b.mp4".into()],
             thumb_stamps: stamps.into_iter().map(Some).collect(),
@@ -15994,7 +16234,7 @@ mod tests {
     #[test]
     fn cloud_media_merge_owner_game_and_ambiguous_identity_are_fail_closed() {
         let mut album = Album {
-            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, game_shots: Vec::new(),
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, recording_read: RecordingRead::Complete, game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
             display_times: vec![MediaTime::Modified(12345)], sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
@@ -16178,7 +16418,7 @@ mod tests {
         let source = client::hub::FilePage { total: 2, items: vec![cloud_fixture(1, 42, owner),
             cloud_fixture(2, 42, owner + 1)] };
         let mut album = Album {
-            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, game_shots: Vec::new(),
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, recording_read: RecordingRead::Complete, game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
             display_times: vec![MediaTime::Modified(12345)], sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
@@ -20119,7 +20359,7 @@ mod tests {
         let mixed = Album {
             dir: Some(shots_dir),
             path: shots_path,
-            incomplete_game_shots: false,
+            incomplete_game_shots: false, recording_read: RecordingRead::Complete,
             game_shots: Vec::new(),
             recordings_dir: Some(recordings_dir),
             recordings_path: Some(recordings_path),
@@ -20272,7 +20512,7 @@ mod tests {
         let mut album = Album {
             dir: None,
             path: dir.path().join("shots"),
-            incomplete_game_shots: false,
+            incomplete_game_shots: false, recording_read: RecordingRead::Complete,
             game_shots: Vec::new(),
             recordings_dir: Some(rec_fd),
             recordings_path: Some(rec_dir.clone()),
@@ -20424,6 +20664,70 @@ mod tests {
         let mut out = ebml_header;
         out.extend_from_slice(&segment);
         out
+    }
+
+    #[test]
+    fn w53_m35l_private_recording_scan_keeps_only_verified_rows_and_recovers() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let steam = base.join("steam");
+        let rec = base.join("recordings");
+        let shot_dir = location(&steam, 7, 42).unwrap();
+        std::fs::create_dir_all(&shot_dir).unwrap();
+        std::fs::create_dir_all(&rec).unwrap();
+        let shot = shot_dir.join("confirmed.png");
+        image::RgbaImage::from_pixel(3, 4, image::Rgba([1, 2, 3, 255])).save(&shot).unwrap();
+        let clip = rec.join("aurora_clip_42_100.mkv");
+        let unsigned = rec.join("aurora_clip_42_200.mkv");
+        for path in [&clip, &unsigned] { std::fs::write(path, synthetic_mkv(Some(2_500))).unwrap(); }
+        let scope = recording::RecordingScope { account: 7, app_id: 42, session: 5, output: "fixture".into() };
+        recording::persist_fixture_recording_asset(&rec, &scope, 1, &clip, 2_500).unwrap();
+        let assets = recording::owned_recording_assets(&rec, 7);
+        let scan = |tab, failure, owner| {
+            scan_filtered_with_readers(&steam, owner, 0, false, SortOrder::Name, tab, Some(&rec),
+                Some(&assets), &mut ViewerDirs::default(), &|| true, &open_game_shot_dir,
+                &|p| {
+                    assert_ne!(tab, MediaTab::Screenshots, "screenshot view opened recording source");
+                    if failure == 1 { Err(std::io::ErrorKind::PermissionDenied.into()) } else { open_dir_no_symlinks(p) }
+                }, &|p| {
+                    if failure == 2 { return Err(std::io::Error::other("synthetic list failure")); }
+                    let mut items = std::fs::read_dir(p)?.collect::<Vec<_>>();
+                    if failure == 3 { items.push(Err(std::io::Error::other("synthetic iteration failure"))); }
+                    Ok(items)
+                }).unwrap()
+        };
+        for failure in [1, 2] {
+            let empty = scan(MediaTab::Clips, failure, 7).unwrap();
+            assert!(empty.names.is_empty());
+            assert_eq!(empty.recording_read, RecordingRead::Unavailable);
+            let all = scan(MediaTab::All, failure, 7).unwrap();
+            assert_eq!(all.names.len(), 1);
+            assert_eq!(all.entry_path(0).as_ref(), Some(&shot));
+            assert_eq!(all.recording_read, RecordingRead::Unavailable);
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    let text = local_scan_notice(true, 0, false, MediaTab::All, false, Some(&all)).unwrap();
+                    assert!(text.contains(t!("Game Recording")) && text.contains(t!("Unavailable")));
+                    assert_ne!(text, t!("No results"));
+                    assert!(local_scan_notice(false, 0, false, MediaTab::Clips, false, Some(&empty)).is_none());
+                    assert!(local_scan_notice(true, 0, true, MediaTab::Clips, false, Some(&empty)).is_none());
+                });
+            }
+        }
+        let partial = scan(MediaTab::All, 3, 7).unwrap();
+        assert_eq!(partial.recording_read, RecordingRead::Incomplete);
+        let paths = (0..partial.names.len()).filter_map(|i| partial.entry_path(i)).collect::<Vec<_>>();
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&clip) && paths.contains(&shot) && !paths.contains(&unsigned));
+        let foreign = scan(MediaTab::Clips, 3, 8).unwrap();
+        assert!(foreign.names.is_empty());
+        assert_eq!(foreign.recording_read, RecordingRead::Incomplete);
+        let shots = scan(MediaTab::Screenshots, 1, 7).unwrap();
+        assert_eq!((shots.recording_read, shots.names.len()), (RecordingRead::Complete, 1));
+        let fresh = scan(MediaTab::Clips, 0, 7).unwrap();
+        assert_eq!((fresh.recording_read, fresh.names.len()), (RecordingRead::Complete, 1));
+        assert_eq!(fresh.entry_path(0), Some(clip));
+        assert!(local_scan_notice(true, 0, false, MediaTab::Clips, false, Some(&fresh)).is_none());
     }
 
     #[test]
@@ -20656,7 +20960,7 @@ mod tests {
         let album = Album {
             dir: Some(Arc::new(File::open(&shot_dir).unwrap())),
             path: shot_dir,
-            incomplete_game_shots: false,
+            incomplete_game_shots: false, recording_read: RecordingRead::Complete,
             game_shots: Vec::new(),
             recordings_dir: Some(Arc::new(File::open(&rec_dir).unwrap())),
             recordings_path: Some(rec_dir),
