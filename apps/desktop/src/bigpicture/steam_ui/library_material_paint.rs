@@ -104,7 +104,6 @@ pub(super) fn visible_portrait_raster(p: &Painter, card: Rect, dpr: f32, focused
 
 /// Reject zero, non-finite, evicted or dimension-mismatched managed textures so
 /// unavailable artwork never submits a black textured quad.
-#[allow(dead_code)]
 pub(super) fn portrait_texture_live(
     ctx: &egui::Context,
     texture: egui::load::SizedTexture,

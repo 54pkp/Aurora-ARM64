@@ -565,7 +565,6 @@ pub(crate) fn paint_recent_card_art(
 /// Paint a verified portrait texture on the shared Recent material path.
 /// Returns `false` when the texture is missing, evicted, or malformed so the
 /// live Library caller falls back to neutral matte / resident art without black flash.
-#[allow(dead_code)]
 pub(super) fn try_paint_recent_card_art(
     p: &Painter, shown: Rect, texture: TextureId, [w, h]: [usize; 2], focused: bool,
 ) -> bool {
@@ -1420,14 +1419,12 @@ pub(crate) fn paint_live_card_decorations(
 
 /// Active or queued per-card download ring state. Only measured bytes populate
 /// `progress`; unknown totals keep the ring track without fabricating a percentage.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct DownloadRingBadge {
     pub(super) progress: Option<f32>,
     pub(super) paused: bool,
 }
 
-#[allow(dead_code)]
 pub(super) fn download_ring_rect(card: Rect, s: f32) -> Rect {
     Rect::from_min_size(
         pos2(card.right() - (4.5 + 24.0) * s, card.top() + 4.0 * s),
@@ -1448,7 +1445,6 @@ pub(super) fn paint_library_card_decorations(
 /// compatibility/controller pill, family copy count, and demo ribbon without
 /// changing the shared headless `RecentBadgeState` ABI.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub(super) fn paint_library_card_decorations_with_download(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
     deck_status: Option<bool>, demo: bool, download: Option<DownloadRingBadge>, already_raster: bool,

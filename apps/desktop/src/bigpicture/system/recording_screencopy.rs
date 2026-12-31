@@ -1013,6 +1013,273 @@ fn iris_ring_command(path: &Path, output: &Path, audio: bool) -> std::process::C
     cmd
 }
 
+// Some FFmpeg stream-copy releases have no positive video frame counter in
+// -progress even though a real video packet was muxed. Only this Iris copy
+// route can substitute independent evidence from its exact, private output.
+// Read a bounded leading region once per growth, never infer video from file
+// length, audio, container headers, a duration, or a successful child exit.
+const IRIS_VIDEO_PREFIX_LIMIT: usize = 16 * 1024 * 1024;
+const EBML_HEADER: u32 = 0x1a45dfa3;
+const MKV_SEGMENT: u32 = 0x18538067;
+const MKV_TRACKS: u32 = 0x1654ae6b;
+const MKV_CLUSTER: u32 = 0x1f43b675;
+
+struct MkvElement<'a> {
+    id: u32,
+    body: &'a [u8],
+    complete: bool,
+    unknown: bool,
+}
+
+// IDs retain their marker; sizes/track numbers remove it. An incomplete
+// header is normal while the writer is active. An invalid leading 0 is not.
+fn mkv_vint(input: &[u8], max: usize, retain_marker: bool) -> Result<Option<(usize, u64, bool)>> {
+    let Some(&first) = input.first() else { return Ok(None); };
+    let width = first.leading_zeros() as usize + 1;
+    if width > max { return Err(io::ErrorKind::InvalidData.into()); }
+    if input.len() < width { return Ok(None); }
+    let mut value = u64::from(if retain_marker { first } else { first & ((0xffu16 >> width) as u8) });
+    for &byte in &input[1..width] { value = (value << 8) | u64::from(byte); }
+    let unknown = !retain_marker && value == (1u64 << (7 * width)) - 1;
+    Ok(Some((width, value, unknown)))
+}
+
+// A known-size master may still be being written. Expose only the prefix
+// actually present; callers must demand complete leaves before trusting data.
+fn mkv_next<'a>(remaining: &mut &'a [u8]) -> Result<Option<MkvElement<'a>>> {
+    let input = *remaining;
+    let Some((id_width, id, _)) = mkv_vint(input, 4, true)? else { return Ok(None); };
+    let Some((size_width, size, unknown)) = mkv_vint(&input[id_width..], 8, false)?
+        else { return Ok(None); };
+    let data = &input[id_width + size_width..];
+    let available = if unknown { data.len() } else { size.min(data.len() as u64) as usize };
+    let complete = !unknown && size <= data.len() as u64;
+    *remaining = &data[available..];
+    Ok(Some(MkvElement { id: id as u32, body: &data[..available], complete, unknown }))
+}
+
+fn mkv_uint(bytes: &[u8]) -> Result<u64> {
+    if bytes.is_empty() || bytes.len() > 8 { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(bytes.iter().fold(0u64, |n, &b| (n << 8) | u64::from(b)))
+}
+
+#[derive(Clone, Copy)]
+struct IrisAvcTrack { number: u64, nal_length: usize }
+
+fn iris_avc_track(mut entries: &[u8]) -> Result<Option<IrisAvcTrack>> {
+    let mut result = None;
+    let mut numbers = std::collections::BTreeSet::new();
+    while let Some(entry) = mkv_next(&mut entries)? {
+        if !entry.complete { return Err(io::ErrorKind::InvalidData.into()); }
+        if entry.id != 0xae { continue; } // TrackEntry
+        let mut body = entry.body;
+        let (mut number, mut kind, mut codec, mut private) = (None, None, None, None);
+        while let Some(field) = mkv_next(&mut body)? {
+            if !field.complete { return Err(io::ErrorKind::InvalidData.into()); }
+            match field.id {
+                0xd7 if number.is_none() => number = Some(mkv_uint(field.body)?),
+                0x83 if kind.is_none() => kind = Some(mkv_uint(field.body)?),
+                0x86 if codec.is_none() => codec = Some(field.body),
+                0x63a2 if private.is_none() => private = Some(field.body),
+                0xd7 | 0x83 | 0x86 | 0x63a2 => return Err(io::ErrorKind::InvalidData.into()),
+                _ => {}
+            }
+        }
+        if !body.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+        let number = number.filter(|n| *n > 0).ok_or(io::ErrorKind::InvalidData)?;
+        if !numbers.insert(number) || kind.is_none() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if kind != Some(1) { continue; } // audio (or any other track) is never authority
+        if codec != Some(&b"V_MPEG4/ISO/AVC"[..]) || result.is_some() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // Matroska AVC stores length-prefixed NALs, with length width specified
+        // by AVCDecoderConfigurationRecord. No guessed Annex-B/track number.
+        let avcc = private.filter(|p| p.len() >= 7 && p[0] == 1)
+            .ok_or(io::ErrorKind::InvalidData)?;
+        let nal_length = usize::from(avcc[4] & 3) + 1;
+        if !matches!(nal_length, 1 | 2 | 4) { return Err(io::ErrorKind::InvalidData.into()); }
+        result = Some(IrisAvcTrack { number, nal_length });
+    }
+    if !entries.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+    Ok(result)
+}
+
+fn iris_avc_picture(block: &[u8], track: IrisAvcTrack) -> Result<bool> {
+    let Some((width, number, unknown)) = mkv_vint(block, 8, false)?
+        else { return Err(io::ErrorKind::InvalidData.into()); };
+    if unknown || number == 0 { return Err(io::ErrorKind::InvalidData.into()); }
+    if number != track.number { return Ok(false); }
+    // Track number + signed relative timestamp + flags; video is un-laced.
+    let flags = *block.get(width + 2).ok_or(io::ErrorKind::InvalidData)?;
+    if flags & 0x06 != 0 { return Err(io::ErrorKind::InvalidData.into()); }
+    let mut payload = &block[width + 3..];
+    let mut picture = false;
+    while !payload.is_empty() {
+        if payload.len() < track.nal_length { return Err(io::ErrorKind::InvalidData.into()); }
+        let size = payload[..track.nal_length].iter().fold(0usize, |n, &b| (n << 8) | usize::from(b));
+        payload = &payload[track.nal_length..];
+        if size == 0 || size > payload.len() { return Err(io::ErrorKind::InvalidData.into()); }
+        let nal = &payload[..size];
+        if nal[0] & 0x80 != 0 { return Err(io::ErrorKind::InvalidData.into()); }
+        // SPS/PPS/SEI/AUD or header-only NAL cannot serve a video frame.
+        // This encoder produces ordinary non-IDR and IDR coded slices.
+        picture |= nal.len() > 1 && matches!(nal[0] & 0x1f, 1 | 5);
+        payload = &payload[size..];
+    }
+    Ok(picture)
+}
+
+fn iris_mkv_cluster(mut children: &[u8], track: IrisAvcTrack) -> Result<bool> {
+    while let Some(child) = mkv_next(&mut children)? {
+        match child.id {
+            0xa3 if child.complete => { // SimpleBlock
+                if iris_avc_picture(child.body, track)? { return Ok(true); }
+            }
+            0xa0 if child.complete => { // BlockGroup
+                let mut group = child.body;
+                while let Some(item) = mkv_next(&mut group)? {
+                    if !item.complete { return Err(io::ErrorKind::InvalidData.into()); }
+                    if item.id == 0xa1 && iris_avc_picture(item.body, track)? { return Ok(true); }
+                }
+                if !group.is_empty() { return Err(io::ErrorKind::InvalidData.into()); }
+            }
+            // A streaming unknown-size cluster may be followed by the next
+            // cluster in this same prefix; continue iteratively, not recursively.
+            MKV_CLUSTER => { children = child.body; }
+            _ if child.unknown => return Err(io::ErrorKind::InvalidData.into()),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Independent proof from the actual completed video Block in the mux file.
+/// Partial prefixes are pending. No enumeration, decoding of other tracks,
+/// arbitrary source probing or unbounded read of the growing output.
+fn iris_mkv_picture_prefix(mut prefix: &[u8]) -> Result<bool> {
+    let Some(header) = mkv_next(&mut prefix)? else { return Ok(false); };
+    if header.id != EBML_HEADER || header.unknown { return Err(io::ErrorKind::InvalidData.into()); }
+    if !header.complete { return Ok(false); }
+    let mut fields = header.body;
+    let mut matroska = false;
+    while let Some(field) = mkv_next(&mut fields)? {
+        if !field.complete { return Err(io::ErrorKind::InvalidData.into()); }
+        if field.id == 0x4282 { matroska = field.body == b"matroska"; }
+    }
+    if !fields.is_empty() || !matroska { return Err(io::ErrorKind::InvalidData.into()); }
+    let Some(segment) = mkv_next(&mut prefix)? else { return Ok(false); };
+    if segment.id != MKV_SEGMENT { return Err(io::ErrorKind::InvalidData.into()); }
+    let mut contents = segment.body;
+    let mut track = None;
+    let mut tracks_seen = false;
+    while let Some(element) = mkv_next(&mut contents)? {
+        match element.id {
+            MKV_TRACKS if element.complete => {
+                if tracks_seen { return Err(io::ErrorKind::InvalidData.into()); }
+                tracks_seen = true;
+                track = iris_avc_track(element.body)?;
+            }
+            MKV_CLUSTER => {
+                if let Some(track) = track && iris_mkv_cluster(element.body, track)? { return Ok(true); }
+            }
+            _ if element.unknown => return Err(io::ErrorKind::InvalidData.into()),
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+// Bind the exact previously absent output basename in a no-follow directory
+// chain before FFmpeg starts. A replaced/symlink/nonregular output cannot
+// become a fallback video receipt; no external asset path is ever read.
+struct IrisMuxVideoReceipt {
+    directory: File,
+    name: std::ffi::CString,
+    file: Option<File>,
+    observed_len: Option<usize>,
+    confirmed: bool,
+}
+
+impl IrisMuxVideoReceipt {
+    fn new(output: &Path) -> Result<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::Component;
+        let parent = output.parent().filter(|p| p.is_absolute()).ok_or(io::ErrorKind::InvalidInput)?;
+        let basename = output.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = std::ffi::CString::new(basename.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let mut directory = File::open("/")?;
+        for component in parent.components() {
+            let Component::Normal(part) = component else {
+                if component == Component::RootDir { continue; }
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            let part = std::ffi::CString::new(part.as_bytes()).map_err(|_| io::ErrorKind::InvalidInput)?;
+            // SAFETY: each part is one path component, NUL-terminated; only
+            // the previously opened directory authorizes the next component.
+            let fd = unsafe { libc::openat(directory.as_raw_fd(), part.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+            if fd < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: successful openat returned a newly owned descriptor.
+            directory = unsafe { File::from_raw_fd(fd) };
+        }
+        let witness = Self { directory, name, file: None, observed_len: None, confirmed: false };
+        if witness.stat()?.is_some() { return Err(io::ErrorKind::AlreadyExists.into()); }
+        Ok(witness)
+    }
+
+    fn stat(&self) -> Result<Option<libc::stat>> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: stat result is initialized on success; no symlink target
+        // or other basename is followed.
+        if unsafe { libc::fstatat(self.directory.as_raw_fd(), self.name.as_ptr(),
+            st.as_mut_ptr(), libc::AT_SYMLINK_NOFOLLOW) } == 0 {
+            return Ok(Some(unsafe { st.assume_init() }));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound { Ok(None) } else { Err(error) }
+    }
+
+    fn bound_file(&mut self) -> Result<bool> {
+        use std::os::unix::fs::MetadataExt;
+        let Some(st) = self.stat()? else {
+            return if self.file.is_none() { Ok(false) } else { Err(io::ErrorKind::InvalidData.into()) };
+        };
+        if st.st_mode & libc::S_IFMT != libc::S_IFREG { return Err(io::ErrorKind::InvalidData.into()); }
+        if self.file.is_none() {
+            // SAFETY: exact private FFmpeg output, checked basename and
+            // bound directory; O_NONBLOCK rejects waiting on replacement FIFOs.
+            let fd = unsafe { libc::openat(self.directory.as_raw_fd(), self.name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
+            if fd < 0 { return Err(io::Error::last_os_error()); }
+            // SAFETY: successful openat yielded a fresh owned descriptor.
+            self.file = Some(unsafe { File::from_raw_fd(fd) });
+        }
+        let meta = self.file.as_ref().ok_or(io::ErrorKind::InvalidData)?.metadata()?;
+        if !meta.is_file() || meta.dev() != st.st_dev as u64 || meta.ino() != st.st_ino as u64 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(true)
+    }
+
+    fn inspect(&mut self, finished: bool) -> Result<bool> {
+        if self.confirmed && !finished { return Ok(true); }
+        if !self.bound_file()? { return Ok(false); }
+        let file = self.file.as_ref().ok_or(io::ErrorKind::InvalidData)?;
+        let len = file.metadata()?.len().min(IRIS_VIDEO_PREFIX_LIMIT as u64) as usize;
+        if len == 0 || (!finished && self.observed_len == Some(len)) { return Ok(false); }
+        self.observed_len = Some(len);
+        let mut prefix = vec![0; len];
+        file.read_exact_at(&mut prefix, 0)?;
+        let picture = iris_mkv_picture_prefix(&prefix)?;
+        // Revalidate after reading rather than credit an unlinked/replaced file.
+        self.bound_file()?;
+        self.confirmed = picture;
+        Ok(picture)
+    }
+}
+
 #[derive(Default)]
 struct MuxProgress {
     line: Vec<u8>,
@@ -1059,14 +1326,16 @@ struct EncodeChildren {
     remux: Option<Child>,
     evidence: OutputEvidence,
     report: MuxProgress,
+    iris_video: Option<IrisMuxVideoReceipt>,
     settled: bool,
 }
 
 impl EncodeChildren {
     fn spawn(video: std::process::Command, path: &Path, iris: Option<(&Path, bool)>) -> Result<Self> {
-        let mux = iris.map(|(output, audio)| iris_mkv_command(path, output, audio));
-        let evidence = if mux.is_some() { OutputEvidence::Progress } else { OutputEvidence::ProbeFile };
-        Self::spawn_managed(video, mux, evidence)
+        if let Some((output, audio)) = iris {
+            return Self::spawn_iris(video, path, output, audio, Stdio::null());
+        }
+        Self::spawn_managed(video, None, OutputEvidence::ProbeFile)
     }
 
     fn spawn_ring(video: std::process::Command, path: &Path, output: &Path, audio: bool) -> Result<Self> {
@@ -1082,12 +1351,18 @@ impl EncodeChildren {
     #[cfg(test)]
     fn spawn_with_remux_stderr(video: std::process::Command, path: &Path,
         (output, audio): (&Path, bool), remux_stderr: Stdio) -> Result<Self> {
-        Self::spawn_managed_with_mux_stderr(
-            video,
-            Some(iris_mkv_command(path, output, audio)),
-            OutputEvidence::Progress,
-            remux_stderr,
-        )
+        Self::spawn_iris(video, path, output, audio, remux_stderr)
+    }
+
+    fn spawn_iris(video: std::process::Command, path: &Path, output: &Path,
+        audio: bool, remux_stderr: Stdio) -> Result<Self>
+    {
+        let receipt = IrisMuxVideoReceipt::new(output)?;
+        let mut children = Self::spawn_managed_with_mux_stderr(
+            video, Some(iris_mkv_command(path, output, audio)), OutputEvidence::Progress, remux_stderr,
+        )?;
+        children.iris_video = Some(receipt);
+        Ok(children)
     }
 
     #[cfg(test)]
@@ -1124,7 +1399,7 @@ impl EncodeChildren {
             }
             (video.spawn()?, None)
         };
-        let children = Self { video, remux, evidence, report: MuxProgress::default(), settled: false };
+        let children = Self { video, remux, evidence, report: MuxProgress::default(), iris_video: None, settled: false };
         if evidence == OutputEvidence::Progress {
             let source = children.remux.as_ref().unwrap_or(&children.video);
             let out = source.stdout.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
@@ -1162,6 +1437,17 @@ impl EncodeChildren {
         Ok(())
     }
 
+    fn video_evidence(&mut self, finished: bool) -> Result<bool> {
+        if let Some(receipt) = self.iris_video.as_mut()
+            && (!self.report.video_written || receipt.confirmed)
+        {
+            // Keep the raw progress counter distinct. If this file admitted
+            // capture, revalidate it at finalization even after later progress.
+            return receipt.inspect(finished);
+        }
+        Ok(self.report.video_written)
+    }
+
     fn status(child: &mut Child) -> Result<Option<std::process::ExitStatus>> {
         match child.try_wait() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(None),
@@ -1181,7 +1467,7 @@ impl EncodeChildren {
             }
         }
         self.read_report()?;
-        Ok(self.report.video_written)
+        self.video_evidence(false)
     }
 
     fn finish(&mut self, until: Instant, mut gate: impl FnMut() -> Result<()>) -> Result<bool> {
@@ -1202,7 +1488,15 @@ impl EncodeChildren {
                     self.read_report()?;
                     gate()?;
                     // Ring CSV is validated after the dedicated reader joins.
-                    return Ok(self.evidence != OutputEvidence::Progress || self.report.video_written);
+                    // Only the Iris copy mux may use an actual complete
+                    // H.264 video block when frame=N progress is missing.
+                    if self.evidence != OutputEvidence::Progress { return Ok(true); }
+                    if self.iris_video.as_ref().is_some_and(|r| r.confirmed || !self.report.video_written) {
+                        let video = self.video_evidence(true)?;
+                        gate()?;
+                        return Ok(video && Instant::now() < until);
+                    }
+                    return Ok(self.report.video_written);
                 }
                 thread::sleep(TICK.min(until.saturating_duration_since(Instant::now())));
             }
@@ -3542,6 +3836,172 @@ mod tests{
         assert!(MuxProgress::default().consume(&[b'X'; 513]).is_err());
     }
 
+    // Structural synthetic blocks for the receipt parser, not claimed as
+    // decoded pictures. The existing full codec matrix below also checks the
+    // same receipt against real libx264->TS->Matroska output and decodes it.
+    fn m29sh_avc_fixture(block_id: u32, number: u8, payload: &[u8], video_track: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut header = Vec::new();
+        element(&mut header, 0x4282, b"matroska");
+        element(&mut bytes, EBML_HEADER, &header);
+        bytes.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let mut audio = Vec::new();
+        uint(&mut audio, 0xd7, 2);
+        uint(&mut audio, 0x83, 2);
+        element(&mut audio, 0x86, b"A_AAC");
+        let mut tracks = Vec::new();
+        element(&mut tracks, 0xae, &audio);
+        if video_track {
+            let mut video = Vec::new();
+            uint(&mut video, 0xd7, 1);
+            uint(&mut video, 0x83, 1);
+            element(&mut video, 0x86, b"V_MPEG4/ISO/AVC");
+            element(&mut video, 0x63a2, &[1, 0x64, 0, 0x1f, 0xff, 0xe1, 0]);
+            element(&mut tracks, 0xae, &video);
+        }
+        element(&mut bytes, MKV_TRACKS, &tracks);
+        let mut cluster = Vec::new();
+        uint(&mut cluster, 0xe7, 0);
+        if block_id != 0 {
+            let mut block = vec![0x80 | number, 0, 0, 0x80];
+            block.extend_from_slice(payload);
+            if block_id == 0xa3 { element(&mut cluster, block_id, &block); }
+            else {
+                let mut group = Vec::new();
+                element(&mut group, 0xa1, &block);
+                element(&mut cluster, 0xa0, &group);
+            }
+        }
+        element(&mut bytes, MKV_CLUSTER, &cluster);
+        bytes
+    }
+
+    #[test]
+    fn m29sh_iris_muxed_video_receipt_needs_complete_h264_picture() -> Result<()> {
+        let vcl = [0, 0, 0, 2, 0x65, 0x80];
+        let good = m29sh_avc_fixture(0xa3, 1, &vcl, true);
+        for i in 0..good.len() {
+            assert!(!iris_mkv_picture_prefix(&good[..i])?, "partial block at byte {i} is not a muxed picture");
+        }
+        assert!(iris_mkv_picture_prefix(&good)?);
+        assert!(iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa0, 1, &vcl, true))?);
+        assert!(!iris_mkv_picture_prefix(&m29sh_avc_fixture(0, 1, &[], true))?);
+        assert!(!iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 2, &vcl, true))?,
+            "video-looking bytes in an audio block are not video");
+        assert!(!iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 2, &vcl, false))?);
+        let headers = [0, 0, 0, 2, 0x67, 0x80, 0, 0, 0, 2, 0x68, 0x80, 0, 0, 0, 2, 0x09, 0xf0];
+        assert!(!iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 1, &headers, true))?);
+        assert!(!iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 1, &[0, 0, 0, 1, 0x65], true))?);
+        assert!(iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 1, &[0, 0, 0, 9, 0x65, 0x80], true)).is_err());
+        assert!(iris_mkv_picture_prefix(&m29sh_avc_fixture(0xa3, 1, &[0, 0, 0, 2, 0xe5, 0x80], true)).is_err());
+        assert!(iris_mkv_picture_prefix(b"not a Matroska output").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn m29sh_iris_zero_progress_requires_real_bound_video_and_successful_children() -> Result<()> {
+        // Real pipe/child/finish path with deliberately zero progress,
+        // synthetic immutable block fixture, no real capture or FFmpeg
+        // version guessing. The unchanged codec matrix verifies real video.
+        for (block, track, producer_exit, mux_exit, cancel, expected) in [
+            (0xa3, 1, 0, 0, false, true),
+            (0, 1, 0, 0, false, false),
+            (0xa3, 2, 0, 0, false, false),
+            (0xa3, 1, 1, 0, false, false),
+            (0xa3, 1, 0, 1, false, false),
+            (0xa3, 1, 0, 0, true, false),
+        ] {
+            let dir = tempfile::tempdir()?;
+            let source = dir.path().join("synthetic-block.mkv");
+            let output = dir.path().join("private-output.part");
+            std::fs::write(&source, m29sh_avc_fixture(block, track, &[0, 0, 0, 2, 0x65, 0x80], true))?;
+            let receipt = IrisMuxVideoReceipt::new(&output)?;
+            let mut producer = std::process::Command::new("sh");
+            producer.args(["-c", "printf x; exit \"$1\"", "synthetic-producer"])
+                .arg(producer_exit.to_string()).stdin(Stdio::null()).stderr(Stdio::null());
+            let mut mux = std::process::Command::new("sh");
+            mux.args(["-c", "cat >/dev/null; cat \"$1\" > \"$2\"; printf 'frame=0\\nprogress=end\\n'; exit \"$3\"", "synthetic-mux"])
+                .arg(&source).arg(&output).arg(mux_exit.to_string());
+            let mut pair = EncodeChildren::spawn_managed(producer, Some(mux), OutputEvidence::Progress)?;
+            pair.iris_video = Some(receipt);
+            let result = pair.finish(Instant::now() + TIMEOUT, || if cancel { Err(cancelled()) } else { Ok(()) });
+            if cancel {
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+            } else {
+                assert_eq!(result?, expected, "block={block:#x}, track={track}, producer_exit={producer_exit}, mux_exit={mux_exit}");
+            }
+            assert!(!pair.report.video_written, "zero FFmpeg progress remains separately tracked");
+            assert_eq!(pair.iris_video.as_ref().unwrap().confirmed, expected);
+            assert!(pair.video.try_wait()?.is_some() && pair.remux.as_mut().unwrap().try_wait()?.is_some());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn m29sh_iris_live_zero_progress_waits_for_a_complete_video_block() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let initial = dir.path().join("synthetic-incomplete.mkv");
+        let tail = dir.path().join("synthetic-tail");
+        let output = dir.path().join("private-live.part");
+        let picture = m29sh_avc_fixture(0xa3, 1, &[0, 0, 0, 2, 0x65, 0x80], true);
+        let split = picture.len() - 1;
+        std::fs::write(&initial, &picture[..split])?;
+        std::fs::write(&tail, &picture[split..])?;
+        let receipt = IrisMuxVideoReceipt::new(&output)?;
+        let mut producer = std::process::Command::new("sh");
+        producer.args(["-c", "cat", "synthetic-producer"]).stdin(Stdio::piped()).stderr(Stdio::null());
+        let mut mux = std::process::Command::new("sh");
+        mux.args(["-c", "cat \"$1\" > \"$2\"; printf 'frame=0\\nprogress=continue\\n'; IFS= read -r go || exit 1; cat \"$3\" >> \"$2\"; printf 'frame=0\\nprogress=continue\\n'; cat >/dev/null; printf 'frame=0\\nprogress=end\\n'", "synthetic-mux"])
+            .arg(&initial).arg(&output).arg(&tail);
+        let mut pair = EncodeChildren::spawn_managed(producer, Some(mux), OutputEvidence::Progress)?;
+        pair.iris_video = Some(receipt);
+        let until = Instant::now() + TIMEOUT;
+        loop {
+            assert!(!pair.live_ready()?, "partial leaf may not admit live video");
+            if std::fs::metadata(&output).is_ok_and(|m| m.len() == split as u64) { break; }
+            if Instant::now() >= until { return Err(io::ErrorKind::TimedOut.into()); }
+            thread::sleep(TICK);
+        }
+        assert!(!pair.live_ready()?, "observed truncated block on disk must still be pending");
+        pair.video.stdin.as_mut().ok_or(io::ErrorKind::BrokenPipe)?.write_all(b"complete\n")?;
+        while !pair.live_ready()? {
+            if Instant::now() >= until { return Err(io::ErrorKind::TimedOut.into()); }
+            thread::sleep(TICK);
+        }
+        assert!(pair.iris_video.as_ref().unwrap().confirmed);
+        assert!(!pair.report.video_written && pair.video.stdin.is_some(),
+            "actual completed video receipt, not progress or EOF");
+        assert!(pair.finish(Instant::now() + TIMEOUT, || Ok(()))?);
+        assert!(pair.video.try_wait()?.unwrap().success() && pair.remux.as_mut().unwrap().try_wait()?.unwrap().success());
+        Ok(())
+    }
+
+    #[test]
+    fn m29sh_iris_output_receipt_rejects_preexisting_replaced_or_truncated_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("private-output.part");
+        let moved = dir.path().join("retired-output.part");
+        let header_only = m29sh_avc_fixture(0, 1, &[], true);
+        let picture = m29sh_avc_fixture(0xa3, 1, &[0, 0, 0, 2, 0x65, 0x80], true);
+        let mut receipt = IrisMuxVideoReceipt::new(&output)?;
+        std::fs::write(&output, &header_only)?;
+        assert!(!receipt.inspect(false)?);
+        std::fs::write(&output, &picture)?;
+        assert!(receipt.inspect(false)?);
+        // A previously admitted first packet cannot authorize a truncated
+        // physical file at the finalization gate.
+        std::fs::write(&output, &header_only)?;
+        assert!(!receipt.inspect(true)?);
+        assert!(IrisMuxVideoReceipt::new(&output).is_err());
+        std::fs::rename(&output, &moved)?;
+        std::fs::write(&output, &picture)?;
+        assert!(receipt.inspect(true).is_err(), "a replacement inode is not the admitted output");
+        let other = dir.path().join("symlink-output.part");
+        std::os::unix::fs::symlink(&output, &other)?;
+        assert!(IrisMuxVideoReceipt::new(&other).is_err());
+        Ok(())
+    }
+
     // This is an offline, software-only fixture, not verification of Iris on an
     // Odin. The transport, child lifecycle, remux, probe and decoder are shared
     // with production; the synthetic origin is exactly 0/37/112 ms.
@@ -3625,9 +4085,10 @@ mod tests{
                     panic!(
                         "stage=bridge_finish ({combo}) failed: result={finish_result:?}, \
                          video={video_status:?}, remux={remux_status:?}, video_written={}, \
-                         output_len={output_len:?}, progress={progress:?}, \
+                         muxed_picture_receipt={}, output_len={output_len:?}, progress={progress:?}, \
                          encoder_stderr={:?}, remux_stderr={:?}",
                         pair.report.video_written,
+                        pair.iris_video.as_ref().is_some_and(|receipt| receipt.confirmed),
                         read_bounded_stderr(&enc_err),
                         read_bounded_stderr(&remux_err),
                     );
@@ -3642,6 +4103,10 @@ mod tests{
                     "stage=bridge_remux_status ({combo}) remux_stderr={:?}",
                     read_bounded_stderr(&remux_err),
                 );
+                // Prove the independent receipt on the actual output for all
+                // four combinations even on FFmpeg versions with frame=3.
+                assert!(pair.iris_video.as_mut().unwrap().inspect(true)?,
+                    "missing muxed H264 VCL receipt, audio={with_audio}, setts={iris_header_fix}");
                 let stop = AtomicBool::new(false);
                 let gate = ProbeGate { stop: &stop, allowed: &|| true, until: Instant::now() + STARTUP };
                 let (report, inspect_status, inspect_err) =

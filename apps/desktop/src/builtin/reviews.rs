@@ -135,6 +135,14 @@ enum PendingReviewScroll {
     Top,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct ReviewScrollGeometry {
+    layer: egui::LayerId,
+    visible_rect: egui::Rect,
+    content_height: f32,
+}
+
 pub struct ReviewWindow {
     pub app: AppId,
     name: String,
@@ -163,6 +171,8 @@ pub struct ReviewWindow {
     expanded: std::collections::BTreeSet<String>,
     scroll_offset: f32,
     pending_scroll: Option<PendingReviewScroll>,
+    #[cfg(test)]
+    scroll_geometry: Option<ReviewScrollGeometry>,
     loaded: bool,
     // The local text belongs to the same app and owner, not to an old ticket.
     reconnecting: bool,
@@ -204,6 +214,8 @@ impl ReviewWindow {
             expanded: Default::default(),
             scroll_offset: 0.0,
             pending_scroll: None,
+            #[cfg(test)]
+            scroll_geometry: None,
             loaded: false,
             reconnecting: false,
             draft_needs_resume: false,
@@ -433,6 +445,10 @@ impl ReviewWindow {
 
     /// Draw the window; returns false once it's closed.
     pub fn show(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) -> bool {
+        #[cfg(test)]
+        {
+            self.scroll_geometry = None;
+        }
         if !self.bind(self.scope(ctx)) {
             self.disconnect();
             self.discard();
@@ -462,7 +478,10 @@ impl ReviewWindow {
             modal_width,
             height + 46.0,
             |ui| {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // A centered horizontal scope otherwise takes the modal's full
+                // remaining height, leaving the scrollport below the visible clip.
+                let header = vec2(ui.available_width(), 32.0);
+                ui.allocate_ui_with_layout(header, Layout::right_to_left(Align::Center), |ui| {
                     if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
                         open = false;
                     }
@@ -529,6 +548,14 @@ impl ReviewWindow {
             self.scroll_offset = viewport.top();
             body(self, ui)
         });
+        #[cfg(test)]
+        {
+            self.scroll_geometry = Some(ReviewScrollGeometry {
+                layer: ui.layer_id(),
+                visible_rect: painted.inner_rect.intersect(ui.clip_rect()),
+                content_height: painted.content_size.y,
+            });
+        }
         if let Some(target) = applied_offset
             && (painted.state.clamped_offset().y - target).abs() > 0.5
         {
@@ -1671,39 +1698,65 @@ mod review_editor_tests {
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             window.on_event(&event, &mut ctx);
         }
+        assert!(window.history.current.as_ref().is_some_and(|page| {
+            page.items.iter().any(|row| row.id == long_row.id)
+        }), "scoped review was not admitted by the real show/event path");
+        assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
+        let collapsed = window.scroll_geometry.expect("collapsed review scrollport");
         window.expanded.insert(long_row.id.clone());
         for _ in 0..2 {
             assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
         }
+        let expanded = window.scroll_geometry.expect("expanded review scrollport");
+        let viewport = expanded.visible_rect;
+        let (_, expected_height) = review_window_metrics(screen.width(), screen.height());
+        assert!(viewport.is_positive() && screen.contains_rect(viewport), "{viewport:?}");
+        assert!(
+            (viewport.height() - expected_height).abs() < 2.0,
+            "modal header must leave the full scrollport visible: expected {expected_height}, got {viewport:?}",
+        );
+        assert_eq!(expanded.layer, collapsed.layer);
+        assert!(
+            expanded.content_height - collapsed.content_height >= 400.0
+                && expanded.content_height - viewport.height() >= 400.0,
+            "expanded content must overflow: collapsed={}, expanded={}, viewport={viewport:?}",
+            collapsed.content_height, expanded.content_height,
+        );
 
-        // Scroll the real modal ScrollArea via trackpad wheel events, then
-        // disconnect and verify both expansion and scroll offset are retired.
-        let scroll_events = vec![
-            egui::Event::PointerMoved(screen.center()),
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, 0.0),
-                phase: egui::TouchPhase::Start,
-                source: egui::MouseWheelSource::Trackpad,
-                modifiers: egui::Modifiers::NONE,
-            },
-            egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: vec2(0.0, -400.0),
-                phase: egui::TouchPhase::Move,
-                source: egui::MouseWheelSource::Trackpad,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ];
-        assert!(show_once(&mut window, &state, scroll_events, &mut registry, &mut actions));
-        let end_scroll = vec![egui::Event::MouseWheel {
+        let wheel = |phase, dy| egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: vec2(0.0, 0.0),
-            phase: egui::TouchPhase::End,
+            delta: vec2(0.0, dy),
+            phase,
             source: egui::MouseWheelSource::Trackpad,
             modifiers: egui::Modifiers::NONE,
-        }];
-        assert!(show_once(&mut window, &state, end_scroll, &mut registry, &mut actions));
+        };
+        let gesture = |window: &mut ReviewWindow, registry: &mut extensions::Registry,
+                       actions: &mut Vec<extensions::Action>, pointer: egui::Pos2, over_scrollport: bool| {
+            assert!(show_once(window, &state, vec![egui::Event::PointerMoved(pointer)], registry, actions));
+            if over_scrollport {
+                let geometry = window.scroll_geometry.expect("hovered review scrollport");
+                assert!(geometry.visible_rect.contains(pointer));
+                assert_eq!(egui.layer_id_at(pointer), Some(geometry.layer), "scrollport must own wheel input");
+                assert!(egui.input(|i| i.focused && i.pointer.interact_pos() == Some(pointer)));
+            }
+            assert!(show_once(window, &state, vec![wheel(egui::TouchPhase::Start, 0.0)], registry, actions));
+            for _ in 0..4 {
+                assert!(show_once(window, &state, vec![wheel(egui::TouchPhase::Move, -100.0)], registry, actions));
+            }
+            assert!(show_once(window, &state, vec![wheel(egui::TouchPhase::End, 0.0)], registry, actions));
+            // The ScrollArea applies wheel input after laying out the current
+            // contents; sample the viewport offset after the gesture has painted.
+            assert!(show_once(window, &state, vec![], registry, actions));
+        };
+
+        // A wheel over the area outside the scrollport must not move it.
+        let outside = egui::pos2(viewport.center().x, screen.top() + 1.0);
+        assert!(!viewport.contains(outside));
+        gesture(&mut window, &mut registry, &mut actions, outside, false);
+        assert_eq!(window.scroll_offset, 0.0, "wheel outside the scrollport moved reviews");
+
+        // Route the same real wheel input into the visibly expanded modal.
+        gesture(&mut window, &mut registry, &mut actions, viewport.center(), true);
         assert!(window.scroll_offset >= 200.0, "expected scrolled modal offset, got {}", window.scroll_offset);
 
         let offline = client::Event::Link(client::Link::Offline);
@@ -1717,6 +1770,11 @@ mod review_editor_tests {
         assert!(show_once(&mut window, &state, vec![], &mut registry, &mut actions));
         assert_eq!(window.scroll_offset, 0.0);
         assert!(window.pending_scroll.is_none());
+
+        // Gamepad Back (B) reaches the modal as an unmodified Escape press.
+        assert!(!show_once(
+            &mut window, &state, vec![review_key(egui::Key::Escape, true)], &mut registry, &mut actions,
+        ), "Back must still close the review modal after disconnect");
     }
 
     #[test]
