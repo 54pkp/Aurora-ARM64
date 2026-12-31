@@ -3575,6 +3575,30 @@ Details"}else{"Ready"};
         finish_frame(&ctx, &mut off);
     }
 
+    // The authored binding's semantic identity, not its former list
+    // position. Assert the actual lower roster contains this exact unique
+    // source row; a different row with a similar label cannot pass.
+    fn authored_lower_test_row(snapshot: &ViewLayoutSnapshot, scope: ReadOnlyVisit,
+        selection: ViewSelection, control: Control) -> (Id, String)
+    {
+        let doc = snapshot.displayed_document(selection).expect("authored fixture document");
+        let source = doc.group(selection).expect("authored fixture group");
+        let mut bindings = source.bindings.iter().filter(|binding| binding.control == Some(control));
+        let binding = bindings.next().expect("exact authored control binding");
+        assert!(bindings.next().is_none(), "fixture control must denote one complete binding");
+        let binding_key = binding.focus_key.expect("parsed machine binding provenance");
+        let caption = format!("{}  \u{2192}  {}", control.name(), binding.label);
+        let rear = snapshot.rear_group(selection, Some(source));
+        let (namespace, rows) = lower_rows(snapshot, scope, selection, Some(doc), rear.as_ref().or(Some(source)));
+        let target = namespace.with((binding_key, 0usize));
+        let mut exact = rows.iter().filter(|(row, id)| !row.section && row.text == caption && *id == Some(target));
+        assert!(exact.next().is_some() && exact.next().is_none(),
+            "the full measured list must contain the exact unique authored row");
+        assert_eq!(rows.iter().filter(|(_, id)| *id == Some(target)).count(), 1);
+        assert_ne!(target, scope.key(2), "a retired positional focus alias cannot represent a binding");
+        (target, caption)
+    }
+
     #[test]
     fn w52_view_callout_focus_uses_measured_read_only_rows_at_all_scales() {
         use crate::bigpicture::focus::Dir;
@@ -3587,6 +3611,7 @@ Details"}else{"Ready"};
         let group = snapshot.displayed_document(selection).unwrap().group(selection).unwrap();
         let face = deck_control_rows(Some(group), &[(Control::A, DeckKey::Glyph(SteamGlyph::FaceConfirm))]);
         assert!(face[0].focusable);
+        let (binding_id, binding_caption) = authored_lower_test_row(&snapshot, visit(), selection, Control::A);
         let head = DiagramFocus::id(visit(), selection, 6, 0, t!("Face Buttons"));
         let command = DiagramFocus::id(visit(), selection, 6, 1, &face[0].text);
         let empty_gyro = DiagramFocus::id(visit(), selection, 4, 0, t!("Gyro"));
@@ -3612,8 +3637,10 @@ Details"}else{"Ready"};
                         assert_eq!(intent, None, "no callout changes bindings or selection");
                         assert!(focus.exists(head) && focus.exists(command) && focus.exists(empty_gyro));
                         assert!(!focus.exists(empty_command));
-                        // The original complete list still has the real binding.
-                        assert!(focus.exists(visit().key(2)));
+                        // The original complete list still has the real binding,
+                        // including offscreen registration for directional reveal.
+                        assert!(focus.exists(binding_id));
+                        assert!(!focus.exists(visit().key(2)), "the old positional alias stays retired");
                         focus.end(&[visit().surface_id(ViewSurface::Gamepad)], visit().back_id());
                     })
                 };
@@ -3636,6 +3663,30 @@ Details"}else{"Ready"};
                 assert!(rect.top() > 120.0);
                 assert!(rect.left() >= 9.0 && rect.right() <= width + 11.0);
                 assert!(rect.is_positive() && rect.is_finite());
+
+                // The exact full authored list row is also a measured,
+                // focusable read-only target at every original scale/width.
+                // A fresh confirm at it still cannot produce a write intent.
+                focus.current = Some(binding_id);
+                let mut actual = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    focus.begin(ui, None, true);
+                    let (_, intent) = draw_selected(ui, &mut focus, 10.0, 0.0, width, scale,
+                        visit(), &snapshot, &BindingChoice::Auto, selection, false, true);
+                    actual = Some((focus.focused(), ui.clip_rect(), intent));
+                });
+                finish_frame(&ctx, &mut out);
+                let (focused, clip, intent) = actual.expect("actual lower draw");
+                assert_eq!(intent, None);
+                let (row, place) = focused.expect("exact authored lower binding registered");
+                assert_eq!(place, Place::Page);
+                assert!(row.is_finite() && row.is_positive() && clip.contains_rect(row));
+                assert!(row.left() >= 9.0 && row.right() <= width + 11.0);
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect == row)));
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(text) if text.galley.text() == binding_caption
+                        && row.expand(0.5).contains_rect(text.visual_bounding_rect()))));
             }
         }
         assert_eq!(snapshot, before);
@@ -4269,6 +4320,8 @@ Details"}else{"Ready"};
             });
             let mut focus = Focus::default();
             let selected = ViewSelection { surface: ViewSurface::Gamepad, group: 1 };
+            let (target, caption) = authored_lower_test_row(&sheet, old, selected, Control::B);
+            assert!(caption.contains("TUNIC"));
             let mut height = 0.0;
             let mut measure = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),..Default::default()},|ui| {
                 focus.begin(ui,None,false);
@@ -4277,17 +4330,31 @@ Details"}else{"Ready"};
             });
             finish_frame(&ctx, &mut measure);
             // Scroll the actual full list into view through the same host
-            // offset. The removed diagnostic identity is never a target.
-            focus.current = Some(old.key(2));
+            // offset. The complete TUNIC binding is registered, never the
+            // retired position or diagnostic identity.
+            assert!(focus.exists(target));
+            assert!(!focus.exists(old.key(2)));
+            focus.current = Some(target);
+            let mut measured = None;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
                     focus.begin(ui, None, false);
-                    let _ = draw_selected(ui,&mut focus,10.0,300.0-height,340.0,1.0,
+                    let (_, intent) = draw_selected(ui,&mut focus,10.0,300.0-height,340.0,1.0,
                         old,&sheet,&BindingChoice::Auto,selected,false,true);
+                    measured = Some((focus.focused(), ui.clip_rect(), intent));
                 },
             );
             finish_frame(&ctx, &mut output);
+            let (focused, clip, intent) = measured.expect("actual scrolled lower row paint");
+            let (row, place) = focused.expect("exact authored TUNIC row remains selected");
+            assert_eq!(intent, None);
+            assert_eq!(place, Place::Page);
+            assert!(row.is_finite() && row.is_positive() && clip.contains_rect(row));
+            assert!(row.width() >= 339.0);
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == caption
+                    && row.expand(0.5).contains_rect(t.visual_bounding_rect()))));
             let has_focus_fill = output.shapes.iter().any(|s| {
                 matches!(&s.shape, egui::Shape::Rect(r) if r.fill == SpPalette::FOCUS_BG && r.rect.width() >= 339.0)
             });
