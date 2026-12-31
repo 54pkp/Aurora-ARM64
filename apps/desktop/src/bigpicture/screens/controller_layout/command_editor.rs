@@ -946,9 +946,18 @@ mod tests {
         assert_eq!(d.choose(AddSub(2)),Decision::Continue);
         assert_eq!(d.choose(ChooseTarget(NativeTarget::X)),Decision::Continue);
         assert_eq!(selected(&d),OpenSub(2,1));
+        assert_eq!(d.command(2).unwrap().subcommands,[NativeTarget::Y,NativeTarget::X]);
         assert_eq!(d.choose(OpenSub(2,1)),Decision::Continue);
         assert_eq!(d.choose(MoveSub(2,1,false)),Decision::Continue);
-        assert_eq!(selected(&d),MoveSub(2,0,true));
+        assert_eq!(d.command(2).unwrap().subcommands,[NativeTarget::X,NativeTarget::Y]);
+        // Keep the same direction at the boundary; another confirm cannot undo the move.
+        let boundary=MoveSub(2,0,false);
+        let moved_revision=d.revision();
+        assert_eq!(selected(&d),boundary);
+        assert_eq!(d.choose(boundary),Decision::Continue);
+        assert_eq!(d.revision(),moved_revision);
+        assert_eq!(selected(&d),boundary);
+        assert_eq!(d.command(2).unwrap().subcommands,[NativeTarget::X,NativeTarget::Y]);
         assert!(d.back());assert_eq!(selected(&d),OpenSub(2,0));
         assert_eq!(d.choose(OpenSub(2,1)),Decision::Continue);
         assert_eq!(d.choose(RemoveSub(2,1)),Decision::Continue);
@@ -1366,6 +1375,10 @@ mod tests {
         }
         fn frame(&mut self,d:&mut Draft,dir:Option<crate::bigpicture::focus::Dir>,confirm:bool,
             events:Vec<egui::Event>)->(Option<Row>,bool,Option<Row>,Option<egui::Rect>) {
+            self.frame_observing_input(d,dir,confirm,events,|_|{})
+        }
+        fn frame_observing_input(&mut self,d:&mut Draft,dir:Option<crate::bigpicture::focus::Dir>,confirm:bool,
+            events:Vec<egui::Event>,mut observe:impl FnMut(&egui::InputState))->(Option<Row>,bool,Option<Row>,Option<egui::Rect>) {
             use crate::bigpicture::steam_ui::primitives::{sp_dropdown_overlay_owned,sp_dropdown_owned_visible_focus,SpDropdownOutcome};
             self.now+=0.05;
             let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,self.screen_size);
@@ -1376,6 +1389,7 @@ mod tests {
             let scale=self.scale;
             let focus=&mut self.focus;
             let mut out=self.ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(self.now),focused:true,events,..Default::default()},|ui| {
+                if ui.ctx().current_pass_index()==0 {ui.input(&mut observe);}
                 focus.begin(ui,dir,confirm);
                 let (mut title,mut rows,mut selected)=d.options();
                 let critical=d.critical_status_label();
@@ -1445,10 +1459,19 @@ mod tests {
                 let revision=d.revision();
                 assert!(!frames.frame(&mut d,None,true,vec![]).1);
                 assert!(!frames.frame(&mut d,None,false,vec![]).1);
-                let repeated=Event::Key{key:Key::Enter,physical_key:None,pressed:true,repeat:true,modifiers:Modifiers::NONE};
-                assert!(!frames.frame(&mut d,None,true,vec![repeated]).1);
-                let release=Event::Key{key:Key::Enter,physical_key:None,pressed:false,repeat:false,modifiers:Modifiers::NONE};
-                frames.frame(&mut d,None,false,vec![release]);
+                let enter=|pressed,repeat|Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed,repeat,modifiers:Modifiers::NONE};
+                // The parent consumed the first press. Seed the actual key in this Context without forwarding a confirm.
+                let down=frames.frame(&mut d,None,false,vec![enter(true,false)]);
+                assert!(down.1 && down.0.is_none() && frames.ctx.input(|i|i.key_down(Key::Enter)));
+                let mut saw_repeat=false;
+                let held=frames.frame_observing_input(&mut d,None,true,vec![enter(true,true)],|i|{
+                    saw_repeat=i.raw.events.iter().any(|e|matches!(e,Event::Key{key:Key::Enter,pressed:true,repeat:true,..}));
+                });
+                assert!(saw_repeat,"egui must have normalized a real held Enter repeat");
+                assert!(!held.1 && held.0.is_none(),"repeat cannot confirm the selected boundary");
+                let released=frames.frame(&mut d,None,false,vec![enter(false,false)]);
+                assert!(released.0.is_none() && !frames.ctx.input(|i|i.key_down(Key::Enter)));
+                // A separate controller confirm, after the observed key release, still selects exactly this row.
                 let fresh=frames.frame(&mut d,None,true,vec![]);
                 assert_eq!(fresh.0,Some(row));
                 assert_eq!(d.choose(row),Decision::Continue);
