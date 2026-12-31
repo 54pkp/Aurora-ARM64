@@ -1340,6 +1340,12 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
         }
         ui.separator();
         if item(ui, icons::KEY, t!("Activate a product…")) {
+            let ctx = ui.ctx();
+            let session_id = activation_session_id(ctx);
+            ctx.data_mut(|d| d.remove::<ActivationSession>(session_id));
+            if let Some(activation) = app.activate.as_mut() {
+                crate::login::wipe_secret(&mut activation.key);
+            }
             app.activate = Some(Default::default());
         }
         if item(ui, icons::TAG, t!("Redeem a Steam Wallet code…")) {
@@ -1369,23 +1375,68 @@ fn app_menu(app: &mut SteamApp, ui: &mut Ui, t: &Theme, actions: &mut Vec<Action
 /// "Activate a product" dialog (product keys).
 pub fn activate_dialog(app: &mut SteamApp, ctx: &egui::Context) {
     let t = app.prefs.theme.clone();
+    let flight_id = egui::Id::unique("desktop-activation-flight");
+    let scope = (app.state.steam_id, app.qam_identity_epochs().0);
+    let online = scope.0 != 0 && app.state.online()
+        && app.state.phase == client::state::Phase::LoggedIn && !app.demo;
+    let mut flight = ctx.data(|d| d.get_temp::<ActivationFlight>(flight_id))
+        .filter(|flight| flight.scope == scope);
     let Some(dlg) = &mut app.activate else {
-        // A sign-out or account reset may dismiss the modal without drawing it.
+        // An account reset drops the model and its editor. A dismissed but
+        // unresolved request, by contrast, keeps its model until a receipt.
         let session_id = activation_session_id(ctx);
-        ctx.data_mut(|d| d.remove::<ActivationSession>(session_id));
+        ctx.data_mut(|d| {
+            d.remove::<ActivationSession>(session_id);
+            d.remove::<ActivationFlight>(flight_id);
+        });
         return;
     };
-    if show_activate_dialog(ctx, &t, dlg, |key| {
+    if let Some(current) = &mut flight {
+        if dlg.result.is_some() {
+            if current.hidden {
+                app.activate = None;
+                ctx.data_mut(|d| d.remove::<ActivationFlight>(flight_id));
+                return;
+            }
+            flight = None;
+        } else if current.hidden && dlg.busy {
+            return;
+        } else {
+            // Explicit open while the request is unresolved: expose Close,
+            // but do not let a fresh editor replace this pending request.
+            current.hidden = false;
+        }
+    }
+    let mut issued = false;
+    let close = draw_activate_dialog(ctx, &t, dlg, online, flight.is_some(), |key| {
+        issued = true;
         app.client.send(Command::ActivateKey { key });
-    }) {
-        app.activate = None;
+    });
+    if issued || flight.is_some() {
+        ctx.data_mut(|d| d.insert_temp(flight_id, ActivationFlight { scope, hidden: close }));
+    } else {
+        ctx.data_mut(|d| d.remove::<ActivationFlight>(flight_id));
+    }
+    if close {
+        crate::login::wipe_secret(&mut dlg.key);
+        if !issued && flight.is_none() {
+            app.activate = None;
+        }
     }
 }
 
 #[derive(Clone, Copy)]
+struct ActivationFlight {
+    scope: (model::SteamId, u64),
+    hidden: bool,
+}
+
+#[derive(Clone)]
 struct ActivationSession {
     return_focus: Option<egui::Id>,
     submitted: bool,
+    opened_frame: u64,
+    receipt: Option<Result<Vec<String>, String>>,
 }
 
 fn activation_session_id(ctx: &egui::Context) -> egui::Id {
@@ -1401,28 +1452,58 @@ fn finish_activation_dialog(ctx: &egui::Context, session: ActivationSession) {
     });
 }
 
+#[cfg(test)]
 fn show_activate_dialog(
     ctx: &egui::Context,
     t: &Theme,
     dlg: &mut crate::app::Activate,
     on_activate: impl FnOnce(String),
 ) -> bool {
+    draw_activate_dialog(ctx, t, dlg, true, false, on_activate)
+}
+
+fn draw_activate_dialog(
+    ctx: &egui::Context,
+    t: &Theme,
+    dlg: &mut crate::app::Activate,
+    online: bool,
+    pending: bool,
+    on_activate: impl FnOnce(String),
+) -> bool {
+    use crate::bigpicture::activate_product::{
+        ActivationRejection, activation_result_editable, local_key_hint, valid_key_draft,
+    };
     let modal_id = egui::Id::unique("activate");
     let layer = egui::LayerId::new(egui::Order::Foreground, modal_id);
     let top = ctx.memory(|m| m.top_modal_layer().is_none_or(|id| id == layer));
     let session_id = activation_session_id(ctx);
     let field = egui::Id::unique("activate-product-key-input");
+    let close_face = modal_id.with("close-face");
+    let frame = ctx.cumulative_frame_nr();
     let previous = ctx.data(|d| d.get_temp::<ActivationSession>(session_id));
-    let session = previous.unwrap_or_else(|| ActivationSession {
+    let opening = previous.is_none();
+    let mut session = previous.unwrap_or_else(|| ActivationSession {
         return_focus: ctx.memory(|m| m.focused()).filter(|id| *id != field),
         submitted: false,
+        opened_frame: frame,
+        receipt: None,
     });
-    if previous.is_none() {
-        ctx.data_mut(|d| d.insert_temp(session_id, session));
-        dlg.busy = false;
+    if opening {
+        dlg.busy = pending;
     }
-    // A late reply from a dismissed dialog must not decorate a new, unsubmitted one.
-    if !session.submitted { dlg.result = None; }
+    // Accept the first receipt belonging to this editor, then retain it even
+    // if an untagged late event overwrites the shared application model.
+    if session.submitted && session.receipt.is_none() {
+        session.receipt = dlg.result.take();
+    }
+    dlg.result = session.receipt.clone();
+    let editable = !pending && !dlg.busy && activation_result_editable(dlg.result.as_ref());
+    if dlg.result.is_some() && !editable {
+        crate::login::wipe_secret(&mut dlg.key);
+        if ctx.memory(|m| m.has_focus(field)) {
+            ctx.memory_mut(|m| m.surrender_focus(field));
+        }
+    }
     // Decide before the TextEdit processes this frame's text/Enter. A nested
     // popup still owns its own back action; do not navigate the page behind it.
     if top && !egui::Popup::is_any_open(ctx) {
@@ -1439,55 +1520,87 @@ fn show_activate_dialog(
     let mut close = false;
     let mut activate_key: Option<String> = None;
     let modal = ui::widgets::modal(ctx, modal_id).show(ctx, |ui| {
-        ui.set_width(460.0);
-        ui.label(w::text(icons::KEY, 28.0, t.accent));
-        ui.label(w::text_bold(t!("Activate a product on Steam"), 20.0, t.text));
-        ui.add_space(4.0);
-        ui.label(w::text(t!("Enter a product key from a retail box, a bundle or a gift email."), 13.5, t.text_dim));
-        ui.add_space(10.0);
-        let edit = ui.add_enabled(
-            !dlg.busy,
-            egui::TextEdit::singleline(&mut dlg.key).id(field).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
-        );
-        if previous.is_none() && top { edit.request_focus(); }
-        edit.with_edit_menu();
-        match &dlg.result {
-            Some(Ok(items)) => {
-                ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Activated!")), 14.0, t.play));
-                for i in items {
-                    ui.label(w::text(format!("•  {i}"), 13.5, t.text));
+        let aperture = ctx.content_rect();
+        let width = (aperture.width() - 48.0).clamp(40.0, 460.0);
+        ui.set_width(width);
+        egui::ScrollArea::vertical()
+            .id_salt(modal_id.with(session.opened_frame))
+            .max_height((aperture.height() - 120.0).max(0.0))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.set_max_width(width);
+                ui.label(w::text(icons::KEY, 28.0, t.accent));
+                ui.label(w::text_bold(t!("Activate a product on Steam"), 20.0, t.text));
+                ui.add_space(4.0);
+                ui.label(w::text(t!("Enter a product key from a retail box, a bundle or a gift email."), 13.5, t.text_dim));
+                ui.add_space(10.0);
+                if editable {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut dlg.key).id(field).hint_text("XXXXX-XXXXX-XXXXX").font(w::font_semibold(18.0)).desired_width(f32::INFINITY).margin(vec2(12.0, 10.0)),
+                    );
+                    if opening && top { edit.request_focus(); }
+                    if edit.changed() {
+                        session.submitted = false;
+                        session.receipt = None;
+                        dlg.result = None;
+                    }
+                    edit.with_edit_menu();
                 }
-            }
-            Some(Err(e)) => {
-                let msg = crate::builtin::library::format_generic_io_error(e);
-                ui.label(w::text(format!("{}  {}", icons::WARNING, msg), 13.5, t.danger));
-            }
-            None => {}
-        }
+                match &dlg.result {
+                    Some(Ok(items)) => {
+                        ui.label(w::text(format!("{}  {}", icons::CHECK, t!("Activated!")), 14.0, t.play));
+                        for item in items {
+                            ui.label(w::text(format!("•  {item}"), 13.5, t.text));
+                        }
+                    }
+                    Some(Err(error)) => {
+                        let refusal = ActivationRejection::from_receipt(error);
+                        let color = if refusal == ActivationRejection::Unconfirmed { t.text_dim } else { t.danger };
+                        ui.label(w::text(format!("{}  {}", icons::WARNING, refusal.label()), 13.5, color));
+                    }
+                    None if pending || dlg.busy => {
+                        let message = if online { t!("Activating…") } else { t!("Not confirmed") };
+                        ui.label(w::text(message, 13.5, t.text_dim));
+                    }
+                    None => {
+                        if let Some(reason) = local_key_hint(&dlg.key) {
+                            ui.label(w::text(reason, 13.5, t.danger));
+                        }
+                    }
+                }
+                if !online {
+                    ui.label(w::text(t!("Offline"), 13.5, t.text_dim));
+                }
+            });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
-            let ready = dlg.key.trim().len() >= 5 && !dlg.busy;
-            if ui.add_enabled_ui(ready, |ui| w::button(ui, t, None, t!("Activate"), w::Kind::Primary, w::Size::Md)).inner.clicked() {
+            let ready = online && !pending && !dlg.busy && dlg.result.is_none()
+                && top && frame > session.opened_frame && valid_key_draft(&dlg.key);
+            let activate = ui.add_enabled_ui(ready, |ui| w::button(ui, t, None, t!("Activate"), w::Kind::Primary, w::Size::Md)).inner;
+            if ready && activate.clicked() && ui.clip_rect().contains_rect(activate.rect) {
                 activate_key = Some(dlg.key.trim().to_string());
             }
-            if dlg.busy {
+            if pending || dlg.busy {
                 ui.add(egui::Spinner::new().color(t.accent));
             }
-            if w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md).clicked() {
-                close = true;
-            }
+            let close_button = ui.push_id(close_face, |ui| w::button(ui, t, None, t!("Close"), w::Kind::Secondary, w::Size::Md)).inner;
+            close = close_button.clicked();
         });
     });
     if close || (!modal.any_popup_open && modal.should_close()) {
         finish_activation_dialog(ctx, session);
         return true;
     }
-    if !dlg.busy && let Some(key) = activate_key {
+    if !dlg.busy && !pending && let Some(key) = activate_key {
         // Set before dispatch; redraws/held inputs cannot submit another command.
         dlg.busy = true;
         dlg.result = None;
-        ctx.data_mut(|d| d.insert_temp(session_id, ActivationSession { submitted: true, ..session }));
+        session.submitted = true;
+        session.receipt = None;
+        ctx.data_mut(|d| d.insert_temp(session_id, session));
         on_activate(key);
+    } else {
+        ctx.data_mut(|d| d.insert_temp(session_id, session));
     }
     false
 }
@@ -6100,6 +6213,59 @@ mod tests {
         let _ = frame(12.0, false);
         assert!(toasts.is_empty());
         assert_eq!(ctx.memory(|m| m.focused()), Some(editor_id));
+    }
+
+    #[test]
+    fn m29ye_activation_invalid_and_terminal_result_does_not_rearm() {
+        fn shows(shape: &egui::epaint::Shape, text: &str) -> bool {
+            match shape {
+                egui::epaint::Shape::Text(shape) => shape.galley.text().contains(text),
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().any(|shape| shows(shape, text)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let session_id = activation_session_id(&ctx);
+        let mut dlg = crate::app::Activate { key: "BAD-!".into(), ..Default::default() };
+        let mut commands = Vec::new();
+        let enter = || egui::Event::Key {
+            key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut render = |dlg: &mut crate::app::Activate, online, events| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 540.0))),
+                focused: true, events, ..Default::default()
+            }, |ui| {
+                draw_activate_dialog(ui.ctx(), &theme, dlg, online, false, |key| commands.push(key));
+            });
+            textures.finish(&mut out);
+            out
+        };
+        let _ = render(&mut dlg, true, Vec::new());
+        let _ = render(&mut dlg, true, vec![enter()]);
+        assert!(!dlg.busy);
+
+        // Model the service delivering a result to the production drawer
+        // after one issued synthetic command, without using an account/client.
+        let mut session = ctx.data(|d| d.get_temp::<ActivationSession>(session_id)).unwrap();
+        session.submitted = true;
+        ctx.data_mut(|d| d.insert_temp(session_id, session));
+        dlg.key = "FIXTURE-ONLY".into();
+        let confirmed = Ok(vec!["Visible synthetic product".into()]);
+        dlg.result = Some(confirmed.clone());
+        let out = render(&mut dlg, false, vec![enter()]);
+        assert!(out.shapes.iter().any(|shape| shows(&shape.shape, "Visible synthetic product")));
+        assert_eq!(dlg.result.as_ref(), Some(&confirmed));
+        assert!(dlg.key.is_empty());
+
+        dlg.result = Some(Err("late fixture".into()));
+        let out = render(&mut dlg, true, vec![egui::Event::Text("ANOTHER".into()), enter()]);
+        assert!(out.shapes.iter().any(|shape| shows(&shape.shape, "Visible synthetic product")));
+        assert_eq!(dlg.result.as_ref(), Some(&confirmed));
+        assert!(dlg.key.is_empty() && commands.is_empty());
     }
 
     #[test]
