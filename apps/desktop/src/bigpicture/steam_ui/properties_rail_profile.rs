@@ -199,17 +199,21 @@ pub(super) enum BetaVersionStatus {
     Selected,
 }
 
+pub(super) fn beta_build_matches(row: (&str, u64), installed: (&str, u64)) -> bool {
+    installed.1 != 0 && row == installed
+}
+
 pub(super) fn beta_version_status(
-    name: &str, chosen: &str, installed: Option<&str>, saved: Option<&str>,
+    row: (&str, u64), chosen: &str, installed: Option<(&str, u64)>, saved: Option<&str>,
 ) -> Option<BetaVersionStatus> {
     use BetaVersionStatus::*;
-    // The radio tracks the saved/effective choice. Only the current
-    // copy's app manifest proves installation. A different saved choice
-    // needs applying; an app-wide download or a catalog build is not proof.
-    let pending = saved == Some(chosen) && installed.is_some_and(|current| current != chosen);
-    if installed == Some(name) {
+    // The radio and pending switch track branch names. Installation is a
+    // stronger claim: only the current copy's exact manifest build can mark
+    // this catalog row as installed, even if its branch name has not changed.
+    let pending = saved == Some(chosen) && installed.is_some_and(|(name, _)| name != chosen);
+    if installed.is_some_and(|proof| beta_build_matches(row, proof)) {
         Some(if pending { CurrentInstalled } else { Installed })
-    } else if name == chosen {
+    } else if row.0 == chosen {
         Some(if pending { Pending } else { Selected })
     } else {
         None
@@ -329,6 +333,21 @@ mod tests {
     }
 
     #[test]
+    fn w53_beta_same_name_catalog_newer_keeps_only_exact_installed_readback() {
+        use super::{BetaVersionStatus::*, beta_build_matches, beta_version_status as status};
+        let proof = ("preview-2026", 101);
+        for (catalog_build, expected) in [(101, Installed), (203, Selected), (101, Installed)] {
+            let row = (proof.0, catalog_build);
+            assert_eq!(status(row, proof.0, Some(proof), Some(proof.0)), Some(expected));
+            assert_eq!(beta_build_matches(row, proof), catalog_build == 101);
+        }
+        assert_eq!(status((proof.0, 101), "next", Some(proof), Some("next")), Some(CurrentInstalled));
+        assert_eq!(status(("next", 101), "next", Some(proof), Some("next")), Some(Pending));
+        assert_eq!(status((proof.0, 203), "next", Some(proof), Some("next")), None);
+        assert_eq!(status((proof.0, 0), proof.0, Some((proof.0, 0)), Some(proof.0)), Some(Selected));
+    }
+
+    #[test]
     fn w52_beta_locale_keeps_truth_and_reveals_the_leading_radio() {
         use super::{BetaVersionStatus::*, beta_display_description, beta_expanded_layout,
             beta_has_hard_break, beta_leading_target, beta_restore_focus, beta_version_status};
@@ -337,11 +356,11 @@ mod tests {
         use egui::{Color32, FontId, Id, Rect, pos2, vec2};
 
         let state = beta_version_status;
-        assert_eq!(state("public", "preview", Some("public"), Some("preview")), Some(CurrentInstalled));
-        assert_eq!(state("preview", "preview", Some("public"), Some("preview")), Some(Pending));
-        assert_eq!(state("preview", "preview", Some("preview"), Some("preview")), Some(Installed));
-        assert_eq!(state("preview", "preview", None, Some("preview")), Some(Selected));
-        assert_eq!(state("other", "preview", Some("public"), Some("preview")), None);
+        assert_eq!(state(("public", 91), "preview", Some(("public", 91)), Some("preview")), Some(CurrentInstalled));
+        assert_eq!(state(("preview", 101), "preview", Some(("public", 91)), Some("preview")), Some(Pending));
+        assert_eq!(state(("preview", 101), "preview", Some(("preview", 101)), Some("preview")), Some(Installed));
+        assert_eq!(state(("preview", 101), "preview", None, Some("preview")), Some(Selected));
+        assert_eq!(state(("other", 48), "preview", Some(("public", 91)), Some("preview")), None);
 
         let raw = "Court\r\nУточнение\r第二行\nVersión nueva";
         let description = beta_display_description(raw);

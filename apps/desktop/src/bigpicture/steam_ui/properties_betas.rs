@@ -1,6 +1,6 @@
 {
     use self::properties_rail_profile::{
-        BetaVersionStatus, beta_display_description, beta_expanded_layout, beta_has_hard_break,
+        BetaVersionStatus, beta_build_matches, beta_display_description, beta_expanded_layout, beta_has_hard_break,
         beta_leading_target, beta_restore_focus, beta_version_status,
     };
 
@@ -789,17 +789,21 @@
     }
 
     fn beta_status_label(status: BetaVersionStatus) -> &'static str {
+        beta_status_label_for_lang(status, i18n::language())
+    }
+
+    fn beta_status_label_for_lang(status: BetaVersionStatus, lang: i18n::Lang) -> &'static str {
         match status {
-            BetaVersionStatus::Installed => t!("Installed"),
-            BetaVersionStatus::Selected => t!("Selected"),
-            BetaVersionStatus::CurrentInstalled => match i18n::language() {
+            BetaVersionStatus::Installed => i18n::t!("Installed", @lang lang),
+            BetaVersionStatus::Selected => i18n::t!("Selected", @lang lang),
+            BetaVersionStatus::CurrentInstalled => match lang {
                 i18n::Lang::English => "Current installed version",
                 i18n::Lang::SimplifiedChinese => "当前已安装",
                 i18n::Lang::Russian => "Текущая установленная версия",
                 i18n::Lang::French => "Version installée actuellement",
                 i18n::Lang::Spanish => "Versión instalada actual",
             },
-            BetaVersionStatus::Pending => match i18n::language() {
+            BetaVersionStatus::Pending => match lang {
                 i18n::Lang::English => "Awaiting switch",
                 i18n::Lang::SimplifiedChinese => "待应用",
                 i18n::Lang::Russian => "Ожидает применения",
@@ -807,6 +811,10 @@
                 i18n::Lang::Spanish => "Pendiente de aplicar",
             },
         }
+    }
+
+    fn beta_branch_id(app_id: model::AppId, name: &str) -> Id {
+        Id::unique(("bp-manage-beta", app_id, name))
     }
 
     fn beta_branch_input_scope(view: Id, branch: &model::Branch) -> Id {
@@ -833,7 +841,7 @@
         rows: &[&model::Branch], installed: Option<(&str, u64)>, saved: Option<&str>,
     ) -> (Option<u64>, bool) {
         let build = installed.filter(|(name, build)| *build != 0
-            && !rows.iter().any(|row| row.name == *name && row.build_id == *build))
+            && !rows.iter().any(|row| beta_build_matches((&row.name, row.build_id), (*name, *build))))
             .map(|(_, build)| build);
         let lost_choice = saved.is_some_and(|name| !name.is_empty()
             && !rows.iter().any(|row| row.name == name));
@@ -1479,9 +1487,112 @@
         manage.refresh_betas_manifest_on_entry(42, Some(&copy_a), &libs, false, (1, 2), 14);
         assert_eq!(beta_proven_installed(true, 42, Some(&copy_a), &manage), Some((3002, "bravo")));
         assert_eq!(
-            beta_version_status("bravo", "bravo", Some("bravo"), Some("bravo")),
+            beta_version_status(("bravo", 3002), "bravo", Some(("bravo", 3002)), Some("bravo")),
             Some(BetaVersionStatus::Installed),
         );
+    }
+
+    #[cfg(test)]
+    fn beta_same_name_catalog_paints_exact_readback_in_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let install = dir.path().join("steamapps").join("common").join("Synthetic");
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(dir.path().join("steamapps").join("appmanifest_42.acf"),
+            "\"AppState\"\n{\n\t\"appid\" \"42\"\n\t\"buildid\" \"101\"\n\t\"UserConfig\"\n\t{\n\t\t\"BetaKey\" \"preview-2026\"\n\t}\n}\n").unwrap();
+        let copy = model::InstalledGame {
+            app_id: 42, name: "Synthetic".into(), library: dir.path().to_path_buf(),
+            install_dir: install, size_on_disk: 4096, last_updated: Some(1_700_000_000),
+            last_update_bytes: None, last_played: None, playtime_minutes: None,
+            state: model::InstallState::Installed,
+        };
+        let mut manage = manage::ManageState::default();
+        manage.refresh_betas_manifest_on_entry(
+            42, Some(&copy), std::slice::from_ref(&copy.library), false, (1, 1), 10,
+        );
+        let proof = beta_proven_installed(true, 42, Some(&copy), &manage)
+            .map(|(build, branch)| (branch, build));
+        assert_eq!(proof, Some(("preview-2026", 101)));
+        let chosen = "preview-2026";
+        let scale = 1.42;
+        let lang = i18n::Lang::SimplifiedChinese;
+        let label = |status| beta_status_label_for_lang(status, lang);
+        let installed = label(BetaVersionStatus::Installed);
+        let current = label(BetaVersionStatus::CurrentInstalled);
+        let selected = label(BetaVersionStatus::Selected);
+        let hidden = "synthetic-protected-release";
+        for wide in [false, true] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let width = (if wide { 720.0 } else { 340.0 }) * scale;
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 36.0, 320.0));
+            let mut focus = Focus::default();
+            let radio = beta_branch_id(copy.app_id, chosen);
+            let mut prior_scope = None;
+            for (frame, build) in [101_u64, 203, 101].into_iter().enumerate() {
+                let branches = [
+                    model::Branch { name: chosen.into(), build_id: build, ..Default::default() },
+                    model::Branch { name: hidden.into(), build_id: 101, password: true, ..Default::default() },
+                ];
+                let rows = beta_table_rows(&branches, chosen, chosen, true);
+                assert_eq!(rows.len(), 1);
+                let row = rows[0];
+                let id = beta_branch_id(copy.app_id, &row.name);
+                let scope = beta_branch_input_scope(Id::new("synthetic-beta-visit"), row);
+                if let Some(previous) = prior_scope {
+                    assert_ne!(previous, scope, "transaction identity still includes the catalog build");
+                }
+                prior_scope = Some(scope);
+                let status = beta_version_status((&row.name, row.build_id), chosen, proof, Some(chosen))
+                    .map(label);
+                let is_selected = chosen == row.name;
+                let (unrepresented, unavailable) = beta_missing_readbacks(&rows, proof, Some(chosen));
+                assert!(!unavailable);
+                let rect = Rect::from_min_size(pos2(8.0, 12.0), vec2(width, 62.0 * scale));
+                let mut input = egui::RawInput {
+                    screen_rect: Some(screen), time: Some(frame as f64 / 60.0), ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                    .native_pixels_per_point = Some(scale);
+                let mut acted = false;
+                let mut out = ctx.run_ui(input, |ui| {
+                    focus.begin(ui, None, false);
+                    if frame == 0 { focus.current = Some(radio); }
+                    if wide {
+                        acted = wide_version_row_for_lang(ui, &mut focus, id, rect, screen, row,
+                            status, is_selected, 0, scale, lang);
+                    } else {
+                        beta_readonly_compact_row_for_lang(ui, rect, screen, row, status, is_selected, 0,
+                            false, scale, lang);
+                        acted = focus.item(ui, id, rect, screen,
+                            crate::bigpicture::focus::Place::Page).activated;
+                    }
+                    focus.end(&[radio], radio);
+                    if let Some(build) = unrepresented {
+                        beta_readonly_details(ui.painter(), pos2(8.0, rect.bottom() + 8.0),
+                            width, scale, 44.0, current, &format!("#{build}"));
+                    }
+                });
+                textures.finish(&mut out);
+                assert!(!acted && is_selected && id == radio && focus.current == Some(radio));
+                let ink: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.as_str()),
+                    _ => None,
+                }).collect();
+                assert!(!ink.iter().any(|text| text.contains(hidden) || text.contains("#203")));
+                assert!(ink.contains(&chosen));
+                if build == 101 {
+                    assert_eq!((status, unrepresented), (Some(installed), None));
+                    assert!(ink.iter().any(|text| text.contains(installed)));
+                    assert!(!ink.contains(&"#101"));
+                } else {
+                    assert_eq!((status, unrepresented), (Some(selected), Some(101)));
+                    assert!(ink.iter().any(|text| text.contains(selected)));
+                    assert!(ink.contains(&current) && ink.contains(&"#101"));
+                    assert!(!ink.contains(&installed));
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1801,6 +1912,7 @@
             w52_m24c_beta_current_subscription_reflow_keeps_same_branch_visible();
             w52_m24f_beta_readback_retires_unbound_same_app();
             m29yn_betas_reopen_manifest_refresh_and_copy_provenance();
+            beta_same_name_catalog_paints_exact_readback_in_both_layouts();
             m29yn_betas_wide_default_copy_truth_5lang();
             m29yn_betas_private_editor_and_granted_reveal();
             let mut depot = model::DepotInfo {
@@ -2343,7 +2455,7 @@
     let chosen = if readback_current {
         crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned()
     } else { String::new() };
-    let proven_installed = proven_build_id.map(|_| installed_branch.as_str());
+    let proven_installed = proven_build_id.map(|build| (installed_branch.as_str(), build));
     let saved_choice = (readback_current && has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
     let mut public_branches = owned.as_ref().filter(|o| readback_current && o.app_id == id)
         .map(|o| beta_table_rows(&o.branches, &installed_branch, &chosen, steam_launcher))
@@ -2374,7 +2486,7 @@
         bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some() || bp.manage.dlc_plan.is_some());
     let switch_id = installed.as_ref().filter(|_| {
         readback_current && match proven_installed {
-            Some(current) => chosen != current,
+            Some((current, _)) => chosen != current,
             None => saved_choice.is_some_and(|saved| saved != "public"),
         }
     }).map(|g| {
@@ -2430,7 +2542,7 @@
     let pick_signature = |branch: &model::Branch| selection_scope.and_then(|scope|
         owned.as_ref().and_then(|o| public_beta_pick_signature(o,id,&branch.name,scope,&snap.branch)));
     let same_branch = public_branches.iter().find(|branch| branch.name == chosen && pick_signature(branch).is_some())
-        .map(|branch| Id::unique(("bp-manage-beta", id, &branch.name)));
+        .map(|branch| beta_branch_id(id, &branch.name));
     let cancel_id = Id::unique(("bp-manage-beta-cancel", id));
     let focus_return = beta_focus_return(receipt,
         ready_switch.zip(live.map(|(_, signature)| *signature)),
@@ -2488,9 +2600,9 @@
     // invalidates the focused branch, quarantine the same edge and return to
     // a current selectable row/section rather than a hidden ordinal.
     let branch_rows_key=review_key.with("selectable-rows");
-    let known_rows=public_branches.iter().map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect::<Vec<_>>();
+    let known_rows=public_branches.iter().map(|b|beta_branch_id(id,&b.name)).collect::<Vec<_>>();
     let selectable_rows=BetaChoiceRows {visit:note_scope,ids:public_branches.iter()
-        .filter(|b|pick_signature(b).is_some()).map(|b|Id::unique(("bp-manage-beta",id,&b.name))).collect()};
+        .filter(|b|pick_signature(b).is_some()).map(|b|beta_branch_id(id,&b.name)).collect()};
     let old_rows=ui.ctx().data_mut(|d|{
         let old=d.get_temp::<BetaChoiceRows>(branch_rows_key);
         d.insert_temp(branch_rows_key,selectable_rows.clone());
@@ -2544,8 +2656,9 @@
             branch.name.clone()
         };
         let selected = chosen == branch.name;
-        let status = beta_version_status(&branch.name, &chosen, proven_installed, saved_choice)
-            .map(beta_status_label);
+        let row_status = beta_version_status((&branch.name, branch.build_id), &chosen,
+            proven_installed, saved_choice);
+        let status = row_status.map(beta_status_label);
         let signature=pick_signature(branch);
         let enabled = beta_row_focusable(signature, reviewing || retire_preview);
         // The presentation reason is the actual durable branch capability,
@@ -2563,7 +2676,7 @@
             (None,Some(reason))=>Some(reason.to_owned()),
             _=>None,
         };
-        let branch_id=Id::unique(("bp-manage-beta",id,&branch.name));
+        let branch_id=beta_branch_id(id,&branch.name);
         if enabled { beta_restore_focus(&mut pending_focus, branch_id, &mut bp.preferred, &mut bp.focus); }
         let minimum=wide_fields.map_or(if odin_body{card_detail_h}else{row_h},
             |fields|fields.version_height(index,hit_floor)).max(hit_floor);
@@ -2592,7 +2705,8 @@
         let date_stacked=wide && branch.updated!=0 && (width<260.0*unit
             || paint::text_width(p,&ui::date(branch.updated),w::font(SpTypography::FIELD_DESC*unit))>width*0.26);
         let detail_required = beta_has_hard_break(name.as_ref(), &sub)
-            || (!wide && (selected && proven_installed == Some(branch.name.as_str())
+            || (!wide && (selected && matches!(row_status, Some(BetaVersionStatus::Installed
+                | BetaVersionStatus::CurrentInstalled))
                 || status.is_some_and(|label| paint::text_width(p, label,
                     w::font(SpTypography::FIELD_DESC * unit)) > width * 0.25)));
         let overflow=beta_expanded_layout(reason,date_stacked,detail_required,
@@ -2668,7 +2782,7 @@
     }
 
     let (unrepresented_build, unrepresented_choice) = beta_missing_readbacks(&public_branches,
-        proven_build_id.map(|build| (installed_branch.as_str(), build)), saved_choice);
+        proven_installed, saved_choice);
     if unrepresented_build.is_some() || unrepresented_choice {
         let painter = ui.painter().with_clip_rect(clip);
         for (label, value) in [
