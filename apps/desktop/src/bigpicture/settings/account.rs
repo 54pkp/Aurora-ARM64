@@ -422,11 +422,16 @@ fn w53_system_preferred_locale_readout_fits_native_selector_at_100_and_150_perce
     let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
     for view_scale in [1.0, 1.5] {
         for lang in i18n::Lang::ALL {
+            let mut checks = Vec::new();
             let mut frame = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(view), ..Default::default() },
                 |ui| {
-                    let Row::Choice { key, label, note, value, .. } =
+                    checks.clear();
+                    let Row::Choice { key, label, note, value, step, .. } =
                         system_language_row_for(lang, Some("japanese")) else { panic!() };
+                    let (label_rows, note_rows) = dropdowns::choice_text_row_limits(
+                        SYSTEM, &key, step.menu.is_some(), false, false,
+                    );
                     for width in [590.0, 1007.0] {
                         let p = ui.painter();
                         let plan = dropdowns::settings_dropdown_layout(width, view_scale,
@@ -434,9 +439,9 @@ fn w53_system_preferred_locale_readout_fits_native_selector_at_100_and_150_perce
                         let cols = plan.columns;
                         let room = cols.label_right - cols.label_left;
                         let subtitle = layout_wrapped(p, &note, w::font(12.0 * view_scale),
-                            Color32::WHITE, room, 3);
+                            Color32::WHITE, room, note_rows);
                         let title = layout_wrapped(p, &label, w::font(16.0 * view_scale),
-                            Color32::WHITE, room, 2);
+                            Color32::WHITE, room, label_rows);
                         let gap = dropdowns::settings_dropdown_note_gap(false, view_scale);
                         let row_height = steam_field_height(title.size().y, subtitle.size().y, true, view_scale);
                         let row = Rect::from_min_size(pos2(48.0, 88.0), vec2(width, row_height));
@@ -444,10 +449,13 @@ fn w53_system_preferred_locale_readout_fits_native_selector_at_100_and_150_perce
                         let text_height = title.size().y + gap + subtitle.size().y;
                         let top = pos2(row.left() + cols.label_left, row.center().y - text_height * 0.5);
                         let pos = top + vec2(0.0, title.size().y + gap);
-                        assert!(!title.elided && !subtitle.elided && subtitle.job.text == note);
-                        assert!(pos.x + subtitle.size().x <= face.left() - 1.0);
-                        assert!(top.y >= row.top() && pos.y + subtitle.size().y <= row.bottom());
-                        assert!(row.contains_rect(face) && face.height() >= 40.0);
+                        checks.push((
+                            width,
+                            !title.elided && !subtitle.elided && title.job.text == label && subtitle.job.text == note,
+                            top.x + title.size().x.max(subtitle.size().x) <= face.left() - 1.0,
+                            top.y >= row.top() && pos.y + subtitle.size().y <= row.bottom(),
+                            row.contains_rect(face) && face.height() >= 40.0,
+                        ));
                         p.galley(top, title, Color32::WHITE);
                         p.galley(pos, subtitle, Color32::WHITE);
                         dropdowns::paint_settings_dropdown_box(p, face, &value, false, plan.paint_scale);
@@ -455,6 +463,14 @@ fn w53_system_preferred_locale_readout_fits_native_selector_at_100_and_150_perce
                 },
             );
             textures.finish(&mut frame);
+            assert_eq!(checks.len(), 2);
+            for (width, complete, separate, inside, target) in checks {
+                let case = format!("{lang:?} at {view_scale}x, width {width}");
+                assert!(complete, "truncated locale readout for {case}");
+                assert!(separate, "text overlaps the selector for {case}");
+                assert!(inside, "text exceeds the row for {case}");
+                assert!(target, "selector outside row or too small for {case}");
+            }
         }
     }
 }

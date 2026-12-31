@@ -3406,6 +3406,29 @@ fn selector_value_bounds_with_inset(rect: Rect, s: f32, side: f32, gap: f32)
     (Rect::from_min_max(pos2(rect.left() + inset, rect.top()), pos2(end, rect.bottom())), glyph, half)
 }
 
+pub(super) fn choice_text_row_limits(
+    section: usize, key: &str, listed_row: bool, measured_face: bool, audio_focus_full: bool,
+) -> (usize, usize) {
+    // The active interface and the requested language may differ. Keep the
+    // entire explanation visible even when the native selector leaves little room.
+    if measured_face || (listed_row && section == SYSTEM && key == "gen-lang") {
+        (usize::MAX, usize::MAX)
+    } else {
+        (2, if audio_focus_full { usize::MAX } else { 3 })
+    }
+}
+
+#[test]
+fn system_language_wrap_preserves_unrelated_choice_limits() {
+    let full = (usize::MAX, usize::MAX);
+    assert_eq!(choice_text_row_limits(SYSTEM, "gen-lang", true, false, false), full);
+    assert_eq!(choice_text_row_limits(SYSTEM, "gen-lang", false, false, false), (2, 3));
+    assert_eq!(choice_text_row_limits(DISPLAY, "gen-lang", true, false, false), (2, 3));
+    assert_eq!(choice_text_row_limits(SYSTEM, "sys-launcher-clock-zone", true, false, false), (2, 3));
+    assert_eq!(choice_text_row_limits(ACCESSIBILITY, "disp-reader-language", true, true, false), full);
+    assert_eq!(choice_text_row_limits(DISPLAY, "other", false, false, true), (2, usize::MAX));
+}
+
 fn reader_language_selector(section: usize, key: &str, listed_row: bool) -> bool {
     listed_row && section == ACCESSIBILITY && key == "disp-reader-language"
 }
@@ -6937,8 +6960,9 @@ pub(super) fn draw_choice(
         paint::text_width(q,full,w::font_medium(SpTypography::FIELD_LABEL*s)) > popup_width.max(1.0)
     });
     let note = if audio_focus_full {audio_full.as_deref().unwrap_or(&note).to_owned()} else {note};
-    let label_rows = if measured_face.is_some() { usize::MAX } else { 2 };
-    let note_rows = if audio_focus_full || measured_face.is_some() {usize::MAX} else {3};
+    let (label_rows, note_rows) = choice_text_row_limits(
+        section, &key, listed_row, measured_face.is_some(), audio_focus_full,
+    );
     let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, label_rows);
     let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
     let note_height = note_g.as_ref().map(|g| g.size().y);
