@@ -551,6 +551,7 @@
 "Regular update" = "Обычное обновление"
 "Major update" = "Крупное обновление"
 "News" = "Новости"
+"No more news from the current sources" = "Больше нет новостей из выбранных источников"
 "In-game event" = "Внутриигровое событие"
 "Announcement" = "Объявление"
 
@@ -705,6 +706,10 @@
 "This game has no Workshop items that match." = "В мастерской этой игры нет подходящих предметов."
 "{n} subscribers" = "подписчиков: {n}"
 "Subscribed" = "Вы подписаны"
+"Published item size: {size}" = "Размер опубликованного предмета: {size}"
+"Update pending" = "Ожидается обновление"
+"Current transfer size unknown" = "Размер текущей передачи неизвестен"
+"Current transfer size: {size}" = "Размер текущей передачи: {size}"
 "Subscribe" = "Подписаться"
 
 # --- Inventory ---
@@ -2294,6 +2299,8 @@
 "Emoticons" = "Смайлики"
 "Keyboards" = "Клавиатуры"
 "Startup movies" = "Заставки запуска"
+"Choose a random movie at startup and on wake if Use as Wake Movie is on." = "Выбирать случайный ролик при запуске, а также при выходе из спящего режима, если включён показ ролика при пробуждении."
+"Play a random movie when resuming from sleep." = "Воспроизводить случайный ролик при выходе из спящего режима."
 "Mini-profile background" = "Фон мини-профиля"
 "Game profile" = "Игровой профиль"
 "Animated sticker" = "Анимированный стикер"
