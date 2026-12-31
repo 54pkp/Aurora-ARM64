@@ -21054,10 +21054,13 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
     let mut textures = crate::test_textures::FrameTextures::default();
     let mut app = qam_painter_test_app(&ctx);
     let mut time = 1.0;
-    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Spanish] {
-        crate::builtin::with_language(lang, || for s in [1.42, 1.42 * 1.5] {
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Spanish] {
+        crate::builtin::with_language(lang, || for (auto_view, pct) in [(true, 100), (true, 150), (false, 100), (false, 150)] {
             let full = Rect::from_min_size(pos2(0., 0.), vec2(900., 550.));
+            let (_, s) = rail::LauncherQamFrame { full, body: full, picture_scale: 1.42, auto_view }
+                .layout(1.0, pct, false, 1.0);
             let clip = Rect::from_min_size(pos2(455., 30.), vec2(420., 490.));
+            let short = Rect::from_min_size(clip.min, vec2(340., 104.));
             let mut drawer = QuickAccess::new(0., Section::System);
             drawer.steam_mode = true;
             drawer.help_active = true;
@@ -21070,7 +21073,17 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
             let back = qa_id("help-detail-back");
             let theme = Theme::daylight();
             let mut frame = |drawer: &mut QuickAccess, bp: &BigPicture, observed, selected,
-                             press, offset, events: Vec<Event>| {
+                             press, forced_offset: Option<f32>, clip: Rect, events: Vec<Event>| {
+                use super::input::key_map;
+                let key_press = events.iter().find_map(|event| match event {
+                    Event::Key { key, pressed: true, .. } => key_map(false).into_iter()
+                        .find_map(|(keycode, action)| (keycode == *key).then_some(action)),
+                    _ => None,
+                });
+                let direction = match key_press { Some(Press::Move(dir)) => Some(dir), _ => None };
+                let press = press || matches!(key_press, Some(Press::A));
+                let offset = forced_offset.unwrap_or(drawer.help_state.scroll.pos);
+                let style = forced_offset.is_none().then(|| Gap12::for_surface(full, full, 1.0, s, true)).flatten();
                 time += 0.03;
                 let mut result = None;
                 let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(full),
@@ -21083,40 +21096,51 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
                     let mut visit = std::mem::replace(&mut drawer.help_visit, HelpVisit::Root);
                     let focus = drawer.active_focus_mut();
                     if let Some(id) = selected { focus.current = Some(id); }
-                    focus.begin(&body, None, press);
+                    focus.begin_drawer(&body, direction, press, |_| false, false);
                     let mut rows = DrawerRows { ui: &body, theme: &theme, focus, clip,
                         span: clip.x_range(), y: clip.top() - offset, s,
                         active: true, place: Place::Page, open_style: true };
-                    let route = draw_help_visit(&mut rows, None, &mut visit, bp, &f, observed);
+                    let route = draw_help_visit(&mut rows, style, &mut visit, bp, &f, observed);
+                    if forced_offset.is_none() {
+                        rows.focus.end(&[back], back);
+                    }
+                    let content_height = rows.y - clip.top() + offset;
                     let focused = rows.focus.focused().map(|(r, _)| r);
                     let current = rows.focus.current;
                     let physical = rows.focus.exists(chord);
                     drawer.help_visit = visit;
+                    if forced_offset.is_none() {
+                        drawer.help_state.reveal_steam_row(clip, content_height, s, false, None);
+                        // Settle between presents without introducing timing/animation into the test.
+                        drawer.help_state.scroll.pos = drawer.help_state.scroll.target;
+                    }
                     drawer.record_footer_focus(&body, clip, full, true);
-                    result = Some((route, focused, current, physical, drawer.footer_scope(ui.ctx()).target_rect()));
-                    assert!(actions.is_empty());
+                    result = Some((route, focused, current, physical, drawer.footer_scope(ui.ctx()).target_rect(),
+                        actions.is_empty()));
                 });
                 let ink = textures.with_frame(&mut out, |_, out| out.shapes.iter().filter_map(|entry|
-                    match &entry.shape { egui::Shape::Text(t) => Some((t.galley.text().to_owned(), entry.clip_rect)),
-                        _ => None }).collect::<Vec<_>>());
-                (result.unwrap(), ink)
+                    match &entry.shape { egui::Shape::Text(t) => Some((t.galley.text().to_owned(), entry.clip_rect,
+                        t.galley.rect.translate(t.pos.to_vec2()))), _ => None }).collect::<Vec<_>>());
+                let result = result.unwrap();
+                assert!(result.5, "Help must not emit a command");
+                (result, ink)
             };
-            frame(&mut drawer, &bp, None, Some(guide), false, 0.0, vec![]);
-            let (root, _) = frame(&mut drawer, &bp, None, Some(guide), true, 0.0, vec![]);
+            frame(&mut drawer, &bp, None, Some(guide), false, Some(0.0), clip, vec![]);
+            let (root, _) = frame(&mut drawer, &bp, None, Some(guide), true, Some(0.0), clip, vec![]);
             assert_eq!(root.0, Some(HelpNav::Enter(HelpEntry::Guide)));
             apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, root.0.unwrap(), HelpSupport::SignIn);
-            let (first, _) = frame(&mut drawer, &bp, None, Some(next), false, 0.0, vec![]);
+            let (first, _) = frame(&mut drawer, &bp, None, Some(next), false, Some(0.0), clip, vec![]);
             let next_rect = first.1.expect("actual next target was laid out");
             let offset = if clip.contains_rect(next_rect) { 0.0 } else { next_rect.top() - clip.top() - 4.0 };
-            frame(&mut drawer, &bp, None, Some(next), false, offset, vec![]);
-            let (second, _) = frame(&mut drawer, &bp, None, Some(next), true, offset, vec![]);
+            frame(&mut drawer, &bp, None, Some(next), false, Some(offset), clip, vec![]);
+            let (second, _) = frame(&mut drawer, &bp, None, Some(next), true, Some(offset), clip, vec![]);
             assert_eq!(second.0, Some(HelpNav::ShowShortcuts));
             apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, second.0.unwrap(), HelpSupport::SignIn);
             assert!(matches!(&drawer.help_visit, HelpVisit::Guide { shortcuts: true }));
 
-            let (keys, ink) = frame(&mut drawer, &bp, None, Some(back), false, 0.0, vec![]);
+            let (keys, ink) = frame(&mut drawer, &bp, None, Some(back), false, Some(0.0), clip, vec![]);
             assert!(keys.4.is_some() && !keys.3, "only the real Back owns Select");
-            let (line, hint_clip) = ink.iter().find(|(text, visible)| text.starts_with("F2")
+            let (line, hint_clip, _) = ink.iter().find(|(text, visible, _)| text.starts_with("F2")
                 && visible.is_positive()).expect("mapped shortcut actually painted");
             assert!(line.contains(t!("Quick Access")));
             let pos = hint_clip.center();
@@ -21126,25 +21150,84 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
                 Event::PointerMoved(pos),
                 Event::PointerButton { button: PointerButton::Primary, pos, pressed, modifiers: Modifiers::NONE },
             ];
-            assert_eq!(frame(&mut drawer, &bp, None, None, false, 0.0, touch(true)).0.0, None);
-            assert_eq!(frame(&mut drawer, &bp, None, None, false, 0.0, touch(false)).0.0, None);
+            assert_eq!(frame(&mut drawer, &bp, None, None, false, Some(0.0), clip, touch(true)).0.0, None);
+            assert_eq!(frame(&mut drawer, &bp, None, None, false, Some(0.0), clip, touch(false)).0.0, None);
 
             bp.pads = 1;
             assert!(!bp.effective_pad_mode(ButtonHintMode::Keyboard));
             let (pad, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::Nintendo),
-                Some(chord), true, 0.0, vec![]);
+                Some(chord), true, Some(0.0), clip, vec![]);
             assert!(pad.3 && pad.4.is_none() && pad.0.is_none(), "instruction has no Select");
             bp.steam_hint_context = HintInputContext::Keyboard;
             assert!(!bp.effective_pad_mode(ButtonHintMode::Auto));
             let (auto, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::PlayStation),
-                Some(chord), false, 0.0, vec![]);
+                Some(chord), false, Some(0.0), clip, vec![]);
             assert!(auto.3, "Auto keyboard footer is not a pad-disconnect event");
             bp.pads = 0;
             let (unplug, ink) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::PlayStation),
-                Some(chord), true, 0.0, vec![]);
+                Some(chord), true, Some(0.0), clip, vec![]);
             assert_eq!((unplug.0, unplug.2, unplug.3), (None, Some(back), false));
-            assert!(ink.iter().any(|(text, _)| text.starts_with("Esc")));
-            let (fresh, _) = frame(&mut drawer, &bp, None, Some(back), true, 0.0, vec![]);
+            assert!(ink.iter().any(|(text, _, _)| text.starts_with("Esc")));
+
+            let key = |key| vec![Event::Key {
+                key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
+            }];
+            let f2 = qa_id("help-key-quick-access").with(0);
+            let esc = qa_id("help-key-back").with(0);
+            let no_select = |receipt: (Option<HelpNav>, Option<Rect>, Option<Id>, bool, Option<Rect>, bool), id| {
+                assert_eq!((receipt.0, receipt.2, receipt.4), (None, Some(id), None));
+            };
+            let fully_painted = |ink: &[(String, Rect, Rect)], label: &str| {
+                ink.iter().any(|(text, clip, bounds)| text.starts_with(label) && clip.contains_rect(*bounds))
+            };
+
+            drawer.help_state.scroll = Scroller::default();
+            let _ = frame(&mut drawer, &bp, None, Some(back), false, None, short, vec![]);
+            let (land, ink) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
+            assert!(land.4.is_some(), "the real Back is selectable");
+            assert!(!fully_painted(&ink, "Esc"), "fixture must start with a clipped shortcut");
+
+            for (id, label) in [(f2, "F2"), (esc, "Esc")] {
+                let (moved, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowDown));
+                no_select(moved, id);
+                let (shown, ink) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
+                no_select(shown, id);
+                let target = shown.1.expect("measured keyboard read stop");
+                let key_pos = target.center();
+                assert!(short.contains_rect(target) && fully_painted(&ink, label), "short viewport did not reveal {label}");
+                let (enter, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::Enter));
+                no_select(enter, id);
+                for pressed in [true, false] {
+                    let events = vec![
+                        Event::Touch { pos: key_pos, device_id: TouchDeviceId(1), id: TouchId(12), force: None,
+                            phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+                        Event::PointerMoved(key_pos),
+                        Event::PointerButton { button: PointerButton::Primary, pos: key_pos, pressed, modifiers: Modifiers::NONE },
+                    ];
+                    no_select(frame(&mut drawer, &bp, None, None, false, None, short, events).0, id);
+                }
+            }
+
+            let (up, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowUp));
+            no_select(up, f2);
+            let (up, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowUp));
+            assert_eq!((up.0, up.2), (None, Some(back)), "Up returns to the real, not a surrogate Back");
+            let (settled, _) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
+            assert!(settled.4.is_some(), "Back needs a fresh press");
+
+            no_select(frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowDown)).0, f2);
+            bp.pads = 1;
+            let (replug, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::Nintendo),
+                None, false, None, short, key(egui::Key::Enter));
+            assert!(replug.0.is_none() && replug.3 && replug.1.is_some());
+            assert!(replug.2 != Some(f2) && replug.2 != Some(esc), "no orphan keyboard focus on reconnect");
+            bp.pads = 0;
+            let (unplug, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::Nintendo),
+                Some(chord), false, None, short, key(egui::Key::Enter));
+            assert_eq!((unplug.0, unplug.2, unplug.3), (None, Some(back), false));
+            let (visible_back, _) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
+            assert!(visible_back.4.is_some());
+            let (fresh, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::Enter));
             assert_eq!(fresh.0, Some(HelpNav::Back));
         });
     }
