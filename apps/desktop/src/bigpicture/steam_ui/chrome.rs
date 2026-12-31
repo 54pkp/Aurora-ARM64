@@ -4241,6 +4241,14 @@ fn draw_gap6_keyboard_footer(
         }
         p.with_clip_rect(hit).text(pos2(x(tx),cy), Align2::LEFT_CENTER, label,
             font.clone(), Color32::WHITE);
+        // Name only the fully painted root Back response. This adds no target,
+        // focus entry, or route and leaves the shared/overlay legend ownership alone.
+        if key == Key::Back && !overlay && ui.is_enabled()
+            && !footer_cover_owns_input(bp, ui.ctx())
+            && let Some(response) = resp.as_ref()
+        {
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        }
         if let Some(resp) = resp
             && !footer_cover_owns_input(bp, ui.ctx())
             && footer_fresh_click(ui, &resp, &scope, press, hit, (GlyphFamily::Keyboard, false))
@@ -5978,6 +5986,106 @@ mod tests {
                 assert_eq!(bp.drain_pad_and_keys(&ctx, false), [(Press::Guide, false)]);
                 assert!(bp.drain_pad_and_keys(&ctx, false).is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn w53_m35k_gap6_keyboard_back_names_existing_target_and_keeps_route() {
+        use crate::bigpicture::{
+            steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference,
+        };
+        use crate::bigpicture::{ButtonHintMode, Device, steam_ui::glyphs::HintInputContext};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for page in [Page::Tab(Tab::Home), Page::Game(570)] {
+                    for (size, scale, mode, text) in [
+                        (vec2(1920.0, 1080.0), 1.42, ViewScalePreference::Auto { restore: 1.0 }, 1.0),
+                        (vec2(1280.0, 800.0), 1.38, ViewScalePreference::Manual(1.5), 1.5),
+                    ] {
+                        let screen = Rect::from_min_size(Pos2::ZERO, size);
+                        let ctx = egui::Context::default();
+                        ctx.enable_accesskit();
+                        install_chrome_footer_test_fonts(&ctx);
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let mut bp = BigPicture::default();
+                        bp.active = true;
+                        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                        bp.settings.set_accessibility_for_test(Default::default());
+                        bp.stack.push(page.clone());
+                        bp.deck_preview = true;
+                        bp.device = Device::Pad;
+                        bp.steam_hint_context = HintInputContext::Pad;
+                        let hints = [(Press::B, t!("Back").to_owned())];
+                        let mut frame = |bp: &mut BigPicture, events, observe: bool, clipped: bool,
+                                         covered: bool, expected_gap6: bool, expected_names: usize| {
+                            bp.guide_chord_sheet = covered;
+                            let mut gap6 = false;
+                            let mut target = None;
+                            let mut routed = Vec::new();
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                focused: true, screen_rect: Some(screen), events, ..Default::default()
+                            }, |ui| {
+                                publish_root_launcher_geometry_with_text(ui.ctx(), screen, Some(mode), scale, text);
+                                sync_footer_session(ui.ctx(), bp, (7, 1, 1));
+                                if observe {
+                                    bp.observe_steam_hint_input(ui.ctx());
+                                    routed = bp.drain_pad_and_keys(ui.ctx(), false);
+                                }
+                                if clipped {
+                                    ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
+                                        screen.min, pos2(screen.right(), screen.center().y),
+                                    )));
+                                }
+                                let keyboard = bp.gap6_keyboard_hints(ButtonHintMode::Auto);
+                                gap6 = draw_gap6_keyboard_footer(bp, ui, screen, &page,
+                                    (scale, 1.0, keyboard), None, None);
+                                if gap6 {
+                                    let scope = footer_action_scope(bp, ui.ctx());
+                                    target = Some(Id::unique(("w195-gap6-footer", &scope, "Esc", Option::<Id>::None)));
+                                } else {
+                                    draw_footer_items(bp, ui, scale, screen, !keyboard, 1.0, &hints);
+                                }
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(gap6, expected_gap6, "{page:?}, {lang:?}, {size:?}");
+                            let tree = out.platform_output.accesskit_update.as_ref().expect("current AccessKit tree");
+                            let named: Vec<_> = tree.nodes.iter().filter(|(_, node)| {
+                                node.role() == egui::Role::Button && node.label() == Some(hints[0].1.as_str())
+                            }).collect();
+                            assert_eq!(named.len(), expected_names, "{page:?}, {lang:?}, {size:?}");
+                            let response = target.filter(|_| expected_names > 0).map(|id| {
+                                assert_eq!(named[0].0, id.accesskit_id(), "name must be on the existing Esc target");
+                                assert_ne!(bp.focus.current, Some(id));
+                                ctx.read_response(id).expect("same frame Esc response").rect
+                            });
+                            (response, routed)
+                        };
+                        let esc = |pressed| egui::Event::Key { key: egui::Key::Escape,
+                            physical_key: Some(egui::Key::Escape), pressed, repeat: false,
+                            modifiers: egui::Modifiers::NONE };
+                        frame(&mut bp, vec![], false, false, false, false, 1); // shared pad path
+                        let (target, routed) = frame(&mut bp, vec![esc(true)], true, false, false, true, 1);
+                        assert_eq!(routed, [(Press::B, true)], "physical Esc still routes once");
+                        let pos = target.unwrap().center();
+                        frame(&mut bp, vec![esc(false)], false, false, false, true, 1);
+                        let edge = |pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                        }];
+                        frame(&mut bp, edge(true), false, false, false, true, 1);
+                        frame(&mut bp, vec![], false, true, false, true, 0);
+                        frame(&mut bp, edge(false), false, false, false, true, 1);
+                        assert_eq!(bp.pointer_hint, None, "a clipped interval retires the old down");
+                        frame(&mut bp, edge(true), false, false, false, true, 1);
+                        frame(&mut bp, edge(false), false, false, true, false, 0);
+                        assert_eq!(bp.pointer_hint, None, "a cover cannot borrow the root Back");
+                        frame(&mut bp, vec![], false, false, false, true, 1);
+                        frame(&mut bp, edge(true), false, false, false, true, 1);
+                        frame(&mut bp, edge(false), false, false, false, true, 1);
+                        assert_eq!(bp.drain_pad_and_keys(&ctx, false), [(Press::B, false)]);
+                        assert!(bp.drain_pad_and_keys(&ctx, false).is_empty(), "no new duplicate action");
+                    }
+                }
+            });
         }
     }
 
