@@ -11688,6 +11688,24 @@ mod columns {
     use super::host::notification_provider;
     use super::host::*;
 
+    // A disabled settings body is still painted by the caller. The PIN/lock
+    // owner is read-only here; this gate affects only the background UI.
+    fn settings_background_covered(enabled: bool, pin_open: bool, lock_active: bool) -> bool {
+        !enabled || pin_open || lock_active
+    }
+
+    fn settings_background_last_focus<T: Copy>(
+        covered: bool, current: Option<T>, last: Option<T>,
+    ) -> Option<T> {
+        if covered { last } else { current }
+    }
+
+    fn settings_background_wheel(ui: &Ui, area: Rect, blocked: bool) -> f32 {
+        if !blocked && ui.rect_contains_pointer(area) {
+            ui.input(|i| i.smooth_scroll_delta.y)
+        } else { 0.0 }
+    }
+
     fn settings_layout_from_view(
         frame_scale: f32, view: Option<f32>, compute: impl FnOnce(f32) -> f32,
     ) -> f32 {
@@ -13219,6 +13237,156 @@ mod columns {
         assert_eq!(settings_layout_from_view(1.7, Some(restored.effective_multiplier()), scale), old_frame);
     }
 
+    #[test]
+    fn w53_settings_security_pin_cover_blocks_wheel_scroll_and_focus_rebind() {
+        use crate::bigpicture::focus::Scroller;
+
+        for steam in [true, false] {
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    for scale in [1.0_f32, 1.5] {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                        let view = screen.shrink2(vec2(0.0, 50.0));
+                        let (rail, body) = if steam {
+                            let layout = steam_settings_paint_layout(view, scale, true, None);
+                            (layout.list.intersect(view), layout.pane.intersect(view))
+                        } else {
+                            SettingsPageLayout::default_settings_columns(view, 24.0, scale)
+                        };
+                        let nav_id = Id::unique(("m39r-synthetic-security-rail", steam));
+                        let rows = [
+                            Id::unique(("m39r-synthetic-security-row", "summary")),
+                            Id::unique(("m39r-synthetic-security-row", "expanded")),
+                        ];
+                        let mut nav = Scroller::default();
+                        let mut body_scroll = Scroller::default();
+                        // Both columns are already partway to a target when
+                        // the synthetic blank cover arrives.
+                        nav.pos = 40.0;
+                        nav.target = 70.0;
+                        body_scroll.pos = 90.0;
+                        body_scroll.target = 140.0;
+                        let mut nav_paused = None;
+                        let mut rows_paused = None;
+                        let mut current = Some(rows[1]);
+                        let mut last_focus = current;
+                        let mut root_row_ids = vec![rows[0], rows[1], Id::unique("m39r-prior-row")];
+                        let mut now = 1.0_f64;
+
+                        // PIN + disabled on each column, then standalone lock
+                        // and disabled-only. Closing receives fresh wheel on
+                        // both columns. No actual controller, PIN, account or
+                        // preference is constructed, and no action is routed.
+                        for (pin, locked, enabled, right, amount, fresh) in [
+                            (true, false, false, false, -32.0, false),
+                            (true, false, false, true, -32.0, false),
+                            (false, true, true, false, -24.0, false),
+                            (false, true, true, true, -24.0, false),
+                            (false, false, false, false, -24.0, false),
+                            (false, false, false, true, -24.0, false),
+                            (false, false, true, false, -32.0, true),
+                            (false, false, true, true, -32.0, true),
+                        ] {
+                            now += 1.0 / 60.0;
+                            // Wake-lock clears focus independently, not by
+                            // asking the Settings renderer to generate a row.
+                            if !fresh { current = None; }
+                            let before = ((nav.pos, nav.target), (body_scroll.pos, body_scroll.target),
+                                nav_paused, rows_paused, current, last_focus, root_row_ids.clone());
+                            let point = if right { body.center() } else { rail.center() };
+                            let mut observed = None;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), focused: true, time: Some(now),
+                                events: vec![egui::Event::PointerMoved(point)], ..Default::default()
+                            }, |ui| {
+                                if !enabled { ui.disable(); }
+                                // Inject the exact smooth-wheel channel that
+                                // disabled rect_contains_pointer still observes.
+                                ui.ctx().input_mut(|input| input.smooth_scroll_delta.y = amount);
+                                let covered = settings_background_covered(ui.is_enabled(), pin, locked);
+                                if covered && ui.is_enabled() { ui.disable(); }
+                                let skin_overlay = covered;
+                                let body_scroll_blocked = covered;
+                                let nav_wheel = settings_background_wheel(ui, rail, skin_overlay);
+                                let body_wheel = settings_background_wheel(ui, body, body_scroll_blocked);
+                                last_focus = settings_background_last_focus(covered, current, last_focus);
+                                let p = ui.painter();
+                                p.rect_filled(rail, 0.0, Color32::from_gray(32));
+                                p.rect_filled(body, 0.0, Color32::from_gray(38));
+                                p.with_clip_rect(rail).text(rail.left_top()+vec2(10.0,18.0-nav.pos), Align2::LEFT_TOP,
+                                    if lang == i18n::Lang::English { "Security" } else { "安全性" },
+                                    egui::FontId::proportional(18.0*scale), Color32::WHITE);
+                                // Expanded synthetic rows are paint-only. No
+                                // actual security values, setup, or input.
+                                for (i, label) in (if lang == i18n::Lang::English {
+                                    ["Security", "More options", "Local settings"]
+                                } else { ["安全性", "更多选项", "本地设置"] }).into_iter().enumerate() {
+                                    p.with_clip_rect(body).text(body.left_top()+vec2(12.0,18.0+i as f32*40.0*scale-body_scroll.pos),
+                                        Align2::LEFT_TOP, label, egui::FontId::proportional(18.0*scale), Color32::WHITE);
+                                }
+                                // Gate the rail and body update stages exactly
+                                // as the production call sites do, using their
+                                // real follow-row/focus and scroller helpers.
+                                if !skin_overlay {
+                                    let follow = SettingsPageLayout::follow_row(&mut nav_paused,
+                                        Some((nav_id, 30.0, 70.0)), nav_wheel != 0.0, false);
+                                    nav.target -= nav_wheel;
+                                    if let Some((top, bottom)) = follow {
+                                        nav.reveal(top, bottom, rail.height(), 16.0);
+                                    }
+                                    nav.clamp(rail.height()+500.0, rail.height());
+                                    nav.step(ui);
+                                }
+                                if !skin_overlay {
+                                    root_row_ids = rows.to_vec();
+                                    current = SettingsPageLayout::resolve_row_focus(current, &root_row_ids, Some(1));
+                                    last_focus = current;
+                                    let follow = SettingsPageLayout::follow_row(&mut rows_paused,
+                                        current.map(|id| (id, 90.0, 140.0)), body_wheel != 0.0, false);
+                                    if !body_scroll_blocked { body_scroll.target -= body_wheel; }
+                                    if let Some((top, bottom)) = follow {
+                                        body_scroll.reveal(top, bottom, body.height(), 20.0);
+                                    }
+                                    body_scroll.clamp(body.height()+500.0, body.height());
+                                    body_scroll.step(ui);
+                                }
+                                observed = Some((covered, nav_wheel, body_wheel));
+                            });
+                            textures.finish(&mut out);
+                            assert!(rail.is_positive() && body.is_positive()
+                                && !rail.intersect(body).is_positive(), "separate real layout apertures");
+                            let (covered, nav_wheel, body_wheel) = observed.expect("actual frame");
+                            if !fresh {
+                                assert!(covered);
+                                assert_eq!((nav_wheel, body_wheel), (0.0, 0.0));
+                                assert_eq!(((nav.pos, nav.target), (body_scroll.pos, body_scroll.target),
+                                    nav_paused, rows_paused, current, last_focus, root_row_ids.clone()), before);
+                                assert_eq!((nav_paused, rows_paused, current), (None, None, None));
+                            } else {
+                                assert!(!covered);
+                                assert_eq!(current, Some(rows[1]), "normal focus recovery");
+                                assert_eq!(last_focus, current);
+                                assert_eq!(root_row_ids, rows);
+                                if right {
+                                    assert_eq!((nav_wheel, body_wheel), (0.0, amount));
+                                    assert!(body_scroll.target > before.1.1);
+                                    assert_eq!(rows_paused, Some(rows[1]));
+                                } else {
+                                    assert_eq!((nav_wheel, body_wheel), (amount, 0.0));
+                                    assert!(nav.target > before.0.1);
+                                    assert_eq!(nav_paused, Some(nav_id));
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     impl SettingsPageLayout {
         pub(in crate::bigpicture::settings) fn draw_columns(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, steam_skin: bool, s: f32) -> f32 {
             let steam_launcher = !bp.in_game();
@@ -13423,17 +13591,26 @@ mod columns {
                 top + 68.0 * s
             };
 
+            let background_covered = settings_background_covered(
+                ui.is_enabled(), bp.pin_modal_open(), bp.is_lock_screen_active());
+            // Normally the root has already disabled the content. Keep this
+            // local background paint inert if a cover is present independently.
+            if background_covered && ui.is_enabled() {
+                ui.disable();
+            }
             if let Some(reference) = reference && gap3::show(bp, ui, f, reference) {
                 if let Some((rail, pane)) = footer_backdrop_columns {
                     super::settings_paint::paint_footer_backdrop(&p, screen, rail, pane);
                 }
                 return f.view.height();
             }
-            if reference.is_none() {
+            // These return projections must also wait for an uncovered body.
+            if reference.is_none() && !background_covered {
                 gap3::restore_legacy_focus(bp);
                 gap18_inventory::restore_flat(bp);
             }
-            let restoring_color_focus = steam_skin && super::readout::apply_display_color_transition(bp);
+            let restoring_color_focus = !background_covered && steam_skin
+                && super::readout::apply_display_color_transition(bp);
             let recording_hotkey_transition = bp.settings.recording_hotkey_route.is_some_and(|route|
                 matches!(route.stage, RecordingHotkeyStage::Reveal | RecordingHotkeyStage::ReturnReveal));
             let semantic_rows = gap1a::has_semantic_rows(steam_skin, steam_launcher);
@@ -13446,7 +13623,8 @@ mod columns {
             let is_nav = |id: Option<Id>| (0..list.len()).any(|i| id == Some(nav_id(i)));
             let is_tab = |id: Option<Id>| crate::bigpicture::TABS.iter().any(|tab| id == Some(crate::bigpicture::tab_id(*tab)));
             let dir = if restoring_color_focus || recording_hotkey_transition { None } else { bp.focus.last_dir };
-            let skin_overlay = settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
+            let skin_overlay = background_covered
+                || settings_dropdown_open(bp) || settings_dropdown_closed_this_frame(bp, ui.ctx())
                 || quick_chat::is_editing(bp,ctx) || quick_chat_host::fenced(ctx)
                 || (section == OVERLAY && crate::bigpicture::input::menu_chords::modal_fenced(ctx));
 
@@ -13528,7 +13706,10 @@ mod columns {
             let into_rows = column_move == SettingsColumnMove::EnterRows
                 || (!root_owns_input && !skin_overlay && !handled_choice_dir && dir == Some(Dir::Right)
                     && is_nav(was) && !is_tab(cur) && (bp.focus.moved || cur == was));
-            bp.settings.last_focus = bp.focus.current;
+            // A lock may have cleared current while the underlying visit
+            // still owns its last visible row. Do not replace that return hint.
+            bp.settings.last_focus = settings_background_last_focus(
+                background_covered, bp.focus.current, bp.settings.last_focus);
 
             let reduced_motion = f.app.prefs.bigpicture_instant_menus;
 
@@ -14001,15 +14182,14 @@ mod columns {
             // geometry and directional source were chosen. Keep the
             // destination title/content current, but discard motion and
             // cached row witnesses from the departing section.
-            let body_scroll_blocked = mixed_section || storage_block_input || hotkey_route_block || movie_cache_block;
+            let body_scroll_blocked = background_covered
+                || mixed_section || storage_block_input || hotkey_route_block || movie_cache_block;
             let body_direction = if body_scroll_blocked || queue_focus_retargeted || movie_return_block || hotkey_route_block {
                 None
             } else {
                 dir
             };
-            let wheel = if !body_scroll_blocked && ui.rect_contains_pointer(area) {
-                ui.input(|i| i.smooth_scroll_delta.y)
-            } else { 0.0 };
+            let wheel = settings_background_wheel(ui, area, body_scroll_blocked);
             let scroll = bp.scroller("rows");
             let scrolling = wheel != 0.0 || f.stick_scroll != 0.0 || f.lt || f.rt
                 || (scroll.pos - scroll.target).abs() > 0.5;
@@ -14070,8 +14250,9 @@ mod columns {
                     ui.ctx(), Some((painted_text, s, css_physical, painted_preview)),
                 );
             }
-            // Keep the existing Settings scroll endpoints and do not replay background
-            // input on the picker open/dismiss frame.
+            // Keep both scroll endpoints (including in-flight inertia), row
+            // IDs, paused-follow state and focus untouched under a background
+            // cover, as well as on the existing picker open/dismiss frame.
             if skin_overlay || settings_dropdown_open(bp) {
                 return f.view.height();
             }
