@@ -1357,6 +1357,8 @@ pub(crate) struct LibraryFilterDrawerState {
     sort_choice_pointer: Option<SortChoiceRow>,
     sort_choice_frame: Option<u64>,
     sort_choice_finished: bool,
+    shortcut_sort_painted: Option<ShortcutSortPaint>,
+    shortcut_sort_pointer: Option<SortChoiceRow<usize>>,
     sort_scroll_input: bool,
     // Library tab switches can retain a page epoch; bind a sort session
     // separately from the filter draft and its timing.
@@ -1398,6 +1400,8 @@ impl LibraryFilterDrawerState {
             sort_choice_pointer: None,
             sort_choice_frame: None,
             sort_choice_finished: false,
+            shortcut_sort_painted: None,
+            shortcut_sort_pointer: None,
             sort_scroll_input: false,
             sort_tab: None,
             sort_current: None,
@@ -1659,6 +1663,8 @@ impl LibraryFilterDrawerState {
         self.sort_choice_pointer = None;
         self.sort_choice_frame = None;
         self.sort_choice_finished = false;
+        self.shortcut_sort_painted = None;
+        self.shortcut_sort_pointer = None;
         self.sort_scroll_input = false;
         self.sort_tab = None;
         self.sort_current = None;
@@ -8043,8 +8049,8 @@ fn reference_sort_outside_clicked(ui: &Ui, bounds: Rect, card: Rect) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct SortChoiceRow {
-    entry: SortMenuEntry,
+struct SortChoiceRow<T = SortMenuEntry> {
+    entry: T,
     rect: Rect,
 }
 
@@ -8065,9 +8071,9 @@ struct SortChoicePaint {
 
 // A release cannot borrow an option that moved under a held finger or was
 // newly revealed. These stamps represent exact selectable, fully visible rows.
-fn sort_choice_pointer_release(
-    armed: &mut Option<SortChoiceRow>, ready: &[SortChoiceRow], events: &[egui::Event],
-) -> Option<SortChoiceRow> {
+fn sort_choice_pointer_release<T: Copy + PartialEq>(
+    armed: &mut Option<SortChoiceRow<T>>, ready: &[SortChoiceRow<T>], events: &[egui::Event],
+) -> Option<SortChoiceRow<T>> {
     if armed.is_some_and(|old| !ready.contains(&old)) { *armed = None; }
     let mut picked = None;
     for event in events {
@@ -8731,6 +8737,50 @@ fn draw_w08_nonsteam(
     match chosen { Some(action) => (action, true), None => (None, false) }
 }
 
+#[derive(PartialEq)]
+struct ShortcutSortScope {
+    owner: FilterScope,
+    revision: u64,
+    viewport: egui::ViewportId,
+    clip: Rect,
+    live: ShortcutView,
+    draft: ShortcutView,
+}
+
+struct ShortcutSortPaint {
+    scope: ShortcutSortScope,
+    frame: u64,
+    rows: Vec<SortChoiceRow<usize>>,
+}
+
+fn shortcut_sort_input(
+    body: &Ui,
+    clip: Rect,
+    events: &[egui::Event],
+    mut contact: Option<(egui::TouchDeviceId, egui::TouchId)>,
+) -> (bool, bool) {
+    let mut pointer_flow = contact.is_some();
+    let mut mixed_touch = false;
+    let wheel = events.iter().any(|event| matches!(event,
+        egui::Event::MouseWheel { delta, .. } if delta.x != 0.0 || delta.y != 0.0))
+        || body.rect_contains_pointer(clip) && body.input(|input| input.smooth_scroll_delta.y != 0.0);
+    let active = body.input(|input| {
+        pointer_flow |= input.pointer.primary_down() || input.pointer.primary_pressed()
+            || input.pointer.primary_released();
+        input.viewport().focused.unwrap_or(input.raw.focused)
+            && input.viewport().minimized != Some(true)
+    });
+    for event in events {
+        if let egui::Event::Touch { device_id, id, .. } = event {
+            pointer_flow = true;
+            let token = (*device_id, *id);
+            mixed_touch |= contact.is_some_and(|old| old != token);
+            contact = Some(token);
+        }
+    }
+    (pointer_flow, !wheel && !mixed_touch && active && body.is_enabled() && body.is_visible())
+}
+
 /// One exact host-owned shortcut transaction. Browse only stages an
 /// owner/visit/revision-bound draft; no local W08 presentation write.
 fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, screen: Rect, scale: f32,
@@ -8746,6 +8796,11 @@ fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, scre
     }
     let mut draft = session.3;
     let sorting = state.view == LibraryOverlayView::Sort;
+    if sorting && state.sort_choice_finished { return (None, true); }
+    let old_touch = state.w08_touch.contact.as_ref().map(|c| (c.device, c.id));
+    let mut pointer = state.shortcut_sort_pointer.take();
+    let prior = state.shortcut_sort_painted.take();
+    let manual_scroll = sorting && std::mem::take(&mut state.sort_scroll_input);
     let title = if sorting { t!("Sort by") } else { t!("Filters") };
     let mut rows: Vec<(String, Option<ShortcutView>)> = if sorting {
         [ShortcutSort::Library, ShortcutSort::Alphabetical, ShortcutSort::Recent].into_iter()
@@ -8785,52 +8840,105 @@ fn draw_shortcut_options(state: &mut LibraryFilterDrawerState, ui: &mut Ui, scre
     }
     let raw_dir = state.dir.take();
     let dir = raw_dir.filter(|d| (!sorting || !opening) && matches!(d, Dir::Up | Dir::Down));
-    let activate = std::mem::take(&mut state.press) && dir.is_none() && !opening && !touch.blocks_tap
-        && (!sorting || raw_dir.is_none());
+    let can_activate = std::mem::take(&mut state.press);
     let body = menu::clipped_child(ui, clip, clip);
+    let frame = ui.ctx().cumulative_frame_nr();
+    let fresh_pass = sorting && state.sort_choice_frame.replace(frame) != Some(frame);
+    let events = if sorting { body.input(|input| input.events.clone()) } else { Vec::new() };
+    let (pointer_flow, uncontested) = if sorting { shortcut_sort_input(&body, clip, &events, old_touch) }
+        else { (false, true) };
+    let quiet = uncontested && !manual_scroll && !touch.blocks_tap
+        && !(can_activate && pointer_flow);
+    let activate = can_activate && dir.is_none() && !opening && !touch.blocks_tap
+        && (!sorting || (fresh_pass && raw_dir.is_none() && quiet && !pointer_flow));
+    let controller_target = activate.then_some(state.focus.current).flatten();
     touch.apply(&mut state.scroll);
     state.scroll.clamp(content, clip.height());
     let painted_pos = state.scroll.pos;
-    let was_painted = state.sort_cancel_painted.take();
-    let mut pointer = state.sort_cancel_pointer.take();
-    let events = ui.ctx().input(|i| i.events.clone());
+    let row_at = |i: usize| Rect::from_min_size(
+        clip.min + vec2(0.0, i as f32 * row_h - painted_pos), vec2(clip.width(), row_h));
+    let proof = ShortcutSortScope {
+        owner: scope, revision: model.shortcut_revision, viewport: ui.ctx().viewport_id(),
+        clip, live, draft,
+    };
+    let prior = prior.as_ref().filter(|paint| paint.scope == proof
+        && frame.checked_sub(paint.frame) == Some(1));
+    let drawn_rows: Vec<_> = if sorting {
+        (0..rows.len()).map(|i| SortChoiceRow { entry: i, rect: row_at(i) }).collect()
+    } else { Vec::new() };
+    let ready_rows: Vec<_> = if fresh_pass && !opening && raw_dir.is_none() && quiet {
+        drawn_rows.iter().copied().filter(|row| {
+            prior.is_some_and(|paint| paint.rows.contains(row))
+                && sort_cancel_is_settled(row.rect, clip, painted_pos, &state.scroll)
+        }).collect()
+    } else { Vec::new() };
+    if !pointer_flow { pointer = None; }
+    let pointer_choice = if fresh_pass && prior.is_some() {
+        sort_choice_pointer_release(&mut pointer, &ready_rows, &events)
+    } else {
+        if fresh_pass { pointer = None; }
+        None
+    };
     state.focus.begin_drawer(&body, dir, activate, |_| false, true);
     let mut selected = None;
-    let mut cancel_rect = None;
+    let mut reveal = None;
     for (i, (label, choice)) in rows.iter().enumerate() {
         let checked = *choice == Some(draft);
-        let rect = Rect::from_min_size(clip.min + vec2(0.0, i as f32 * row_h - painted_pos), vec2(clip.width(), row_h));
+        let rect = row_at(i);
         let hit = primitives::sp_button(&body, &mut state.focus, ids[i], rect, clip,
             checked.then_some(icons::CHECK), label, SpButtonKind::Neutral, None, s);
-        let whole = clip.contains_rect(rect);
-        let accepted = if sorting && i == apply_idx + 1 {
-            let settled = !opening && !touch.blocks_tap && sort_cancel_is_settled(rect, clip, painted_pos, &state.scroll);
-            cancel_rect = Some(rect);
-            let ready = settled && raw_dir.is_none() && was_painted == Some((rect, clip));
-            let released = sort_cancel_pointer_release(&mut pointer, rect, ready, &events);
-            ready && (released || (activate && state.focus.current == Some(ids[i]) && hit.activated))
+        let accepted = if sorting {
+            let controller = controller_target == Some(ids[i]) && hit.activated;
+            let clicked = hit.response.as_ref().is_some_and(|response| {
+                response.clicked_by(egui::PointerButton::Primary)
+            });
+            let row = &drawn_rows[i];
+            if controller { reveal = Some(rect); }
+            ready_rows.contains(row) && (controller || (clicked && pointer_choice == Some(*row)))
         } else {
-            hit.activated && whole && !opening && !touch.blocks_tap
-                && (!sorting || raw_dir.is_none())
+            hit.activated && clip.contains_rect(rect) && !opening && !touch.blocks_tap
         };
         if accepted && !state.focus.moved && selected.is_none() { selected = Some(i); }
     }
     state.focus.end(&ids, initial);
-    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, clip, content, 0.0, true, !touch.blocks_tap);
-    if let Some(rect) = cancel_rect.filter(|rect| !touch.blocks_tap
-        && sort_cancel_is_settled(*rect, clip, painted_pos, &state.scroll)) {
-        state.sort_cancel_painted = Some((rect, clip));
-        state.sort_cancel_pointer = pointer;
-    } else if sorting && selected == Some(apply_idx + 1) { selected = None; }
+    menu::scroll_body_with_follow(&body, &state.focus, &mut state.scroll, clip, content, 0.0, true,
+        !touch.blocks_tap && (!sorting || (!pointer_flow && !manual_scroll)));
+    if sorting {
+        let settled = quiet && !ui.ctx().will_discard()
+            && painted_pos == state.scroll.pos && painted_pos == state.scroll.target;
+        if !settled { selected = None; }
+        if selected.is_none() && quiet && !ui.ctx().will_discard() && let Some(rect) = reveal {
+            // Consume the current press as reveal only; never carry it into a later paint.
+            let top = rect.top() - clip.top() + painted_pos;
+            state.scroll.reveal(top, top + rect.height(), clip.height(), 0.0);
+            state.scroll.clamp(content, clip.height());
+            if state.scroll.pos != state.scroll.target { ui.ctx().request_repaint(); }
+        }
+        if settled && state.scroll.pos == state.scroll.target {
+            let visible: Vec<_> = drawn_rows.into_iter().filter(|row| {
+                sort_cancel_is_settled(row.rect, clip, painted_pos, &state.scroll)
+            }).collect();
+            state.shortcut_sort_pointer = pointer.filter(|row| visible.contains(row));
+            state.shortcut_sort_painted = Some(ShortcutSortPaint { scope: proof, frame, rows: visible });
+        }
+    }
     if touch.blocks_tap { return (None, false); }
     match selected {
         Some(i) if i == apply_idx => {
             state.shortcut_draft = None;
+            if sorting {
+                state.reset_sort_choice();
+                state.sort_choice_finished = true;
+            }
             ((draft != live).then_some(LibraryAction::SetShortcutView {
                 expected: live, revision: model.shortcut_revision, next: draft,
             }), true)
         }
-        Some(i) if i == apply_idx + 1 => state.finish_filter(false),
+        Some(i) if i == apply_idx + 1 => {
+            let result = state.finish_filter(false);
+            if sorting { state.sort_choice_finished = true; }
+            result
+        }
         Some(i) => {
             if let Some(next) = rows[i].1 { draft = next; }
             if let Some(session) = state.shortcut_draft.as_mut() { session.3 = draft; }
@@ -11462,14 +11570,17 @@ mod tests {
         let mut model = sample_model(LibraryTab::NonSteam);
         let scope = model.filter_scope.unwrap();
         let key = Id::unique(("bp-shortcut-filter", false));
-        let frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut frame = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             let mut result = (None, false);
-            crate::test_textures::finish_frame(&ctx, &mut ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 result = draw_library_overlay(drawer, ui, screen, 1.0, 0.0, model, true);
-            }));
+            });
+            textures.finish(&mut out);
             result
         };
-        let stage_added = |drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
+        let stage_added = |frame: &mut dyn FnMut(&mut LibraryFilterDrawerState, &LibraryModel)
+            -> (Option<LibraryAction>, bool), drawer: &mut LibraryFilterDrawerState, model: &LibraryModel| {
             assert_eq!(frame(drawer, model), (None, false));
             drawer.focus.current = Some(key.with(1usize));
             assert!(!drawer.handle_press(Press::A, 1.0));
@@ -11477,13 +11588,13 @@ mod tests {
             assert_eq!(drawer.shortcut_draft.as_ref().unwrap().3.scope, ShortcutScope::Added);
         };
         let mut cancelled = LibraryFilterDrawerState::new(0.0);
-        stage_added(&mut cancelled, &model);
+        stage_added(&mut frame, &mut cancelled, &model);
         assert!(cancelled.handle_press(Press::B, 2.0));
         assert!(cancelled.shortcut_draft.is_none());
         assert_eq!(model.shortcut_view.scope, ShortcutScope::All);
 
         let mut apply = LibraryFilterDrawerState::new(0.0);
-        stage_added(&mut apply, &model);
+        stage_added(&mut frame, &mut apply, &model);
         apply.focus.current = Some(key.with(3usize));
         assert!(!apply.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut apply, &model), (Some(LibraryAction::ScopedFilter {
@@ -11495,12 +11606,160 @@ mod tests {
         assert_eq!(model.shortcut_view.scope, ShortcutScope::All, "the host must apply the intent");
 
         let mut stale = LibraryFilterDrawerState::new(0.0);
-        stage_added(&mut stale, &model);
+        stage_added(&mut frame, &mut stale, &model);
         model.shortcut_revision += 1;
         stale.focus.current = Some(key.with(3usize));
         assert!(!stale.handle_press(Press::A, 2.0));
         assert_eq!(frame(&mut stale, &model), (None, true));
         assert!(stale.shortcut_draft.is_none());
+
+        let mut old_sort = LibraryFilterDrawerState::sort_menu(0.0);
+        let sort_key = Id::unique(("bp-shortcut-filter", true));
+        assert_eq!(frame(&mut old_sort, &model), (None, false));
+        old_sort.focus.current = Some(sort_key.with(1usize));
+        assert!(!old_sort.handle_press(Press::A, 3.0));
+        assert_eq!(frame(&mut old_sort, &model), (None, false));
+        assert_eq!(old_sort.shortcut_draft.as_ref().unwrap().3.sort, ShortcutSort::Alphabetical);
+        let mut replacement = model.clone();
+        let mut replacement_scope = scope;
+        replacement_scope.owner = scope.owner + 1;
+        replacement.filter_scope = Some(replacement_scope);
+        old_sort.focus.current = Some(sort_key.with(3usize));
+        assert!(!old_sort.handle_press(Press::A, 4.0));
+        assert_eq!(frame(&mut old_sort, &replacement), (None, true));
+        assert!(old_sort.shortcut_draft.is_none());
+    }
+
+    #[test]
+    fn m29v_nonsteam_sort_options_apply_require_settled_same_row() {
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let model = sample_model(LibraryTab::NonSteam);
+        let expected = (Some(LibraryAction::ScopedFilter {
+            scope: model.filter_scope.unwrap(),
+            collection: None,
+            change: Box::new(LibraryAction::SetShortcutView {
+                expected: model.shortcut_view, revision: model.shortcut_revision,
+                next: ShortcutView { sort: ShortcutSort::Alphabetical, ..model.shortcut_view },
+            }),
+        }), true);
+        let key = Id::unique(("bp-shortcut-filter", true));
+        for (pointer, language) in [(false, i18n::Lang::English), (true, i18n::Lang::SimplifiedChinese)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 245.0));
+            let mut time = 0.0;
+            let mut frame = |state: &mut LibraryFilterDrawerState, events: Vec<Event>| {
+                time += 1.0 / 60.0;
+                let mut action = (None, false);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                    // The host wrapper exercises draw_shortcut_options and preserves the scope.
+                    action = crate::builtin::with_language(language, || {
+                        draw_library_overlay(state, ui, screen, 1.25, time, &model, true)
+                    });
+                });
+                textures.finish(&mut out);
+                action
+            };
+            let mut state = LibraryFilterDrawerState::sort_menu(0.0);
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+            state.focus.current = Some(key.with(1usize));
+            assert!(!state.handle_press(Press::A, 0.2));
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+            assert_eq!(state.shortcut_draft.as_ref().unwrap().3.sort, ShortcutSort::Alphabetical);
+            state.focus.current = Some(key.with(3usize));
+            let apply = state.focus.focused().expect("real Apply row").0;
+            let clip = state.shortcut_sort_painted.as_ref().expect("stable paint").scope.clip;
+            let clipped = state.scroll.pos + apply.top() - clip.bottom() + apply.height() * 0.5;
+            let revealed = state.scroll.pos + apply.bottom() - clip.bottom() + 12.0;
+            assert!(revealed > clipped && clipped > 0.0);
+            let settle = |s: &mut LibraryFilterDrawerState, y| {
+                s.scroll.pos = y;
+                s.scroll.target = y;
+            };
+            settle(&mut state, clipped);
+            assert!(!state.handle_press(Press::A, 0.3));
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+            assert!(state.scroll.target > clipped, "the clipped press only reveals Apply");
+
+            settle(&mut state, revealed);
+            assert!(!state.handle_press(Press::A, 0.35));
+            assert_eq!(frame(&mut state, vec![]), (None, false), "first fully visible paint has no prior proof");
+            assert_eq!(frame(&mut state, vec![]), (None, false), "no deferred A");
+            let row = state.shortcut_sort_painted.as_ref().unwrap().rows.iter()
+                .find(|r| r.entry == 3).expect("fully painted Apply").rect;
+            let at = pos2(row.center().x, clip.bottom() - 17.0);
+            assert!(row.contains(at));
+            let edge = |pressed| Event::PointerButton {
+                pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let touch = |id, phase| Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(id), phase, pos: at, force: None,
+            };
+            let down = || vec![Event::PointerMoved(at), touch(1, TouchPhase::Start), edge(true)];
+            let up = || vec![touch(1, TouchPhase::End), edge(false)];
+
+            state.scroll.target += 0.5;
+            assert!(!state.handle_press(Press::A, 0.4));
+            assert_eq!(frame(&mut state, vec![]), (None, false), "visible but moving Apply");
+            settle(&mut state, revealed);
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+            assert!(!state.handle_press(Press::Scroll(1), 0.5));
+            assert!(!state.handle_press(Press::A, 0.5));
+            assert_eq!(frame(&mut state, vec![]), (None, false), "stick scroll competes with A");
+            settle(&mut state, revealed);
+            assert_eq!(frame(&mut state, vec![]), (None, false));
+            assert!(!state.handle_press(Press::A, 0.6));
+            let wheel = Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -8.0),
+                phase: TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            };
+            assert_eq!(frame(&mut state, vec![Event::PointerMoved(at), wheel]), (None, false),
+                "wheel with A cannot persist a staged draft");
+            assert_eq!(state.shortcut_draft.as_ref().unwrap().3.sort, ShortcutSort::Alphabetical);
+            assert_ne!(model.shortcut_view.sort, ShortcutSort::Alphabetical);
+            for _ in 0..96 {
+                settle(&mut state, revealed);
+                assert_eq!(frame(&mut state, vec![]), (None, false));
+                if state.shortcut_sort_painted.as_ref().is_some_and(|p| p.rows.iter().any(|r| r.entry == 3)) {
+                    break;
+                }
+            }
+            assert!(state.shortcut_sort_painted.as_ref().unwrap().rows.iter().any(|r| r.entry == 3));
+            if pointer {
+                settle(&mut state, clipped);
+                assert_eq!(frame(&mut state, vec![]), (None, false));
+                assert_eq!(frame(&mut state, down()), (None, false));
+                assert!(state.shortcut_sort_pointer.is_none(), "a partially painted row cannot arm");
+                settle(&mut state, revealed);
+                assert_eq!(frame(&mut state, vec![]), (None, false));
+                assert_eq!(frame(&mut state, up()), (None, false), "old touch cannot gain authority");
+                assert_eq!(frame(&mut state, down()), (None, false));
+                assert!(state.shortcut_sort_pointer.is_some(), "settled Apply arms a fresh single contact");
+                assert_eq!(frame(&mut state, vec![touch(1, TouchPhase::Cancel), edge(false)]), (None, false));
+                assert!(state.shortcut_sort_pointer.is_none());
+                assert_eq!(frame(&mut state, vec![]), (None, false));
+                assert_eq!(frame(&mut state, down()), (None, false));
+                assert!(state.shortcut_sort_pointer.is_some());
+                assert_eq!(frame(&mut state, vec![touch(2, TouchPhase::Start)]), (None, false));
+                assert!(state.shortcut_sort_pointer.is_none(), "a second contact retires the primary proof");
+                let mut release = up();
+                release.push(touch(2, TouchPhase::End));
+                assert_eq!(frame(&mut state, release), (None, false));
+                assert_eq!(frame(&mut state, vec![]), (None, false));
+                assert_eq!(frame(&mut state, down()), (None, false));
+                assert_eq!(frame(&mut state, up()), expected);
+            } else {
+                state.focus.current = Some(key.with(3usize));
+                assert!(!state.handle_press(Press::A, 0.7));
+                assert_eq!(frame(&mut state, vec![]), expected);
+            }
+            assert!(!state.handle_press(Press::A, 0.8));
+            assert_eq!(frame(&mut state, vec![]), (None, true), "intent can be emitted only once");
+        }
     }
 
     #[test]
