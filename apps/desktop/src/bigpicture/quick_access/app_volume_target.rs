@@ -3523,6 +3523,61 @@ pub(super) fn draw_mixer_opener(
     toggled
 }
 
+// A UI-only logical anchor for a late read-only probe. The observed app
+// identity can revoke continuity, but does not confer process or write authority.
+struct ReadonlyMixerFocus {
+    id: Id,
+    target: MixerProbeTarget,
+    scope: AudioScope,
+    app_identity: PulseAppIdentity,
+}
+impl ReadonlyMixerFocus {
+    fn row_id(target: MixerProbeTarget, scope: AudioScope, identity: &PulseAppIdentity) -> Id {
+        let key = format!("app-volume-probe:{:?}:{}:{}:{}:{}",
+            scope, target.index, target.serial, target.sink, target.pid);
+        if identity.is_empty() { qa_id(&key) }
+        else { qa_id(&format!("{key}:app:{identity:?}")) }
+    }
+
+    fn same_observation(&self, latest: Publication<'_>) -> bool {
+        if latest.backend != StreamBackend::ObservedPulseSinkInput || latest.owner != Some(self.scope) {
+            return false;
+        }
+        let mut matching = latest.streams.iter()
+            .filter(|s| numeric_id(&s.stream_id) == Some(self.target.index));
+        let Some(stream) = matching.next() else { return false; };
+        matching.next().is_none()
+            && stream.stream_id == self.target.index.to_string()
+            && has_label(stream) && !transient_source(stream)
+            && stream.app_identity == self.app_identity
+            && latest.streams.iter().filter(|s| {
+                s.pulse_receipt.is_some_and(|r| r.serial == self.target.serial)
+            }).count() == 1
+            && stream.pulse_receipt.is_some_and(|r| {
+                r.serial == self.target.serial && r.sink == self.target.sink
+                    && r.process_pid == Some(self.target.pid)
+            })
+    }
+
+    fn handoff(&self, binding: &Binding) -> bool {
+        binding.owner == Some(self.scope)
+            && binding.numeric_id == self.target.index
+            && binding.receipt.serial == self.target.serial
+            && binding.receipt.sink == self.target.sink
+            && binding.receipt.process_pid == Some(self.target.pid)
+            && binding.app_identity == self.app_identity
+    }
+}
+
+fn clear_readonly_mixer_focus(rows: &mut DrawerRows<'_>, old: Id) {
+    if rows.focus.current == Some(old) {
+        rows.focus.current = None;
+        rows.focus.take_press();
+        rows.focus.set_first_page_entry(false);
+        rows.focus.by_pointer = false;
+    }
+}
+
 /// Rows belong to the actual sink-input, not its position or a guessed app
 /// name. Retiring a row drops its Gate and revokes any queued worker lease.
 #[derive(Default)]
@@ -3531,7 +3586,8 @@ pub(super) struct Mixer {
     track_births: TrackBirths,
     focus_hold: TrackFocusHold,
     probe_targets: Vec<MixerProbeTarget>,
-    readonly_focus: Option<(Id, MixerProbeTarget, AudioScope)>,
+    readonly_focus: Option<ReadonlyMixerFocus>,
+    retired_readonly_id: Option<Id>,
     fresh_direction_all: bool,
     fresh_direction_tracks: BTreeSet<u32>,
 }
@@ -3584,13 +3640,22 @@ fn mixer_track_labels<'a>(tracks: &[&'a AppAudioStream]) -> Vec<std::borrow::Cow
 }
 
 impl Mixer {
+    fn retire_readonly_focus(&mut self) {
+        if let Some(old) = self.readonly_focus.take() {
+            // The native route callback does not own the DrawerRows focus.
+            // Revoke this exact UI anchor on the next draw, even if the same
+            // tuple returns before the drawer observes the intermediate route.
+            self.retired_readonly_id = Some(old.id);
+        }
+    }
+
     pub(super) fn retire_route_gestures(&mut self) {
         if !self.rows.is_empty() || self.focus_hold.0.is_some() || !self.fresh_direction_tracks.is_empty() {
             self.fresh_direction_all = true;
         }
         self.rows.clear();
         self.probe_targets.clear();
-        self.readonly_focus = None;
+        self.retire_readonly_focus();
     }
 
     /// Retire only the affected numeric track ID without discarding unrelated
@@ -3598,13 +3663,13 @@ impl Mixer {
     pub(super) fn retire_track_route(&mut self, numeric_id: u32) {
         let had_row = self.rows.remove(&numeric_id).is_some();
         let had_hold = self.focus_hold.0.as_ref().is_some_and(|h| h.numeric_id == numeric_id);
-        let had_ro = self.readonly_focus.as_ref().is_some_and(|(_, target, _)| target.index == numeric_id);
+        let had_ro = self.readonly_focus.as_ref().is_some_and(|focus| focus.target.index == numeric_id);
         if had_row || had_hold || had_ro {
             self.fresh_direction_tracks.insert(numeric_id);
         }
         self.probe_targets.retain(|target| target.index != numeric_id);
         if had_ro {
-            self.readonly_focus = None;
+            self.retire_readonly_focus();
         }
     }
 
@@ -3615,7 +3680,7 @@ impl Mixer {
         self.rows.clear();
         self.focus_hold = Default::default();
         self.probe_targets.clear();
-        self.readonly_focus = None;
+        self.retire_readonly_focus();
         self.fresh_direction_tracks.clear();
     }
 
@@ -3643,7 +3708,18 @@ impl Mixer {
     ) -> Option<Intent> {
         let now = Instant::now();
         self.probe_targets.clear();
-        let prev_ro_focus = self.readonly_focus.take();
+        let mut prev_ro_focus = self.readonly_focus.take();
+        if let Some(id) = self.retired_readonly_id.take() {
+            clear_readonly_mixer_focus(rows, id);
+        }
+        if prev_ro_focus.as_ref().is_some_and(|old| {
+            !publication.is_some_and(|latest| old.same_observation(latest))
+        }) {
+            if let Some(old) = prev_ro_focus.take() {
+                clear_readonly_mixer_focus(rows, old.id);
+                self.fresh_direction_tracks.insert(old.target.index);
+            }
+        }
         // The current real row is remembered below, not the old paint.
         self.focus_hold.prepare(rows.focus.current, now);
         let Some(latest) = publication else {
@@ -3707,13 +3783,9 @@ impl Mixer {
             // logical focus to the newly actionable row without consuming any
             // old gesture or allowing held repeats to write on T+1.
             let mut handoff_from_readonly = false;
-            if let (Some(binding), Some((ro_id, target, prev_owner))) = (presentation.as_ref(), prev_ro_focus)
-                && rows.focus.current == Some(ro_id)
-                && latest.owner == Some(prev_owner)
-                && binding.numeric_id == target.index
-                && binding.receipt.serial == target.serial
-                && binding.receipt.sink == target.sink
-                && binding.receipt.process_pid == Some(target.pid)
+            if let (Some(binding), Some(old)) = (presentation.as_ref(), prev_ro_focus.as_ref())
+                && rows.focus.current == Some(old.id)
+                && old.handoff(binding)
             {
                 rows.focus.current = Some(binding.row_id());
                 handoff_from_readonly = true;
@@ -3739,10 +3811,7 @@ impl Mixer {
                 .flatten();
             let row_rect = control_rect(rows, gain_height);
             if let (Some(candidate), Some(scope)) = (probe_candidate, latest.owner) {
-                let ro_id = qa_id(&format!(
-                    "app-volume-probe:{:?}:{}:{}:{}:{}",
-                    scope, candidate.index, candidate.serial, candidate.sink, candidate.pid,
-                ));
+                let ro_id = ReadonlyMixerFocus::row_id(candidate, scope, &stream.app_identity);
                 if rows.active && rows.ui.is_enabled() && !ctx.will_discard()
                     && row_rect.is_positive() && row_rect.is_finite()
                 {
@@ -3751,7 +3820,9 @@ impl Mixer {
                     // click, confirm, or write authority.
                     let ro_hit = rows.focus.item(rows.ui, ro_id, row_rect, egui::Rect::NOTHING, rows.place);
                     if ro_hit.focused {
-                        self.readonly_focus = Some((ro_id, candidate, scope));
+                        self.readonly_focus = Some(ReadonlyMixerFocus {
+                            id: ro_id, target: candidate, scope, app_identity: stream.app_identity.clone(),
+                        });
                         focused_probe = Some(candidate);
                         if !viewport.contains_rect(row_rect) {
                             rows.focus.hide_ring();
@@ -8232,19 +8303,23 @@ use crate::test_textures::FrameTextures;
         // 16 distinct background PIDs (100..116) + running Steam game (id=41, pid=19)
         // + 18th late non-Steam browser stream (id=150, serial=1500, pid=150).
         let bg: String = (100..116_u32)
-            .map(|pid| w33_track(pid, Some(u64::from(pid) * 10), pid, Some(pid), 30).replace("Twin", &format!("BgApp-{pid}")))
+            .map(|pid| {
+                let label = if pid == 100 { "Browser Media".to_owned() } else { format!("BgApp-{pid}") };
+                w33_track(pid, Some(u64::from(pid) * 10), pid, Some(pid), 30).replace("Twin", &label)
+            })
             .collect();
         let game = w37_secure_game_track(41, 74, 19, 45);
         let browser = w33_track(150, Some(1500), 150, Some(150), 64).replace("Twin", "Browser Media");
-        let raw = format!("{bg}{game}{browser}");
+        let raw = format!("{bg}{game}{browser}\t\tapplication.id = \"fixture.browser.A\"\n\t\tpipewire.access.portal.app_id = \"portal.browser.A\"\n");
+        let raw_b = raw.replace("portal.browser.A", "portal.browser.B");
         let scope = w15_owner();
 
-        let run_poll = |priority: Option<PulsePriority>, browser_birth: u64| {
+        let run_poll_for = |raw: &str, priority: Option<PulsePriority>, browser_birth: u64| {
             let mut probed_order = Vec::new();
             let streams = observe_pulse_tracks(&mut |tool, args| match (tool, args) {
                 ("pactl", ["info"]) => Some(W15_INFO.into()),
                 ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
-                ("pactl", ["list", "sink-inputs"]) => Some(raw.clone()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.to_owned()),
                 ("/usr/bin/cat", [path]) => {
                     probed_order.push(path.to_string());
                     let pid = path.strip_prefix("/proc/")?.strip_suffix("/stat")?.parse::<u32>().ok()?;
@@ -8261,17 +8336,29 @@ use crate::test_textures::FrameTextures;
             assert_eq!(unique_probed.len(), MAX_MULTI_PROCESSES, "must preserve strict 16-PID budget");
             (streams, probed_order)
         };
+        let run_poll = |priority, browser_birth| run_poll_for(&raw, priority, browser_birth);
 
         // Repeated same-order polls without MixerVisible: game (pid 19) is proved,
         // 16 distinct PIDs exhaust budget, and late browser stream #150 stays read-only.
         let (initial, _) = run_poll(Some(PulsePriority::Playing(scope)), 1500);
+        let (initial_b, _) = run_poll_for(&raw_b, Some(PulsePriority::Playing(scope)), 1500);
+        let target = MixerProbeTarget { index: 150, serial: 1500, sink: 9, pid: 150 };
+        let (proven_b, _) = run_poll_for(&raw_b,
+            Some(PulsePriority::MixerVisible { scope, targets: vec![target] }), 1500);
+        let a = initial.iter().find(|s| s.stream_id == "150").unwrap();
+        let b = initial_b.iter().find(|s| s.stream_id == "150").unwrap();
+        assert!(!a.app_identity.is_empty() && !b.app_identity.is_empty());
+        assert_ne!(a.app_identity, b.app_identity);
+        assert_eq!(a.app_name, b.app_name);
+        assert_eq!(a.pulse_receipt, b.pulse_receipt, "same probe tuple and unproved birth");
+        assert!(b.pulse_receipt.unwrap().track_owner.is_none());
         assert_eq!(initial.len(), 18);
         assert!(initial.iter().find(|s| s.stream_id == "41").unwrap().pulse_receipt.unwrap().track_owner.is_some());
         assert!(initial.iter().find(|s| s.stream_id == "150").unwrap().pulse_receipt.unwrap().track_owner.is_none());
 
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             crate::builtin::with_language(lang, || {
-                for scale in [1.42_f32, 1.5_f32] {
+                for scale in [1.0_f32, 1.42_f32, 1.5_f32] {
                     let ctx = w53_steam_ctx();
                     let mut textures = FrameTextures::default();
                     let theme = Theme::default();
@@ -8287,7 +8374,9 @@ use crate::test_textures::FrameTextures;
                     };
                     // Scroll down so the late 18th row (#150) is inside the visible viewport.
                     let scroll_down_y = pane.top() - 1800.0 * scale;
-                    let ro_probe_id = qa_id(&format!("app-volume-probe:{:?}:150:1500:9:150", scope));
+                    let ro_probe_id = ReadonlyMixerFocus::row_id(target, scope, &a.app_identity);
+                    let replacement_id = ReadonlyMixerFocus::row_id(target, scope, &b.app_identity);
+                    assert_ne!(ro_probe_id, replacement_id);
 
                     let mut draw_at = |mixer: &mut Mixer, latest: Publication<'_>, y: f32, target_focus: Option<Id>, press: bool, delta: i32| {
                         focus.current = target_focus;
@@ -8350,6 +8439,13 @@ use crate::test_textures::FrameTextures;
                             .pulse_receipt.unwrap().track_owner.is_none());
                     }
 
+                    // The same identity break also retires focus in the real
+                    // scrolled/clipped viewport, without widening the probe budget.
+                    let scrolled_b = Publication { streams: &initial_b, ..pub_initial };
+                    assert!(draw_at(&mut mixer, scrolled_b, scroll_down_y, Some(ro_probe_id), true, 1).is_none());
+                    assert!(mixer.readonly_focus.is_none());
+                    assert!(mixer.probe_targets().contains(&expected_target));
+
                     // First frame when #150 becomes actionable must NOT consume held gesture,
                     // while smoothly handing logical focus to the exact proven row ID.
                     let pub_refreshed = Publication {
@@ -8385,6 +8481,42 @@ use crate::test_textures::FrameTextures;
                         });
                         intent
                     };
+                    // Exact same displayed name/tuple with an incompatible typed
+                    // identity must retire the old inert anchor before B is proved.
+                    let pub_b_readonly = Publication { streams: &initial_b, ..pub_initial };
+                    let pub_b_proven = Publication { streams: &proven_b, ..pub_initial };
+                    let b_ready = proven_b.iter().find(|s| s.stream_id == "150").unwrap();
+                    let b_gain = select_stream(None, pub_b_proven, b_ready).unwrap().row_id();
+                    let a_peer = initial.iter().find(|s| s.stream_id == "100").unwrap();
+                    let b_peer = proven_b.iter().find(|s| s.stream_id == "100").unwrap();
+                    assert_eq!(a_peer.app_name, a.app_name);
+                    let peer = select_stream(None, pub_initial, a_peer).unwrap().row_id();
+                    assert_eq!(peer, select_stream(None, pub_b_proven, b_peer).unwrap().row_id());
+
+                    let mut replaced = Mixer::default();
+                    let mut old_focus = Focus::default();
+                    old_focus.current = Some(ro_probe_id);
+                    assert!(draw_tall(&mut replaced, &mut old_focus, pub_initial, false, 0, false).is_none());
+                    assert_eq!(replaced.readonly_focus.as_ref().map(|old| old.id), Some(ro_probe_id));
+                    assert!(draw_tall(&mut replaced, &mut old_focus, pub_initial, false, 1, false).is_none());
+                    assert!(draw_tall(&mut replaced, &mut old_focus, pub_b_readonly, true, 1, false).is_none());
+                    assert_ne!(old_focus.current, Some(ro_probe_id));
+                    assert_ne!(old_focus.current, Some(replacement_id));
+                    assert!(!old_focus.exists(ro_probe_id));
+                    assert!(old_focus.exists(replacement_id));
+                    assert!(replaced.readonly_focus.is_none());
+                    assert!(replaced.probe_targets().contains(&target));
+                    // A second readonly publication cannot resurrect the old row.
+                    assert!(draw_tall(&mut replaced, &mut old_focus, pub_b_readonly, false, 0, false).is_none());
+                    assert_ne!(old_focus.current, Some(replacement_id));
+                    let held = draw_tall(&mut replaced, &mut old_focus, pub_b_proven, false, 1, false);
+                    assert!(held.as_ref().is_none_or(|intent| intent.binding.numeric_id != 150),
+                        "the old direction cannot follow an incompatible readonly anchor into B gain");
+                    assert_ne!(old_focus.current, Some(b_gain));
+                    old_focus.current = Some(peer);
+                    assert!(draw_tall(&mut replaced, &mut old_focus, pub_b_proven, false, 0, false).is_none());
+                    assert_eq!(old_focus.current, Some(peer), "same-name peer keeps exact row");
+
                     assert!(draw_tall(&mut tall_mixer, &mut tall_focus, pub_initial, false, 0, false).is_none());
                     assert_eq!(tall_mixer.probe_targets().first().copied(), Some(expected_target));
                     // Transition read-only -> actionable with held delta=1: must NOT write!
@@ -8577,13 +8709,14 @@ use crate::test_textures::FrameTextures;
             .collect();
         let game = w37_secure_game_track(41, 74, 19, 45);
         let browser = w33_track(150, Some(1500), 150, Some(150), 64).replace("Twin", "Late Browser");
-        let raw_late = format!("{bg}{game}{browser}");
+        let raw_late = format!("{bg}{game}{browser}\t\tapplication.id = \"fixture.late.A\"\n");
+        let raw_late_b = raw_late.replace("fixture.late.A", "fixture.late.B");
         let late_scope = w15_owner();
-        let poll_late = |priority: Option<PulsePriority>| {
+        let poll_late_for = |raw: &str, priority: Option<PulsePriority>| {
             observe_pulse_tracks(&mut |tool, args| match (tool, args) {
                 ("pactl", ["info"]) => Some(W15_INFO.into()),
                 ("pactl", ["list", "sinks"]) => Some(W15_SINK.into()),
-                ("pactl", ["list", "sink-inputs"]) => Some(raw_late.clone()),
+                ("pactl", ["list", "sink-inputs"]) => Some(raw.to_owned()),
                 ("/usr/bin/cat", [path]) => {
                     let pid = path.strip_prefix("/proc/")?.strip_suffix("/stat")?.parse::<u32>().ok()?;
                     let birth = match pid { 19 => 732, 150 => 1500, p => u64::from(p) + 500 };
@@ -8592,13 +8725,25 @@ use crate::test_textures::FrameTextures;
                 _ => None,
             }, priority).unwrap()
         };
+        let poll_late = |priority| poll_late_for(&raw_late, priority);
         let late_initial = poll_late(Some(PulsePriority::Playing(late_scope)));
+        let late_initial_b = poll_late_for(&raw_late_b, Some(PulsePriority::Playing(late_scope)));
         let late_target = MixerProbeTarget { index: 150, serial: 1500, sink: 9, pid: 150 };
         let late_refreshed = poll_late(Some(PulsePriority::MixerVisible { scope: late_scope, targets: vec![late_target] }));
         let pub_late_init = Publication { owner: Some(late_scope), backend: StreamBackend::ObservedPulseSinkInput, streams: &late_initial };
         let pub_late_ready = Publication { owner: Some(late_scope), backend: StreamBackend::ObservedPulseSinkInput, streams: &late_refreshed };
-        let ro_probe_id = qa_id(&format!("app-volume-probe:{:?}:150:1500:9:150", late_scope));
+        let late_refreshed_b = poll_late_for(&raw_late_b,
+            Some(PulsePriority::MixerVisible { scope: late_scope, targets: vec![late_target] }));
+        let pub_late_b = Publication { streams: &late_initial_b, ..pub_late_init };
+        let pub_late_ready_b = Publication { streams: &late_refreshed_b, ..pub_late_init };
+        let late_a = late_initial.iter().find(|s| s.stream_id == "150").unwrap();
+        let late_b = late_initial_b.iter().find(|s| s.stream_id == "150").unwrap();
+        assert_ne!(late_a.app_identity, late_b.app_identity);
+        assert_eq!(late_a.pulse_receipt, late_b.pulse_receipt);
+        let ro_probe_id = ReadonlyMixerFocus::row_id(late_target, late_scope, &late_a.app_identity);
+        let ro_probe_b = ReadonlyMixerFocus::row_id(late_target, late_scope, &late_b.app_identity);
         let browser_id = select_stream(None, pub_late_ready, late_refreshed.iter().find(|s| s.stream_id == "150").unwrap()).unwrap().row_id();
+        let browser_b_id = select_stream(None, pub_late_ready_b, late_refreshed_b.iter().find(|s| s.stream_id == "150").unwrap()).unwrap().row_id();
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
@@ -8783,6 +8928,35 @@ use crate::test_textures::FrameTextures;
                         .expect("fresh mixer step after sink move");
                     assert_eq!(mix_moved_ok.authorize(pub_mix_moved), Some(("41", TrackChange::Volume(43))));
                     assert!(mix_moved_ok.authorize(pub_mix_ab).is_none());
+
+                    // A native per-track callback retires the already focused
+                    // readonly anchor before it can register B or promote its gain.
+                    let mut retired = Mixer::default();
+                    let mut retired_focus = Focus::default();
+                    retired_focus.current = Some(ro_probe_id);
+                    assert!(step_mixer(&mut retired, &mut retired_focus, tall, Some(pub_late_init), 0, false).is_none());
+                    retired.retire_track_route(150);
+                    assert_eq!(retired.retired_readonly_id, Some(ro_probe_id));
+                    assert!(step_mixer(&mut retired, &mut retired_focus, tall, Some(pub_late_b), 1, false).is_none());
+                    assert_ne!(retired_focus.current, Some(ro_probe_id));
+                    assert_ne!(retired_focus.current, Some(ro_probe_b));
+                    assert!(retired.readonly_focus.is_none());
+                    assert!(step_mixer(&mut retired, &mut retired_focus, tall, Some(pub_late_b), 0, false).is_none());
+                    let held = step_mixer(&mut retired, &mut retired_focus, tall, Some(pub_late_ready_b), 1, false);
+                    assert!(held.as_ref().is_none_or(|intent| intent.binding.numeric_id != 150));
+                    assert_ne!(retired_focus.current, Some(browser_b_id));
+                    assert!(retired.retired_readonly_id.is_none());
+
+                    // Even if A reappeared before the first next paint, a route
+                    // explicitly retired by the host cannot re-register old focus.
+                    let mut returned = Mixer::default();
+                    let mut returned_focus = Focus::default();
+                    returned_focus.current = Some(ro_probe_id);
+                    assert!(step_mixer(&mut returned, &mut returned_focus, tall, Some(pub_late_init), 0, false).is_none());
+                    returned.retire_track_route(150);
+                    assert!(step_mixer(&mut returned, &mut returned_focus, tall, Some(pub_late_init), 1, false).is_none());
+                    assert_ne!(returned_focus.current, Some(ro_probe_id));
+                    assert!(returned.readonly_focus.is_none());
 
                     // Late read-only probe focus handoff -> actionable fences held repeats until fresh edge.
                     let mut late_mixer = Mixer::default();
