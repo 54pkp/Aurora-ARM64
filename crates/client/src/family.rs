@@ -6,7 +6,7 @@
 //! conflict; even a verified catalogue needs a current connection and app row.
 
 use crate::state::{Phase, State};
-use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, SharedApp, SteamId};
+use model::{AppId, Family, FamilyPlayingMember, FamilyRole, FamilyRunningApp, FamilyStatus, PreferredCopyState, SharedApp, SteamId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -575,16 +575,20 @@ struct IndexedCopy {
     owned_by_viewer: bool,
     excluded: bool,
     owners: Vec<SteamId>,
-    preferred: Option<SteamId>,
+    preferred: PreferredCopyState,
+    // Previously a rejected catalogue row: keep it out of actionable ownership
+    // projections even though we can now retain its independent copy-use report.
+    rejected_selection: bool,
 }
 
 impl IndexedCopy {
-    /// A preference only selects future borrowing. With both exact owner
-    /// lists unchanged, the existing report about the required personal
-    /// copy remains evidence; it is not permission to borrow a relative's.
+    /// Losing preference authority does not invalidate a report about the
+    /// same owners. It can still prove occupation, never permission to borrow.
+    /// Restoring/changing a borrowed selection requires fresh running evidence.
     fn same_occupancy_basis(&self, next: &Self) -> bool {
-        self == next || (self.owned_by_viewer && next.owned_by_viewer
-            && !self.excluded && !next.excluded && self.owners == next.owners)
+        self == next || (!self.excluded && !next.excluded && self.owners == next.owners
+            && self.owned_by_viewer == next.owned_by_viewer
+            && (self.owned_by_viewer || next.preferred == PreferredCopyState::Unverified))
     }
 }
 
@@ -609,6 +613,8 @@ impl TrustedCopyIndex {
         let scope = family_guard_scope(state)?;
         let members: BTreeMap<_, _> = group.members.iter()
             .map(|m| (m.steam_id, (m.role, m.joined))).collect();
+        // Index the preferred reply once rather than scanning the catalogue for each app.
+        let verified = group.preferred_lenders_verified();
         let mut preferred = BTreeMap::new();
         for &(id, lender) in &group.preferred {
             preferred.entry(id).and_modify(|v| *v = None).or_insert(Some(lender));
@@ -621,20 +627,23 @@ impl TrustedCopyIndex {
             let valid = (*excluded || !exact.is_empty())
                 && exact.windows(2).all(|p| p[0] != p[1])
                 && exact.iter().all(|id| members.contains_key(id));
-            let checked_preference = if *excluded { Some(None) } else {
-                match preferred.get(app_id) {
-                    None => Some(None),
-                    Some(Some(lender)) if exact.binary_search(lender).is_ok() => Some(Some(*lender)),
-                    _ => None,
-                }
+            // A failed reply or a malformed selection cannot select a lender,
+            // but it is not evidence against the independently verified owner pool.
+            let raw = match preferred.get(app_id) {
+                None => PreferredCopyState::Absent,
+                Some(Some(lender)) if exact.binary_search(lender).is_ok() => PreferredCopyState::Owner(*lender),
+                _ => PreferredCopyState::Unverified,
             };
-            let row = checked_preference.filter(|_| valid).map(|preferred| IndexedCopy {
+            let row = valid.then(|| IndexedCopy {
                 owned_by_viewer: exact.binary_search(&me).is_ok(), excluded: *excluded,
-                owners: exact, preferred,
+                owners: exact,
+                preferred: if verified && !*excluded { raw } else { PreferredCopyState::Unverified },
+                rejected_selection: !*excluded && raw == PreferredCopyState::Unverified,
             });
             observed.entry(*app_id).and_modify(|v| *v = None).or_insert(row);
         }
-        let missing_fenced = observed.iter().filter_map(|(&id, row)| row.is_none().then_some(id)).collect();
+        let missing_fenced = observed.iter().filter_map(|(&id, row)|
+            row.as_ref().is_none_or(|copy| copy.rejected_selection).then_some(id)).collect();
         let apps = observed.into_iter().filter_map(|(id, row)| row.map(|row| (id, row))).collect();
         Some(Self { scope, revision: std::sync::Arc::new(()), members, apps, missing_fenced })
     }
@@ -838,8 +847,12 @@ fn apply_running_report_at(
 
 fn indexed_copy_source(row: &IndexedCopy) -> CopySource {
     if row.excluded { return CopySource::Excluded; }
-    if let [id] = row.owners.as_slice() { return CopySource::Sole(*id); }
-    row.preferred.map_or(CopySource::Multiple, CopySource::Preferred)
+    match (row.preferred, row.owners.as_slice()) {
+        (PreferredCopyState::Unverified, _) => CopySource::Unknown,
+        (_, [id]) => CopySource::Sole(*id),
+        (PreferredCopyState::Owner(id), _) => CopySource::Preferred(id),
+        (PreferredCopyState::Absent, _) => CopySource::Multiple,
+    }
 }
 
 /// Verified copy source for one AppID inside the current Steam Family.
@@ -868,7 +881,8 @@ pub fn owned_app_missing_running_row(state: &State, app_id: AppId) -> bool {
     if family_guard_scope(state).as_ref() != Some(&index.scope)
         || state.family_missing_row_fence.as_ref().is_some_and(|fence|
             fence.steam_id == index.scope.steam_id)
-        || !index.apps.get(&app_id).is_some_and(|row| row.owned_by_viewer && !row.excluded)
+        || !index.apps.get(&app_id).is_some_and(|row| row.owned_by_viewer && !row.excluded
+            && row.preferred != PreferredCopyState::Unverified)
         || index.missing_fenced.contains(&app_id)
     {
         return false;
@@ -1294,15 +1308,10 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
                 availability: Availability::NoFamily,
             };
         }
-        CopySource::Unknown => {
-            return AppFamilyStatus {
-                scope,
-                source,
-                ownership: Ownership::Unknown,
-                availability: Availability::Unknown,
-            };
-        }
-        CopySource::Excluded | CopySource::Multiple | CopySource::Sole(_) | CopySource::Preferred(_) => {}
+        // Unknown may describe only the preference. Look up the independent
+        // owner row before deciding whether ownership and occupancy are unknown.
+        CopySource::Unknown | CopySource::Excluded | CopySource::Multiple
+            | CopySource::Sole(_) | CopySource::Preferred(_) => {}
     }
 
     let Some(index) = current_index(state) else {
@@ -1324,10 +1333,17 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
         CopySource::Sole(id) | CopySource::Preferred(id) => Some(id),
         _ => None,
     };
-    let ownership = if row.owned_by_viewer {
+    let ownership = if row.rejected_selection {
+        // Existing action consumers require Owned/Borrowed. A contradictory
+        // raw record must not turn an old refusal into a preference write.
+        Ownership::Unknown
+    } else if row.owned_by_viewer {
         Ownership::Owned {
             family_copies: total_copies,
-            preferred_lender: row.preferred,
+            preferred_lender: match row.preferred {
+                PreferredCopyState::Owner(id) => Some(id),
+                _ => None,
+            },
         }
     } else {
         Ownership::Borrowed {
@@ -1365,6 +1381,9 @@ pub fn inspect(state: &State, app_id: AppId) -> AppFamilyStatus {
             free_copies,
             total_copies,
         })
+    } else if row.rejected_selection || (!row.owned_by_viewer && row.preferred == PreferredCopyState::Unverified) {
+        // Known owners / spare copies do not verify which copy Steam may lend.
+        Availability::Unknown
     } else if required_copy.is_some() && sessions.iter().any(|s| s.owner == 0) {
         // The pool has spare capacity but Steam did not identify which copy is occupied.
         Availability::Unknown
@@ -1400,6 +1419,7 @@ pub fn state_fingerprint(state: &State) -> u64 {
             app.excluded.hash(&mut h);
             app.owners.hash(&mut h);
         }
+        group.preferred_status.hash(&mut h);
         for &(app_id, owner) in &group.preferred {
             app_id.hash(&mut h);
             owner.hash(&mut h);
@@ -1848,6 +1868,138 @@ mod tests {
         assert_eq!(old_clone.block_reason(7, 11, 42), None);
         assert!(old_clone.worker_block_reason(7, 11, 42).is_some());
         assert_eq!(replacement.worker_block_reason(7, 12, 42), None);
+    }
+
+    #[test]
+    fn w53_m30zi_failed_preference_is_not_absent_or_authority_to_borrow() {
+        let app = 610;
+        let status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: app, owners: vec![9, 8], ..Default::default() },
+        ], vec![(app, 8)]);
+        let catalogue = |value| Event::Family { steam_id: 7, result: Ok(value) };
+        let report = |playing_members| Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+            apps: vec![FamilyRunningApp { app_id: app, playing_members }] };
+        let mut ui = logged_in_state(7, status.clone());
+        let actor = FamilyLaunchSnapshot::connected(7, 11);
+        actor.observe(&catalogue(status.clone()));
+        let partial = report(vec![FamilyPlayingMember { member: 9, owner: 8 }]);
+        ui.apply(&partial);
+        actor.observe(&partial);
+        assert_eq!(copy_source(&ui, app), CopySource::Preferred(8));
+        assert_eq!(actor.worker_block_reason(7, 11, app), Some("Preferred copy in use"));
+        let evidence = copy_occupancy(&ui, app).unwrap();
+        let before = ScopedValue::new(&ui, ()).unwrap();
+        let verified_fingerprint = state_fingerprint(&ui);
+
+        let mut failed = status.clone();
+        failed.family.as_mut().unwrap().preferred_status = model::PreferredLendersStatus::Unverified;
+        // An identical stale vector and a genuinely empty failed reply are equally untrusted.
+        let event = catalogue(failed.clone());
+        ui.apply(&event);
+        actor.observe(&event);
+        assert_ne!(verified_fingerprint, state_fingerprint(&ui));
+        assert!(before.get(&ui).is_none());
+        assert_eq!(copy_occupancy(&ui, app).as_ref(), Some(&evidence));
+        for raw in [vec![(app, 8)], vec![]] {
+            failed.family.as_mut().unwrap().preferred = raw;
+            let event = catalogue(failed.clone());
+            ui.apply(&event);
+            actor.observe(&event);
+            let view = inspect(&ui, app);
+            assert_eq!(view.source, CopySource::Unknown);
+            assert_eq!(view.active_lender(), None);
+            assert_eq!(view.ownership, Ownership::Borrowed {
+                lender: None, owners: vec![8, 9], preferred_selected: false,
+            });
+            assert_eq!(view.availability, Availability::Unknown);
+            assert_eq!(copy_occupancy(&ui, app).unwrap().reported_holder(8), Some(9));
+            assert_eq!(actor.worker_block_reason(7, 11, app), Some("Game is unavailable"));
+        }
+        let idle = report(vec![]);
+        ui.apply(&idle);
+        actor.observe(&idle);
+        assert_eq!(copy_occupancy(&ui, app).unwrap().in_use_by_others(), 0);
+        assert_eq!(inspect(&ui, app).availability, Availability::Unknown);
+        assert_eq!(actor.worker_block_reason(7, 11, app), Some("Game is unavailable"));
+
+        // Only a verified empty preference permits normal pool selection, and a
+        // new selection cannot reuse an idle borrowed report from the failed read.
+        failed.family.as_mut().unwrap().preferred_status = model::PreferredLendersStatus::Verified;
+        let recovered = catalogue(failed);
+        ui.apply(&recovered);
+        actor.observe(&recovered);
+        assert_eq!(copy_source(&ui, app), CopySource::Multiple);
+        assert_eq!(actor.worker_block_reason(7, 11, app), Some("Game is unavailable"));
+        ui.apply(&idle);
+        actor.observe(&idle);
+        assert_eq!(inspect(&ui, app).copy_counts(), Some((2, 2)));
+        assert_eq!(actor.worker_block_reason(7, 11, app), None);
+    }
+
+    #[test]
+    fn w53_m30zi_failed_preference_preserves_full_pool_and_required_personal_blocks() {
+        let mut status = make_family(42, &[7, 8, 9], vec![
+            SharedApp { app_id: 611, owners: vec![8, 9], ..Default::default() },
+            SharedApp { app_id: 612, owners: vec![7, 8], ..Default::default() },
+            SharedApp { app_id: 613, owners: vec![8], ..Default::default() },
+        ], vec![(611, 8), (612, 8), (613, 8)]);
+        let mut ui = logged_in_state(7, status.clone());
+        let actor = FamilyLaunchSnapshot::connected(7, 11);
+        actor.observe(&Event::Family { steam_id: 7, result: Ok(status.clone()) });
+        let occupied = Event::FamilyRunningApps { steam_id: 7, family_id: 42, apps: vec![
+            FamilyRunningApp { app_id: 611, playing_members: vec![
+                FamilyPlayingMember { member: 8, owner: 8 }, FamilyPlayingMember { member: 9, owner: 9 },
+            ] },
+            FamilyRunningApp { app_id: 612, playing_members: vec![FamilyPlayingMember { member: 8, owner: 7 }] },
+            FamilyRunningApp { app_id: 613, playing_members: vec![] },
+        ] };
+        ui.apply(&occupied);
+        actor.observe(&occupied);
+        let before = copy_occupancy(&ui, 612).unwrap();
+        status.family.as_mut().unwrap().preferred_status = model::PreferredLendersStatus::Unverified;
+        let failed = Event::Family { steam_id: 7, result: Ok(status) };
+        ui.apply(&failed);
+        actor.observe(&failed);
+        assert_eq!(inspect(&ui, 611).conflict(), Some(&LenderConflict::AllCopiesInUse {
+            lender: None, active_players: vec![8, 9], total_copies: 2,
+        }));
+        assert_eq!(actor.worker_block_reason(7, 11, 611), Some("All family copies in use"));
+        assert_eq!(inspect(&ui, 612).ownership, Ownership::Owned { family_copies: 2, preferred_lender: None });
+        assert_eq!(copy_occupancy(&ui, 612).as_ref(), Some(&before));
+        assert_eq!(before.reported_holder(7), Some(8));
+        assert_eq!(inspect(&ui, 612).conflict(), Some(&LenderConflict::PreferredLenderBusy {
+            lender: 7, active_player: 8, free_copies: 1, total_copies: 2,
+        }));
+        assert_eq!(actor.worker_block_reason(7, 11, 612), Some("Preferred copy in use"));
+        assert_eq!(inspect(&ui, 613).active_lender(), None);
+        assert_eq!(actor.worker_block_reason(7, 11, 613), Some("Game is unavailable"));
+        assert_eq!(actor.worker_block_reason(7, 11, 999), None);
+    }
+
+    #[test]
+    fn w53_m30zi_malformed_preference_is_app_local_and_does_not_verify_bad_owners() {
+        for bad in [vec![(614, 8), (614, 8)], vec![(614, 8), (614, 9)], vec![(614, 7)], vec![(614, 0)]] {
+            let mut preferred = bad;
+            preferred.push((615, 9));
+            let mut ui = logged_in_state(7, make_family(42, &[7, 8, 9], vec![
+                SharedApp { app_id: 614, owners: vec![8, 9], ..Default::default() },
+                SharedApp { app_id: 615, owners: vec![8, 9], ..Default::default() },
+                SharedApp { app_id: 616, owners: vec![8, 8], ..Default::default() },
+            ], preferred));
+            let app = |app_id| FamilyRunningApp { app_id, playing_members: vec![] };
+            ui.apply(&Event::FamilyRunningApps { steam_id: 7, family_id: 42,
+                apps: vec![app(614), app(615), app(616)] });
+            let rejected = inspect(&ui, 614);
+            assert_eq!(rejected.source, CopySource::Unknown);
+            assert_eq!(rejected.ownership, Ownership::Unknown, "do not open an actionable desktop copy row");
+            assert_eq!(known_family_play_block(&ui, 614), Some("Game is unavailable"));
+            assert!(copy_occupancy(&ui, 614).unwrap().matches_owners(&[8, 9]));
+            assert_eq!(copy_source(&ui, 615), CopySource::Preferred(9));
+            assert_eq!(known_family_play_block(&ui, 615), None);
+            assert_eq!(inspect(&ui, 616).ownership, Ownership::Unknown);
+            assert!(copy_occupancy(&ui, 616).is_none());
+            assert_eq!(known_family_play_block(&ui, 616), Some("Game is unavailable"));
+        }
     }
 
     #[test]
