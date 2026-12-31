@@ -2165,7 +2165,12 @@ impl Menu {
             return true;
         }
         let Some(default_parent) = self.view.parent() else { return false };
-        let leaving_stop = matches!(self.view, View::ConfirmStop(_));
+        // The departing Power view (including its confirmation/status children)
+        // still owns every edge until the restored parent has its own paint.
+        // Capture before set_view changes the source. This also covers actual
+        // Cancel buttons and focus retirement without touching host actions.
+        let wait_for_parent_draw = matches!(self.view, View::ConfirmStop(_))
+            || self.view.is_in_power_tree();
         let (parent, restore) = match self.view {
             View::RunningRecording(_) => (default_parent, Some(menu_id("running-recording"))),
             View::RunningNotes(_) => (default_parent, Some(menu_id("running-notes"))),
@@ -2205,7 +2210,7 @@ impl Menu {
             self.power_focus_touched = parent == View::Power;
             self.focus.current = Some(id);
         }
-        if leaving_stop { self.fence_after_back(true); }
+        if wait_for_parent_draw { self.fence_after_back(true); }
         true
     }
 
@@ -2611,9 +2616,9 @@ impl Menu {
         std::mem::take(&mut self.cancelled)
     }
 
-    fn fence_after_back(&mut self, running: bool) {
+    fn fence_after_back(&mut self, wait_for_draw: bool) {
         self.cancelled = true;
-        if running {
+        if wait_for_draw {
             self.running_back_wait_for_draw = true;
             self.wait_pointer_up = true;
         }
@@ -7040,6 +7045,9 @@ fn w02_power_desktop_capability_and_parent_restore_use_safe_navigation_only() {
         (false, View::ConfirmDesktop, "managed-desktop"),
         (true, View::ConfirmSignOut, "signout"),
         (false, View::ConfirmSignOut, "signout"),
+        (true, View::ConfirmClient { restart: true }, "restart-steam"),
+        (true, View::ConfirmClient { restart: false }, "quit-client"),
+        (false, View::ConfirmQuit, "quit"),
         (true, View::ConfirmLeave { from_power: true }, "exit-big-picture"),
         (false, View::ConfirmLeave { from_power: true }, "leave"),
     ] {
@@ -7052,6 +7060,10 @@ fn w02_power_desktop_capability_and_parent_restore_use_safe_navigation_only() {
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(menu.view, View::Power);
         assert_eq!(menu.focus.current, Some(menu_id(opener)));
+        assert!(menu.input(&[(Press::A, false), (Press::B, false)], 1.0) == Outcome::None);
+        assert_eq!((menu.view, menu.focus.current), (View::Power, Some(menu_id(opener))));
+        assert!(menu.closing.is_none() && !menu.press);
+        assert!(menu.take_frame_cancellation()); // the restored Power frame
         let _ = menu.input(&[(Press::B, false)], 2.0);
         assert_eq!(menu.view, View::Main);
         assert_eq!(menu.focus.current, Some(menu_id("power")));
@@ -7099,7 +7111,7 @@ fn integrated_confirmation_back_keeps_power_and_running_game_parents_separate() 
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(menu.view, parent);
         assert_eq!(menu.focus.current, Some(row));
-        if parent == View::RunningGame(id) {
+        if parent == View::RunningGame(id) || parent.is_in_power_tree() {
             // A second edge in the same batch must not close the restored card.
             assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
             assert_eq!(menu.view, parent);
@@ -7642,6 +7654,7 @@ mod tests {
         menu.input(&[(Press::B, false)], 1.0);
         assert_eq!(menu.view, View::Main);
         assert!(menu.closing.is_none());
+        assert!(menu.take_frame_cancellation()); // the restored Main frame
         menu.input(&[(Press::B, false)], 2.0);
         assert!(menu.closing.is_some());
     }
@@ -8664,7 +8677,7 @@ mod power_tests {
             assert_eq!(m.focus.current, Some(m.view.default_item()));
             assert!(m.closing.is_none());
             assert!(!m.release_pad(Some(Duration::from_millis(50))));
-            assert!(std::mem::take(&mut m.cancelled));
+            assert!(m.take_frame_cancellation());
             assert!(m.dismiss_outside(2.0));
             assert_eq!(m.closing, Some(2.0));
         }
@@ -8918,6 +8931,7 @@ mod power_tests {
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(menu.view, View::SystemPower);
         assert_eq!(menu.focus.current, Some(power_row_id(another)));
+        assert!(menu.take_frame_cancellation()); // the restored SystemPower frame
         assert!(menu.input(&[(Press::B, false)], 2.0) == Outcome::None);
         assert_eq!(menu.view, View::Power);
         assert_eq!(menu.focus.current, Some(power_row_id(opener)));
@@ -9112,6 +9126,7 @@ mod power_tests {
             assert_eq!(m.view, View::SystemPower);
             assert_eq!(m.focus.current, Some(power_row_id(action)));
             assert!(m.cancelled && m.closing.is_none());
+            assert!(m.take_frame_cancellation()); // the restored SystemPower frame
             assert!(m.input(&[(Press::B, false)], 2.0) == Outcome::None);
             assert_eq!(m.view, View::Power);
             assert_eq!(m.focus.current, Some(menu_id("system")));
@@ -9349,9 +9364,11 @@ mod power_tests {
         assert!(menu.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(menu.view, View::Power);
         assert_eq!(menu.focus.current, Some(power_row_id(PowerAction::Sleep)));
+        assert!(menu.take_frame_cancellation()); // Power has drawn its own Cancel row
         assert!(menu.leave_to_parent()); // The Power modal's Cancel action.
         assert_eq!(menu.view, View::Main);
         assert_eq!(menu.focus.current, Some(menu_id("power")));
+        assert!(menu.take_frame_cancellation()); // Main has drawn before a distinct visit
 
         // Entering without a Main action must not reuse a previous opener.
         menu.set_view(View::Power);
@@ -9361,8 +9378,139 @@ mod power_tests {
         assert!(menu.cancelled);
         assert!(!menu.dismiss_outside(2.0));
         assert!(menu.closing.is_none());
+        assert!(menu.take_frame_cancellation());
         assert!(menu.input(&[(Press::B, false)], 3.0) == Outcome::None);
         assert!(menu.closing.is_some());
+    }
+
+    #[test]
+    fn w53_power_back_fences_each_native_edge_until_actual_parent_paint() {
+        use steam_ui::main_menu::MainMenuScope;
+        use steam_ui::modals::{PowerModalModel, SystemPowerModalModel};
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(1920., 1080.));
+        let scope = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4, account: None };
+        let power_model = PowerModalModel {
+            in_game: false, power_supported: true, sleep_available: true,
+            shutdown_available: true, restart_available: true, show_exit_big_picture: true,
+            show_unavailable_client_lifecycle: false, desktop_switch_available: true,
+            status_notes: Vec::new(),
+        };
+        let main_model = w26_menu_model(None);
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let system_model = SystemPowerModalModel {
+                    available_actions: vec![(power_row_id(PowerAction::Restart), icons::REFRESH,
+                        t!("Restart").into(), true, PowerAction::Restart)],
+                    pending_focus_id: None, notes: Vec::new(),
+                };
+                for (scale, high_contrast, text_pct) in [(1.0, false, 100), (1.42, true, 150)] {
+                    for launcher in [true, false] {
+                        let ctx = egui::Context::default();
+                        let mut textures = FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+                        let mut menu = Menu::new(0.);
+                        menu.nav_sounds = false;
+                        menu.open_action_view(View::Power, true);
+                        menu.guide_power_scope = Some(scope);
+                        if !launcher { menu.set_view(View::SystemPower); }
+                        menu.open_action_view(View::ConfirmSystem(PowerAction::Restart), launcher);
+                        let press = |menu: &mut Menu, key: Press, now| {
+                            if launcher {
+                                menu.input_steam_launcher(&[(key, false)], now);
+                            } else {
+                                let key = if key == Press::Guide { Press::B } else { key };
+                                assert!(matches!(menu.input(&[(key, false)], now), Outcome::None));
+                            }
+                        };
+                        let outside = pos2(20., 20.);
+                        let button = |pressed| egui::Event::PointerButton {
+                            pos: outside, button: egui::PointerButton::Primary, pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        };
+                        let mut warmup = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true,
+                            events: vec![egui::Event::PointerMoved(outside), button(true)],
+                            ..Default::default()
+                        }, |_| {});
+                        textures.finish(&mut warmup);
+                        let mut frame = |menu: &mut Menu, enabled: bool, events: Vec<egui::Event>| {
+                            let mut idle = false;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), focused: true, events, ..Default::default()
+                            }, |ui| {
+                                // Mirror the production cancellation and contact gate before
+                                // the real Power/SystemPower/Main painter. No host dispatch.
+                                let cancelled = menu.take_frame_cancellation();
+                                let (down, released) = ui.input(|i| (i.pointer.primary_down(),
+                                    i.pointer.button_released(egui::PointerButton::Primary)));
+                                let pointer_blocked = menu.pointer_quarantined(down, released);
+                                let active = enabled && !cancelled && !pointer_blocked;
+                                idle = match menu.view {
+                                    View::Power | View::SystemPower => {
+                                        let (dir, accept) = menu.take_navigation(active);
+                                        menu.focus.begin_drawer(ui, dir, accept, |_| false, false);
+                                        let outcome = if menu.view == View::Power {
+                                            steam_ui::modals::draw_power_modal(ui, &mut menu.focus,
+                                                &mut menu.scroll, screen, scale, scale, 1., 0., active, &power_model)
+                                        } else {
+                                            steam_ui::modals::draw_system_power_modal(ui, &mut menu.focus,
+                                                &mut menu.scroll, screen, scale, 1., 0., active, &system_model)
+                                        };
+                                        outcome == (None, false)
+                                    }
+                                    View::Main => menu.draw_steam_main(ui, screen, scale, 1., 2.,
+                                        active, false, &main_model, None, None, None, scope, high_contrast).is_none(),
+                                    _ => false,
+                                };
+                            });
+                            textures.finish(&mut out);
+                            assert!(idle, "old input must not select any virtual action");
+                            assert!(!out.shapes.is_empty());
+                        };
+                        // Begin with an old physical contact. Every per-edge event
+                        // arriving before the actual parent paint belongs to the
+                        // confirmation, including native Guide aliases.
+                        press(&mut menu, Press::B, 1.);
+                        let first_parent = if launcher { View::Power } else { View::SystemPower };
+                        let first_row = power_row_id(PowerAction::Restart);
+                        assert_eq!((menu.view, menu.focus.current), (first_parent, Some(first_row)));
+                        for key in [Press::B, Press::Guide, Press::Start, Press::A,
+                            Press::Move(Dir::Down), Press::Scroll(1)] {
+                            press(&mut menu, key, 1.);
+                        }
+                        assert_eq!((menu.view, menu.focus.current), (first_parent, Some(first_row)));
+                        assert!(menu.running_back_wait_for_draw && menu.wait_pointer_up && menu.cancelled);
+                        assert!(!menu.press && menu.dir.is_none() && menu.stick == 0.);
+                        frame(&mut menu, false, vec![button(false)]);
+                        assert!(menu.wait_pointer_up, "the old release is still quarantined");
+                        assert!(menu.closing.is_none());
+                        assert_eq!(menu.view, first_parent);
+                        // A neutral real parent frame releases pointer quarantine.
+                        frame(&mut menu, true, vec![]);
+                        assert_eq!(menu.focus.current, Some(first_row));
+                        press(&mut menu, Press::B, 2.);
+                        if !launcher {
+                            assert_eq!((menu.view, menu.focus.current), (View::Power, Some(menu_id("system"))));
+                            press(&mut menu, Press::B, 2.);
+                            assert_eq!(menu.view, View::Power);
+                            frame(&mut menu, true, vec![]);
+                            press(&mut menu, Press::B, 3.);
+                        }
+                        assert_eq!(menu.view, View::Main);
+                        assert_eq!(menu.focus.current, Some(menu_id("power")));
+                        for key in [Press::B, Press::Guide, Press::Start, Press::A, Press::Move(Dir::Up)] {
+                            press(&mut menu, key, 3.);
+                        }
+                        assert!(menu.closing.is_none() && !menu.press && menu.dir.is_none());
+                        frame(&mut menu, true, vec![]);
+                        press(&mut menu, Press::B, 4.);
+                        assert_eq!(menu.closing, Some(4.));
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -9517,16 +9665,19 @@ mod power_tests {
         assert_eq!(m.view, View::SystemPower);
         assert_eq!(m.focus.current, Some(power_row_id(PowerAction::Sleep)));
         assert!(m.closing.is_none());
+        assert!(m.take_frame_cancellation()); // a separate parent paint, even at zero duration
 
         assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(m.view, View::Power);
         assert_eq!(m.focus.current, Some(menu_id("system")));
         assert!(m.closing.is_none());
+        assert!(m.take_frame_cancellation()); // a separate parent paint, even at zero duration
 
         assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert_eq!(m.view, View::Main);
         assert_eq!(m.focus.current, Some(menu_id("home")));
         assert!(m.closing.is_none());
+        assert!(m.take_frame_cancellation()); // a separate parent paint, even at zero duration
 
         assert!(m.input(&[(Press::B, false)], 1.0) == Outcome::None);
         assert!(m.closing.is_some());
