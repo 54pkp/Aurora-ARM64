@@ -715,7 +715,7 @@ mod tests {
                 assert_eq!((deep.len(), tail.len()), (1, 1));
                 assert!(hints[0].0.pos.y < hints[1].0.pos.y && hints[1].0.pos.y < deep[0].0.pos.y);
                 assert!(deep[0].0.pos.y < tail[0].0.pos.y && tail[0].0.pos.y < normal[0].0.pos.y);
-                assert!(locate(whole_page_hint).is_empty());
+                assert!(locate(whole_page_hint.as_str()).is_empty());
                 assert!(locate(i18n::tr("Try again")).is_empty());
 
                 let pos = hints[0].0.pos + vec2(6.0, 6.0);
@@ -733,7 +733,7 @@ mod tests {
                     egui::Shape::Text(text) => Some(text.galley.text()),
                     _ => None,
                 }).collect::<Vec<_>>();
-                assert!(labels.contains(&whole_page_hint));
+                assert!(labels.contains(&whole_page_hint.as_str()));
                 assert!(!labels.contains(&label) && !labels.contains(&"#1") && !labels.contains(&"Normal reply"));
                 assert!(stops.is_empty());
             }
