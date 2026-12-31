@@ -2434,12 +2434,18 @@ pub struct GyroOutputReadback {
     pub last_write: Option<GyroLastWrite>,
 }
 
+/// Non-blocking weak witness for the exact live gyro layer/epoch admitted by
+/// the producer. `None` preserves non-layered, legacy sole-device and managed
+/// paths; `Some` must return `true` at enqueue, wire send/flush, and positive ACK.
+pub type GyroLayerWitness = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Nonblocking observation of one compositor request in the current lease.
 /// The worker sends a monotonic time only after a valid target-bound ACK.
 pub struct GyroRelativePending {
     deadline: std::time::Instant,
     proof: std::sync::mpsc::Receiver<Option<std::time::Instant>>,
     gate: Arc<std::sync::atomic::AtomicBool>,
+    layer_current: Option<GyroLayerWitness>,
 }
 
 enum RelativeProof {
@@ -2453,13 +2459,28 @@ impl GyroRelativePending {
         deadline: std::time::Instant,
         proof: std::sync::mpsc::Receiver<Option<std::time::Instant>>,
         gate: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Self { Self { deadline, proof, gate } }
+    ) -> Self { Self { deadline, proof, gate, layer_current: None } }
+
+    pub fn with_layer_witness(mut self, layer_current: Option<GyroLayerWitness>) -> Self {
+        self.layer_current = layer_current;
+        self
+    }
+
+    fn layer_allowed(&self) -> bool {
+        self.layer_current.as_ref().is_none_or(|current| current())
+    }
 
     fn poll(&self, now: std::time::Instant) -> RelativeProof {
         use std::sync::{atomic::Ordering, mpsc::TryRecvError};
-        if !self.gate.load(Ordering::Acquire) { return RelativeProof::Rejected; }
+        if !self.gate.load(Ordering::Acquire) || !self.layer_allowed() {
+            return RelativeProof::Rejected;
+        }
         match self.proof.try_recv() {
-            Ok(Some(at)) if at < self.deadline && at <= now.max(std::time::Instant::now()) => RelativeProof::Enqueued(at),
+            Ok(Some(at))
+                if at < self.deadline
+                    && at <= now.max(std::time::Instant::now())
+                    && self.gate.load(Ordering::Acquire)
+                    && self.layer_allowed() => RelativeProof::Enqueued(at),
             Err(TryRecvError::Empty) if now < self.deadline => RelativeProof::Waiting,
             _ => RelativeProof::Rejected,
         }
@@ -2471,7 +2492,8 @@ impl GyroRelativePending {
 /// Only the native compositor's target-bound write path may supply this sink.
 /// It enqueues at most one bounded request and returns immediately; must not
 /// reenter any pad lease or use a global mouse. A request alone is not an ACK.
-pub type GyroTargetRelativeSink = Arc<dyn Fn(i32, i32) -> Option<GyroRelativePending> + Send + Sync>;
+pub type GyroTargetRelativeSink =
+    Arc<dyn Fn(i32, i32, Option<GyroLayerWitness>) -> Option<GyroRelativePending> + Send + Sync>;
 
 #[derive(Clone)]
 struct GyroOutputTarget {
@@ -2630,6 +2652,7 @@ impl GyroOutputState {
         &mut self, aim: &mut gyro::AimStream, target: Option<&GyroOutputTarget>,
         current_scope: bool, trigger: gyro::GyroTriggerState,
         samples: impl Iterator<Item = gyro::TimedRate>,
+        layer_current: Option<GyroLayerWitness>,
     ) -> bool {
         let sink = target.and_then(|t| t.relative.as_ref());
         if !current_scope || sink.is_none() || !aim.begin_relative(target.is_some(), trigger) {
@@ -2642,8 +2665,15 @@ impl GyroOutputState {
         }
         let rel = aim.relative_batch(samples, trigger);
         if rel.is_empty() { return true; }
+        if layer_current.as_ref().is_some_and(|current| !current()) {
+            aim.retire_live();
+            self.endpoint = None;
+            self.clear();
+            return false;
+        }
         // An enqueue without an ACK is not current output.
-        self.pending_relative = sink.and_then(|send| send(rel.dx, rel.dy));
+        let pending = sink.and_then(|send| send(rel.dx, rel.dy, layer_current.clone()));
+        self.pending_relative = pending.map(|pending| pending.with_layer_witness(layer_current));
         if self.pending_relative.is_none() || !self.settle_relative(std::time::Instant::now(), true) {
             aim.retire_live();
             self.endpoint = None;
@@ -9733,7 +9763,8 @@ mod platform {
                                 o.gyro_mode_ticket = None;
                             }
                             if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
-                                gyro_live && relative_current && !relative_revoked, trigger, samples) {
+                                gyro_live && relative_current && !relative_revoked, trigger, samples,
+                                scoped_gyro.as_ref().and_then(|r| r.native_gyro_layer_witness())) {
                                 o.gyro_scope = None;
                             }
                         } else {
@@ -9874,7 +9905,8 @@ mod platform {
                             o.gyro_mode_ticket = None;
                         }
                         if !scope_guard.drive_relative(&mut o.gyro_output_aim, target.as_ref(),
-                            gyro_live && gyro_current && !gyro_revoked, trigger, samples) {
+                            gyro_live && gyro_current && !gyro_revoked, trigger, samples,
+                            scoped_gyro.as_ref().and_then(|r| r.native_gyro_layer_witness())) {
                             o.gyro_scope = None;
                         }
                     } else {
@@ -11729,6 +11761,201 @@ mod tests {
         assert!(state.pending_relative.is_none());
         assert!(state.last_write.is_none());
         assert_eq!(state.receipt, GyroOutputReceipt::Idle);
+    }
+
+    #[test]
+    fn w53_relative_drive_revalidates_exact_layer_witness_across_wire_and_ack() {
+        use gyro::{
+            AimStream, GyroActivation, GyroBehavior, GyroConfig, GyroTriggerState,
+            MotionClock, TimedRate,
+        };
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        use std::time::{Duration, Instant};
+
+        let cfg = GyroConfig {
+            behavior: GyroBehavior::AsMouse,
+            activation: GyroActivation::ButtonHold,
+            activation_button_mask: 0x1000,
+            sensitivity: 2.0,
+            deadzone_deg_s: 0.0,
+            mouse_counts_per_deg: 3.0,
+            ..Default::default()
+        };
+        let held = GyroTriggerState { button_hold: true, ..Default::default() };
+        let stack = |name: &str| vec![name.to_owned()];
+        let observed = Arc::new(Mutex::new(Some((1u64, stack("Aim")))));
+        let witness = |epoch: u64, name: &str| {
+            crate::input_config::NativeRoute::synthetic_native_gyro_layer_witness(
+                epoch,
+                stack(name),
+                Arc::clone(&observed),
+            )
+        };
+        let step = std::cell::Cell::new(0u64);
+        let next_sample = || {
+            let next = step.get() + 1;
+            step.set(next);
+            TimedRate {
+                clock: MotionClock::Sdl,
+                ns: 10_000_000 * next,
+                degrees_per_second: [50.0, -100.0, 0.0],
+            }
+        };
+
+        type QueuedMove = (
+            (i32, i32),
+            Option<GyroLayerWitness>,
+            Arc<AtomicBool>,
+            mpsc::SyncSender<Option<Instant>>,
+        );
+        let setup = |epoch: u64, now: Instant| -> (GyroOutputState, mpsc::Receiver<QueuedMove>) {
+            let (tx, rx) = mpsc::channel();
+            let sink: GyroTargetRelativeSink = Arc::new(move |dx, dy, layer| {
+                let gate = Arc::new(AtomicBool::new(true));
+                let (reply, proof) = mpsc::sync_channel(1);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                tx.send(((dx, dy), layer, gate.clone(), reply)).unwrap();
+                Some(GyroRelativePending::new(deadline, proof, gate))
+            });
+            let mut state = GyroOutputState::default();
+            state.observe(42, 9, "pad-9", true);
+            state.target = Some(GyroOutputTarget {
+                epoch,
+                session: 4,
+                app: 42,
+                device: 9,
+                id: "pad-9".into(),
+                expires: now + Duration::from_secs(10),
+                relative: Some(sink),
+            });
+            (state, rx)
+        };
+        let enqueue_once = |state: &mut GyroOutputState,
+                            aim: &mut AimStream,
+                            scope: &mut Option<(u64, u64, MotionClock)>,
+                            sample: TimedRate,
+                            layer: Option<GyroLayerWitness>| {
+            let (target, current) = state.prepare_aim_scope(
+                aim, scope, 42, 9, "pad-9", true, Some(MotionClock::Sdl), true, Some(cfg), held,
+            );
+            let live = aim.admit_scoped_live(scope.is_some(), current, true, held);
+            state.drive_relative(aim, target.as_ref(), live, held, std::iter::once(sample), layer)
+        };
+        let produce_suspended = |epoch: u64, layer: Option<GyroLayerWitness>| {
+            let now = Instant::now();
+            let (mut state, rx) = setup(epoch, now);
+            let mut aim = AimStream::default();
+            aim.configure(42, Some(cfg), Default::default());
+            let mut scope = None;
+            assert!(enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), layer.clone()));
+            assert!(rx.try_recv().is_err());
+            assert!(enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), layer.clone()));
+            assert!(rx.try_recv().is_err());
+            assert!(enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), layer));
+            let queued = rx.try_recv().expect("non-zero relative move enqueued");
+            assert_eq!(queued.0, (6, -3));
+            (state, aim, scope, queued)
+        };
+        let wire_consume = |queued: QueuedMove, delivered: &mut Vec<(i32, i32)>| -> bool {
+            let (delta, layer, gate, reply) = queued;
+            let allowed = gate.load(Ordering::Acquire) && layer.as_ref().is_none_or(|w| w());
+            if allowed {
+                delivered.push(delta);
+                let _ = reply.try_send(Some(Instant::now()));
+                true
+            } else {
+                gate.store(false, Ordering::Release);
+                let _ = reply.try_send(None);
+                false
+            }
+        };
+
+        // Suspended A -> Off, A -> Stick, and A -> B -> A all reject wire delivery and positive ACK.
+        for transition in [
+            vec![(2u64, "Off")],
+            vec![(2u64, "Stick")],
+            vec![(2u64, "Menu"), (3u64, "Aim")],
+        ] {
+            *observed.lock().unwrap() = Some((1, stack("Aim")));
+            let (mut state, _aim, _scope, queued) = produce_suspended(1, Some(witness(1, "Aim")));
+            for (next_epoch, next_layer) in transition {
+                *observed.lock().unwrap() = Some((next_epoch, stack(next_layer)));
+            }
+            let mut delivered = Vec::new();
+            assert!(!wire_consume(queued, &mut delivered));
+            assert!(delivered.is_empty());
+            assert!(!state.settle_relative(Instant::now(), false));
+            assert!(state.pending_relative.is_none() && state.last_write.is_none());
+            assert_eq!(state.receipt, GyroOutputReceipt::Unavailable);
+        }
+
+        // Contended layer witness fails closed immediately without waiting on any lock.
+        *observed.lock().unwrap() = Some((1, stack("Aim")));
+        let (mut state, _aim, _scope, queued) = produce_suspended(2, Some(witness(1, "Aim")));
+        {
+            let _busy = observed.lock().unwrap();
+            let mut delivered = Vec::new();
+            assert!(!wire_consume(queued, &mut delivered));
+            assert!(delivered.is_empty());
+            assert!(!state.settle_relative(Instant::now(), false));
+            assert!(state.last_write.is_none());
+        }
+
+        // Even an already-queued worker ACK cannot settle once the exact layer retires.
+        *observed.lock().unwrap() = Some((1, stack("Aim")));
+        let (mut state, _aim, _scope, (_, _, _, reply)) = produce_suspended(3, Some(witness(1, "Aim")));
+        reply.try_send(Some(Instant::now())).unwrap();
+        *observed.lock().unwrap() = Some((2, stack("Off")));
+        assert!(!state.settle_relative(Instant::now(), false));
+        assert!(state.pending_relative.is_none() && state.last_write.is_none());
+        assert_eq!(state.receipt, GyroOutputReceipt::Unavailable);
+
+        // Fresh same-layer A heartbeat delivers and records TargetRelativeEnqueued.
+        *observed.lock().unwrap() = Some((1, stack("Aim")));
+        let (mut state, _aim, _scope, queued) = produce_suspended(4, Some(witness(1, "Aim")));
+        *observed.lock().unwrap() = Some((1, stack("Aim")));
+        let mut delivered = Vec::new();
+        assert!(wire_consume(queued, &mut delivered));
+        assert_eq!(delivered, vec![(6, -3)]);
+        assert!(state.settle_relative(Instant::now(), false));
+        assert_eq!(state.last_write.unwrap().kind, GyroWriteKind::TargetRelativeEnqueued);
+
+        // Genuine re-entry on new layer epoch 3 (after A -> B -> A) recovers with a new request.
+        *observed.lock().unwrap() = Some((3, stack("Aim")));
+        let (mut state, _aim, _scope, queued) = produce_suspended(5, Some(witness(3, "Aim")));
+        let mut delivered = Vec::new();
+        assert!(wire_consume(queued, &mut delivered));
+        assert_eq!(delivered, vec![(6, -3)]);
+        assert!(state.settle_relative(Instant::now(), false));
+        assert_eq!(state.last_write.unwrap().kind, GyroWriteKind::TargetRelativeEnqueued);
+
+        // Legacy/non-layered sole-device path (layer_current = None) remains intact.
+        *observed.lock().unwrap() = None;
+        let (mut state, _aim, _scope, queued) = produce_suspended(6, None);
+        assert!(queued.1.is_none());
+        let mut delivered = Vec::new();
+        assert!(wire_consume(queued, &mut delivered));
+        assert_eq!(delivered, vec![(6, -3)]);
+        assert!(state.settle_relative(Instant::now(), false));
+        assert_eq!(state.last_write.unwrap().kind, GyroWriteKind::TargetRelativeEnqueued);
+
+        // A stale witness at enqueue boundary rejects before touching the sink.
+        *observed.lock().unwrap() = Some((1, stack("Aim")));
+        let now = Instant::now();
+        let (mut state, rx) = setup(7, now);
+        let mut aim = AimStream::default();
+        aim.configure(42, Some(cfg), Default::default());
+        let mut scope = None;
+        assert!(enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), Some(witness(1, "Aim"))));
+        assert!(enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), Some(witness(1, "Aim"))));
+        *observed.lock().unwrap() = Some((2, stack("Off")));
+        assert!(!enqueue_once(&mut state, &mut aim, &mut scope, next_sample(), Some(witness(1, "Aim"))));
+        assert!(rx.try_recv().is_err());
+        assert!(state.target.is_none() && state.pending_relative.is_none());
     }
 
     #[test]

@@ -1365,7 +1365,7 @@ pub(super) mod motion {
                 ns: v.host_event_ns,
                 degrees_per_second: v.degrees_per_second,
             });
-            if !out.drive_relative(&mut self.aim, target.as_ref(), admitted, t, samples) {
+            if !out.drive_relative(&mut self.aim, target.as_ref(), admitted, t, samples, None) {
                 self.scope = None;
                 self.changed = None;
             }
@@ -1644,7 +1644,8 @@ pub(super) mod motion {
             out.target = Some(pads::GyroOutputTarget {
                 epoch: 1, session: 4, app: 3, device: 7, id: "held-gyro".into(),
                 expires: base + Duration::from_secs(5),
-                relative: Some(Arc::new(move |x, y| {
+                relative: Some(Arc::new(move |x, y, layer| {
+                    assert!(layer.is_none());
                     let gate = Arc::new(AtomicBool::new(true));
                     let (ack, proof) = mpsc::sync_channel(1);
                     sent.send(((x, y), gate.clone(), ack)).unwrap();
@@ -1691,7 +1692,7 @@ pub(super) mod motion {
             out.observe(3,7,"same-reader-fixture",true);
             out.target=Some(pads::GyroOutputTarget{epoch:1,session:4,app:3,device:7,
                 id:"same-reader-fixture".into(),expires:now+Duration::from_secs(1),
-                relative:Some(Arc::new(|_,_|panic!("no relative fallback for a stick request")))});
+                relative:Some(Arc::new(|_,_,_|panic!("no relative fallback for a stick request")))});
             let gate=Arc::new(AtomicBool::new(true));
             let (_ack,proof)=mpsc::sync_channel(1);
             out.pending_relative=Some(pads::GyroRelativePending::new(now+Duration::from_secs(1),proof,gate.clone()));
@@ -1721,7 +1722,8 @@ pub(super) mod motion {
             let mut lane = Lane::default();
             lane.aim.configure(3, Some(s.config), Default::default());
             let (tx, rx) = mpsc::channel();
-            let sink = Arc::new(move |x: i32, y: i32| {
+            let sink = Arc::new(move |x: i32, y: i32, layer: Option<pads::GyroLayerWitness>| {
+                assert!(layer.is_none());
                 tx.send((x, y)).unwrap();
                 let (ack, proof) = mpsc::sync_channel(1);
                 let now = Instant::now();
@@ -1787,7 +1789,8 @@ pub(super) mod motion {
             let (tx, rx) = mpsc::channel();
             let make_sink = || {
                 let tx = tx.clone();
-                Arc::new(move |x: i32, y: i32| {
+                Arc::new(move |x: i32, y: i32, layer: Option<pads::GyroLayerWitness>| {
+                    assert!(layer.is_none());
                     tx.send((x, y)).unwrap();
                     let (ack, proof) = mpsc::sync_channel(1);
                     let now = Instant::now();
