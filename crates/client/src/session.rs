@@ -11,6 +11,78 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
+// Both native and desktop Players views submit the same command. Keep one
+// lane in the actual session dispatcher, not a view-local debounce or a
+// completion-order counter. Replacement revokes the old worker before
+// the newer Started receipt is enqueued.
+#[derive(Default)]
+struct RecentPlayersReads {
+    ordinal: u64,
+    lane: Option<login_events::LoginEvents>,
+}
+impl RecentPlayersReads {
+    fn begin(&mut self, owner: SteamId, epoch: u64, live: bool, sink: &Sink)
+        -> Option<(crate::RecentPlayersReadTicket, Sink)>
+    {
+        if !live || owner == 0 || epoch == 0 { return None; }
+        let ordinal = self.ordinal.checked_add(1)?;
+        self.ordinal = ordinal;
+        let ticket = crate::RecentPlayersReadTicket { owner, epoch, ordinal };
+        let lane = self.lane.insert(login_events::LoginEvents::new(sink));
+        (lane.events)(Event::RecentPlayersStarted { ticket });
+        Some((ticket, lane.recent_players_terminal(ticket)))
+    }
+    fn retire(&mut self) {
+        // Keep the ordinal monotonic across transport replacement.
+        self.lane = None;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_recent_players_latest_dispatch_lane_revokes_old_workers_and_delivers_once() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sink: Sink = Arc::new(move |event| { tx.send(event).unwrap(); });
+    let mut lane = RecentPlayersReads::default();
+    assert!(lane.begin(0, 8, true, &sink).is_none());
+    assert!(lane.begin(7, 0, true, &sink).is_none());
+    assert!(lane.begin(7, 8, false, &sink).is_none());
+    assert!(rx.try_recv().is_err());
+    let mut state = crate::State::default();
+    state.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
+    state.apply(&Event::Link(Link::Online));
+    let (r1, first) = lane.begin(7, 8, true, &sink).unwrap();
+    state.apply(&rx.try_recv().unwrap());
+    let (r2, second) = lane.begin(7, 8, true, &sink).unwrap();
+    state.apply(&rx.try_recv().unwrap());
+    assert!(r2.ordinal > r1.ordinal);
+    let players = vec![model::RecentPlayer { steam_id: 41, name: "fixture-player".into(), ..Default::default() }];
+    second(Event::RecentPlayers { ticket: r1, result: Ok(Vec::new()) }); // wrong ticket cannot consume r2
+    second(Event::RecentPlayers { ticket: r2, result: Ok(players.clone()) });
+    state.apply(&rx.try_recv().unwrap());
+    first(Event::RecentPlayers { ticket: r1, result: Err("old".into()) });
+    first(Event::RecentPlayers { ticket: r1, result: Ok(Vec::new()) });
+    second(Event::RecentPlayers { ticket: r2, result: Err("duplicate".into()) });
+    assert!(rx.try_recv().is_err());
+    assert_eq!(state.recent_players, Some(Ok(players.clone())));
+    let (r3, third) = lane.begin(7, 8, true, &sink).unwrap();
+    state.apply(&rx.try_recv().unwrap());
+    assert!(r3.ordinal > r2.ordinal);
+    assert_eq!(state.recent_players, Some(Ok(players)));
+    third(Event::RecentPlayers { ticket: r3, result: Err("newest".into()) });
+    state.apply(&rx.try_recv().unwrap());
+    assert_eq!(state.recent_players, Some(Err("newest".into())));
+    let (r4, fourth) = lane.begin(7, 8, true, &sink).unwrap();
+    state.apply(&rx.try_recv().unwrap());
+    lane.retire();
+    fourth(Event::RecentPlayers { ticket: r4, result: Ok(Vec::new()) });
+    assert!(rx.try_recv().is_err());
+    let (r5, _) = lane.begin(7, 9, true, &sink).unwrap();
+    assert!(r5.ordinal > r4.ordinal);
+    assert!(matches!(rx.try_recv().unwrap(), Event::RecentPlayersStarted { ticket } if ticket == r5));
+}
+
 // enums_clientserver.proto: ClientGetEmoticonList / ClientEmoticonList.
 // These are CM packet IDs, not Unified Service names. The CM response has
 // no list revision; the authenticated connection + one read per login is its fence.
@@ -8740,6 +8812,7 @@ struct Online {
     profile_read: Option<login_events::LoginEvents>,
     startup_movie_read: Option<login_events::LoginEvents>,
     startup_movie_generation: u64,
+    recent_players_reads: RecentPlayersReads,
     discovery_reads:crate::discovery::QueueReadLane,
     store_preference_changes: store_preferences::ChangeFence,
     chat_policy_reads: crate::chat_policy::Lane,
@@ -11549,6 +11622,7 @@ async fn online(
         profile_read: None,
         startup_movie_read: None,
         startup_movie_generation: 0,
+        recent_players_reads: RecentPlayersReads::default(),
         discovery_reads:Default::default(),
         store_preference_changes: Default::default(),
         chat_policy_reads: Default::default(),
@@ -14278,11 +14352,14 @@ async fn online(
                     });
                 }
                 Some(Command::LoadRecentPlayers) => {
-                    let me = st.me;
-                    st.with_web(sink, move |web, sink| async move {
-                        let result = crate::social::recent_players(web.as_deref().ok(), me).await;
-                        sink(Event::RecentPlayers(result));
-                    });
+                    let (me, epoch) = (st.me, st.launch_epoch);
+                    let live = st.live_social() && st.account != "demo";
+                    if let Some((ticket, terminal)) = st.recent_players_reads.begin(me, epoch, live, sink) {
+                        st.with_web(&terminal, move |web, sink| async move {
+                            let result = crate::social::recent_players(web.as_deref().ok(), me).await;
+                            sink(Event::RecentPlayers { ticket, result });
+                        });
+                    }
                 }
                 Some(Command::PostComment { steam_id, text }) => st.with_web(chat_sink, move |web, sink| async move {
                     let result = match web {
@@ -21120,6 +21197,7 @@ impl Online {
                 self.legacy_link_floor = legacy_link_order();
             }
             if link!=Link::Online {
+                self.recent_players_reads.retire();
                 self.workshop_subscribed_reads.retire();
                 self.friend_groups.retire();
                 self.home_thread_family.retire();
@@ -21187,6 +21265,7 @@ impl Online {
         self.workshop_subscribed_reads.retire();
         self.workshop_attempts.retire_all();
         self.workshop_events = std::sync::Arc::new(login_events::LoginEvents::new(sink));
+        self.recent_players_reads.retire();
         self.profile_read = None;
         self.startup_movie_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);
@@ -21285,6 +21364,7 @@ impl Online {
             self.publish_held(sink);
         }
         // Retire any reads issued while disconnected before announcing the new transport.
+        self.recent_players_reads.retire();
         self.profile_read = None;
         self.startup_movie_read = None;
         self.profile_events = login_events::LoginEvents::new(sink);

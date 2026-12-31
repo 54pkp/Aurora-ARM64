@@ -364,6 +364,10 @@ pub struct State {
     pub servers: HashMap<String, Result<crate::a2s::ServerInfo, String>>,
     /// Steam Community "Recently Played With" coplay list.
     pub recent_players: Option<Result<Vec<model::RecentPlayer>, String>>,
+    recent_players_scope: Option<(SteamId, u64)>,
+    recent_players_epoch_floor: u64,
+    // The latest admitted turn and whether its one terminal is still pending.
+    recent_players_turn: Option<(crate::RecentPlayersReadTicket, bool)>,
     /// Players seen in-session via `ISteamFriends::SetPlayedWith`.
     pub session_coplay: Vec<(SteamId, AppId, u64)>,
     /// A game's achievement list, once loaded.
@@ -835,6 +839,7 @@ impl State {
         self.family_action = None;
         self.session_coplay.clear();
         self.recent_players = None;
+        self.retire_recent_players_reads();
         self.groups.clear();
         // These keys identify the subject or cursor, not the viewer.
         // Revoke shared in-flight Home receipts before replacing the cache.
@@ -1039,6 +1044,42 @@ impl State {
             return None;
         }
         Some((proof.0.as_deref(), proof.1.as_deref()))
+    }
+
+    fn retire_recent_players_reads(&mut self) {
+        self.recent_players_scope = None;
+        self.recent_players_turn = None;
+        // Do not clear the displayed same-owner cache or the independently
+        // accumulated coplay. Existing identity/offline retirement owns those.
+    }
+
+    fn recent_players_ticket_current(&self, ticket: crate::RecentPlayersReadTicket) -> bool {
+        self.phase == Phase::LoggedIn && self.online() && self.account != "demo"
+            && ticket.owner != 0 && ticket.epoch != 0 && ticket.ordinal != 0
+            && (self.steam_id, self.launch_epoch) == (ticket.owner, ticket.epoch)
+            && self.recent_players_scope == Some((ticket.owner, ticket.epoch))
+    }
+
+    fn start_recent_players_read(&mut self, ticket: crate::RecentPlayersReadTicket) {
+        if !self.recent_players_ticket_current(ticket)
+            || self.recent_players_turn.is_some_and(|(old, _)| old.ordinal >= ticket.ordinal)
+        {
+            return;
+        }
+        // An explicit refresh does not erase the already displayed rows.
+        self.recent_players_turn = Some((ticket, true));
+    }
+
+    fn finish_recent_players_read(&mut self, ticket: crate::RecentPlayersReadTicket,
+        result: &Result<Vec<model::RecentPlayer>, String>)
+    {
+        if !self.recent_players_ticket_current(ticket) || self.recent_players_turn != Some((ticket, true)) {
+            return;
+        }
+        self.recent_players_turn = Some((ticket, false));
+        // The latest actual failure and explicit empty response still have
+        // their original meanings. Neither updates local session_coplay.
+        self.recent_players = Some(result.clone());
     }
 
     fn retire_startup_movies(&mut self) {
@@ -1433,6 +1474,7 @@ impl State {
         let force_exit_floor = self.force_exit_ordinary_floor;
         let floor = self.connection_attempt_floor;
         let startup_floor = self.startup_movies_epoch_floor;
+        let recent_players_floor = self.recent_players_epoch_floor;
         let friend_groups_floor = self.friend_groups.epoch_floor();
         let avatar_motion_floor = self.avatar_motion_epoch_floor;
         let friend_request_floor = self.friend_request_epoch_floor;
@@ -1441,6 +1483,7 @@ impl State {
         self.apply_projected(&projected);
         self.force_exit_ordinary_floor = self.force_exit_ordinary_floor.max(force_exit_floor);
         self.startup_movies_epoch_floor = self.startup_movies_epoch_floor.max(startup_floor);
+        self.recent_players_epoch_floor = self.recent_players_epoch_floor.max(recent_players_floor);
         self.friend_groups.preserve_floor(friend_groups_floor);
         self.avatar_motion_epoch_floor = self.avatar_motion_epoch_floor.max(avatar_motion_floor);
         self.friend_request_epoch_floor = self.friend_request_epoch_floor.max(friend_request_floor);
@@ -1473,6 +1516,7 @@ impl State {
             self.card_sets.clear();
             self.retire_store_recs();
             self.retire_startup_movies();
+            self.retire_recent_players_reads();
             self.friend_groups.retire();
             self.direct_history=Default::default();
             self.direct_history_rows.clear();
@@ -2655,6 +2699,11 @@ impl State {
                     self.retire_properties_quota();
                     self.properties_quota_epoch = (*owner != 0 && self.account != "demo").then_some((*owner, *epoch));
                     self.launch_epoch = *epoch;
+                    self.retire_recent_players_reads();
+                    if *owner != 0 && self.account != "demo" && *epoch > self.recent_players_epoch_floor {
+                        self.recent_players_epoch_floor = *epoch;
+                        self.recent_players_scope = Some((*owner,*epoch));
+                    }
                     self.group_history_reads.clear();
                     self.friend_groups.retire();
                     self.retire_avatar_motion();
@@ -3237,9 +3286,8 @@ impl State {
             | Event::ControllerLayoutApplied { .. } => {}
             // The browser consumes these against its own request/visit identity.
             Event::GameServerList { .. } | Event::LanServerList { .. } | Event::BrowserServerPart { .. } => {}
-            Event::RecentPlayers(r) => {
-                self.recent_players = Some(r.clone());
-            }
+            Event::RecentPlayersStarted { ticket } => self.start_recent_players_read(*ticket),
+            Event::RecentPlayers { ticket, result } => self.finish_recent_players_read(*ticket, result),
             Event::CoplayRecorded { steam_id, app_id, time } => {
                 self.session_coplay.retain(|(id, _, _)| *id != *steam_id);
                 self.session_coplay.insert(0, (*steam_id, *app_id, *time));
@@ -8537,4 +8585,108 @@ mod m29b_review_cache_tests {
         assert_eq!(state.app_reviews.len(), 2);
         assert_eq!(review_cache_entries(&state), after_switch);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_recent_players_projection_keeps_latest_admitted_rows_and_local_coplay() {
+    use crate::RecentPlayersReadTicket as T;
+    let mut s = State::default();
+    s.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    s.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
+    s.apply(&Event::Link(crate::Link::Online));
+    s.apply(&Event::CoplayRecorded { steam_id: 19, app_id: 10, time: 50 });
+    let r1 = T { owner: 7, epoch: 8, ordinal: 1 };
+    let r2 = T { ordinal: 2, ..r1 };
+    let r3 = T { ordinal: 3, ..r1 };
+    let r4 = T { ordinal: 4, ..r1 };
+    let players = vec![model::RecentPlayer { steam_id: 21, name: "fixture-latest".into(), ..Default::default() }];
+    let seeded = vec![model::RecentPlayer { steam_id: 22, name: "fixture-prior".into(), ..Default::default() }];
+    let started = |ticket| Event::RecentPlayersStarted { ticket };
+    let finished = |ticket, result| Event::RecentPlayers { ticket, result };
+    // Never-admitted/zero/wrong owner or wrong login cannot install a result.
+    s.apply(&finished(r2, Ok(players.clone())));
+    assert!(s.recent_players.is_none());
+    for invalid in [T{owner:8,..r1},T{epoch:9,..r1},T{ordinal:0,..r1}] {
+        s.apply(&started(invalid));
+        s.apply(&finished(invalid, Ok(players.clone())));
+        assert!(s.recent_players.is_none());
+    }
+    s.apply(&started(r1));
+    s.apply(&finished(r1, Ok(seeded.clone())));
+    assert_eq!(s.recent_players, Some(Ok(seeded.clone())));
+    s.apply(&started(r2));
+    s.apply(&started(r3));
+    // Even before the current terminal, an older successful/failed/empty read
+    // is no longer authoritative and cannot flicker the displayed cache.
+    s.apply(&finished(r2, Ok(Vec::new())));
+    assert_eq!(s.recent_players, Some(Ok(seeded)));
+    s.apply(&finished(r3, Ok(players.clone())));
+    for result in [Err("late failure".into()), Ok(Vec::new())] {
+        s.apply(&finished(r2, result));
+        assert_eq!(s.recent_players, Some(Ok(players.clone())));
+    }
+    s.apply(&started(r2)); // replayed begin cannot reset the frontier
+    s.apply(&finished(r3, Err("duplicate".into())));
+    assert_eq!(s.recent_players, Some(Ok(players)));
+    s.apply(&started(r4));
+    s.apply(&finished(r4, Err("current failure".into())));
+    assert_eq!(s.recent_players, Some(Err("current failure".into())));
+    let r5 = T { ordinal: 5, ..r1 };
+    s.apply(&started(r5));
+    s.apply(&finished(r5, Ok(Vec::new())));
+    assert_eq!(s.recent_players, Some(Ok(Vec::new())));
+    assert_eq!(s.session_coplay, vec![(19,10,50)]);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_recent_players_login_boundary_rejects_late_begin_and_finish() {
+    use crate::RecentPlayersReadTicket as T;
+    let mut s = State::default();
+    let login = |owner| Event::LoggedIn { steam_id: owner, account: "fixture".into() };
+    s.apply(&login(7));
+    s.apply(&Event::LaunchEpoch { owner: 7, epoch: 8 });
+    s.apply(&Event::Link(crate::Link::Online));
+    let old = T{owner:7,epoch:8,ordinal:9};
+    let start = |ticket|Event::RecentPlayersStarted{ticket};
+    let end = |ticket|Event::RecentPlayers{ticket,result:Ok(vec![model::RecentPlayer {
+        steam_id:21,name:"fixture".into(),..Default::default()
+    }])};
+    s.apply(&start(old));
+    s.apply(&login(7)); // same owner, before numeric epoch
+    s.apply(&start(old));
+    s.apply(&end(old));
+    assert!(s.recent_players.is_none());
+    s.apply(&Event::LaunchEpoch {owner:7,epoch:9});
+    let current=T{epoch:9,ordinal:1,..old};
+    s.apply(&start(current));
+    s.apply(&end(old));
+    assert!(s.recent_players.is_none());
+    s.apply(&end(current));
+    assert!(matches!(&s.recent_players,Some(Ok(rows)) if rows.len()==1));
+    s.apply(&Event::CoplayRecorded{steam_id:19,app_id:10,time:50});
+    s.apply(&Event::Link(crate::Link::Reconnecting{attempt:1,retry_in:0}));
+    s.apply(&Event::Link(crate::Link::Online)); // no new LaunchEpoch yet
+    let stale=T{ordinal:2,..current};
+    s.apply(&start(stale));
+    s.apply(&Event::RecentPlayers{ticket:stale,result:Err("late".into())});
+    assert!(matches!(&s.recent_players,Some(Ok(rows)) if rows.len()==1));
+    assert_eq!(s.session_coplay,vec![(19,10,50)]);
+    s.apply(&Event::LoggedOut{reason:"fixture".into()});
+    s.apply(&login(7));
+    s.apply(&Event::LaunchEpoch{owner:7,epoch:9}); // retained epoch floor rejects replay
+    s.apply(&Event::Link(crate::Link::Online));
+    s.apply(&start(stale));
+    s.apply(&end(stale));
+    assert!(s.recent_players.is_none());
+    assert!(s.session_coplay.is_empty());
+    s.apply(&login(8));
+    s.apply(&Event::LaunchEpoch{owner:8,epoch:10});
+    let fresh=T{owner:8,epoch:10,ordinal:1};
+    s.apply(&start(fresh));
+    s.apply(&end(current));
+    assert!(s.recent_players.is_none());
+    s.apply(&end(fresh));
+    assert!(matches!(&s.recent_players,Some(Ok(rows)) if rows.len()==1));
 }
