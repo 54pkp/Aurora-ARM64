@@ -35,6 +35,16 @@ struct InputWrite {
     token: u64, app: AppId, old: u8, mode: u8, revision: u64, last_frame: u64,
     rx: std::sync::mpsc::Receiver<std::io::Result<crate::app::SteamInputStage>>,
 }
+type InputRecoveryKey = (model::SteamId, u64, AppId, u64);
+type InputRecoveryResult = std::io::Result<Option<crate::app::SteamInputRecord>>;
+
+struct InputRecovery {
+    key: InputRecoveryKey,
+    // Retain a completed failed attempt until another visit rather than
+    // issuing a new disk read on each paint.
+    rx: Option<std::sync::mpsc::Receiver<InputRecoveryResult>>,
+}
+
 #[derive(Default)]
 pub(super) struct SteamInputProperties {
     pub(super) scope: Option<(model::SteamId,u64)>,
@@ -43,6 +53,8 @@ pub(super) struct SteamInputProperties {
     pending: Option<InputWrite>,
     serial: u64,
     retry_visit: Option<u64>,
+    unverified: std::collections::BTreeSet<AppId>,
+    recovery: Option<InputRecovery>,
     #[cfg(test)] root: Option<std::path::PathBuf>,
 }
 impl SteamInputProperties {
@@ -58,6 +70,8 @@ impl Library {
     pub(super) fn bind_game_input(&mut self, scope: Option<(model::SteamId,u64)>) {
         self.steam_input_properties.loading = None;
         self.steam_input_properties.pending = None;
+        self.steam_input_properties.recovery = None;
+        self.steam_input_properties.unverified.clear();
         let records = self.steam_input_properties.records.take().unwrap_or_default();
         for (id,(library,client)) in std::mem::take(&mut self.steam_input_legacy.before) {
             if let Some(r) = records.get(&id) {
@@ -122,22 +136,77 @@ impl Library {
     }
 
     pub(crate) fn observe_game_input(&mut self, state: &client::State, owner: model::SteamId, app: AppId, visit: u64) -> bool {
-        let scope = Some((owner,state.launch_epoch));
-        if self.account == Some(owner) && client::family::viewer(state) == Some(owner)
-            && state.launch_epoch != 0 && self.steam_input_properties.scope == scope
-            && self.steam_input_properties.loading.is_none() && self.steam_input_properties.records.is_none()
+        let data = &mut self.steam_input_properties;
+        let key = (owner, state.launch_epoch, app, visit);
+        if data.recovery.as_ref().is_some_and(|read| read.key != key) {
+            // A response to another controller sheet is not its successor's
+            // evidence, even when both views ultimately belong to one owner.
+            data.recovery = None;
+        }
+        if !self.game_input_scope_current(state, owner, app) {
+            self.steam_input_properties.recovery = None;
+            return false;
+        }
+        if self.steam_input_properties.loading.is_none() && self.steam_input_properties.records.is_none()
             && self.steam_input_properties.retry_visit != Some(visit)
         {
-            self.bind_game_input(scope);
+            self.bind_game_input(Some((owner, state.launch_epoch)));
             self.steam_input_properties.retry_visit = Some(visit);
         }
-        self.game_input_ready(state,owner,app)
+        if self.steam_input_properties.unverified.contains(&app) {
+            self.recover_game_input(key);
+        }
+        self.game_input_ready(state, owner, app)
+    }
+
+    fn recover_game_input(&mut self, key: InputRecoveryKey) {
+        let (owner, _, app, _) = key;
+        let data = &mut self.steam_input_properties;
+        if data.recovery.is_none() {
+            let Some(root) = data.root() else { return };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = self.egui.clone();
+            let started = std::thread::Builder::new().name("per-game-input-readback".into()).spawn(move || {
+                let result = crate::app::load_steam_input_records(&root, owner)
+                    .map(|mut records| records.remove(&app));
+                let _ = tx.send(result);
+                if let Some(ctx) = repaint { ctx.request_repaint(); }
+            }).is_ok();
+            data.recovery = Some(InputRecovery { key, rx: started.then_some(rx) });
+            return;
+        }
+
+        let Some(read) = &mut data.recovery else { return };
+        let Some(rx) = &read.rx else { return };
+        let result = match rx.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            other => other,
+        };
+        read.rx = None;
+        let Ok(Ok(record)) = result else { return };
+        let Some(map) = &mut data.records else { return };
+        if let Some(record) = record {
+            map.insert(app, record);
+        } else if map.contains_key(&app) {
+            // A known record unexpectedly vanished; absence is not a receipt
+            // for Inherit, and must not reset the last verified projection.
+            return;
+        }
+        data.unverified.remove(&app);
+        self.steam_input_properties.recovery = None;
+        if let Some(record) = record { self.project_game_input(app, record.mode); }
+        if let Some(ctx) = &self.egui { ctx.request_repaint(); }
+    }
+
+    fn game_input_scope_current(&self, state: &client::State, owner: model::SteamId, app: AppId) -> bool {
+        app != 0 && client::family::viewer(state) == Some(owner) && self.account == Some(owner)
+            && state.launch_epoch != 0
+            && self.steam_input_properties.scope == Some((owner, state.launch_epoch))
     }
 
     pub(crate) fn game_input_ready(&self, state: &client::State, owner: model::SteamId, app: AppId) -> bool {
-        app != 0 && client::family::viewer(state) == Some(owner) && self.account == Some(owner)
-            && state.launch_epoch != 0
-            && self.steam_input_properties.scope == Some((owner,state.launch_epoch))
+        self.game_input_scope_current(state, owner, app)
+            && !self.steam_input_properties.unverified.contains(&app)
             && self.steam_input_properties.records.as_ref().is_some_and(|map|
                 map.get(&app).is_none_or(|r| r.mode == client::app_controller(app)))
     }
@@ -174,6 +243,11 @@ impl Library {
     /// settings collection, registry or Library is serialized on the paint path.
     pub(crate) fn finish_game_input(&mut self, state: &client::State, owner: model::SteamId, app: AppId,
         token: u64, frame: u64) -> Option<bool> {
+        self.finish_game_input_with(state, owner, app, token, frame, crate::app::SteamInputStage::finish)
+    }
+
+    fn finish_game_input_with(&mut self, state: &client::State, owner: model::SteamId, app: AppId,
+        token: u64, frame: u64, finish: impl FnOnce(crate::app::SteamInputStage) -> std::io::Result<crate::app::SteamInputRecord>) -> Option<bool> {
         let Some(ticket) = self.steam_input_properties.pending.as_ref() else { return Some(false); };
         if ticket.token != token { return Some(false); }
         if ticket.app != app || !self.game_input_ready(state,owner,app) {
@@ -192,8 +266,17 @@ impl Library {
             Ok(result) => result.ok(),
         };
         self.steam_input_properties.pending = None;
-        let Some(record) = stage.and_then(|stage| stage.finish().ok()) else { return Some(false); };
-        if record.mode != mode || client::preferences_revision() != revision { return Some(false); }
+        let Some(stage) = stage else { return Some(false); };
+        let Ok(record) = finish(stage) else {
+            // The file could already have been replaced. Keep the last
+            // verified value in both mirrors, but do not stage from it again.
+            self.steam_input_properties.unverified.insert(app);
+            return Some(false);
+        };
+        if record.mode != mode || client::preferences_revision() != revision {
+            self.steam_input_properties.unverified.insert(app);
+            return Some(false);
+        }
         self.project_game_input(app,mode);
         self.steam_input_properties.records.as_mut()?.insert(app,record);
         Some(true)
@@ -298,6 +381,135 @@ fn m34f_steam_input_library_cold_projection_and_account_retirement() {
     assert_eq!(client::app_controller(app),old);
     assert!(!lib.games.contains_key(&app),"retiring a readback must not leak a synthetic AppID into another account");
     assert!(crate::app::load_steam_input_records(root.path(),owner+1).unwrap().is_empty());
+}
+
+#[test]
+fn w53_steam_input_failed_receipt_reopens_from_fresh_scoped_readback() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap(); }
+    let owner = 395_u64;
+    let app = 4_194_963_221_u32;
+    let other = app + 1;
+    let original = client::app_controller(app);
+    struct Restore(AppId, u8);
+    impl Drop for Restore {
+        fn drop(&mut self) { client::set_app_controller(self.0, self.1); }
+    }
+    let _restore = Restore(app, original);
+    let enabled = crate::app::SteamInputStage::prepare(root.path(), owner, app, None, 1)
+        .unwrap().finish().unwrap();
+    let unrelated = crate::app::SteamInputStage::prepare(root.path(), owner, other, None, 2)
+        .unwrap().finish().unwrap();
+    let mut state = client::State::default();
+    state.steam_id = owner;
+    state.account = "synthetic".into();
+    state.phase = client::state::Phase::LoggedIn;
+    state.launch_epoch = 7;
+    let mut lib = Library::default();
+    lib.account = Some(owner);
+    lib.steam_input_properties.scope = Some((owner, 7));
+    lib.steam_input_properties.root = Some(root.path().to_path_buf());
+    lib.steam_input_properties.records = Some(InputRecords::from([(app, enabled)]));
+    lib.project_game_input(app, enabled.mode);
+
+    let await_stage = |lib: &mut Library| {
+        let pending = lib.steam_input_properties.pending.as_mut().unwrap();
+        let stage = pending.rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(tx.send(Ok(stage)).is_ok());
+        pending.rx = rx;
+    };
+    let await_read = |lib: &mut Library| {
+        let read = lib.steam_input_properties.recovery.as_mut().unwrap();
+        let result = read.rx.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(tx.send(result).is_ok());
+        read.rx = Some(rx);
+    };
+    let disk = || crate::app::load_steam_input_records(root.path(), owner).unwrap();
+
+    let revision = client::preferences_revision();
+    let token = lib.stage_game_input(&state, owner, app, 1, 0, revision, 10).unwrap();
+    await_stage(&mut lib);
+    assert_eq!(lib.finish_game_input_with(&state, owner, app, token, 11,
+        |_stage| Err(std::io::Error::other("synthetic precommit failure"))), Some(false));
+    assert_eq!(disk()[&app], enabled);
+    assert_eq!(client::app_controller(app), 1);
+    assert_eq!(lib.games[&app].controller, 1);
+    assert!(!lib.observe_game_input(&state, owner, app, 12));
+    await_read(&mut lib);
+    assert!(lib.observe_game_input(&state, owner, app, 12));
+    assert_eq!(disk()[&app], enabled);
+
+    let revision = client::preferences_revision();
+    let token = lib.stage_game_input(&state, owner, app, 1, 0, revision, 13).unwrap();
+    await_stage(&mut lib);
+    assert_eq!(lib.finish_game_input_with(&state, owner, app, token, 14, |stage| {
+        stage.finish()?;
+        // Exercise the same post-persist error contract as the app.rs fixture.
+        Err(std::io::Error::other("synthetic post-persist readback failure"))
+    }), Some(false));
+    let persisted = disk();
+    assert_eq!(persisted[&app].mode, 0, "explicit Inherit is a real disk record");
+    assert_eq!(persisted[&other], unrelated);
+    assert_eq!(client::app_controller(app), 1, "keep last verified value until readback");
+    assert_eq!(lib.games[&app].controller, 1);
+    assert_eq!(lib.steam_input_properties.records.as_ref().unwrap()[&app], enabled);
+    assert!(!lib.game_input_ready(&state, owner, app));
+    assert!(lib.game_input_ready(&state, owner, other), "do not quarantine a different AppID");
+    assert!(lib.stage_game_input(&state, owner, app, 1, 2, revision, 15).is_none());
+
+    assert!(!lib.observe_game_input(&state, owner, app, 15));
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Err(std::io::Error::other("synthetic unreadable recovery"))).unwrap();
+    lib.steam_input_properties.recovery.as_mut().unwrap().rx = Some(rx);
+    assert!(!lib.observe_game_input(&state, owner, app, 15));
+    assert!(!lib.observe_game_input(&state, owner, app, 15));
+    assert!(lib.steam_input_properties.recovery.as_ref().unwrap().rx.is_none(),
+        "read failure remains closed without repaint-driven retry");
+    assert_eq!(client::app_controller(app), 1);
+
+    assert!(!lib.observe_game_input(&state, owner, app, 16));
+    await_read(&mut lib);
+    assert!(lib.observe_game_input(&state, owner, other, 16));
+    assert!(lib.steam_input_properties.recovery.is_none(), "switching games retires the old reply");
+    assert_eq!(client::app_controller(app), 1);
+
+    assert!(!lib.observe_game_input(&state, owner, app, 17));
+    await_read(&mut lib);
+    state.launch_epoch = 8;
+    assert!(!lib.observe_game_input(&state, owner, app, 17));
+    assert!(lib.steam_input_properties.recovery.is_none(), "a later login epoch cannot take old readback");
+    assert_eq!(client::app_controller(app), 1);
+    state.launch_epoch = 7;
+
+    assert!(!lib.observe_game_input(&state, owner, app, 18));
+    await_read(&mut lib);
+    state.steam_id = owner + 1;
+    assert!(!lib.observe_game_input(&state, owner + 1, app, 18));
+    assert!(lib.steam_input_properties.recovery.is_none(), "a different owner cannot take old readback");
+    assert_eq!(client::app_controller(app), 1);
+    state.steam_id = owner;
+
+    assert!(!lib.observe_game_input(&state, owner, app, 19));
+    await_read(&mut lib);
+    assert!(lib.observe_game_input(&state, owner, app, 19));
+    assert_eq!(client::app_controller(app), 0);
+    assert_eq!(lib.games[&app].controller, 0);
+    assert_eq!(lib.steam_input_properties.records.as_ref().unwrap().get(&other), None,
+        "recovery must not project an unrelated disk record");
+    assert_eq!(disk(), persisted, "reopen only read; it performed no writes");
+    assert_eq!(lib.finish_game_input(&state, owner, app, token, 20), Some(false));
+
+    let next = lib.stage_game_input(&state, owner, app, 0, 2, client::preferences_revision(), 20).unwrap();
+    assert_ne!(next, token, "another choice needs fresh confirmation");
+    await_stage(&mut lib);
+    assert_eq!(lib.finish_game_input(&state, owner, app, next, 21), Some(true));
+    assert_eq!(disk()[&app].mode, 2);
+    assert_eq!(disk()[&other], unrelated);
+    assert_eq!(client::app_controller(app), 2);
+    assert_eq!(lib.games[&app].controller, 2);
 }
 
 const TABS: [(PropTab, &str); 10] = [
