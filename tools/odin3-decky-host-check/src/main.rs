@@ -831,7 +831,7 @@ mod renderer {
     // Preserve both real channels. Observe the join result that runtime::run_with_hooks
     // otherwise discards to check the bridge really completed its lifecycle.
     pub(super) use super::real_renderer::{
-        Event, http_stream_chunk_command, http_stream_close_command, live_state_update_command,
+        Event, PaintFrame, http_stream_chunk_command, http_stream_close_command, live_state_update_command,
     };
     use super::{Value, real_renderer};
     use tokio::sync::mpsc::{Receiver, Sender};
