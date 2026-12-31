@@ -600,6 +600,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
             id,
             turn,
             current_check(id),
+            review_source_current,
             |turn| game_action(&visit, id, GameAction::Review(turn), None),
         ));
     }
@@ -940,15 +941,32 @@ fn review_conflict_row_for_state(
     id: AppId,
     turn: Option<u64>,
     progress: Option<CheckProgress>,
+    source_current: impl FnOnce(&State, AppId, &std::path::Path, &model::CloudReport) -> bool,
     make_action: impl FnOnce(u64) -> Act,
 ) -> Row {
-    if online && let Some(reason) = game_action_block(state, id, busy, library_open) {
-        return info(&t!("Review conflicts: App {id}", id = id), reason);
+    let label = t!("Review conflicts: App {id}", id = id);
+    if !online { return info(&label, t!("Reconnect to review")); }
+    if let Some(reason) = game_action_block(state, id, busy, library_open) {
+        return info(&label, reason);
     }
-    let has_current_install = local.is_none_or(|local|
-        crate::offline_ui::cloud_review_install(state, local, id).is_some_and(|dir|
-            state.cloud.get(&id).is_some_and(|report| review_source_current(state, id, &dir, report))));
-    review_conflict_row(online, busy, id, turn, has_current_install, progress, make_action)
+    if turn.is_none() || matches!(progress, Some(CheckProgress::NewCopy { .. })) {
+        return review_conflict_row(online, busy, id, turn, false, progress, make_action);
+    }
+    // The receipt already verified the manual report. Recheck the live turn/token
+    // without walking every conflict again on each frame. Activation revalidates in full.
+    let Some(report) = state.cloud.get(&id).filter(|report|
+        state.cloud_readout_stamp(id).is_some_and(|stamp| Some(stamp.turn) == turn)
+            && report.review.as_ref().is_some_and(|tag|
+                matches!(state.cloud_review_origins.get(&id), Some((issued, None)) if Arc::ptr_eq(tag, issued))))
+    else { return info(&label, t!("Cloud action unavailable")); };
+    // A paired report remains in history after its installation changes.
+    // Its inventory path explains availability; it is never a new action permit.
+    let dir = match browse_install_entry(state, local, id) {
+        Ok(dir) => dir,
+        Err(block) => return info(&label, block.reason()),
+    };
+    let current = source_current(state, id, &dir, report);
+    review_conflict_row(online, busy, id, turn, current, progress, make_action)
 }
 
 #[derive(Clone)]
@@ -1751,7 +1769,7 @@ mod tests {
                                     }))
                             });
                             checks.push(review_conflict_row_for_state(state, Some(local), true, false, open(id),
-                                id, Some(turn), None, |_| act(|_,_,_| panic!("unexpected Review dispatch"))));
+                                id, Some(turn), None, review_source_current, |_| act(|_,_,_| panic!("unexpected Review dispatch"))));
                             checks
                         });
                         let pairs: Vec<_> = rows.iter().map(|r| match r {
@@ -1810,8 +1828,27 @@ mod tests {
                 let hold_turn = history.last_transfer.unwrap().2;
                 let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
                 let body_area = narrow.shrink(18.0);
-                for (index, reason) in [t!("Syncing…"), t!("Not confirmed")].into_iter().enumerate() {
-                    let active = if index == 0 { [id].into_iter().collect() } else { Default::default() };
+                for (index, (reason, copy_reason)) in [
+                    (t!("Syncing…"), t!("Not installed")), (t!("Not confirmed"), t!("Multiple installations")),
+                    (t!("Syncing…"), t!("Not yet verified")),
+                ].into_iter().enumerate() {
+                    let mut inventory = local::LocalState::default();
+                    if index == 1 {
+                        let a = app.local.games[0].clone();
+                        let mut b = a.clone();
+                        b.install_dir = private.path().join("second/steamapps/common/fixture");
+                        inventory.games = vec![a, b];
+                    } else if index == 2 {
+                        let mut partial = app.local.games[0].clone();
+                        partial.state = model::InstallState::Downloading;
+                        inventory.games.push(partial);
+                        bp.settings.root_rendered = true;
+                        bp.back(4.11);
+                        bp.open_settings_at(CLOUD_READOUT, 4.12);
+                    }
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    { inventory.installations = inventory.games.clone(); }
+                    let active = if index != 1 { [id].into_iter().collect() } else { Default::default() };
                     let attempts = if index == 1 {
                         BTreeMap::from([(id, (CheckProgress::Retry { request: 1, label: reason }, hold_turn))])
                     } else { BTreeMap::new() };
@@ -1823,6 +1860,9 @@ mod tests {
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow), focused: true,
                         time: Some(4.0 + index as f64 * 0.1), ..Default::default() }, |ui| {
                         let mut effects = Vec::new();
+                        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+                        let mode = if factor == 1.0 { View::Auto { restore: 1.25 } } else { View::Manual(factor) };
+                        let s = bp.compute_scale(ui.ctx(), narrow, mode.effective_multiplier());
                         let mut f = Frame { app: &mut app, actions: &mut effects, t: ui::Theme::default(),
                             s, view: narrow, pad: 12.0, now: 4.0 + index as f64 * 0.1,
                             x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
@@ -1837,8 +1877,13 @@ mod tests {
                             skin_overlay: false, dir: None };
                         let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
                             clip: body_area.intersect(ui.clip_rect()), reveal: Cell::new(None) };
-                        let painted = pass.render(&mut bp, ui, &mut f,
-                            history_rows(&history, None, &active, &attempts, 200, |_, _| None).into(), &body);
+                        let mut visible: Vec<_> =
+                            history_rows(&history, None, &active, &attempts, 200, |_, _| None).into();
+                        let review = review_conflict_row_for_state(&f.app.state, Some(&inventory), true,
+                            false, true, id, Some(turn), None, review_source_current,
+                            |_| panic!("an unavailable Review must not create an action"));
+                        visible.insert(0, review);
+                        let painted = pass.render(&mut bp, ui, &mut f, visible, &body);
                         observed = Some((painted.rendered_rows.is_empty(), painted.picked.is_none(), effects.is_empty()));
                     });
                     textures.finish(&mut out);
@@ -1850,6 +1895,8 @@ mod tests {
                             _ => false,
                         }
                     }
+                    assert!(out.shapes.iter().any(|s| contains(&s.shape, copy_reason)),
+                        "the noninteractive Review reason is visible in the native narrow render");
                     assert!(out.shapes.iter().any(|s| contains(&s.shape, reason)),
                         "current hold reason is actually painted");
                     assert!(!out.shapes.iter().any(|s| contains(&s.shape, t!("No verified transfer in this session"))),
@@ -2245,6 +2292,105 @@ mod tests {
         }
         assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
         assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
+    }
+
+    #[test]
+    fn w53_m35w_review_local_availability_keeps_history_not_a_permit() {
+        let id = 41;
+        let other = 73;
+        let mut state = online_state(7, 8);
+        state.apps = Some([id, other].into_iter().map(|app_id| (app_id, model::OwnedApp {
+            app_id, name: "Fixture".into(), cloud: Some(Default::default()), ..Default::default()
+        })).collect());
+        let mut history = Receipts::default();
+        let mut report = model::CloudReport { app_id: id, finished: 100, review: Some(Arc::new(())),
+            conflicts: vec![model::CloudConflict { name: "synthetic.sav".into(), ..Default::default() }],
+            ..Default::default() };
+        let publish = |h: &mut Receipts, s: &mut State, r: &model::CloudReport, read| {
+            apply(h, s, Event::CloudSyncing { app_id: id });
+            apply(h, s, Event::CloudReviewOrigin { owner: 7, epoch: 8, app_id: id,
+                report: r.review.clone().unwrap(), origin: None });
+            apply(h, s, Event::CloudQuotaReadStarted { owner: 7, epoch: 8, app_id: id, read });
+            apply(h, s, Event::CloudReport { report: r.clone(), held_launch: None });
+            h.conflicts[&id].expect("manual paired turn")
+        };
+        let turn = publish(&mut history, &mut state, &report, 1);
+        let private = tempfile::tempdir().unwrap();
+        let dir = private.path().join("steamapps/common/synthetic");
+        let copy = model::InstalledGame { app_id: id, name: "Fixture".into(), install_dir: dir.clone(),
+            library: private.path().into(), size_on_disk: 0, last_updated: None, last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed };
+        let inventory = |games: Vec<model::InstalledGame>| {
+            let mut local = local::LocalState::default();
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            { local.installations = games.clone(); }
+            local.games = games;
+            local
+        };
+        let mut unrelated = copy.clone();
+        unrelated.app_id = other;
+        let mut second = copy.clone();
+        second.install_dir = private.path().join("other/steamapps/common/duplicate");
+        let mut partial = copy.clone();
+        partial.state = model::InstallState::Downloading;
+        let absent = inventory(vec![unrelated.clone()]);
+        let pending = inventory(vec![partial]);
+        let multiple = inventory(vec![copy.clone(), second]);
+        let single = inventory(vec![unrelated, copy.clone()]);
+        let assert_held = |s: &State, local: Option<&local::LocalState>, shown: u64, online: bool,
+                           busy: bool, reason: &str| {
+            let row = review_conflict_row_for_state(s, local, online, busy, true, id, Some(shown), None,
+                review_source_current, |_| panic!("unavailable Review must not register an action"));
+            assert!(matches!(row, Row::Info { label, value }
+                if label == t!("Review conflicts: App {id}", id = id) && value == reason));
+        };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                assert_held(&state, Some(&absent), turn, true, false, t!("Not installed"));
+                assert_held(&state, None, turn, true, false, t!("Not yet verified"));
+                assert_held(&state, Some(&pending), turn, true, false, t!("Not yet verified"));
+                assert_held(&state, Some(&multiple), turn, true, false, t!("Multiple installations"));
+                assert_held(&state, Some(&absent), turn, true, true, t!("Syncing…"));
+                assert_held(&state, Some(&multiple), turn, false, false, t!("Reconnect to review"));
+            });
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            let mut incomplete = inventory(vec![]);
+            incomplete.incomplete_scans.push(private.path().into());
+            assert_held(&state, Some(&incomplete), turn, true, false, t!("Not yet verified"));
+            assert_held(&state, Some(&single), turn, true, false, t!("Cloud action unavailable"));
+        }
+        assert_eq!(history.last.map(|(app, _, outcome, _)| (app, outcome)),
+            Some((id, CloudRunResult::Conflicts)));
+        assert_eq!(history.conflicts[&id], Some(turn));
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        {
+            // Filesystem identity only inside this private fixture. No store, transfer, or action.
+            std::fs::create_dir_all(&dir).unwrap();
+            let first = client::CloudReportSource::capture(7, 8, id, &dir).unwrap();
+            apply(&mut history, &mut state, Event::CloudSourceRead { source: first, read: 1,
+                request: Some(1), report: report.clone() });
+            let button = |s: &State, shown| {
+                assert!(matches!(review_conflict_row_for_state(s, Some(&single), true, false, true, id,
+                    Some(shown), None, review_source_current, |t| {
+                        assert_eq!(t, shown);
+                        act(|_,_,_| panic!("painting must not dispatch"))
+                    }), Row::Button { key, .. } if key == format!("cloud-review-{id}-{shown}")));
+            };
+            button(&state, turn);
+            std::fs::rename(&dir, private.path().join("retained-original")).unwrap();
+            assert_held(&state, Some(&single), turn, true, false, t!("Cloud action unavailable"));
+            std::fs::create_dir_all(&dir).unwrap();
+            report.review = Some(Arc::new(()));
+            let next = publish(&mut history, &mut state, &report, 2);
+            assert_ne!(next, turn);
+            apply(&mut history, &mut state, Event::CloudSourceRead {
+                source: client::CloudReportSource::capture(7, 8, id, &dir).unwrap(),
+                read: 2, request: Some(2), report: report.clone() });
+            assert_held(&state, Some(&single), turn, true, false, t!("Cloud action unavailable"));
+            button(&state, next);
+        }
     }
 
     #[test]
@@ -3113,13 +3259,17 @@ mod tests {
             },
         });
         let turn = state.cloud_readout_stamp(id).unwrap().turn;
+        // This blocking-state fixture supplies only the isolated source read boundary.
+        // The actual ownership, paired turn/origin and inventory gates still run.
+        let current_fixture = |_: &State, app: AppId, dir: &std::path::Path, _: &model::CloudReport|
+            app == id && dir == copy_a.install_dir.as_path();
         assert!(matches!(
             pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| act(|_, _, _| {})),
             Row::Button { key: btn_key, .. } if is_presented_check_key(&btn_key)
         ));
         assert!(matches!(
-            review_conflict_row_for_state(&state, None, true, false, true, id, Some(turn), None, |_| act(|_, _, _| {})),
+            review_conflict_row_for_state(&state, Some(&local), true, false, true, id, Some(turn), None, current_fixture, |_| act(|_, _, _| {})),
             Row::Button { key: btn_key, .. } if btn_key == format!("cloud-review-{id}-{turn}")
         ));
 
@@ -3131,7 +3281,7 @@ mod tests {
             Row::Button { .. }
         ));
         assert!(matches!(
-            review_conflict_row_for_state(&state, None, true, false, true, id, Some(turn), None, |_| act(|_, _, _| {})),
+            review_conflict_row_for_state(&state, Some(&local), true, false, true, id, Some(turn), None, current_fixture, |_| act(|_, _, _| {})),
             Row::Button { .. }
         ));
         state.launching = None;
@@ -3168,7 +3318,7 @@ mod tests {
                     );
                     assert!(matches!(check, Row::Info { value, .. } if value == expected));
                     let review = review_conflict_row_for_state(
-                        &blocked, None, true, false, true, id, Some(turn), None,
+                        &blocked, None, true, false, true, id, Some(turn), None, review_source_current,
                         |_| panic!("blocking state must not construct a review button"),
                     );
                     assert!(matches!(review, Row::Info { value, .. } if value == expected));
