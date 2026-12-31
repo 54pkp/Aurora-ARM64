@@ -3695,7 +3695,9 @@ pub(crate) fn equal_metadata_conflict_note(c: &model::CloudConflict,
 ) -> Option<&'static str> {
     (c.local_time != 0 && c.local_time == c.cloud_time && c.local_size == c.cloud_size
         && remote.is_some_and(|file| file.time == c.cloud_time
-            && file.size_for_display() == Some(c.cloud_size)))
+            // Legacy positive sizes remain displayable, but only a reported
+            // raw size is proof of equality for this conflict's metadata.
+            && file.reported_size() == Some(c.cloud_size)))
         .then(|| t!("Same timestamp and size, different contents."))
 }
 
@@ -7104,6 +7106,11 @@ mod tests {
             time: remote.time + 1, ..remote.clone()
         })).is_none());
 
+        let unreported = CloudFile { size_reported: false, ..remote.clone() };
+        let later = CloudFile { time: remote.time + 1, ..remote.clone() };
+        let wrong_size = CloudFile { size: remote.size + 1, ..remote.clone() };
+        assert!(equal_metadata_conflict_note(c, Some(&wrong_size)).is_none());
+
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
                 let note = equal_metadata_conflict_note(c, Some(remote)).unwrap();
@@ -7112,9 +7119,12 @@ mod tests {
                 let mut textures = crate::test_textures::FrameTextures::default();
                 let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(460.0, 400.0));
                 for scale in [1.0_f32, 1.42] {
-                    for present in [true, false] {
+                    // A later exact proof may restore the caption; repeated
+                    // legacy/stale snapshots never keep the previous note.
+                    for (shown, present) in [(Some(remote), true), (None, false), (Some(&unreported), false),
+                        (Some(&later), false), (Some(&wrong_size), false), (Some(remote), true)] {
                         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-                            paint_conflict_file(ui, c, present.then_some(remote), false, scale,
+                            paint_conflict_file(ui, c, shown, false, scale,
                                 Color32::WHITE, Color32::GRAY, Color32::BLUE);
                         });
                         textures.finish(&mut out);
@@ -7126,10 +7136,64 @@ mod tests {
                             _ => false,
                         });
                         assert_eq!(seen, present, "equal metadata note must be readable only with both copies");
+                        for label in [t!("Cloud saves"), t!("Local saves")] {
+                            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                                egui::Shape::Text(text) if text.galley.job.text.as_str() == label)),
+                                "lack of equality proof must not hide either conflict version");
+                        }
                     }
                 }
             });
         }
+    }
+
+    #[test]
+    fn w53_conflict_metadata_equality_requires_reported_size_without_changing_source_admission() {
+        use ConflictAction::*;
+        let mut known = sample_report(true);
+        known.conflicts[0].local_size = known.conflicts[0].cloud_size;
+        known.conflicts[0].local_time = known.conflicts[0].cloud_time;
+        assert!(report_ready(&known));
+        assert!(equal_metadata_conflict_note(&known.conflicts[0], known.files.first()).is_some());
+
+        let mut legacy = known.clone();
+        legacy.files[0].size_reported = false;
+        assert_eq!(legacy.files[0].size_for_display(), Some(known.conflicts[0].cloud_size));
+        assert_eq!(legacy.files[0].reported_size(), None);
+        assert!(equal_metadata_conflict_note(&legacy.conflicts[0], legacy.files.first()).is_none());
+        // Source decisions are still independently governed by the exact
+        // review; lack of the equality note neither chooses nor disables one.
+        for held_launch in [false, true] {
+            for action in [Cancel, KeepLocalUpload, UseCloudWithBackup, PlayWithoutSyncing, CheckAgain] {
+                assert_eq!(action_allowed(action, &legacy, held_launch),
+                    action_allowed(action, &known, held_launch));
+            }
+        }
+        let known_summary = ConflictSummary::from_report(&known, DriveLocation::Internal);
+        let legacy_summary = ConflictSummary::from_report(&legacy, DriveLocation::Internal);
+        assert_eq!(legacy_summary.local_file_count, known_summary.local_file_count);
+        assert_eq!(legacy_summary.cloud_file_count, known_summary.cloud_file_count);
+        assert_eq!(legacy_summary.can_use_cloud, known_summary.can_use_cloud);
+        assert!(!legacy_summary.cloud_size_exact && known_summary.cloud_size_exact);
+        assert!(!same_live_report(&known, &legacy), "size presence is a different report even with the same token");
+        assert!(!same_live_report(&legacy, &known), "a later positive proof cannot revive an old review");
+        assert!(same_live_report(&known, &known));
+        assert!(same_live_report(&legacy, &legacy));
+
+        // Explicit zero is still numeric metadata. A default zero from an
+        // unreported object is not proof, even alongside the same timestamp.
+        let mut zero = known.conflicts[0].clone();
+        zero.local_size = 0;
+        zero.cloud_size = 0;
+        let mut zero_remote = CloudFile { size: 0, ..known.files[0].clone() };
+        assert!(equal_metadata_conflict_note(&zero, Some(&zero_remote)).is_some());
+        zero_remote.size_reported = false;
+        assert!(equal_metadata_conflict_note(&zero, Some(&zero_remote)).is_none());
+        zero_remote.size_reported = true;
+        zero.local_time = 0;
+        zero.cloud_time = 0;
+        zero_remote.time = 0;
+        assert!(equal_metadata_conflict_note(&zero, Some(&zero_remote)).is_none(), "unreported timestamps cannot match");
     }
 
     #[test]
