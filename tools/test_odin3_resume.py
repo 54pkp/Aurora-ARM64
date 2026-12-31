@@ -190,6 +190,7 @@ pub mod store {
 }
 
 pub mod pads {
+__RESUME_WAKE_PAD_TYPES__
     pub fn active_game_app_id() -> u32 {
         0
     }
@@ -197,6 +198,25 @@ pub mod pads {
 
 __RESUME_PERF_PROFILE__
 """
+
+def _resume_wake_pad_types(source: Path) -> str:
+    """Copy only the published identity value types, never a reader or registry."""
+    row = _snapshot_struct(
+        source, "#[derive(Clone, Debug, PartialEq, Eq)]\npub struct ConnectedPadIdentity {",
+    )
+    transport = _policy_span(
+        source, "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum WakePadTransport {",
+        "#[cfg(any(not(windows), test))]\nimpl WakePadTransport {",
+    ).rstrip()
+    variants = transport.partition("pub enum WakePadTransport {")[2]
+    if not variants.endswith("}") or not all(
+        name.strip().isidentifier() for name in variants[:-1].strip().rstrip(",").split(",")
+    ):
+        raise ValueError("resume probe wake pad transport is not a fieldless enum")
+    if _snapshot_fields(row, "device_id", "transport") != row:
+        raise ValueError("resume probe wake pad identity fields changed")
+    return transport + "\n\n" + row
+
 
 def _resume_client_stub() -> str:
     # Follow the same exact production-span mechanism as the other isolated
@@ -257,7 +277,10 @@ def _resume_client_stub() -> str:
     # Preserve the old fixture spelling as an exact alias of production's
     # real GameProfileEntry, not a divergent test-only structure.
     module = header + policy + "\n    pub type PerGameEntry = GameProfileEntry;\n}\n"
-    return STUB_CLIENT_LIB.replace("__RESUME_PERF_PROFILE__", module, 1)
+    pad_types = _resume_wake_pad_types(source.with_name("pads.rs"))
+    return STUB_CLIENT_LIB.replace("__RESUME_WAKE_PAD_TYPES__", pad_types, 1).replace(
+        "__RESUME_PERF_PROFILE__", module, 1,
+    )
 
 
 PROBE = r"""
@@ -833,6 +856,15 @@ class ResumeSnapshotBoundaryTests(unittest.TestCase):
             path = Path(temp) / "snapshot.rs"
             path.write_text(source, encoding="utf-8")
             return _snapshot_fields(_snapshot_struct(path, self.MARKER), *fields)
+
+    def test_resume_wake_pad_fixture_copies_only_passive_identity_types(self):
+        source = ROOT / "crates" / "client" / "src" / "pads.rs"
+        types = _resume_wake_pad_types(source)
+        self.assertIn(types, _resume_client_stub())
+        self.assertIn("pub enum WakePadTransport", types)
+        self.assertIn("pub struct ConnectedPadIdentity", types)
+        self.assertNotIn("fn ", types)
+        self.assertNotIn("static ", types)
 
     def test_snapshot_stops_before_adjacent_test_or_impl(self):
         body = (
