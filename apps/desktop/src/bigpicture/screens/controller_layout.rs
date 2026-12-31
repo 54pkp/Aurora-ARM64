@@ -4434,6 +4434,11 @@ pub(in crate::bigpicture) struct Picker {
     // Outer None means no observation yet; Some(None) is an unproven roster.
     input_roster: Option<Option<EditorDeviceRoster>>,
     device_transition_frame: Option<u64>,
+    // Focus-only presentation witness, never the selected editing endpoint.
+    device_selector_focus: Option<FocusedDeviceSelector<NativeEndpoint>>,
+    // Roster polling precedes a separate real paint poll: revalidate on
+    // the actual row before offering its new focus ID.
+    device_selector_restore: Option<FocusedDeviceSelector<NativeEndpoint>>,
     document: Option<Preview>,
     notice: Option<Notice>,
     return_choice: Option<BindingChoice>,
@@ -7007,6 +7012,71 @@ fn device_selection_id(
         epoch, full, gyro, id, generation))
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct DeviceSelectorPaint {
+    visit: Visit,
+    saved: BindingChoice,
+    epoch: u64,
+    full: bool,
+    gyro: bool,
+    frame: u64,
+}
+
+struct FocusedDeviceSelector<T> {
+    paint: DeviceSelectorPaint,
+    row: Id,
+    endpoint: T,
+}
+
+impl<T: Eq> FocusedDeviceSelector<T> {
+    fn rekey(
+        &self, previous_epoch: u64, next: &DeviceSelectorPaint, focused: Option<Id>,
+        current: Option<&T>, replacement: Id,
+    ) -> Option<Id> {
+        if self.paint.epoch != previous_epoch
+            || self.paint.epoch == next.epoch
+            || self.paint.visit != next.visit
+            || self.paint.saved != next.saved
+            || self.paint.full != next.full
+            || self.paint.gyro != next.gyro
+            || self.paint.frame.checked_add(1) != Some(next.frame)
+        { return None; }
+        rekey_same_device_row(focused, self.row, replacement, &self.endpoint, current)
+    }
+
+    fn matches_paint(&self, paint: &DeviceSelectorPaint, row: Id, endpoint: &T) -> bool {
+        self.paint == *paint && self.row == row && &self.endpoint == endpoint
+    }
+}
+
+fn unique_selector_endpoint<'a, T: Eq>(rows: &'a [(T, String)], endpoint: &T) -> Option<&'a T> {
+    let mut matching = rows.iter().filter_map(|(e, _)| (e == endpoint).then_some(e));
+    let only = matching.next()?;
+    matching.next().is_none().then_some(only)
+}
+
+fn selector_rows_visible<T: Eq>(count: usize, selected: Option<&T>, rows: &[(T, String)]) -> bool {
+    count > 1 || selected.is_some_and(|e| !rows.iter().any(|(v, _)| v == e))
+}
+
+// A witness is granted by the actual visible selector paint, not by an
+// endpoint being selected, a latent row ID, or a pointer merely hovering it.
+fn remember_device_selector_focus<T: Clone>(
+    witness: &mut Option<FocusedDeviceSelector<T>>,
+    focus: &crate::bigpicture::focus::Focus, ui: &Ui, row: Rect, clip: Rect, hit: &Hit,
+    paint: &DeviceSelectorPaint, target: Id, endpoint: &T,
+) {
+    if hit.focused && focus.current == Some(target) && !focus.by_pointer
+        && ui.is_enabled() && ui.is_visible()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && hit.response.as_ref().is_some_and(|response| editor_control_fully_visible(row, clip, response.rect))
+    {
+        *witness = Some(FocusedDeviceSelector {
+            paint: paint.clone(), row: target, endpoint: endpoint.clone(),
+        });
+    }
+}
+
 fn rekey_same_device_row<T: Eq>(
     focused: Option<Id>, prior: Id, replacement: Id, selected: &T, current: Option<&T>,
 ) -> Option<Id> {
@@ -7036,7 +7106,154 @@ fn w52_reorder_restores_only_exact_focused_selector_at_new_epoch() {
             assert_eq!(rekey_same_device_row(Some(old), old, next, &selected, Some(&("second", 10))), None);
             assert_eq!(rekey_same_device_row(Some(old), old, next, &selected, None), None);
             assert_ne!(next, device_selection_id(visit, 11, !full, gyro, "second", 9));
+            // Focus and selected device are distinct. The observed endpoint
+            // may be the unselected row; only that exact paint can rekey it.
+            let prior = DeviceSelectorPaint {
+                visit, saved: BindingChoice::Auto, epoch: 10, full, gyro, frame: 50,
+            };
+            let witness = FocusedDeviceSelector { paint: prior.clone(), row: old, endpoint: selected };
+            let now = DeviceSelectorPaint { epoch: 11, frame: 51, ..prior };
+            let roster = vec![(selected, "same label".into()), (("first", 3), "same label".into())];
+            let unique = unique_selector_endpoint(&roster, &selected);
+            assert_eq!(witness.rekey(10, &now, Some(old), unique, next), Some(next));
+            let pending = FocusedDeviceSelector { paint: now.clone(), row: next, endpoint: selected };
+            assert!(pending.matches_paint(&now, next, &selected));
+            // A later paint poll can replace the connection even when the
+            // row ID and display name collide; its exact proof must agree.
+            assert!(!pending.matches_paint(&now, next, &("second", 10)));
+            assert_eq!(witness.rekey(10, &now, Some(other), unique, next), None);
+            assert_eq!(witness.rekey(10, &now, Some(old), Some(&("second", 10)), next), None);
+            assert_eq!(witness.rekey(10, &now, Some(old), None, next), None);
+            assert_eq!(witness.rekey(9, &now, Some(old), unique, next), None);
+            let ambiguous = vec![(selected, "same label".into()), (selected, "same label".into())];
+            assert_eq!(witness.rekey(10, &now, Some(old), unique_selector_endpoint(&ambiguous, &selected), next), None);
+            for wrong in [
+                DeviceSelectorPaint { full: !full, ..now.clone() },
+                DeviceSelectorPaint { gyro: !gyro, ..now.clone() },
+                DeviceSelectorPaint { frame: 53, ..now.clone() },
+                DeviceSelectorPaint { visit: Visit { opened: 52, ..visit }, ..now.clone() },
+                DeviceSelectorPaint { saved: BindingChoice::Workshop(5), ..now.clone() },
+            ] {
+                assert_eq!(witness.rekey(10, &wrong, Some(old), unique, next), None);
+            }
+            assert!(!selector_rows_visible(1, Some(&selected), &[(selected, "same label".into())]));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_selector_reorder_preserves_focused_unselected_exact_endpoint() {
+    use crate::bigpicture::focus::{Dir, Focus};
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+    // Synthetic readback only at the native endpoint/roster boundary; both
+    // branches draw the real selector-row painter and register real focus.
+    type Endpoint = (&'static str, u32, u64);
+    let a: Endpoint = ("first", 3, 100);
+    let b: Endpoint = ("second", 9, 200);
+    let visit = Visit { owner: 17, game: 42, opened: 51 };
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+        crate::builtin::with_language(lang, || for scale in [1.0, 1.5] {
+            for full in [true, false] {
+                for gyro in [true, false] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let row_id = |epoch, e: Endpoint| device_selection_id(visit, epoch, full, gyro, e.0, e.1);
+                    let old_a = row_id(10, a);
+                    let old_b = row_id(10, b);
+                    let new_b = row_id(11, b);
+                    let mut focus = Focus::default();
+                    focus.current = Some(old_a);
+                    let mut selected = Some(a);
+                    let mut witness: Option<FocusedDeviceSelector<Endpoint>> = None;
+                    let mut frame = |order: [Endpoint; 2], epoch: u64, transition: bool,
+                                     dir: Option<Dir>, press: bool, events: Vec<Event>| {
+                        let previous = witness.take();
+                        let rows = order.map(|e| (e, t!("Controller").to_owned()));
+                        let mut restoration = None;
+                        let mut painted = None;
+                        let mut chosen = None;
+                        let mut out = ctx.run_ui(RawInput {
+                            screen_rect: Some(screen), events: events.clone(), focused: true, ..Default::default()
+                        }, |ui| {
+                            focus.begin_drawer(ui, dir, press, |_| false, true);
+                            let p = DeviceSelectorPaint {
+                                visit, saved: BindingChoice::Auto, epoch, full, gyro,
+                                frame: ui.ctx().cumulative_frame_nr(),
+                            };
+                            let restore = if transition {
+                                let candidate = previous.as_ref().and_then(|last| {
+                                    if !selector_rows_visible(2, selected.as_ref(), &rows) || focus.by_pointer {
+                                        return None;
+                                    }
+                                    let live = unique_selector_endpoint(&rows, &last.endpoint);
+                                    let row = last.rekey(10, &p, focus.current, live, row_id(epoch, last.endpoint))?;
+                                    Some(FocusedDeviceSelector { paint: p.clone(), row, endpoint: last.endpoint })
+                                });
+                                // Same original page fence on roster change; a
+                                // preferred row is not itself a command.
+                                focus.take_press();
+                                focus.current = None;
+                                focus.moved = true;
+                                candidate
+                            } else { None };
+                            let first = row_id(epoch, order[0]);
+                            let mut y = screen.top() + 28.0 * scale;
+                            for (ep, label) in &rows {
+                                let id = row_id(epoch, *ep);
+                                let x = if full { 350.0 } else { 36.0 };
+                                let raw = Rect::from_min_size(pos2(x, y), vec2(300.0 * scale, 52.0 * scale));
+                                let (rect, hit) = device_selector_row(&mut focus, ui, screen, raw, scale,
+                                    id, label, selected.as_ref() == Some(ep));
+                                if restore.as_ref().is_some_and(|restore| restore.matches_paint(&p, id, ep))
+                                    && screen.contains_rect(rect)
+                                {
+                                    restoration = Some(id);
+                                }
+                                remember_device_selector_focus(&mut witness, &focus, ui, rect, screen,
+                                    &hit, &p, id, ep);
+                                if hit.focused { painted = Some((id, rect)); }
+                                if !transition && !focus.moved && hit.activated
+                                    && select_device_from_fresh(&mut selected, *ep, unique_selector_endpoint(&rows, ep).copied()) {
+                                    chosen = Some(*ep);
+                                }
+                                y = rect.bottom() + 6.0 * scale;
+                            }
+                            focus.end(&[restoration.unwrap_or(first)], first);
+                        });
+                        textures.finish(&mut out);
+                        if let Some((_, rect)) = painted {
+                            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                                egui::Shape::Rect(ink) if ink.rect == rect
+                                    && ink.fill == cfg_paint::CARD_FOCUSED_BG
+                                    && shape.clip_rect.contains_rect(rect)
+                            )), "visible selected-row focus must really paint its card");
+                        }
+                        (restoration, focus.current, selected, painted, chosen)
+                    };
+                    assert_eq!(frame([a,b],10,false,None,false,vec![]).1, Some(old_a));
+                    let moved = frame([a,b],10,false,Some(Dir::Down),false,vec![]);
+                    assert_eq!((moved.1,moved.2,moved.4), (Some(old_b),Some(a),None));
+                    let pos = moved.3.expect("B's real focused paint").1.center();
+                    let edge = |pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+                        pressed, modifiers: Modifiers::NONE };
+                    let held = frame([a,b],10,false,None,false,vec![Event::PointerMoved(pos),edge(true)]);
+                    assert_eq!((held.1,held.2,held.4),(Some(old_b),Some(a),None));
+                    // The contact was assigned old epoch B; reorder with the
+                    // old release and A in flight. Neither may select a row.
+                    let retired = frame([b,a],11,true,None,true,vec![edge(false)]);
+                    assert_eq!((retired.0,retired.1,retired.2,retired.4),
+                        (Some(new_b),Some(new_b),Some(a),None));
+                    let settled = frame([b,a],11,false,None,false,vec![]);
+                    assert_eq!(settled.3.expect("new B row actually painted").0,new_b);
+                    assert_eq!(settled.2,Some(a));
+                    let fresh = frame([b,a],11,false,None,true,vec![]);
+                    assert_eq!((fresh.1,fresh.2,fresh.4), (Some(new_b),Some(b),Some(b)));
+                }
+            }
+        });
     }
 }
 
@@ -7140,7 +7357,7 @@ fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) 
 // Both real selector surfaces measure and paint the same wrapped label, and
 // register that exact row for mouse/touch and controller input.
 fn device_selector_row(
-    bp: &mut BigPicture, ui: &Ui, clip: Rect, mut row: Rect, scale: f32,
+    focus: &mut crate::bigpicture::focus::Focus, ui: &Ui, clip: Rect, mut row: Rect, scale: f32,
     target: Id, title: &str, selected: bool,
 ) -> (Rect, Hit) {
     let p = ui.painter().with_clip_rect(clip);
@@ -7151,8 +7368,8 @@ fn device_selector_row(
         &p, &title, w::font(16.0 * scale), ink, row.width() - 2.0 * pad);
     row.max.y = row.min.y + row.height().max(galley.size().y + 14.0 * scale)
         .max(paint::MIN_HIT_TARGET_PX);
-    let hit = bp.focus.item(ui, target, row, clip, Place::Page);
-    if hit.focused { bp.focus.hide_ring(); }
+    let hit = focus.item(ui, target, row, clip, Place::Page);
+    if hit.focused { focus.hide_ring(); }
     p.rect_filled(row, CornerRadius::same(4), if hit.focused {
         cfg_paint::CARD_FOCUSED_BG
     } else {
@@ -7317,12 +7534,25 @@ fn draw_steam_configurator_editor(
     let gyro_tab=client::STANDALONE_ARM && active_tab==Tab::Gyro;
     let endpoints=device_selection_rows(&snapshot,gyro_tab);
     let selected=if gyro_tab{picker.gyro_native_endpoint.clone()}else{picker.native_endpoint.clone()};
-    if snapshot.controllers.len()>1 || selected.as_ref().is_some_and(|e|!endpoints.iter().any(|(v,_)|v==e)){
+    let restore = picker.device_selector_restore.take();
+    if selector_rows_visible(snapshot.controllers.len(), selected.as_ref(), &endpoints) {
+        let presentation = DeviceSelectorPaint {
+            visit: scope, saved: saved.clone(), epoch, full: true, gyro: gyro_tab, frame,
+        };
         y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,t!("Select controller"));
         for (endpoint,label) in endpoints {
             let target=device_selection_id(scope,epoch,true,gyro_tab,endpoint.id(),endpoint.generation());
-            let (card,hit)=device_selector_row(bp,ui,body_clip,layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS),
+            let (card,hit)=device_selector_row(&mut bp.focus,ui,body_clip,layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS),
                 cs,target,&label,selected.as_ref()==Some(&endpoint));
+            let visible = body_clip.intersect(f.view);
+            if restore.as_ref().is_some_and(|restore| restore.matches_paint(&presentation, target, &endpoint))
+                && visible.contains_rect(card) && ui.is_visible() && ui.is_enabled()
+                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+            {
+                bp.preferred = Some(target);
+            }
+            remember_device_selector_focus(&mut picker.device_selector_focus, &bp.focus, ui, card,
+                visible, &hit, &presentation, target, &endpoint);
             y=card.bottom()+card_gap;
             if ready && !bp.focus.moved && hit.activated && body_clip.contains_rect(card)
                 && f.view.contains_rect(card) && ui.is_enabled() && commit_device_row(picker,endpoint,gyro_tab) {
@@ -11036,6 +11266,10 @@ fn with_settings<R>(
 
 pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: AppId) -> Option<f32> {
     let mut picker = std::mem::take(&mut bp.settings.layout);
+    // Consume the previous paint witness once. Any return or non-selector
+    // surface must publish a new visible witness before another restoration.
+    let selector_focus = picker.device_selector_focus.take();
+    picker.device_selector_restore = None;
     // A worker may own the original bindings/config CAS lock during slow
     // disk staging. Resolve/paint this one private pending view before any
     // app_binding, config, display or native selection read on the UI.
@@ -11175,7 +11409,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         // A new epoch still retires old presses and pending writes. Restore
         // only a formerly focused selector row for the same live connection.
         let restored = (old_view == View::Browse && picker.view == View::Browse
-            && f.is_steam_skin() && sampled_snapshot.controllers.len() > 1).then(|| {
+            && f.is_steam_skin() && !bp.focus.by_pointer).then(|| {
+            let witness = selector_focus.as_ref()?;
             let full = uses_full_steam_editor(bp,ui,f);
             let gyro = client::STANDALONE_ARM && if full {
                 picker.steam_nav_tab.unwrap_or_else(||nav_tab_for_section(picker.steam_section))
@@ -11183,16 +11418,26 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             } else {
                 picker.steam_section == ControllerBindingSection::Gyro
             };
-            let endpoint = if gyro {picker.gyro_native_endpoint.as_ref()} else {picker.native_endpoint.as_ref()}?;
-            let current = if gyro {selected_gyro_endpoint(&sampled_snapshot,Some(endpoint))}
-                else {selected_endpoint(&sampled_snapshot,Some(endpoint))};
-            let row = |epoch| device_selection_id(scope,epoch,full,gyro,endpoint.id(),endpoint.generation());
-            rekey_same_device_row(bp.focus.current,row(before),row(picker.epoch),endpoint,current.as_ref())
+            let selected = if gyro {picker.gyro_native_endpoint.as_ref()} else {picker.native_endpoint.as_ref()};
+            // Use the exact same de-duplicated rows and visibility predicate
+            // as the real painter. A missing or ambiguous endpoint cannot
+            // borrow the selected pad's proof.
+            let rows = device_selection_rows(&sampled_snapshot, gyro);
+            if !selector_rows_visible(sampled_snapshot.controllers.len(), selected, &rows) { return None; }
+            let endpoint = &witness.endpoint;
+            let current = unique_selector_endpoint(&rows, endpoint);
+            let next = DeviceSelectorPaint {
+                visit: scope, saved: saved.clone(), epoch: picker.epoch, full, gyro, frame: input_frame,
+            };
+            let row = device_selection_id(scope, picker.epoch, full, gyro, endpoint.id(), endpoint.generation());
+            let row = witness.rekey(before, &next, bp.focus.current, current, row)?;
+            Some(FocusedDeviceSelector { paint: next, row, endpoint: endpoint.clone() })
         }).flatten();
         bp.focus.take_press();
         bp.focus.current = None;
         bp.focus.moved = true;
-        bp.preferred = restored;
+        bp.preferred = None;
+        picker.device_selector_restore = restored;
         ui.ctx().request_repaint();
     }
     if let Some(anchor) = picker.r5_editor_opener.as_ref().or(picker.r5_editor_return.as_ref()) {
@@ -13142,12 +13387,24 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let gyro_tab=client::STANDALONE_ARM && picker.steam_section==ControllerBindingSection::Gyro;
                     let endpoints=device_selection_rows(&snapshot,gyro_tab);
                     let selected=if gyro_tab{picker.gyro_native_endpoint.clone()}else{picker.native_endpoint.clone()};
-                    if snapshot.controllers.len()>1 || selected.as_ref().is_some_and(|e|!endpoints.iter().any(|(v,_)|v==e)){
+                    let restore = picker.device_selector_restore.take();
+                    if selector_rows_visible(snapshot.controllers.len(), selected.as_ref(), &endpoints) {
+                        let presentation = DeviceSelectorPaint {
+                            visit: scope, saved: saved.clone(), epoch, full: false, gyro: gyro_tab, frame: input_frame,
+                        };
                         note(ui,f,&mut y,t!("Select controller"));
                         let clip=ui.clip_rect().intersect(f.view);
                         for (endpoint,label) in endpoints {
                             let target=device_selection_id(scope,epoch,false,gyro_tab,endpoint.id(),endpoint.generation());
-                            let (row,hit)=device_selector_row(bp,ui,clip,rect(y),s,target,&label,selected.as_ref()==Some(&endpoint));
+                            let (row,hit)=device_selector_row(&mut bp.focus,ui,clip,rect(y),s,target,&label,selected.as_ref()==Some(&endpoint));
+                            if restore.as_ref().is_some_and(|restore| restore.matches_paint(&presentation, target, &endpoint))
+                                && clip.contains_rect(row) && ui.is_visible() && ui.is_enabled()
+                                && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+                            {
+                                bp.preferred = Some(target);
+                            }
+                            remember_device_selector_focus(&mut picker.device_selector_focus, &bp.focus, ui,
+                                row, clip, &hit, &presentation, target, &endpoint);
                             y=row.bottom()+6.0*s;
                             if ready && !bp.focus.moved && hit.activated && ui.is_enabled()
                                 && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard()
