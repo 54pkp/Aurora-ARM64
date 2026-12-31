@@ -272,14 +272,20 @@ fn request_account(view: &mut Active, client: &client::Client) -> bool {
         owner, launch_epoch: view.scope.epoch, request: Arc::downgrade(&lease),
         reply: client::StoreAccountPreferencesReply::new(tx),
     });
+    begin_account_readback(view, lease, reply, Instant::now());
+    true
+}
+
+fn begin_account_readback(
+    view: &mut Active, lease: Arc<()>,
+    reply: oneshot::Receiver<Result<client::StoreAccountPreferences, String>>, now: Instant,
+) {
     view.account_values = None; // a refresh never certifies the previous observation
-    let now = Instant::now();
     view.account_pending = Some(AccountPending { _lease: lease, reply, deadline: now + MAX_REQUEST });
     view.account_refresh.sent(now);
     view.notice = Notice::Checking;
     view.revision = view.revision.saturating_add(1);
     view.ctx.request_repaint();
-    true
 }
 
 // Before polling any already-queued receipt, invalidate both displayed values
@@ -776,45 +782,90 @@ fn account_editor_rows(view: &Active) -> Vec<Row> {
     rows
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RefreshAnchor {
+    QueueRetry,
+    AccountRefresh,
+    AccountEditor,
+}
+
+impl RefreshAnchor {
+    fn key(self) -> &'static str {
+        match self {
+            Self::QueueRetry => "retry",
+            Self::AccountRefresh => "account-refresh",
+            Self::AccountEditor => "account-editor",
+        }
+    }
+}
+
+struct RefreshTarget {
+    anchor: RefreshAnchor,
+    previous: Id,
+    successor: Option<Id>,
+    checking: bool,
+}
+
+fn refresh_target(view: &Active, anchor: RefreshAnchor, checking: bool, available: bool) -> RefreshTarget {
+    let row = |revision| row_id(&child_key(view.serial, revision, anchor.key()));
+    RefreshTarget {
+        anchor,
+        previous: row(view.rendered_revision),
+        successor: available.then(|| row(view.revision)),
+        checking,
+    }
+}
+
 #[derive(Default)]
 struct RefreshFocus {
-    // Back is the real available row during checking. Borrow it only while
-    // the handoff is untouched; never take focus back from a user navigation.
-    parked_at: Option<u64>,
+    // Back is borrowed from the current visit only. Remember the exact row
+    // that disappeared, not just the fact that focus moved to Back.
+    parked_at: Option<(u64, RefreshAnchor)>,
 }
+
 impl RefreshFocus {
     fn rebind(
-        &mut self, frame: u64, current: Option<Id>, moved: bool, back: Id,
-        previous: Id, successor: Option<Id>, checking: bool, changed: bool,
+        &mut self, frame: u64, current: Option<Id>, moved: bool, editor_input: bool, back: Id,
+        targets: &[RefreshTarget], changed: bool,
     ) -> Option<Id> {
-        if self.parked_at.is_some_and(|parked| current != Some(back) || (parked != frame && moved)) {
-            self.parked_at = None;
+        if let Some((parked, anchor)) = self.parked_at {
+            if current != Some(back) || (parked != frame && moved)
+                || (anchor == RefreshAnchor::AccountEditor && editor_input)
+            {
+                self.parked_at = None;
+            } else if changed {
+                if let Some(target) = targets.iter().find(|target| target.anchor == anchor) {
+                    if !target.checking {
+                        // Also consume the handoff when the row is still absent.
+                        self.parked_at = None;
+                        return target.successor;
+                    }
+                } else {
+                    self.parked_at = None;
+                }
+            }
         }
         if !changed { return None; }
-        if checking && current == Some(previous) {
-            self.parked_at = Some(frame);
+        if let Some(target) = targets.iter().find(|target| {
+            target.checking && target.successor.is_none() && current == Some(target.previous)
+                && (target.anchor != RefreshAnchor::AccountEditor || !editor_input)
+        }) {
+            self.parked_at = Some((frame, target.anchor));
             return Some(back);
-        }
-        if !checking && self.parked_at.take().is_some() {
-            return successor;
         }
         None
     }
 }
 
 fn parked_refresh_target(
-    view: &mut Active, bp: &BigPicture, key: &str, pending: bool, available: bool,
+    view: &mut Active, bp: &BigPicture, targets: &[RefreshTarget], editor_input: bool,
 ) -> Option<Id> {
-    let serial = view.serial;
-    let row = |revision, key: &str| row_id(&child_key(serial, revision, key));
-    let back = row(0, "back");
-    let previous = row(view.rendered_revision, key);
-    let successor = available.then(|| row(view.revision, key));
+    let back = row_id(&child_key(view.serial, 0, "back"));
     let focus_taken = bp.focus.moved || bp.focus.by_pointer
         || bp.focus.direction_source_id().is_some() || bp.focus.controller_press_on(back);
     view.refresh_focus.rebind(
-        view.frame, bp.focus.current, focus_taken, back, previous, successor,
-        pending, view.rendered_revision != view.revision,
+        view.frame, bp.focus.current, focus_taken, editor_input, back, targets,
+        view.rendered_revision != view.revision,
     )
 }
 
@@ -859,7 +910,8 @@ fn rebind_queue_controls(active:&mut Active,bp:&mut BigPicture) {
     let refresh = !pending && active.scope.remote().is_some();
     // First observe real Back input: it cancels a parked refresh handoff.
     // Then retire previous-revision A/touch before registering new rows.
-    let target=parked_refresh_target(active, bp, "retry", pending, refresh)
+    let retry = refresh_target(active, RefreshAnchor::QueueRetry, pending, refresh);
+    let target=parked_refresh_target(active, bp, &[retry], false)
         .or_else(|| queue_revision_focus(
             serial,active.rendered_revision,active.revision,bp.focus.current,active.values,refresh,
         ));
@@ -877,6 +929,45 @@ fn rebind_queue_controls(active:&mut Active,bp:&mut BigPicture) {
         bp.settings.pending_step=None;
     }
     active.rendered_revision=active.revision;
+}
+
+fn rebind_account_controls(active: &mut Active, bp: &mut BigPicture, editor_available: bool) {
+    let pending = active.account_pending.is_some();
+    let refresh_available = active.pane.account_readback() && !pending && active.scope.remote().is_some();
+    let refresh = refresh_target(active, RefreshAnchor::AccountRefresh, pending, refresh_available);
+    let park_editor = active.pane == Pane::Exclusions;
+    let editor = refresh_target(
+        active, RefreshAnchor::AccountEditor,
+        pending || active.account_refresh.deadline().is_some(), editor_available,
+    );
+    let editor_input = park_editor && (bp.focus.direction_source_id().is_some()
+        || bp.focus.controller_press_on(editor.previous)
+        || active.ctx.input(|input| {
+            input.pointer.any_down() || input.pointer.any_pressed() || input.pointer.any_released()
+                || input.events.iter().any(|event| matches!(event, egui::Event::Touch { .. }))
+                || [egui::Key::Enter, egui::Key::Space].into_iter()
+                    .any(|key| input.key_down(key) || input.key_released(key))
+        }));
+    let targets = [refresh, editor];
+    let target = parked_refresh_target(
+        active, bp, &targets[..if park_editor { 2 } else { 1 }], editor_input,
+    ).or_else(|| account_revision_focus(
+        active.serial, active.rendered_revision, active.revision, bp.focus.current,
+        refresh_available, editor_available, account_copy_available(active.scope, active.pane),
+    ));
+    if park_editor && active.rendered_revision != active.revision {
+        // Do not let a contact from the previous row layout activate a
+        // newly visible editor. The stable Back keeps its controller press.
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    if let Some(target) = target {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(target);
+        bp.settings.last_focus = Some(target);
+        bp.settings.last_row_index = None;
+        bp.settings.pending_step = None;
+    }
+    active.rendered_revision = active.revision;
 }
 
 pub(super) struct PanelRows {pub pane:Pane,pub serial:u64,pub authenticated:bool,pub rows:Vec<Row>}
@@ -951,21 +1042,8 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
             rows.extend(queue_rows(active));
         }
         else if active.pane.official_editor() {
-            let refresh_available = active.pane.account_readback()
-                && active.account_pending.is_none() && active.scope.remote().is_some();
-            let pending = active.account_pending.is_some();
-            if let Some(target) = parked_refresh_target(active, bp, "account-refresh", pending, refresh_available)
-                .or_else(|| account_revision_focus(
-                    serial,active.rendered_revision,active.revision,bp.focus.current,
-                    refresh_available,account_editor_available(active),account_copy_available(active.scope,active.pane),
-                )) {
-                bp.focus.take_press();
-                bp.focus.redirect_direction(target);
-                bp.settings.last_focus=Some(target);
-                bp.settings.last_row_index=None;
-                bp.settings.pending_step=None;
-            }
-            active.rendered_revision=active.revision;
+            let editor_available = account_editor_available(active);
+            rebind_account_controls(active, bp, editor_available);
             if active.pane.account_readback() { rows.extend(account_rows(active)); }
             rows.extend(account_editor_rows(active));
         } else if active.pane != Pane::Mature {
@@ -1197,23 +1275,27 @@ mod tests {
     fn w52_store_refresh_recovers_focus_only_after_untouched_back_handoff() {
         let id = |rev, key| row_id(&child_key(7, rev, key));
         let back = id(0, "back");
-        for key in ["retry", "account-refresh"] {
-            let before = id(4, key);
-            let after = id(6, key);
+        for anchor in [RefreshAnchor::QueueRetry, RefreshAnchor::AccountRefresh] {
+            let before = id(4, anchor.key());
+            let after = id(6, anchor.key());
+            let waiting = [RefreshTarget { anchor, previous: before, successor: None, checking: true }];
+            let ready = [RefreshTarget {
+                anchor, previous: id(5, anchor.key()), successor: Some(after), checking: false,
+            }];
             for (focused, moved, expected) in [
                 (Some(back), false, Some(after)),
                 (Some(back), true, None),
                 (Some(id(5, "account-copy")), false, None),
             ] {
                 let mut focus = RefreshFocus::default();
-                assert_eq!(focus.rebind(10, Some(before), false, back, before, None, true, true), Some(back));
-                assert_eq!(focus.rebind(10, Some(back), true, back, before, None, true, false), None);
-                assert_eq!(focus.rebind(11, focused, moved, back, id(5, key), Some(after), false, true), expected);
-                assert_eq!(focus.rebind(12, Some(back), false, back, id(5, key), Some(after), false, true), None);
+                assert_eq!(focus.rebind(10, Some(before), false, false, back, &waiting, true), Some(back));
+                assert_eq!(focus.rebind(10, Some(back), true, false, back, &waiting, false), None);
+                assert_eq!(focus.rebind(11, focused, moved, false, back, &ready, true), expected);
+                assert_eq!(focus.rebind(12, Some(back), false, false, back, &ready, true), None);
             }
             let mut focus = RefreshFocus::default();
-            assert_eq!(focus.rebind(10, Some(back), false, back, before, None, true, true), None);
-            assert_eq!(focus.rebind(11, Some(back), false, back, before, Some(after), false, true), None);
+            assert_eq!(focus.rebind(10, Some(back), false, false, back, &waiting, true), None);
+            assert_eq!(focus.rebind(11, Some(back), false, false, back, &ready, true), None);
         }
     }
 
@@ -1385,6 +1467,195 @@ mod tests {
         view.account_values = None;
         view.notice = Notice::Checking;
         (tx, weak)
+    }
+
+    struct ExclusionFocusFixture {
+        view: Active,
+        bp: BigPicture,
+        textures: crate::test_textures::FrameTextures,
+        time: f64,
+    }
+
+    impl ExclusionFocusFixture {
+        fn new() -> Self {
+            retire();
+            let mut view = exclusion_fixture(exclusion_scope(), 7);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open_settings_at(STORE_SETTINGS, 1.0);
+            apply_live_skin_with_path(&view.ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&view.ctx);
+            view.scope.generation = super::super::security::personal_action_generation();
+            view.scope.visit = bp.page_focus_epoch;
+            view.scope.since = bp.page_since.to_bits();
+            view.opener = row_id(&view.scope.root_key(Pane::Exclusions));
+            bp.focus.current = Some(row_id(&child_key(view.serial, 0, "account-editor")));
+            Self { view, bp, textures: Default::default(), time: 1.0 }
+        }
+
+        fn id(&self, revision: u64, key: &str) -> Id {
+            row_id(&child_key(self.view.serial, revision, key))
+        }
+
+        fn frame(
+            &mut self, dir: Option<crate::bigpicture::focus::Dir>, confirm: bool,
+            editor_permitted: bool, events: Vec<egui::Event>,
+        ) -> (Option<Id>, bool, bool) {
+            use crate::bigpicture::focus::Place;
+            let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(400.0, 300.0));
+            let rect = |y| egui::Rect::from_min_size(egui::pos2(20.0, y), egui::vec2(220.0, 30.0));
+            let ctx = self.view.ctx.clone();
+            self.time += 0.05;
+            let mut observed = (None, false, false);
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, time: Some(self.time), screen_rect: Some(screen), events,
+                ..Default::default()
+            }, |ui| {
+                self.view.frame = ui.ctx().cumulative_frame_nr();
+                self.bp.focus.begin(ui, dir, confirm);
+                let editor_available = editor_permitted && self.view.account_pending.is_none();
+                rebind_account_controls(&mut self.view, &mut self.bp, editor_available);
+                let back = self.id(0, "back");
+                let back_hit = self.bp.focus.item(ui, back, rect(20.0), screen, Place::Page);
+                let editor_activated = if editor_available {
+                    let editor = self.id(self.view.revision, "account-editor");
+                    self.bp.focus.item(ui, editor, rect(70.0), screen, Place::Page).activated
+                } else {
+                    false
+                };
+                self.bp.focus.end(&[back], back);
+                observed = (self.bp.focus.current, back_hit.activated, editor_activated);
+            });
+            self.textures.finish(&mut out);
+            observed
+        }
+
+        fn request(
+            &mut self, now: Instant,
+        ) -> oneshot::Sender<Result<client::StoreAccountPreferences, String>> {
+            let (tx, rx) = oneshot::channel();
+            begin_account_readback(&mut self.view, Arc::new(()), rx, now);
+            tx
+        }
+
+        fn finish_read(&mut self, tx: oneshot::Sender<Result<client::StoreAccountPreferences, String>>, now: Instant) {
+            assert!(tx.send(Ok(client::StoreAccountPreferences {
+                excluded_tag_count: Some(0), ..Default::default()
+            })).is_ok());
+            poll_account(&mut self.view, || now);
+            assert_eq!(self.view.account_values.and_then(|value| value.excluded_tag_count), Some(0));
+            assert_eq!(self.view.notice, Notice::Idle);
+        }
+    }
+
+    #[test]
+    fn m34e_exclusions_delayed_version_and_browser_return_restore_exact_editor() {
+        for from_blur in [false, true] {
+            let mut fixture = ExclusionFocusFixture::new();
+            let now = Instant::now();
+            let before = fixture.id(0, "account-editor");
+            let back = fixture.id(0, "back");
+            assert_eq!(fixture.frame(None, false, true, vec![]), (Some(before), false, false));
+            let sent_at = if from_blur {
+                // Existing pointer modality alone is not a new gesture.
+                fixture.bp.focus.by_pointer = true;
+                account_editor_clicked(&mut fixture.view, true, now);
+                assert!(!account_editor_readback_due(&mut fixture.view, true, now));
+                assert!(!account_editor_readback_due(&mut fixture.view, false, now));
+                assert!(account_editor_readback_due(&mut fixture.view, true, now));
+                now
+            } else {
+                assert!(observe_account_preference_change(&mut fixture.view, 1, now));
+                let due = fixture.view.account_refresh.deadline().unwrap();
+                let current = fixture.id(fixture.view.revision, "account-editor");
+                assert_eq!(fixture.frame(None, false, true, vec![]), (Some(current), false, false));
+                due
+            };
+            let tx = fixture.request(sent_at);
+            poll_account(&mut fixture.view, || sent_at);
+            assert!(fixture.view.account_pending.is_some());
+            assert_eq!(fixture.frame(None, false, true, vec![]), (Some(back), false, false));
+            assert_eq!(fixture.frame(None, false, true, vec![]), (Some(back), false, false));
+            fixture.finish_read(tx, sent_at + Duration::from_millis(1));
+            let editor = fixture.id(fixture.view.revision, "account-editor");
+            assert_ne!(before, editor);
+            assert_eq!(fixture.frame(None, false, true, vec![]), (Some(editor), false, false));
+            assert_eq!(fixture.bp.settings.last_focus, Some(editor));
+            // Only a fresh explicit confirm on the restored ID has a hit.
+            assert_eq!(fixture.frame(None, true, true, vec![]), (Some(editor), false, true));
+        }
+    }
+
+    #[test]
+    fn m34e_exclusions_back_navigation_unavailable_and_stale_contacts_do_not_reopen() {
+        use crate::bigpicture::focus::Dir;
+        for interruption in 0..6 {
+            let mut fixture = ExclusionFocusFixture::new();
+            let now = Instant::now();
+            let back = fixture.id(0, "back");
+            let _ = fixture.frame(None, false, true, vec![]);
+            let down = |pressed| egui::Event::PointerButton {
+                pos: egui::pos2(80.0, 80.0), button: egui::PointerButton::Primary,
+                pressed, modifiers: egui::Modifiers::NONE,
+            };
+            if interruption == 3 {
+                // Hold a contact from the old editor across both readbacks.
+                assert!(!fixture.frame(None, false, true, vec![down(true)]).2);
+            }
+            let tx = fixture.request(now);
+            let stale_confirm = interruption == 4;
+            assert_eq!(fixture.frame(None, stale_confirm, true, vec![]), (Some(back), false, false));
+            if interruption == 0 {
+                // Exercise an actual direction from the stable Back, even if
+                // no other registered control is available in this fixture.
+                assert_eq!(fixture.frame(Some(Dir::Down), false, true, vec![]), (Some(back), false, false));
+            }
+            fixture.finish_read(tx, now);
+            let completion_events = match interruption {
+                3 => vec![down(false)],
+                5 => vec![egui::Event::Key {
+                    key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                _ => vec![],
+            };
+            // The release/confirm is not allowed to become an editor action.
+            // A fresh Back confirm still works on the completion frame.
+            assert_eq!(
+                fixture.frame(None, interruption == 1, interruption != 2, completion_events),
+                (Some(back), interruption == 1, false),
+            );
+            assert_eq!(fixture.frame(None, false, true, vec![]), (Some(back), false, false));
+        }
+    }
+
+    #[test]
+    fn m34e_exclusions_parked_editor_is_retired_on_b_and_scope_change() {
+        for replacement in [None, Some(8), Some(7)] {
+            let mut fixture = ExclusionFocusFixture::new();
+            let _ = fixture.frame(None, false, true, vec![]);
+            let tx = fixture.request(Instant::now());
+            assert_eq!(fixture.frame(None, false, true, vec![]).0, Some(fixture.id(0, "back")));
+            let original = fixture.view.scope;
+            let opener = fixture.view.opener;
+            if let Some(owner) = replacement {
+                let mut active = Some(fixture.view);
+                let replacement = if Some(owner) == original.owner {
+                    Scope { visit: original.visit + 1, ..original }
+                } else {
+                    Scope { owner: Some(owner), ..original }
+                };
+                drop(take_retired_panel(&mut active, Some(replacement)));
+                assert!(active.is_none());
+            } else {
+                NAV.with(|slot| *slot.borrow_mut() = Some(fixture.view));
+                assert!(consume_active_settings_back(&mut fixture.bp));
+                assert_eq!(fixture.bp.focus.current, Some(opener));
+                assert!(NAV.with(|slot| slot.borrow().is_none()));
+            }
+            assert!(tx.is_closed());
+            retire();
+        }
     }
 
     #[test]
