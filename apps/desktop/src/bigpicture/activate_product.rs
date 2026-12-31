@@ -1361,12 +1361,17 @@ mod tests {
                     if state == 0 {
                         assert!(modal.submit_with(&client, true, false, 1));
                         assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { .. })));
-                        modal.on_key_activated(&Err("synthetic failure".into()));
+                        // The Retry layout represents a definitive, correctable
+                        // service rejection, not an unconfirmed transport failure.
+                        modal.on_key_activated(&Err("That key isn't valid".into()));
                     } else if state == 1 {
                         let session = modal.session.as_mut().unwrap();
                         session.gap7_entry = true;
                         assert!(session.retry_entry());
                         assert!(session.osk_open && commands.try_recv().is_err());
+                        modal.on_osk_submit();
+                        assert!(!modal.can_submit(true, false, 2));
+                        assert!(commands.try_recv().is_err());
                     }
                 }
             }
@@ -1376,6 +1381,35 @@ mod tests {
     fn fake_client() -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<client::Command>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (client::Client::from_sender(tx), rx)
+    }
+
+    #[test]
+    fn w53_activate_unconfirmed_receipt_stays_cancel_only() {
+        let (client, mut commands) = fake_client();
+        let mut modal = ActivateProductModal::default();
+        modal.open(7, 0);
+        modal.defer_gap7_osk();
+        assert!(modal.open_deferred_osk(1));
+        *modal.key_mut().unwrap() = "FIXTURE-ONLY".into();
+        modal.on_osk_submit();
+        assert!(modal.submit_with(&client, true, false, 2));
+        assert!(matches!(commands.try_recv(), Ok(client::Command::ActivateKey { .. })));
+
+        modal.on_key_activated(&Err("synthetic failure".into()));
+        // Neither a duplicate nor a late correctable receipt can change the
+        // terminal result when there is no request outstanding.
+        for receipt in ["synthetic failure", "That key isn't valid"] {
+            modal.on_key_activated(&Err(receipt.into()));
+            let session = modal.session.as_mut().unwrap();
+            assert_eq!(session.focused, ModalControl::Cancel);
+            assert!(session.key.is_empty());
+            assert!(!session.retry_entry());
+            assert!(!modal.open_osk());
+            assert!(modal.key_mut().is_none());
+            assert!(!modal.submit_with(&client, true, false, 3));
+            assert!(commands.try_recv().is_err());
+        }
+        assert_eq!(modal.handle_press(Press::A, false, true, false, 3), ModalOutcome::Close);
     }
 
     #[test]
