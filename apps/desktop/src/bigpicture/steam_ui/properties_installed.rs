@@ -988,12 +988,35 @@
             }
         }
 
+        fn installed_copy_folder_valid(copy: &InstalledCopy) -> bool {
+            copy.folder.is_absolute()
+                && copy.folder != copy.library
+                && copy.folder.starts_with(&copy.library)
+                && !copy.folder.components().any(|c| matches!(
+                    c, std::path::Component::ParentDir | std::path::Component::CurDir
+                ))
+        }
+
+        fn installed_manage_location<'a>(
+            open: bool,
+            folder: &'a std::path::Path,
+            secondary: bool,
+            current: Option<&'a BrowseScope>,
+        ) -> Option<&'a std::path::Path> {
+            if !open { return None; }
+            if !secondary { return Some(folder); }
+            // The read-only row shares the live owner's current copy witness,
+            // not Browse's asynchronous result or any primary/default folder.
+            let copy = &current?.copy;
+            (copy.folder.as_path() == folder && installed_copy_folder_valid(copy))
+                .then_some(copy.folder.as_path())
+        }
+
         fn validate_browse_copy(copy: &InstalledCopy) -> Result<(), BrowseOutcome> {
             // No parent/default/fallback and no shell interpretation of this
             // path. Native Odin repeats its existing read-only mount and
             // exact installed-directory/no-symlink check off the UI thread.
-            if !copy.folder.is_absolute() || copy.folder == copy.library || !copy.folder.starts_with(&copy.library)
-                || copy.folder.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::CurDir)) {
+            if !installed_copy_folder_valid(copy) {
                 return Err(BrowseOutcome::Missing);
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -2417,11 +2440,17 @@
                     }
                 }
             }
-                // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
-                if matches!(panel.as_ref(), Some(FilePanel::Manage)) && next_panel.is_some() && !secondary {
-                let path = g.install_dir.display().to_string();
+            let manage_open = matches!(panel.as_ref(), Some(FilePanel::Manage)) && next_panel.is_some();
+            let location_scope = browse_scope.as_ref().filter(|_| !bp.guide_chord_sheet);
+            if let Some(folder) =
+                installed_manage_location(manage_open, &g.install_dir, secondary, location_scope)
+            {
+                let path = folder.display().to_string();
                 y = paint_installed_info_row(ui, left, y, width, row_h, clip,
                     t!("Location"), &path, s);
+            }
+                // Scoped cache & compatibility prefix cleanup (Cancel focused by default).
+                if manage_open && !secondary {
                     let cleanup_locked =
                         busy || !base_enabled || !copy_live;
                     let cleanup_block = if bp.manage.cleanup_plan.is_some() {
