@@ -3688,6 +3688,53 @@ impl MeasuredDropdownFace {
         Self::measured(p, layout, value, label_width, false)
     }
 
+    /// The panel timing is one intact readback, not a short display name.
+    /// If a single line would displace its history, try a two-line value in
+    /// a real side-by-side field. Noncanonical values keep the normal layout.
+    fn for_internal_resolution(
+        p: &Painter, layout: SettingsDropdownLayout, value: &str, label_ink: f32, caption: f32,
+    ) -> Self {
+        let mut face = Self::new(p, layout, value, caption);
+        if !face.stacked { return face; }
+        let parts = || {
+            let (size, rate) = value.split_once(" @ ")?;
+            let (w, h) = size.split_once(" × ")?;
+            let (hz, fraction) = rate.strip_suffix(" Hz")?.split_once('.')?;
+            let width = w.parse::<u32>().ok()?;
+            let height = h.parse::<u32>().ok()?;
+            let mhz = hz.parse::<u32>().ok()?.checked_mul(1000)?
+                .checked_add(fraction.parse::<u32>().ok()?)?;
+            if !(1..=32768).contains(&width) || !(1..=32768).contains(&height)
+                || !(1..=1_000_000).contains(&mhz) { return None; }
+            let canonical = display::exact_output_mode_label(dock_profile::OutputMode { width, height, mhz });
+            (canonical == value).then_some((size, rate))
+        };
+        let Some((size, rate)) = parts() else { return face; };
+        let s = layout.paint_scale;
+        let font = settings_dropdown_value_font(p, s);
+        let measure = |part: &str| measured_dropdown_ink(
+            &p.layout_no_wrap(part.to_owned(), font.clone(), Color32::PLACEHOLDER)
+        ).width();
+        let timing_ink = measure(size).max(measure(&format!("@ {rate}")));
+        let field = timing_ink.ceil() + 3.0 * face.margin + 52.0 * s;
+        let mut columns = layout.columns;
+        columns.selector_left = columns.selector_right - field;
+        columns.label_right = columns.selector_left - 12.0 * s;
+        if columns.label_right - columns.label_left < label_ink + face.margin { return face; }
+        let room = measured_dropdown_text_room(field, s) - 2.0 * face.margin;
+        let galley = p.layout(value.to_owned(), font, Color32::PLACEHOLDER, room);
+        let ink = measured_dropdown_ink(&galley);
+        if galley.rows.len() == 2 && !galley.elided && ink.width() <= room {
+            face.layout.columns = columns;
+            face.height = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s)
+                .max(ink.height() + 8.0 * s + 2.0 * face.margin);
+            face.galley = galley;
+            face.ink = ink;
+            face.stacked = false;
+        }
+        face
+    }
+
     fn for_osk_position(p: &Painter, layout: SettingsDropdownLayout, value: &str,
         label_width: f32,
     ) -> Self {
@@ -7440,17 +7487,24 @@ pub(super) fn draw_choice(
     });
     let compatibility_face = launcher_compatibility_selector(section, &key, listed_row, steam_launcher);
     let position_face = osk_position_measured_face(section, &key, position_row, listed_row);
-    let measured_face = if position_face || reader_language_selector(section, &key, listed_row) || compatibility_face {
+    let internal_resolution_face =
+        steam_launcher && section == DISPLAY && listed_row && key == "disp-internal-resolution";
+    let measured_face = if position_face || reader_language_selector(section, &key, listed_row) || compatibility_face
+        || internal_resolution_face
+    {
         dropdown_layout.map(|layout| {
             let measure = |text: &str, font: &egui::FontId| {
                 let g = q.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
                 measured_dropdown_ink(&g).width()
             };
-            let label_width = measure(&label, field_label_font).max(measure(&note, field_note_font));
+            let label_ink = measure(&label, field_label_font);
+            let caption = label_ink.max(measure(&note, field_note_font));
             if position_face {
-                MeasuredDropdownFace::for_osk_position(q, layout, &value, label_width)
+                MeasuredDropdownFace::for_osk_position(q, layout, &value, caption)
+            } else if internal_resolution_face {
+                MeasuredDropdownFace::for_internal_resolution(q, layout, &value, label_ink, caption)
             } else {
-                MeasuredDropdownFace::new(q, layout, &value, label_width)
+                MeasuredDropdownFace::new(q, layout, &value, caption)
             }
         })
     } else { None };
