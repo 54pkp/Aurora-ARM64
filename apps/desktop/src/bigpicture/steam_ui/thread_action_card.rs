@@ -7,6 +7,7 @@ use i18n::t;
 use ui::widgets as w;
 
 const LIMIT: usize = 1000;
+const REPLY_TOO_LONG: &str = "Reply is too long.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::bigpicture) enum Choice { Edit, PrepareReply, PrepareRating(bool), Confirm, Cancel }
@@ -307,12 +308,13 @@ impl Actions {
             // physical changes without publishing them to the editor draft.
             ed.keyboard.route_activity_ime(ctx, ed.target);
         }
-        if owned && !input.back && !input.toggle {
-            osk::edit_template_search_physical(&mut ed.keyboard, &mut draft, ctx,
-                i18n::language() == i18n::Lang::SimplifiedChinese);
+        let physical_word_rejected = if owned && !input.back && !input.toggle {
+            osk::edit_bounded_reply_physical(&mut ed.keyboard, &mut draft, ctx,
+                i18n::language() == i18n::Lang::SimplifiedChinese, LIMIT)
         } else {
             drain_reply_events(ctx);
-        }
+            false
+        };
 
         let p = ui.painter().with_clip_rect(bounds);
         p.rect_filled(bounds, 0.0, Color32::from_rgb(21, 28, 38));
@@ -326,7 +328,8 @@ impl Actions {
             osk::OskInput { back: routed && input.back, ..Default::default() }
         };
         let previous_keyboard = osk::painted_keyboard_rect(ctx);
-        let ops = osk::draw_overlay(&mut ed.keyboard, &child, theme, scale, bounds, now, t!("Done"), overlay_input);
+        let ops = osk::draw_bounded_overlay(&mut ed.keyboard, &draft, LIMIT,
+            &child, theme, scale, bounds, now, t!("Done"), overlay_input);
         // This context's keyboard receipt is scoped by viewport and paint
         // pass. Never borrow a last-frame estimate or the other layout.
         let keyboard = osk::painted_keyboard_rect(ctx).filter(|_| previous_keyboard.is_none());
@@ -345,7 +348,7 @@ impl Actions {
         // Back never borrows a field witness. On an occluded frame only this
         // exact Back can dismiss; the overlay still handles its own layers.
         let mut close = committed_pass && routed && (input.back || (owned && input.toggle))
-            && ops.contains(&osk::OverlayAction::Hide);
+            && ops.contains(osk::OverlayAction::Hide);
         let mut apply = false;
         if visible {
             let reappeared = std::mem::replace(&mut ed.concealed, false);
@@ -358,24 +361,27 @@ impl Actions {
             }
             ed.resume_focus(ctx, &self.draft);
             if owned && !close {
-                let single = ops.len() == 1;
-                for op in ops {
-                    let out = osk::apply_overlay_action(&mut ed.keyboard, &mut draft, op, Some(LIMIT), false);
-                    if out.hide { close = true; break; }
-                    if reply_review_allowed(out.submitted, single, composing,
-                        ed.keyboard.composing(), self.draft == draft, ed.keyboard.physical_draft_frame(ctx))
-                    {
-                        apply = true;
-                        break;
-                    }
-                    // No literal clipboard operation has a scoped provider receipt here.
+                let single = ops.single_action();
+                let out = ops.apply(&mut ed.keyboard, &mut draft, single);
+                close |= out.hide;
+                let word_rejected = physical_word_rejected || out.rejected_word;
+                if word_rejected {
+                    self.feedback = Some(REPLY_TOO_LONG);
+                } else if !close && reply_review_allowed(out.submitted, single, composing,
+                    ed.keyboard.composing(), self.draft == draft, ed.keyboard.physical_draft_frame(ctx))
+                {
+                    apply = true;
                 }
+                // No literal clipboard operation has a scoped provider receipt here.
                 if draft.chars().count() > LIMIT || draft.len() > 4000 {
                     ed.keyboard.sync_target(ed.target, &self.draft);
                     if let Some(saved) = before_edit { ed.keyboard.restore_activity_cursor(&self.draft, saved); }
                     ed.keyboard.discard_presses();
-                    self.feedback = Some("Reply is too long.");
+                    self.feedback = Some(REPLY_TOO_LONG);
                 } else {
+                    if !word_rejected && self.draft != draft && self.feedback == Some(REPLY_TOO_LONG) {
+                        self.feedback = None;
+                    }
                     self.draft = draft;
                 }
             }
@@ -411,6 +417,17 @@ impl Actions {
             if offer_ime && let Some(cursor_rect) = cursor_rect {
                 ime_target = Some((inner, cursor_rect));
             }
+        }
+        // The thread card is behind this private editor. Show a rejected
+        // composition here, in the current field's free band, without
+        // replacing the text/selection or drawing over the candidate rail.
+        if visible && !close && !apply && self.feedback == Some(REPLY_TOO_LONG)
+            && let (Some((field, _)), Some(dock)) = (detail_field.or(home_field), keyboard)
+            && let Some(notice) = reply_limit_notice_rect(bounds, field, dock, scale)
+        {
+            paint::line(&p.with_clip_rect(notice), notice.left_center(), egui::Align2::LEFT_CENTER,
+                &i18n::tr_dyn(REPLY_TOO_LONG), w::font(17.0 * scale),
+                Color32::from_rgb(255, 183, 160), notice.width());
         }
         if let Some((rect, cursor_rect)) = ime_target
             && rect.is_finite() && rect.is_positive() && cursor_rect.is_finite()
@@ -574,6 +591,27 @@ fn w52_wrapped_reply_uses_the_current_osk_band_for_mixed_text() {
     assert!(offsets[0] > 0.0 && offsets[1] >= offsets[0]);
 }
 
+
+fn reply_limit_notice_rect(bounds: Rect, field: Rect, dock: Rect, scale: f32) -> Option<Rect> {
+    let gap = 5.0 * scale;
+    let height = 24.0 * scale;
+    let (top, bottom) = if field.bottom() <= dock.top() {
+        (bounds.top(), dock.top().min(bounds.bottom()))
+    } else if field.top() >= dock.bottom() {
+        (dock.bottom().max(bounds.top()), bounds.bottom())
+    } else {
+        return None;
+    };
+    let y = if bottom - field.bottom() >= height + gap {
+        field.bottom() + gap
+    } else if field.top() - top >= height + gap {
+        field.top() - height - gap
+    } else {
+        return None;
+    };
+    let rect = Rect::from_min_size(pos2(field.left(), y), vec2(field.width(), height));
+    (bounds.contains_rect(rect) && rect.is_positive()).then_some(rect)
+}
 
 fn editor_field(ctx: &Context, bounds: Rect, scale: f32, keyboard: &osk::OskState) -> Option<(Rect,Rect)> {
     if !bounds.is_finite() || !bounds.is_positive() || !scale.is_finite() || scale<=0.0 {
@@ -907,6 +945,116 @@ fn w53_thread_reply_preserves_committed_selection_but_retires_preedit_on_blur() 
             assert!(ed.keyboard.activity_selection_range(&state.draft).is_none());
         });
         textures.finish(&mut out);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_dlc_filter_and_thread_reply_keep_pinyin_candidate_atomic_at_limit() {
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use crate::test_textures::FrameTextures;
+    use egui::{Event, Key, Modifiers, RawInput, ViewportId};
+
+    for (scale, detail) in [(1.0_f32, false), (1.5, true)] {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+            let scope = Id::new("bounded-pinyin-reply");
+            let draft = "🙂".repeat(LIMIT - 1);
+            let caret = 3;
+            let mut reply = Actions::default();
+            reply.draft = draft.clone();
+            reply.cursor = Some(osk::ActivityCursor::capture(&draft, caret, None, false));
+            fn painted_limit_notice(shape: &egui::Shape, label: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text == label,
+                    egui::Shape::Vec(items) => items.iter().any(|item| painted_limit_notice(item, label)),
+                    _ => false,
+                }
+            }
+            let label = i18n::tr_dyn(REPLY_TOO_LONG);
+            let mut step = |reply: &mut Actions, press: Option<Press>, events: Vec<Event>, open: bool| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 * 0.15;
+                let mut raw = RawInput { screen_rect: Some(bounds), time: Some(now),
+                    focused: true, events, ..Default::default() };
+                let viewport = raw.viewports.entry(ViewportId::ROOT).or_default();
+                viewport.native_pixels_per_point = Some(scale);
+                viewport.focused = Some(true);
+                let mut out = ctx.run_ui(raw, |ui| {
+                    if open { reply.open_editor(&ctx, scope); }
+                    let mut presses = press.into_iter().map(|p| (p, false)).collect();
+                    reply.route_editor(&ctx, &mut presses);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &ui::Theme::default(), now, scope, detail);
+                });
+                textures.finish(&mut out);
+                out.shapes.iter().any(|shape| painted_limit_notice(&shape.shape, &label))
+            };
+            step(&mut reply, None, vec![], true);
+            step(&mut reply, None, vec![], false);
+            let set_spelling = |reply: &mut Actions, raw| {
+                reply.editor.as_mut().unwrap().keyboard.seed_bounded_pinyin_fixture(raw);
+            };
+            let retained = |reply: &Actions, raw, page| {
+                let ed = reply.editor.as_ref().expect("rejected candidate must not close or submit the reply");
+                assert_eq!((reply.draft.as_str(), ed.keyboard.caret), (draft.as_str(), caret));
+                let (actual, actual_page, words) = ed.keyboard.bounded_pinyin_fixture();
+                assert_eq!((actual, actual_page), (raw,page));
+                assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+                words.first().copied()
+            };
+            let key_text = |key, text: &str| vec![
+                Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: Modifiers::NONE },
+                Event::Text(text.into()),
+            ];
+
+            set_spelling(&mut reply, "nihao");
+            step(&mut reply, None, vec![], false);
+            assert_eq!(retained(&reply, "nihao", 1), Some("你好"));
+            assert!(step(&mut reply, Some(Press::Y), vec![], false), "render localized rejection in the visible editor");
+            retained(&reply, "nihao", 1);
+            assert_eq!(reply.feedback, Some(REPLY_TOO_LONG));
+
+            set_spelling(&mut reply, "shijie");
+            step(&mut reply, None, vec![], false);
+            step(&mut reply, Some(Press::Rb), vec![], false);
+            step(&mut reply, None, vec![], false);
+            assert!(retained(&reply, "shijie", 2).unwrap().chars().count() > 1);
+            reply.feedback = None;
+            step(&mut reply, None, key_text(Key::Num1, "1"), false);
+            retained(&reply, "shijie", 2);
+            assert_eq!(reply.feedback, Some(REPLY_TOO_LONG));
+
+            set_spelling(&mut reply, "fps");
+            step(&mut reply, None, vec![], false);
+            assert_eq!(retained(&reply, "fps", 0), None);
+            reply.feedback = None;
+            step(&mut reply, None, key_text(Key::Space, " "), false);
+            retained(&reply, "fps", 0);
+            assert_eq!(reply.feedback, Some(REPLY_TOO_LONG));
+            reply.feedback = None;
+            step(&mut reply, Some(Press::Rt), vec![], false);
+            retained(&reply, "fps", 0);
+            assert_eq!(reply.feedback, Some(REPLY_TOO_LONG));
+
+            set_spelling(&mut reply, "shi");
+            step(&mut reply, None, vec![], false);
+            let word = retained(&reply, "shi", 1).unwrap();
+            assert_eq!(word.chars().count(), 1);
+            assert!(!step(&mut reply, Some(Press::Y), vec![], false), "accepted word clears the obsolete warning");
+            let ed = reply.editor.as_ref().expect("word selection must not review or send");
+            let offset = osk::char_to_byte(&draft, caret);
+            assert_eq!(reply.draft, format!("{}{word}{}", &draft[..offset], &draft[offset..]));
+            assert_eq!((reply.draft.chars().count(), ed.keyboard.caret), (LIMIT, caret + 1));
+            assert!(reply.draft.len() <= 4000 && !ed.keyboard.composing());
+            assert!(reply.feedback.is_none() && reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+        });
     }
 }
 

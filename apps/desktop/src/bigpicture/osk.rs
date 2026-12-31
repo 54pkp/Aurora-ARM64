@@ -1228,10 +1228,23 @@ impl CandidateUndo {
     }
 }
 
-// Only populated while painting the authorized controller alias keyboard.
+// Per-paint metadata for fields that require whole-word admission. The
+// renderer still emits the ordinary OverlayAction protocol for other owners.
 struct AliasOverlayEdit {
     room: usize,
-    chunks: Vec<std::ops::Range<usize>>,
+    chunks: Vec<BoundedOverlayChunk>,
+    rejected_word: bool,
+}
+
+impl AliasOverlayEdit {
+    fn new(room: usize) -> Self {
+        Self { room, chunks: Vec::new(), rejected_word: false }
+    }
+}
+
+struct BoundedOverlayChunk {
+    span: std::ops::Range<usize>,
+    before_candidate: Option<super::pinyin::Spelling>,
 }
 
 /// Actual launcher field identity; the ticket itself is owned only by this
@@ -1975,12 +1988,29 @@ impl OskState {
         !self.pinyin.is_empty()
     }
 
+    #[cfg(test)]
+    pub(super) fn seed_bounded_pinyin_fixture(&mut self, raw: &str) {
+        self.cancel_preedit();
+        self.set_active_layout(OskInputLanguage::ZhCnPinyin);
+        for ch in raw.chars() { self.pinyin.push(ch); }
+    }
+
+    #[cfg(test)]
+    pub(super) fn bounded_pinyin_fixture(&self) -> (&str, usize, &[&'static str]) {
+        (self.pinyin.preedit(), self.pinyin.page(), self.pinyin.candidates())
+    }
+
+    #[cfg(test)]
+    pub(super) fn painted_bounded_candidate_fixture(&self, slot: usize) -> Option<Rect> {
+        let id = Id::unique(("bp-osk-pinyin", slot + 2));
+        self.last_caps.iter().find_map(|&(cap, rect)| (cap == id).then_some(rect))
+    }
+
     #[cfg(any(test, target_os = "linux"))]
     pub(super) fn draft_spelling(&self) -> Option<super::pinyin::Spelling> {
         self.pinyin.spelling()
     }
 
-    #[cfg(any(test, target_os = "linux"))]
     pub(super) fn retry_rejected_word(&mut self, prior: Option<super::pinyin::Spelling>, actions: &[OverlayAction]) {
         // The warning can span frames. Never reverse paging, Back, or an
         // ordinary spelling edit just because the previous word was too long.
@@ -3347,7 +3377,7 @@ pub(super) fn edit_physical_segment(
         copy_allowed,
         composition_allowed: !guard_code && copy_allowed,
         chat_paste: false,
-        alias_max_chars: None,
+        alias_max_chars: None, candidate_limit: None,
     })
 }
 
@@ -3360,7 +3390,7 @@ pub(super) fn edit_launcher_physical_segment(
     edit_physical_with_managed_paste(state, text, ctx, arrows_navigate, split_tabs,
         PhysicalFieldPolicy {
             guard_code: false, copy_allowed, composition_allowed: copy_allowed,
-            chat_paste: false, alias_max_chars: None,
+            chat_paste: false, alias_max_chars: None, candidate_limit: None,
         }, managed)
 }
 
@@ -3374,7 +3404,7 @@ pub(super) fn edit_alias_physical(
         copy_allowed: true,
         composition_allowed: true,
         chat_paste: false,
-        alias_max_chars: Some(max_chars),
+        alias_max_chars: Some(max_chars), candidate_limit: None,
     });
     if state.preedit_edit_frame == Some(ctx.cumulative_frame_nr()) {
         state.reserve_physical_draft_frame(ctx);
@@ -3432,7 +3462,7 @@ pub(super) fn edit_launcher_chat_physical(
         copy_allowed: true,
         composition_allowed: true,
         chat_paste: true,
-        alias_max_chars: None,
+        alias_max_chars: None, candidate_limit: None,
     }, managed);
     if composing && !state.composing() && state.preedit_edit_frame == Some(ctx.cumulative_frame_nr()) {
         state.chat_preedit_retired_on = Some((ctx.viewport_id(), ctx.cumulative_frame_nr()));
@@ -3454,16 +3484,34 @@ pub(super) fn edit_template_search_physical(
         copy_allowed: false,
         composition_allowed: true,
         chat_paste: false,
-        alias_max_chars: None,
+        alias_max_chars: None, candidate_limit: None,
     });
 }
 
-struct PhysicalFieldPolicy {
+/// The activity reply retains its own existing policy for plain physical
+/// input, but a candidate or literal spelling is accepted as one bounded edit.
+pub(super) fn edit_bounded_reply_physical(
+    state: &mut OskState, text: &mut String, ctx: &egui::Context, chinese_ui: bool, max: usize,
+) -> bool {
+    state.configure_private_field_pinyin(true, chinese_ui);
+    let mut rejected_word = false;
+    edit_physical_with_policy(state, text, ctx, false, false, PhysicalFieldPolicy {
+        guard_code: false, copy_allowed: false, composition_allowed: true,
+        chat_paste: false, alias_max_chars: None, candidate_limit: Some((max, &mut rejected_word)),
+    });
+    if rejected_word {
+        state.reserve_physical_draft_frame(ctx);
+    }
+    rejected_word
+}
+
+struct PhysicalFieldPolicy<'a> {
     guard_code: bool,
     copy_allowed: bool,
     composition_allowed: bool,
     chat_paste: bool,
     alias_max_chars: Option<usize>,
+    candidate_limit: Option<(usize, &'a mut bool)>,
 }
 
 fn edit_physical_with_policy(
@@ -3472,7 +3520,7 @@ fn edit_physical_with_policy(
     ctx: &egui::Context,
     arrows_navigate: bool,
     split_tabs: bool,
-    policy: PhysicalFieldPolicy,
+    policy: PhysicalFieldPolicy<'_>,
 ) -> (bool, i8) {
     edit_physical_with_managed_paste(state, text, ctx, arrows_navigate, split_tabs, policy, None)
 }
@@ -3483,7 +3531,7 @@ fn edit_physical_with_managed_paste(
     ctx: &egui::Context,
     arrows_navigate: bool,
     split_tabs: bool,
-    PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed, chat_paste, alias_max_chars }: PhysicalFieldPolicy,
+    PhysicalFieldPolicy { guard_code, copy_allowed, composition_allowed, chat_paste, alias_max_chars, mut candidate_limit }: PhysicalFieldPolicy<'_>,
     managed: Option<String>,
 ) -> (bool, i8) {
     use egui::{Event, Key};
@@ -3733,27 +3781,28 @@ fn edit_physical_with_managed_paste(
             let visible_pick = !*raw_space && state.pinyin.candidates().get(*slot).is_some();
             if !state.pinyin.is_empty() && index == 0 && !navigating && !*repeat
                 && (raw_commit || (visible_pick && !has_paste)) {
-                if let Some(max) = alias_max_chars {
+                let candidate_max = alias_max_chars.or(candidate_limit.as_ref().map(|(max, _)| *max));
+                if let Some(max) = candidate_max {
                     let word = state.pinyin.candidates().get(*slot).copied()
                         .unwrap_or_else(|| state.pinyin.preedit());
                     if word.chars().count() > alias_room_for_insert(state, text, max) {
                         // The recognized candidate edge is consumed, but the
                         // composition, selection, and committed draft stay put.
+                        if let Some((_, rejected)) = candidate_limit.as_mut() { **rejected = true; }
                         continue;
                     }
                 }
                 state.reset_preedit_keys();
                 if let Some(word) = state.pinyin.commit(*slot) {
-                    handled = insert_physical_candidate(state, text, word, alias_max_chars, undo_scope);
+                    handled = insert_physical_candidate(state, text, word, candidate_max, undo_scope);
                 } else if raw_commit {
                     // Space also mirrors the OSK's literal spelling fallback.
                     // A formerly visible slot never falls back to raw text.
                     let raw = state.pinyin.preedit().to_owned();
-                    if alias_max_chars.is_some_and(|max| raw.chars().count() > alias_room_for_insert(state, text, max)) {
-                        continue;
-                    }
+                    // The exact raw spelling has already passed the shared
+                    // budget check above on this same synchronous edit.
                     state.pinyin.clear();
-                    handled = insert_text_at_caret(state, text, &raw, alias_max_chars, false);
+                    handled = insert_text_at_caret(state, text, &raw, candidate_max, false);
                 }
                 // A physical pick can turn the focused word key into
                 // Send before the next pad press. Keep suffixes usable.
@@ -5459,11 +5508,14 @@ fn alias_can_emit_chunk(state: &OskState, out: &[OverlayAction], text: &str) -> 
     })
 }
 
-fn emit_overlay_chunk(state: &mut OskState, out: &mut Vec<OverlayAction>, text: &str) {
+fn emit_overlay_chunk(
+    state: &mut OskState, out: &mut Vec<OverlayAction>, text: &str,
+    before_candidate: Option<super::pinyin::Spelling>,
+) {
     let start = out.len();
     out.extend(text.chars().map(OverlayAction::Char));
     if start < out.len() && let Some(edit) = state.alias_overlay_edit.as_mut() {
-        edit.chunks.push(start..out.len());
+        edit.chunks.push(BoundedOverlayChunk { span: start..out.len(), before_candidate });
     }
 }
 
@@ -5472,9 +5524,16 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         let word = state.pinyin.candidates().get(index).copied()
             .or_else(|| (index == 0).then(|| state.pinyin.preedit()));
         if word.is_some_and(|word| !alias_can_emit_chunk(state, out, word)) {
+            if let Some(edit) = state.alias_overlay_edit.as_mut() {
+                // A competing caret/shortcut makes the budget unknown,
+                // which is not by itself an over-limit result.
+                edit.rejected_word |= out.iter().all(|action| matches!(action, OverlayAction::Char(_)));
+            }
             return;
         }
     }
+    let before_candidate = state.alias_overlay_edit.as_ref()
+        .and_then(|_| state.pinyin.spelling());
     // Direct pointer candidate selection bypasses compose, including when
     // it commits only a prefix and leaves a different spelling suffix.
     state.physical_backspace = None;
@@ -5488,7 +5547,7 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         if !state.composing() {
             state.retire_word_focus();
         }
-        emit_overlay_chunk(state, out, word);
+        emit_overlay_chunk(state, out, word, before_candidate);
     } else if index == 0 {
         // An unmatched sequence can still be entered literally.
         state.discard_presses();
@@ -5496,8 +5555,7 @@ fn commit_candidate(state: &mut OskState, index: usize, out: &mut Vec<OverlayAct
         state.alt = false;
         if state.alias_overlay_edit.is_some() {
             let raw = state.pinyin.preedit().to_owned();
-            if !alias_can_emit_chunk(state, out, &raw) { return; }
-            emit_overlay_chunk(state, out, &raw);
+            emit_overlay_chunk(state, out, &raw, before_candidate);
         } else {
             out.extend(state.pinyin.preedit().chars().map(OverlayAction::Char));
         }
@@ -5703,50 +5761,97 @@ pub fn draw_overlay(
     draw_overlay_for_chat(state, ui, t, s, screen, now, go_label, input, None).0
 }
 
-/// The controller alias uses the standard overlay but treats each committed
-/// candidate or joined literal as one insertion, not a sequence of caps.
+/// Prepared actions belong to this draw only; their owner must still verify
+/// visibility and focus before applying them, just as for an ordinary overlay.
+pub(super) struct BoundedOverlayActions {
+    actions: Vec<OverlayAction>,
+    edit: AliasOverlayEdit,
+    max: usize,
+}
+
+#[derive(Default)]
+pub(super) struct BoundedOverlayOutcome {
+    pub hide: bool,
+    pub submitted: bool,
+    pub rejected_word: bool,
+}
+
+impl BoundedOverlayActions {
+    pub(super) fn contains(&self, action: OverlayAction) -> bool {
+        self.actions.contains(&action)
+    }
+
+    pub(super) fn single_action(&self) -> bool {
+        self.actions.len() == 1
+    }
+
+    pub(super) fn apply(
+        self, state: &mut OskState, text: &mut String, stop_on_submit: bool,
+    ) -> BoundedOverlayOutcome {
+        apply_bounded_overlay_edits(state, text, self.max, &self.actions, self.edit, stop_on_submit)
+    }
+}
+
+/// Draw with the live draft's replacement budget, so an over-limit candidate
+/// does not consume its preedit or page. This does not publish any text.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_bounded_overlay(
+    state: &mut OskState, text: &str, max: usize,
+    ui: &Ui, t: &Theme, s: f32, screen: Rect, now: f64, go_label: &str, input: OskInput,
+) -> BoundedOverlayActions {
+    state.alias_overlay_edit = Some(AliasOverlayEdit::new(alias_room_for_insert(state, text, max)));
+    let actions = draw_overlay(state, ui, t, s, screen, now, go_label, input);
+    let edit = state.alias_overlay_edit.take().unwrap_or_else(|| AliasOverlayEdit::new(0));
+    BoundedOverlayActions { actions, edit, max }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn edit_alias_overlay(
     state: &mut OskState, text: &mut String, max: usize,
     ui: &Ui, t: &Theme, s: f32, screen: Rect, now: f64, go_label: &str, input: OskInput,
 ) -> bool {
-    state.alias_overlay_edit = Some(AliasOverlayEdit {
-        room: alias_room_for_insert(state, text, max), chunks: Vec::new(),
-    });
-    let actions = draw_overlay(state, ui, t, s, screen, now, go_label, input);
-    let Some(edit) = state.alias_overlay_edit.take() else { return false; };
-    apply_alias_overlay_edits(state, text, max, &actions, edit.chunks)
+    let batch = draw_bounded_overlay(state, text, max, ui, t, s, screen, now, go_label, input);
+    let result = batch.apply(state, text, true);
+    result.hide || result.submitted
 }
 
-fn apply_alias_overlay_edits(
+fn apply_bounded_overlay_edits(
     state: &mut OskState, text: &mut String, max: usize,
-    actions: &[OverlayAction], chunks: Vec<std::ops::Range<usize>>,
-) -> bool {
-    let mut chunks = chunks.into_iter().peekable();
+    actions: &[OverlayAction], edit: AliasOverlayEdit, stop_on_submit: bool,
+) -> BoundedOverlayOutcome {
+    let mut result = BoundedOverlayOutcome { rejected_word: edit.rejected_word, ..Default::default() };
+    let mut chunks = edit.chunks.into_iter().peekable();
     let mut index = 0;
     while let Some(&action) = actions.get(index) {
-        if chunks.peek().is_some_and(|span| span.start == index) {
-            let span = chunks.next().expect("current candidate span");
-            let Some(actions) = actions.get(span.clone()) else { return false; };
+        if chunks.peek().is_some_and(|chunk| chunk.span.start == index) {
+            let BoundedOverlayChunk { span, before_candidate } = chunks.next().expect("current candidate span");
+            let Some(actions) = actions.get(span.clone()) else { break; };
             let literal: String = actions.iter().filter_map(|action| match action {
                 OverlayAction::Char(ch) => Some(*ch),
                 _ => None,
             }).collect();
-            if literal.chars().count() == span.len()
-                && span.len() <= alias_room_for_insert(state, text, max)
-            {
+            if literal.chars().count() == span.len() && span.len() <= alias_room_for_insert(state, text, max) {
                 insert_text_at_caret(state, text, &literal, Some(max), false);
                 state.consume_shift();
                 state.alt = false;
+            } else if let Some(spelling) = before_candidate {
+                // The activity painter can retire its selection between
+                // drawing and applying. Recheck against the actual draft;
+                // never insert a prefix or turn the failed pick into Submit.
+                state.retry_rejected_word(Some(spelling), actions);
+                result.rejected_word = true;
+                break;
             }
             index = span.end;
         } else {
-            let result = apply_overlay_action(state, text, action, Some(max), false);
-            if result.hide || result.submitted { return true; }
+            let outcome = apply_overlay_action(state, text, action, Some(max), false);
+            if outcome.hide { result.hide = true; break; }
+            result.submitted |= outcome.submitted;
+            if outcome.submitted && stop_on_submit { break; }
             index += 1;
         }
     }
-    false
+    result
 }
 
 /// The explicit chat caller is the only source of account assets. The result
@@ -9110,7 +9215,7 @@ fn draw_panel(
             KeyOp::InsertText(text) => {
                 if alias_can_emit_chunk(state, &actions, text) {
                     state.cancel_preedit();
-                    emit_overlay_chunk(state, &mut actions, text);
+                    emit_overlay_chunk(state, &mut actions, text, None);
                 }
             }
             KeyOp::Candidate(index) => commit_candidate(state, index, &mut actions),
@@ -11061,7 +11166,7 @@ mod tests {
         let before = text.clone();
         keyboard.caret = 1;
         let mut actions = Vec::new();
-        keyboard.alias_overlay_edit = Some(AliasOverlayEdit { room: 1, chunks: Vec::new() });
+        keyboard.alias_overlay_edit = Some(AliasOverlayEdit::new(1));
         compose(&mut keyboard, OverlayAction::Submit, &mut actions);
         assert!(actions.is_empty());
         assert_eq!(text, before);
@@ -11069,15 +11174,34 @@ mod tests {
         assert_eq!(keyboard.caret, 1);
 
         let _ = apply_overlay_action(&mut keyboard, &mut text, OverlayAction::SelectAll, Some(80), false);
-        keyboard.alias_overlay_edit = Some(AliasOverlayEdit {
-            room: alias_room_for_insert(&keyboard, &text, 80), chunks: Vec::new(),
-        });
+        keyboard.alias_overlay_edit = Some(AliasOverlayEdit::new(alias_room_for_insert(&keyboard, &text, 80)));
         compose(&mut keyboard, OverlayAction::Submit, &mut actions);
         let edit = keyboard.alias_overlay_edit.take().unwrap();
-        assert_eq!(edit.chunks, vec![0..2]);
-        assert!(!apply_alias_overlay_edits(&mut keyboard, &mut text, 80, &actions, edit.chunks));
+        assert_eq!(edit.chunks.iter().map(|chunk| chunk.span.clone()).collect::<Vec<_>>(), vec![0..2]);
+        let outcome = apply_bounded_overlay_edits(&mut keyboard, &mut text, 80, &actions, edit, true);
+        assert!(!outcome.hide && !outcome.submitted && !outcome.rejected_word);
         assert_eq!((text.as_str(), keyboard.caret, keyboard.selected_all), ("你好", 2, false));
         assert_eq!(keyboard.pinyin.preedit(), "youxi");
+    }
+
+    #[test]
+    fn w53_bounded_overlay_rechecks_replacement_budget_before_inserting() {
+        let mut keyboard = OskState::local_draft();
+        preedit(&mut keyboard, "nihao");
+        let mut text = "xyz".to_owned();
+        keyboard.caret = 1;
+        keyboard.selected_all = true;
+        keyboard.alias_overlay_edit = Some(AliasOverlayEdit::new(4));
+        let mut actions = Vec::new();
+        compose(&mut keyboard, OverlayAction::Submit, &mut actions);
+        assert_eq!(actions, vec![OverlayAction::Char('你'), OverlayAction::Char('好')]);
+        let edit = keyboard.alias_overlay_edit.take().unwrap();
+        // The current paint invalidated the old selection before applying.
+        keyboard.selected_all = false;
+        let out = apply_bounded_overlay_edits(&mut keyboard, &mut text, 4, &actions, edit, true);
+        assert!(out.rejected_word && !out.hide && !out.submitted);
+        assert_eq!((text.as_str(), keyboard.caret, keyboard.selected_all), ("xyz", 1, false));
+        assert_eq!((keyboard.pinyin.preedit(), keyboard.pinyin.page()), ("nihao", 1));
     }
 
     #[test]
@@ -11087,13 +11211,14 @@ mod tests {
         keyboard.caret = 1;
         let joined = "👩‍💻";
         let mut actions = Vec::new();
-        keyboard.alias_overlay_edit = Some(AliasOverlayEdit { room: 2, chunks: Vec::new() });
+        keyboard.alias_overlay_edit = Some(AliasOverlayEdit::new(2));
         assert!(!alias_can_emit_chunk(&keyboard, &actions, joined));
-        keyboard.alias_overlay_edit = Some(AliasOverlayEdit { room: 3, chunks: Vec::new() });
+        keyboard.alias_overlay_edit = Some(AliasOverlayEdit::new(3));
         assert!(alias_can_emit_chunk(&keyboard, &actions, joined));
-        emit_overlay_chunk(&mut keyboard, &mut actions, joined);
+        emit_overlay_chunk(&mut keyboard, &mut actions, joined, None);
         let edit = keyboard.alias_overlay_edit.take().unwrap();
-        assert!(!apply_alias_overlay_edits(&mut keyboard, &mut text, 80, &actions, edit.chunks));
+        let outcome = apply_bounded_overlay_edits(&mut keyboard, &mut text, 80, &actions, edit, true);
+        assert!(!outcome.hide && !outcome.submitted && !outcome.rejected_word);
         assert_eq!(text, format!("前{joined}{}末", "x".repeat(75)));
         assert_eq!((text.chars().count(), keyboard.caret), (80, 4));
     }
