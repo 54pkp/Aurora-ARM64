@@ -3703,10 +3703,25 @@ mod tests {
             vec![(egui::ViewportId::ROOT, Duration::ZERO)],
             "visible join on cold bytes must wake ROOT exactly once"
         );
-        let queued_b = run_home(
+        // The immediate visible-bytes wake leaves one settling pass in egui.
+        // It must still draw A while admitting B once; the following pass,
+        // with the same job parked, exposes the real bounded decode retry.
+        let completion_b = run_home(
             &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
             Some(1), 52.83, true, 1,
         );
+        assert_eq!(completion_b.delay, Duration::ZERO);
+        assert_eq!(completion_b.drawn.len(), 1);
+        assert_eq!((completion_b.drawn[0].0, &completion_b.drawn[0].2), (a_id, &a_mesh));
+        assert!(!completion_b.uploaded_uris.contains(&b_join_cold_uri));
+        assert_eq!(sized.test_queued_jobs(), 1);
+        assert_eq!(sized.test_pending_waiters(&b_join_cold_uri), Some(1));
+        let queued_b = run_home(
+            &mut textures, &mut backdrop, &[card_a.clone(), card_b_join_cold.clone()],
+            Some(1), 52.835, true, 1,
+        );
+        assert_eq!(queued_b.drawn, completion_b.drawn);
+        assert!(!queued_b.uploaded_uris.contains(&b_join_cold_uri));
         assert_eq!(sized.test_queued_jobs(), 1);
         assert_eq!(sized.test_pending_waiters(&b_join_cold_uri), Some(1));
         assert!(
@@ -3972,7 +3987,12 @@ mod tests {
             vec![(other_vp, Duration::ZERO)],
             "only secondary viewport wakes when shared cold bytes finish"
         );
-        let (c1_pending, _, c1_delay) = poll_other_vp(&mut textures, &b_shared_cold_uri, 222.07);
+        let (c1_completion, c1_uploads, c1_wake) =
+            poll_other_vp(&mut textures, &b_shared_cold_uri, 222.07);
+        assert!(c1_completion.is_none() && c1_uploads.iter().all(|u| u != &b_shared_cold_uri));
+        assert_eq!(c1_wake, Duration::ZERO, "visible bytes wake is viewport-local");
+        assert_eq!(sized.test_queued_jobs(), 1);
+        let (c1_pending, _, c1_delay) = poll_other_vp(&mut textures, &b_shared_cold_uri, 222.075);
         assert!(c1_pending.is_none());
         assert!(c1_delay > Duration::ZERO && c1_delay <= Duration::from_millis(325));
         assert_eq!(sized.test_queued_jobs(), 1);
@@ -3987,7 +4007,12 @@ mod tests {
         let _ = mount_static_a(&mut textures, &mut backdrop, 230.0, 4, &mut queue);
         assert!(poll_other_vp(&mut textures, &b_shared_sized_uri, 282.0).0.is_none());
         w53_drive_cache(&rt, &cache, &b_shared_sized_url);
-        assert!(poll_other_vp(&mut textures, &b_shared_sized_uri, 282.01).0.is_none());
+        let (c2_completion, _, c2_wake) = poll_other_vp(&mut textures, &b_shared_sized_uri, 282.01);
+        assert!(c2_completion.is_none());
+        assert_eq!(c2_wake, Duration::ZERO);
+        let (c2_pending, _, c2_delay) = poll_other_vp(&mut textures, &b_shared_sized_uri, 282.015);
+        assert!(c2_pending.is_none());
+        assert!(c2_delay > Duration::ZERO && c2_delay <= Duration::from_millis(325));
         assert_eq!(sized.test_queued_jobs(), 1);
         assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1));
         let root_warm_c2 = run_home(
