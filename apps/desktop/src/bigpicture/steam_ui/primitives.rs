@@ -1484,6 +1484,26 @@ fn layout_single_line(
     Some(p.layout_job(job))
 }
 
+fn layout_dropdown_option(
+    p: &Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+    max_rows: usize,
+) -> Option<Arc<Galley>> {
+    if text.is_empty() {
+        return None;
+    }
+    let width = if max_w.is_finite() { max_w.max(1.0) } else { 1.0 };
+    let rows = max_rows.max(1);
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, width);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = rows == 1;
+    job.wrap.overflow_character = Some('…');
+    Some(p.layout_job(job))
+}
+
 fn paint_row_titles(
     p: &Painter,
     bounds: Rect,
@@ -2547,7 +2567,7 @@ fn sp_modal_shell_chrome(
     let dismissed_outside = sp_modal_outside_clicked(ui, screen, card_rect, |idx| {
         Id::unique(("sp-modal-outside", modal_key, idx))
     });
-    let content_rect = paint_sp_modal_shell(ui.painter(), screen, card_rect, scrim, title, s, 1.0);
+    let content_rect = paint_sp_modal_shell(ui.painter(), screen, card_rect, scrim, title, s, 1.0, None);
     SpModalChrome {
         content_rect,
         dismissed_outside,
@@ -2582,6 +2602,33 @@ fn sp_modal_outside_clicked(
     clicked
 }
 
+fn sp_modal_header_metrics(
+    p: &Painter,
+    title: &str,
+    s: f32,
+    text_scale: f32,
+    max_title_w: f32,
+) -> (f32, f32) {
+    if title.is_empty() {
+        return (0.0, 0.0);
+    }
+    let title_size = SpTypography::PAGE_TITLE * s * text_scale;
+    if text_scale <= 1.0 {
+        return (48.0 * s, title_size);
+    }
+    let measured_h = layout_single_line(
+        p,
+        title,
+        w::font_bold(title_size),
+        Color32::WHITE,
+        max_title_w,
+    )
+    .map_or(0.0, |g| g.size().y);
+    let header_h = (48.0 * s * text_scale).max((measured_h + 16.0 * s).ceil());
+    (header_h, title_size)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_sp_modal_shell(
     painter: &Painter,
     screen: Rect,
@@ -2590,6 +2637,7 @@ fn paint_sp_modal_shell(
     title: Option<&str>,
     s: f32,
     opacity: f32,
+    header_height_override: Option<f32>,
 ) -> Rect {
     let p = painter.with_clip_rect(screen);
     let scrim = SpPalette::MODAL_SCRIM_40.gamma_multiply(scrim_extent);
@@ -2620,15 +2668,24 @@ fn paint_sp_modal_shell(
     );
 
     if let Some(t) = title.filter(|t| !t.is_empty()) {
-        let header_h = (48.0 * s).min(card_rect.height());
         let pad_x = 16.0 * s;
-        let title_size = (SpTypography::PAGE_TITLE * s).min((header_h * 0.55).max(12.0));
+        let avail_title_w = (card_rect.width() - pad_x * 2.0).max(1.0);
+        let text_scale = super::settings_paint::text_scale_factor(
+            super::settings_paint::native_text_scale_pct(p.ctx()),
+        );
+        let (measured_header_h, scaled_title_size) =
+            sp_modal_header_metrics(&p, t, s, text_scale, avail_title_w);
+        let header_h = header_height_override
+            .filter(|h| h.is_finite() && *h >= 0.0)
+            .unwrap_or(measured_header_h)
+            .min(card_rect.height());
+        let title_size = scaled_title_size.min((header_h * 0.55).max(12.0));
         if let Some(tg) = layout_single_line(
             &p,
             t,
             w::font_bold(title_size),
             SpPalette::HIGH_EMPHASIS.gamma_multiply(opacity),
-            (card_rect.width() - pad_x * 2.0).max(1.0),
+            avail_title_w,
         ) {
             let header_rect = Rect::from_min_size(card_rect.min, vec2(card_rect.width(), header_h));
             let hp = p.with_clip_rect(header_rect.intersect(p.clip_rect()));
@@ -2815,22 +2872,30 @@ struct SpDropdownPress {
     outside: bool,
     rest_list: Rect,
     viewport: Rect,
+    text_pct: u8,
 }
 
-/// The same transformed list, row rectangles and clip feed the painter and the picker.
+/// The same transformed list, cumulative row bands and clip feed the painter and the picker.
 #[derive(Clone, Copy)]
-struct SpDropdownGeometry {
+struct SpDropdownGeometry<'a> {
     list: Rect,
     clip: Rect,
-    row_h: f32,
+    row_offsets: &'a [f32],
     scroll: f32,
 }
 
-impl SpDropdownGeometry {
+impl SpDropdownGeometry<'_> {
     fn row(self, index: usize) -> Rect {
-        Rect::from_min_size(
-            pos2(self.list.left(), self.list.top() + index as f32 * self.row_h - self.scroll),
-            vec2(self.list.width(), self.row_h),
+        let top = self.row_offsets.get(index).copied().unwrap_or(0.0);
+        let bottom = self
+            .row_offsets
+            .get(index + 1)
+            .copied()
+            .unwrap_or(top)
+            .max(top);
+        Rect::from_min_max(
+            pos2(self.list.left(), self.list.top() + top - self.scroll),
+            pos2(self.list.right(), self.list.top() + bottom - self.scroll),
         )
     }
 
@@ -2868,12 +2933,14 @@ fn dropdown_pointer_stayed(ui: &Ui, pressed: bool, inside: impl Fn(Pos2) -> bool
 }
 
 /// Resting geometry of an owned picker, independent of its entrance animation.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct SpDropdownRestGeometry {
     list: Rect,
     viewport: Rect,
     scale: f32,
     pixels_per_point: f32,
+    text_pct: u8,
+    row_offsets: Vec<f32>,
 }
 
 #[derive(Clone)]
@@ -3102,29 +3169,112 @@ fn dropdown_overlay(
         return finish(state, focus, SpDropdownOutcome::Cancelled);
     }
     let s = sanitize_scale(scale);
-    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
-    let header_h = if title.is_empty() { 0.0 } else { 48.0 * s };
+    let text_pct = super::settings_paint::native_text_scale_pct(ctx);
+    let text_scale = super::settings_paint::text_scale_factor(text_pct);
+    let base_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let pad_y = 8.0 * s;
     let pad_x = 8.0 * s;
+    let item_pad_x = 14.0 * s;
     let max_card_w = (420.0 * s).min(screen.width() * 0.90);
     let min_card_w = (SpMetrics::CONTEXT_MENU_MIN_WIDTH * s).min(max_card_w);
 
     let p = ui.painter();
-    let label_font = w::font_medium(SpTypography::FIELD_LABEL * s);
+    let title_font_size = SpTypography::PAGE_TITLE * s * text_scale;
+    let label_font = w::font_medium(SpTypography::FIELD_LABEL * s * text_scale);
+    let check_font_size = 16.0 * s * text_scale;
+    let extra_option_w = if text_scale <= 1.0 {
+        72.0 * s
+    } else {
+        46.0 * s + 26.0 * s * text_scale
+    };
     let mut max_text_w = if title.is_empty() {
         0.0
     } else {
-        paint::text_width(p, title, w::font_bold(SpTypography::PAGE_TITLE * s)) + 32.0 * s
+        paint::text_width(p, title, w::font_bold(title_font_size)) + 32.0 * s
     };
     for opt in options {
-        let w_px = paint::text_width(p, opt, label_font.clone()) + 72.0 * s;
+        let w_px = paint::text_width(p, opt, label_font.clone()) + extra_option_w;
         if w_px > max_text_w {
             max_text_w = w_px;
         }
     }
     let card_w = max_text_w.clamp(min_card_w, max_card_w.max(min_card_w));
-    let ideal_h = header_h + pad_y * 2.0 + row_h * (options.len() as f32);
-    let card_h = ideal_h.min(screen.height() * 0.85);
+    let max_card_h = screen.height() * 0.85;
+    let header_h = if title.is_empty() {
+        0.0
+    } else {
+        let title_avail_w = (card_w - 32.0 * s).max(1.0);
+        let (desired_header_h, _) =
+            sp_modal_header_metrics(p, title, s, text_scale, title_avail_w);
+        if text_scale <= 1.0 {
+            desired_header_h
+        } else {
+            let max_header_h = (max_card_h - pad_y * 2.0 - base_row_h).max(48.0 * s);
+            desired_header_h.min(max_header_h)
+        }
+    };
+    let list_w = card_w - pad_x * 2.0;
+    let max_list_h = max_card_h - header_h - pad_y * 2.0;
+    if !list_w.is_finite() || list_w <= 0.0 || !max_list_h.is_finite() || max_list_h <= 0.0 {
+        return finish(state, focus, SpDropdownOutcome::Cancelled);
+    }
+    let row_cap = max_list_h.max(base_row_h);
+    let line_h = p
+        .layout_no_wrap("Mg".to_owned(), label_font.clone(), Color32::WHITE)
+        .size()
+        .y
+        .max(1.0);
+    let row_pad_y = (8.0 * s).min(((row_cap - line_h) * 0.5).max(0.0));
+    let max_option_rows = (((row_cap - row_pad_y * 2.0) / line_h).floor() as usize).max(1);
+    let check_reserved_px = if text_scale <= 1.0 {
+        26.0 * s
+    } else {
+        (26.0 * s * text_scale).min(((list_w - item_pad_x * 2.0) * 0.35).max(0.0))
+    };
+
+    let mut row_offsets = Vec::with_capacity(options.len() + 1);
+    let mut row_max_rows = Vec::with_capacity(options.len());
+    row_offsets.push(0.0);
+    for (idx, opt) in options.iter().enumerate() {
+        let check_reserved = if idx == selected { check_reserved_px } else { 0.0 };
+        let text_max_w = (list_w - item_pad_x * 2.0 - check_reserved).max(1.0);
+        let mut allowed_rows = max_option_rows;
+        let mut galley = layout_dropdown_option(
+            p,
+            opt,
+            label_font.clone(),
+            Color32::WHITE,
+            text_max_w,
+            allowed_rows,
+        );
+        while allowed_rows > 1
+            && galley
+                .as_ref()
+                .is_some_and(|g| g.size().y > row_cap - 2.0)
+        {
+            allowed_rows -= 1;
+            galley = layout_dropdown_option(
+                p,
+                opt,
+                label_font.clone(),
+                Color32::WHITE,
+                text_max_w,
+                allowed_rows,
+            );
+        }
+        let row_h_i = match galley {
+            Some(ref g) if text_scale > 1.0 || g.rows.len() > 1 => base_row_h
+                .max((g.size().y + row_pad_y * 2.0).ceil())
+                .clamp(base_row_h, row_cap),
+            _ => base_row_h,
+        };
+        let next_y = row_offsets[idx] + row_h_i;
+        row_offsets.push(next_y);
+        row_max_rows.push(allowed_rows);
+    }
+    let total_list_h = *row_offsets.last().unwrap_or(&0.0);
+    let ideal_h = header_h + pad_y * 2.0 + total_list_h;
+    let card_h = ideal_h.min(max_card_h);
     let card_rect = Rect::from_center_size(screen.center(), vec2(card_w, card_h));
     let list_rect = Rect::from_min_max(
         pos2(card_rect.left() + pad_x, card_rect.top() + header_h + pad_y),
@@ -3158,17 +3308,19 @@ fn dropdown_overlay(
     let focused_idx = (0..options.len())
         .find(|&i| Some(opt_id(i)) == focus.current)
         .unwrap_or(clamped_sel);
-    let total_list_h = row_h * options.len() as f32;
+    let focused_top = row_offsets[focused_idx];
+    let focused_bottom = row_offsets[focused_idx + 1];
+    let focused_center = (focused_top + focused_bottom) * 0.5;
     let max_scroll = (total_list_h - list_rect.height()).max(0.0);
     if state.exit.is_none() && (fresh || !had_valid_focus) {
-        state.scroll =
-            ((focused_idx as f32 + 0.5) * row_h - list_rect.height() * 0.5).clamp(0.0, max_scroll);
+        state.scroll = (focused_center - list_rect.height() * 0.5).clamp(0.0, max_scroll);
     } else if state.exit.is_none() && process_input && focus.moved {
-        let row_top = focused_idx as f32 * row_h;
-        state.scroll = if row_top < state.scroll {
-            row_top
-        } else if row_top + row_h > state.scroll + list_rect.height() {
-            row_top + row_h - list_rect.height()
+        state.scroll = if focused_bottom - focused_top > list_rect.height() {
+            (focused_center - list_rect.height() * 0.5).clamp(0.0, max_scroll)
+        } else if focused_top < state.scroll {
+            focused_top
+        } else if focused_bottom > state.scroll + list_rect.height() {
+            focused_bottom - list_rect.height()
         } else {
             state.scroll
         };
@@ -3182,8 +3334,12 @@ fn dropdown_overlay(
             viewport,
             scale: s,
             pixels_per_point: ctx.pixels_per_point(),
+            text_pct,
+            row_offsets: row_offsets.clone(),
         };
-        state.owned_rest.replace(rest).is_some_and(|old| old != rest)
+        let changed = state.owned_rest.as_ref().is_some_and(|old| old != &rest);
+        state.owned_rest = Some(rest);
+        changed
     } else {
         false
     };
@@ -3290,6 +3446,7 @@ fn dropdown_overlay(
             || (!down && !pressed && !released)
             || state.pointer.is_some_and(|press| {
                 press.rest_list != list_rect || press.viewport != viewport
+                    || press.text_pct != text_pct
                     || (!press.dragged && press.scroll_origin != state.scroll)
             })
         {
@@ -3299,7 +3456,7 @@ fn dropdown_overlay(
             && let Some(origin) = origin.filter(|point| viewport.contains(*point))
         {
             let geometry = SpDropdownGeometry {
-                list: entry_list, clip: entry_clip, row_h, scroll: state.scroll,
+                list: entry_list, clip: entry_clip, row_offsets: &row_offsets, scroll: state.scroll,
             };
             state.pointer = Some(SpDropdownPress {
                 origin,
@@ -3312,6 +3469,7 @@ fn dropdown_overlay(
                 outside: !entry_card.contains(origin),
                 rest_list: list_rect,
                 viewport,
+                text_pct,
             });
         }
         if let Some(press) = state.pointer.as_mut()
@@ -3358,7 +3516,7 @@ fn dropdown_overlay(
             }
         }
         let geometry = SpDropdownGeometry {
-            list: entry_list, clip: entry_clip, row_h, scroll: state.scroll,
+            list: entry_list, clip: entry_clip, row_offsets: &row_offsets, scroll: state.scroll,
         };
         if let Some(press) = state.pointer.as_mut() {
             if let Some(idx) = press.option {
@@ -3394,7 +3552,8 @@ fn dropdown_overlay(
     let offset = vec2(0.0, (opacity - 1.0) * 8.0 * s);
     let visual_list = list_rect.translate(offset);
     let mut geometry = SpDropdownGeometry {
-        list: visual_list, clip: visual_list.intersect(viewport), row_h, scroll: state.scroll,
+        list: visual_list, clip: visual_list.intersect(viewport),
+        row_offsets: &row_offsets, scroll: state.scroll,
     };
     let mut picked = None;
     if state.exit.is_none() {
@@ -3418,9 +3577,8 @@ fn dropdown_overlay(
             && !wheel_event && !pointer_flow
         {
             if focus.last_dir.is_some() || !geometry.selectable(focused_idx) {
-                let focused_top = focused_idx as f32 * row_h;
                 state.scroll =
-                    (focused_top + (row_h - list_rect.height()) * 0.5).clamp(0.0, max_scroll);
+                    (focused_center - list_rect.height() * 0.5).clamp(0.0, max_scroll);
                 geometry.scroll = state.scroll;
                 state.pointer = None;
             } else {
@@ -3482,6 +3640,7 @@ fn dropdown_overlay(
         (!title.is_empty()).then_some(title),
         s,
         opacity,
+        (!title.is_empty()).then_some(header_h),
     );
 
     let cr = corner_radius(SpMetrics::RADIUS_SM * s);
@@ -3491,7 +3650,8 @@ fn dropdown_overlay(
 
     for (idx, opt) in options.iter().enumerate() {
         let row_rect = geometry.row(idx);
-        if !row_rect.intersect(geometry.clip).is_positive() {
+        let visible_row = row_rect.intersect(geometry.clip);
+        if !visible_row.is_positive() {
             continue;
         }
         let is_selected = idx == selected;
@@ -3522,17 +3682,24 @@ fn dropdown_overlay(
         } else {
             SpPalette::FIELD_LABEL
         });
-        let item_pad_x = 14.0 * s;
-        let check_reserved = if is_selected { 26.0 * s } else { 0.0 };
-        let max_w = (row_rect.width() - item_pad_x * 2.0 - check_reserved).max(1.0);
-        if let Some(lg) = layout_single_line(&row_p, opt, label_font.clone(), ink, max_w) {
+        let check_reserved = if is_selected { check_reserved_px } else { 0.0 };
+        let max_w = (list_w - item_pad_x * 2.0 - check_reserved).max(1.0);
+        let item_p = row_p.with_clip_rect(visible_row);
+        if let Some(lg) = layout_dropdown_option(
+            &item_p,
+            opt,
+            label_font.clone(),
+            ink,
+            max_w,
+            row_max_rows[idx],
+        ) {
             let l_pos = Align2::LEFT_CENTER
                 .anchor_size(
                     pos2(row_rect.left() + item_pad_x, row_rect.center().y),
                     lg.size(),
                 )
                 .min;
-            row_p.galley(l_pos, lg, ink);
+            item_p.galley(l_pos, lg, ink);
         }
         if is_selected {
             let check_color = tint(if is_focused {
@@ -3540,14 +3707,18 @@ fn dropdown_overlay(
             } else {
                 SpPalette::BLUE_8
             });
-            let cg = row_p.layout_no_wrap(icons::CHECK.to_owned(), w::font(16.0 * s), check_color);
+            let cg = item_p.layout_no_wrap(
+                icons::CHECK.to_owned(),
+                w::font(check_font_size),
+                check_color,
+            );
             let c_pos = Align2::RIGHT_CENTER
                 .anchor_size(
                     pos2(row_rect.right() - item_pad_x, row_rect.center().y),
                     cg.size(),
                 )
                 .min;
-            row_p.galley(c_pos, cg, check_color);
+            item_p.galley(c_pos, cg, check_color);
         }
     }
 
@@ -4010,10 +4181,10 @@ mod tests {
                 assert_eq!(refit.generation, before.generation);
                 assert_eq!(picker.focus.current, target, "typed focus, not the selected neighbor");
                 assert!(refit.pointer.is_none(), "old geometry cannot own the release");
-                let rest = refit.owned_rest.expect("owned rest geometry");
+                let rest = refit.owned_rest.as_ref().expect("owned rest geometry");
                 let geometry_with_old_scroll = SpDropdownGeometry {
                     list: rest.list, clip: rest.list.intersect(rest.viewport),
-                    row_h: paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 1.5),
+                    row_offsets: &rest.row_offsets,
                     scroll: before.scroll,
                 };
                 assert!(!geometry_with_old_scroll.selectable(12), "old pixel offset conceals row");
@@ -4117,7 +4288,8 @@ mod tests {
     fn w19_dropdown_real_clip_rejects_partial_and_accepts_short_tall_row() {
         let list = Rect::from_min_size(pos2(5.0, 10.0), vec2(80.0, 80.0));
         let clip = list.intersect(Rect::from_min_max(pos2(0.0, 24.0), pos2(100.0, 90.0)));
-        let geometry = SpDropdownGeometry { list, clip, row_h: 40.0, scroll: 0.0 };
+        let offsets = [0.0, 40.0, 80.0];
+        let geometry = SpDropdownGeometry { list, clip, row_offsets: &offsets, scroll: 0.0 };
         assert!(geometry.hits(0, pos2(10.0, 30.0)));
         assert!(!geometry.selectable(0), "partly clipped row cannot commit");
         assert!(!geometry.hits(0, pos2(10.0, 50.0)));
@@ -7271,5 +7443,488 @@ mod tests {
         let zero_chrome = zero_chrome.expect("zero chrome");
         assert!(!zero_chrome.dismissed_outside);
         assert_eq!(zero_chrome.content_rect.size(), Vec2::ZERO);
+    }
+
+    #[test]
+    fn w53_sp_dropdown_overlay_scales_text_and_wraps_long_options_without_clip() {
+        use super::super::super::focus::Dir;
+        use super::super::settings_paint::{publish_native_text_scale, text_scale_factor};
+
+        fn collect_clipped_texts(
+            shape: &egui::Shape,
+            clip: Rect,
+            out: &mut Vec<(Rect, Pos2, Arc<Galley>)>,
+        ) {
+            match shape {
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        collect_clipped_texts(child, clip, out);
+                    }
+                }
+                egui::Shape::Text(t) => out.push((clip, t.pos, Arc::clone(&t.galley))),
+                _ => {}
+            }
+        }
+
+        let card_and_sep = |shapes: &[egui::epaint::ClippedShape]| -> (Rect, f32) {
+            let flat = flatten_clipped_shapes(shapes);
+            let card = flat
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6 => Some(r.rect),
+                    _ => None,
+                })
+                .expect("painted dropdown card");
+            let sep_y = flat
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == SpPalette::FIELD_SEPARATOR =>
+                    {
+                        Some(points[0].y)
+                    }
+                    _ => None,
+                })
+                .expect("painted title separator");
+            (card, sep_y)
+        };
+
+        // 1. 100% text scale with single-line options preserves exact baseline geometry (zero drift).
+        {
+            let mut picker = W07Picker::new(true);
+            ui::install_fonts(&picker.ctx);
+            publish_native_text_scale(&picker.ctx, 100);
+            let standard = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let short_opts = [
+                "Always keep updated",
+                "Only update on launch",
+                "High Priority",
+            ];
+            for (owner_id, scale) in [(1_u8, 1.0_f32), (2_u8, 1.42_f32)] {
+                picker.screen = standard;
+                let (outcome, state) = picker.frame(
+                    owner_id,
+                    "Automatic Updates",
+                    &short_opts,
+                    1,
+                    scale,
+                    Default::default(),
+                );
+                assert_eq!(outcome, SpDropdownOutcome::Open);
+                assert_all_shapes_finite(&picker.shapes);
+                let rest = state.owned_rest.as_ref().expect("owned rest geometry");
+                let expected_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, scale);
+                let expected_header_h = 48.0 * scale;
+                let expected_pad_y = 8.0 * scale;
+                assert_eq!(rest.text_pct, 100);
+                assert_eq!(rest.row_offsets.len(), short_opts.len() + 1);
+                for idx in 0..short_opts.len() {
+                    let h = rest.row_offsets[idx + 1] - rest.row_offsets[idx];
+                    assert!(
+                        (h - expected_row_h).abs() < 0.01,
+                        "100% single-line row {idx} drifted: got {h}, expected {expected_row_h}"
+                    );
+                }
+                let expected_list_h = expected_row_h * short_opts.len() as f32;
+                let expected_card_h = expected_header_h + expected_pad_y * 2.0 + expected_list_h;
+                let (card, sep_y) = card_and_sep(&picker.shapes);
+                assert!((card.height() - expected_card_h).abs() < 0.02);
+                assert!((rest.list.height() - expected_list_h).abs() < 0.02);
+                assert!((sep_y - card.top() - expected_header_h).abs() < 0.02);
+                assert!((rest.list.top() - sep_y - expected_pad_y).abs() < 0.02);
+
+                let mut texts = Vec::new();
+                for clipped in &picker.shapes {
+                    collect_clipped_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+                }
+                let (_, _, title_galley) = texts
+                    .iter()
+                    .find(|(_, _, g)| g.job.text == "Automatic Updates")
+                    .expect("painted title");
+                assert!(
+                    (title_galley.job.sections[0].format.font_id.size
+                        - SpTypography::PAGE_TITLE * scale)
+                        .abs()
+                        < 0.01
+                );
+                for opt in short_opts {
+                    let (_, _, opt_galley) = texts
+                        .iter()
+                        .find(|(_, _, g)| g.job.text == opt)
+                        .expect("painted short option");
+                    assert_eq!(opt_galley.rows.len(), 1);
+                    assert!(
+                        (opt_galley.job.sections[0].format.font_id.size
+                            - SpTypography::FIELD_LABEL * scale)
+                            .abs()
+                            < 0.01
+                    );
+                }
+            }
+        }
+
+        // 2. zh-CN / de-DE / ru long options across 100%/125%/150% and 1280x720 + 320x240 viewports.
+        let locales: [(&str, &str, [&str; 4]); 3] = [
+            (
+                "zh-CN",
+                "输出音频配置文件选择",
+                [
+                    "标准模式",
+                    "合成高清多声道数字音频输出配置文件（外部 USB-C 扩展坞直通无损环绕声高级路由通道 A）",
+                    "合成高清多声道数字音频输出配置文件（外部 USB-C 扩展坞直通无损环绕声高级路由通道 B）",
+                    "紧凑默认",
+                ],
+            ),
+            (
+                "de-DE",
+                "Audioausgabekonfiguration",
+                [
+                    "Standard",
+                    "Synthetisches Mehrkanal-Digitalaudioprofil für externe USB-C-Dockingstation (Ausgang A)",
+                    "Synthetisches Mehrkanal-Digitalaudioprofil für externe USB-C-Dockingstation (Ausgang B)",
+                    "Kompakt",
+                ],
+            ),
+            (
+                "ru",
+                "Профиль вывода звука",
+                [
+                    "Обычный",
+                    "Синтетический многоканальный цифровой аудиопрофиль внешней док-станции USB-C (Канал A)",
+                    "Синтетический многоканальный цифровой аудиопрофиль внешней док-станции USB-C (Канал B)",
+                    "Компактный",
+                ],
+            ),
+        ];
+
+        let viewports = [
+            ("standard-1280x720", Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0))),
+            ("narrow-320x240", Rect::from_min_size(Pos2::ZERO, vec2(320.0, 240.0))),
+        ];
+
+        // Reuse one Context + FrameTextures across the entire matrix.
+        let mut picker = W07Picker::new(true);
+        ui::install_fonts(&picker.ctx);
+        let mut owner_seq: u8 = 10;
+
+        for (locale, title, options) in locales {
+            for (vp_name, viewport) in viewports {
+                let mut baseline_title_size = 0.0_f32;
+                let mut baseline_option_size = 0.0_f32;
+                for text_pct in [100_u8, 125, 150] {
+                    owner_seq = owner_seq.wrapping_add(1);
+                    let owner = owner_seq;
+                    let factor = text_scale_factor(text_pct);
+                    picker.screen = viewport;
+                    publish_native_text_scale(&picker.ctx, text_pct);
+
+                    // Open focused on long wrapped option #1.
+                    let (open_outcome, state) =
+                        picker.frame(owner, title, &options, 1, 1.0, Default::default());
+                    assert_eq!(open_outcome, SpDropdownOutcome::Open);
+                    assert_all_shapes_finite(&picker.shapes);
+
+                    let rest = state.owned_rest.as_ref().expect("owned rest geometry");
+                    assert_eq!(rest.text_pct, text_pct);
+                    assert_eq!(rest.row_offsets.len(), options.len() + 1);
+                    let geom = SpDropdownGeometry {
+                        list: rest.list,
+                        clip: rest.list.intersect(rest.viewport),
+                        row_offsets: &rest.row_offsets,
+                        scroll: state.scroll,
+                    };
+
+                    let base_row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, 1.0);
+                    for idx in 0..options.len() {
+                        let h = rest.row_offsets[idx + 1] - rest.row_offsets[idx];
+                        assert!(
+                            h + 0.01 >= paint::MIN_HIT_TARGET_PX,
+                            "{locale} {vp_name} {text_pct}% row {idx} height {h} < MIN_HIT_TARGET_PX"
+                        );
+                        assert!(
+                            h <= rest.list.height() + 0.01,
+                            "{locale} {vp_name} {text_pct}% row {idx} height {h} > list height {}",
+                            rest.list.height()
+                        );
+                    }
+                    let row1_h = rest.row_offsets[2] - rest.row_offsets[1];
+                    let row2_h = rest.row_offsets[3] - rest.row_offsets[2];
+                    assert!(
+                        row1_h > base_row_h + 0.5 && row2_h > base_row_h + 0.5,
+                        "{locale} {vp_name} {text_pct}% long rows must expand: row1={row1_h}, row2={row2_h}, base={base_row_h}"
+                    );
+
+                    // Verify card, scaled header reserve, title font enlargement, and zero vertical clip.
+                    let (card, sep_y) = card_and_sep(&picker.shapes);
+                    let header_h = sep_y - card.top();
+                    assert!(
+                        header_h + 0.5 >= 48.0 * factor,
+                        "{locale} {vp_name} {text_pct}% header_h {header_h} too small for factor {factor}"
+                    );
+                    assert!(
+                        rest.list.top() >= sep_y - 0.01,
+                        "{locale} {vp_name} {text_pct}% list overlaps header"
+                    );
+
+                    let mut texts = Vec::new();
+                    for clipped in &picker.shapes {
+                        collect_clipped_texts(&clipped.shape, clipped.clip_rect, &mut texts);
+                    }
+                    let (title_clip, title_pos, title_galley) = texts
+                        .iter()
+                        .find(|(_, _, g)| g.job.text == title)
+                        .expect("painted title");
+                    let title_font_sz = title_galley.job.sections[0].format.font_id.size;
+                    assert!(
+                        (title_font_sz - SpTypography::PAGE_TITLE * factor).abs() < 0.05,
+                        "{locale} {vp_name} {text_pct}% title font {title_font_sz} != expected {}",
+                        SpTypography::PAGE_TITLE * factor
+                    );
+                    let title_rect = Rect::from_min_size(*title_pos, title_galley.size());
+                    assert!(
+                        title_rect.top() >= card.top() - 0.5
+                            && title_rect.bottom() <= sep_y + 0.5
+                            && title_clip.top() <= title_rect.top() + 0.5
+                            && title_clip.bottom() >= title_rect.bottom() - 0.5,
+                        "{locale} {vp_name} {text_pct}% title clipped: rect={title_rect:?}, header=[{}, {sep_y}], clip={title_clip:?}",
+                        card.top()
+                    );
+
+                    // Verify wrapped option #1 enlarges, wraps onto >=2 lines, fits inside its row and clip.
+                    let (opt1_clip, opt1_pos, opt1_galley) = texts
+                        .iter()
+                        .find(|(_, _, g)| g.job.text == options[1])
+                        .expect("painted wrapped option #1");
+                    let opt_font_sz = opt1_galley.job.sections[0].format.font_id.size;
+                    assert!(
+                        (opt_font_sz - SpTypography::FIELD_LABEL * factor).abs() < 0.05,
+                        "{locale} {vp_name} {text_pct}% option font {opt_font_sz} != expected {}",
+                        SpTypography::FIELD_LABEL * factor
+                    );
+                    assert!(
+                        opt1_galley.rows.len() >= 2,
+                        "{locale} {vp_name} {text_pct}% long option must wrap onto >=2 lines"
+                    );
+                    let opt1_rect = Rect::from_min_size(*opt1_pos, opt1_galley.size());
+                    assert!(
+                        opt1_clip.top() <= opt1_rect.top() + 0.5
+                            && opt1_clip.bottom() >= opt1_rect.bottom() - 0.5,
+                        "{locale} {vp_name} {text_pct}% wrapped option #1 vertically clipped: rect={opt1_rect:?}, clip={opt1_clip:?}"
+                    );
+                    if text_pct == 100 {
+                        baseline_title_size = title_font_sz;
+                        baseline_option_size = opt_font_sz;
+                    } else {
+                        assert!(
+                            title_font_sz > baseline_title_size * (factor - 0.02),
+                            "{locale} {vp_name} {text_pct}% title font must enlarge"
+                        );
+                        assert!(
+                            opt_font_sz > baseline_option_size * (factor - 0.02),
+                            "{locale} {vp_name} {text_pct}% option font must enlarge"
+                        );
+                    }
+
+                    // Verify all visible rows have no text overflow and zero adjacent overlap.
+                    let mut painted_rows: Vec<(usize, Rect, Rect)> = Vec::new();
+                    for (idx, opt) in options.iter().enumerate() {
+                        if let Some((_, pos, galley)) =
+                            texts.iter().find(|(_, _, g)| g.job.text == *opt)
+                        {
+                            let row_rect = geom.row(idx);
+                            let text_rect = Rect::from_min_size(*pos, galley.size());
+                            assert!(
+                                text_rect.top() >= row_rect.top() - 0.5
+                                    && text_rect.bottom() <= row_rect.bottom() + 0.5,
+                                "{locale} {vp_name} {text_pct}% row {idx} text {text_rect:?} overflows row {row_rect:?}"
+                            );
+                            painted_rows.push((idx, row_rect, text_rect));
+                        }
+                    }
+                    if vp_name == "standard-1280x720" {
+                        assert_eq!(painted_rows.len(), options.len());
+                    }
+                    for pair in painted_rows.windows(2) {
+                        let (i_a, row_a, text_a) = pair[0];
+                        let (i_b, row_b, text_b) = pair[1];
+                        assert!(
+                            row_a.bottom() <= row_b.top() + 0.01,
+                            "{locale} {vp_name} {text_pct}% rows {i_a}/{i_b} overlap: {row_a:?} vs {row_b:?}"
+                        );
+                        assert!(
+                            text_a.bottom() <= text_b.top() + 0.01,
+                            "{locale} {vp_name} {text_pct}% text {i_a}/{i_b} overlap: {text_a:?} vs {text_b:?}"
+                        );
+                    }
+
+                    // Painted focus pill, registered hit, and pointer hit align 1:1 with cumulative geometry.
+                    let row1_rect = geom.row(1);
+                    assert!(
+                        geom.selectable(1),
+                        "{locale} {vp_name} {text_pct}% focused wrapped row must be selectable"
+                    );
+                    let hit1 = picker.focused_hit();
+                    let pill1 = picker.focus_pill(1.0);
+                    assert!((hit1.top() - row1_rect.top()).abs() < 0.01);
+                    assert!((hit1.bottom() - row1_rect.bottom()).abs() < 0.01);
+                    assert!((pill1.top() - row1_rect.top()).abs() < 0.01);
+                    assert!((pill1.bottom() - row1_rect.bottom()).abs() < 0.01);
+
+                    // Click on the lower wrapped band of row 1 (past the legacy 48px single-row edge)
+                    // must select row 1 (not row 2) and restore focus to return_to.
+                    let lower_line_pt = pos2(row1_rect.center().x, row1_rect.bottom() - 1.5);
+                    assert!(
+                        lower_line_pt.y > row1_rect.top() + base_row_h,
+                        "{locale} {vp_name} {text_pct}% lower tap {lower_line_pt:?} must lie past legacy 48px edge of {row1_rect:?}"
+                    );
+                    assert!(geom.hits(1, lower_line_pt) && !geom.hits(2, lower_line_pt));
+                    assert_eq!(
+                        picker
+                            .frame(owner, title, &options, 1, 1.0, w19_pointer(lower_line_pt, true, 0.02))
+                            .0,
+                        SpDropdownOutcome::Open
+                    );
+                    assert_eq!(
+                        picker
+                            .frame(owner, title, &options, 1, 1.0, w19_pointer(lower_line_pt, false, 0.02))
+                            .0,
+                        SpDropdownOutcome::Selected(1),
+                        "{locale} {vp_name} {text_pct}% lower-line pointer click must select wrapped row 1"
+                    );
+                    assert_eq!(
+                        picker.focus.current,
+                        Some(picker.return_to),
+                        "{locale} {vp_name} {text_pct}% Select must restore return_to"
+                    );
+
+                    // Reopen, navigate down to wrapped option #2, verify reveal + Cancel restores return_to.
+                    owner_seq = owner_seq.wrapping_add(1);
+                    let cancel_owner = owner_seq;
+                    assert_eq!(
+                        picker
+                            .frame(cancel_owner, title, &options, 1, 1.0, Default::default())
+                            .0,
+                        SpDropdownOutcome::Open
+                    );
+                    let (moved_out, moved_state) = picker.frame(
+                        cancel_owner,
+                        title,
+                        &options,
+                        1,
+                        1.0,
+                        W07PickerInput {
+                            dir: Some(Dir::Down),
+                            ..Default::default()
+                        },
+                    );
+                    assert_eq!(moved_out, SpDropdownOutcome::Open);
+                    let moved_rest = moved_state.owned_rest.as_ref().expect("moved rest geometry");
+                    let moved_geom = SpDropdownGeometry {
+                        list: moved_rest.list,
+                        clip: moved_rest.list.intersect(moved_rest.viewport),
+                        row_offsets: &moved_rest.row_offsets,
+                        scroll: moved_state.scroll,
+                    };
+                    assert!(
+                        moved_geom.selectable(2),
+                        "{locale} {vp_name} {text_pct}% navigating down must reveal wrapped row 2"
+                    );
+                    let pill2 = picker.focus_pill(1.0);
+                    assert!(
+                        moved_geom.clip.expand(0.05).contains_rect(pill2),
+                        "{locale} {vp_name} {text_pct}% revealed row 2 focus pill must sit inside clip"
+                    );
+                    assert_eq!(
+                        picker
+                            .frame(
+                                cancel_owner,
+                                title,
+                                &options,
+                                1,
+                                1.0,
+                                W07PickerInput {
+                                    back: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .0,
+                        SpDropdownOutcome::Cancelled,
+                        "{locale} {vp_name} {text_pct}% Back must cancel"
+                    );
+                    assert_eq!(
+                        picker.focus.current,
+                        Some(picker.return_to),
+                        "{locale} {vp_name} {text_pct}% Cancel must restore return_to"
+                    );
+                }
+            }
+        }
+
+        // 3. Live 100% -> 150% text-scale transition on an open owned dropdown triggers refit,
+        //    retires an old pointer press, keeps the focused wrapped row revealed, and restores return_to.
+        {
+            let owner = 99_u8;
+            let (_, title, options) = locales[0];
+            picker.screen = viewports[1].1;
+            publish_native_text_scale(&picker.ctx, 100);
+            let (_, opened) = picker.frame(owner, title, &options, 2, 1.0, Default::default());
+            let old_pt = picker.focused_hit().center();
+            assert_eq!(
+                picker
+                    .frame(owner, title, &options, 2, 1.0, w19_pointer(old_pt, true, 0.02))
+                    .0,
+                SpDropdownOutcome::Open
+            );
+            publish_native_text_scale(&picker.ctx, 150);
+            let (refit_out, refit_state) = picker.frame(
+                owner,
+                title,
+                &options,
+                2,
+                1.0,
+                W07PickerInput {
+                    confirm: true,
+                    events: vec![w07_pointer_button(old_pt, false)],
+                    elapsed: Some(0.02),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                refit_out,
+                SpDropdownOutcome::Open,
+                "text-scale refit cannot commit stale press or A"
+            );
+            assert_eq!(refit_state.generation, opened.generation);
+            assert!(refit_state.pointer.is_none());
+            let rest = refit_state.owned_rest.as_ref().expect("refit rest geometry");
+            assert_eq!(rest.text_pct, 150);
+            let geom = SpDropdownGeometry {
+                list: rest.list,
+                clip: rest.list.intersect(rest.viewport),
+                row_offsets: &rest.row_offsets,
+                scroll: refit_state.scroll,
+            };
+            assert!(
+                geom.selectable(2),
+                "focused wrapped row must remain revealed after 100% -> 150% refit"
+            );
+            assert_eq!(
+                picker
+                    .frame(
+                        owner,
+                        title,
+                        &options,
+                        2,
+                        1.0,
+                        W07PickerInput {
+                            confirm: true,
+                            ..Default::default()
+                        },
+                    )
+                    .0,
+                SpDropdownOutcome::Selected(2)
+            );
+            assert_eq!(picker.focus.current, Some(picker.return_to));
+        }
     }
 }
