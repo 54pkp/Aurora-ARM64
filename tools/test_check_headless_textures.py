@@ -692,6 +692,15 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
           let mut next = ctx.end_pass();
           assert!(next.textures_delta.is_empty());
           tex.finish(&mut next);
+        }"""), ["unconsumed-output", "panic-before-finish"])
+        self.assertEqual(codes("""fn test() {
+          let mut out = ctx.end_pass();
+          let set = std::mem::take(&mut out.textures_delta.set);
+          for entry in set { upload(entry); }
+          let mut next = ctx.end_pass();
+          tex.with_frame(&mut next, |_, output| {
+            assert!(output.textures_delta.is_empty());
+          });
         }"""), ["unconsumed-output"])
 
     def test_comments_line_shift_preserves_fingerprint_and_duplicate_count(self):
@@ -1222,7 +1231,7 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
         for src in (
             # Shapes-only use of cloned FullOutput, explicit discard, wildcard, statement, qualified Clone
             "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
-            "let b = f.clone(); assert!(!b.shapes.is_empty()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "let b = f.clone(); crate::test_textures::finish_frame(&ctx, &mut f); assert!(!b.shapes.is_empty()); }",
             "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
             "let _ = f.clone(); crate::test_textures::finish_frame(&ctx, &mut f); }",
             "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
@@ -1246,6 +1255,12 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
         ):
             with self.subTest(src=src):
                 self.assertEqual(codes(src), ["unconsumed-clone"])
+
+        combined = (
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let b = f.clone(); assert!(!b.shapes.is_empty()); crate::test_textures::finish_frame(&ctx, &mut f); }"
+        )
+        self.assertEqual(sorted(codes(combined)), ["panic-before-finish", "unconsumed-clone"])
 
     def test_m29rs_negative_controls_no_false_positives(self):
         controls = [
@@ -1397,6 +1412,236 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             full_text = out.getvalue()
             self.assertIn("wrong-context-finish", full_text)
             self.assertIn("discarded-call", full_text)
+
+    def test_m29ry_assert_and_panic_before_finish_reproducer_and_variants(self):
+        # Exact reproducer missed by 9f229af6f: epaint::TexturesDelta::drop
+        # debug_asserts on nonempty delta during unwind -> double panic abort.
+        repro = """fn repro() {
+            let mut out = ctx.run_ui(input, paint);
+            assert!(!out.shapes.is_empty());
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }"""
+        fs = findings(repro)
+        self.assertEqual([(f.line, f.code) for f in fs], [(3, "panic-before-finish")])
+        self.assertIn("assert! before finish_frame", fs[0].detail)
+        self.assertIn("finish the frame first", lint.REASONS[fs[0].code])
+        self.assertIn("with_frame", lint.REASONS[fs[0].code])
+
+        # Raw textures_delta assertion before finish / with_frame directs to with_frame.
+        raw_delta = """fn raw_delta() {
+            let mut out = ctx.run_ui(input, paint);
+            assert!(out.textures_delta.set.iter().any(|(u, _)| *u == id));
+            textures.with_frame(&mut out, |frame, _| {
+                assert!(frame.image(id).is_some());
+            });
+        }"""
+        rfs = findings(raw_delta)
+        self.assertEqual([(f.line, f.code) for f in rfs], [(3, "panic-before-finish")])
+        self.assertIn("out.textures_delta", rfs[0].detail)
+        self.assertIn("move raw texture assertion into with_frame", rfs[0].detail)
+
+        for src in (
+            "fn d() { let mut out = ctx.end_pass(); assert_eq!(a, b); textures.finish(&mut out); }",
+            "fn d() { let mut out = ctx.end_pass(); assert_ne!(a, b); self.textures.finish(&mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); debug_assert!(ok); finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); debug_assert_eq!(a, b); finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); debug_assert_ne!(a, b); finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); std::assert!(ok); finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if bad { panic!(\"boom\"); } finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if bad { core::unreachable!(); } textures.finish(&mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if bad { unimplemented!(); } textures.finish(&mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if bad { todo!(); } textures.finish(&mut out); }",
+            "fn d() { let out = ctx.run_ui(i, p); let mut moved = out; assert!(ok); finish_frame(&ctx, &mut moved); }",
+            "fn d() { let mut out = ctx.end_pass(); finish_frame(&ctx, &mut out); out = ctx.end_pass(); assert!(ok); finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); #[cfg(test)] { assert!(ok); } finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if cond { assert!(ok); finish_frame(&ctx, &mut out); } else { finish_frame(&ctx, &mut out); } }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if a || b { assert!(ok); } finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); match k { | A | B => { assert!(ok); } _ => {} } finish_frame(&ctx, &mut out); }",
+            "fn d() { let mut out = ctx.run_ui(i, p); if bad { return; } finish_frame(&ctx, &mut out); }",
+            "fn d() -> Option<()> { let mut out = ctx.run_ui(i, p); let _ = maybe()?; finish_frame(&ctx, &mut out); Some(()) }",
+            "fn d() { for _ in 0..2 { let mut out = ctx.run_ui(i, p); if skip { continue; } finish_frame(&ctx, &mut out); } }",
+            "fn d() { for _ in 0..2 { let mut out = ctx.run_ui(i, p); if stop { break; } finish_frame(&ctx, &mut out); } }",
+            "fn d() { let mut f1 = ctx.end_pass(); let mut f2 = ctx.end_pass(); assert!(ok); finish_frame(&ctx, &mut f1); finish_frame(&ctx, &mut f2); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["panic-before-finish"])
+
+    def test_m29ry_unwrap_and_expect_in_assignments_before_finish(self):
+        # Assignments using unwrap/expect before finish/with_frame must report
+        # exact line once per statement while skipping deferred closures.
+        media_like = """fn media() {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(!cache.poll_checked(ui.ctx(), |k| k == &new));
+            });
+            let id = cache.get_or_request(&new, |_| panic!("decoded again")).texture().unwrap().0;
+            assert!(out.textures_delta.set.iter().any(|(u, _)| *u == id));
+            textures.with_frame(&mut out, |frame, _| {
+                assert_eq!(frame.image(id).unwrap().pixels[0], Color32::BLUE);
+            });
+        }"""
+        fs = findings(media_like)
+        self.assertEqual([(f.line, f.code) for f in fs], [(5, "panic-before-finish"), (6, "panic-before-finish")])
+        self.assertIn(".unwrap()", fs[0].detail)
+        self.assertIn("out.textures_delta", fs[1].detail)
+
+        chained = """fn chained() {
+            let mut out = ctx.run_ui(raw, |ui| paint(ui));
+            let gid = ctx.data(|d| d.get_temp::<State>(k)).unwrap().geometry.unwrap();
+            let found = out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t),
+                _ => None,
+            }).expect("painted full action");
+            assert!(ca.0.lock().unwrap().entries.is_empty());
+            let _ = res.unwrap_err();
+            let _ = res.expect_err("err");
+            textures.finish(&mut out);
+        }"""
+        cfs = findings(chained)
+        self.assertEqual(
+            [(f.line, f.code) for f in cfs],
+            [
+                (3, "panic-before-finish"),
+                (7, "panic-before-finish"),
+                (8, "panic-before-finish"),
+                (9, "panic-before-finish"),
+                (10, "panic-before-finish"),
+            ],
+        )
+        self.assertIn(".unwrap()", cfs[0].detail)
+        self.assertIn(".expect()", cfs[1].detail)
+        self.assertIn("assert!", cfs[2].detail)
+
+    def test_m29ry_valid_order_with_frame_and_negative_controls(self):
+        controls = [
+            # Normal order: consume first, then assert / unwrap / expect
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&ctx, &mut out);"
+            "assert!(!out.shapes.is_empty()); let _ = opt.unwrap(); let _ = opt.expect(\"ok\"); }",
+            "fn ok() { let mut out = ctx.end_pass(); textures.finish(&mut out); assert!(!out.shapes.is_empty()); }",
+            # Snapshot non-panicking bool before finish, assert after finish (test_textures.rs pattern)
+            "fn ok() { let mut first = ctx.run_ui(raw_input(), |ui| paint(ui));"
+            "let actual_full = first.textures_delta.set.contains_key(&id);"
+            "finish_frame(&ctx, &mut first); assert!(actual_full); }",
+            # Pixel / raw-texture callback positive example protected by with_frame
+            "fn ok() { let mut out = ctx.run_ui(input, |ui| paint(ui));"
+            "textures.with_frame(&mut out, |frame, output| {"
+            "assert!(output.textures_delta.set.contains_key(&id));"
+            "let img = frame.image(id).expect(\"uploaded\");"
+            "assert_eq!(img.pixels[0], Color32::BLUE);"
+            "assert!(!output.shapes.is_empty()); }); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "let pixel = textures.with_frame(&mut out, |frame, _| frame.image(id).cloned()).unwrap();"
+            "assert_eq!(pixel.size, [2, 2]); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "assert_eq!(textures.with_frame(&mut out, |frame, _| frame.image(id).is_some()), true); }",
+            # Assertions / panics / unwraps INSIDE run_ui paint callback
+            "fn ok() { let mut out = ctx.run_ui(input, |ui| {"
+            "assert!(ui.is_enabled()); let _ = opt.unwrap(); if false { panic!(\"paint\"); }"
+            "}); crate::test_textures::finish_frame(&ctx, &mut out); }",
+            # Unexecuted closures / lambdas / async blocks / nested fn / macros before finish
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "let deferred = || { assert!(!out.shapes.is_empty()); panic!(\"later\"); };"
+            "let expr_cb = |x: Option<i32>| x.unwrap();"
+            "let typed_cb = move |x: Option<i32>| -> i32 { x.expect(\"later\") };"
+            "let mapped = items.iter().map(|it| it.unwrap());"
+            "let fallback = opt.unwrap_or_else(|| panic!(\"lazy\"));"
+            "let def = opt.unwrap_or_default();"
+            "let fut = async move { assert!(true); let _ = fallible()?; };"
+            "fn helper() { assert!(false); panic!(); }"
+            "quote!(assert!(!out.shapes.is_empty()));"
+            "crate::test_textures::finish_frame(&ctx, &mut out); let _ = (deferred, expr_cb, typed_cb, mapped, fallback, def, fut); }",
+            # Inner loop continue / break does not exit out's scope
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "for shape in &out.shapes { if skip(shape) { continue; } if stop(shape) { break; } }"
+            "crate::test_textures::finish_frame(&ctx, &mut out); }",
+            # Branch-local finish before branch-local assert / return
+            "fn ok(cond: bool) { let mut out = ctx.run_ui(input, paint);"
+            "if cond { finish_frame(&ctx, &mut out); assert!(!out.shapes.is_empty()); return; }"
+            "finish_frame(&ctx, &mut out); assert!(!out.shapes.is_empty()); }",
+            # catch_unwind wrapping finish_frame (test_textures.rs pattern)
+            "fn ok() { let mut late = ctx.run_ui(raw_input(), |_| {});"
+            "late.textures_delta.push(id, delta);"
+            "let p = catch_unwind(AssertUnwindSafe(|| { finish_frame(&clone, &mut late); })).expect_err(\"fail\");"
+            "assert!(!p.is_null()); }",
+            # Non-panicking syntax with ?Sized, *const, 'static before finish
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "fn check<T: ?Sized>(_: &T) {} let _p: *const u8 = std::ptr::null(); let _s: &'static str = \"x\";"
+            "finish_frame(&ctx, &mut out); }",
+            # Legitimate real renderer ownership transfers (not finish_frame / finish / with_frame)
+            "fn ok() { let out = ctx.run_ui(input, paint); assert!(!out.shapes.is_empty()); renderer.submit(out); }",
+            "fn ok() -> egui::FullOutput { let out = ctx.end_pass(); assert!(ready); return out; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); let _ = opt.unwrap(); let atlas = Atlas::from_delta(&mut out.textures_delta); let _ = atlas; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok);"
+            "let sets = std::mem::take(&mut out.textures_delta.set);"
+            "let frees = std::mem::take(&mut out.textures_delta.free); apply(sets, frees); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); apply_hero_texture_frame(&mut out, &mut textures); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
+            "renderer.upload(std::mem::take(&mut out.textures_delta));"
+            "assert!(!out.shapes.is_empty()); textures.finish(&mut out); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); odin_boot_net::finish_frame(&other, &mut out); }",
+        ]
+        for src in controls:
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), [])
+
+    def test_m29ry_cli_base_delta_and_fingerprint_stability(self):
+        old = (
+            "fn base_case() {\n"
+            "    let mut out = ctx.run_ui(input, paint);\n"
+            "    assert!(!out.shapes.is_empty());\n"
+            "    crate::test_textures::finish_frame(&ctx, &mut out);\n"
+            "    ctx.end_pass();\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="m29ry-delta-") as tmp:
+            root = Path(tmp)
+            f = root / FILE
+            f.parent.mkdir(parents=True)
+            f.write_text(old, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env).decode().strip()
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+            args = ["--root", str(root), "--base", git("rev-parse", "HEAD"), "--changed-only"]
+            # Line shift + comment only -> 0 new violations
+            f.write_text("// shifted\n" + old, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(args), 0)
+            self.assertIn("0 new violations", out.getvalue())
+            # Add a new unwrap assignment + second assert before finish -> 2 new violations
+            f.write_text(
+                old.replace(
+                    "    assert!(!out.shapes.is_empty());\n",
+                    "    let x = maybe.unwrap();\n"
+                    "    assert!(!out.shapes.is_empty());\n"
+                    "    assert!(!out.shapes.is_empty());\n",
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(args), 1)
+            text = out.getvalue()
+            self.assertIn("2 new violations", text)
+            self.assertIn("panic-before-finish", text)
+            # Reordering finish_frame before assert -> 0 new violations
+            f.write_text(
+                old.replace(
+                    "    assert!(!out.shapes.is_empty());\n"
+                    "    crate::test_textures::finish_frame(&ctx, &mut out);\n",
+                    "    crate::test_textures::finish_frame(&ctx, &mut out);\n"
+                    "    assert!(!out.shapes.is_empty());\n",
+                ),
+                encoding="utf-8",
+            )
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(args), 0)
+            self.assertIn("0 new violations", out.getvalue())
+            # Full scan still reports original discarded-call debt.
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+            self.assertIn("discarded-call", out.getvalue())
 
 
 if __name__ == "__main__":
