@@ -1614,62 +1614,125 @@ mod tests {
         println!("{DONE}");
     }
 
-    fn w53_private_native_quick_chat(case: QuickChatCase) {
-        use QuickChatStep as Step;
+    // The original libtest entry remains a small parent: it checks both the real
+    // child exit status and the original DONE marker. The child has its normal stack.
+    use native_quick_chat_replay::w53_private_native_quick_chat;
+
+    mod native_quick_chat_replay {
+        use super::*;
+        use super::QuickChatStep as Step;
+        use crate::app::SteamApp;
+        use crate::bigpicture::{Tab, steam_skin_switch, settings::{keyboard_preview, notifications}};
         use crate::bigpicture::osk_prefs::OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
-        use crate::bigpicture::{Tab, steam_skin_switch};
-        use egui::{Event,ImeEvent,Key,Modifiers};
-        // Reuse the same isolated demo profile scheme as the original
-        // actual Settings modal harness. No host owner/preferences IO.
-        const CHILD:&str="AURORA_W53_QC_NATIVE_PREVIEW_FIXTURE";
-        const DONE:&str="w53-qc-native-preview-finished";
-        if std::env::var_os(CHILD).is_none() {
-            let thread=std::thread::current();let exact=thread.name().expect("named test");
-            let out=std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact",exact,"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"])
-                .env(CHILD,"1").output().expect("isolated offline quick-chat fixture");
-            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
-                "{}\n{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
-            return;
-        }
-        let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
-        store::disable_for_preview().unwrap();
-        let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app=super::super::replay_host::app(&cc);app.demo=false;
-        let screen = Rect::from_min_size(pos2(0., 0.), vec2(
-            if case == QuickChatCase::RejectedInput { 960.0 } else { 1280.0 }, 720.0));
-        let enter=||Event::Key{key:Key::Enter,physical_key:Some(Key::Enter),pressed:true,repeat:false,modifiers:Modifiers::NONE};
-        let preedit=|s:&str|Event::Ime(ImeEvent::Preedit{text:s.into(),active_range_chars:None});
-        let scenarios: &[(f32, Option<i18n::Lang>)] = if case == QuickChatCase::RejectedInput {
-            &[(1.0, Some(i18n::Lang::English)), (1.5, Some(i18n::Lang::English)),
-              (1.0, Some(i18n::Lang::SimplifiedChinese)), (1.5, Some(i18n::Lang::SimplifiedChinese))]
-        } else {
-            &[(1.0, None), (1.5, None)]
-        };
-        // Each named fixture re-enters in its own offline child process.
-        for &(scale, language) in scenarios {
-            if let Some(lang) = language { i18n::set_language(lang); }
-            app.state = quick_chat_login(17, 3);
-            let ctx=egui::Context::default();
-            let mut textures=FrameTextures::default();
-            let mut bp=super::super::replay_host::page();bp.active=true;
-            steam_skin_switch::publish_active_skin(&ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
-            bp.sync_skin_with_ctx(&ctx);bp.open_settings_at(KEYBOARD,1.0);
-            bp.settings.osk_prefs_loaded=true;
-            if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral) {
-                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
-                bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
-            } else if case == QuickChatCase::RejectedInput {
-                // Exercise the literal character path regardless of UI language.
-                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty];
-                bp.settings.osk_prefs.current_layout = Some(EnUsQwerty);
+        use egui::{Event, ImeEvent, Key, Modifiers};
+
+        pub(super) fn w53_private_native_quick_chat(case: QuickChatCase) {
+            // Reuse the same isolated demo profile scheme as the original
+            // actual Settings modal harness. No host owner/preferences IO.
+            const CHILD:&str="AURORA_W53_QC_NATIVE_PREVIEW_FIXTURE";
+            const DONE:&str="w53-qc-native-preview-finished";
+            if std::env::var_os(CHILD).is_none() {
+                let thread=std::thread::current();let exact=thread.name().expect("named test");
+                let out=std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact",exact,"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"])
+                    .env(CHILD,"1").output().expect("isolated offline quick-chat fixture");
+                assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                    "{}\n{}",String::from_utf8_lossy(&out.stdout),String::from_utf8_lossy(&out.stderr));
+                return;
             }
-            let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
-            let before=prefs::synthetic_snapshot(scope.owner,41,"");
-            let phrase="粵語e\u{301}👩‍💻".repeat(10);
-            let mut now=1.0;
-            let mut render=|bp:&mut BigPicture,events:Vec<Event>,step:Step,mut nav:osk::OskInput| {
-                now+=0.24;
+            run_offline_child(case);
+            println!("{DONE}");
+        }
+
+        #[inline(never)]
+        fn run_offline_child(case: QuickChatCase) {
+            let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+            store::disable_for_preview().unwrap();
+            let cc=eframe::CreationContext::_new_kittest(egui::Context::default());
+            eprintln!("quick-chat fixture: constructing host");
+            with_native_fixture(|| SteamApp::new(&cc, None), |app| {
+                eprintln!("quick-chat fixture: host ready");
+                app.demo = false;
+                run_scenarios(case, app);
+            });
+        }
+
+        // A plain Box::new(make()) can reserve a T-sized return slot in the
+        // calling debug frame while the nested production constructors execute.
+        // Pack an *unpolled* frame in a separate call. T stays live across the
+        // ready await, so its storage belongs to the pinned frame during the visit.
+        #[inline(never)]
+        fn pack_native_fixture<T>(
+            make: impl FnOnce() -> T,
+            visit: impl FnOnce(&mut T),
+        ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+            Box::pin(async move {
+                let mut value = make();
+                std::future::ready(()).await;
+                visit(&mut value);
+            })
+        }
+
+        #[inline(never)]
+        fn with_native_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+            use std::future::Future;
+            use std::task::{Context, Waker};
+            let mut fixture = pack_native_fixture(make, visit);
+            assert!(fixture.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        }
+
+        // In particular, the owner-transition frame need not reserve room
+        // for a by-value State on frames that never change owner.
+        #[inline(never)]
+        fn set_owner(app: &mut SteamApp, owner: u64, epoch: u64) {
+            app.state = quick_chat_login(owner, epoch);
+        }
+
+        #[inline(never)]
+        fn run_scenarios(case: QuickChatCase, app: &mut SteamApp) {
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(
+                if case == QuickChatCase::RejectedInput { 960.0 } else { 1280.0 }, 720.0));
+            let scenarios: &[(f32, Option<i18n::Lang>)] = if case == QuickChatCase::RejectedInput {
+                &[(1.0, Some(i18n::Lang::English)), (1.5, Some(i18n::Lang::English)),
+                  (1.0, Some(i18n::Lang::SimplifiedChinese)), (1.5, Some(i18n::Lang::SimplifiedChinese))]
+            } else {
+                &[(1.0, None), (1.5, None)]
+            };
+            // Each named fixture re-enters in its own offline child process.
+            for &(scale, language) in scenarios {
+                if let Some(lang) = language { i18n::set_language(lang); }
+                set_owner(app, 17, 3);
+                let ctx=egui::Context::default();
+                let mut textures = FrameTextures::default();
+                eprintln!("quick-chat fixture: constructing page");
+                with_native_fixture(BigPicture::default, |bp| {
+                    eprintln!("quick-chat fixture: page ready");
+                    run_scenario(app, bp, &ctx, &mut textures, case, screen, scale, language);
+                });
+            }
+        }
+
+        struct NativeFrames<'a> {
+            app: &'a mut SteamApp,
+            ctx: &'a egui::Context,
+            textures: &'a mut FrameTextures,
+            screen: Rect,
+            scale: f32,
+            scope: Scope,
+            before: QuickSet,
+            now: f64,
+        }
+
+        impl NativeFrames<'_> {
+            #[inline(never)]
+            fn render(&mut self, bp: &mut BigPicture, events: Vec<Event>, step: Step, mut nav: osk::OskInput)
+                -> (bool, Vec<Action>)
+            {
+                self.now += 0.24;
+                let now = self.now;
+                let (ctx, screen, scale, scope) = (self.ctx, self.screen, self.scale, self.scope);
+                let app = &mut *self.app;
+                let before = &self.before;
                 let mut actions=Vec::new();
                 let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),events,..Default::default()};
                 raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(scale);
@@ -1683,7 +1746,7 @@ mod tests {
                     let ctx=ui.ctx();
                     let prior = read(ctx).map(|view| view.scope);
                     match step {
-                        Step::Owner => app.state = quick_chat_login(29, 3),
+                        Step::Owner => set_owner(app, 29, 3),
                         Step::Epoch => {
                             let owner = app.state.steam_id;
                             app.state.apply(&client::Event::LaunchEpoch { owner, epoch: 4 });
@@ -1694,24 +1757,24 @@ mod tests {
                         }
                         _ => {}
                     }
-                    super::super::notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs);
+                    notifications::publish_osk_prefs(ctx,&bp.settings.osk_prefs);
                     prepare_state(bp,&app.state,app.demo,app.exiting,ctx);
-                    let mut f=Frame{app:&mut app,actions:&mut actions,t: ::ui::Theme::default(),
+                    let mut f=Frame{app:&mut *app,actions:&mut actions,t: ::ui::Theme::default(),
                         s:scale,view:screen,pad:24.0,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
                     if matches!(step, Step::PreviewOpen | Step::PreviewPaint | Step::PreviewBack) {
-                        if step==Step::PreviewOpen {check_frame!(super::super::keyboard_preview::open(bp,&f,ctx),"preview did not open");}
-                        if step==Step::PreviewBack {check_frame!(super::super::keyboard_preview::reserve_back(bp),"preview did not reserve Back");}
+                        if step==Step::PreviewOpen {check_frame!(keyboard_preview::open(bp,&f,ctx),"preview did not open");}
+                        if step==Step::PreviewBack {check_frame!(keyboard_preview::reserve_back(bp),"preview did not reserve Back");}
                         // Run actual root admission under the actual cover,
                         // followed by its real preview A/paint/B consumption.
                         prepare(bp,&f,ctx);
                         check_frame!(!host_prepared(bp,ctx),"covered editor host must not be prepared");
                         check_frame!(read(ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()),"covered draft must be parked");
-                        super::super::keyboard_preview::draw(bp,ui,&f,screen);
+                        keyboard_preview::draw(bp,ui,&f,screen);
                         return;
                     }
                     // Test writer intentionally denies all actual IO. Supply
                     // the fixture readback to the normal Visit projection.
-                    let Some(live)=super::scope(bp,&f,ctx) else {frame_error=Some("live synthetic Settings owner");return;};
+                    let Some(live)=super::super::scope(bp,&f,ctx) else {frame_error=Some("live synthetic Settings owner");return;};
                     if matches!(step, Step::Owner | Step::Epoch | Step::Visit) {
                         check_frame!(prior.is_some_and(|old| old!=live),"owner must have changed");
                         let Some(retired)=read(ctx) else {frame_error=Some("root did not admit the new scope");return;};
@@ -1737,258 +1800,328 @@ mod tests {
                     check_frame!(field_value(bp,ctx,KEYS[7]).as_deref()==Some(""),
                         "the field shows the supplied readback, never the unsaved draft");
                 });
-                textures.finish(&mut output);
+                self.textures.finish(&mut output);
                 assert!(frame_error.is_none(),"{frame_error:?}");
                 let offered=output.platform_output.ime.is_some();
                 (offered,actions)
-            };
-            let idle=osk::OskInput::default();
-            render(&mut bp,vec![],Step::Open,idle);
+            }
+        }
+
+        fn enter() -> Event {
+            Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed: true,
+                repeat: false, modifiers: Modifiers::NONE }
+        }
+
+        fn preedit(text: &str) -> Event {
+            Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+        }
+
+        #[inline(never)]
+        fn run_scenario(
+            app: &mut SteamApp, bp: &mut BigPicture,
+            ctx: &egui::Context, textures: &mut FrameTextures,
+            case: QuickChatCase, screen: Rect, scale: f32, language: Option<i18n::Lang>,
+        ) {
+            bp.active = true;
+            steam_skin_switch::publish_active_skin(ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(ctx);bp.open_settings_at(KEYBOARD,1.0);
+            bp.settings.osk_prefs_loaded=true;
+            if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral) {
+                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
+                bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
+            } else if case == QuickChatCase::RejectedInput {
+                // Exercise the literal character path regardless of UI language.
+                bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty];
+                bp.settings.osk_prefs.current_layout = Some(EnUsQwerty);
+            }
+            let scope=Scope{owner:17,epoch:3,visit:bp.page_focus_epoch,viewport:egui::ViewportId::ROOT};
+            let before=prefs::synthetic_snapshot(scope.owner,41,"");
+            let mut frames = NativeFrames { app, ctx, textures, screen, scale, scope, before, now: 1.0 };
+            let idle = osk::OskInput::default();
+            eprintln!("quick-chat fixture: first frame begin");
+            frames.render(bp, vec![], Step::Open, idle);
+            eprintln!("quick-chat fixture: first frame consumed");
             let mut offered=false;
-            for _ in 0..4 {offered|=render(&mut bp,vec![],Step::Paint,idle).0;}
+            for _ in 0..4 {offered|=frames.render(bp,vec![],Step::Paint,idle).0;}
             assert!(offered,"real visible field must offer native caret geometry");
             let attempts = prefs::denied_save_attempts();
+            match case {
+                QuickChatCase::RejectedInput => rejected_input(&mut frames, bp, language, attempts),
+                QuickChatCase::PhysicalLiteral => physical_literal(&mut frames, bp, attempts),
+                QuickChatCase::HotSwitch => hot_switch(&mut frames, bp, attempts),
+                QuickChatCase::ScopeChange => scope_change(&mut frames, bp, attempts),
+                QuickChatCase::Native | QuickChatCase::Preview => native_or_preview(&mut frames, bp, case),
+            }
+        }
 
-            if case == QuickChatCase::RejectedInput {
-                let expected_limit = if language == Some(i18n::Lang::SimplifiedChinese) {
-                    "\u{5feb}\u{6377}\u{56de}\u{590d}\u{9650}\u{5355}\u{884c}\u{ff0c}\u{6700}\u{591a} 256 \u{4e2a}\u{5b57}\u{7b26}\u{3002}"
-                } else {
-                    "Use a single line of up to 256 characters."
-                };
-                let expect_limit = |actions: Vec<Action>| {
-                    assert!(matches!(actions.as_slice(), [Action::Toast(message)]
-                        if message.as_str() == expected_limit));
-                    assert_eq!(prefs::denied_save_attempts(), attempts);
-                };
-                let drafts = || read(&ctx).unwrap().draft.unwrap();
-                let full = "\u{7532}\u{1f642}".repeat(128);
-                let (_, actions) = render(&mut bp, vec![Event::Text(full.clone())], Step::Paint, idle);
-                assert!(actions.is_empty());
-                assert_eq!(drafts().text, full);
-                let keyboard = drafts().keyboard;
-                render(&mut bp, vec![], Step::Paint, idle);
-                {
-                    let mut state = keyboard.lock().unwrap();
-                    state.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
-                    state.caret = 5;
-                }
-                // An actual focused QWERTY character at the exact limit.
-                expect_limit(render(&mut bp, vec![], Step::Paint,
-                    osk::OskInput { confirm: true, ..idle }).1);
-                assert_eq!(drafts().text, full);
-                {
-                    let state = keyboard.lock().unwrap();
-                    assert_eq!((state.caret, state.selected_all), (5, false));
-                }
-                assert!(render(&mut bp, vec![], Step::Paint, idle).1.is_empty());
-                {
-                    let mut state = keyboard.lock().unwrap();
-                    state.caret = 7;
-                    state.selected_all = true;
-                }
-                assert!(render(&mut bp, vec![preedit("invalid")], Step::Paint, idle).1.is_empty());
-                let invalid = "first\u{2028}second";
-                // The terminal frame may carry an echoed Text and Save edge.
-                // There is exactly one input advisory, never a save failure.
-                expect_limit(render(&mut bp, vec![
-                    Event::Ime(ImeEvent::Commit(invalid.into())),
-                    Event::Text(invalid.into()),
-                ], Step::Paint, osk::OskInput { rt: true, ..idle }).1);
-                assert_eq!(drafts().text, full);
-                {
-                    let state = keyboard.lock().unwrap();
-                    assert_eq!((state.caret, state.selected_all), (7, true));
-                }
-                assert!(render(&mut bp, vec![], Step::Paint, idle).1.is_empty());
-                expect_limit(render(&mut bp, vec![Event::Text(invalid.into())], Step::Paint, idle).1);
-                assert_eq!(drafts().text, full);
-                let lawful = Event::Text(full.clone());
-                assert!(render(&mut bp, vec![lawful], Step::Paint, idle).1.is_empty());
-                assert_eq!(drafts().text, full);
-                assert_eq!(prefs::denied_save_attempts(), attempts);
-                render(&mut bp, vec![], Step::Paint, idle);
-                let (_, actions) = render(&mut bp, vec![enter()], Step::Paint, idle);
+        #[inline(never)]
+        fn rejected_input(
+            frames: &mut NativeFrames<'_>, bp: &mut BigPicture, language: Option<i18n::Lang>, attempts: usize,
+        ) {
+            let ctx = frames.ctx;
+            let idle = osk::OskInput::default();
+            let expected_limit = if language == Some(i18n::Lang::SimplifiedChinese) {
+                "\u{5feb}\u{6377}\u{56de}\u{590d}\u{9650}\u{5355}\u{884c}\u{ff0c}\u{6700}\u{591a} 256 \u{4e2a}\u{5b57}\u{7b26}\u{3002}"
+            } else {
+                "Use a single line of up to 256 characters."
+            };
+            let expect_limit = |actions: Vec<Action>| {
                 assert!(matches!(actions.as_slice(), [Action::Toast(message)]
-                    if message.as_str() == t!("Quick chat option was not saved. Try again.")));
-                assert_eq!(prefs::denied_save_attempts(), attempts + 1);
-                assert_eq!(drafts().text, full);
-                assert!(render(&mut bp, vec![preedit("retired")], Step::Paint, idle).1.is_empty());
-                assert!(render(&mut bp, vec![], Step::ForceCancel, idle).1.is_empty());
-                assert_eq!(bp.focus.current, Some(field_id(7)));
-                assert!(render(&mut bp, vec![], Step::Open, idle).1.is_empty());
-                assert!(render(&mut bp, vec![], Step::Paint, idle).0);
-                let (_, actions) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit(invalid.into()))],
-                    Step::Paint, idle);
-                assert!(actions.is_empty(), "a retired IME packet must not report a new rejection");
-                assert!(drafts().text.is_empty());
-                assert_eq!(prefs::denied_save_attempts(), attempts + 1);
-                retire(&ctx);
-                continue;
+                    if message.as_str() == expected_limit));
+                assert_eq!(prefs::denied_save_attempts(), attempts);
+            };
+            let drafts = || read(ctx).unwrap().draft.unwrap();
+            let full = "\u{7532}\u{1f642}".repeat(128);
+            let (_, actions) = frames.render(bp, vec![Event::Text(full.clone())], Step::Paint, idle);
+            assert!(actions.is_empty());
+            assert_eq!(drafts().text, full);
+            let keyboard = drafts().keyboard;
+            frames.render(bp, vec![], Step::Paint, idle);
+            {
+                let mut state = keyboard.lock().unwrap();
+                state.focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+                state.caret = 5;
             }
-            if case == QuickChatCase::PhysicalLiteral {
-                let key = read(&ctx).unwrap().draft.unwrap().keyboard;
-                render(&mut bp, vec![Event::Text("草稿".into())], Step::Paint, idle);
-                // Use the visible N key rather than an unbound fake spelling.
-                key.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k",3usize,6usize)));
-                render(&mut bp,vec![],Step::Paint,osk::OskInput{confirm:true,..idle});
-                render(&mut bp,vec![],Step::Paint,idle);
-                { let mut k=key.lock().unwrap(); k.caret=1; k.selected_all=true; }
-                let spelling = key.lock().unwrap().demo_composition().map(|(s,n)|(s.to_owned(),n));
-                assert!(spelling.is_some());
-                let full = "\u{1f642}".repeat(MAX_CHARS);
-                assert_eq!(full.len(), MAX_BYTES);
-                let rt = osk::OskInput { rt: true, ..idle };
-                let assert_unchanged = || {
-                    let draft = read(&ctx).unwrap().draft.unwrap();
-                    let k = draft.keyboard.lock().unwrap();
-                    assert_eq!(draft.text, "草稿");
-                    assert_eq!((k.caret, k.selected_all), (1, true));
-                    assert_eq!(
-                        k.demo_composition().map(|(s, n)| (s.to_owned(), n)),
-                        spelling
-                    );
-                    assert_eq!(prefs::denied_save_attempts(), attempts);
-                };
+            // An actual focused QWERTY character at the exact limit.
+            expect_limit(frames.render(bp, vec![], Step::Paint,
+                osk::OskInput { confirm: true, ..idle }).1);
+            assert_eq!(drafts().text, full);
+            {
+                let state = keyboard.lock().unwrap();
+                assert_eq!((state.caret, state.selected_all), (5, false));
+            }
+            assert!(frames.render(bp, vec![], Step::Paint, idle).1.is_empty());
+            {
+                let mut state = keyboard.lock().unwrap();
+                state.caret = 7;
+                state.selected_all = true;
+            }
+            assert!(frames.render(bp, vec![preedit("invalid")], Step::Paint, idle).1.is_empty());
+            let invalid = "first\u{2028}second";
+            // The terminal frame may carry an echoed Text and Save edge.
+            // There is exactly one input advisory, never a save failure.
+            expect_limit(frames.render(bp, vec![
+                Event::Ime(ImeEvent::Commit(invalid.into())),
+                Event::Text(invalid.into()),
+            ], Step::Paint, osk::OskInput { rt: true, ..idle }).1);
+            assert_eq!(drafts().text, full);
+            {
+                let state = keyboard.lock().unwrap();
+                assert_eq!((state.caret, state.selected_all), (7, true));
+            }
+            assert!(frames.render(bp, vec![], Step::Paint, idle).1.is_empty());
+            expect_limit(frames.render(bp, vec![Event::Text(invalid.into())], Step::Paint, idle).1);
+            assert_eq!(drafts().text, full);
+            let lawful = Event::Text(full.clone());
+            assert!(frames.render(bp, vec![lawful], Step::Paint, idle).1.is_empty());
+            assert_eq!(drafts().text, full);
+            assert_eq!(prefs::denied_save_attempts(), attempts);
+            frames.render(bp, vec![], Step::Paint, idle);
+            let (_, actions) = frames.render(bp, vec![enter()], Step::Paint, idle);
+            assert!(matches!(actions.as_slice(), [Action::Toast(message)]
+                if message.as_str() == t!("Quick chat option was not saved. Try again.")));
+            assert_eq!(prefs::denied_save_attempts(), attempts + 1);
+            assert_eq!(drafts().text, full);
+            assert!(frames.render(bp, vec![preedit("retired")], Step::Paint, idle).1.is_empty());
+            assert!(frames.render(bp, vec![], Step::ForceCancel, idle).1.is_empty());
+            assert_eq!(bp.focus.current, Some(field_id(7)));
+            assert!(frames.render(bp, vec![], Step::Open, idle).1.is_empty());
+            assert!(frames.render(bp, vec![], Step::Paint, idle).0);
+            let (_, actions) = frames.render(bp, vec![Event::Ime(ImeEvent::Commit(invalid.into()))],
+                Step::Paint, idle);
+            assert!(actions.is_empty(), "a retired IME packet must not report a new rejection");
+            assert!(drafts().text.is_empty());
+            assert_eq!(prefs::denied_save_attempts(), attempts + 1);
+            retire(ctx);
+        }
 
-                // This surface consumes clipboard events rather than treating them as literal input.
-                for pasted in ["甲\r\n乙".to_owned(), full.clone()] {
-                    let (_, effects) = render(&mut bp, vec![Event::Paste(pasted)], Step::Paint, rt);
-                    assert!(effects.is_empty());
-                    assert_unchanged();
-                }
+        #[inline(never)]
+        fn physical_literal(
+            frames: &mut NativeFrames<'_>, bp: &mut BigPicture, attempts: usize,
+        ) {
+            let ctx = frames.ctx;
+            let idle = osk::OskInput::default();
+            let key = read(ctx).unwrap().draft.unwrap().keyboard;
+            frames.render(bp, vec![Event::Text("草稿".into())], Step::Paint, idle);
+            // Use the visible N key rather than an unbound fake spelling.
+            key.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k",3usize,6usize)));
+            frames.render(bp,vec![],Step::Paint,osk::OskInput{confirm:true,..idle});
+            frames.render(bp,vec![],Step::Paint,idle);
+            { let mut k=key.lock().unwrap(); k.caret=1; k.selected_all=true; }
+            let spelling = key.lock().unwrap().demo_composition().map(|(s,n)|(s.to_owned(),n));
+            assert!(spelling.is_some());
+            let full = "\u{1f642}".repeat(MAX_CHARS);
+            assert_eq!(full.len(), MAX_BYTES);
+            let rt = osk::OskInput { rt: true, ..idle };
+            let assert_unchanged = || {
+                let draft = read(ctx).unwrap().draft.unwrap();
+                let k = draft.keyboard.lock().unwrap();
+                assert_eq!(draft.text, "草稿");
+                assert_eq!((k.caret, k.selected_all), (1, true));
+                assert_eq!(
+                    k.demo_composition().map(|(s, n)| (s.to_owned(), n)),
+                    spelling
+                );
+                assert_eq!(prefs::denied_save_attempts(), attempts);
+            };
 
-                // A rejected literal packet must discard the whole frame, even with an RT edge.
-                let limit = draft_input_limit_message(i18n::language() == i18n::Lang::SimplifiedChinese);
-                for events in [
-                    vec![Event::Text("甲\r\n乙".into())],
-                    vec![Event::Text("valid prefix".into()), Event::Text("甲\u{2028}乙".into())],
-                    vec![Event::Text(format!("{full}字"))],
-                ] {
-                    let (_, effects) = render(&mut bp, events, Step::Paint, rt);
-                    assert!(matches!(effects.as_slice(), [Action::Toast(message)] if message.as_str() == limit));
-                    assert_unchanged();
-                }
-                let (_, effects) =
-                    render(&mut bp, vec![Event::Text(full.clone())], Step::Paint, rt);
+            // This surface consumes clipboard events rather than treating them as literal input.
+            for pasted in ["甲\r\n乙".to_owned(), full.clone()] {
+                let (_, effects) = frames.render(bp, vec![Event::Paste(pasted)], Step::Paint, rt);
                 assert!(effects.is_empty());
-                assert_eq!(read(&ctx).unwrap().draft.unwrap().text,full);
-                assert_eq!(prefs::denied_save_attempts(),attempts);
-                render(&mut bp,vec![],Step::Paint,idle);
-                render(&mut bp,vec![enter()],Step::Paint,idle);
-                assert_eq!(prefs::denied_save_attempts(),attempts+1);
-                retire(&ctx);
-                continue;
+                assert_unchanged();
             }
-            if case == QuickChatCase::HotSwitch {
-                // A real local Pinyin spelling must not be reinterpreted as literal text
-                // when the live Settings layout switches before the next physical edit.
-                // Ordinary platform Text is already literal. Compose with the real
-                // focused N / I keycaps and distinct controller A edges instead.
-                let keyboard = read(&ctx).unwrap().draft.unwrap().keyboard;
-                let press = osk::OskInput { confirm: true, ..Default::default() };
-                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
-                render(&mut bp, vec![], Step::Paint, press);
-                render(&mut bp, vec![], Step::Paint, idle);
-                keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 1usize, 8usize)));
-                render(&mut bp, vec![], Step::Paint, press);
-                let local = read(&ctx).unwrap().draft.unwrap();
-                assert_eq!(local.keyboard.lock().unwrap().demo_composition().map(|(text, _)| text), Some("ni"));
-                assert!(local.text.is_empty());
-                assert!(bp.settings.osk_prefs.select_layout(EnUsQwerty));
-                render(&mut bp, vec![], Step::Paint, idle);
-                assert!(!read(&ctx).unwrap().draft.unwrap().keyboard.lock().unwrap().composing());
-                render(&mut bp, vec![Event::Text("a".into())], Step::Paint, idle);
-                render(&mut bp, vec![preedit("discard")], Step::Paint, idle);
-                let old = read(&ctx).unwrap().draft.unwrap();
-                assert_eq!(old.text, "a");
+
+            // A rejected literal packet must discard the whole frame, even with an RT edge.
+            let limit = draft_input_limit_message(i18n::language() == i18n::Lang::SimplifiedChinese);
+            for events in [
+                vec![Event::Text("甲\r\n乙".into())],
+                vec![Event::Text("valid prefix".into()), Event::Text("甲\u{2028}乙".into())],
+                vec![Event::Text(format!("{full}字"))],
+            ] {
+                let (_, effects) = frames.render(bp, events, Step::Paint, rt);
+                assert!(matches!(effects.as_slice(), [Action::Toast(message)] if message.as_str() == limit));
+                assert_unchanged();
+            }
+            let (_, effects) =
+                frames.render(bp, vec![Event::Text(full.clone())], Step::Paint, rt);
+            assert!(effects.is_empty());
+            assert_eq!(read(ctx).unwrap().draft.unwrap().text,full);
+            assert_eq!(prefs::denied_save_attempts(),attempts);
+            frames.render(bp,vec![],Step::Paint,idle);
+            frames.render(bp,vec![enter()],Step::Paint,idle);
+            assert_eq!(prefs::denied_save_attempts(),attempts+1);
+            retire(ctx);
+        }
+
+        #[inline(never)]
+        fn hot_switch(
+            frames: &mut NativeFrames<'_>, bp: &mut BigPicture, attempts: usize,
+        ) {
+            let ctx = frames.ctx;
+            let idle = osk::OskInput::default();
+            // A real local Pinyin spelling must not be reinterpreted as literal text
+            // when the live Settings layout switches before the next physical edit.
+            // Ordinary platform Text is already literal. Compose with the real
+            // focused N / I keycaps and distinct controller A edges instead.
+            let keyboard = read(ctx).unwrap().draft.unwrap().keyboard;
+            let press = osk::OskInput { confirm: true, ..Default::default() };
+            keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 3usize, 6usize)));
+            frames.render(bp, vec![], Step::Paint, press);
+            frames.render(bp, vec![], Step::Paint, idle);
+            keyboard.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k", 1usize, 8usize)));
+            frames.render(bp, vec![], Step::Paint, press);
+            let local = read(ctx).unwrap().draft.unwrap();
+            assert_eq!(local.keyboard.lock().unwrap().demo_composition().map(|(text, _)| text), Some("ni"));
+            assert!(local.text.is_empty());
+            assert!(bp.settings.osk_prefs.select_layout(EnUsQwerty));
+            frames.render(bp, vec![], Step::Paint, idle);
+            assert!(!read(ctx).unwrap().draft.unwrap().keyboard.lock().unwrap().composing());
+            frames.render(bp, vec![Event::Text("a".into())], Step::Paint, idle);
+            frames.render(bp, vec![preedit("discard")], Step::Paint, idle);
+            let old = read(ctx).unwrap().draft.unwrap();
+            assert_eq!(old.text, "a");
+            assert!(old.native_ime.composing());
+            frames.render(bp, vec![], Step::ForceCancel, idle);
+            let closed = read(ctx).unwrap();
+            assert!(closed.draft.is_none() && closed.parked.is_none());
+            assert_eq!(bp.focus.current, Some(field_id(7)));
+            frames.render(bp, vec![], Step::Open, idle);
+            assert!(frames.render(bp, vec![], Step::Paint, idle).0);
+            let (_, a) = frames.render(bp, vec![Event::Ime(ImeEvent::Commit("late".into())),
+                Event::Text("late".into()), enter()], Step::Paint,
+                osk::OskInput { rt: true, ..Default::default() });
+            assert!(a.is_empty() && read(ctx).unwrap().draft.unwrap().text.is_empty());
+            let up = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
+                pressed: false, repeat: false, modifiers: Modifiers::NONE };
+            frames.render(bp, vec![up.clone(), preedit("nouveau")], Step::Paint, idle);
+            let value = "e\u{301}\u{65e5}\u{672c}\u{8a9e}";
+            let (_, a) = frames.render(bp, vec![Event::Text(value.into()),
+                Event::Ime(ImeEvent::Commit(value.into())), enter()], Step::Paint, idle);
+            assert!(a.is_empty());
+            let kept = read(ctx).unwrap().draft.unwrap();
+            assert_eq!(kept.text, value);
+            assert!(!kept.native_ime.composing());
+            assert_eq!(prefs::denied_save_attempts(), attempts, "no write on IME or stale terminal");
+            frames.render(bp, vec![up], Step::Paint, idle);
+            let (_, a) = frames.render(bp, vec![enter()], Step::Paint, idle);
+            assert!(a.iter().any(|act| matches!(act, Action::Toast(message)
+                if message.as_str() == t!("Quick chat option was not saved. Try again."))));
+            assert_eq!(prefs::denied_save_attempts(), attempts + 1, "one explicit writer attempt");
+            let v = read(ctx).unwrap();
+            assert_eq!(v.current.as_ref().unwrap().slots[7], "");
+            assert_eq!(v.draft.unwrap().text, value);
+            frames.render(bp, vec![], Step::Paint, idle);
+            assert_eq!(prefs::denied_save_attempts(), attempts + 1, "no retry on paint");
+            retire(ctx);
+        }
+
+        #[inline(never)]
+        fn scope_change(
+            frames: &mut NativeFrames<'_>, bp: &mut BigPicture, attempts: usize,
+        ) {
+            let ctx = frames.ctx;
+            let idle = osk::OskInput::default();
+            for transition in [Step::Owner, Step::Epoch, Step::Visit] {
+                frames.render(bp, vec![preedit("first")], Step::Paint, idle);
+                frames.render(bp, vec![Event::Ime(ImeEvent::Commit("private".into()))], Step::Paint, idle);
+                frames.render(bp, vec![preedit("unfinished")], Step::Paint, idle);
+                let old = read(ctx).unwrap().draft.unwrap();
+                assert_eq!(old.text, "private");
                 assert!(old.native_ime.composing());
-                render(&mut bp, vec![], Step::ForceCancel, idle);
-                let closed = read(&ctx).unwrap();
-                assert!(closed.draft.is_none() && closed.parked.is_none());
-                assert_eq!(bp.focus.current, Some(field_id(7)));
-                render(&mut bp, vec![], Step::Open, idle);
-                assert!(render(&mut bp, vec![], Step::Paint, idle).0);
-                let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("late".into())),
-                    Event::Text("late".into()), enter()], Step::Paint,
-                    osk::OskInput { rt: true, ..Default::default() });
-                assert!(a.is_empty() && read(&ctx).unwrap().draft.unwrap().text.is_empty());
-                let up = Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
-                    pressed: false, repeat: false, modifiers: Modifiers::NONE };
-                render(&mut bp, vec![up.clone(), preedit("nouveau")], Step::Paint, idle);
-                let value = "e\u{301}\u{65e5}\u{672c}\u{8a9e}";
-                let (_, a) = render(&mut bp, vec![Event::Text(value.into()),
-                    Event::Ime(ImeEvent::Commit(value.into())), enter()], Step::Paint, idle);
-                assert!(a.is_empty());
-                let kept = read(&ctx).unwrap().draft.unwrap();
-                assert_eq!(kept.text, value);
-                assert!(!kept.native_ime.composing());
-                assert_eq!(prefs::denied_save_attempts(), attempts, "no write on IME or stale terminal");
-                render(&mut bp, vec![up], Step::Paint, idle);
-                let (_, a) = render(&mut bp, vec![enter()], Step::Paint, idle);
-                assert!(a.iter().any(|act| matches!(act, Action::Toast(message)
-                    if message.as_str() == t!("Quick chat option was not saved. Try again."))));
-                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "one explicit writer attempt");
-                let v = read(&ctx).unwrap();
-                assert_eq!(v.current.as_ref().unwrap().slots[7], "");
-                assert_eq!(v.draft.unwrap().text, value);
-                render(&mut bp, vec![], Step::Paint, idle);
-                assert_eq!(prefs::denied_save_attempts(), attempts + 1, "no retry on paint");
-                retire(&ctx);
-                continue;
+                frames.render(bp, vec![], transition, idle);
+                frames.render(bp, vec![], Step::Open, idle);
+                assert!(frames.render(bp, vec![], Step::Paint, idle).0);
+                let (_, a) = frames.render(bp, vec![Event::Ime(ImeEvent::Commit("old".into())),
+                    Event::Text("old".into())], Step::Paint, osk::OskInput { rt: true, ..Default::default() });
+                let new = read(ctx).unwrap();
+                let clean = new.draft.unwrap();
+                assert!(a.is_empty() && clean.text.is_empty() && clean.pending_save.is_none());
+                assert!(new.parked.is_none() && !clean.native_ime.composing());
+                assert_eq!(prefs::denied_save_attempts(), attempts);
             }
-            if case == QuickChatCase::ScopeChange {
-                for transition in [Step::Owner, Step::Epoch, Step::Visit] {
-                    render(&mut bp, vec![preedit("first")], Step::Paint, idle);
-                    render(&mut bp, vec![Event::Ime(ImeEvent::Commit("private".into()))], Step::Paint, idle);
-                    render(&mut bp, vec![preedit("unfinished")], Step::Paint, idle);
-                    let old = read(&ctx).unwrap().draft.unwrap();
-                    assert_eq!(old.text, "private");
-                    assert!(old.native_ime.composing());
-                    render(&mut bp, vec![], transition, idle);
-                    render(&mut bp, vec![], Step::Open, idle);
-                    assert!(render(&mut bp, vec![], Step::Paint, idle).0);
-                    let (_, a) = render(&mut bp, vec![Event::Ime(ImeEvent::Commit("old".into())),
-                        Event::Text("old".into())], Step::Paint, osk::OskInput { rt: true, ..Default::default() });
-                    let new = read(&ctx).unwrap();
-                    let clean = new.draft.unwrap();
-                    assert!(a.is_empty() && clean.text.is_empty() && clean.pending_save.is_none());
-                    assert!(new.parked.is_none() && !clean.native_ime.composing());
-                    assert_eq!(prefs::denied_save_attempts(), attempts);
-                }
-                retire(&ctx);
-                continue;
-            }
-            render(&mut bp,vec![preedit("ni")],Step::Paint,idle);
-            assert!(read(&ctx).unwrap().draft.unwrap().native_ime.composing());
-            let (_,actions)=render(&mut bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],Step::Paint,
+            retire(ctx);
+        }
+
+        #[inline(never)]
+        fn native_or_preview(
+            frames: &mut NativeFrames<'_>, bp: &mut BigPicture, case: QuickChatCase,
+        ) {
+            let ctx = frames.ctx;
+            let idle = osk::OskInput::default();
+            let scope = frames.scope;
+            let phrase="粵語e\u{301}👩‍💻".repeat(10);
+            frames.render(bp,vec![preedit("ni")],Step::Paint,idle);
+            assert!(read(ctx).unwrap().draft.unwrap().native_ime.composing());
+            let (_,actions)=frames.render(bp,vec![Event::Ime(ImeEvent::Commit(phrase.clone())),Event::Text(phrase.clone()),enter()],Step::Paint,
                 osk::OskInput{rt:true,..Default::default()});
-            let draft=read(&ctx).unwrap().draft.unwrap();
+            let draft=read(ctx).unwrap().draft.unwrap();
             assert_eq!(draft.text,phrase,"commit without Text path and adjacent echo applied exactly once");
             assert!(draft.pending_save.is_none() && actions.is_empty(),"no implicit Save or feedback");
-            render(&mut bp,vec![preedit("old")],Step::Paint,idle);
-            render(&mut bp,vec![],Step::Back,idle);
-            assert!(!read(&ctx).unwrap().draft.unwrap().native_ime.composing());
-            render(&mut bp,vec![Event::Ime(ImeEvent::Commit("retired".into())),Event::Text("retired".into())],Step::Paint,idle);
-            assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
+            frames.render(bp,vec![preedit("old")],Step::Paint,idle);
+            frames.render(bp,vec![],Step::Back,idle);
+            assert!(!read(ctx).unwrap().draft.unwrap().native_ime.composing());
+            frames.render(bp,vec![Event::Ime(ImeEvent::Commit("retired".into())),Event::Text("retired".into())],Step::Paint,idle);
+            assert_eq!(read(ctx).unwrap().draft.unwrap().text,phrase);
             if case == QuickChatCase::Preview {
-                render(&mut bp,vec![],Step::Back,idle);
-                assert!(read(&ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
-                render(&mut bp,vec![],Step::PreviewOpen,idle);
-                render(&mut bp,vec![],Step::PreviewPaint,idle);
-                render(&mut bp,vec![],Step::PreviewBack,idle);
+                frames.render(bp,vec![],Step::Back,idle);
+                assert!(read(ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
+                frames.render(bp,vec![],Step::PreviewOpen,idle);
+                frames.render(bp,vec![],Step::PreviewPaint,idle);
+                frames.render(bp,vec![],Step::PreviewBack,idle);
                 assert!(!bp.settings.keyboard_preview.is_open());
-                render(&mut bp,vec![],Step::Open,idle);
-                let v=read(&ctx).unwrap();let d=v.draft.unwrap();
+                frames.render(bp,vec![],Step::Open,idle);
+                let v=read(ctx).unwrap();let d=v.draft.unwrap();
                 assert_eq!((d.slot,d.text.as_str()),(7,phrase.as_str()));
                 assert!(!d.native_ime.composing()&&d.pending_save.is_none());
                 // Scope version and owner negative cases use exactly the
                 // same refresh projection as prepare_state.
-                let v=read(&ctx).unwrap();let mut suspended=v.clone();
+                let v=read(ctx).unwrap();let mut suspended=v.clone();
                 let draft=suspended.draft.take().unwrap();suspended.park_on_back(&draft,false);
                 for changed in [Scope{epoch:scope.epoch+1,..scope},Scope{owner:29,..scope},
                     Scope{visit:scope.visit+1,..scope}] {
                     let pass=Pass{frame:suspended.pass.frame+1,pass:suspended.pass.pass+1};
-                    let retired=refresh_visit(changed,pass,Some(before.clone()),Some(suspended.clone()));
+                    let retired=refresh_visit(changed,pass,Some(frames.before.clone()),Some(suspended.clone()));
                     assert!(retired.parked.is_none());
                 }
                 let next=prefs::synthetic_snapshot(scope.owner,42,"other");
@@ -1996,14 +2129,13 @@ mod tests {
                 assert!(refresh_visit(scope,pass,Some(next),Some(suspended)).parked.is_none());
             } else {
                 // Whole invalid native commit preserves the exact local draft.
-                render(&mut bp,vec![preedit("new")],Step::Paint,idle);
-                render(&mut bp,vec![Event::Ime(ImeEvent::Commit("bad\nline".into())),enter()],Step::Paint,
+                frames.render(bp,vec![preedit("new")],Step::Paint,idle);
+                frames.render(bp,vec![Event::Ime(ImeEvent::Commit("bad\nline".into())),enter()],Step::Paint,
                     osk::OskInput{rt:true,..Default::default()});
-                assert_eq!(read(&ctx).unwrap().draft.unwrap().text,phrase);
+                assert_eq!(read(ctx).unwrap().draft.unwrap().text,phrase);
             }
-            retire(&ctx);
+            retire(ctx);
         }
-        println!("{DONE}");
     }
 
     #[test]
