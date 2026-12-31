@@ -1503,20 +1503,6 @@ mod tests {
         assert!(!COPY_BUSY.load(Ordering::Acquire));
     }
 
-    // SteamApp already embeds a BigPicture. Keep its construction frame and
-    // the fresh per-case view's construction frame out of the nested replay,
-    // which otherwise keeps both full-size fixtures on the libtest stack.
-    #[inline(never)]
-    fn boxed_clip_app(ctx: &egui::Context) -> Box<SteamApp> {
-        Box::write(Box::<SteamApp>::new_uninit(),
-            SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
-    }
-
-    #[inline(never)]
-    fn boxed_clip_view() -> Box<BigPicture> {
-        Box::write(Box::<BigPicture>::new_uninit(), BigPicture::default())
-    }
-
     // Allocate the unpolled generator separately from the call that drives it.
     // The actual host/page lives across the await, in the pinned allocation.
     // Replay borrows that slot. The real constructors may still have internal
@@ -1911,6 +1897,22 @@ mod tests {
         ui::install_fonts(&ctx);
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, false);
 
+        eprintln!("[clip-receipt-stack] host:begin");
+        m39a_with_clip_fixture(
+            || SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| {
+                eprintln!("[clip-receipt-stack] host:ready");
+                m39l_clip_receipt_replay(&ctx, &mut textures, app);
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_replay(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        app: &mut SteamApp,
+    ) {
         let owner = 76561197960265729_u64;
         let login = 8_u64;
         let visit = 9_u64;
@@ -1918,7 +1920,6 @@ mod tests {
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let orig_stamp = FileStamp(1, 2, 1024, 4, 5, (6, 7));
         let other_stamp = FileStamp(1, 3, 4096, 4, 7, (6, 9));
-        let mut app = boxed_clip_app(&ctx);
         app.demo = false;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = owner;
@@ -1931,196 +1932,217 @@ mod tests {
             i18n::Lang::French, i18n::Lang::Spanish] {
             for text_scale_pct in [100_u8, 150_u8] {
                 crate::builtin::with_language(lang, || {
-                    let mut bp = boxed_clip_view();
-                    let mut acc = crate::bigpicture::system::accessibility::AccessibilityConfig::default();
-                    acc.ui_text_scale_pct = text_scale_pct;
-                    bp.settings.set_accessibility_for_test(acc);
-                    bp.page_focus_epoch = visit;
-                    bp.media.scope = Some((owner, game, app.local.steam_root.clone()));
-                    bp.media.scope_login_epoch = login;
-                    bp.media.shared = false;
-                    bp.media.album = Some(Album {
-                        dir: None,
-                        path: PathBuf::new(),
-                        game_shots: vec![],
-                        incomplete_game_shots: false,
-                        recording_read: RecordingRead::Complete,
-                        recordings_dir: Some(Arc::new(super::super::tests::inert_gallery_handle())),
-                        recordings_path: Some(PathBuf::from("/managed/recordings")),
-                        names: vec![
-                            "aurora_clip_42_1700000100.mp4".into(),
-                            "aurora_clip_42_1700000200.mp4".into(),
-                        ],
-                        thumb_stamps: vec![Some(orig_stamp), Some(other_stamp)],
-                        modified: vec![SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH],
-                        display_times: vec![],
-                        sizes: vec![],
-                        durations: vec![],
-                        sources: vec![EntrySource::Recordings, EntrySource::Recordings],
-                        at: 0,
-                        label: "aurora_clip_42_1700000100.mp4".into(),
-                        inspected: Some(orig_stamp),
-                        selected_id: Some(FileIdentity(1, 2)),
+                    eprintln!("[clip-receipt-stack] page:begin");
+                    m39a_with_clip_fixture(BigPicture::default, |bp| {
+                        eprintln!("[clip-receipt-stack] page:ready");
+                        m39a_prepare_clip_view(bp, app, owner, login, visit, game,
+                            orig_stamp, other_stamp, text_scale_pct);
+                        let mut first = true;
+                        let mut step = |bp: &mut BigPicture, app: &mut SteamApp, key, clip| {
+                            let mark = std::mem::take(&mut first);
+                            if mark { eprintln!("[clip-receipt-stack] first-frame:begin"); }
+                            let handled = m39l_clip_receipt_frame(
+                                ctx, textures, bp, app, game, area, &mut now, key, clip);
+                            if mark { eprintln!("[clip-receipt-stack] first-frame:finished"); }
+                            handled
+                        };
+                        m39l_clip_receipt_unseen(bp, app, game, visit, area, &mut instance, &mut step);
+                        m39l_clip_receipt_clipped(bp, app, game, visit, area, &mut instance, &mut step);
+                        m39l_clip_receipt_seen(bp, app, game, visit, area, &mut instance, &mut step);
+                        m39l_clip_receipt_cancel(bp, app, game, visit, area, &mut instance, &mut step);
                     });
-
-                    let mut step = |bp: &mut BigPicture, app: &mut SteamApp, key: Option<egui::Key>, clip: Rect| -> bool {
-                        now += 1.0 / 60.0;
-                        let mut handled = false;
-                        let mut out = ctx.run_ui(
-                            egui::RawInput {
-                                screen_rect: Some(area),
-                                time: Some(now),
-                                focused: true,
-                                events: key.into_iter().flat_map(|key| [true, false].map(|pressed|
-                                    egui::Event::Key { key, physical_key: None, pressed,
-                                        repeat: false, modifiers: egui::Modifiers::NONE })).collect(),
-                                ..Default::default()
-                            },
-                            |ui| {
-                                ui.set_clip_rect(ui.clip_rect().intersect(clip));
-                                let mut actions = Vec::new();
-                                let mut f = Frame {
-                                    app,
-                                    actions: &mut actions,
-                                    t: ui::Theme::default(),
-                                    s: 1.0,
-                                    view: area,
-                                    pad: 24.0,
-                                    now,
-                                    x: false,
-                                    y: false,
-                                    lt: false,
-                                    rt: false,
-                                    lb: false,
-                                    rb: false,
-                                    start: false,
-                                    stick_scroll: 0.0,
-                                };
-                                bp.focus.begin(ui, None, false);
-                                handled = page(bp, ui, &mut f, game, area);
-                            },
-                        );
-                        textures.finish(&mut out);
-                        handled
-                    };
-
-                    // Actual page poll + B/Escape on first Finished frame:
-                    // the result has no stable ready identity. No real file is opened.
-                    for outcome in [Outcome::Saved, Outcome::Unconfirmed, Outcome::TargetExists] {
-                        for key in [egui::Key::B, egui::Key::Escape] {
-                            let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
-                            let original = source.key.clone();
-                            let permit = Arc::new(Permit::new());
-                            permit.pulse();
-                            let mut publishes = 0;
-                            assert_eq!(commit_once(true, true, || permit.claim(), || {
-                                publishes += 1;
-                                Ok(())
-                            }), Ok(()));
-                            let (tx, rx) = oneshot::channel();
-                            instance += 1;
-                            let origin = Id::new(("unseen-original", instance));
-                            bp.media.clip_export = Some(Modal {
-                                source, origin, instance,
-                                stage: Stage::Copying { outcome: rx, allow_link: None },
-                                permit: Arc::clone(&permit), selection: None, fence: Default::default(),
-                                leaving: None, status_scroll: None, terminal_presented: false,
-                                terminal_seen: None, terminal_candidate: None,
-                            });
-                            tx.send(outcome).unwrap();
-                            assert!(step(&mut bp, &mut app, Some(key), area));
-                            assert!(bp.media.clip_export.is_none());
-                            assert_eq!(bp.media.pending_focus, Some(origin));
-                            assert_eq!(bp.focus.current, Some(origin));
-                            assert!(bp.media.trim_child_return_edge);
-                            let mut receipt = bp.media.clip_receipt.take().expect("unseen terminal must carry");
-                            let now = Instant::now();
-                            let mut wrong = original.clone();
-                            wrong.scope.owner += 1;
-                            assert_eq!(receipt.status(&wrong, 11, now, || panic!("wrong owner")), None);
-                            wrong = original.clone();
-                            wrong.path.push("other");
-                            assert_eq!(receipt.status(&wrong, 11, now, || panic!("wrong clip")), None);
-                            assert_eq!(receipt.status(&original, 11, now, || true), Some((instance, Some(outcome))));
-                            receipt.notice(instance, 11);
-                            assert_eq!(receipt.status(&original, 12, now, || panic!("already shown")), None);
-                            assert!(!receipt.carry(now));
-                            assert_eq!(publishes, 1);
-                            assert!(!permit.claim());
-                        }
-                    }
-
-                    // Already-latched ordinary Back before page paint exercises the
-                    // other exit branch. A narrow body fragment never acknowledges text.
-                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
-                    let permit = Arc::new(Permit::new());
-                    permit.pulse();
-                    assert!(permit.claim());
-                    instance += 1;
-                    let origin = Id::new(("clipped-original", instance));
-                    bp.media.clip_export = Some(Modal {
-                        source, origin, instance, stage: Stage::Finished(Outcome::Unconfirmed),
-                        permit, selection: None, fence: Default::default(), leaving: None,
-                        status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
-                    });
-                    let narrow = Rect::from_min_max(pos2(area.center().x, area.top()),
-                        pos2(area.center().x + 1.0, area.bottom()));
-                    for _ in 0..8 {
-                        assert!(step(&mut bp, &mut app, None, narrow));
-                        assert!(!bp.media.clip_export.as_ref().unwrap().terminal_presented);
-                    }
-                    assert!(back(&mut bp.media));
-                    assert!(step(&mut bp, &mut app, None, narrow));
-                    assert!(bp.media.clip_export.is_none());
-                    assert!(bp.media.clip_receipt.take().is_some());
-                    assert_eq!(bp.focus.current, Some(origin));
-
-                    // Full, stable terminal paint acknowledges a normal Close.
-                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
-                    let permit = Arc::new(Permit::new());
-                    permit.pulse();
-                    assert!(permit.claim());
-                    instance += 1;
-                    let origin = Id::new(("seen-original", instance));
-                    bp.media.clip_export = Some(Modal {
-                        source, origin, instance, stage: Stage::Finished(Outcome::Saved),
-                        permit, selection: None, fence: Default::default(), leaving: None,
-                        status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
-                    });
-                    for _ in 0..48 {
-                        assert!(step(&mut bp, &mut app, None, area));
-                        if bp.media.clip_export.as_ref().unwrap().terminal_presented { break; }
-                    }
-                    assert!(bp.media.clip_export.as_ref().unwrap().terminal_presented);
-                    assert!(step(&mut bp, &mut app, Some(egui::Key::Escape), area));
-                    assert!(bp.media.clip_export.is_none());
-                    assert!(bp.media.clip_receipt.is_none());
-                    assert_eq!(bp.focus.current, Some(origin));
-
-                    // Cancel before claim: the actual page's early exit remains
-                    // Cancelled; never creates a claimed receipt or starts copy.
-                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
-                    let permit = Arc::new(Permit::new());
-                    permit.pulse();
-                    let (_tx, rx) = oneshot::channel();
-                    instance += 1;
-                    let origin = Id::new(("cancel-original", instance));
-                    bp.media.clip_export = Some(Modal {
-                        source, origin, instance, stage: Stage::Copying { outcome: rx, allow_link: None },
-                        permit: Arc::clone(&permit), selection: None, fence: Default::default(), leaving: None,
-                        status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
-                    });
-                    app.toasts.clear();
-                    assert!(back(&mut bp.media));
-                    assert!(step(&mut bp, &mut app, None, area));
-                    assert!(bp.media.clip_export.is_none());
-                    assert!(bp.media.clip_receipt.is_none());
-                    assert!(!permit.claim());
-                    assert_eq!(app.toasts.last().unwrap().title, Outcome::Cancelled.message());
-                    assert_eq!(bp.focus.current, Some(origin));
                 });
             }
         }
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        bp: &mut BigPicture, app: &mut SteamApp, game: AppId, area: Rect,
+        now: &mut f64, key: Option<egui::Key>, clip: Rect,
+    ) -> bool {
+        *now += 1.0 / 60.0;
+        let mut handled = false;
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(area),
+                time: Some(*now),
+                focused: true,
+                events: key.into_iter().flat_map(|key| [true, false].map(|pressed|
+                    egui::Event::Key { key, physical_key: None, pressed,
+                        repeat: false, modifiers: egui::Modifiers::NONE })).collect(),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(clip));
+                let mut actions = Vec::new();
+                let mut f = Frame {
+                    app,
+                    actions: &mut actions,
+                    t: ui::Theme::default(),
+                    s: 1.0,
+                    view: area,
+                    pad: 24.0,
+                    now: *now,
+                    x: false,
+                    y: false,
+                    lt: false,
+                    rt: false,
+                    lb: false,
+                    rb: false,
+                    start: false,
+                    stick_scroll: 0.0,
+                };
+                bp.focus.begin(ui, None, false);
+                handled = page(bp, ui, &mut f, game, area);
+            },
+        );
+        textures.finish(&mut out);
+        handled
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_unseen(
+        bp: &mut BigPicture, app: &mut SteamApp, game: AppId, visit: u64,
+        area: Rect, instance: &mut u64,
+        step: &mut dyn FnMut(&mut BigPicture, &mut SteamApp, Option<egui::Key>, Rect) -> bool,
+    ) {
+        // Actual page poll + B/Escape on first Finished frame:
+        // the result has no stable ready identity. No real file is opened.
+        for outcome in [Outcome::Saved, Outcome::Unconfirmed, Outcome::TargetExists] {
+            for key in [egui::Key::B, egui::Key::Escape] {
+                let source = Source::project(&bp.media, app, scope(&app.state, game, visit)).unwrap();
+                let original = source.key.clone();
+                let permit = Arc::new(Permit::new());
+                permit.pulse();
+                let mut publishes = 0;
+                assert_eq!(commit_once(true, true, || permit.claim(), || {
+                    publishes += 1;
+                    Ok(())
+                }), Ok(()));
+                let (tx, rx) = oneshot::channel();
+                *instance += 1;
+                let origin = Id::new(("unseen-original", *instance));
+                bp.media.clip_export = Some(Modal {
+                    source, origin, instance: *instance,
+                    stage: Stage::Copying { outcome: rx, allow_link: None },
+                    permit: Arc::clone(&permit), selection: None, fence: Default::default(),
+                    leaving: None, status_scroll: None, terminal_presented: false,
+                    terminal_seen: None, terminal_candidate: None,
+                });
+                tx.send(outcome).unwrap();
+                assert!(step(bp, app, Some(key), area));
+                assert!(bp.media.clip_export.is_none());
+                assert_eq!(bp.media.pending_focus, Some(origin));
+                assert_eq!(bp.focus.current, Some(origin));
+                assert!(bp.media.trim_child_return_edge);
+                let mut receipt = bp.media.clip_receipt.take().expect("unseen terminal must carry");
+                let now = Instant::now();
+                let mut wrong = original.clone();
+                wrong.scope.owner += 1;
+                assert_eq!(receipt.status(&wrong, 11, now, || panic!("wrong owner")), None);
+                wrong = original.clone();
+                wrong.path.push("other");
+                assert_eq!(receipt.status(&wrong, 11, now, || panic!("wrong clip")), None);
+                assert_eq!(receipt.status(&original, 11, now, || true), Some((*instance, Some(outcome))));
+                receipt.notice(*instance, 11);
+                assert_eq!(receipt.status(&original, 12, now, || panic!("already shown")), None);
+                assert!(!receipt.carry(now));
+                assert_eq!(publishes, 1);
+                assert!(!permit.claim());
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_clipped(
+        bp: &mut BigPicture, app: &mut SteamApp, game: AppId, visit: u64,
+        area: Rect, instance: &mut u64,
+        step: &mut dyn FnMut(&mut BigPicture, &mut SteamApp, Option<egui::Key>, Rect) -> bool,
+    ) {
+        // Already-latched ordinary Back before page paint exercises the
+        // other exit branch. A narrow body fragment never acknowledges text.
+        let source = Source::project(&bp.media, app, scope(&app.state, game, visit)).unwrap();
+        let permit = Arc::new(Permit::new());
+        permit.pulse();
+        assert!(permit.claim());
+        *instance += 1;
+        let origin = Id::new(("clipped-original", *instance));
+        bp.media.clip_export = Some(Modal {
+            source, origin, instance: *instance, stage: Stage::Finished(Outcome::Unconfirmed),
+            permit, selection: None, fence: Default::default(), leaving: None,
+            status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
+        });
+        let narrow = Rect::from_min_max(pos2(area.center().x, area.top()),
+            pos2(area.center().x + 1.0, area.bottom()));
+        for _ in 0..8 {
+            assert!(step(bp, app, None, narrow));
+            assert!(!bp.media.clip_export.as_ref().unwrap().terminal_presented);
+        }
+        assert!(back(&mut bp.media));
+        assert!(step(bp, app, None, narrow));
+        assert!(bp.media.clip_export.is_none());
+        assert!(bp.media.clip_receipt.take().is_some());
+        assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_seen(
+        bp: &mut BigPicture, app: &mut SteamApp, game: AppId, visit: u64,
+        area: Rect, instance: &mut u64,
+        step: &mut dyn FnMut(&mut BigPicture, &mut SteamApp, Option<egui::Key>, Rect) -> bool,
+    ) {
+        // Full, stable terminal paint acknowledges a normal Close.
+        let source = Source::project(&bp.media, app, scope(&app.state, game, visit)).unwrap();
+        let permit = Arc::new(Permit::new());
+        permit.pulse();
+        assert!(permit.claim());
+        *instance += 1;
+        let origin = Id::new(("seen-original", *instance));
+        bp.media.clip_export = Some(Modal {
+            source, origin, instance: *instance, stage: Stage::Finished(Outcome::Saved),
+            permit, selection: None, fence: Default::default(), leaving: None,
+            status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
+        });
+        for _ in 0..48 {
+            assert!(step(bp, app, None, area));
+            if bp.media.clip_export.as_ref().unwrap().terminal_presented { break; }
+        }
+        assert!(bp.media.clip_export.as_ref().unwrap().terminal_presented);
+        assert!(step(bp, app, Some(egui::Key::Escape), area));
+        assert!(bp.media.clip_export.is_none());
+        assert!(bp.media.clip_receipt.is_none());
+        assert_eq!(bp.focus.current, Some(origin));
+    }
+
+    #[inline(never)]
+    fn m39l_clip_receipt_cancel(
+        bp: &mut BigPicture, app: &mut SteamApp, game: AppId, visit: u64,
+        area: Rect, instance: &mut u64,
+        step: &mut dyn FnMut(&mut BigPicture, &mut SteamApp, Option<egui::Key>, Rect) -> bool,
+    ) {
+        // Cancel before claim: the actual page's early exit remains
+        // Cancelled; never creates a claimed receipt or starts copy.
+        let source = Source::project(&bp.media, app, scope(&app.state, game, visit)).unwrap();
+        let permit = Arc::new(Permit::new());
+        permit.pulse();
+        let (_tx, rx) = oneshot::channel();
+        *instance += 1;
+        let origin = Id::new(("cancel-original", *instance));
+        bp.media.clip_export = Some(Modal {
+            source, origin, instance: *instance, stage: Stage::Copying { outcome: rx, allow_link: None },
+            permit: Arc::clone(&permit), selection: None, fence: Default::default(), leaving: None,
+            status_scroll: None, terminal_presented: false, terminal_seen: None, terminal_candidate: None,
+        });
+        app.toasts.clear();
+        assert!(back(&mut bp.media));
+        assert!(step(bp, app, None, area));
+        assert!(bp.media.clip_export.is_none());
+        assert!(bp.media.clip_receipt.is_none());
+        assert!(!permit.claim());
+        assert_eq!(app.toasts.last().unwrap().title, Outcome::Cancelled.message());
+        assert_eq!(bp.focus.current, Some(origin));
     }
 
     #[test]
