@@ -1326,7 +1326,6 @@ mod tests {
                         &ctx, &rt, scope, kind, Some(previous.uri.clone()), reply,
                     );
                 };
-                let rows = || ctx.data(|data| data.get_temp::<ChangeFeedback>(ChangeFeedback::key(&ctx)));
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
                 let (blur, waiting) = render(&mut bp, false, false, true);
                 assert_eq!(blur, warm);
