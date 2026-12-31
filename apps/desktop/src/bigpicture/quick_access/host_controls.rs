@@ -1086,6 +1086,41 @@ fn game_audio_same_scope(origin:super::quick_settings::QuickSettingsDragScope,ga
         &&current.configure.is_some()&&wake==current_wake
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+pub(super) fn game_audio_scope_for(bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context,
+    drawer: u64, visit: u64, login: u64, bounds: egui::Rect, eligible: bool)
+    -> Option<super::quick_settings::QuickSettingsDragScope>
+{
+    use super::quick_settings::QuickSettingsDragScope;
+    if !eligible { return None; }
+    let configure = super::super::qam_visible_configure_generation(ctx, true);
+    (bp.active && bp.in_game_normal_play()
+        && matches!(bp.playback, Playback::Steam(id) if Some(id)==f.app.state.playing)
+        && !f.app.demo && !f.app.exiting
+        && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+        && super::native_qam_uncovered(bp, ctx) && super::super::handoff::focused(ctx)
+        && !ctx.will_discard() && configure.is_some() && f.app.qam_identity_epochs().1 != 0)
+        .then_some(QuickSettingsDragScope {
+            account: f.app.state.steam_id, login, launch_epoch: f.app.state.launch_epoch,
+            game: f.app.state.playing, launch_revision: f.app.state.playing_revision,
+            drawer, visit, page_visit: bp.page_focus_epoch, configure,
+            viewport: ctx.viewport_id(), pixels_per_point: ctx.pixels_per_point().to_bits(), bounds,
+        })
+}
+
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+fn game_audio_pan_id(recall: super::AudioQamRecall,
+    current: super::quick_settings::QuickSettingsDragScope, game: u64, wake: u64,
+    instance: u64, current_wake: u64, scale: u32, text_scale: u32) -> Option<egui::Id>
+{
+    game_audio_same_scope(recall.scope, game, wake, current, instance, current_wake)
+        .then(|| egui::Id::new(("qam-contained-audio-pan", recall.direction.settings_key()))
+            .with((current.account, current.login, current.launch_epoch, current.game, current.launch_revision))
+            .with((current.drawer, current.visit, current.page_visit, current.configure,
+                instance, current_wake))
+            .with((current.viewport, current.pixels_per_point, scale, text_scale)))
+}
+
 #[test]
 fn w52_game_qam_audio_scope_never_survives_owner_game_visit_or_wake(){
     use super::quick_settings::QuickSettingsDragScope;
@@ -1104,6 +1139,224 @@ fn w52_game_qam_audio_scope_never_survives_owner_game_visit_or_wake(){
     assert!(!game_audio_same_scope(origin,10,11,origin,12,11));
     assert!(!game_audio_same_scope(origin,10,11,origin,10,12));
 }
+#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn draw_game_audio_row(rows: &mut DrawerRows<'_>, id: egui::Id, ticket: (u64,u64),
+    label: &str, value: &str, icon: &str, selectable: bool, gesture_allowed: bool,
+    previous: &[GameAudioRowWitness], painted: &mut Vec<GameAudioRowWitness>) -> (bool,bool)
+{
+    let ctx = rows.ui.ctx().clone();
+    let viewport = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let nominal = super::steam_qam_field_rect(rows, 48.);
+    let pane = rows.ui.max_rect();
+    let rect = egui::Rect::from_min_max(pos2(nominal.left().max(pane.left()), nominal.top()),
+        pos2(nominal.right().min(pane.right()), nominal.bottom()));
+    let whole = super::super::steam_ui::qam::rail::complete_activity_row(rect,viewport).is_some();
+    let enabled = whole && selectable && rows.active && rows.ui.is_enabled()
+        && rows.ui.is_visible() && !ctx.will_discard();
+    let witness = GameAudioRowWitness { id, ticket, rect, frame: ctx.cumulative_frame_nr() };
+    let stable = previous.iter().any(|old| old.precedes(witness));
+    let focused_before = rows.focus.current == Some(id);
+    if !gesture_allowed {
+        rows.focus.take_press();
+        rows.focus.suppress_drawer_pointer();
+    }
+    let hit = rows.focus.item(rows.ui,id,rect,if whole {viewport} else {egui::Rect::NOTHING},rows.place);
+    super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(),rect,icon,label,value,
+        whole && hit.focused,false,rows.s,&SteamSkinPalette::steam_deck_dark());
+    if !whole && hit.focused { rows.focus.hide_ring(); }
+    let pointer = super::super::steam_ui::qam::activity::audio_output_pointer_allows(rows.ui,
+        id.with(ticket),rect,enabled && stable && gesture_allowed,hit.response.as_ref());
+    let clicked = hit.response.as_ref().is_some_and(|response| response.clicked());
+    let pointer_frame = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let gesture = if pointer_frame || clicked { pointer && clicked }
+        else { focused_before && hit.activated && rows.focus.current == Some(id) };
+    if enabled && gesture_allowed { painted.push(witness); }
+    (whole, enabled && stable && gesture_allowed && gesture)
+}
+
+
+#[cfg(test)]
+fn game_audio_test_recall(direction: super::AudioDirection, bounds: egui::Rect) -> super::AudioQamRecall {
+    super::AudioQamRecall { direction, scroll: 27.0,
+        scope: super::quick_settings::QuickSettingsDragScope {
+            account: 1, login: 2, launch_epoch: 3, game: Some(4), launch_revision: 5,
+            drawer: 6, visit: 7, page_visit: 8, configure: Some(9), viewport: egui::ViewportId::ROOT,
+            pixels_per_point: 1.0f32.to_bits(), bounds,
+        }
+    }
+}
+
+#[test]
+fn w53_game_audio_pan_owner_binds_direction_scope_and_layout() {
+    let bounds=egui::Rect::from_min_size(pos2(0.,0.),egui::vec2(400.,230.));
+    let recall=game_audio_test_recall(super::AudioDirection::Output,bounds);
+    let key=|recall:super::AudioQamRecall,scope,instance,wake,scale,text|
+        game_audio_pan_id(recall,scope,10,11,instance,wake,scale,text);
+    let id=key(recall,recall.scope,10,11,1.0f32.to_bits(),100);
+    assert!(id.is_some());
+    assert_ne!(id,key(super::AudioQamRecall{direction:super::AudioDirection::Input,..recall},
+        recall.scope,10,11,1.0f32.to_bits(),100));
+    assert_ne!(id,key(recall,recall.scope,10,11,1.5f32.to_bits(),150));
+    assert_ne!(id,key(recall,recall.scope,10,11,1.0f32.to_bits(),150));
+    for changed in [
+        super::quick_settings::QuickSettingsDragScope{configure:Some(12),..recall.scope},
+        super::quick_settings::QuickSettingsDragScope{visit:12,..recall.scope},
+        super::quick_settings::QuickSettingsDragScope{game:Some(12),..recall.scope},
+        super::quick_settings::QuickSettingsDragScope{bounds:bounds.shrink(10.),..recall.scope},
+    ] { assert_eq!(key(recall,changed,10,11,1.0f32.to_bits(),100),None); }
+    assert_eq!(key(recall,recall.scope,12,11,1.0f32.to_bits(),100),None);
+    assert_eq!(key(recall,recall.scope,10,12,1.0f32.to_bits(),100),None);
+}
+
+// Same production QamStockPan consumer, actual DrawerRows geometry and real
+// choice/Cancel painter/activation witness. No system/audio producer at all:
+// the only dispatch receiver is a vector of synthetic local row IDs.
+#[test]
+fn w53_game_audio_child_swipe_reaches_cancel_and_drains_relayout_touch() {
+    use egui::{Event,Modifiers,PointerButton,Rangef,TouchDeviceId,TouchId,TouchPhase,vec2};
+    use super::super::focus::{Focus,Place,QamStockPan,Scroller};
+    for (scale,direction) in [(1.0f32,super::AudioDirection::Output),(1.5f32,super::AudioDirection::Input)] {
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let theme=ui::Theme::daylight();
+        let screen=egui::Rect::from_min_size(pos2(0.,0.),vec2(420.,230.));
+        let recall=game_audio_test_recall(direction,screen);
+        let owner=game_audio_pan_id(recall,recall.scope,10,11,10,11,scale.to_bits(),100);
+        let changed=game_audio_pan_id(recall,recall.scope,10,11,10,11,scale.to_bits(),150);
+        let first=egui::Id::new(("qam-game-audio-choice",direction.settings_key(),0));
+        let cancel=egui::Id::new(("qam-game-audio-cancel",direction.settings_key()));
+        let mut focus=Focus::default();
+        focus.current=Some(first);
+        let mut scroll=Scroller::default();
+        let mut pan=QamStockPan::default();
+        let mut painted=Vec::new();
+        let mut time=1.0;
+        let mut frame=|events:Vec<Event>, owner:Option<egui::Id>, press:bool| {
+            time+=1.0/60.0;
+            let mut outcome=None;
+            let mut out=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(screen),time:Some(time),focused:true,events,..Default::default()
+            },|ui| {
+                focus.begin_drawer(ui,None,press,|_|false,false);
+                let viewport=screen.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+                let (manual,blocked)=pan.frame(ui,&mut focus,&mut scroll,viewport,owner);
+                let before=std::mem::take(&mut painted);
+                let start=viewport.top()-scroll.pos;
+                let mut rows=DrawerRows {
+                    ui,theme:&theme,focus:&mut focus,clip:viewport,
+                    span:Rangef::new(40.,380.),y:start,s:scale,
+                    active:true,place:Place::Page,open_style:true,
+                };
+                let allowed=owner.is_some()&&!blocked;
+                let mut commands=Vec::new();
+                for i in 0..7 {
+                    let id=egui::Id::new(("qam-game-audio-choice",direction.settings_key(),i));
+                    let label=if direction==super::AudioDirection::Output {
+                        "Audio device with a very long selected label"
+                    } else {
+                        "\u{97f3}\u{9891}\u{8bbe}\u{5907}\u{957f}\u{6807}\u{7b7e}\u{97f3}\u{9891}\u{8f93}\u{5165}\u{6e90}"
+                    };
+                    let (_,selected)=draw_game_audio_row(&mut rows,id,(1, i as u64),
+                        label, if i==2 {"Read-only"} else {"Current"},
+                        icons::SPEAKER_HIGH,i!=2,allowed,&before,&mut painted);
+                    if selected {commands.push(id);}
+                }
+                let (cancel_visible,returned)=draw_game_audio_row(&mut rows,cancel,(10,7),
+                    "Cancel / cancel selection","",icons::CARET_LEFT,true,allowed,&before,&mut painted);
+                if returned {commands.push(cancel);}
+                let height=rows.y-start;
+                rows.focus.end(&[first],first);
+                pan.measured(height);
+                let cancel_rect=painted.iter().find(|row|row.id==cancel).map(|row|row.rect);
+                outcome=Some((scroll.pos,manual,blocked,cancel_visible,cancel_rect,commands));
+            });
+            textures.finish(&mut out);
+            outcome.expect("real child rows painted")
+        };
+        let down=|p,id|vec![Event::PointerMoved(p),Event::Touch{device_id:TouchDeviceId(1),
+            id:TouchId(id),phase:TouchPhase::Start,pos:p,force:None},
+            Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}];
+        let motion=|p,id|vec![Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),
+            phase:TouchPhase::Move,pos:p,force:None},Event::PointerMoved(p)];
+        let up=|p,id|vec![Event::Touch{device_id:TouchDeviceId(1),id:TouchId(id),
+            phase:TouchPhase::End,pos:p,force:None},
+            Event::PointerButton{pos:p,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}];
+        let start=pos2(200.,200.);
+        let end=pos2(200.,20.);
+        assert!(!frame(vec![],owner,false).3);
+        // Two real vertical swipes with no wheel or stick. No selection on
+        // down, moving virtual rows, conflicting A, or eventual release.
+        for finger in 1..=3 {
+            assert!(frame(vec![],owner,false).5.is_empty());
+            assert!(frame(down(start,finger),owner,false).5.is_empty());
+            let moved=frame(motion(end,finger),owner,true);
+            assert!(moved.1&&moved.2&&moved.0>0.0&&moved.5.is_empty());
+            let released=frame(up(end,finger),owner,true);
+            assert!(released.2&&released.5.is_empty());
+        }
+        let settled=frame(vec![],owner,false);
+        assert!(settled.0>0.0&&settled.3&&settled.5.is_empty());
+        let point=settled.4.expect("Cancel now wholly presented").center();
+        // Same raw contact cannot become Cancel after text-scale relayout.
+        assert!(frame(down(point,10),owner,false).5.is_empty());
+        assert!(frame(motion(point,10),changed,true).2);
+        assert!(frame(up(point,10),changed,true).5.is_empty());
+        // A real touch Cancel event also drains the projected release.
+        assert!(frame(vec![],changed,false).5.is_empty());
+        assert!(frame(down(point,11),changed,false).5.is_empty());
+        assert!(frame(vec![Event::Touch{device_id:TouchDeviceId(1),id:TouchId(11),
+            phase:TouchPhase::Cancel,pos:point,force:None}],changed,true).2);
+        assert!(frame(up(point,11),changed,true).5.is_empty());
+        // Crossing the actual aperture must not let a former child contact
+        // dismiss the drawer or donate a return to another row.
+        assert!(frame(vec![],changed,false).5.is_empty());
+        assert!(frame(down(point,12),changed,false).5.is_empty());
+        let outside=pos2(440.,point.y);
+        assert!(frame(motion(outside,12),changed,true).2);
+        assert!(frame(up(outside,12),changed,true).5.is_empty());
+        // A revoked owner may still receive its old release. Restore the
+        // exact scope only on a fresh paint, never from that held gesture.
+        assert!(frame(vec![],changed,false).5.is_empty());
+        assert!(frame(down(point,13),changed,false).5.is_empty());
+        assert!(frame(motion(point,13),None,true).2);
+        assert!(frame(up(point,13),changed,true).5.is_empty());
+        // Fresh complete presentation and independent contact can return.
+        let shown=frame(vec![],changed,false);
+        let point=shown.4.expect("fresh visible Cancel").center();
+        assert!(frame(down(point,14),changed,false).5.is_empty());
+        assert_eq!(frame(up(point,14),changed,false).5,vec![cancel]);
+        // Reopening an unrelated scope cannot reuse the old click.
+        assert!(frame(vec![],None,true).5.is_empty());
+        assert_eq!(recall.scroll,27.0,"child scrolling never edits the parent bookmark");
+    }
+}
+
+#[cfg(all(test,target_os="linux",target_arch="aarch64"))]
+#[test]
+fn w53_game_audio_child_b_returns_original_gain_scroll_without_real_audio() {
+    for direction in [super::AudioDirection::Output,super::AudioDirection::Input] {
+        let screen=egui::Rect::from_min_size(pos2(0.,0.),egui::vec2(420.,230.));
+        let recall=game_audio_test_recall(direction,screen);
+        let mut drawer=super::QuickAccess::new(0.,super::Section::System);
+        drawer.steam_mode=true;
+        drawer.controls.game_audio.origin=Some((recall,10,11));
+        let section=&mut drawer.sections[super::Section::System.index()];
+        section.focus.current=Some(egui::Id::new(("qam-game-audio-cancel",direction.settings_key())));
+        section.scroll.pos=333.;
+        drawer.input(&[(super::Press::B,false)],1.);
+        assert!(!drawer.controls.game_audio_open());
+        assert_eq!(drawer.audio_recall,Some(recall));
+        assert_eq!(drawer.game_audio_recall_stamp,Some((10,11)));
+        assert_eq!(drawer.sections[super::Section::System.index()].scroll.pos,27.);
+        assert_eq!(drawer.sections[super::Section::System.index()].scroll.target,27.);
+        assert!(drawer.reopening_input);
+        drawer.input(&[(super::Press::B,false),(super::Press::A,false)],1.);
+        assert!(drawer.closing.is_none());
+        assert_eq!(drawer.audio_recall,Some(recall));
+    }
+}
+
 #[cfg(all(target_os="linux",target_arch="aarch64"))]
 #[derive(Default)]
 struct GameAudioUi {
@@ -1587,6 +1840,18 @@ impl Panel {
     pub(super) fn game_audio_open(&self)->bool { self.game_audio.origin.is_some() }
 
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    pub(super) fn game_audio_pan_owner(&self, scope: super::quick_settings::QuickSettingsDragScope,
+        instance: u64, wake: u64, state: &client::State, scale: u32, text_scale: u32)
+        -> Option<egui::Id>
+    {
+        let (recall, game, epoch) = self.game_audio.origin?;
+        if !self.audio_visit.as_ref().is_some_and(|lease| lease.load(Ordering::Acquire))
+            || !recall.same_identity(state, scope.login, scope.viewport, scope.pixels_per_point)
+        { return None; }
+        game_audio_pan_id(recall, scope, game, epoch, instance, wake, scale, text_scale)
+    }
+
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
     pub(super) fn open_game_audio(&mut self,recall:super::AudioQamRecall,instance:u64,wake:u64)->bool {
         if instance==0||recall.scope.game.is_none()||recall.scope.configure.is_none()
             ||self.game_audio_open(){return false;}
@@ -1610,7 +1875,8 @@ impl Panel {
 
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     pub(super) fn draw_game_audio(&mut self,rows:&mut DrawerRows<'_>,bp:&mut BigPicture,f:&mut Frame<'_>,
-        scope:Option<super::quick_settings::QuickSettingsDragScope>,instance:u64,wake:u64,eligible:bool) {
+        scope:Option<super::quick_settings::QuickSettingsDragScope>,instance:u64,wake:u64,
+        eligible:bool,gesture_allowed:bool) {
         let ctx=rows.ui.ctx().clone();
         let valid=eligible&&rows.active&&!ctx.will_discard()&&bp.in_game_normal_play()
             &&scope.is_some_and(|scope|self.game_audio.current(scope,instance,wake))
@@ -1627,57 +1893,25 @@ impl Panel {
         rows.note(&view.current);
         if !view.reason.is_empty(){rows.note(view.reason);}
         let before=std::mem::take(&mut self.game_audio.painted);
-        let frame=ctx.cumulative_frame_nr();
         let mut chosen=None;
         let mut first_visible=None;
-        let viewport=rows.clip.intersect(rows.ui.clip_rect());
-        let pointer_frame=ctx.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
         for choice in view.choices {
             let item=egui::Id::new(("qam-game-audio-choice",recall.direction.settings_key(),&choice.key));
-            let nominal=super::steam_qam_field_rect(rows,48.);
-            let pane=rows.ui.max_rect();
-            let rect=egui::Rect::from_min_max(pos2(nominal.left().max(pane.left()),nominal.top()),
-                pos2(nominal.right().min(pane.right()),nominal.bottom()));
-            let whole=super::super::steam_ui::qam::rail::complete_activity_row(rect,viewport).is_some();
-            if whole&&first_visible.is_none(){first_visible=Some(item);}
-            let enabled=whole&&choice.enabled&&rows.active&&rows.ui.is_enabled()&&rows.ui.is_visible()&&!ctx.will_discard();
-            let witness=GameAudioRowWitness{id:item,ticket:choice.stamp(),rect,frame};
-            let stable=before.iter().any(|old|old.precedes(witness));
-            let focused_before=rows.focus.current==Some(item);
-            let hit=rows.focus.item(rows.ui,item,rect,if whole{viewport}else{egui::Rect::NOTHING},rows.place);
             let glyph=if choice.selected{icons::CHECK}else{icons::SPEAKER_HIGH};
             let value=if choice.current{t!("Current")}else if choice.selected{t!("Selected")}else if !choice.enabled{t!("Read-only")}else{""};
-            super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(),rect,glyph,&choice.label,value,
-                whole&&hit.focused,false,rows.s,&SteamSkinPalette::steam_deck_dark());
-            if !whole&&hit.focused{rows.focus.hide_ring();}
-            let pointer=super::super::steam_ui::qam::activity::audio_output_pointer_allows(rows.ui,
-                item.with(choice.stamp()),rect,enabled&&stable,hit.response.as_ref());
-            let clicked=hit.response.as_ref().is_some_and(|response|response.clicked());
-            let gesture=if pointer_frame||clicked {pointer&&clicked} else {focused_before&&hit.activated&&rows.focus.current==Some(item)};
-            if enabled&&stable&&gesture&&chosen.is_none(){chosen=Some(choice);}
-            if enabled{self.game_audio.painted.push(witness);}
+            let (whole, selected) = draw_game_audio_row(rows, item, choice.stamp(),
+                &choice.label, value, glyph, choice.enabled, gesture_allowed,
+                &before, &mut self.game_audio.painted);
+            if whole && first_visible.is_none() { first_visible=Some(item); }
+            if selected && chosen.is_none() { chosen=Some(choice); }
         }
         // The reference selector has a separate Cancel row. It is only a
         // navigation receipt: no audio request can follow its gesture.
         let cancel=egui::Id::new(("qam-game-audio-cancel",recall.direction.settings_key()));
-        let nominal=super::steam_qam_field_rect(rows,48.);
-        let pane=rows.ui.max_rect();
-        let rect=egui::Rect::from_min_max(pos2(nominal.left().max(pane.left()),nominal.top()),
-            pos2(nominal.right().min(pane.right()),nominal.bottom()));
-        let whole=super::super::steam_ui::qam::rail::complete_activity_row(rect,viewport).is_some();
-        let enabled=whole&&rows.active&&rows.ui.is_enabled()&&rows.ui.is_visible()&&!ctx.will_discard();
-        let witness=GameAudioRowWitness{id:cancel,ticket:(instance,recall.scope.visit),rect,frame};
-        let stable=before.iter().any(|old|old.precedes(witness));
-        let was_focused=rows.focus.current==Some(cancel);
-        let hit=rows.focus.item(rows.ui,cancel,rect,if whole{viewport}else{egui::Rect::NOTHING},rows.place);
-        super::steam_skin_panels::paint_qam_action_row(rows.ui.painter(),rect,icons::CARET_LEFT,t!("Cancel"),"",
-            whole&&hit.focused,false,rows.s,&SteamSkinPalette::steam_deck_dark());
-        if !whole&&hit.focused{rows.focus.hide_ring();}
-        let pointer=super::super::steam_ui::qam::activity::audio_output_pointer_allows(rows.ui,
-            cancel.with(witness.ticket),rect,enabled&&stable,hit.response.as_ref());
-        let clicked=hit.response.as_ref().is_some_and(|response|response.clicked());
-        let gesture=if pointer_frame||clicked{pointer&&clicked}else{was_focused&&hit.activated&&rows.focus.current==Some(cancel)};
-        if enabled&&stable&&gesture {
+        let (whole, returned) = draw_game_audio_row(rows, cancel, (instance, recall.scope.visit),
+            t!("Cancel"), "", icons::CARET_LEFT, true, gesture_allowed,
+            &before, &mut self.game_audio.painted);
+        if returned {
             self.game_audio.return_requested=true;
             self.game_audio.readback.retire();
             self.game_audio.painted.clear();
@@ -1685,9 +1919,8 @@ impl Panel {
             ctx.request_repaint();
             return;
         }
-        if enabled{self.game_audio.painted.push(witness);}
         if whole&&first_visible.is_none()&&view.reason.is_empty(){first_visible=Some(cancel);}
-        if self.game_audio.entering && let Some(first)=first_visible {
+        if self.game_audio.entering && gesture_allowed && let Some(first)=first_visible {
             self.game_audio.entering=false;
             rows.focus.current=Some(first);
             rows.focus.by_pointer=false;
