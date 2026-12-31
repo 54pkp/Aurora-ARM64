@@ -5,7 +5,6 @@ use super::{
     inventory::{Plugin, Status},
     loader, local_bridge::BridgeStatus, pixels, renderer, services,
 };
-use egui::ColorImage;
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -181,7 +180,7 @@ async fn drive(
     case: &str,
     actions: Sender<Action>,
     mut events: Receiver<Notice>,
-    frames: Arc<Mutex<Option<ColorImage>>>,
+    frames: Arc<Mutex<Option<renderer::PaintFrame>>>,
     stale: Option<Stale>,
     png: bool,
 ) -> ControllerResult {

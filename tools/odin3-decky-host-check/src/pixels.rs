@@ -1,5 +1,5 @@
 //! Inspect the actual latest epaint texture, not the plugin's DOM or a label.
-use super::{H, Result, W};
+use super::{H, Result, W, renderer::PaintFrame};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use egui::ColorImage;
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -94,12 +94,12 @@ fn inspect(img: &ColorImage, target: Target) -> Result<Option<Value>> {
     Ok(Some(report))
 }
 
-pub async fn wait(slot: &Mutex<Option<ColorImage>>, target: Target) -> Result<Value> {
+pub async fn wait(slot: &Mutex<Option<PaintFrame>>, target: Target) -> Result<Value> {
     let wait = async {
         loop {
             let frame = slot.lock().unwrap().take();
-            if let Some(img) = frame
-                && let Some(report) = inspect(&img, target)?
+            if let Some(frame) = frame
+                && let Some(report) = inspect(&frame.image, target)?
             {
                 return Ok(report);
             }
