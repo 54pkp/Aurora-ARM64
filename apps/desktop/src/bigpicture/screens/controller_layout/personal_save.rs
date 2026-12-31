@@ -198,6 +198,62 @@ fn save_native_groups(app:AppId, expected:&GameControllerConfig, groups:Vec<Nati
     }
     *store=next;true
 }
+// Rename is not a selection action. Rebind the proven old key to the new
+// document, preserving any independent active selection (e.g. another pad).
+// Compare all three selection fields under the store lock before projecting.
+fn rename_selection_rebind(
+    source: &ActionSetContext, observed: &ActionSetContext,
+    before: &GameControllerConfig, now: &GameControllerConfig,
+) -> Option<(GameControllerConfig, usize, bool)> {
+    if now.active_action_set != before.active_action_set
+        || now.action_set_scope != before.action_set_scope
+        || now.action_set_history != before.action_set_history {
+        return None;
+    }
+    let old_index = source.selected(before)?;
+    let old = source.identity(old_index)?;
+    let key = &source.sets.get(old_index)?.name;
+    let index = observed.sets.iter().position(|set| &set.name == key)?;
+    let identity = observed.identity(index)?; // requires a unique, selectable base key
+    let mut next = now.clone();
+    let refresh_active = now.action_set_scope.as_ref() == Some(&old);
+    if refresh_active {
+        if now.active_action_set != old_index { return None; }
+        next.active_action_set = index;
+        next.action_set_scope = Some(identity.clone());
+    }
+    let in_history = now.action_set_history.contains(&old);
+    next.action_set_history.retain(|saved| {
+        if saved == &old { return false; }
+        let mut base = saved.clone();
+        if let Some(fields) = base.as_object_mut() { fields.remove("set"); fields.remove("index"); }
+        base != observed.scope
+    });
+    if in_history { next.action_set_history.push(identity); }
+    (observed.selected(&next) == Some(index)).then_some((next, index, refresh_active))
+}
+
+fn rebind_rename_selection(request:&Request, source:&ActionSetContext, observed:&ActionSetContext,
+    before:&GameControllerConfig, lease:&Lease)->bool {
+    let app=request.proof.visit.game;
+    let current=||request.selection_current(observed.revision,lease)
+        && client::preferences_revision()==observed.preferences;
+    let Some(readback)=request.read(observed.revision)else{return false;};
+    if !private_set_same_source(observed,&readback) || !current(){return false;}
+    let path=controller_config_path();
+    let Ok(mut store)=controller_config_store().try_lock()else{return false;};
+    let Some((cfg,index,refresh_active))=rename_selection_rebind(source,&readback,before,&store.get(app))
+        else{return false;};
+    let Some(identity)=readback.identity(index)else{return false;};
+    let mut next=store.clone();
+    if !next.set(app,cfg) || commit_controller_config_guarded_at(&path,&store,&next,&current).is_err(){return false;}
+    if load_controller_config_from_path(&path)!=next
+        || (refresh_active && !client::ActionSetSummary::runtime_selection_readback(&path,app,&identity,index)){
+        return false;
+    }
+    *store=next;true
+}
+
 fn save_selection(request:&Request, observed:&ActionSetContext, index:usize,lease:&Lease)->bool{
     let app=request.proof.visit.game;
     let current=||request.selection_current(observed.revision,lease)
@@ -317,6 +373,7 @@ fn work(request:&Request,lease:&Lease)->Receipt{
         Some(index)
     };
     if !post(){return unconfirmed();}
+    let mut rename_selected = false;
     if let Some((before,draft,prospective,groups))=title_handoff{
         let Some(renamed)=rename_key else{return unconfirmed();};
         if readback.document!=draft || readback.scope!=prospective
@@ -324,9 +381,16 @@ fn work(request:&Request,lease:&Lease)->Receipt{
                 &current.document,&readback.document,&current.scope,&readback.scope,&before.native_bindings).ok().as_ref()!=Some(&groups)
             || !post(){return unconfirmed();}
         if groups!=before.native_bindings && !save_native_groups(scope.game,&before,groups,&post){return unconfirmed();}
+        if matches!(&request.op,PrivateSetOperation::Rename(_)) {
+            rename_selected = rebind_rename_selection(request,&current,&readback,&before,lease);
+        }
     }
     let result=if let Some(index)=base_index{
-        PrivateSetResult::Saved{key,selected:post() && save_selection(request,&readback,index,lease)}
+        let selected = match &request.op {
+            PrivateSetOperation::Rename(_) => rename_selected,
+            _ => post() && save_selection(request,&readback,index,lease),
+        };
+        PrivateSetResult::Saved{key,selected}
     }else{
         if let Some(name)=author_selected{
             let Some(before)=author_before else{return unconfirmed();};
@@ -1391,6 +1455,115 @@ impl RenamePending {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn base_rename_fixture(doc: LayoutDocument, revision: u64) -> ActionSetContext {
+        use sha2::{Digest, Sha256};
+        let encoded = doc.write();
+        let digest = format!("{:x}", Sha256::digest(encoded.as_bytes()));
+        let (_, sets) = client::parse_vdf_summary(&encoded);
+        let scope = serde_json::json!({
+            "account": 1, "game": 42, "device": {"fixture": true}, "layout_sha256": &digest,
+        });
+        ActionSetContext {
+            document: doc, digest, sets, device: None, endpoint: None,
+            choice: BindingChoice::Custom(client::LayoutId::try_from(
+                "0123456789abcdef0123456789abcdef".to_owned()).unwrap()),
+            revision, scope, install: None, root: PathBuf::from("synthetic-only"),
+            preferences: 3, actor_login: 4, ui_login: 5,
+        }
+    }
+
+    // Complements w43_private_action_set_editor_uses_stable_readback_and_retires_cancelled_proof:
+    // exercise the real parsed receipt and the production config projection.
+    #[test]
+    fn w53_private_base_rename_rebinds_only_the_prior_verified_key() {
+        let doc = LayoutDocument::parse(r#""controller_mappings" {
+            "preset" { "id" "0" "name" "Walk" }
+        }"#).unwrap();
+        let mut doc = doc;
+        let drive = doc.add_action_set("Drive").unwrap();
+        doc.set_legacy_startup_set(Some(&drive)).unwrap();
+        let old = base_rename_fixture(doc.clone(), 7);
+        let walk = old.sets.iter().position(|row| row.name == "Walk").unwrap();
+        let walk_proof = old.identity(walk).unwrap();
+        let mut before = GameControllerConfig::default();
+        before.active_action_set = walk;
+        before.action_set_scope = Some(walk_proof.clone());
+        before.action_set_history.push(walk_proof.clone());
+        assert_eq!(old.selected(&before), Some(walk));
+
+        for (target, title) in [(drive.as_str(), "Road"), ("Walk", "Hike")] {
+            let mut changed = doc.clone();
+            assert!(private_set_draft_valid(&old, &PrivateSetOperation::Rename(target.into()), title));
+            changed.rename_action_set(target, title).unwrap();
+            let readback = base_rename_fixture(changed, 8);
+            let edited = private_set_receipt_index(&readback, 8, &readback.digest, target, title).unwrap();
+            assert_eq!(readback.sets[edited].title, title);
+            assert_eq!(readback.selected(&before), None, "old digest is no longer selection proof");
+            let (saved, index, active) = rename_selection_rebind(&old, &readback, &before, &before).unwrap();
+            assert_eq!(readback.sets[index].name, "Walk");
+            assert_eq!(readback.selected(&saved), Some(index));
+            assert!(active);
+            assert_eq!(saved.active_action_set, index);
+            assert_eq!(saved.action_set_scope, readback.identity(index));
+            assert_eq!(saved.action_set_history, vec![readback.identity(index).unwrap()]);
+            assert_eq!(saved.action_set_only, before.action_set_only);
+            // Exercise the real controller config CAS and runtime receipt,
+            // but never the process-global store or a real account path.
+            let tmp = tempfile::tempdir().unwrap();
+            let path = tmp.path().join("synthetic-config.json");
+            let original = GameControllerConfigStore::default();
+            let mut old_store = original.clone();
+            assert!(old_store.set(42, before.clone()));
+            commit_controller_config_at(&path, &original, &old_store).unwrap();
+            let mut next = old_store.clone();
+            assert!(next.set(42, saved));
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(commit_controller_config_guarded_at(&path, &old_store, &next, || false).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            commit_controller_config_guarded_at(&path, &old_store, &next, || true).unwrap();
+            assert_eq!(read_controller_config_strict(&path).unwrap(), next);
+            assert!(client::ActionSetSummary::runtime_selection_readback(
+                &path, 42, &readback.identity(index).unwrap(), index));
+            assert!(!client::ActionSetSummary::runtime_selection_readback(&path, 42, &walk_proof, walk));
+            assert_eq!(readback.document.custom_legacy_startup_set(), old.document.custom_legacy_startup_set());
+            if target == drive.as_str() { assert_ne!(index, edited); }
+
+            let missing = GameControllerConfig::default();
+            assert!(rename_selection_rebind(&old, &readback, &missing, &missing).is_none());
+            let mut lost = readback.clone();
+            lost.scope.as_object_mut().unwrap().remove("device");
+            assert!(rename_selection_rebind(&old, &lost, &before, &before).is_none());
+            let mut ambiguous = readback.clone();
+            ambiguous.sets.push(ambiguous.sets[index].clone());
+            assert!(rename_selection_rebind(&old, &ambiguous, &before, &before).is_none());
+
+            let mut concurrent = before.clone();
+            concurrent.action_set_history.push(old.identity(old.sets.iter().position(|row| row.name == drive).unwrap()).unwrap());
+            assert!(rename_selection_rebind(&old, &readback, &before, &concurrent).is_none());
+            concurrent = before.clone();
+            concurrent.active_action_set = walk + 1;
+            assert!(rename_selection_rebind(&old, &readback, &before, &concurrent).is_none());
+            concurrent = before.clone();
+            concurrent.action_set_scope = None;
+            assert!(rename_selection_rebind(&old, &readback, &before, &concurrent).is_none());
+
+            let mut other_device = walk_proof.clone();
+            other_device["device"] = serde_json::json!({"fixture": "other"});
+            other_device["index"] = serde_json::json!(4);
+            let mut historic = before.clone();
+            historic.action_set_scope = Some(other_device.clone());
+            historic.active_action_set = 4;
+            historic.action_set_history.push(other_device);
+            let (kept, index, active) = rename_selection_rebind(&old, &readback, &historic, &historic).unwrap();
+            assert!(!active);
+            assert_eq!(kept.active_action_set, historic.active_action_set);
+            assert_eq!(kept.action_set_scope, historic.action_set_scope);
+            assert_eq!(readback.selected(&kept), Some(index));
+        }
+
+        assert!(!private_set_draft_valid(&old, &PrivateSetOperation::Rename(drive), "walk"));
+    }
 
     #[test]
     fn w53_private_new_layer_returns_to_exact_saved_key_not_add_again(){
