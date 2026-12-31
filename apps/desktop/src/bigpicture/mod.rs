@@ -14726,6 +14726,11 @@ impl BigPicture {
         // or shortcut behind a translated/transparent page. Disable the
         // real page Ui without dimming the animation's authored paint.
         let top_block_body = self.top_level_motion.sliding || top_input.blocks_activation();
+        if top_block_body && top_input_owner && !overlay_blocks_bg && top_level_route(&self.page())
+            && ctx.viewport_id() == egui::ViewportId::ROOT
+        {
+            retire_top_level_wheel(&ctx);
+        }
         if top_input.unsettled && !self.top_level_motion.sliding {
             // A last translated frame can precede this settled paint. The
             // block is retired when a subsequent frame is actually painted.
@@ -15055,7 +15060,10 @@ impl BigPicture {
         // Scroll the page: follow the focus, right-stick, or mouse wheel (only while no drawer/OSK blocks background).
         let scroll_frame_live = !self.news_body_unavailable && !drawer_open && !view_layout_transition && !reader_frame_covered
             && !steam_ui::detail::detail_tab_transition_frame(self,&ctx)
-            && !root_return_fenced && !top_input.pointer
+            // Input belongs to the last displayed pose, not the elapsed clock
+            // or the geometry we are just now painting. Do not even step the
+            // remembered parent scroller while rendering the outgoing page.
+            && !root_return_fenced && !top_block_body
             && !steam_ui::game_menus::private_beta_input_fenced(&ctx)
             && !settings::quick_chat_host::fenced(&ctx)
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch);
@@ -16893,6 +16901,291 @@ fn w52_quick_chat_home_retires_on_cover_and_restores_only_fresh_root_press() {
         });
         crate::test_textures::finish_frame(&ctx, &mut output);
     }
+}
+
+// InputState exposes this pass's smoothed delta, but the wheel accumulator
+// lives inside egui. Cancel the *old* sequence at raw ingress before egui
+// processes the next packet. This preserves a fresh wheel notch on the very
+// first eligible frame, with egui's real units, modifiers and smoothing.
+#[derive(Default)]
+struct TopLevelWheelRetirement {
+    cancel_next: bool,
+    retire_fingers: bool,
+    retire_momentum: bool,
+    last_retired_wheel: Option<f64>,
+    inserted_cancel: bool,
+}
+
+impl egui::Plugin for TopLevelWheelRetirement {
+    fn debug_name(&self) -> &'static str { "MT01 outgoing wheel retirement" }
+
+    fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        use egui::{Event, MouseWheelSource as Source, TouchPhase as Phase};
+        if input.viewport_id != egui::ViewportId::ROOT { return; }
+        // Match egui's resting-finger safety timeout: a lost End must not
+        // disable a later independent gesture forever. Do not expire while the
+        // retired gesture is still delivering packets.
+        let now = input.time.unwrap_or_else(|| ctx.input(|i| i.time + f64::from(input.predicted_dt)));
+        if self.last_retired_wheel.is_some_and(|at| !now.is_finite() || now < at || now - at > 1.0) {
+            self.retire_fingers = false;
+            self.retire_momentum = false;
+            self.last_retired_wheel = None;
+        }
+        if self.retire_fingers || self.retire_momentum {
+            input.events.retain(|event| {
+                let Event::MouseWheel { source, phase, .. } = event else { return true };
+                match (*source, *phase) {
+                    (Source::Momentum, _) if self.retire_momentum => {
+                        self.last_retired_wheel = Some(now);
+                        false
+                    }
+                    (Source::Trackpad, Phase::Start) => {
+                        self.retire_fingers = false;
+                        self.retire_momentum = false;
+                        self.last_retired_wheel = None;
+                        true
+                    }
+                    (Source::Trackpad, Phase::End | Phase::Cancel) if self.retire_fingers => {
+                        // Its accumulator has already been retired. A delayed
+                        // End must not clear a new wheel packet in this batch.
+                        self.retire_fingers = false;
+                        self.last_retired_wheel = Some(now);
+                        false
+                    }
+                    (Source::Trackpad, Phase::Move) if self.retire_fingers => {
+                        self.last_retired_wheel = Some(now);
+                        false
+                    }
+                    _ => true,
+                }
+            });
+        }
+        self.inserted_cancel = std::mem::take(&mut self.cancel_next);
+        if self.inserted_cancel {
+            input.events.insert(0, Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point, delta: egui::Vec2::ZERO,
+                modifiers: egui::Modifiers::NONE, phase: Phase::Cancel, source: Source::Unknown,
+            });
+        }
+    }
+
+    fn on_begin_pass(&mut self, ui: &mut egui::Ui) {
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT && std::mem::take(&mut self.inserted_cancel) {
+            // This marker is for the egui accumulator only, never a page event.
+            ui.input_mut(|i| {
+                for events in [&mut i.events, &mut i.raw.events] {
+                    if matches!(events.first(), Some(egui::Event::MouseWheel { phase: egui::TouchPhase::Cancel,
+                        source: egui::MouseWheelSource::Unknown, delta, .. }) if *delta == egui::Vec2::ZERO) {
+                        events.remove(0);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn retire_top_level_wheel(ctx: &egui::Context) {
+    use egui::{Event, MouseWheelSource as Source, TouchPhase as Phase};
+    let (active, fingers, momentum, now) = ctx.input_mut(|i| {
+        let mut active = i.is_scrolling() || i.smooth_scroll_delta != egui::Vec2::ZERO;
+        let mut fingers = i.scroll_source() == Some(Source::Trackpad);
+        let mut momentum = fingers || i.scroll_source() == Some(Source::Momentum);
+        // The Back edge can already have removed the public event list.
+        for event in &i.raw.events {
+            if let Event::MouseWheel { source, phase, .. } = event {
+                active = true;
+                if *source == Source::Trackpad {
+                    fingers = !matches!(phase, Phase::End | Phase::Cancel);
+                    momentum = true;
+                } else if *source == Source::Momentum { momentum = true; }
+            }
+        }
+        i.events.retain(|e| !matches!(e, Event::MouseWheel { .. }));
+        i.smooth_scroll_delta = egui::Vec2::ZERO;
+        (active, fingers, momentum, i.time)
+    });
+    if active {
+        let handle = ctx.plugin_or_default::<TopLevelWheelRetirement>();
+        let mut retirement = handle.lock();
+        retirement.cancel_next = true;
+        retirement.retire_fingers |= fingers;
+        retirement.retire_momentum |= momentum;
+        if fingers || momentum { retirement.last_retired_wheel = Some(now); }
+    }
+}
+
+#[test]
+fn m34p_top_level_wheel_retires_real_egui_remainder_before_first_fresh_packet() {
+    use egui::{Event, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase as Phase};
+    fn wheel(source: Source, phase: Phase, y: f32) -> Event {
+        Event::MouseWheel { unit: Unit::Line, delta: vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE, phase, source }
+    }
+    fn frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        at: f64, events: Vec<Event>, retired: bool) -> (egui::Vec2, usize) {
+        let mut sample = (egui::Vec2::ZERO, 0);
+        let mut out = ctx.run_ui(egui::RawInput { time: Some(at), events, ..Default::default() }, |ui| {
+            if retired { retire_top_level_wheel(ui.ctx()); }
+            sample = ui.input(|i| (i.smooth_scroll_delta, i.events.iter()
+                .filter(|e| matches!(e, Event::MouseWheel { .. })).count()));
+        });
+        textures.finish(&mut out);
+        sample
+    }
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let old = wheel(Source::Wheel, Phase::Move, -12.0);
+    assert_eq!(frame(&ctx, &mut textures, 1.0, vec![old], true), (egui::Vec2::ZERO, 0));
+    let fresh = wheel(Source::Wheel, Phase::Move, -1.0);
+    let clean = egui::Context::default();
+    let mut clean_textures = crate::test_textures::FrameTextures::default();
+    frame(&clean, &mut clean_textures, 1.0, vec![], false);
+    let expected = frame(&clean, &mut clean_textures, 1.016, vec![fresh.clone()], false);
+    assert!(expected.0.y < 0.0);
+    assert_eq!(frame(&ctx, &mut textures, 1.016, vec![fresh], false), expected,
+        "the first new packet must neither inherit old smoothing nor be swallowed");
+    let contact = vec![wheel(Source::Trackpad, Phase::Start, 0.0),
+        wheel(Source::Trackpad, Phase::Move, -4.0)];
+    frame(&ctx, &mut textures, 2.0, contact.clone(), true);
+    assert_eq!(frame(&ctx, &mut textures, 2.05,
+        vec![wheel(Source::Trackpad, Phase::Move, -4.0)], false), (egui::Vec2::ZERO, 0));
+    let mixed = frame(&ctx, &mut textures, 2.1, vec![wheel(Source::Wheel, Phase::Move, -1.0),
+        wheel(Source::Trackpad, Phase::End, 0.0)], false);
+    assert!(mixed.0.y < 0.0 && mixed.1 == 1, "a retired End cannot cancel a fresh wheel");
+    // Move source can carry smoothing of its own; retire that sample so the
+    // following momentum check only measures the old trackpad sequence.
+    frame(&ctx, &mut textures, 2.12, vec![], true);
+    assert_eq!(frame(&ctx, &mut textures, 2.15,
+        vec![wheel(Source::Momentum, Phase::Move, -3.0)], false), (egui::Vec2::ZERO, 0));
+    assert!(frame(&ctx, &mut textures, 2.2, contact.clone(), false).0.y < 0.0);
+    frame(&ctx, &mut textures, 3.0, contact, true);
+    assert!(frame(&ctx, &mut textures, 4.1,
+        vec![wheel(Source::Trackpad, Phase::Move, -1.0)], false).0.y < 0.0,
+        "missing End cannot disable a later independent gesture");
+}
+
+#[test]
+fn m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner() {
+    use egui::{Event, MouseWheelSource as Source, MouseWheelUnit as Unit, TouchPhase as Phase};
+    use system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
+    // Isolated demo subprocess as in the adjacent real painter fixtures.
+    const CHILD: &str = "AURORA_M34P_MT01_RETURN_CHILD";
+    const DONE: &str = "M34P_MT01_RETURN_OK";
+    if std::env::var_os(CHILD).is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let test = format!("{module}::m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact", &test, "--nocapture", "--skip", "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+            .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("AURORA_ISOLATED_PROBE", "1")
+            .env("RUST_MIN_STACK", "8388608");
+        for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { child.env(key, home.path()); }
+        let out = child.output().unwrap();
+        assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+        return;
+    }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    const APP: AppId = 4_000_035;
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 761.0));
+    let resized = Rect::from_min_size(pos2(0.0, 0.0), vec2(1290.0, 730.0));
+    let scroll = |screen: Rect, y: f32| vec![Event::PointerMoved(screen.center()),
+        Event::MouseWheel { unit: Unit::Line, delta: vec2(0.0, y),
+            modifiers: egui::Modifiers::NONE, phase: Phase::Move, source: Source::Wheel }];
+    for (mode, reduce, lose_source, resize) in [
+        (V::Auto { restore: 1.25 }, false, false, false),
+        (V::Manual(1.5), false, false, true),
+        (V::Auto { restore: 1.25 }, true, false, false),
+        (V::Manual(1.5), false, true, false),
+    ] {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo && app.local.games.is_empty());
+        app.registry = extensions::Registry::default();
+        app.prefs.ui_nav_sounds = false;
+        let (tx, _commands) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        app.state = client::State::default();
+        app.state.apps = Some((APP..APP+96).map(|id| (id, model::OwnedApp {
+            app_id: id, name: format!("Synthetic game {id}"), kind: "game".into(), ..Default::default()
+        })).collect());
+        let mut bp = BigPicture { active: true, tab: Tab::Library, ..Default::default() };
+        bp.surface = PictureSurface::Launcher;
+        bp.skin.set_skin(steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.steam_library_tab = LibraryTab::AllGames;
+        bp.settings.publish_view_scale_config(AccessibilityConfig { ui_view_scale: Some(mode),
+            reduced_motion: reduce, ..Default::default() });
+        let mut draw = |bp: &mut BigPicture, at, screen: Rect, presses: Vec<Press>, events| {
+            bp.queued.extend(presses);
+            let mut actions = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(at), focused: true,
+                events, ..Default::default() }, |ui| bp.frame(&mut app, ui, &mut actions));
+            textures.finish(&mut out);
+        };
+        let key = format!("{}/page", bp.page_state_key());
+        draw(&mut bp, 1.0, full, vec![], vec![]);
+        draw(&mut bp, 1.05, full, vec![], scroll(full, -4.0));
+        draw(&mut bp, 1.5, full, vec![], vec![]);
+        draw(&mut bp, 1.7, full, vec![], vec![]);
+        let saved = bp.scroll.get(&key).map(|s| (s.pos, s.target)).unwrap();
+        assert!(saved.1 > 0.0, "fixture must actually scroll the Library");
+        let focus = bp.focus.current.filter(|id| !is_bar_id(*id));
+        assert!(focus.is_some(), "fixture has a remembered Library item");
+        bp.open(Page::Game(APP), 2.0);
+        draw(&mut bp, 2.0, full, vec![], vec![]);
+        draw(&mut bp, 2.85, full, vec![], vec![]);
+        draw(&mut bp, 2.87, full, vec![], scroll(full, -3.0));
+        assert_eq!(bp.page(), Page::Game(APP));
+        assert_eq!(bp.scroll.get(&key).map(|s| (s.pos, s.target)), Some(saved));
+        if lose_source { bp.top_level_motion.painted.clear(); }
+        let motion = !reduce && !lose_source && !steam_ui::modals::zoo::motion_low_power();
+        if motion { assert!(!bp.top_level_motion.painted.is_empty(), "real Detail outgoing paint is required"); }
+        let mut same_batch = scroll(full, -8.0);
+        if reduce {
+            same_batch.extend([true, false].into_iter().map(|pressed| Event::Key {
+                key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+                pressed, repeat: false, modifiers: egui::Modifiers::NONE,
+            }));
+            same_batch.extend([true, false].into_iter().map(|pressed| Event::PointerButton {
+                pos: full.center(), button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            }));
+        }
+        draw(&mut bp, 3.0, full, vec![Press::B, Press::B, Press::A], same_batch);
+        assert_eq!(bp.page(), Page::Tab(Tab::Library), "same-batch B/confirm cannot act on the parent");
+        assert_eq!(bp.scroll.get(&key).map(|s| (s.pos, s.target)), Some(saved));
+        assert_eq!(bp.focus.current, focus);
+        let mut latest = full;
+        let mut next = 3.03;
+        if motion {
+            assert!(bp.top_level_motion.sliding, "the actual return must have displayed an outgoing pose");
+            draw(&mut bp, 3.03, full, vec![], scroll(full, -8.0));
+            assert_eq!(bp.scroll.get(&key).map(|s| (s.pos, s.target)), Some(saved));
+            if resize {
+                latest = resized;
+                draw(&mut bp, 3.10, latest, vec![], scroll(latest, -8.0));
+                next = 3.12;
+            } else {
+                draw(&mut bp, 3.21, full, vec![], scroll(full, -8.0));
+                assert_eq!(bp.scroll.get(&key).map(|s| (s.pos, s.target)), Some(saved));
+                draw(&mut bp, 3.81, full, vec![], scroll(full, -8.0));
+                next = 3.83;
+            }
+            assert!(!bp.top_level_motion.sliding, "last actual paint has settled or reflowed");
+            assert_eq!(bp.scroll.get(&key).map(|s| (s.pos, s.target)), Some(saved),
+                "even this newly settled/resized paint did not own its incoming wheel packet");
+        }
+        draw(&mut bp, next, latest, vec![], scroll(latest, -1.0));
+        assert!(bp.scroll.get(&key).is_some_and(|s| s.target > saved.1),
+            "first fresh wheel on a presented parent remains effective, including no-animation controls");
+        draw(&mut bp, next + 0.02, latest, vec![Press::B], vec![]);
+        assert_eq!(bp.page(), Page::Tab(Tab::Home), "a genuinely independent B retains its normal route");
+    }
+    println!("{DONE}");
 }
 
 fn retire_root_return_events(ctx: &egui::Context) {
