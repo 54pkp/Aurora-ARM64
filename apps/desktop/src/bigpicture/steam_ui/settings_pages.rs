@@ -8421,9 +8421,9 @@ mod row_renderer {
                             let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
                                 && !update_status;
                             let last_notice=if storage_info && steam_skin
-                                && downloads::confirmed_empty_volume_notice_matches(bp,f,ctx,&label,&value)
+                                && downloads::confirmed_empty_volume_notice_matches(bp, f, ui.ctx(), &label, &value)
                             {
-                                Some(storage_last_notice_galley(&q,&label,&value,field_label_font.clone(),full))
+                                Some(super::storage_last_notice_galley(&q, &label, &value, field_label_font.clone(), full))
                             }else{None};
                             let (h, status_galley) = if let Some(g)=last_notice.as_ref(){
                                 ((g.size().y+20.0*status_s).max(64.0*status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX),None)
@@ -13912,7 +13912,7 @@ mod columns {
                                 storage_retargeted = true;
                                 let last_selected_retired=prior.as_ref().is_some_and(|p|
                                     p.scope==scope && p.rows.selected.is_some()) && projected.selected.is_none();
-                                if let Some(id) = storage_root_retarget_after_change(last_selected_retired,projected.selected.is_some(),
+                                if let Some(id) = super::storage_root_retarget_after_change(last_selected_retired, projected.selected.is_some(),
                                     ||projected.focus_after_change(old,requested)) {
                                     bp.focus.redirect_direction(id);
                                     bp.settings.last_focus = Some(id);
