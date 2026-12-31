@@ -14342,6 +14342,233 @@ mod tests {
         run_properties_frames_fixture(true);
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_property_virtual_policy_save_returns_exact_initiating_row() {
+        use crate::bigpicture::settings::game_input::{SyntheticPolicy, face_layout_label};
+        use client::pads::emulation::FaceButtonLayout;
+        const CHILD: &str = "AURORA_W53_CONTROLLER_PROPERTIES_ONLY";
+        const DONE: &str = "W53_REAL_NATIVE_POLICY_ROWS_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_property_virtual_policy_save_returns_exact_initiating_row");
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", &test, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
+                "--skip", "--no-auto-login"]).env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                command.env(key, home.path());
+            }
+            let out = command.output().expect("isolated native Properties renderer");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let profile = client::store::begin_demo_preview(std::env::args_os())
+            .unwrap().expect("never construct a live client");
+        store::disable_for_preview().unwrap();
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::Russian] {
+            crate::builtin::with_language(lang, || for pct in [100, 150] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mailbox = SyntheticPolicy::install(&ctx);
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let mut app = crate::app::SteamApp::new(&cc, None);
+                assert!(app.demo);
+                // All projection data and both installed-copy identities are synthetic.
+                // Replace the transport as well; no command can leave this test.
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                app.client = client::Client::from_sender(tx);
+                app.demo = false;
+                app.state.phase = client::state::Phase::LoggedIn;
+                app.state.steam_id = 42;
+                app.state.launch_epoch = 1;
+                app.state.account = "native-policy-fixture".into();
+                app.state.link = client::Link::Online;
+                app.local.steam_root = profile.path().to_owned();
+                const APP: AppId = 701;
+                const OTHER: AppId = 702;
+                app.state.apps = Some([APP, OTHER].into_iter().map(|id| (id, model::OwnedApp {
+                    app_id: id, name: format!("Fixture {id}"), kind: "game".into(), ..Default::default()
+                })).collect());
+                app.local.libraries = vec![profile.path().to_owned()];
+                app.local.games = [APP, OTHER].into_iter().map(|id| model::InstalledGame {
+                    app_id: id, name: format!("Fixture {id}"),
+                    install_dir: profile.path().join(format!("fixture-copy-{id}")),
+                    library: profile.path().to_owned(), size_on_disk: 64,
+                    last_updated: None, last_update_bytes: None, last_played: None, playtime_minutes: None,
+                    state: model::InstallState::Installed,
+                }).collect();
+                app.local.installations = app.local.games.clone();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(756.0, 740.0));
+                let view = screen.shrink2(vec2(0.0, 46.0));
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                let mut access = bp.settings.ensure_accessibility_loaded().clone();
+                access.ui_text_scale_pct = pct;
+                bp.settings.set_accessibility_for_test(access);
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                bp.switch_tab(crate::bigpicture::Tab::Library, 0.0, false);
+                bp.open(Page::Game(APP), 0.2);
+                bp.open(Page::GameManage(APP), 0.4);
+                bp.manage.property_tab = GamePropertiesTab::Controller;
+                let target = Id::unique(("properties-controller-target", APP));
+                let face = Id::unique(("properties-controller-face", APP));
+                let mut tick = |bp: &mut BigPicture, id: Option<AppId>, scroll: f32, dir: Option<Dir>,
+                    a: bool, cover: bool, events: Vec<egui::Event>| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                        focused: true, events, ..Default::default() }, |ui| {
+                        crate::bigpicture::qa_state::begin_explicit_labels(true);
+                        bp.focus.begin(ui, dir, a);
+                        if let Some(id) = id {
+                            let mut content = menu::clipped_child(ui, view, view);
+                            if cover { content.disable(); }
+                            let mut actions = Vec::new();
+                            let mut f = Frame { app: &mut app, actions: &mut actions,
+                                t: ui::Theme::default(), s: pct as f32 / 100.0, view, pad: 16.0, now,
+                                x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                                start: false, stick_scroll: 0.0 };
+                            draw_properties(bp, &mut content, &mut f, view.top() - scroll, id);
+                            assert!(actions.is_empty(), "fixture must not dispatch application activity");
+                        }
+                        let rail = bp.manage.property_tab.id();
+                        bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
+                    });
+                    textures.finish(&mut out);
+                    assert!(out.textures_delta.is_empty());
+                    collect_text_strings(&out.shapes)
+                };
+                let reveal = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
+                    Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>, row| {
+                    for n in 0..60 {
+                        let scroll = n as f32 * 24.0;
+                        bp.focus.current = Some(row);
+                        let _ = tick(bp, Some(APP), scroll, None, false, false, vec![]);
+                        if let Some((rect, Place::Page)) = bp.focus.focused()
+                            && bp.focus.current == Some(row)
+                            && view.shrink2(vec2(0.0, 94.0)).contains_rect(rect) {
+                            let title = if row == target { t!("Virtual controller target") } else { t!("Controller button labels") };
+                            assert_eq!(crate::bigpicture::qa_state::lookup_explicit_label(Some(row), rect).as_deref(),
+                                Some(title), "the real drawn row owns the focus label and geometry");
+                            return (scroll, rect);
+                        }
+                    }
+                    panic!("synthetic installed copy did not present the real narrow policy row");
+                };
+                let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                assert!(mailbox.reply(true), "load enters the real mailbox");
+                let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                let (target_scroll, target_rect) = reveal(&mut bp, &mut tick, target);
+                let quiet = |bp: &mut BigPicture, tick: &mut dyn FnMut(&mut BigPicture,
+                    Option<AppId>, f32, Option<Dir>, bool, bool, Vec<egui::Event>) -> Vec<String>, scroll| {
+                    for _ in 0..2 { let _ = tick(bp, Some(APP), scroll, None, false, false, vec![]); }
+                };
+                quiet(&mut bp, &mut tick, target_scroll);
+                let _ = tick(&mut bp, Some(APP), target_scroll, None, true, false, vec![]);
+                let touch = |pos, pressed| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                let p = target_rect.center();
+                for events in [vec![], vec![egui::Event::PointerMoved(p), touch(p, true)], vec![]] {
+                    let labels = tick(&mut bp, Some(APP), target_scroll, None, true, false, events);
+                    assert_eq!(bp.focus.current, Some(target), "the actual Target row stays focused while saving");
+                    assert!(labels.iter().any(|label| label == t!("Saving…")));
+                    assert_eq!(mailbox.counts(), (1, 1), "pending A/press cannot schedule a second job");
+                }
+                assert!(mailbox.reply(true));
+                let labels = tick(&mut bp, Some(APP), target_scroll, None, true, false, vec![touch(p, false)]);
+                assert_eq!(bp.focus.current, Some(target), "readback keeps the real initiating row");
+                let saved = client::pads::emulation::EmulatedDevice::ARMADA_IP_TARGETS[0].label();
+                assert!(labels.iter().any(|label| label == saved), "readback paints the returned policy, not a guessed value");
+                assert!(!labels.iter().any(|label| label == t!("Saving…")));
+                assert_eq!(mailbox.counts(), (1, 1), "old touch release and A cannot replay on readback");
+
+                let (face_scroll, _) = reveal(&mut bp, &mut tick, face);
+                quiet(&mut bp, &mut tick, face_scroll);
+                let _ = tick(&mut bp, Some(APP), face_scroll, None, true, false, vec![]);
+                for _ in 0..3 {
+                    let _ = tick(&mut bp, Some(APP), face_scroll, None, true, false, vec![]);
+                    assert_eq!(bp.focus.current, Some(face));
+                }
+                assert_eq!(mailbox.counts(), (2, 1));
+                assert!(mailbox.reply(false));
+                let labels = tick(&mut bp, Some(APP), face_scroll, None, true, false, vec![]);
+                assert_eq!(bp.focus.current, Some(face));
+                assert_eq!(labels.iter().filter(|label| label.as_str() == t!("Could not save controller settings.")).count(), 1,
+                    "rejection must not be echoed on Target or in its details");
+                assert_eq!(mailbox.counts(), (2, 1), "failure-arrival A is not Retry");
+                quiet(&mut bp, &mut tick, face_scroll);
+                let _ = tick(&mut bp, Some(APP), face_scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), face_scroll, None, false, false, vec![]);
+                assert_eq!(mailbox.counts(), (2, 2), "fresh Retry issues one read and no write");
+                assert!(mailbox.reply(true));
+                let labels = tick(&mut bp, Some(APP), face_scroll, None, false, false, vec![]);
+                assert!(labels.iter().any(|label| label == face_layout_label(FaceButtonLayout::XboxABXY)));
+                assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
+
+                // A real Left leaves the policy row. Its success cannot restore the opener.
+                let (scroll, _) = reveal(&mut bp, &mut tick, face);
+                quiet(&mut bp, &mut tick, scroll);
+                let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                let _ = tick(&mut bp, Some(APP), scroll, Some(Dir::Left), false, false, vec![]);
+                let moved = bp.focus.current;
+                assert_ne!(moved, Some(face));
+                assert!(mailbox.reply(true));
+                let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                assert_eq!(bp.focus.current, moved, "readback cannot steal explicitly moved focus");
+
+                for retire in 0..4 {
+                    let (scroll, _) = reveal(&mut bp, &mut tick, target);
+                    quiet(&mut bp, &mut tick, scroll);
+                    let before = mailbox.counts();
+                    let _ = tick(&mut bp, Some(APP), scroll, None, true, false, vec![]);
+                    let _ = tick(&mut bp, Some(APP), scroll, None, false, false, vec![]);
+                    assert_eq!(mailbox.counts().0, before.0 + 1);
+                    match retire {
+                        0 => {
+                            bp.back(3.0);
+                            assert_ne!(bp.page(), Page::GameManage(APP));
+                            let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
+                        }
+                        1 => { let _ = tick(&mut bp, Some(APP), scroll, None, false, true, vec![]); }
+                        2 => {
+                            mailbox.replace_device();
+                            // A failed reply can arrive after the producer changed. It must
+                            // be dropped before the new device lease is read.
+                            assert!(mailbox.reply(false));
+                        }
+                        _ => {
+                            bp.open(Page::GameManage(OTHER), 6.0);
+                            bp.manage.property_tab = GamePropertiesTab::Controller;
+                            assert!(mailbox.reply(false));
+                            let labels = tick(&mut bp, Some(OTHER), 0.0, None, true, false, vec![]);
+                            assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
+                            let _ = tick(&mut bp, None, 0.0, None, false, false, vec![]);
+                        }
+                    }
+                    if retire < 2 { assert!(!mailbox.reply(false), "retired visit cannot accept late result"); }
+                    bp.open(Page::GameManage(APP), 8.0 + f64::from(retire));
+                    bp.manage.property_tab = GamePropertiesTab::Controller;
+                    let labels = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                    assert!(!labels.iter().any(|label| label == t!("Could not save controller settings.")));
+                    assert!(mailbox.reply(true));
+                    let _ = tick(&mut bp, Some(APP), 0.0, None, false, false, vec![]);
+                    assert_eq!(mailbox.counts().0, before.0 + 1);
+                    assert_ne!(bp.focus.current, Some(target), "new or uncovered visit cannot revive the old focus bookmark");
+                }
+                assert!(rx.try_recv().is_err(), "there must be no real transport command");
+            });
+        }
+        println!("{DONE}");
+    }
+
     fn run_properties_frames_fixture(cloud_only: bool) {
         const CHILD: &str = "AURORA_WAVE7_PROPERTIES_TEST_CHILD";
         const DONE: &str = "WAVE7_REAL_PROPERTIES_FRAMES_OK";

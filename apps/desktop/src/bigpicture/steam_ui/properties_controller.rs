@@ -115,7 +115,24 @@
         && !bp.stack.is_empty() && parent_scroll.0.is_finite() && parent_scroll.1.is_finite()
         && parent_scroll.0 >= 0.0 && parent_scroll.1 >= 0.0;
     let retire_link_focus = !configurator_available && bp.focus.current == Some(origin);
-    let observation = policy_access.then(|| observe_property_controller_devices(bp, ui.ctx()));
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    let synthetic = crate::bigpicture::settings::game_input::SyntheticPolicy::current(ui.ctx());
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    let synthetic_device = synthetic.as_ref().map(|fixture| {
+        let snapshot = client::DetectionSnapshot { backend: "fixture", note: None,
+            controllers: vec![client::DetectedController {
+                id: format!("synthetic-pad-{}", fixture.device()), name: "Identical synthetic pad".into(),
+                family: client::ControllerFamily::Xbox, vendor_id: 1, product_id: 2,
+                connection: client::ConnectionKind::Wired, slot: Some(0), battery_percent: None,
+                backend: "fixture", has_rumble: false, has_gyro: false, live: Default::default(),
+            }] };
+        (property_controller_devices(1, &snapshot, true), true)
+    });
+    #[cfg(not(all(test, target_os = "linux", target_arch = "aarch64")))]
+    let synthetic_device: Option<(Id, bool)> = None;
+    let observation = policy_access.then(|| {
+        synthetic_device.unwrap_or_else(|| observe_property_controller_devices(bp, ui.ctx()))
+    });
     fn settled_controller_scope(observation: Option<(Id, bool)>) -> Option<Id> {
         observation.and_then(|(key, settled)| settled.then_some(key))
     }
@@ -280,11 +297,7 @@
     }
     let selector = |ui: &mut Ui, focus: &mut Focus, row_id: Id, top: f32, card_h: f32,
                     title: &str, subtitle: Option<&str>, value: &str, reason: Option<&str>,
-                    input_scope: Option<Id>| {
-        if reason.is_some() && focus.current == Some(row_id) {
-            focus.take_press();
-            focus.current = None;
-        }
+                    input_scope: Option<Id>, retain_readonly_focus: &mut bool| {
         let note = reason.or(subtitle).unwrap_or_default();
         let card_chrome = odin_body || reason.is_some();
         let label_size = SpTypography::FIELD_LABEL * s;
@@ -301,6 +314,14 @@
         let viewport = clip.intersect(ui.clip_rect());
         let hit_rect = properties_customization::selector_hit_rect(
             r, stacked.as_ref().map(|layout| layout.well), viewport);
+        let passive = *retain_readonly_focus && reason.is_some()
+            && focus.current == Some(row_id) && ui.is_enabled() && ui.is_visible()
+            && complete_row_clip(hit_rect, viewport);
+        *retain_readonly_focus = passive;
+        if reason.is_some() && focus.current == Some(row_id) {
+            focus.take_press();
+            if !passive { focus.current = None; }
+        }
         // The complete-row guard consumes A before Focus::item can reveal a
         // scrolled selector. Use that edge only to reveal its measured target;
         // a subsequent press on settled geometry is still required to open it.
@@ -315,7 +336,13 @@
         let activated = guarded_complete_property_row(ui, focus, row_id,
             hit_rect, clip, input_scope, |ui, focus| {
             if let Some(layout) = stacked {
-                let hit = reason.is_none().then(|| focus.item(ui, row_id, hit_rect, clip, Place::Page));
+                let hit = if passive {
+                    let readonly = ui.new_child(egui::UiBuilder::new()
+                        .id_salt(("native-policy-passive", row_id)).max_rect(r).disabled());
+                    Some(focus.item(&readonly, row_id, hit_rect, Rect::NOTHING, Place::Page))
+                } else {
+                    reason.is_none().then(|| focus.item(ui, row_id, hit_rect, clip, Place::Page))
+                };
                 let focused = hit.as_ref().is_some_and(|hit| hit.focused);
                 let activated = hit.as_ref().is_some_and(|hit| hit.activated);
                 record_qa_focus_label(row_id, hit_rect, clip, focused, title);
@@ -368,6 +395,18 @@
             } else if let Some(reason) = reason {
                 paint_properties_card_dropdown_mode(ui, focus, row_id, r, clip,
                     title, Some(reason), value, false, s);
+                if passive {
+                    let readonly = ui.new_child(egui::UiBuilder::new()
+                        .id_salt(("native-policy-passive", row_id)).max_rect(r).disabled());
+                    let hit = focus.item(&readonly, row_id, hit_rect, Rect::NOTHING, Place::Page);
+                    record_qa_focus_label(row_id, hit_rect, clip, hit.focused, title);
+                    if hit.focused {
+                        focus.hide_ring();
+                        ui.painter().with_clip_rect(viewport).rect_stroke(r,
+                            primitives::corner_radius(2.0 * s), Stroke::new(s.max(1.5), SpPalette::FOCUS_BG),
+                            egui::StrokeKind::Inside);
+                    }
+                }
                 false
             } else if odin_body {
                 paint_properties_card_dropdown(ui, focus, row_id, r, clip,
@@ -383,7 +422,7 @@
         .filter(|_| reason.is_none() && accepts_input(ui) && !restoring_outer)
         .map(|key| key.with(input_review));
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
-        &override_title, Some(restart), ctrl_label, reason, input_scope);
+        &override_title, Some(restart), ctrl_label, reason, input_scope, &mut false);
     y = bottom + if odin_body { card_gap } else { 0.0 };
     if steam_input_act && let Some(opening) = input_review.zip(devices) {
         opening_steam_input = Some(opening);
@@ -559,7 +598,7 @@
     }
 
     let steam_status_key = Id::unique(("properties-steam-controller-status", ui.ctx().viewport_id()));
-    let connection_counts = if policy_access {
+    let connection_counts = if policy_access && synthetic_device.is_none() {
         let wake = status_wake_epoch();
         let scope = steam_status_key.with((properties_owner, f.app.state.launch_epoch, id,
             bp.page_focus_epoch, bp.page_since.to_bits(), bp.pads)).with(wake);
@@ -811,57 +850,116 @@
             app: id, revision: preferences_revision,
         });
         let can_confirm = native_access && accepts_input(ui) && !restoring_outer && ui.is_enabled();
+        // This is a presentation bookmark, not authorization. The worker still
+        // owns the entire read/compare/save/readback transaction.
+        #[derive(Clone, Copy)]
+        struct SavingRow {
+            scope: game_input::PolicyScope,
+            row: Id,
+            frame: u64,
+            accepted_frame: u64,
+            keep_focus: bool,
+            receipt: Option<u64>,
+        }
+        let bookmark_key = Id::new(("properties-native-save-row", ui.ctx().viewport_id()));
+        let bookmark_allowed = native_access && ui.is_enabled() && ui.is_visible()
+            && !restoring_outer && dropdown_session.is_none() && active_dropdown.is_none();
+        let mut bookmark = ui.ctx().data(|data| data.get_temp::<SavingRow>(bookmark_key))
+            .filter(|saved| bookmark_allowed && Some(saved.scope) == policy_scope
+                && saved.frame <= frame
+                && frame <= saved.frame.saturating_add(1));
         let io = game_input::property_policy_view(ui.ctx(), policy_scope, can_confirm);
-        let editable = native_access && (io.read.is_some() || io.failed);
-        let native_scope = policy_scope.filter(|_| editable && can_confirm).map(|scope| scope.visit.with(scope.revision));
-        if !editable && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
-            bp.focus.take_press();
-            if !native_access {
-                bp.focus.current = Some(GamePropertiesTab::Controller.id());
-                bp.focus.by_pointer = false;
-                bp.focus.set_first_page_entry(false);
+        if let Some(saved) = bookmark.as_mut() {
+            // A fresh load (including one caused by an intervening visit) is
+            // not the receipt for this write, even if it uses the same app.
+            if !io.saving && !io.save_failed && io.read.is_none() {
+                bookmark = None;
+            } else if saved.receipt.is_some_and(|receipt| receipt < frame) && !io.save_failed {
+                bookmark = None;
+            } else {
+                saved.frame = frame;
+                saved.keep_focus &= bp.focus.current == Some(saved.row);
+                if !io.saving && frame > saved.accepted_frame && saved.receipt.is_none() {
+                    saved.receipt = Some(frame);
+                }
             }
+        }
+        // A retained pass might immediately follow the accepting pass. Treat
+        // the entire receipt frame as read-only, including pointer release.
+        let fencing = bookmark.is_some_and(|saved| saved.accepted_frame == frame || saved.receipt == Some(frame));
+        let failed_row = bookmark.filter(|_| io.save_failed).map(|saved| saved.row);
+        let editable = native_access && (io.read.is_some() || io.failed) && !fencing;
+        let native_scope = policy_scope.filter(|_| editable && can_confirm)
+            .map(|scope| scope.visit.with(scope.revision));
+        if !native_access && ui.is_enabled() && matches!(bp.focus.current, Some(key) if key == target_id || key == face_id) {
+            bp.focus.take_press();
+            bp.focus.current = Some(GamePropertiesTab::Controller.id());
+            bp.focus.by_pointer = false;
+            bp.focus.set_first_page_entry(false);
         }
         let waiting = if !native_access { t!("Not verified") } else if io.failed { t!("Retry") }
             else if io.saving { t!("Saving…") } else { t!("Loading…") };
-        let (target_value, target_detail) = io.read.as_ref().map(|v| v.target_readout()).unwrap_or_else(||
-            (waiting, if io.save_failed { t!("Could not save controller settings.") }
-                        else if io.failed { t!("Not verified") } else { waiting }.to_owned()));
-        let target_scope = native_scope.map(|key| key.with(("native-target",
-            io.read.as_ref().and_then(|v| v.review.pref.target), target_value, &target_detail)));
-        let native_reason = (!editable).then(|| if busy { t!("Busy") } else { waiting });
-        let (target_act, bottom) = selector(ui, &mut bp.focus, target_id, y,
-            if editable { card_single_h } else { card_detail_h },
-            t!("Virtual controller target"), None, target_value, native_reason, target_scope);
-        y = bottom;
-        y += if odin_body { card_gap } else { 6.0 * s };
-        if target_act && let Some(scope) = policy_scope.filter(|_| target_scope.is_some()) {
-            let next = io.read.as_ref().map(|v| v.next_target());
-            let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
-        }
+        let failure = t!("Could not save controller settings.");
+        let (target_value, target_detail) = io.read.as_ref().map(|v| v.target_readout())
+            .unwrap_or_else(|| (waiting, if io.failed { t!("Not verified") } else { waiting }.to_owned()));
         let override_face = io.read.as_ref().is_some_and(|v| v.device_face_override());
         let face = io.read.as_ref().map(|v| v.effective_face());
         let face_label = face.map(game_input::face_layout_label).unwrap_or(waiting);
         let face_origin = io.read.as_ref().map(|v| v.face_scope_label());
-        let face_scope = native_scope.map(|key| key.with(("native-face", face, override_face, face_label, face_origin)));
-        let (face_act, bottom) = selector(ui, &mut bp.focus, face_id, y, card_detail_h,
-            t!("Controller button labels"), face_origin,
-            face_label, native_reason, face_scope);
-        y = bottom + if odin_body { card_gap } else { 0.0 };
-        if face_act && !target_act && let Some(scope) = policy_scope.filter(|_| face_scope.is_some()) {
-            if override_face {
-                // An explicit device override has its own existing editor.
-                // Opening that editor is not confirmation for a JSON write.
+        let mut accepted = false;
+        for (row, title, readout, subtitle, row_scope) in [
+            (target_id, t!("Virtual controller target"), target_value, None,
+                native_scope.map(|key| key.with(("native-target",
+                    io.read.as_ref().and_then(|v| v.review.pref.target), target_value, &target_detail)))),
+            (face_id, t!("Controller button labels"), face_label, face_origin,
+                native_scope.map(|key| key.with(("native-face", face, override_face, face_label, face_origin)))),
+        ] {
+            let other_failure = failed_row.is_some_and(|origin| origin != row);
+            let row_reason = if failed_row == Some(row) && fencing { Some(failure) }
+                else if other_failure { Some(t!("Not verified")) }
+                else if fencing { Some(subtitle.unwrap_or_default()) }
+                else if !editable || accepted { Some(if busy { t!("Busy") } else { waiting }) }
+                else { None };
+            let subtitle = if failed_row == Some(row) { Some(failure) } else { subtitle };
+            let value = if other_failure { t!("Not verified") } else { readout };
+            let scope = row_scope.filter(|_| row_reason.is_none());
+            let mut keep_focus = bookmark.is_some_and(|saved| saved.row == row && saved.keep_focus
+                && (io.saving || fencing));
+            let (activated, bottom) = selector(ui, &mut bp.focus, row, y,
+                if row == target_id && row_reason.is_none() && subtitle.is_none() { card_single_h } else { card_detail_h },
+                title, subtitle, value, row_reason, scope, &mut keep_focus);
+            y = bottom + if odin_body { card_gap } else if row == target_id { 6.0 * s } else { 0.0 };
+            if (io.saving || fencing) && let Some(saved) = bookmark.as_mut().filter(|saved| saved.row == row) {
+                saved.keep_focus &= keep_focus;
+            }
+            if !activated || accepted { continue; }
+            let Some(scope) = policy_scope.filter(|_| scope.is_some()) else { continue; };
+            if row == face_id && override_face {
+                // Existing standalone editor: opening never writes a per-game policy.
                 if client::preferences_revision() == scope.revision {
                     open_device_preferences(bp, ui, f.app.state.steam_id, id, DeviceTarget::Face, f.now);
                 }
-            } else {
-                let next = face.map(|face| game_input::VirtualReviewChoice::Face(match face {
+                continue;
+            }
+            let choice = if row == target_id { io.read.as_ref().map(|v| v.next_target()) }
+                else { face.map(|face| game_input::VirtualReviewChoice::Face(match face {
                     FaceButtonLayout::XboxABXY => FaceButtonLayout::NintendoABXY,
                     FaceButtonLayout::NintendoABXY => FaceButtonLayout::XboxABXY,
-                }));
-                let _accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), next);
+                })) };
+            accepted = game_input::decide_property_policy(ui.ctx(), scope, io.read.as_ref(), choice);
+            if accepted {
+                // Retry passes no previous receipt and no choice: only a read.
+                bookmark = choice.is_some().then_some(SavingRow {
+                    scope, row, frame, accepted_frame: frame,
+                    keep_focus: bp.focus.current == Some(row), receipt: None,
+                });
             }
+        }
+        if !ui.ctx().will_discard() {
+            ui.ctx().data_mut(|data| {
+                if let Some(saved) = bookmark { data.insert_temp(bookmark_key, saved); }
+                else { data.remove::<SavingRow>(bookmark_key); }
+            });
         }
         // Keep both actionable selectors adjacent; target/capability details
         // are secondary, non-interactive and still fully readable below them.

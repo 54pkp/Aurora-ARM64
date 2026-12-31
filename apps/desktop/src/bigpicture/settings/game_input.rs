@@ -405,6 +405,76 @@ mod property_io {
     }
     thread_local! { static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) }; }
 
+    // Harness substitutes channels, not the UI decisions or the mailbox reducer.
+    // The only entrance is a context populated by this isolated test.
+    #[cfg(test)]
+    #[derive(Clone, Default)]
+    pub(in crate::bigpicture) struct SyntheticPolicy(Arc<Mutex<SyntheticState>>);
+    #[cfg(test)]
+    #[derive(Default)]
+    struct SyntheticState {
+        device: u32,
+        saves: usize,
+        reads: usize,
+        pending: Option<(Scope, Job, mpsc::SyncSender<Reply>)>,
+        store: GameVirtualControllerStore,
+    }
+    #[cfg(test)]
+    impl SyntheticPolicy {
+        fn key() -> egui::Id { egui::Id::new("w53-synthetic-policy-mailbox") }
+        pub(in crate::bigpicture) fn install(ctx: &egui::Context) -> Self {
+            let instance = Self::default();
+            ctx.data_mut(|data| data.insert_temp(Self::key(), instance.clone()));
+            instance
+        }
+        pub(in crate::bigpicture) fn current(ctx: &egui::Context) -> Option<Self> {
+            ctx.data(|data| data.get_temp(Self::key()))
+        }
+        pub(in crate::bigpicture) fn device(&self) -> u32 { self.0.lock().unwrap().device }
+        pub(in crate::bigpicture) fn replace_device(&self) {
+            self.0.lock().unwrap().device += 1;
+        }
+        pub(in crate::bigpicture) fn counts(&self) -> (usize, usize) {
+            let state = self.0.lock().unwrap();
+            (state.saves, state.reads)
+        }
+        pub(in crate::bigpicture) fn reply(&self, success: bool) -> bool {
+            let mut state = self.0.lock().unwrap();
+            let Some((scope, job, sender)) = state.pending.take() else { return false; };
+            let result = if success {
+                let mut store = state.store.clone();
+                if let Job::Save(_, choice) = job {
+                    match choice {
+                        VirtualReviewChoice::Target(value) => store.set_target_override(scope.app, value),
+                        VirtualReviewChoice::Face(value) => store.set_face_layout(scope.app, value),
+                    };
+                }
+                let read = Self::read(&store, scope.app);
+                if sender.try_send(Reply::Complete(Ok(read))).is_err() { return false; }
+                state.store = store;
+                true
+            } else {
+                sender.try_send(Reply::Complete(Err(policy_error()))).is_ok()
+            };
+            result
+        }
+        fn read(store: &GameVirtualControllerStore, app: model::AppId) -> Arc<PolicyRead> {
+            Arc::new(PolicyRead { generation: policy_generation(), bytes: None,
+                review: VirtualReviewSnapshot::new(store, app),
+                default_target: Some(EmulatedDevice::DeckUhid), device: Default::default() })
+        }
+        fn start(&self, scope: Scope, job: Job, until: Instant) -> Phase {
+            let mut state = self.0.lock().unwrap();
+            let saving = matches!(job, Job::Save(..));
+            if saving { state.saves += 1; } else { state.reads += 1; }
+            let (send, replies) = mpsc::sync_channel(2);
+            let (authorize, _gate) = mpsc::sync_channel(1);
+            state.pending = Some((scope, job, send));
+            Phase::Running(Pending { lease: Arc::new(Lease::new(until)),
+                replies, authorize, saving, prepared: false, released: false })
+        }
+    }
+
     fn work(scope: Scope, job: Job, lease: &Lease, send: &mpsc::SyncSender<Reply>,
         authorize: &mpsc::Receiver<()>, ctx: &egui::Context) -> std::io::Result<Arc<PolicyRead>> {
         let path = virtual_targets_path();
@@ -447,6 +517,12 @@ mod property_io {
             match &mut self.phase {
                 Phase::Waiting(job, deadline) => {
                     if now >= *deadline { self.phase = Phase::Failed(matches!(job,Job::Save(..))); return; }
+                    #[cfg(test)]
+                    if let Some(test) = SyntheticPolicy::current(ctx) {
+                        self.phase = test.start(self.scope, job.clone(), *deadline);
+                        ctx.request_repaint();
+                        return;
+                    }
                     let Some(worker) = Worker::acquire() else {
                         ctx.request_repaint_after(Duration::from_millis(120)); return;
                     };
@@ -617,6 +693,9 @@ mod property_io {
 }
 pub(in crate::bigpicture) use property_io::{Scope as PolicyScope, view as property_policy_view,
     decide as decide_property_policy};
+
+#[cfg(test)]
+pub(in crate::bigpicture) use property_io::SyntheticPolicy;
 
 fn virtual_store() -> &'static Mutex<GameVirtualControllerStore> {
     static STORE: OnceLock<Mutex<GameVirtualControllerStore>> = OnceLock::new();
