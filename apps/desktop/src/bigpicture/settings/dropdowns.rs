@@ -2826,9 +2826,18 @@ fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_miss
         ui::install_fonts(&ctx);
         let mut sheet=ListedDropdown::default();
         let mut time=0.;
-        let mut draw=|sheet:&mut ListedDropdown,open:bool,available:bool,dir:Option<Dir>,confirm:bool| {
+        // The previous-frame response cache may still describe the rows on
+        // the revocation pass. It is deliberately observed before any paint.
+        let cached_rows = std::cell::Cell::new(None::<[bool;5]>);
+        let live_rows = |id: Id| -> [bool;5] {
+            std::array::from_fn(|i| crate::test_textures::last_pass_widget(&ctx,id.with(i)).is_some())
+        };
+        let no_live_access = |id: Id| live_rows(id) == [false;5];
+        let mut draw=|sheet:&mut ListedDropdown,open:bool,available:bool,dir:Option<Dir>,confirm:bool,
+                      late_revoke:bool| {
             time+=0.2;
             let mut result=None;
+            let mut deferred_paint_ok=true;
             let mut raw=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(time),..Default::default()};
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
             let mut output=ctx.run_ui(raw,|ui|{
@@ -2840,28 +2849,81 @@ fn w52_notification_corner_catalogue_selects_only_original_four_and_revokes_miss
                     let origin=ListedChoiceOrigin{section:NOTIFICATIONS,row,title:"Notification corner".into(),
                         value:"Top right".into(),options:step.menu.clone().unwrap()};
                     sheet.route_row(&ctx,origin,step,open);
-                } else { sheet.retire_row(NOTIFICATIONS,row); }
-                result=sheet.draw(ui,screen,scale,&SettingsDropdownFrame{dir,confirm,raw_move:dir.is_some(),..Default::default()},None)
-                    .map(|(section,id,pick)|{assert_eq!((section,id),(NOTIFICATIONS,row));pick.map(|(_,index)|index)});
+                } else {
+                    cached_rows.set(sheet.opened.as_ref().map(|(_,at)| {
+                        let id=row.with(("listed-options",NOTIFICATIONS,*at));
+                        std::array::from_fn(|i| ctx.read_response(id.with(i)).is_some())
+                    }));
+                    if late_revoke {
+                        // Mutation control only: let the actual previous
+                        // source paint once before testing its withdrawal.
+                        // Treat its stale stamp as current *for paint only*;
+                        // then retire the actual source and deliver the same
+                        // original Confirm through draw's real close path.
+                        // Neither the cached StepAct nor a choice is executed.
+                        let frame=ctx.cumulative_frame_nr();
+                        let previous=sheet.fresh.as_mut().map(|(at,_)| {
+                            let previous=*at;
+                            *at=frame;
+                            previous
+                        });
+                        let painted=sheet.draw(ui,screen,scale,&SettingsDropdownFrame::default(),None).is_none();
+                        deferred_paint_ok=previous.is_some_and(|at| at.checked_add(1)==Some(frame))
+                            && painted && sheet.is_open();
+                    }
+                    sheet.retire_row(NOTIFICATIONS,row);
+                }
+                result=sheet.draw(ui,screen,scale,&SettingsDropdownFrame{dir,confirm,raw_move:dir.is_some(),..Default::default()},None);
             });
             textures.finish(&mut output);
-            result
+            assert!(deferred_paint_ok,"mutation must actually paint the previously opened sheet before withdrawing it");
+            result.map(|(section,id,pick)|{assert_eq!((section,id),(NOTIFICATIONS,row));pick.map(|(_,index)|index)})
         };
-        assert_eq!(draw(&mut sheet,true,true,None,true),None);
-        assert_eq!(draw(&mut sheet,false,true,None,false),None);
+        assert_eq!(draw(&mut sheet,true,true,None,true,false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,false,false),None);
         let sheet_id=row.with(("listed-options",NOTIFICATIONS,sheet.opened.as_ref().unwrap().1));
         assert_eq!(sheet.focus.current,Some(sheet_id.with(1usize)));
         assert!(ctx.read_response(sheet_id.with(4usize)).is_some(),"one separate Cancel after the four corners");
         assert!(ctx.read_response(sheet_id.with(5usize)).is_none(),"no synthetic option");
-        assert_eq!(draw(&mut sheet,false,true,Some(Dir::Down),false),None);
-        assert_eq!(draw(&mut sheet,false,true,None,true),Some(Some(2)));
+        assert_eq!(draw(&mut sheet,false,true,Some(Dir::Down),false,false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,true,false),Some(Some(2)));
         assert!(!sheet.is_open());
-        assert_eq!(draw(&mut sheet,true,true,None,false),None);
-        assert_eq!(draw(&mut sheet,false,true,None,false),None);
-        assert_eq!(draw(&mut sheet,false,false,None,true),Some(None),"retired real observation cannot save");
+
+        // Normal choice closure can leave rows painted on that frame. This
+        // independent contract concerns only withdrawal of a source *before*
+        // it can paint the second, newly opened sheet.
+        assert_eq!(draw(&mut sheet,true,true,None,false,false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,false,false),None);
+        let revoked=row.with(("listed-options",NOTIFICATIONS,sheet.opened.as_ref().unwrap().1));
+        assert_ne!(revoked,sheet_id,"new visit must not borrow the first sheet's widgets");
+        assert_eq!(live_rows(revoked),[true;5],"all four real corners and the existing Cancel painted");
+        assert!(crate::test_textures::last_pass_widget(&ctx,revoked.with(5usize)).is_none(),"no sixth row");
+        assert_eq!(draw(&mut sheet,false,false,None,true,false),Some(None),"retired real observation cannot save");
         assert!(!sheet.is_open());
+        assert_eq!(sheet.focus.current,None);
+        assert_eq!(cached_rows.get(),Some([true;5]),"old response cache is still observable before the revoke paint");
+        assert!(no_live_access(revoked),"no withdrawn access row may register in the completed pass at scale {scale}");
+        assert!(crate::test_textures::last_pass_widget(&ctx,revoked.with(5usize)).is_none());
+
+        // Same real renderer, geometry and source/writer sentinel, not a
+        // hand-made ui.interact stand-in. Delay only the revocation until
+        // after paint, leaving the original result/close/focus contract true.
+        assert_eq!(draw(&mut sheet,true,true,None,false,false),None);
+        assert_eq!(draw(&mut sheet,false,true,None,false,false),None);
+        let late=row.with(("listed-options",NOTIFICATIONS,sheet.opened.as_ref().unwrap().1));
+        assert_ne!(late,revoked);
+        assert_eq!(live_rows(late),[true;5]);
+        assert!(crate::test_textures::last_pass_widget(&ctx,late.with(5usize)).is_none());
+        assert_eq!(draw(&mut sheet,false,false,None,true,true),Some(None));
+        assert!(!sheet.is_open());
+        assert_eq!(sheet.focus.current,None);
+        assert_eq!(cached_rows.get(),Some([true;5]));
+        assert!(!no_live_access(late),"the exact new retirement predicate must reject an erroneously painted closed sheet");
+        assert_eq!(live_rows(late),[true;5],"the mutation left all five actual registered widgets, not just stale responses");
+        assert!(crate::test_textures::last_pass_widget(&ctx,late.with(5usize)).is_none());
     }
 }
+
 
 #[test]
 fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_confirm() {
