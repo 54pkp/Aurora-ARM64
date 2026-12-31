@@ -21,6 +21,17 @@ pub(crate) const MAX_MOVIE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 const MAX_OFFLINE_ITEMS: usize = 128;
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
+/// A current admitted movie request can fail before any job exists. Distinguish
+/// capacity from other denials so UI never invents a queue or promises a retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DownloadRejection {
+    NotCurrent,
+    AlreadyDownloading,
+    AlreadyCached,
+    NoSlot,
+}
+
+
 const MAX_MOVIE_DURATION_SECS: f64 = 60.5;
 const SCHEMA_VERSION: u32 = 1;
 
@@ -1365,24 +1376,50 @@ impl CacheManager {
         }
     }
 
+    // The UI-thread caller, and synthetic tests for that same admission,
+    // must present a current confirmed inventory for this exact asset.
+    fn begin_current_download(
+        &mut self, scope: LoginScope, spec: AssetSpec,
+    ) -> Result<DownloadTicket, DownloadRejection> {
+        if self.scope != Some(scope) || !self.inventory.admits(&spec.key()) {
+            return Err(DownloadRejection::NotCurrent);
+        }
+        self.begin_download(scope, spec)
+    }
+
     pub(crate) fn begin_download(
         &mut self,
         scope: LoginScope,
         spec: AssetSpec,
-    ) -> Option<DownloadTicket> {
+    ) -> Result<DownloadTicket, DownloadRejection> {
         if self.scope != Some(scope)
             || spec.owner != scope.owner
             || spec.item_id == 0
             || spec.app_id == 0
-            || self.in_flight.len() >= MAX_CONCURRENT_DOWNLOADS
         {
-            return None;
+            return Err(DownloadRejection::NotCurrent);
         }
         let key = spec.key();
-        if self.in_flight.contains_key(&key) || self.verified_clip(scope, &spec).is_some() {
-            return None;
+        if self.in_flight.contains_key(&key) {
+            return Err(DownloadRejection::AlreadyDownloading);
+        }
+        if self.in_flight.len() >= MAX_CONCURRENT_DOWNLOADS {
+            // Capacity rejection must not mutate cached readout or error state.
+            // Use the same existing asset/scope-checked receipt verification,
+            // without owning or updating a job, to avoid reporting a completed
+            // clip (or an authoritative repeated request) as slot pressure.
+            let already_cached = !self.rejected.contains_key(&key) && {
+                let before = clip_stamp(&self.root, &key, spec.format);
+                let verified = inspect_verified_clip(&self.root, &spec).is_some();
+                verified && before == clip_stamp(&self.root, &key, spec.format)
+            };
+            return Err(if already_cached { DownloadRejection::AlreadyCached } else { DownloadRejection::NoSlot });
+        }
+        if self.verified_clip(scope, &spec).is_some() {
+            return Err(DownloadRejection::AlreadyCached);
         }
         self.failed.remove(&key);
+
         let id = NEXT_TICKET_ID.fetch_add(1, Ordering::Relaxed);
         let cancel = Arc::new(AtomicBool::new(false));
         self.in_flight.insert(
@@ -1393,7 +1430,7 @@ impl CacheManager {
                 abort: None,
             },
         );
-        Some(DownloadTicket {
+        Ok(DownloadTicket {
             id,
             scope,
             generation: self.generation,
@@ -1825,19 +1862,16 @@ pub(crate) fn request_download(
     ctx: &egui::Context,
     scope: LoginScope,
     spec: AssetSpec,
-) -> bool {
-    let started = RUNTIME.with(|slot| {
+) -> Result<(), DownloadRejection> {
+    let (root, ticket, tx) = RUNTIME.with(|slot| {
         let mut state = slot.borrow_mut();
         state.drain();
-        let manager = state.manager.as_mut()?;
-        if manager.scope != Some(scope) || !manager.inventory.admits(&spec.key()) { return None; }
+        let manager = state.manager.as_mut().ok_or(DownloadRejection::NotCurrent)?;
         let root = manager.root().to_path_buf();
-        let ticket = manager.begin_download(scope, spec)?;
-        Some((root, ticket, state.tx.clone()))
-    });
-    let Some((root, ticket, tx)) = started else {
-        return false;
-    };
+        let ticket = manager.begin_current_download(scope, spec)?;
+        Ok::<_, DownloadRejection>((root, ticket, state.tx.clone()))
+    })?;
+
     let worker_ticket = ticket.clone();
     let wake = ctx.clone();
     let handle = rt.spawn(async move {
@@ -1877,7 +1911,7 @@ pub(crate) fn request_download(
         }
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
-    true
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2071,7 +2105,7 @@ mod tests {
         // On-demand download succeeds and commits atomically.
         let ticket = mgr.begin_download(alice, v1_akamai.clone()).unwrap();
         assert_eq!(mgr.status_of(alice, &v1_akamai), CacheStatus::Downloading);
-        assert!(mgr.begin_download(alice, v1_akamai.clone()).is_none(), "no duplicate job");
+        assert_eq!(mgr.begin_download(alice, v1_akamai.clone()).err(), Some(DownloadRejection::AlreadyDownloading), "no duplicate job");
         let mp4_v1 = synthetic_mp4(0x11);
         assert!(mgr.execute_with_fetcher(ticket, |_, _| Ok(mp4_v1.clone())));
         assert_eq!(mgr.status_of(alice, &v1_akamai), verified_status(MediaFormat::Mp4));
@@ -2158,6 +2192,73 @@ mod tests {
         mgr.bind_login(None);
         assert!(mgr.admitted_offline_clips(a).is_empty());
     }
+
+    #[test]
+    fn w53_movie_full_admission_distinguishes_duplicate_cached_revoked_and_real_release() {
+        use DownloadRejection::*;
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CacheManager::new(dir.path().to_path_buf());
+        let alice = LoginScope::new(1001, 1).unwrap();
+        let bob = LoginScope::new(2002, 2).unwrap();
+        let specs: Vec<_> = (1..=5).map(|i|
+            spec(alice.owner, i, 42, &format!("items/42/fixture_{i}.mp4"))).collect();
+        let [a,b,c,d,cached] = specs.as_slice() else {unreachable!()};
+        // Exact owned inventory as in the real UI route. No real network,
+        // decoder or user files: the already-cached clip is synthetic.
+        let items: Vec<_> = specs.iter().map(|asset| model::ProfileItemChoice {
+            id: asset.item_id, app_id: asset.app_id, name: asset.name.clone(),
+            movie: asset.source_url.clone(), ..Default::default()
+        }).collect();
+        assert!(mgr.bind_login(Some(alice)));
+        mgr.observe_inventory(alice,1,true,Some(&items));
+        commit_verified_bytes(dir.path(), cached, &synthetic_mp4(9)).unwrap();
+        let failed = mgr.begin_current_download(alice,c.clone()).unwrap();
+        assert!(mgr.finish_download(failed,Err("synthetic failure".into())));
+        let first = mgr.begin_current_download(alice,a.clone()).unwrap();
+        let second = mgr.begin_current_download(alice,b.clone()).unwrap();
+        assert_eq!(mgr.in_flight.len(),MAX_CONCURRENT_DOWNLOADS);
+        for _ in 0..3 {
+            assert_eq!(mgr.begin_current_download(alice,c.clone()).err(),Some(NoSlot));
+            assert_eq!(mgr.begin_current_download(alice,d.clone()).err(),Some(NoSlot));
+            assert_eq!(mgr.begin_current_download(alice,a.clone()).err(),Some(AlreadyDownloading));
+            assert_eq!(mgr.begin_current_download(alice,cached.clone()).err(),Some(AlreadyCached));
+            assert_eq!(mgr.begin_current_download(bob,c.clone()).err(),Some(NotCurrent));
+            let stale = spec(alice.owner,c.item_id,42,"items/42/unadmitted.mp4");
+            assert_eq!(mgr.begin_current_download(alice,stale).err(),Some(NotCurrent));
+            assert_eq!(mgr.in_flight.len(),2);
+            assert_eq!(mgr.status_of(alice,c),CacheStatus::Failed);
+            assert_eq!(mgr.status_of(alice,d),CacheStatus::NotDownloaded);
+        }
+        assert!(mgr.cancel_download(alice,&a.key()));
+        assert!(first.cancel.load(Ordering::Acquire));
+        assert_eq!(mgr.in_flight.len(),1,"cancel must not promote a rejected request");
+        assert!(!mgr.finish_download(first,Err("late cancelled worker".into())));
+        assert_eq!(mgr.in_flight.len(),1);
+        let explicit = mgr.begin_current_download(alice,c.clone()).unwrap();
+        assert_eq!(mgr.in_flight.len(),2);
+        // Confirmed success of another worker releases a real slot, but
+        // cannot start the previously refused fourth request by itself.
+        assert!(mgr.execute_with_fetcher(second,|_,_| Ok(synthetic_mp4(22))));
+        assert_eq!(mgr.in_flight.len(),1);
+        assert_eq!(mgr.status_of(alice,d),CacheStatus::NotDownloaded);
+        let fresh = mgr.begin_current_download(alice,d.clone()).unwrap();
+        assert_eq!(mgr.in_flight.len(),2);
+        assert_eq!(mgr.begin_current_download(alice,c.clone()).err(),Some(AlreadyDownloading));
+        mgr.bind_login(Some(bob));
+        assert!(explicit.cancel.load(Ordering::Acquire) && fresh.cancel.load(Ordering::Acquire));
+        assert!(mgr.in_flight.is_empty());
+        assert_eq!(mgr.begin_current_download(alice,d.clone()).err(),Some(NotCurrent));
+        assert!(!mgr.finish_download(fresh,Err("late old owner".into())));
+        assert!(!mgr.finish_download(explicit,Err("late old owner".into())));
+        mgr.bind_login(Some(alice));
+        assert_eq!(mgr.begin_current_download(alice,d.clone()).err(),Some(NotCurrent));
+        mgr.observe_inventory(alice,2,true,Some(&items));
+        let new_action = mgr.begin_current_download(alice,d.clone()).unwrap();
+        assert_eq!(mgr.in_flight.len(),1);
+        assert!(mgr.cancel_download(alice,&d.key()));
+        assert!(new_action.cancel.load(Ordering::Acquire));
+    }
+
 
     #[test]
     fn w52_m27q_account_switch_and_cancel_retire_inflight_without_writing() {
