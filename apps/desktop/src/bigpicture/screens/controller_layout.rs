@@ -9778,7 +9778,7 @@ fn draw_steam_choose_config(
                 let status_note = t!("Community Layouts");
                 y = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y,
                     status_note, status_note, None).bottom() + gap;
-                for row in &page.rows {
+                for row in page.rows.iter() {
                     if !community_browse::compatible_visible(picker.catalog_search.show_all,
                         device.as_ref(), &row.controller_type) { continue; }
                     let reviewable = community_browse::reviewable(row) && device.is_some()
