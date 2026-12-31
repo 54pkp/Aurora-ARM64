@@ -1168,6 +1168,7 @@ async fn push_live_theme_and_lock<'a>(
     client: &Client,
     next_css: String,
     next_lock: bool,
+    publish_css: bool,
     last_theme_css: &mut String,
     last_lock_screen: &mut bool,
     projection: &mut services::tech::ViewLease,
@@ -1181,7 +1182,9 @@ async fn push_live_theme_and_lock<'a>(
     {
         trace.retire(if next_lock { "locked" } else { "fence_closed" });
     }
-    let css_diff = (next_css != *last_theme_css).then(|| {
+    // A hidden view still receives lock/revocation state. Do not consume a
+    // theme revision before its next successful show.
+    let css_diff = (publish_css && next_css != *last_theme_css).then(|| {
         last_theme_css.clone_from(&next_css);
         next_css
     });
@@ -1205,6 +1208,7 @@ async fn push_live_theme_and_lock<'a>(
 async fn sync_live_theme_and_lock<'a>(
     client: &Client,
     read_css: Option<fn(&egui::Context) -> String>,
+    publish_css: bool,
     last_theme_css: &mut String,
     last_lock_screen: &mut bool,
     projection: &mut services::tech::ViewLease,
@@ -1218,6 +1222,7 @@ async fn sync_live_theme_and_lock<'a>(
         client,
         next_css,
         next_lock,
+        publish_css,
         last_theme_css,
         last_lock_screen,
         projection,
@@ -1227,6 +1232,37 @@ async fn sync_live_theme_and_lock<'a>(
         write,
     )
     .await
+}
+
+// The real production interval and the deterministic fixture drive the same
+// select branch. A fixture completes a tick only after all of that branch's
+// state and outbound writes have been processed.
+enum LiveSyncTick {
+    Interval(tokio::time::Interval),
+    #[cfg(test)]
+    Manual(mpsc::Receiver<tokio::sync::oneshot::Sender<()>>),
+}
+
+impl LiveSyncTick {
+    fn realtime() -> Self {
+        let mut interval = tokio::time::interval(Duration::from_millis(500));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self::Interval(interval)
+    }
+
+    async fn next(&mut self) -> Option<tokio::sync::oneshot::Sender<()>> {
+        match self {
+            Self::Interval(interval) => {
+                interval.tick().await;
+                None
+            }
+            #[cfg(test)]
+            Self::Manual(ticks) => match ticks.recv().await {
+                Some(done) => Some(done),
+                None => std::future::pending().await,
+            },
+        }
+    }
 }
 
 /// Default (non-strict) full local allow: consent-only native sheets
@@ -4075,6 +4111,7 @@ async fn run_inner(
                 projection,
                 armada_qa,
                 armada_ui_qa,
+                None,
             )=>result,
         };
         drop(write);
@@ -4159,6 +4196,7 @@ async fn serve<'a>(
     projection: services::tech::ViewLease,
     armada_qa: bool,
     armada_ui_qa: bool,
+    live_sync_tick: Option<LiveSyncTick>,
 ) -> R<()> {
     let plugin_name = plugin.name.as_str();
     // Default (non-strict) full local allow. The runtime set
@@ -4211,6 +4249,9 @@ async fn serve<'a>(
     let mut start = Instant::now() + renderer::mount_timeout();
     let mut entry_waited = false;
     let mut mounted = false;
+    // The boot view starts visible. This state changes only after the
+    // corresponding sanitized visibility packet is forwarded successfully.
+    let mut page_visible = true;
     let mut painted = false;
     let mut healthy_since = None;
     let mut health_reported = false;
@@ -4251,8 +4292,7 @@ async fn serve<'a>(
     let (http_stream_tx, mut http_stream_rx) = mpsc::channel::<LoopbackStreamEvent>(64);
     let mut last_theme_css = info["themeCss"].as_str().unwrap_or_default().to_owned();
     let mut last_lock_screen = info["lockScreenActive"].as_bool().unwrap_or(false);
-    let mut live_sync_tick = tokio::time::interval(Duration::from_millis(500));
-    live_sync_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut live_sync_tick = live_sync_tick.unwrap_or_else(LiveSyncTick::realtime);
     loop {
         if client.events.is_closed() {
             teardown_view(
@@ -4551,13 +4591,19 @@ async fn serve<'a>(
                             }
                         }
                         sanitize_page_action(&mut value);
-                        if mounted
-                            && value.get("action").and_then(Value::as_str) == Some("visible")
-                            && value.get("data").and_then(Value::as_bool) == Some(true)
-                        {
+                        let forwarded_visibility =
+                            if value.get("action").and_then(Value::as_str) == Some("visible") {
+                                value.get("data").and_then(Value::as_bool)
+                            } else {
+                                None
+                            };
+                        if mounted && forwarded_visibility == Some(true) {
+                            // Refresh the latest theme before showing, even
+                            // when the previous visibility was false.
                             sync_live_theme_and_lock(
                                 client,
                                 hooks.live_theme_css,
+                                true,
                                 &mut last_theme_css,
                                 &mut last_lock_screen,
                                 &mut projection,
@@ -4569,6 +4615,9 @@ async fn serve<'a>(
                             .await?;
                         }
                         send(write,value).await?;
+                        if let Some(visible) = forwarded_visibility {
+                            page_visible = visible;
+                        }
                     }
                     Some(native @ Action::Decide(id,allow))=>{
                         if client.events.is_closed(){return Ok(())}
@@ -4805,6 +4854,7 @@ async fn serve<'a>(
                             sync_live_theme_and_lock(
                                 client,
                                 hooks.live_theme_css,
+                                page_visible,
                                 &mut last_theme_css,
                                 &mut last_lock_screen,
                                 &mut projection,
@@ -4861,6 +4911,7 @@ async fn serve<'a>(
                         sync_live_theme_and_lock(
                             client,
                             hooks.live_theme_css,
+                            page_visible,
                             &mut last_theme_css,
                             &mut last_lock_screen,
                             &mut projection,
@@ -6402,33 +6453,39 @@ async fn serve<'a>(
                 };
                 send(write, cmd).await?;
             }
-            _ = live_sync_tick.tick() => {
+            tick_done = live_sync_tick.next() => {
                 projection.expire_native();
                 // Check revocation even during the mount window; no
                 // sample is emitted until the native view is mounted.
-                if !mounted && install_prompt_qa.is_none() { continue; }
-                let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx, hooks.live_theme_css);
-                if next_lock || fence.closed {
-                    if let Some(mut trace) = install_prompt_qa.take() {
-                        trace.retire(if next_lock { "locked" } else { "fence_closed" });
+                if mounted || install_prompt_qa.is_some() {
+                    let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx, hooks.live_theme_css);
+                    if next_lock || fence.closed {
+                        if let Some(mut trace) = install_prompt_qa.take() {
+                            trace.retire(if next_lock { "locked" } else { "fence_closed" });
+                        }
+                    } else if mounted {
+                        if let Some(trace) = install_prompt_qa.as_mut() { trace.sample(); }
                     }
-                } else if mounted {
-                    if let Some(trace) = install_prompt_qa.as_mut() { trace.sample(); }
+                    if mounted {
+                        push_live_theme_and_lock(
+                            client,
+                            next_css,
+                            next_lock,
+                            page_visible,
+                            &mut last_theme_css,
+                            &mut last_lock_screen,
+                            &mut projection,
+                            view_token,
+                            &mut install_prompt_qa,
+                            fence.closed,
+                            write,
+                        )
+                        .await?;
+                    }
                 }
-                if !mounted { continue; }
-                push_live_theme_and_lock(
-                    client,
-                    next_css,
-                    next_lock,
-                    &mut last_theme_css,
-                    &mut last_lock_screen,
-                    &mut projection,
-                    view_token,
-                    &mut install_prompt_qa,
-                    fence.closed,
-                    write,
-                )
-                .await?;
+                if let Some(done) = tick_done {
+                    let _ = done.send(());
+                }
             }
             out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_view.alive => {
                 match out {
@@ -6807,6 +6864,23 @@ pub(super) async fn serve_fixture_for_test(
     receive: &mut mpsc::Receiver<renderer::Event>,
     hooks: RuntimeHooks,
 ) -> R<()> {
+    serve_fixture_with_live_ticks_for_test(
+        plugin, info, client, actions, write, receive, hooks, None,
+    ).await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_fixture_with_live_ticks_for_test(
+    plugin: &Plugin,
+    info: Value,
+    client: &Client,
+    actions: &mut mpsc::Receiver<Action>,
+    write: &mpsc::Sender<Value>,
+    receive: &mut mpsc::Receiver<renderer::Event>,
+    hooks: RuntimeHooks,
+    manual_ticks: Option<mpsc::Receiver<tokio::sync::oneshot::Sender<()>>>,
+) -> R<()> {
     let projection = services::tech::ViewLease::bind(&info, None, &plugin.name);
     serve(
         plugin,
@@ -6827,6 +6901,7 @@ pub(super) async fn serve_fixture_for_test(
         projection,
         false,
         false,
+        manual_ticks.map(LiveSyncTick::Manual),
     )
     .await
 }
@@ -9956,6 +10031,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -9975,6 +10051,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -9995,6 +10072,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -10015,6 +10093,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -10036,6 +10115,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -10054,6 +10134,7 @@ mod tests {
         sync_live_theme_and_lock(
             &client,
             Some(super::super::read_live_theme_css),
+            true,
             &mut last_theme_css,
             &mut last_lock_screen,
             &mut projection,
@@ -10068,6 +10149,87 @@ mod tests {
             write_rx.try_recv().unwrap(),
             json!({"action": "update", "data": {"lockScreenActive": false}})
         );
+        assert!(write_rx.try_recv().is_err());
+
+        // Lock revocation is independent of hidden cosmetic state. The
+        // last presented CSS remains unchanged until a later show refresh.
+        let mut hidden_modal_rx = hub
+            .request(
+                77,
+                native_modal::NativeModalKind::CollectionSync {
+                    plugin_name: "M31lThemeSyncFixture".into(),
+                    name: "Local".into(),
+                    appid_count: 1,
+                },
+            )
+            .expect("hidden modal armed");
+        let deferred_css = m31l_publish_visual_prefs(&ctx, false, true, 150, true);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY), true);
+        });
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            false,
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"lockScreenActive": true}})
+        );
+        assert_eq!(last_theme_css, css_100);
+        assert!(!hub.has_active());
+        assert_eq!(hidden_modal_rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY), false);
+        });
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            false,
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"lockScreenActive": false}})
+        );
+        assert_eq!(last_theme_css, css_100);
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            true,
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"themeCss": deferred_css}})
+        );
+        assert_eq!(last_theme_css, deferred_css);
         assert!(write_rx.try_recv().is_err());
     }
 }
