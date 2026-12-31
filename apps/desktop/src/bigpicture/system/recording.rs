@@ -9677,7 +9677,7 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     if let Err(error) = ensure_safe_directory(root) {
         return Err(recording_io_reason(error, "Invalid replay directory"));
     }
-    let work = match tempfile::Builder::new().prefix(".replay-").tempdir_in(root) {
+    let work = match new_replay_staging_dir(root) {
         Ok(dir) => dir,
         Err(error) => return Err(recording_io_reason(error, "Cannot create a private export directory")),
     };
@@ -9824,6 +9824,17 @@ fn export_live_tail(ffmpeg:&Path,probe:&Path,encoder:VideoEncoder,encoder_key:Op
     // A failed/aborted export must not keep an unusable cached hint.
     if result.is_err() { software_inventory.invalidate(encoder_key.as_ref()); }
     result
+}
+
+/// A cold scan accepts an unlinked stage only inside an owner-private work
+/// directory. Request that mode at mkdir, not afterwards or via process umask.
+#[cfg(target_os = "linux")]
+fn new_replay_staging_dir(root: &Path) -> io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(".replay-")
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(root)
 }
 
 #[cfg(target_os="linux")]
@@ -17421,7 +17432,7 @@ mod m28o_replay_stop_disk_tests {
         ledger.append_closed(&format!("{segment},0.000,2.000")).unwrap();
         let owner = scope(9);
         let jobs = Mutex::new(AsyncSaveStatus::default());
-        let new_work = || tempfile::Builder::new().prefix(".replay-").tempdir_in(&root).unwrap();
+        let new_work = || new_replay_staging_dir(&root).unwrap();
         let claim = || ReplaySegmentSave::claim(&ledger, 0).unwrap();
         let assert_empty = || {
             assert!(!fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name()
@@ -17535,6 +17546,8 @@ mod m28o_replay_stop_disk_tests {
         // A real interruption after a verified, fsynced note (and with no
         // Rust destructor) remains cold-discoverable before link, too.
         let cold_work = new_work();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::symlink_metadata(cold_work.path()).unwrap().permissions().mode() & 0o077, 0);
         let stage = cold_work.path().join("tail.mp4");
         fs::write(&stage, b"synthetic cold stage").unwrap();
         fs::File::open(&stage).unwrap().sync_all().unwrap();
@@ -17552,6 +17565,16 @@ mod m28o_replay_stop_disk_tests {
         let preview = recovery::preview(&root, owner.account, || true).unwrap();
         assert_eq!((preview.review, preview.unavailable, preview.incomplete), (2, 0, false));
         assert!(stage.is_file());
+        assert!(!cold_target.exists());
+
+        // A private directory alone is not a verified stage. A changed
+        // synthetic stage must stay unavailable, and preview must not repair it.
+        let changed = b"synthetic stage no longer matching the journal";
+        fs::write(&stage, changed).unwrap();
+        let preview = recovery::preview(&root, owner.account, || true).unwrap();
+        assert_eq!((preview.review, preview.unavailable, preview.incomplete), (1, 1, false));
+        assert_eq!(fs::read(&stage).unwrap(), changed);
+        assert_eq!(fs::read(&target).unwrap(), b"synthetic verified clip");
         assert!(!cold_target.exists());
     }
 
