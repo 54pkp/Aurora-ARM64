@@ -632,8 +632,10 @@ pub(in crate::bigpicture) fn recording_replay_instruction(
         ))
 }
 
-/// Same gating as `recording_replay_instruction`, appending a committed custom
-/// keyboard shortcut when configured without altering the default Guide chord.
+/// Properties only: report the current observed closed window, bounded by
+/// the existing 30-second replay limit. The generic Settings hint still
+/// describes the maximum, not a live estimate. No save or permission is
+/// granted by this readback; the game shortcut must revalidate its source.
 pub(in crate::bigpicture) fn recording_replay_instruction_with_shortcut(
     target: Option<AppId>,
     mode: RecordingMode,
@@ -641,8 +643,18 @@ pub(in crate::bigpicture) fn recording_replay_instruction_with_shortcut(
     source: Option<RecordingCapabilityReadback>,
     recent: Option<RecentRecordingState>,
     custom_shortcut: Option<&str>,
-) -> Option<(&'static str, String)> {
-    let (label, base) = recording_replay_instruction(target, mode, state, source, recent)?;
+) -> Option<(String, String)> {
+    let (_, base) = recording_replay_instruction(target, mode, state, source, recent)?;
+    let ms = source?.sealed_replay_ms?.min(30_000);
+    // The shared admission above rejects zero, stale/unhealthy source,
+    // wrong game, busy save and known storage failure before formatting.
+    // Keep sub-second precision without rounding past the readback.
+    let label = if ms == 30_000 {
+        i18n::t!("Save last 30 seconds").to_owned()
+    } else {
+        let seconds = recording::saved_clip_seconds(ms);
+        i18n::t!("Save last {seconds}s", seconds = seconds).to_owned()
+    };
     let detail = match custom_shortcut.filter(|s| !s.is_empty()) {
         Some(shortcut) => format!("{base} ({shortcut})"),
         None => base.to_owned(),
@@ -2050,6 +2062,65 @@ mod tests {
         assert!(stack(149.0, 140.0, 86.0, 148.0, 90.0));
         assert!(stack(70.0, 190.0, 86.0, 148.0, 90.0));
         assert!(stack(70.0, 140.0, 91.0, 148.0, 90.0));
+    }
+
+    #[test]
+    fn w53_recording_properties_replay_hint_projects_live_bounded_duration_without_changing_settings() {
+        use super::{recording_replay_instruction as generic, recording_replay_instruction_with_shortcut as property,
+            RecordingCapabilityReadback, RecordingReadbackPhase as Phase, RecentRecordingState as Recent,
+            RecordingMode, RecordingState};
+        use crate::app::client_lifecycle::RecordingSaveFailure;
+        let active = RecordingState::Recording { app_id: Some(7), started_unix_secs: 1 };
+        let healthy = Phase::Healthy { started_unix_secs: 1 };
+        let source = |phase, sealed_replay_ms| Some(RecordingCapabilityReadback { phase, sealed_replay_ms });
+        let project = |target, readback, recent| property(target, RecordingMode::Background,
+            Some(&active), readback, recent, Some("Shift+Ctrl+K"));
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut observed = Vec::new();
+                for (ms, seconds) in [(2_000, "2"), (4_000, "4"), (29_999, "29.999"), (30_000, "30"), (u64::MAX, "30"), (1, "0.001")] {
+                    let readback = source(healthy, Some(ms));
+                    let (label, detail) = project(Some(7), readback, None).unwrap();
+                    let expected = if ms >= 30_000 { i18n::t!("Save last 30 seconds").to_owned() }
+                        else { i18n::t!("Save last {seconds}s", seconds = seconds).to_owned() };
+                    assert_eq!(label, expected);
+                    assert!(label.contains(seconds));
+                    assert_eq!(generic(Some(7), RecordingMode::Background, Some(&active), readback, None).unwrap().0,
+                        i18n::t!("Save up to 30 seconds of available footage"));
+                    assert!(detail.contains("Shift+Ctrl+K"));
+                    assert!(detail.contains(i18n::t!("Return to the game and press Guide + Select to save a clip.")));
+                    let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        for scale in [1.0, 1.42, 1.5] {
+                            let layout = super::recording_property_info_layout(ui.painter(), &label, &detail,
+                                egui::FontId::proportional(16.0 * scale), egui::FontId::proportional(12.0 * scale),
+                                280.0, 64.0 * scale, scale, 14.0 * scale);
+                            observed.push((layout.label.job.text.clone(), layout.value.job.text.clone(),
+                                layout.label.elided || layout.value.elided, layout.height > 0.0));
+                        }
+                    });
+                    textures.finish(&mut frame);
+                    assert_eq!(observed.len(), 3);
+                    assert!(observed.iter().all(|(l, d, elided, height)| l == &label && d == &detail && !*elided && *height));
+                    observed.clear();
+                }
+            });
+        }
+        for readback in [None, source(healthy, None), source(healthy, Some(0)),
+            source(Phase::Starting, Some(4_000)), source(Phase::RebuildingGameAudio, Some(30_000)),
+            source(Phase::Stopping, Some(4_000)),
+            source(Phase::Failed { reason: "Recording destination volume is full" }, Some(4_000))] {
+            assert!(project(Some(7), readback, None).is_none());
+        }
+        let ready = source(healthy, Some(4_000));
+        for target in [None, Some(8)] { assert!(project(target, ready, None).is_none()); }
+        assert!(project(Some(7), ready, Some(Recent::Saving)).is_none());
+        for reason in [RecordingSaveFailure::StorageLimit, RecordingSaveFailure::DestinationFull, RecordingSaveFailure::FilesystemQuota] {
+            assert!(project(Some(7), ready, Some(Recent::Failed { reason })).is_none());
+        }
+        assert!(property(Some(7), RecordingMode::Manual, Some(&active), ready, None, None).is_none());
+        assert!(property(Some(7), RecordingMode::Background, Some(&RecordingState::Saving), ready, None, None).is_none());
     }
 
     #[test]

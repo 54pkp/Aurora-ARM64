@@ -1077,11 +1077,11 @@
             let recent_shortcut = (presentation == RecordingPropertyPresentation::GamePolicy && property_available)
                 .then(|| recording_property_recent_shortcut(f.app, owner))
                 .flatten();
-            if runtime_current {
+            if runtime_current && !saving && !recording_storage_issue(receipt, Some(reason)) {
                 if let Some((label, value)) = recording_replay_instruction_with_shortcut(
                     ctl.app_id, mode, state, source, receipt, recent_shortcut.as_deref(),
                 ) {
-                    y = paint_recording_info(ui, y, label, &value);
+                    y = paint_recording_info(ui, y, &label, &value);
                 }
             }
             if presentation == RecordingPropertyPresentation::GamePolicy && property_available && mode != RecordingMode::Off {
