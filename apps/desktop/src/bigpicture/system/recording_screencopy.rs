@@ -1005,14 +1005,31 @@ impl EncodeChildren {
             OutputEvidence::SegmentReceipts)
     }
 
-    fn spawn_managed(mut video: std::process::Command, mux: Option<std::process::Command>,
+    fn spawn_managed(video: std::process::Command, mux: Option<std::process::Command>,
         evidence: OutputEvidence) -> Result<Self> {
+        Self::spawn_managed_with_mux_stderr(video, mux, evidence, Stdio::null())
+    }
+
+    #[cfg(test)]
+    fn spawn_with_remux_stderr(video: std::process::Command, path: &Path,
+        (output, audio): (&Path, bool), remux_stderr: Stdio) -> Result<Self> {
+        Self::spawn_managed_with_mux_stderr(
+            video,
+            Some(iris_mkv_command(path, output, audio)),
+            OutputEvidence::Progress,
+            remux_stderr,
+        )
+    }
+
+    fn spawn_managed_with_mux_stderr(mut video: std::process::Command,
+        mux: Option<std::process::Command>, evidence: OutputEvidence,
+        mux_stderr: Stdio) -> Result<Self> {
         let (video, remux) = if let Some(mut mux_cmd) = mux {
             let (read, write) = pcm_pipe()?;
             // Start the consumer first; the kernel pipe supplies fixed-size
             // backpressure and carries the original TS bytes, not local TCP.
             let mut remux = mux_cmd.stdin(Stdio::from(read))
-                .stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+                .stdout(Stdio::piped()).stderr(mux_stderr).spawn()?;
             drop(mux_cmd); // close the parent's read end before starting sender
             video.stdout(Stdio::from(write));
             let spawned = video.spawn();
@@ -3443,8 +3460,8 @@ mod tests{
             std::fs::write(&bad, b"intentionally invalid standalone synthetic matroska")?;
         }
 
-        let spawn = |src: &Path, dst: &Path, with_audio: bool, expect_audio: bool,
-                     iris_header_fix: bool| -> Result<EncodeChildren> {
+        let build_encoder = |src: &Path, with_audio: bool, iris_header_fix: bool,
+                             stderr: Stdio| -> std::process::Command {
             let mut encoder = media_command(&ffmpeg);
             encoder.args(["-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-n", "-copyts",
                 "-protocol_whitelist", "file", "-f", "matroska", "-i"]).arg(src);
@@ -3454,7 +3471,12 @@ mod tests{
             } else { encoder.args(["-map", "0:v:0", "-an"]); }
             encoder.args(video_encoding_args(VideoEncoder::X264, native(RecordingQuality::Medium)));
             if iris_header_fix { encoder.args(["-bsf:v", IRIS_FIRST_HEADER_SETTS]); }
-            encoder.args(iris_ts_output_args(with_audio)).stdin(Stdio::null()).stderr(Stdio::null());
+            encoder.args(iris_ts_output_args(with_audio)).stdin(Stdio::null()).stderr(stderr);
+            encoder
+        };
+        let spawn = |src: &Path, dst: &Path, with_audio: bool, expect_audio: bool,
+                     iris_header_fix: bool| -> Result<EncodeChildren> {
+            let encoder = build_encoder(src, with_audio, iris_header_fix, Stdio::null());
             EncodeChildren::spawn(encoder, &ffmpeg, Some((dst, expect_audio)))
         };
 
@@ -3469,8 +3491,41 @@ mod tests{
                     (true, false) => "with-audio.part",
                     (true, true) => "with-audio-with-bsf.part",
                 });
-                let mut pair = spawn(&video, &output, with_audio, with_audio, iris_header_fix)?;
-                assert!(pair.finish(Instant::now() + TIMEOUT, || Ok(()))?);
+                let enc_err = tempfile::tempfile()?;
+                let remux_err = tempfile::tempfile()?;
+                let encoder = build_encoder(
+                    &video,
+                    with_audio,
+                    iris_header_fix,
+                    Stdio::from(enc_err.try_clone()?),
+                );
+                let mut pair = EncodeChildren::spawn_with_remux_stderr(
+                    encoder,
+                    &ffmpeg,
+                    (&output, with_audio),
+                    Stdio::from(remux_err.try_clone()?),
+                )?;
+                let finished = pair.finish(Instant::now() + TIMEOUT, || Ok(()))?;
+                if !finished {
+                    let read_err = |file: &File| -> String {
+                        let len = file.metadata().ok().map_or(0, |m| m.len().min(4096) as usize);
+                        let mut buf = vec![0u8; len];
+                        let _ = file.read_exact_at(&mut buf, 0);
+                        String::from_utf8_lossy(&buf).into_owned()
+                    };
+                    let video_status = pair.video.try_wait().ok().flatten();
+                    let remux_status = pair.remux.as_mut().and_then(|c| c.try_wait().ok().flatten());
+                    let output_len = std::fs::metadata(&output).ok().map(|m| m.len());
+                    panic!(
+                        "iris synthetic bridge failed (with_audio={with_audio}, \
+                         iris_header_fix={iris_header_fix}, video={video_status:?}, \
+                         remux={remux_status:?}, video_written={}, output_len={output_len:?}, \
+                         encoder_stderr={:?}, remux_stderr={:?})",
+                        pair.report.video_written,
+                        read_err(&enc_err),
+                        read_err(&remux_err),
+                    );
+                }
                 assert!(pair.video.try_wait()?.unwrap().success());
                 assert!(pair.remux.as_mut().unwrap().try_wait()?.unwrap().success());
                 let stop = AtomicBool::new(false);
@@ -3674,17 +3729,65 @@ cat >/dev/null
         Ok(())
     }
 
+    #[test]
+    fn w53_iris_ring_receipt_requires_numeric_session_prefix() -> Result<()> {
+        // Match RecordingManager's ring_<numeric session>_<six-digit index>.ts
+        // contract: a bare "ring_" receipt fails validation and closes the
+        // source timeline, whereas a numeric session prefix admits live closed
+        // segments while source frames continue arriving.
+        let dir = tempfile::tempdir()?;
+        let now = Instant::now();
+
+        let bad_name = "ring_000000.ts";
+        std::fs::write(dir.path().join(bad_name), [0u8; 320])?;
+        let bad = ReplayLedger::new(dir.path().to_owned(), "ring_".into());
+        for i in 0..=60u64 {
+            let ms = i * 1000 / u64::from(FPS);
+            bad.note_source_frame(now, 1_000_000_000 + ms * 1_000_000).map_err(io::Error::other)?;
+        }
+        let bad_csv = format!("{bad_name},0.000000,2.000000\n");
+        read_segment_receipts(bad_csv.as_bytes(), &bad);
+        {
+            let state = bad.state.lock().unwrap();
+            assert_eq!((state.error, state.ended, state.next_seq), (Some("Invalid replay segment receipt"), true, 0));
+            assert!(state.closed.is_empty());
+        }
+        assert_eq!(
+            bad.note_source_frame(now, 1_000_000_000 + 2_033_000_000),
+            Err("Replay segment timeline closed"),
+        );
+        assert!(replay_ring_ready(&bad).is_err());
+
+        const PREFIX: &str = "ring_1700000000_";
+        let good_name = format!("{PREFIX}000000.ts");
+        std::fs::write(dir.path().join(&good_name), [0u8; 320])?;
+        let good = ReplayLedger::new(dir.path().to_owned(), PREFIX.into());
+        for i in 0..=60u64 {
+            let ms = i * 1000 / u64::from(FPS);
+            good.note_source_frame(now, 1_000_000_000 + ms * 1_000_000).map_err(io::Error::other)?;
+        }
+        good.append_closed(&format!("{good_name},0.000000,2.000000")).map_err(io::Error::other)?;
+        assert!(replay_ring_ready(&good)?);
+        {
+            let state = good.state.lock().unwrap();
+            assert_eq!((state.error, state.ended, state.next_seq, state.closed.len()), (None, false, 1, 1));
+        }
+        good.note_source_frame(now, 1_000_000_000 + 2_033_000_000).map_err(io::Error::other)?;
+        Ok(())
+    }
+
     // Software-only synthetic source; exercise the actual managed Ring route
     // (including EOF-independent CSV) without access to Iris or real content.
     #[test]
     #[ignore = "requires local FFmpeg and libx264; no device, live media or network"]
     fn ui_w22_iris_ring_synthetic_transport_closes_while_input_is_open() -> Result<()> {
+        const PREFIX: &str = "ring_1700000000_";
         let ffmpeg=super::super::find_executable_in_path("ffmpeg")
             .ok_or_else(||io::Error::other("fixture FFmpeg required"))?;
         let dir=tempfile::tempdir()?;
         let layout=Spec{format:XR24,width:64,height:48,stride:64*4};
-        let output=dir.path().join("ring_%06d.ts");
-        let ledger=Arc::new(ReplayLedger::new(dir.path().to_owned(),"ring_".into()));
+        let output=dir.path().join(format!("{PREFIX}%06d.ts"));
+        let ledger=Arc::new(ReplayLedger::new(dir.path().to_owned(),PREFIX.into()));
         let target=Target::Ring(output.clone(),ledger.clone());
         let mut args=ffmpeg_args(layout,VideoEncoder::V4l2,native(RecordingQuality::Medium),&target,false)?;
         let hw=video_encoding_args(VideoEncoder::V4l2,native(RecordingQuality::Medium));
@@ -3743,7 +3846,7 @@ cat >/dev/null
         ledger.stop_source();
         assert!(encoder.finish(|| Ok(()))); // synthetic transport, no live WakeFence
         for (index,expected) in [60usize,60,60,36].into_iter().enumerate(){
-            let segment=dir.path().join(format!("ring_{index:06}.ts"));
+            let segment=dir.path().join(format!("{PREFIX}{index:06}.ts"));
             let stop=AtomicBool::new(false);
             let gate=ProbeGate{stop:&stop,allowed:&||true,until:Instant::now()+STARTUP};
             let mut decode=media_command(&ffmpeg);
@@ -3756,7 +3859,7 @@ cat >/dev/null
             assert_eq!(rows.len(),expected,"segment {index}: {report}");
             assert!(report.lines().any(|line|line=="#dimensions 0: 64x48"));
         }
-        assert!(!dir.path().join("ring_000004.ts").exists());
+        assert!(!dir.path().join(format!("{PREFIX}000004.ts")).exists());
         Ok(())
     }
 
