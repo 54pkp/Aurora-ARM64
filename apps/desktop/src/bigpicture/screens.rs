@@ -27484,6 +27484,9 @@ struct Re5DownloadRow {
     // Unlike review details, this never admits or grants a command.
     legend_readout: Option<String>,
     eta_readout: Option<String>,
+    // Marker on the current row only. The exact booked text remains the
+    // same authoritative right status, never an ETA or a stored snapshot.
+    booked_time: bool,
 }
 
 // The QA snapshot represents the exact full rendered model, not what happens
@@ -27540,11 +27543,30 @@ impl Re5DownloadRow {
             detail: None,
             legend_readout: None,
             eta_readout: None,
+            booked_time: false,
         }
+    }
+
+    fn mark_booked_time(&mut self, at:String) {
+        self.booked_time=true;
+        self.right_status=Re5DownloadRightStatus::Text{text:at,error:false};
     }
 
     fn option(&mut self, action: Re5DownloadAction, label: &str) {
         self.options.push((action, label.to_owned()));
+    }
+}
+
+// A booked update is not a transfer estimate. Read its just-built exact
+// provider label only for the current row's existing Options; do not copy
+// it into the lease or preserve it when a later read no longer has Planned.
+fn re5_booked_time_readout(row:&Re5DownloadRow,menu:Re5DownloadMenu)->Option<&str> {
+    if !row.booked_time || row.app.is_none() || row.detail.is_some() || menu.target!=row.key {
+        return None;
+    }
+    match &row.right_status {
+        Re5DownloadRightStatus::Text{text,error:false} if !text.is_empty()=>Some(text),
+        _=>None,
     }
 }
 
@@ -28898,15 +28920,26 @@ fn re5_download_menu_ui(
                 && with_legend.0 >= base.0 + needed && with_legend.2 > 0)
                 .then_some((g, needed))
         };
-        let both = row.legend_readout.as_deref().zip(row.eta_readout.as_deref())
-            .map(|(rates, eta)| format!("{rates}\n{eta}"));
-        let fit = both.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
-                .find_map(|size| measure(text, size)))
-            // On exceptionally short surfaces preserve the previous rate
-            // fallback before considering ETA alone; no command gets hidden.
-            .or_else(|| row.legend_readout.as_deref().and_then(|text| measure(text, 13.0)))
-            .or_else(|| row.eta_readout.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
-                .find_map(|size| measure(text, size))));
+        let fit=if row.booked_time {
+            // Full date/time/UTC offset remains distinguishable at narrow
+            // width. Use the existing localized section label, no new
+            // action, no transfer estimate, and no partial text if the
+            // viewport cannot hold it alongside at least one full command.
+            re5_booked_time_readout(row,menu).and_then(|at| {
+                let text=format!("{}: {at}",i18n::steam_loc_or("#Downloads_Section_Scheduled","Scheduled"));
+                [13.0,12.0,11.0].into_iter().find_map(|size|measure(&text,size))
+            })
+        } else {
+            let both = row.legend_readout.as_deref().zip(row.eta_readout.as_deref())
+                .map(|(rates, eta)| format!("{rates}\n{eta}"));
+            both.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
+                    .find_map(|size| measure(text, size)))
+                // On exceptionally short surfaces preserve the previous rate
+                // fallback before considering ETA alone; no command gets hidden.
+                .or_else(|| row.legend_readout.as_deref().and_then(|text| measure(text, 13.0)))
+                .or_else(|| row.eta_readout.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
+                    .find_map(|size| measure(text, size))))
+        };
         if let Some((g, needed)) = fit {
             legend = Some((g, ink));
             legend_h = needed;
@@ -30160,7 +30193,7 @@ fn steam_downloads(
             use crate::builtin::library::DownloadTiming::*;
             match timing {
                 Planned(at) => {
-                    row.right_status = Re5DownloadRightStatus::Text { text: at, error: false };
+                    row.mark_booked_time(at);
                     scheduled.push(row);
                     continue;
                 }
@@ -31799,6 +31832,113 @@ mod re5_download_tests {
                                 assert!(!ink.intersects(readout), "passive readout must not overlap commands");
                             }
                         }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_downloads_exact_booking_time_survives_narrow_controller_readout() {
+        let ctx=egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let key=Id::new(("synthetic-booked-row",17_u64));
+        let identity=Id::new("synthetic-booked-owner-login");
+        let scope=Id::new("synthetic-queue-view");
+        let times=["2030-01-02 00:03 UTC+08:00","2030-11-03 01:30 UTC-04:00",
+            "2030-11-03 01:30 UTC-05:00"];
+        let normalized=|text:&str|text.chars().filter(|c|!c.is_whitespace()).collect::<String>();
+        let make_row=|at:Option<&str>|{
+            let mut row=Re5DownloadRow::new(key,Some(17),"Synthetic update".into(),String::new());
+            row.primary=Some((Re5DownloadAction::Update(0),"Update".into()));
+            row.option(Re5DownloadAction::Details(17),"Synthetic details");
+            if let Some(at)=at{row.mark_booked_time(at.to_owned());}
+            row
+        };
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||{
+                let mut bp=BigPicture::default();
+                for s in [1.0,1.42,1.5] {
+                    for width in [320.0,540.0,1000.0] {
+                        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(width,540.0));
+                        let mut menu=None;
+                        let mut old_lease=None;
+                        // Each pass gets a freshly rebuilt row. Simulate cross-midnight,
+                        // the repeated wall-clock hour with different exact offsets,
+                        // then the current source no longer reporting Planned (no cache).
+                        for at in [Some(times[0]),Some(times[1]),Some(times[2]),None] {
+                            let row=make_row(at);
+                            let mut outcome=None;
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+                                ..Default::default()},|ui|{
+                                let frame=ui.ctx().cumulative_frame_nr();
+                                let open=*menu.get_or_insert_with(||{
+                                    // Same ordinary controller Options admission as
+                                    // the real queue row; ordinary A retains its action.
+                                    assert!(!re5_download_row_opens_options(&row,true,false));
+                                    assert!(re5_download_row_opens_options(&row,false,true));
+                                    Re5DownloadMenu{target:key,opened:frame,last_seen:frame}
+                                });
+                                if old_lease.is_none(){old_lease=Some(Re5LowerMenuLease::capture(identity,scope,open,&row));}
+                                assert!(old_lease.as_ref().unwrap().permits(&Re5LowerMenuLease::capture(identity,scope,open,&row)));
+                                assert_eq!(re5_booked_time_readout(&row,open),at);
+                                assert!(row.eta_readout.is_none()&&row.legend_readout.is_none());
+                                assert_eq!(re5_download_menu_entries(&row,false).len(),2);
+                                bp.focus.current=Some(key.with(("options",0usize,open.opened)));
+                                bp.focus.begin(ui,None,false);
+                                outcome=Some(re5_download_menu_ui(&mut bp,ui,false,false,s,&row,open,false,|_|false,|_|false));
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(outcome,Some((Re5DownloadMenuOutcome::Open,None)));
+                            let glyphs=|t:&egui::epaint::TextShape| normalized(&t.galley.rows.iter()
+                                .flat_map(|r|r.row.glyphs.iter().map(|g|g.chr)).collect::<String>());
+                            if let Some(at)=at {
+                                let booked=out.shapes.iter().find_map(|shape|{
+                                    let egui::Shape::Text(t)=&shape.shape else{return None;};
+                                    if !glyphs(t).contains(normalized(at).as_str()){return None;}
+                                    let ink=t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                                    assert!(!t.galley.elided && shape.clip_rect.expand(0.1).contains_rect(ink),
+                                        "the booked date, time and UTC offset must all reach the actual painter");
+                                    for other in times.into_iter().filter(|other|*other!=at) {
+                                        assert!(!glyphs(t).contains(normalized(other).as_str()));
+                                    }
+                                    Some(ink)
+                                }).expect("the exact current booking is readable in the native Options header");
+                                for shape in &out.shapes {
+                                    if let egui::Shape::Text(t)=&shape.shape
+                                        && (t.galley.text()==t!("Back")||t.galley.text()=="Synthetic details") {
+                                        assert!(!t.galley.mesh_bounds.translate(t.pos.to_vec2()).intersects(booked),
+                                            "passive booking must not cover any command");
+                                    }
+                                }
+                            } else {
+                                assert!(out.shapes.iter().all(|shape|match &shape.shape{
+                                    egui::Shape::Text(t)=>times.iter().all(|at|!glyphs(t).contains(normalized(at).as_str())),
+                                    _=>true,
+                                }),"missing current Planned label never retains a prior exact booking");
+                            }
+                        }
+                        let open=menu.unwrap();
+                        let mut unbooked=make_row(None);
+                        unbooked.right_status=Re5DownloadRightStatus::Text{text:"Synthetic availability".into(),error:false};
+                        assert_eq!(re5_booked_time_readout(&unbooked,open),None);
+                        let mut replacement=make_row(Some(times[0]));
+                        replacement.key=key.with("replacement");
+                        assert_eq!(re5_booked_time_readout(&replacement,open),None);
+                        assert!(!old_lease.as_ref().unwrap().permits(&Re5LowerMenuLease::capture(
+                            identity.with("new-login"),scope,open,&unbooked)));
+                        let mut closed=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+                            ..Default::default()},|ui|{
+                            bp.focus.begin(ui,None,false);
+                            closed=Some(re5_download_menu_ui(&mut bp,ui,true,false,s,&unbooked,open,false,|_|false,|_|false));
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(closed,Some((Re5DownloadMenuOutcome::Close,None)));
+                        let (next,focus,action)=re5_download_menu_transition(key,open,ctx.cumulative_frame_nr(),
+                            Re5DownloadMenuOutcome::Close,None);
+                        assert!(next.is_none()&&action.is_none()&&focus==Some(key));
                     }
                 }
             });
