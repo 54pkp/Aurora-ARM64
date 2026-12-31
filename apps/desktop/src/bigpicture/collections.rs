@@ -357,6 +357,7 @@ pub(super) struct Local {
     recovered_group_frame: Option<(u64, Id)>,
     shelf: Option<Shelf>,
     membership_input: MembershipInput,
+    modal_scroll: Option<(Id, super::focus::Scroller)>,
     preview_input: PreviewInput,
     hidden_preview: hidden_preview::View,
     preview_visit: Option<PreviewVisit>,
@@ -372,6 +373,7 @@ pub(super) struct Local {
 
 impl Local {
     pub(super) fn discard_editor(&mut self) {
+        self.modal_scroll = None;
         self.draft.clear();
         self.create_editor = None;
         self.rule_editor = None;
@@ -1404,6 +1406,155 @@ fn collection_modal_actions(card: Rect, scale: f32, bottom_pad: f32) -> [Rect; 2
     }
 }
 
+fn collection_scroll(
+    slot: &mut Option<(Id, super::focus::Scroller)>, id: Id,
+) -> &mut super::focus::Scroller {
+    if slot.as_ref().is_none_or(|(old, _)| *old != id) {
+        *slot = Some((id, Default::default()));
+    }
+    &mut slot.as_mut().expect("scope established").1
+}
+
+fn collection_scroll_body(
+    scroll: &mut super::focus::Scroller,
+    ui: &Ui,
+    focus: &mut super::focus::Focus,
+    bounds: Rect,
+    content_height: f32,
+    stick: f32,
+    active: bool,
+    scale: f32,
+    measured_rows: u64,
+) -> (f32, bool) {
+    scroll.clamp(content_height, bounds.height());
+    if !bounds.is_positive() || content_height <= bounds.height() {
+        let retired = scroll.cancel_drawer_gesture();
+        if retired {
+            focus.suppress_drawer_pointer();
+            focus.take_press();
+        }
+        return (0.0, retired);
+    }
+    let drag = scroll.drawer_gesture(ui, focus, bounds, active);
+    let stick = if active && stick.is_finite() { stick } else { 0.0 };
+    let wheel = scroll.root_drawer_wheel_y(ui, focus, bounds, content_height, scale, measured_rows, active, stick != 0.0);
+    let previous = scroll.pos;
+    scroll.target += stick - wheel;
+    scroll.clamp(content_height, bounds.height());
+    scroll.pos = scroll.target;
+    let reading = drag || stick != 0.0 || wheel != 0.0 || previous != scroll.pos;
+    if reading {
+        focus.take_press();
+        ui.ctx().request_repaint();
+    }
+    (scroll.pos, reading)
+}
+
+fn collection_title_layout(p: &egui::Painter, text: &str, width: f32, scale: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let mut job = zoo::ZooTypeStyle::HeadingEmphasis.layout_job(text, width.max(1.0), scale);
+    job.wrap.max_rows = rows;
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+fn collection_notice_body(
+    card: Rect, actions: [Rect; 2], clip: Rect, s: f32, pad: f32,
+) -> Rect {
+    let (left, width) = collection_modal_inner(card, s);
+    let bottom = actions[0].top().min(actions[1].top()) - 8.0 * s;
+    Rect::from_min_max(pos2(left, card.top() + (pad * s).min(card.height() * 0.18)),
+        pos2(left + width, bottom)).intersect(clip)
+}
+
+fn paint_collection_notice(
+    ui: &Ui, focus: &mut super::focus::Focus,
+    scroll: &mut super::focus::Scroller, bounds: Rect,
+    title: &str, message: &str, scale: f32, text_s: f32,
+    text_pct: u8, stick: f32, active: bool,
+) -> bool {
+    if !bounds.is_positive() { return false; }
+    let p = ui.painter().with_clip_rect(bounds);
+    let heading = collection_title_layout(&p, title, bounds.width(), text_s, if text_pct == 100 { 1 } else { 12 });
+    let gap = 12.0 * scale;
+    let body = super::paint::wrapped_galley(&p, message, ui::widgets::font(16.0 * text_s),
+        SpPalette::FIELD_LABEL, bounds.width(), if text_pct == 100 { 3 } else { 24 });
+    let height = heading.size().y + gap + body.size().y;
+    let (offset, reading) = collection_scroll_body(scroll, ui, focus, bounds, height, stick, active,
+        text_s, height.to_bits().into());
+    let y = bounds.top() - offset;
+    let next = y + heading.size().y + gap;
+    p.galley(pos2(bounds.left(), y), heading, SpPalette::HIGH_EMPHASIS);
+    p.galley(pos2(bounds.left(), next), body, SpPalette::FIELD_LABEL);
+    reading
+}
+
+#[derive(Clone, Copy)]
+struct CollectionOptionRows {
+    rows: [Rect; 5],
+    height: f32,
+}
+
+fn collection_menu_metrics(
+    p: &egui::Painter, screen: Rect, title: &str, labels: [&str; 5], vs: f32, text_pct: u8,
+) -> (f32, f32, [f32; 5], bool) {
+    let text_s = vs * f32::from(text_pct) / 100.0;
+    let pad = zoo::CONTEXT_MENU_PAD_CSS * vs;
+    let measure = |label: &str, font| p.layout_no_wrap(label.to_owned(), font, Color32::WHITE).size().x;
+    let preferred_width = labels.iter().map(|label| measure(label, ui::widgets::font(16.0 * text_s)))
+        .fold(measure(title, ui::widgets::font_semibold(14.5 * text_s)), f32::max);
+    let safe_width = (screen.width() - 32.0 * vs).max(screen.width() * 0.75).max(0.0);
+    let normal_width = 300.0 * vs;
+    let menu_w = if text_pct == 100 { normal_width } else { normal_width.max(preferred_width + 2.0 * pad) }
+        .min(safe_width);
+    let label_width = (menu_w - 2.0 * pad.min(menu_w * 0.15)).max(1.0);
+    let wrap = preferred_width > label_width || text_pct != 100;
+    let min_hit = super::paint::MIN_HIT_TARGET_PX;
+    let natural = (super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT * vs).max(min_hit);
+    let max_row = (screen.height() - 2.0 * vs).max(min_hit);
+    let row_heights = labels.map(|label| {
+        let h = if wrap {
+            super::paint::wrapped_galley(p, label, ui::widgets::font(16.0 * text_s),
+                Color32::WHITE, label_width, 4).size().y + 12.0 * vs
+        } else { 0.0 };
+        natural.max(h).min(max_row)
+    });
+    (menu_w, label_width, row_heights, wrap)
+}
+
+fn collection_option_rows(card: Rect, div: f32, row_heights: [f32; 5]) -> CollectionOptionRows {
+    let mut y = card.top();
+    let rows = std::array::from_fn(|i| {
+        let r = Rect::from_min_size(pos2(card.left(), y), vec2(card.width(), row_heights[i]));
+        y = r.bottom() + if [0, 3].contains(&i) { div } else { 0.0 };
+        r
+    });
+    CollectionOptionRows { rows, height: y - card.top() }
+}
+
+fn collection_menu_label(
+    painter: &egui::Painter, r: Rect, label: &str, focused: bool, enabled: bool,
+    high_contrast: bool, s: f32, text_s: f32, wrap: bool,
+) {
+    if !wrap {
+        zoo::paint_context_menu_row(painter, r, label, focused, enabled, high_contrast, s);
+        return;
+    }
+    let fill = if focused && enabled {
+        if high_contrast { Color32::WHITE } else { zoo::CONTEXT_MENU_FOCUSED_BG }
+    } else { zoo::CONTEXT_MENU_BG };
+    let ink = if !enabled { SpPalette::GREYNEUTRAL_10 }
+        else if focused && high_contrast { Color32::BLACK }
+        else if focused { zoo::CONTEXT_MENU_FOCUSED_INK }
+        else { zoo::CONTEXT_MENU_IDLE_INK };
+    painter.rect_filled(r, egui::CornerRadius::ZERO, fill);
+    let p = painter.with_clip_rect(r.intersect(painter.clip_rect()));
+    let pad = (zoo::CONTEXT_MENU_PAD_CSS * s).min(r.width() * 0.15);
+    let galley = super::paint::wrapped_galley(&p, label, ui::widgets::font(16.0 * text_s), ink,
+        (r.width() - 2.0 * pad).max(1.0), 4);
+    let y = r.center().y - galley.size().y * 0.5;
+    p.galley(pos2(r.left() + pad, y), galley, ink);
+}
+
 /// LocalCollections receives the already keyboard-reserved root Frame.view.
 /// Intersect it with the actual painter clip; do not measure a second OSK.
 fn collection_editor_aperture(view: Rect, clip: Rect) -> Option<Rect> {
@@ -1418,7 +1569,14 @@ struct CollectionEditorBody {
     actions: Option<[Rect; 2]>,
 }
 
+#[cfg(test)]
 fn collection_editor_body(card: Rect, s: f32, keyboard: bool) -> CollectionEditorBody {
+    collection_editor_measured_body(card, s, keyboard, 40.0 * s, 0.0)
+}
+
+fn collection_editor_measured_body(
+    card: Rect, s: f32, keyboard: bool, title_height: f32, feedback_height: f32,
+) -> CollectionEditorBody {
     let (left, width) = collection_modal_inner(card, s);
     let min_hit = super::paint::MIN_HIT_TARGET_PX;
     let field_h = (52.0 * s).max(min_hit);
@@ -1427,13 +1585,16 @@ fn collection_editor_body(card: Rect, s: f32, keyboard: bool) -> CollectionEdito
     let actions_visible = actions.iter().all(|r| r.is_positive() && card.contains_rect(*r)
         && r.width() >= min_hit && r.height() >= min_hit);
     let normal_title = card.top() + 24.0 * s;
-    let normal_y = normal_title + 40.0 * s;
-    let normal_bottom = action_top - 8.0 * s;
+    let normal_y = normal_title + title_height;
+    let base_bottom = action_top - 8.0 * s;
+    let normal_bottom = if base_bottom - card.top() - feedback_height >= field_h + 8.0 * s {
+        base_bottom - feedback_height
+    } else { base_bottom };
     // When the keyboard already owns input, a cramped card must prioritize
     // the actual draft. Inactive save/cancel rows return with the normal
     // editor on Done/Back; they never cover the field or consume a gesture.
     let compact_keyboard = keyboard && (!actions_visible || normal_y + field_h > normal_bottom);
-    let keep_actions = !compact_keyboard && actions_visible;
+    let keep_actions = !compact_keyboard && actions_visible && normal_bottom - card.top() >= min_hit;
     let pad = (8.0 * s).min(card.height() * 0.08).max(0.0);
     let limit = if keep_actions { normal_bottom } else { card.bottom() - pad };
     let has_title = normal_y + field_h <= limit;
@@ -1442,6 +1603,12 @@ fn collection_editor_body(card: Rect, s: f32, keyboard: bool) -> CollectionEdito
     let field_h = field_h.min((limit - field_y).max(0.0));
     let field = Rect::from_min_size(pos2(left, field_y), vec2(width, field_h));
     CollectionEditorBody { title_y, field, actions: keep_actions.then_some(actions) }
+}
+
+fn collection_editor_field_hit(clip: Rect, field: Rect) -> bool {
+    field.is_finite() && clip.contains_rect(field)
+        && field.height() >= super::paint::MIN_HIT_TARGET_PX
+        && field.width() >= super::paint::MIN_HIT_TARGET_PX
 }
 
 fn collection_editor_field_ink(field: Rect, s: f32) -> (Rect, f32) {
@@ -1579,6 +1746,11 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             || mode != Mode::Browse
             || !bp.local_groups.draft.is_empty()
             || bp.library_search_open;
+        let text_pct = super::steam_ui::settings_paint::native_text_scale_pct(ui.ctx());
+        let text_s = vs * f32::from(text_pct) / 100.0;
+        if !error && !matches!(mode, Mode::Options(_) | Mode::Delete(_)) {
+            bp.local_groups.modal_scroll = None;
+        }
         let frame = ui.ctx().cumulative_frame_nr();
         let (back_key, options_key, manual_scroll, pointer_busy, repeated_confirm) = ui.input(|input| {
             let raw = &input.raw.events;
@@ -1619,25 +1791,26 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
 
         if error {
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
-            let card_h = (220.0 * vs).min(f.view.height());
+            let card_h = (220.0 * vs + 80.0 * (text_s - vs)).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
-            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,"collection-error")), card, f.view, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,text_pct,"collection-error")), card, f.view, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,_,entrance) = zoo::paint_d01_entrance_gated(ui,f.view,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
-            let (left_in, inner_w) = collection_modal_inner(card, vs);
-            let mut cy = card.top() + 24.0 * vs;
-            zoo::paint_zoo_section_heading(ui.painter(), left_in, &mut cy, inner_w, t!("Local collections"), true, vs);
-            super::paint::wrapped(ui.painter(), pos2(left_in, cy), message(Error::Storage), ui::widgets::font(16.0 * vs), SpPalette::FIELD_LABEL, inner_w, 3);
-            let [back_r, retry_r] = collection_modal_actions(card, vs, 24.0);
+            let actions = collection_modal_actions(card, vs, 24.0);
+            let [back_r, retry_r] = actions;
             let clip = card.intersect(ui.clip_rect());
+            let reading = paint_collection_notice(ui, &mut bp.focus,
+                collection_scroll(&mut bp.local_groups.modal_scroll, identity),
+                collection_notice_body(card, actions, clip, vs, 24.0),
+                t!("Local collections"), message(Error::Storage), vs, text_s, text_pct, if first_draw { f.stick_scroll } else { 0.0 }, active);
             if zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), back_r, clip, Some(icons::CARET_LEFT), t!("Back"), zoo::ZooButtonState::Idle, false, true, vs).activated && !bp.library_search_open {
                 bp.back(f.now);
                 return 0.0;
             }
             let retry_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(10, 0), retry_r, clip, Some(icons::CHECK), t!("Try again"), zoo::ZooButtonState::PrimaryBlue, false, true, vs);
             drain_blocked_d01(&mut bp.focus, ready);
-            if collection_d01_positive(ui, ready, retry_hit.activated, card, retry_r, clip.intersect(f.view)) && !bp.library_search_open {
+            if !reading && collection_d01_positive(ui, ready, retry_hit.activated, card, retry_r, clip.intersect(f.view)) && !bp.library_search_open {
                 bp.local_groups.retry();
                 ui.ctx().request_repaint();
                 return 0.0;
@@ -1869,36 +2042,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
         if let Mode::Options(key) = mode {
             // Rule-backed groups are not directly mutable by Add/Remove.
             if let Some((_, name, count, member, _)) = groups.iter().find(|g| g.0 == key) {
-                let screen = f.view.intersect(ui.max_rect());
-                let row_css = super::steam_skin::SpMetrics::FIELD_ROW_HEIGHT;
-                let u = vs.min(screen.height().max(0.0) / (62.0 + row_css * 5.0));
-                let row_h = row_css * u;
-                let div_h = 2.0 * u;
-                let header_h = 40.0 * u;
-                let menu_w = (300.0 * vs).min((screen.width() - 32.0 * vs).max(screen.width() * 0.75));
-                let card_h = header_h + row_h * 5.0 + div_h * 3.0;
-                let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
-                let identity = collection_d01_identity(Id::new((owner,visit.login,subject,visit.visit,key,*member,generation,bp.local_groups.revision,"collection-options")), card, screen, ui.clip_rect(), vs);
-                let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,ui.is_enabled() && !bp.library_search_open,identity,true,1.0);
-                let ready = entrance.confirmation_allowed();
-                let clip = card.intersect(screen).intersect(ui.clip_rect());
-                let mp = ui.painter().with_clip_rect(clip);
-                let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h));
-                mp.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
-                super::paint::line(
-                    &mp,
-                    pos2(head_r.left() + zoo::CONTEXT_MENU_PAD_CSS * vs, head_r.center().y),
-                    Align2::LEFT_CENTER,
-                    &collection_label(name, *count),
-                    ui::widgets::font_semibold(14.5 * vs),
-                    SpPalette::FIELD_LABEL,
-                    (head_r.width() - zoo::CONTEXT_MENU_PAD_CSS * 2.0 * vs).max(1.0),
-                );
-                mp.rect_filled(
-                    Rect::from_min_size(pos2(card.left(), head_r.bottom()), vec2(card.width(), div_h)),
-                    egui::CornerRadius::ZERO,
-                    Color32::BLACK,
-                );
+                let screen = f.view.intersect(ui.max_rect()).intersect(ui.clip_rect());
                 let high_contrast = bp.settings.ensure_accessibility_loaded().high_contrast;
                 let toggle_lbl = if *member {
                     t!("Remove from collection")
@@ -1915,21 +2059,55 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                     (6u8, t!("Delete local collection"), true, shortcut.is_none()),
                     (0u8, t!("Cancel"), false, true),
                 ];
-                let mut my = head_r.bottom() + div_h;
-                let mut close_opts = chrome.dismissed_outside
+                let title = collection_label(name, *count);
+                let pad = zoo::CONTEXT_MENU_PAD_CSS * vs;
+                let (menu_w, label_width, row_heights, wrap) = collection_menu_metrics(
+                    ui.painter(), screen, &title, rows_spec.map(|(_, label, _, _)| label), vs, text_pct);
+
+                let div_h = 2.0 * vs;
+                // Keep room for a full row wherever the view can present one;
+                // on short views the header yields before actionable geometry.
+                let header_h = (40.0 * vs).max(23.0 * text_s + 12.0 * vs)
+                    .min((screen.height() - div_h - row_heights.into_iter().fold(0.0_f32, f32::max)).max(0.0));
+                let card_h = (header_h + div_h * 3.0 + row_heights.iter().sum::<f32>()).min(screen.height().max(0.0));
+                let card = Rect::from_center_size(screen.center(), vec2(menu_w, card_h));
+                let identity = collection_d01_identity(Id::new((owner,visit.login,subject,visit.visit,key,*member,generation,bp.local_groups.revision,text_pct,"collection-options")), card, screen, ui.clip_rect(), vs);
+                let active = ui.is_enabled() && !bp.library_search_open && preview_ui_active(ui);
+                let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
+                let ready = entrance.confirmation_allowed();
+                let clip = card.intersect(screen).intersect(ui.clip_rect());
+                let mp = ui.painter().with_clip_rect(clip);
+                let head_r = Rect::from_min_size(card.min, vec2(card.width(), header_h.min(card.height())));
+                if head_r.is_positive() {
+                    let p = mp.with_clip_rect(head_r.intersect(clip));
+                    p.rect_filled(head_r, egui::CornerRadius::ZERO, SpPalette::GREYNEUTRAL_4);
+                    super::paint::line(&p, pos2(head_r.left() + pad.min(head_r.width() * 0.15), head_r.center().y),
+                        Align2::LEFT_CENTER, &title, ui::widgets::font_semibold(14.5 * text_s),
+                        SpPalette::FIELD_LABEL, label_width);
+                }
+                let list_top = (head_r.bottom() + div_h).min(card.bottom());
+                mp.rect_filled(Rect::from_min_max(pos2(card.left(), head_r.bottom()), pos2(card.right(), list_top)),
+                    egui::CornerRadius::ZERO, Color32::BLACK);
+                let list = Rect::from_min_max(pos2(card.left(), list_top), card.max).intersect(clip);
+                let layout = collection_option_rows(list, div_h, row_heights);
+                let scroll = collection_scroll(&mut bp.local_groups.modal_scroll, identity);
+                let (offset, reading) = collection_scroll_body(scroll, ui, &mut bp.focus, list, layout.height,
+                    if first_draw { f.stick_scroll } else { 0.0 }, active, text_s, layout.height.to_bits().into());
+                let mp = mp.with_clip_rect(list);
+                let mut close_opts = (!reading && chrome.dismissed_outside)
                     || ui.input(|i| i.key_pressed(egui::Key::Escape));
                 let mut intent = None;
-                for (code, label, div_after, enabled) in rows_spec {
+                for ((code, label, div_after, enabled), nominal) in rows_spec.into_iter().zip(layout.rows) {
                     let rid = item(code, key);
                     if code == if root_key.is_some() {5} else {collection_options_entry(facet, dynamic)} {
                         bp.preferred = Some(rid);
                     }
-                    let r = Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), row_h));
+                    let r = nominal.translate(vec2(0.0, -offset));
                     if enabled {
-                        let hit = bp.focus.item(ui, rid, r, clip, super::focus::Place::Page);
+                        let hit = bp.focus.item(ui, rid, r, list, super::focus::Place::Page);
                         if hit.focused { bp.focus.hide_ring(); }
-                        zoo::paint_context_menu_row(&mp, r, label, hit.focused, true, high_contrast, vs);
-                        if hit.activated && !bp.focus.moved {
+                        collection_menu_label(&mp, r, label, hit.focused, true, high_contrast, vs, text_s, wrap);
+                        if hit.activated && !bp.focus.moved && !reading && list.contains_rect(r) {
                             if code == 0 {
                                 close_opts = true;
                             } else if !close_opts && intent.is_none()
@@ -1939,17 +2117,18 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                             }
                         }
                     } else {
-                        zoo::paint_context_menu_row(&mp, r, label, false, false, high_contrast, vs);
+                        collection_menu_label(&mp, r, label, false, false, high_contrast, vs, text_s, wrap);
                     }
-                    my = r.bottom();
                     if div_after {
-                        mp.rect_filled(
-                            Rect::from_min_size(pos2(card.left(), my), vec2(card.width(), div_h)),
-                            egui::CornerRadius::ZERO,
-                            Color32::BLACK,
-                        );
-                        my += div_h;
+                        mp.rect_filled(Rect::from_min_size(pos2(card.left(), r.bottom()), vec2(card.width(), div_h)),
+                            egui::CornerRadius::ZERO, Color32::BLACK);
                     }
+                }
+                if active && layout.height > list.height() {
+                    let before = scroll.target;
+                    scroll.follow_drawer(&bp.focus, list, reading);
+                    scroll.clamp(layout.height, list.height());
+                    if (scroll.target - before).abs() > 0.01 { ui.ctx().request_repaint(); }
                 }
                 drain_blocked_d01(&mut bp.focus, ready);
                 // Cancel/outside/Escape wins even if A and a pointer click
@@ -2006,37 +2185,24 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             let target_label = bp.local_groups.delete_target.as_ref().filter(|target| target.key == key && target.visit == visit)
                 .map(|target| collection_label(&target.name, target.members.len()));
             let card_w = super::steam_ui::modals::confirm_card_width(f.view, vs);
-            let card_h = (240.0 * vs).min(f.view.height());
+            let card_h = (240.0 * vs + 80.0 * (text_s - vs)).min(f.view.height());
             let card = Rect::from_center_size(f.view.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
             let target_exists = bp.local_groups.deletion_edit(visit, key).is_some();
             let ticket_generation = bp.local_groups.delete_target.as_ref().map(|target| target.generation);
-            let identity = collection_d01_identity(Id::new((owner,visit.login,subject,bp.page_focus_epoch,key,target_exists,ticket_generation,bp.local_groups.revision,"collection-delete")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,visit.login,subject,bp.page_focus_epoch,key,target_exists,ticket_generation,bp.local_groups.revision,text_pct,"collection-delete")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open;
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,true,1.0);
             let ready = entrance.confirmation_allowed();
-            let (left_in, inner_w) = collection_modal_inner(card, vs);
-            let mut cy = card.top() + 26.0 * vs;
-            zoo::paint_zoo_section_heading(
-                ui.painter(),
-                left_in,
-                &mut cy,
-                inner_w,
-                target_label.as_deref().unwrap_or(t!("Delete local collection")),
-                true,
-                vs,
-            );
-            super::paint::wrapped(
-                ui.painter(),
-                pos2(left_in, cy),
-                if target_exists { t!("Delete collection only? Games will be kept.") } else { message(Error::Stale) },
-                ui::widgets::font(16.0 * vs),
-                SpPalette::FIELD_LABEL,
-                inner_w,
-                3,
-            );
-            let [cancel_r, confirm_r] = collection_modal_actions(card, vs, 26.0);
+            let actions = collection_modal_actions(card, vs, 26.0);
+            let [cancel_r, confirm_r] = actions;
             let clip = card.intersect(ui.clip_rect());
+            let reading = paint_collection_notice(ui, &mut bp.focus,
+                collection_scroll(&mut bp.local_groups.modal_scroll, identity),
+                collection_notice_body(card, actions, clip, vs, 26.0),
+                target_label.as_deref().unwrap_or(t!("Delete local collection")),
+                if target_exists { t!("Delete collection only? Games will be kept.") } else { message(Error::Stale) },
+                vs, text_s, text_pct, if first_draw { f.stick_scroll } else { 0.0 }, active);
             bp.preferred = Some(item(0, 0));
             let cancel_hit = zoo::zoo_focus_button(ui, &mut bp.focus, item(0, 0), cancel_r, clip, Some(icons::CARET_LEFT), t!("Cancel"), zoo::ZooButtonState::Idle, false, true, vs);
             let canceled = (cancel_hit.activated || chrome.dismissed_outside || back_key) && !bp.library_search_open;
@@ -2048,7 +2214,7 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             if canceled {
                 bp.local_groups.cancel();
                 ui.ctx().request_repaint();
-            } else if target_exists && first_draw && !repeated_confirm && !bp.library_search_open
+            } else if target_exists && first_draw && !repeated_confirm && !bp.library_search_open && !reading
                 && membership_surface(bp, ui, f, visit)
                 && collection_d01_positive(ui, ready, confirm_hit.activated, card, confirm_r, clip.intersect(screen))
             {
@@ -2081,12 +2247,15 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
             let rename_feedback = bp.local_groups.rename_editor.as_ref().and_then(|e| e.feedback);
             let rename_pending = bp.local_groups.rename_pending();
             let rename_read_only = bp.local_groups.rename_editor.as_ref().is_some_and(RenameEditor::read_only_step);
-            let feedback_h = if (rule_mode || rename_feedback.is_some()) && !bp.library_search_open { 31.0 * vs } else { 0.0 };
+            let feedback_h = if (rule_mode || rename_feedback.is_some()) && !bp.library_search_open { (31.0 * vs).max(24.0 * text_s + 7.0 * vs) } else { 0.0 };
             let modal_width = collection_modal_inner(Rect::from_min_size(pos2(0.0, 0.0), vec2(card_w, 1.0)), vs).1;
             let gap = (zoo::MODAL_BUTTON_ROW_GAP_CSS * vs).min(modal_width * 0.10);
             let stacked = modal_width < 2.0 * super::paint::MIN_HIT_TARGET_PX + gap;
             let button_budget = if stacked { 2.0 * btn_h + gap } else { btn_h };
-            let card_h = (26.0 * vs * 2.0 + 42.0 * vs + field_h + 18.0 * vs + button_budget + feedback_h)
+            let title_rows = if text_pct == 100 { 1 } else { 2 };
+            let measured = collection_title_layout(ui.painter(), &title_text, modal_width, text_s, title_rows);
+            let title_budget = (42.0 * vs).max(measured.size().y + 12.0 * vs);
+            let card_h = (26.0 * vs * 2.0 + title_budget + field_h + 18.0 * vs + button_budget + feedback_h)
                 .min((avail.height() - 16.0 * vs).max(190.0 * vs).min(avail.height()));
             let card = Rect::from_center_size(avail.center(), vec2(card_w, card_h));
             let screen = ui.max_rect();
@@ -2097,33 +2266,31 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 .or_else(|| (!valid_target).then(|| message(Error::Stale)));
             let rule_preview = ready_review.map(|r| (r.members.len(), r.added, r.removed));
             let shelf_generation = bp.local_groups.shelf.as_ref().map(Shelf::generation);
-            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,text_pct,"collection-editor")), card, screen, ui.clip_rect(), vs);
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
             let body_card = card.intersect(avail);
             let (left_in, inner_w) = collection_modal_inner(body_card, vs);
             let clip = body_card.intersect(ui.clip_rect());
-            let body = collection_editor_body(body_card, vs, bp.library_search_open);
-            let mut field_rect = body.field;
-            if let Some(mut cy) = body.title_y {
-                zoo::paint_zoo_section_heading(&ui.painter().with_clip_rect(clip), left_in, &mut cy, inner_w, &title_text, true, vs);
-                // Use the actual measured text baseline if font rounding
-                // differs from the nominal line height, never cross buttons.
-                field_rect.min.y = field_rect.top().max(cy).min(field_rect.bottom());
+            let p = ui.painter().with_clip_rect(clip);
+            let title = collection_title_layout(&p, &title_text, inner_w, text_s, title_rows);
+            let body = collection_editor_measured_body(body_card, vs, bp.library_search_open,
+                (40.0 * vs).max(title.size().y + 12.0 * vs), feedback_h);
+            let field_rect = body.field;
+            if let Some(cy) = body.title_y {
+                p.galley(pos2(left_in, cy), title, SpPalette::HIGH_EMPHASIS);
             }
             let visible_field = field_rect.is_finite() && field_rect.is_positive() && clip.contains_rect(field_rect);
             if bp.library_search_open {
                 bp.osk.field_rect = visible_field.then_some(field_rect);
             }
-            let hit = (!bp.library_search_open && visible_field
-                && field_rect.height() >= super::paint::MIN_HIT_TARGET_PX
-                && field_rect.width() >= super::paint::MIN_HIT_TARGET_PX)
+            let hit = (!bp.library_search_open && collection_editor_field_hit(clip, field_rect))
                 .then(|| bp.focus.item(ui, item(1, 0), field_rect, clip, super::focus::Place::Page));
             let field_focused = hit.as_ref().is_some_and(|h| h.focused);
             if field_focused { bp.focus.hide_ring(); }
             let white_field = bp.library_search_open || field_focused;
-            let (inner_field, text_size) = collection_editor_field_ink(field_rect, vs);
+            let (inner_field, text_size) = collection_editor_field_ink(field_rect, text_s);
             if visible_field {
                 let field_painter = ui.painter().with_clip_rect(clip.intersect(field_rect));
                 zoo::paint_zoo_text_input(&field_painter, field_rect, "", "", white_field, vs);
@@ -2156,13 +2323,13 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 let canceled;
                 let mut rule_action = None;
                 if let Mode::Rules(key) = mode {
-                    if feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by {
+                    if feedback_h > 0.0 && field_rect.bottom() + feedback_h <= by {
                         let status = if let Some(e) = rule_status { e.to_owned() }
                             else if let Some((count, added, removed)) = rule_preview { format!("{}: {count} (+{added} / −{removed})", t!("Games")) }
                             else { t!("Filter rule: {rule}", rule = t!("Search")).to_owned() };
                         let p = ui.painter().with_clip_rect(clip);
                         super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
-                            Align2::LEFT_CENTER, &status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                            Align2::LEFT_CENTER, &status, ui::widgets::font(14.0 * text_s), SpPalette::FIELD_LABEL, field_rect.width());
                     }
                     canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip,
                         Some(icons::X), t!("Cancel"), zoo::ZooButtonState::Idle, false, active, vs).activated
@@ -2181,10 +2348,10 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                         rule_action = Some(key);
                     }
                 } else if let Mode::Rename(key) = mode {
-                    if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + 20.0 * vs <= by) {
+                    if let Some(status) = rename_feedback.filter(|_| feedback_h > 0.0 && field_rect.bottom() + feedback_h <= by) {
                         let p = ui.painter().with_clip_rect(clip);
                         super::paint::line(&p, pos2(field_rect.left(), field_rect.bottom() + 12.0 * vs),
-                            Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * vs), SpPalette::FIELD_LABEL, field_rect.width());
+                            Align2::LEFT_CENTER, status, ui::widgets::font(14.0 * text_s), SpPalette::FIELD_LABEL, field_rect.width());
                     }
                     let exit_label = bp.local_groups.rename_exit_label();
                     canceled = (zoo::zoo_focus_button(ui, &mut bp.focus, item(8, key), cancel_r, clip, Some(icons::X), exit_label, zoo::ZooButtonState::Idle, false, active, vs).activated
@@ -6858,6 +7025,78 @@ mod tests {
         textures.finish(&mut out);
         assert!(!focus.take_press(), "a blocked edge may not survive the draw");
         result.expect("synthetic modal frame")
+    }
+
+    #[test]
+    fn w53_collections_d01_modals_text_scale_scroll_and_editor_hit() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        super::super::paint::set_reduced_motion_ctx(&ctx, true);
+        let mut t = 1.0;
+        for name in ["很长的本地动态合集名称".repeat(5), "Lokale dynamische Sammlungen ".repeat(5)] {
+            for pct in [100_u8, 125, 150] {
+                let text_s = f32::from(pct) / 100.0;
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(304.0, 164.0));
+                let card = view.shrink(4.0);
+                let mut focus = super::super::focus::Focus::default();
+                let mut scroll = super::super::focus::Scroller::default();
+                let id = Id::new(("measured-collection-field", pct, &name));
+                let mut painted = None;
+                for (press, stick) in [(false, 0.0), (false, 0.0), (true, 0.0), (false, 160.0)] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(t),
+                        focused: true, ..Default::default() }, |ui| {
+                        ui.set_clip_rect(view);
+                        focus.current = Some(id);
+                        focus.begin(ui, None, press);
+                        let (shown, _, entrance) = zoo::paint_d01_entrance_gated(
+                            ui, view, card, 1.0, true, id, true, 1.0);
+                        let (left, width) = collection_modal_inner(shown, 1.0);
+                        let glyphs = collection_title_layout(ui.painter(), &name, width, text_s, if pct == 100 { 1 } else { 2 });
+                        let edit = collection_editor_measured_body(shown, 1.0, false,
+                            40.0_f32.max(glyphs.size().y + 12.0), 31.0);
+                        let clip = shown.intersect(view);
+                        let field_visible = collection_editor_field_hit(clip, edit.field);
+                        let tap = if field_visible {
+                            focus.item(ui, id, edit.field, clip, super::super::focus::Place::Page).activated
+                        } else { false };
+                        if let Some(y) = edit.title_y {
+                            ui.painter().with_clip_rect(clip).galley(pos2(left, y), glyphs, SpPalette::HIGH_EMPHASIS);
+                        }
+                        zoo::paint_zoo_text_input(&ui.painter().with_clip_rect(clip), edit.field, "", "", true, 1.0);
+                        let labels = ["Aus Sammlung entfernen", "Lokal · Dynamische Sammlungen",
+                            "Lokale Sammlung umbenennen", "Lokale Sammlung löschen", "取消"];
+                        let (w, _, heights, wrap) = collection_menu_metrics(ui.painter(), view, &name, labels, 1.0, pct);
+                        let list = Rect::from_min_size(pos2(shown.left(), shown.top()), vec2(w, shown.height() - 42.0));
+                        let rows = collection_option_rows(list, 2.0, heights);
+                        let (offset, reading) = collection_scroll_body(&mut scroll, ui, &mut focus, list,
+                            rows.height, stick, true, text_s, rows.height.to_bits().into());
+                        let p = ui.painter().with_clip_rect(list);
+                        for (r, label) in rows.rows.into_iter().zip(labels) {
+                            collection_menu_label(&p, r.translate(vec2(0.0, -offset)), label, false, true, false, 1.0, text_s, wrap);
+                        }
+                        let actions = collection_modal_actions(shown, 1.0, 24.0);
+                        let notice = collection_notice_body(shown, actions, clip, 1.0, 24.0);
+                        let mut notice_scroll = super::super::focus::Scroller::default();
+                        paint_collection_notice(ui, &mut focus, &mut notice_scroll, notice,
+                            &name, "Nur die Sammlung löschen? Die Spiele bleiben erhalten.", 1.0, text_s, pct, 0.0, false);
+                        painted = Some((field_visible, tap && entrance.confirmation_allowed(), edit, rows,
+                            list, offset, reading, notice, actions));
+                    });
+                    textures.finish(&mut out);
+                    let (visible, activated, edit, rows, list, offset, reading, notice, actions) =
+                        painted.take().expect("the real card recorded its geometry");
+                    assert!(visible && edit.field.height() >= super::super::paint::MIN_HIT_TARGET_PX);
+                    assert!(edit.actions.expect("buttons fit beside the pinned field").iter()
+                        .all(|r| !r.intersect(edit.field).is_positive()));
+                    assert!(rows.rows.iter().all(|r| r.height() >= super::super::paint::MIN_HIT_TARGET_PX));
+                    assert!(notice.is_positive() && actions.iter().all(|r| !r.intersect(notice).is_positive()));
+                    assert!(rows.height > list.height());
+                    if press { assert!(activated, "fresh focused activation must reach the field at {pct}%"); }
+                    if stick > 0.0 { assert!(reading && offset > 0.0, "short menu must scroll without shrinking rows"); }
+                    t += 0.6;
+                }
+            }
+        }
     }
 
     #[test]
