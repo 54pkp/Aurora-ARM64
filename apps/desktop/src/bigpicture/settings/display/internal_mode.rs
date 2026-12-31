@@ -1228,7 +1228,7 @@ mod tests {
         r.preview_frame = Some(10);
         r.decision = Some(true);
         let original_scope = r.scope;
-        let mut texture_atlas = std::collections::HashMap::<egui::TextureId, egui::ColorImage>::new();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut pass1_renewed = false;
 
         // Paint three actual native value cards with the same context while
@@ -1255,28 +1255,11 @@ mod tests {
                 steam_skin_settings::paint_settings_value_row(ui.painter(), card, label,
                     (!note.is_empty()).then_some(note.as_str()), value, i == 0);
             });
-            for (id, updates) in std::mem::take(&mut out.textures_delta.set) {
-                for update in updates {
-                    let egui::ImageData::Color(image) = update.image;
-                    if let Some([x, y]) = update.pos {
-                        let stored = texture_atlas.get_mut(&id).expect("partial font atlas, no base");
-                        let [w, h] = image.size;
-                        assert!(x + w <= stored.size[0] && y + h <= stored.size[1]);
-                        for row in 0..h {
-                            let dst = (y + row) * stored.size[0] + x;
-                            stored.pixels[dst..dst+w].copy_from_slice(&image.pixels[row*w..(row+1)*w]);
-                        }
-                    } else {
-                        texture_atlas.insert(id, (*image).clone());
-                    }
-                }
-            }
-            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
-            assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
-                if !m.indices.is_empty() && texture_atlas.contains_key(&m.texture_id))));
-            for id in std::mem::take(&mut out.textures_delta.free) {
-                texture_atlas.remove(&id);
-            }
+            textures.with_frame(&mut out, |frame, output| {
+                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                assert!(meshes.iter().any(|p| matches!(&p.primitive, egui::epaint::Primitive::Mesh(m)
+                    if !m.indices.is_empty() && frame.image(m.texture_id).is_some())));
+            });
         }
         assert!(pass1_renewed);
         assert_eq!(ctx.cumulative_frame_nr(), 3);
