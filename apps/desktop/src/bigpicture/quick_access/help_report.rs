@@ -958,15 +958,27 @@ use crate::test_textures::FrameTextures;
         }
 
         fn spell_ceshi(h: &mut W52ReportLanguage, flow: &mut Flow, start: f64) {
-            // The production Zh-CN grid shares these QWERTY letter positions.
-            for (index, (row, column)) in [(3usize, 2usize), (1, 2), (2, 1), (2, 5), (1, 7)]
+            let draft = flow.draft().to_owned();
+            // Globe retires the old layout's focus map. A neutral frame paints
+            // the new map, and unpressed frames separate the real A taps.
+            // Letter rows reserve column zero for Tab, Caps, and Shift.
+            for (index, (row, column)) in [(3usize, 3usize), (1, 3), (2, 2), (2, 6), (1, 8)]
                 .into_iter().enumerate()
             {
+                let tap = start + index as f64 * 0.1;
+                h.frame(flow, tap, vec![], false, &[]);
                 let cap = egui::Id::unique(("bp-osk-k", row, column));
                 let editor = flow.editor.as_mut().unwrap();
+                assert_eq!(editor.keyboard.qa_preedit_len(), index, "a neutral frame never inserts or repeats");
+                assert_eq!(editor.text, draft, "preedit stays out of the report text");
                 assert!(editor.keyboard.focus.exists(cap), "painted spelling key is owned");
                 editor.keyboard.focus.current = Some(cap);
-                h.frame(flow, start + index as f64 * 0.1, vec![], false, &[Press::A]);
+                h.frame(flow, tap + 0.02, vec![], false, &[Press::A]);
+                let editor = flow.editor.as_ref().unwrap();
+                assert_eq!(editor.keyboard.qa_preedit_len(), index + 1, "one A tap inserts one letter");
+                assert_eq!(editor.text, draft, "a letter tap does not commit the preedit");
+                assert_eq!(flow.draft(), draft);
+                assert!(!flow.copy_requested());
             }
             assert_eq!(flow.editor.as_ref().unwrap().keyboard.qa_preedit_len(), 5);
         }
