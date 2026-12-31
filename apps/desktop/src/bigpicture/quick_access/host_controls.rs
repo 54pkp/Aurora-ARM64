@@ -2117,9 +2117,12 @@ impl Panel {
             }
         }
         // Inline hci*-only Bluetooth Quick Connect when Bluetooth is active.
-        if sys.bluetooth_active() && !f.app.demo && !controls.unavailable {
+        // Losing a pre-command device sample does not remove the focused row while its worker is live.
+        if (sys.bluetooth_active() || controls.quick_connect_pending()) && !f.app.demo && !controls.unavailable {
             let connected = sys.health.bluetooth.connected_devices.len();
-            let quick_value = if connected > 0 {
+            let quick_value = if controls.pending_radio {
+                t!("Checking changes…").to_owned()
+            } else if connected > 0 {
                 format!("hci0 · {connected}")
             } else {
                 "hci0".to_owned()
@@ -2133,9 +2136,14 @@ impl Panel {
                 false,
             ) && rows.active
                 && !controls.pending_radio
+                && same_bluetooth
+                && Self::directed_at(rows, step, "system-bt-quick-connect")
             {
-                play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
-                let _ = bp.system.quick_connect_bluetooth("hci0", None, &ctx);
+                if bp.system.quick_connect_bluetooth("hci0", None, &ctx) {
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Confirm);
+                } else {
+                    play_sound(rows.ui.ctx(), bp, f, Cue::Back);
+                }
                 ctx.request_repaint();
             }
         }
@@ -2171,7 +2179,11 @@ impl Panel {
         if controls.radios.ssh_active || self.airplane_ssh_blocked {
             rows.note(t!("Airplane mode blocked while SSH is active."));
         }
+        if let Some(note) = controls.quick_connect_note() {
+            rows.note(note);
+        }
         if let Some(note) = radio_error_note(controls.radio_error)
+            && controls.quick_connect_error() != Some(controls.radio_error)
             && !(controls.radio_error == RadioError::SshSessionActive
                 && (controls.radios.ssh_active || self.airplane_ssh_blocked))
         {

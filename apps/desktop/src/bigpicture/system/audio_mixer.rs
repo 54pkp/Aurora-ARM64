@@ -2511,6 +2511,7 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
     use std::collections::BTreeSet;
     let (mut seen_indices, mut seen_serials) = (BTreeSet::new(), BTreeSet::new());
     let (mut ambiguous_indices, mut ambiguous_serials) = (BTreeSet::new(), BTreeSet::new());
+    let (mut internal_indices, mut internal_serials) = (BTreeSet::new(), BTreeSet::new());
     for row in values {
         let props = row.get("properties").unwrap_or(&serde_json::Value::Null);
         let name = row["name"].as_str().unwrap_or("");
@@ -2525,6 +2526,13 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
         // Retain unknown rows for presentation. Serial zero will never authorize
         // a write, including when the server exposes an app's name but no volume.
         let serial = props.get("object.serial").and_then(settings_audio_serial).unwrap_or(0);
+        if kind == SettingsAudioKind::Output && mono::auxiliary_inlet(Some(name)) {
+            internal_indices.insert(index);
+            if serial != 0 { internal_serials.insert(serial); }
+            // Do not expose the virtual row's fictitious current volume/mute.
+            // Physical rows remain available, but none inherits its default.
+            continue;
+        }
         let target_name = if kind == SettingsAudioKind::Stream {
             // Count even omitted or incomplete rows before admitting any
             // readback. A loopback or restarted app can claim the same ID.
@@ -2583,6 +2591,18 @@ pub(in crate::bigpicture) fn settings_audio_nodes(
                 target.name.clear();
                 node.volume = None;
                 node.mute = None;
+            }
+        }
+    }
+    if kind == SettingsAudioKind::Output {
+        // Excluding an internal node must not make a reused/ambiguous identity
+        // look like a positively confirmed physical output.
+        for node in &mut result {
+            if internal_indices.contains(&node.target.index) || internal_serials.contains(&node.target.serial) {
+                node.target.serial = 0;
+                node.volume = None;
+                node.mute = None;
+                node.is_default = false;
             }
         }
     }
@@ -2986,6 +3006,31 @@ mod w13_settings_audio_receipts {
 
     fn server(cookie: u32) -> SettingsAudioServer {
         SettingsAudioServer { cookie, socket_device: 1, socket_inode: 34 }
+    }
+
+    #[test]
+    fn w53_m33f_settings_output_filters_mono_inlet_without_inventing_default() {
+        const IN: &str = "aurora.accessibility.mono.19-4.in";
+        let row = |index, serial, name, description, volume, mute| serde_json::json!({
+            "index": index, "name":name, "description":description, "mute":mute,
+            "volume":{"mono":{"value_percent":volume}}, "properties":{"object.serial":serial}
+        });
+        let physical = row(1, 11, "alsa_output.usb.synthetic", "Aurora Mono Audio", "44%", true);
+        let inlet = row(2, 12, IN, "Aurora Mono Audio", "100%", false);
+        let raw = serde_json::json!([physical.clone(), inlet.clone()]).to_string();
+        let nodes = settings_audio_nodes(&raw, SettingsAudioKind::Output, server(5), Some(IN)).unwrap();
+        assert_eq!(nodes.len(),1);
+        assert!(!nodes[0].is_default && nodes[0].volume==Some(44) && nodes[0].mute==Some(true));
+        let physical_default=settings_audio_nodes(&raw,SettingsAudioKind::Output,server(5),
+            Some("alsa_output.usb.synthetic")).unwrap();
+        assert!(physical_default[0].is_default);
+        let mut colliding=inlet;
+        colliding["index"]=serde_json::json!(1);
+        let raw=serde_json::json!([physical,colliding]).to_string();
+        let nodes=settings_audio_nodes(&raw,SettingsAudioKind::Output,server(5),
+            Some("alsa_output.usb.synthetic")).unwrap();
+        assert_eq!(nodes[0].target.serial,0);
+        assert!(nodes[0].volume.is_none() && nodes[0].mute.is_none() && !nodes[0].is_default);
     }
 
     fn capture(cookie: u32, serial: u64, volume: &str) -> SettingsAudioSnapshot {
