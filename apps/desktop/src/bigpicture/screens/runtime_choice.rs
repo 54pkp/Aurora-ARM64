@@ -4,7 +4,10 @@ use super::{AppId, BigPicture, Frame, Id, Rect, Ui, compact_row, compatibility_c
 use crate::bigpicture::focus::Place;
 use crate::bigpicture::steam_skin::SpPalette;
 use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset, DevicePreferenceChange};
-use client::runtime_config::{CompatToolEligibilityError, DiscoveredTool, named_compat_tool_eligibility};
+use client::runtime_config::{
+    AutomaticCompatTool, CompatToolEligibilityError, DiscoveredTool, named_compat_tool_eligibility,
+    resolve_automatic_compat_tool,
+};
 use egui::{Align2, Color32, Stroke, StrokeKind};
 use i18n::t;
 use local::compat::{self, CompatTool};
@@ -605,7 +608,6 @@ struct ObservedEntry {
     runtime: Option<PathBuf>,
     witness: ToolWitness,
     tool_issue: Option<Issue>,
-    raw_arm64: bool,
     auto_proton_candidate: bool,
     seal: EntrySeal,
 }
@@ -623,7 +625,6 @@ impl ObservedEntry {
             Some((path, _)) => std::fs::canonicalize(path).map_err(root_io_issue)?,
             None => PathBuf::new(),
         };
-        let raw_arm64 = witness.arm64;
         let auto_proton_candidate = is_auto_proton_candidate(&tool, &canon_dir);
         let seal = EntrySeal::capture(root, &tool);
         Ok(Self {
@@ -633,7 +634,6 @@ impl ObservedEntry {
             runtime,
             witness,
             tool_issue,
-            raw_arm64,
             auto_proton_candidate,
             seal,
         })
@@ -789,22 +789,31 @@ impl CatalogObservation {
     }
 
     fn default_entry(&self) -> Option<&ObservedEntry> {
-        if let Some(mapped) = self.mapped.as_deref()
-            && let Some(entry) = self.find_entry(mapped)
-        {
-            return Some(entry);
-        }
-        self.inventory_entries()
-            .filter(|entry| entry.auto_proton_candidate)
-            .max_by_key(|entry| {
-                let native = entry.raw_arm64 == cfg!(target_arch = "aarch64");
-                if matches!(entry.tool.name.as_str(), "proton_experimental" | "proton-experimental-arm64") {
-                    return (native, 2u8, 0u32);
-                }
-                let name = entry.tool.name.strip_suffix("-arm64").unwrap_or(&entry.tool.name);
-                let n: u32 = name.strip_prefix("proton_").and_then(|v| v.parse().ok()).unwrap_or(0);
-                (native, u8::from(n > 0), n)
-            })
+        // Mirror the launcher's legacy numeric lookup with this visit's frozen
+        // inventory. Only a missing numeric registration may use this alias;
+        // a direct or ambiguous registration is left for the shared resolver.
+        let mapped = self.mapped.as_deref().map(|mapped| {
+            if !mapped.is_empty() && mapped.bytes().all(|byte| byte.is_ascii_digit())
+                && named_compat_tool_eligibility(&self.registry, mapped, false)
+                    == Err(CompatToolEligibilityError::NotInstalled)
+            {
+                self.find_entry(mapped).map_or(mapped, |entry| entry.tool.name.as_str())
+            } else {
+                mapped
+            }
+        });
+        let (selected, fallback) = match resolve_automatic_compat_tool(&self.registry, mapped, true)? {
+            AutomaticCompatTool::SteamMapping(tool) => (tool, false),
+            AutomaticCompatTool::RankedFallback(tool) => (tool, true),
+        };
+        // Resolve the chosen identity, not a display label or the next row.
+        // Keep the existing local Proton witness for ranked defaults; if the
+        // launch choice has no witnessed row, report unavailable, not a
+        // different tool. ObservedEntry::project still checks files and access.
+        self.inventory_entries().find(|entry| {
+            entry.tool.name.eq_ignore_ascii_case(&selected.name)
+                && (!fallback || entry.auto_proton_candidate)
+        })
     }
 
     fn check(&self, source: Source, choice: Option<String>, global: Option<&str>) -> Check {
@@ -2571,6 +2580,126 @@ mod tests {
         let label=catalog_label(&tool,arm64);
         CatalogChoice{check:Check{choice:Some(key.into()),tool:Some(tool),runtime:None,witness:Some(witness),
             linux:false,issue,source:None},label}
+    }
+
+
+    fn auto_resolver_fixture(
+        mapped: Option<&str>, rows: &[(&str, AppId, bool)],
+    ) -> (CatalogObservation, Source) {
+        use client::runtime_config::CompatToolOrigin::ValveProton;
+
+        let stamp = FileStamp {
+            device: 1, inode: 1, mode: 0o755, len: 120, modified: (17, 0), changed: (17, 0),
+        };
+        let entries: Vec<_> = rows.iter().enumerate().map(|(idx, &(key, app, arm64))| {
+            let check = synthetic_registration(key, app, arm64, idx as u64 + 2, None).check;
+            let mut tool = check.tool.unwrap();
+            tool.dir = PathBuf::from(format!("/synthetic/tool-{idx}"));
+            let mut witness = check.witness.unwrap();
+            witness.directory = tool.dir.clone();
+            let canon_script = tool.dir.join("proton");
+            witness.script = Some((canon_script.clone(), stamp.clone()));
+            let seal = EntrySeal {
+                dir: tool.dir.clone(), directory_stamp: Some(stamp.clone()), script: None,
+                command_args: vec![], version_seal: None, manifest_seal: None, vdf_seals: vec![],
+                appmanifest_seal: None, payload_seals: [None, None, None, None, None],
+                runtime_app: None, runtime_entry: None,
+            };
+            ObservedEntry {
+                canon_dir: tool.dir.clone(), tool, canon_script, runtime: None, witness,
+                tool_issue: None, auto_proton_candidate: true, seal,
+            }
+        }).collect();
+        let registry = rows.iter().map(|&(name, _, arm64)| DiscoveredTool {
+            name: name.into(), display: "Same runtime label".into(), origin: ValveProton, arm64,
+        }).collect();
+        let inventory_indices = build_inventory_indices(&entries);
+        let revision = CatalogRevision {
+            root: ObservedRoot {
+                canonical: "/synthetic".into(), root_stamp: stamp.clone(), steamapps_stamp: stamp,
+            },
+            library_folders_seal: None, config_vdf_seal: None, watched_dirs: vec![], entries: vec![],
+        };
+        let volume: LibraryId = serde_json::from_value(serde_json::json!({
+            "root":"/synthetic", "canonical":"/synthetic", "boot":"fixture", "mount":1,
+            "unique_mount":1, "mount_point":"/synthetic", "device":1, "root_inode":2,
+            "apps_inode":3, "apps_device":1
+        })).unwrap();
+        (CatalogObservation { mapped: mapped.map(str::to_owned), registry, entries, inventory_indices, revision },
+            Source { volume, native: Some((false, true)) })
+    }
+
+    #[test]
+    fn w53_installed_automatic_runtime_uses_launch_mapping_and_stable_fallback() {
+        use client::runtime_config::{AppRuntimeConfig, BinaryKind, EffectiveRuntime, ResolveInput, resolve_runtime};
+        let x86 = ("proton_11", 4_628_710, false);
+        let arm = ("proton_11-arm64", 4_628_740, true);
+        let faster = ("proton-experimental-arm64", 4_427_310, true);
+        let a = ("fixture-arm-alpha", 101, true);
+        let z = ("fixture-arm-zeta", 102, true);
+        let duplicate = ("proton11_arm64", 103, true);
+        for (rows, mapped, expected) in [
+            (vec![x86, arm], Some("4628710"), Some(arm.0)),
+            (vec![faster, arm], Some("4628740"), Some(arm.0)),
+            (vec![x86], Some("proton_11"), None),
+            (vec![z, x86, a], Some("missing"), Some(a.0)),
+            (vec![a, x86, z], None, Some(a.0)),
+            (vec![arm, duplicate, z], Some("4628740"), Some(z.0)),
+        ] {
+            let (obs, source) = auto_resolver_fixture(mapped, &rows);
+            for choice in [None, Some(client::DEFAULT_PROTON)] {
+                let ui = obs.check(source.clone(), choice.map(str::to_owned), None);
+                assert_eq!(ui.tool.as_ref().map(|tool| tool.name.as_str()), expected);
+                assert_eq!(ui.issue, if expected.is_none() { Some(Issue::Empty) } else { None });
+                assert_eq!(ui.choice.as_deref(), choice);
+                let config = AppRuntimeConfig { compat_tool: choice.map(str::to_owned), ..Default::default() };
+                let resolution = resolve_runtime(&ResolveInput {
+                    binary: BinaryKind::WindowsX64ViaProtonFex, has_native_build: false,
+                    has_windows_build: true, config: &config, global_proton: None,
+                    discovered_tools: &obs.registry, steam_default_tool: mapped,
+                    steam_forced_tool: false, has_steam_drm: false, anti_cheat: None,
+                    verified_guest_pair_present: false,
+                }, true);
+                let launch = match &resolution.effective {
+                    EffectiveRuntime::WindowsViaProton { tool_name, .. } => Some(tool_name.as_str()),
+                    EffectiveRuntime::Unavailable { .. } => None,
+                    other => panic!("unexpected runtime for Windows-only fixture: {other:?}"),
+                };
+                assert_eq!(launch, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_installed_automatic_runtime_keeps_explicit_and_local_witnesses_fail_closed() {
+        let x86 = ("proton_11", 4_628_710, false);
+        let arm = ("proton_11-arm64", 4_628_740, true);
+        let (mut obs, mut source) = auto_resolver_fixture(Some("4628710"), &[x86, arm]);
+        let pinned = obs.check(source.clone(), Some(x86.0.into()), None);
+        assert_eq!(pinned.issue, Some(Issue::Architecture));
+        assert!(!pinned.can_apply());
+        let global_x86 = obs.check(source.clone(), Some(client::DEFAULT_PROTON.into()), Some(x86.0));
+        assert_eq!(global_x86.issue, Some(Issue::Architecture));
+        assert!(!global_x86.can_apply());
+        let removed_global = obs.check(source.clone(), Some(client::DEFAULT_PROTON.into()), Some("removed"));
+        assert_eq!(removed_global.issue, Some(Issue::Global));
+        assert!(removed_global.tool.is_none());
+        assert!(!removed_global.can_apply());
+
+        obs.entries[1].tool_issue = Some(Issue::Access);
+        let no_access = obs.check(source.clone(), Some(client::DEFAULT_PROTON.into()), None);
+        assert_eq!(no_access.tool.as_ref().map(|tool| tool.name.as_str()), Some(arm.0));
+        assert_eq!(no_access.issue, Some(Issue::Access));
+        assert!(!no_access.can_apply());
+        obs.entries[1].auto_proton_candidate = false;
+        let not_proton = obs.check(source.clone(), Some(client::DEFAULT_PROTON.into()), None);
+        assert_eq!(not_proton.issue, Some(Issue::Empty));
+        assert!(not_proton.tool.is_none());
+
+        source.native = Some((true, false));
+        let native = obs.check(source, None, Some("removed"));
+        assert!(native.linux);
+        assert!(native.tool.is_none() && native.issue.is_none());
     }
 
     #[test]
