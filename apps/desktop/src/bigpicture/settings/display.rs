@@ -8362,6 +8362,50 @@ mod w52_filter_output_feedback_tests {
 }
 
 #[cfg(test)]
+pub(super) fn appearance_ink_rows_fixture(
+    bp: &mut BigPicture, supplied: accessibility::AccessibilityConfig,
+    after_save: bool, restored: bool,
+) -> Vec<Row> {
+    use std::io::ErrorKind;
+    let visit = AppearanceVisit { viewport: egui::ViewportId::ROOT, epoch: 5, since: 9,
+        in_game: false, wake: 4 };
+    // Exercise the real sampling entry in both missing-value cases. No
+    // preference file, system provider or write callback is contacted.
+    let failed = if after_save {
+        let (good, config) = sample_accessibility_appearance(None, visit, 10,
+            AppearanceRead::Paint, || Ok(supplied.clone())).unwrap();
+        assert_eq!(config, Some(supplied.clone()));
+        let (failed, config) = sample_accessibility_appearance(Some(good), visit, 10,
+            AppearanceRead::Recheck(good.ticket), || Err(ErrorKind::InvalidData.into())).unwrap();
+        assert!(config.is_none());
+        failed
+    } else {
+        let (failed, config) = sample_accessibility_appearance(None, visit, 10,
+            AppearanceRead::Paint, || Err(ErrorKind::PermissionDenied.into())).unwrap();
+        assert!(config.is_none());
+        failed
+    };
+    assert_eq!(failed.phase, AppearancePhase::Unavailable);
+    assert!(!failed.can_edit(10));
+    let (settled, data) = if restored {
+        sample_accessibility_appearance(Some(failed), visit, 11, AppearanceRead::Retry(failed.ticket),
+            || Ok(supplied.clone())).unwrap()
+    } else {
+        sample_accessibility_appearance(Some(failed), visit, 11, AppearanceRead::Paint,
+            || panic!("contiguous unavailable paint must not retry")).unwrap()
+    };
+    assert_eq!(settled.phase, if restored { AppearancePhase::Restored } else { AppearancePhase::Unavailable });
+    assert_eq!(data, restored.then(|| supplied.clone()));
+    bp.settings.set_accessibility_for_test(supplied);
+    let mut rows = accessibility_rows(bp, false, true, None);
+    if !restored { unavailable_appearance_rows(&mut rows); }
+    rows.retain(|row| matches!(row, Row::Toggle{key,..}
+        if matches!(key.as_str(), "disp-acc-high-contrast" | "disp-acc-reduced-motion")));
+    assert_eq!(rows.len(), 2);
+    rows
+}
+
+#[cfg(test)]
 mod w52_accessibility_appearance_readback_tests {
     use super::*;
     use std::io::ErrorKind;

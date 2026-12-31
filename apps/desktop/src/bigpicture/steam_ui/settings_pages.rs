@@ -3688,6 +3688,13 @@ mod row_renderer {
         native && section == DISPLAY && key == "disp-internal-auto-resolution" && !enabled
     }
 
+    // The native appearance readback projects only these two unavailable
+    // switches as disabled. Emphasize the reason, never the title or thumb.
+    fn unavailable_appearance_reason(native: bool, section: usize, key: &str, enabled: bool) -> bool {
+        native && section == ACCESSIBILITY && !enabled
+            && matches!(key, "disp-acc-high-contrast" | "disp-acc-reduced-motion")
+    }
+
     fn ordinary_toggle_ink(enabled: bool, focused: bool, high_contrast: bool,
         readable_locked_reason: bool) -> (Color32, Color32) {
         if !enabled {
@@ -7356,6 +7363,7 @@ mod row_renderer {
                         let high_contrast = body_high_contrast && !account_fallback;
                         let readable_locked_reason = locked_auto_resolution_reason(
                             steam_skin && steam_launcher, section, &key, enabled)
+                            || unavailable_appearance_reason(steam_skin && steam_launcher, section, &key, enabled)
                             || (steam_skin && steam_launcher && section == APPEARANCE && !enabled
                                 && super::startup_movie_cards::fixed_toggle_key(&key));
                         let toggle_label_col = |focused: bool| {
@@ -10168,6 +10176,134 @@ mod columns {
         for section in [REMOTE_READOUT, VOICE_READOUT, usize::MAX] {
             assert!(!settings_uses_view_layout(section, Some(View::Manual(1.5)), Some(2.07)));
         }
+    }
+
+    #[test]
+    fn w53_m34u_unavailable_appearance_reason_ink_in_real_renderer() {
+        use crate::bigpicture::steam_skin::{SpPalette, wcag_contrast_ratio};
+        use crate::bigpicture::system::accessibility::AccessibilityConfig;
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        m29zi_isolated_settings_fixture("m34u-appearance-ink", || {
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                i18n::set_language(lang);
+                for mode in [View::Auto { restore: 1.25 }, View::Manual(1.25)] {
+                    for pct in [100, 150] {
+                        for long in [false, true] {
+                            let ctx = egui::Context::default();
+                            ui::install_fonts(&ctx);
+                            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                            let mut app = crate::app::SteamApp::new(&cc, None);
+                            assert!(app.demo);
+                            let mut bp = BigPicture::default();
+                            bp.open_settings_at(ACCESSIBILITY, 1.0);
+                            apply_live_skin_with_path(&ctx,&mut bp.settings,ActiveSkin::SteamGameMode,None);
+                            bp.sync_skin_with_ctx(&ctx);
+                            let keys = ["disp-acc-high-contrast", "disp-acc-reduced-motion", "fixture-other-disabled"];
+                            let ids = keys.map(|key| Id::unique(("bp-set-row", ACCESSIBILITY, key)));
+
+                            let reason = if long { format!("{}  {}", t!("Unavailable"), "Readback not available. ".repeat(5)) }
+                                else { t!("Unavailable").to_owned() };
+                            let other = "Unrelated disabled reason";
+                            let screen = Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+                            let area = Rect::from_min_size(pos2(260.0,30.0),vec2(720.0,1000.0));
+                            let mut textures = crate::test_textures::FrameTextures::default();
+                            let mut baseline = None;
+                            bp.focus.current = Some(ids[0]);
+                            // Real same-frame directional focus movement, disabled A, high contrast
+                            // switch and readback recovery, without invoking any settings action.
+                            for (step, dir, high, recovered, confirm, covered, expected) in [
+                                (0,None,false,false,false,false,0),
+                                (1,Some(Dir::Down),false,false,false,false,1),
+                                (2,None,false,false,true,false,1),
+                                (3,None,true,false,false,false,1),
+                                (4,Some(Dir::Up),true,false,false,false,0),
+                                (5,None,true,false,true,true,0),
+                                (6,None,true,false,false,false,0),
+                                (7,None,true,true,false,false,0),
+                                (8,None,false,false,false,false,0),
+                            ] {
+                                let cfg = AccessibilityConfig { high_contrast:high,
+                                    ui_text_scale_pct:pct, ui_view_scale:Some(mode), ..Default::default() };
+                                let mut rows = display::appearance_ink_rows_fixture(&mut bp,cfg, long, recovered);
+                                for (i,row) in rows.iter_mut().enumerate() {
+                                    let Row::Toggle { key,note,on,enabled,.. } = row else { panic!("real appearance row") };
+                                    assert_eq!(key.as_str(),keys[i]);
+                                    assert_eq!(*enabled,recovered);
+                                    if recovered { assert_eq!(*on,i==0 && high); }
+                                    else {
+                                        assert_eq!(note.as_str(),t!("Unavailable"));
+                                        if long { *note=reason.clone(); }
+                                    }
+                                }
+                                let mut ordinary=toggle(keys[2],"Other disabled",other,false,
+                                    act(|_,_,_| panic!("test must not execute a write")));
+                                if let Row::Toggle { enabled,.. }=&mut ordinary { *enabled=false; }
+                                rows.push(ordinary);
+                                let notes=rows.iter().map(|row| match row {
+                                    Row::Toggle {note,..}=>note.clone(), _=>panic!("real fixture"),
+                                }).collect::<Vec<_>>();
+                                let now=1.0+f64::from(step)/30.0;
+                                let mut reported = Vec::new();
+                                let mut rows=Some(rows);
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),focused:true,
+                                    time:Some(now), ..Default::default() }, |ui| {
+                                    let scale = bp.compute_scale(ui.ctx(),screen,mode.effective_multiplier());
+                                    super::settings_paint::publish_native_text_scale(ui.ctx(),pct);
+                                    let mut actions = Vec::new();
+                                    let mut f = Frame { app:&mut app,actions:&mut actions,t:ui::Theme::default(),s:scale,
+                                        view:screen,pad:24.0,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,
+                                        start:false,stick_scroll:0.0 };
+                                    bp.focus.begin(ui,dir,confirm);
+                                    let pass = SettingsRowPass { area,rows_top:area.top(),x:area.left(),width:area.width(),
+                                        header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                                        launcher_page_scale:Some(scale),reference:None,gap_style:None,gap_group:None,gap2:false,
+                                        gap2_system:false,gap7_screen:false,gap8_downloads:false,gap1b_cards:false,gap19_security:false,
+                                        download_unit:None,controller_inventory:false,visible_controller_cards:0,gap18_inventory:false,
+                                        gap18_advanced:false,security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                                        skin_overlay:covered,dir };
+                                    let clip=if covered { Rect::NOTHING } else { area.intersect(ui.clip_rect()) };
+                                    let body=dropdowns::W21BodyInput {native:true,active:!covered,scrolling:false,direction:dir,
+                                        clip,reveal:std::cell::Cell::new(None)};
+                                    let painted=pass.render(&mut bp,ui,&mut f,rows.take().expect("single frame"),&body);
+                                    reported=painted.rendered_rows;
+                                    assert!(painted.picked.is_none() && painted.picked_step.is_none());
+                                    if covered { assert!(actions.is_empty(),"covered confirm cannot activate"); }
+                                    if !covered { assert_eq!(bp.focus.current,Some(ids[expected])); }
+                                    bp.focus.end(&[],nav_id(ACCESSIBILITY));
+                                });
+                                textures.finish(&mut out);
+                                if covered { continue; }
+                                assert_eq!(reported.iter().map(|r|r.0).collect::<Vec<_>>(),ids);
+                                if !recovered {
+                                    if let Some(before)=&baseline { assert_eq!(&reported,before,"ink must not move or reorder any row"); }
+                                    else { baseline=Some(reported.clone()); }
+                                }
+                                for (i,(_,top,bottom)) in reported.iter().copied().enumerate() {
+                                    let r=Rect::from_min_max(pos2(area.left(),area.top()+top),pos2(area.right(),area.top()+bottom));
+                                    let surface=if i==expected { SpPalette::SETTINGS_FOCUS_END } else { SpPalette::GREYNEUTRAL_6 };
+                                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(card)
+                                        if card.rect == r && card.fill == surface)));
+                                    let note=notes[i].as_str();
+                                    let shape=out.shapes.iter().find_map(|s| match &s.shape {
+                                        egui::Shape::Text(t) if r.contains(t.pos) && t.galley.text()==note
+                                            && s.clip_rect.is_positive() => Some(t), _=>None,
+                                    }).expect("actual note painted in own card");
+                                    assert!(!shape.galley.elided);
+                                    let ink=shape.galley.job.sections[0].format.color;
+                                    if i==2 {
+                                        assert_eq!(ink,SpPalette::GREYNEUTRAL_10,"unrelated disabled reason unchanged");
+                                    } else if !recovered {
+                                        assert!(wcag_contrast_ratio(ink,surface)>=if high {7.0}else{4.5});
+                                    } else {
+                                        assert_eq!(ink,SpPalette::HIGH_EMPHASIS,"enabled high-contrast reason unchanged");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
     }
 
     #[test]
