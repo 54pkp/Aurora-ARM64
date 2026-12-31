@@ -159,9 +159,9 @@ impl Row {
                 self.reason = Reason::Storage(error.to_string());
                 self.paused_failure_cause = None;
             }
-            // Unready catalog/queue is not fresh disk evidence. Keep the last
-            // known disk problem and any manual pause, rather than replacing it.
-            None if matches!(self.reason, Reason::Paused | Reason::PausedFailure(_) | Reason::Storage(_)) => {}
+            // Unready catalog/queue is not new failure evidence. Keep the last
+            // known disk/transfer cause and any manual pause, without granting a retry.
+            None if matches!(self.reason, Reason::Paused | Reason::PausedFailure(_) | Reason::Storage(_) | Reason::Transfer(_)) => {}
             None => {
                 self.reason = Reason::NotReady;
                 self.paused_failure_cause = None;
@@ -1934,6 +1934,105 @@ mod tests {
             }
             assert!(pending.is_empty());
             assert!(q.rows[0].reconnect_ticket().is_none());
+        }
+    }
+
+    #[test]
+    fn m30zb_transfer_hold_keeps_failure_detail_when_review_or_confirm_not_ready() {
+        use super::super::failure::{FailureKind, PROXY_AUTH_NOTICE};
+        let game = app("public", 13);
+        // Auth failures do not get a network capability. Use their real typed
+        // worker receipts without making a request; network does get one.
+        let failures = [
+            super::super::Failure {
+                message: PROXY_AUTH_NOTICE.into(),
+                kind: FailureKind::ProxyAuth,
+                storage: None,
+            },
+            super::super::Failure {
+                message: depot::cdn::CDN_AUTH_TERMINAL_NOTICE.into(),
+                kind: FailureKind::CdnAuth,
+                storage: None,
+            },
+            super::super::Failure::from(std::io::Error::from(std::io::ErrorKind::ConnectionReset)),
+        ];
+        for failure in &failures {
+            for action in [Action::Review, Action::Confirm] {
+                let mut q = live();
+                let mut req = request("public");
+                q.pin(&mut req, Some(&game));
+                assert!(q.dispatch(&mut req, &game));
+                q.complete(17, Some(&req), Err(failure));
+                assert_eq!(q.rows.len(), 1);
+                let original = q.rows[0].request.target.clone();
+                let row_id = q.rows[0].row_id;
+                let worker_key = q.rows[0].network_ticket.map(|t| t.key);
+                assert_eq!(worker_key.is_some(), failure.kind == FailureKind::Network);
+                assert_eq!(q.rows[0].reconnect_ticket(), worker_key);
+                let first = q.rows[0].ticket;
+                let visit = q.visit();
+                let mut pending = VecDeque::new();
+
+                if action == Action::Confirm {
+                    // Enter Review via the production route. A human review
+                    // already revokes reconnect, even if confirmation is delayed.
+                    assert_eq!(q.resolve_with_storage(first, visit, Action::Review, true, &mut pending, (
+                        |request| {
+                            assert_eq!(request.target, original);
+                            Ok(request.target.as_ref().unwrap().clone())
+                        },
+                        |_, _| panic!("review cannot confirm"),
+                    )), worker_key.is_some());
+                    assert!(matches!(q.rows[0].step(visit), Step::Review(_)));
+                    assert_ne!(q.rows[0].ticket, first);
+                    assert!(q.rows[0].network_ticket.is_none());
+                }
+                let key = q.rows[0].ticket;
+                // Not-ready is neither consent to resume nor new disk evidence.
+                // Verify no storage probe/check or enqueue happens on either route.
+                assert_eq!(q.resolve_with_storage(key, visit, action, false, &mut pending, (
+                    |_| panic!("unready review cannot probe the target"),
+                    |_, _| panic!("unready confirmation cannot check the target"),
+                )), action == Action::Review && worker_key.is_some());
+                let row = &q.rows[0];
+                assert!(matches!(&row.reason, Reason::Transfer(detail) if detail == &failure.message),
+                    "lost {:?} detail after {:?}", failure.kind, action);
+                assert!(matches!(row.step, Step::Idle));
+                assert!(matches!(row.step(visit), Step::Idle));
+                assert_eq!(row.row_id, row_id);
+                assert_ne!(row.ticket, key);
+                assert_eq!(row.request.target, original);
+                assert!(row.network_ticket.is_none());
+                assert!(row.reconnect_ticket().is_none());
+                assert!(!row.commit_failed);
+                assert!(pending.is_empty());
+
+                // Neither the old human key nor the revoked worker key can be spent.
+                for stale in [Some(key), worker_key].into_iter().flatten() {
+                    assert!(!q.resolve_with_storage(stale, visit, Action::Confirm, true, &mut pending, (
+                        |_| panic!("stale key cannot review"),
+                        |_, _| panic!("stale key cannot confirm"),
+                    )));
+                }
+                let bytes = q.encode(None, false, &pending).unwrap();
+                let json: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(json.len(), 1);
+                assert_eq!(json[0]["held"].as_str(), Some("transfer"));
+                assert_eq!(json[0]["transfer_error"].as_str(), Some(failure.message.as_str()));
+                assert!(json[0].get("retry_on_reconnect").is_none());
+                let mut restored = Queue::decode(&bytes).unwrap();
+                restored.restore(&mut pending, |_| true);
+                assert!(pending.is_empty());
+                assert_eq!(restored.rows.len(), 1);
+                let row = &restored.rows[0];
+                assert!(matches!(&row.reason, Reason::Transfer(detail) if detail == &failure.message));
+                assert!(matches!(row.step, Step::Idle));
+                assert_eq!(row.request.target, original);
+                assert_ne!(row.ticket, key);
+                assert!(row.network_ticket.is_none());
+                assert!(row.reconnect_ticket().is_none());
+                assert_eq!(restored.encode(None, false, &pending).unwrap(), bytes);
+            }
         }
     }
 
