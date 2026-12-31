@@ -2,6 +2,8 @@
 //! emit only typed user intents. The existing account-scoped host owns routing,
 //! notification read state, persisted flags, chat, and B/Guide navigation.
 
+use std::collections::HashSet;
+
 use egui::{Align2, Color32, CornerRadius, Id, Rangef, Rect, Stroke, Ui, pos2, vec2};
 use i18n::t;
 use model::SteamId;
@@ -23,6 +25,8 @@ pub(crate) const MAX_NOTIFICATIONS: usize = 512;
 pub(crate) fn notice_window_indices<T>(
     items: &[T], limit: usize, time_of: impl Fn(&T) -> u64,
 ) -> Vec<usize> {
+    #[cfg(test)]
+    NOTICE_FRAME_WORK.with(|work| work.borrow_mut().sorts += 1);
     let mut indices: Vec<_> = (0..items.len()).collect();
     indices.sort_unstable_by(|&a, &b| time_of(&items[b]).cmp(&time_of(&items[a]))
         .then_with(|| a.cmp(&b)));
@@ -30,8 +34,86 @@ pub(crate) fn notice_window_indices<T>(
     indices
 }
 
-/// Navigation and pictures must refer to the same bounded timeline as paint,
-/// in addition to the original exact slot and globally unique ID.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct NoticeFrameWork {
+    pub sorts: usize,
+    pub days: usize,
+    pub pictures: Vec<(u64, usize, Rect, Rect)>,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NOTICE_FRAME_WORK: std::cell::RefCell<NoticeFrameWork> = const {
+        std::cell::RefCell::new(NoticeFrameWork { sorts: 0, days: 0, pictures: Vec::new() })
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn take_notice_frame_work() -> NoticeFrameWork {
+    NOTICE_FRAME_WORK.with(|work| std::mem::take(&mut *work.borrow_mut()))
+}
+
+#[cfg(test)]
+pub(crate) fn note_notice_frame_picture(id: u64, index: usize, rect: Rect, clip: Rect) {
+    NOTICE_FRAME_WORK.with(|work| work.borrow_mut().pictures.push((id, index, rect, clip)));
+}
+
+/// An immutable projection for one paint pass, never an authorization to
+/// open/mark an item. It borrows the very snapshot it indexed. Duplicate and
+/// unread proofs always see the entire source, even beyond the paint cap.
+pub(crate) struct NoticeWindow<'a> {
+    items: &'a [model::Notification],
+    ordered: Vec<usize>,
+    selectable: HashSet<usize>,
+    complete_unread: bool,
+}
+
+impl<'a> NoticeWindow<'a> {
+    pub(crate) fn new(inbox: Option<&'a model::Notifications>) -> Self {
+        let Some(inbox) = inbox else {
+            return Self { items: &[], ordered: Vec::new(), selectable: HashSet::new(), complete_unread: false };
+        };
+        let items = inbox.items.as_slice();
+        let mut seen = HashSet::new();
+        let mut duplicate = HashSet::new();
+        let mut has_zero = false;
+        let mut unread = 0_usize;
+        for notice in items {
+            has_zero |= notice.id == 0;
+            if !seen.insert(notice.id) { duplicate.insert(notice.id); }
+            if !notice.read { unread += 1; }
+        }
+        let ordered = notice_window_indices(items, MAX_NOTIFICATIONS, |n| n.time);
+        let mut visible_unread = 0_usize;
+        let mut selectable = HashSet::with_capacity(ordered.len());
+        for &index in &ordered {
+            let notice = &items[index];
+            if !notice.read { visible_unread += 1; }
+            if notice.id != 0 && !duplicate.contains(&notice.id) { selectable.insert(index); }
+        }
+        let complete_unread = !has_zero && duplicate.is_empty() && inbox.unread > 0
+            && u32::try_from(unread).ok() == Some(inbox.unread) && visible_unread == unread;
+        Self { items, ordered, selectable, complete_unread }
+    }
+
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (usize, &'a model::Notification)> + '_ {
+        let items = self.items;
+        self.ordered.iter().map(move |&index| (index, &items[index]))
+    }
+
+    pub(crate) fn complete_unread(&self) -> bool { self.complete_unread }
+
+    pub(crate) fn matching_picture(
+        &self, actor_matches: bool, id: u64, index: usize,
+    ) -> Option<&'a model::Notification> {
+        if !actor_matches || !self.selectable.contains(&index) { return None; }
+        self.items.get(index).filter(|item| item.id == id)
+    }
+}
+
+/// Navigation must refer to the same bounded timeline as paint, checked
+/// independently against the fresh receiver snapshot and globally unique ID.
 pub(crate) fn matching_visible_notice(
     actor_matches: bool, current: &[model::Notification], id: u64, index: usize,
 ) -> Option<&model::Notification> {
@@ -104,6 +186,50 @@ fn m27u_notice_window_matches_paint_order_and_rejects_hidden_or_ambiguous_ids() 
     data.items[late-1].id = id;
     assert!(matching_visible_notice(true, &data.items, id, late).is_none());
     assert!(!unread_cohort_in_notice_window(&data));
+}
+
+#[test]
+fn w53_notice_frame_window_keeps_all_source_id_and_unread_proof() {
+    let cap = MAX_NOTIFICATIONS;
+    let mut inbox = model::Notifications {
+        items: (0..cap + 4).map(|index| model::Notification {
+            id: 20 + index as u64,
+            time: if index < 2 { 1_767_225_599 } else { 1_767_225_599 - index as u64 },
+            read: true,
+            ..Default::default()
+        }).collect(),
+        unread: 1,
+        ..Default::default()
+    };
+    let late = cap + 2;
+    inbox.items[late].time = 1_767_225_600;
+    inbox.items[late].read = false;
+    let id = inbox.items[late].id;
+    let hidden_id = inbox.items[cap + 3].id;
+    let verify = |inbox: &model::Notifications, exact: bool, ambiguous: bool| {
+        let window = NoticeWindow::new(Some(inbox));
+        let slots: Vec<_> = window.rows().map(|(index, _)| index).collect();
+        assert_eq!(slots.len(), cap);
+        assert_eq!(&slots[..3], &[late, 0, 1], "equal seconds retain the original service ordinal");
+        assert_eq!(window.complete_unread(), exact);
+        assert_eq!(window.complete_unread(), unread_cohort_in_notice_window(inbox));
+        assert_eq!(window.matching_picture(true, id, late).is_none(), ambiguous);
+        assert!(window.matching_picture(true, id, 0).is_none());
+        assert!(window.matching_picture(false, id, late).is_none());
+        assert!(window.matching_picture(true, hidden_id, cap + 3).is_none());
+    };
+    verify(&inbox, true, false);
+    inbox.items[cap + 3].read = false;
+    inbox.unread += 1;
+    verify(&inbox, false, false);
+    inbox.items[cap + 3].read = true;
+    inbox.unread -= 1;
+    inbox.items[cap + 3].id = id;
+    verify(&inbox, false, true);
+    inbox.items[cap + 3].id = 0;
+    verify(&inbox, false, false);
+    let absent = NoticeWindow::new(None);
+    assert!(!absent.complete_unread() && absent.rows().next().is_none());
 }
 
 /// Same account-specific permission as the legacy Mark-all receiver; use it
@@ -273,6 +399,7 @@ fn notice_local_day(unix: u64) -> Option<u64> {
     { None }
 }
 
+#[cfg(test)]
 fn order_notice_rows(
     items: &[NotificationRowItem],
     day_of: impl Fn(u64) -> Option<u64>,
@@ -289,7 +416,8 @@ fn order_notice_rows(
 // The service slot is the receiver's original position before the local
 // date ordering. Validate all model IDs once, including duplicates outside
 // the visible viewport; never register an unknown/repeated slot as an action.
-fn selectable_notice_slots(items: &[NotificationRowItem]) -> std::collections::HashSet<usize> {
+#[cfg(test)]
+fn selectable_notice_slots(items: &[NotificationRowItem]) -> HashSet<usize> {
     let mut seen = std::collections::HashSet::new();
     let mut duplicates = std::collections::HashSet::new();
     for item in items {
@@ -300,33 +428,48 @@ fn selectable_notice_slots(items: &[NotificationRowItem]) -> std::collections::H
         .map(|(slot, _)| slot).collect()
 }
 
-fn notice_slot_selectable(model: &NotificationsModel, slots: &std::collections::HashSet<usize>, item: &NotificationRowItem) -> bool {
+#[cfg(test)]
+fn notice_slot_selectable(model: &NotificationsModel, slots: &HashSet<usize>, item: &NotificationRowItem) -> bool {
     model.owner_epoch.is_some() && slots.contains(&item.index)
         && model.items.get(item.index).is_some_and(|actual| actual.id == item.id && actual.index == item.index)
 }
 
 fn notice_alias_identity(
-    model: &NotificationsModel, selectable: &std::collections::HashSet<usize>, item: &NotificationRowItem,
+    model: &NotificationsModel, selectable: bool, item: &NotificationRowItem,
 ) -> Option<Id> {
     use crate::bigpicture::screens::chat_invites::QamInviteNotice;
     let identity = item.invite_identity?;
     (model.service_available && item.is_chat && item.time != 0
         && model.invite_alias_slots.contains(&item.index)
-        && notice_slot_selectable(model, selectable, item)
+        && selectable
         && Some(identity) != QamInviteNotice::Uncertain.identity()).then_some(identity)
 }
 
+#[cfg(test)]
 fn order_display_notice_rows<'a>(
-    model: &'a NotificationsModel, selectable: &std::collections::HashSet<usize>,
+    model: &'a NotificationsModel, selectable: &HashSet<usize>,
     day_of: impl Fn(u64) -> Option<u64>,
 ) -> Vec<(Option<u64>, &'a NotificationRowItem)> {
     let mut representatives = std::collections::HashSet::new();
     let mut rows = order_notice_rows(&model.items, day_of);
     // Keep the service window exactly as before. An invalid row is not a
     // representative: it cannot consume the first legal route for this event.
-    rows.retain(|(_, row)| notice_alias_identity(model, selectable, row)
+    rows.retain(|(_, row)| notice_alias_identity(model, notice_slot_selectable(model, selectable, row), row)
         .is_none_or(|identity| representatives.insert(identity)));
     rows
+}
+
+struct PresentedNotice<'a> {
+    day: Option<u64>,
+    item: &'a NotificationRowItem,
+    selectable: bool,
+    alias_identity: Option<Id>,
+}
+
+impl<'a> PresentedNotice<'a> {
+    fn new(model: &NotificationsModel, item: &'a NotificationRowItem, day: Option<u64>, selectable: bool) -> Self {
+        Self { day, item, selectable, alias_identity: notice_alias_identity(model, selectable, item) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,14 +501,23 @@ struct NoticeRoster {
 }
 
 impl NoticeRoster {
+    #[cfg(test)]
     fn from_model(model: &NotificationsModel, ordered: &[(Option<u64>, &NotificationRowItem)]) -> Self {
         let slots = selectable_notice_slots(&model.items);
+        let presented: Vec<_> = ordered.iter().map(|&(day, item)|
+            PresentedNotice::new(model, item, day, notice_slot_selectable(model, &slots, item)))
+            .collect();
+        Self::from_window(model, &presented)
+    }
+
+    fn from_window(model: &NotificationsModel, presented: &[PresentedNotice<'_>]) -> Self {
         Self {
-            items: ordered.iter().map(|(day, n)| NoticeRowStamp {
-                id: n.id, index: n.index, time: n.time, day: *day, read: n.read, is_chat: n.is_chat,
-                invite_identity: n.invite_identity,
-                alias_identity: notice_alias_identity(model, &slots, n),
-                selectable: notice_slot_selectable(model, &slots, n),
+            items: presented.iter().map(|row| {
+                let n = row.item;
+                NoticeRowStamp {
+                    id: n.id, index: n.index, time: n.time, day: row.day, read: n.read, is_chat: n.is_chat,
+                    invite_identity: n.invite_identity, alias_identity: row.alias_identity, selectable: row.selectable,
+                }
             }).collect(),
             owner_epoch: model.owner_epoch,
             refresh: model.refresh,
@@ -475,15 +627,19 @@ fn notification_preference_child(id: Id) -> bool {
         .into_iter().any(|key| qa_id(key) == id)
 }
 
+#[cfg(test)]
 fn observe_notice_roster(ui: &Ui, focus: &mut Focus, active: bool, model: &NotificationsModel,
     ordered: &[(Option<u64>, &NotificationRowItem)], preferences_open: bool) {
     if !active || !ui.is_visible() || !ui.is_enabled() { return; }
+    observe_presented_notice_roster(ui, focus, NoticeRoster::from_model(model, ordered), preferences_open);
+}
+
+fn observe_presented_notice_roster(ui: &Ui, focus: &mut Focus, roster: NoticeRoster, preferences_open: bool) {
     let ctx = ui.ctx();
     let viewport = ctx.viewport_id();
     let frame = ctx.cumulative_frame_nr();
     let key = ui.id().with(("w48-qam-notice-roster", viewport));
     let press_key = activity_press_key(ui, ActivityPressDomain::Notice);
-    let roster = NoticeRoster::from_model(model, ordered);
     let current = focus.current;
     let (retired, destination) = ctx.data_mut(|data| {
         let previous = data.get_temp::<VisibleNoticeRoster>(key);
@@ -1625,26 +1781,60 @@ fn paint_notice_unread(p: &egui::Painter, rect: Rect, text: &str, scale: f32) {
     p.galley(pos, galley, SpPalette::LABEL_SUBTEXT);
 }
 
+/// The native host constructed these rows from this exact service window in
+/// order. Paint derives only the selected date groups and uses the same slot
+/// proof for navigation, aliases and the focus roster.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn draw_notifications(
-    ui: &Ui,
-    focus: &mut Focus,
-    clip: Rect,
-    span: Rangef,
-    start_y: f32,
-    scale: f32,
-    active: bool,
-    place: Place,
-    model: &NotificationsModel,
-    preferences_open: bool,
-    mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
+pub(crate) fn draw_notifications_in_window(
+    ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
+    active: bool, place: Place, model: &NotificationsModel, window: &NoticeWindow<'_>,
+    preferences_open: bool, paint_picture: impl FnMut(&Ui, u64, usize, Rect),
+) -> (f32, Option<ActivityAction>) {
+    let mut representatives = HashSet::new();
+    let presented: Vec<_> = window.rows().zip(&model.items).filter_map(|((index, source), item)| {
+        if (index, source.id, source.time, source.read) != (item.index, item.id, item.time, item.read) {
+            return None;
+        }
+        let selectable = model.owner_epoch.is_some() && window.selectable.contains(&index);
+        let alias_identity = notice_alias_identity(model, selectable, item);
+        if alias_identity.is_some_and(|id| !representatives.insert(id)) { return None; }
+        #[cfg(test)]
+        NOTICE_FRAME_WORK.with(|work| work.borrow_mut().days += 1);
+        Some(PresentedNotice { item, selectable, alias_identity, day: notice_local_day(item.time) })
+    }).collect();
+    draw_presented_notifications(ui, focus, clip, span, start_y, scale, active, place, model,
+        &presented, preferences_open, paint_picture)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn draw_notifications(
+    ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
+    active: bool, place: Place, model: &NotificationsModel, preferences_open: bool,
+    paint_picture: impl FnMut(&Ui, u64, usize, Rect),
+) -> (f32, Option<ActivityAction>) {
+    // Older synthetic fixtures start with unordered model rows. Exercise the
+    // same renderer and retirement behavior with their independent fixture proof.
+    let slots = selectable_notice_slots(&model.items);
+    let presented: Vec<_> = order_display_notice_rows(model, &slots, notice_local_day).into_iter()
+        .map(|(day, item)| PresentedNotice::new(model, item, day, notice_slot_selectable(model, &slots, item)))
+        .collect();
+    draw_presented_notifications(ui, focus, clip, span, start_y, scale, active, place, model,
+        &presented, preferences_open, paint_picture)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_presented_notifications(
+    ui: &Ui, focus: &mut Focus, clip: Rect, span: Rangef, start_y: f32, scale: f32,
+    active: bool, place: Place, model: &NotificationsModel, presented: &[PresentedNotice<'_>],
+    preferences_open: bool, mut paint_picture: impl FnMut(&Ui, u64, usize, Rect),
 ) -> (f32, Option<ActivityAction>) {
     use ActivityAction as A;
     use NotificationSummaryKind as K;
 
-    let selectable_slots = selectable_notice_slots(&model.items);
-    let ordered = order_display_notice_rows(model, &selectable_slots, notice_local_day);
-    observe_notice_roster(ui, focus, active, model, &ordered, preferences_open);
+    if active && ui.is_visible() && ui.is_enabled() {
+        observe_presented_notice_roster(ui, focus, NoticeRoster::from_window(model, presented), preferences_open);
+    }
     let mut rows = Rows {
         ui,
         focus,
@@ -1736,13 +1926,14 @@ pub(crate) fn draw_notifications(
     let can_paint_previews = model.hide_chat_previews || action != Some(A::ToggleHideChatPreviews);
     let image_scale = rows.scale;
     let mut previous_day = None;
-    for (day, item) in ordered {
+    for row in presented {
+        let (day, item) = (row.day, row.item);
         if day != previous_day {
             if let Some(day) = day { rows.day_header(day); }
             previous_day = day;
         }
         let masked = model.hide_chat_previews && item.is_chat;
-        let selectable = notice_slot_selectable(model, &selectable_slots, item);
+        let selectable = row.selectable;
         let hit = rows.preview_with_selection(
             notice_id(item.id, item.index),
             PreviewKind::Notice,
