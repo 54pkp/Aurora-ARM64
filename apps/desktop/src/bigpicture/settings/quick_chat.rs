@@ -1502,10 +1502,32 @@ mod tests {
         println!("{DONE}");
     }
 
+    // Keep the real app and page in separate pinned, borrowed fixtures on
+    // the original test thread. Neither a T-sized return slot nor a large
+    // owner State is retained in the scene's painting frame.
+    #[inline(never)]
+    fn with_quick_visit(
+        case: &str,
+        initialize: impl FnOnce(&mut crate::app::SteamApp),
+        visit: impl FnOnce(&mut crate::app::SteamApp, &mut BigPicture),
+    ) {
+        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
+        eprintln!("quick-chat visit fixture {case}: constructing host");
+        native_quick_chat_replay::with_native_fixture(|| crate::app::SteamApp::new(&cc, None), |app| {
+            eprintln!("quick-chat visit fixture {case}: host ready");
+            app.demo = false;
+            initialize(app);
+            eprintln!("quick-chat visit fixture {case}: constructing page");
+            native_quick_chat_replay::with_native_fixture(BigPicture::default, |bp| {
+                eprintln!("quick-chat visit fixture {case}: page ready");
+                visit(app, bp);
+                eprintln!("quick-chat visit fixture {case}: scenario complete");
+            });
+        });
+    }
+
     #[test]
     fn w53_quick_chat_fresh_keyboard_visit_reloads_external_revision() {
-        use crate::bigpicture::{Tab, settings::quick_chat_host, steam_skin_switch};
-
         // SteamApp fixture must not use the host profile or network.
         const CHILD: &str = "AURORA_W53_QC_VISIT_READ_FIXTURE";
         const DONE: &str = "w53-qc-visit-read-finished";
@@ -1521,11 +1543,15 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
         store::disable_for_preview().unwrap();
-        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = super::super::replay_host::app(&cc);
-        app.demo = false;
-        app.state = quick_chat_login(17, 3);
-        let mut bp = super::super::replay_host::page();
+        with_quick_visit("fresh keyboard readback",
+            |app| native_quick_chat_replay::set_owner(app, 17, 3),
+            run_fresh_keyboard_visit);
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn run_fresh_keyboard_visit(app: &mut crate::app::SteamApp, bp: &mut BigPicture) {
+        use crate::bigpicture::{Tab, settings::quick_chat_host, steam_skin_switch};
         bp.active = true;
         bp.settings.osk_prefs_loaded = true;
         let ctx = egui::Context::default();
@@ -1538,6 +1564,7 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let mut textures = FrameTextures::default();
         let mut now = 1.0;
+        let mut first_frame = true;
         let mut render = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
             expected: Option<&str>, edit: bool, back: bool| {
             now += 0.24;
@@ -1546,6 +1573,8 @@ mod tests {
             let mut observed = None;
             let mut draft = None;
             let raw = egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(now), ..Default::default() };
+            let log_first = std::mem::take(&mut first_frame);
+            if log_first { eprintln!("quick-chat visit fixture: first frame begin"); }
             let mut output = ctx.run_ui(raw, |ui| {
                 if !std::mem::take(&mut first) { return; }
                 let ctx = ui.ctx();
@@ -1562,56 +1591,56 @@ mod tests {
                 if back { quick_chat_host::consume_exit(bp, ctx); }
             });
             textures.finish(&mut output);
+            if log_first { eprintln!("quick-chat visit fixture: first frame consumed"); }
             assert_eq!(observed.as_deref(), expected, "numbered field must use the current visit's readback");
             assert_eq!(draft.as_deref(), if edit { expected } else { None });
         };
 
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let initial = fixture.take_load().expect("first real Settings read");
-        render(&mut bp, &mut app, None, false, false);
+        render(bp, app, None, false, false);
         assert!(fixture.take_load().is_none(), "repaint does not duplicate the load");
         initial();
-        render(&mut bp, &mut app, Some("revision N"), false, false);
+        render(bp, app, Some("revision N"), false, false);
         assert!(fixture.take_load().is_none());
 
         bp.open(Page::Tab(Tab::Library), 2.0);
-        render(&mut bp, &mut app, None, false, false);
+        render(bp, app, None, false, false);
         fixture.external_edit(17, "revision N+1");
         bp.open_settings_at(KEYBOARD, 2.1);
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let first_return = fixture.take_load().expect("same owner needs a new load");
         bp.open(Page::Tab(Tab::Library), 2.2);
-        render(&mut bp, &mut app, None, false, false);
+        render(bp, app, None, false, false);
         bp.open_settings_at(KEYBOARD, 2.3);
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let current = fixture.take_load().expect("new visit cannot reuse a prior request");
         first_return();
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         current();
-        render(&mut bp, &mut app, Some("revision N+1"), true, true);
+        render(bp, app, Some("revision N+1"), true, true);
         assert!(read(&ctx).is_some_and(|v| v.draft.is_none()));
-        render(&mut bp, &mut app, Some("revision N+1"), false, false);
+        render(bp, app, Some("revision N+1"), false, false);
         assert!(fixture.take_load().is_none());
         assert_eq!(prefs::denied_save_attempts(), attempts, "Back and repaint never invoke Save");
 
         app.state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 4 });
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let previous_epoch = fixture.take_load().expect("new login epoch needs fresh read");
         app.state.apply(&client::Event::LaunchEpoch { owner: 17, epoch: 5 });
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let previous_owner = fixture.take_load().expect("same-owner relogin needs fresh read");
         previous_epoch();
-        render(&mut bp, &mut app, None, true, false);
-        app.state = quick_chat_login(29, 9);
+        render(bp, app, None, true, false);
+        native_quick_chat_replay::set_owner(app, 29, 9);
         fixture.external_edit(29, "other owner");
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         let other = fixture.take_load().expect("new owner needs fresh read");
         previous_owner();
-        render(&mut bp, &mut app, None, true, false);
+        render(bp, app, None, true, false);
         other();
-        render(&mut bp, &mut app, Some("other owner"), false, false);
+        render(bp, app, Some("other owner"), false, false);
         assert_eq!(prefs::denied_save_attempts(), attempts);
-        println!("{DONE}");
     }
 
     // The original libtest entry remains a small parent: it checks both the real
@@ -1674,7 +1703,7 @@ mod tests {
         }
 
         #[inline(never)]
-        fn with_native_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        pub(super) fn with_native_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
             use std::future::Future;
             use std::task::{Context, Waker};
             let mut fixture = pack_native_fixture(make, visit);
@@ -1684,7 +1713,7 @@ mod tests {
         // In particular, the owner-transition frame need not reserve room
         // for a by-value State on frames that never change owner.
         #[inline(never)]
-        fn set_owner(app: &mut SteamApp, owner: u64, epoch: u64) {
+        pub(super) fn set_owner(app: &mut SteamApp, owner: u64, epoch: u64) {
             app.state = quick_chat_login(owner, epoch);
         }
 
@@ -2170,10 +2199,6 @@ mod tests {
 
     #[test]
     fn w53_m29yu_quick_chat_idle_modals_settle_and_keep_fresh_input() {
-        use crate::bigpicture::{input, steam_skin_switch};
-        use egui::{Event, Key, Modifiers};
-        use std::time::Duration;
-
         const CHILD: &str = "AURORA_W53_M29YU_QUICK_CHAT_IDLE";
         const DONE: &str = "w53-m29yu-quick-chat-idle-done";
         if std::env::var_os(CHILD).is_none() {
@@ -2193,9 +2218,17 @@ mod tests {
         let _profile = client::store::begin_demo_preview(std::env::args_os())
             .unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
-        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = super::super::replay_host::app(&cc);
-        app.demo = false;
+        for scale in [1.0, 1.5] {
+            for swapping in [false, true] {
+                with_quick_visit(&format!("idle scale={scale} swapping={swapping}"), set_idle_visit_owner,
+                    |app, bp| run_idle_quick_visit(app, bp, scale, swapping));
+            }
+        }
+        println!("{DONE}");
+    }
+
+    #[inline(never)]
+    fn set_idle_visit_owner(app: &mut crate::app::SteamApp) {
         app.state = client::State::default();
         for event in [
             client::Event::ConnectingScoped { attempt: 9 },
@@ -2203,122 +2236,136 @@ mod tests {
             client::Event::LaunchEpoch { owner: 17, epoch: 3 },
             client::Event::Link(client::Link::Online),
         ] { app.state.apply(&event); }
+    }
 
+    #[inline(never)]
+    fn run_idle_quick_visit(app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+        scale: f32, swapping: bool)
+    {
+        use crate::bigpicture::{input, steam_skin_switch};
+        use egui::{Event, Key, Modifiers};
+        use std::time::Duration;
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let key = |key, pressed| Event::Key {
             key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
         };
-        for scale in [1.0, 1.5] {
-            for swapping in [false, true] {
-                let ctx = egui::Context::default();
-                let mut textures = FrameTextures::default();
-                let requests = Arc::new(Mutex::new(Vec::new()));
-                ctx.set_repaint_observer({
-                    let requests = requests.clone();
-                    move |info| requests.lock().unwrap().push(info.delay)
-                });
-                let mut bp = super::super::replay_host::page();
-                bp.active = true;
-                steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
-                bp.sync_skin_with_ctx(&ctx);
-                bp.open_settings_at(KEYBOARD, 1.0);
-                let scope = Scope {
-                    owner: 17, epoch: 3, visit: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
-                };
-                let before = prefs::synthetic_snapshot(scope.owner, 41, "");
-                let origin = (31.0, 47.0);
-                { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
-                let mut render = |bp: &mut BigPicture, now, begin, readback, events: Vec<Event>, mut nav: osk::OskInput| {
-                    let mut first = true;
-                    let mut delays = Vec::new();
-                    let mut actions = Vec::new();
-                    let mut output = ctx.run_ui(
-                        egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
-                        |ui| {
-                            if !std::mem::take(&mut first) { return; }
-                            let ctx = ui.ctx();
-                            assert!(surface_live(bp, ctx));
-                            let current = if readback { Some(before.clone()) } else { None };
-                            write(ctx, refresh_visit(scope, Pass::read(ctx), current, read(ctx)));
-                            let mut frame = Frame {
-                                app: &mut app, actions: &mut actions, t: ::ui::Theme::default(),
-                                s: scale, view: screen, pad: 24.0, now, x: false, y: false,
-                                lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
-                            };
-                            assert!(super::scope(bp, &frame, ctx) == Some(scope));
-                            if begin {
-                                open(bp, &mut frame, ctx, 0, swapping);
-                                let keyboard = read(ctx).unwrap().draft.unwrap().keyboard;
-                                keyboard.lock().unwrap().nav_sounds = false;
-                            }
-                            for press in input::keyboard(ctx, true) {
-                                nav.handle_press(press, true);
-                            }
-                            // Observe all requests within the actual modal draw, even when an
-                            // unrelated zero delay would hide their source in ViewportOutput.
-                            requests.lock().unwrap().clear();
-                            draw_editor(bp, ui, &mut frame, nav, false, false);
-                            delays = std::mem::take(&mut *requests.lock().unwrap());
-                        },
-                    );
-                    textures.finish(&mut output);
-                    (delays, actions, output.shapes)
-                };
-                let quiet = osk::OskInput::default();
-                render(&mut bp, 1.0, true, true, vec![], quiet);
-                for now in [1.34, 1.60, 1.90, 2.10] {
-                    render(&mut bp, now, false, true, vec![], quiet);
-                }
-                for now in [2.125, 2.625, 3.125] {
-                    let (delays, actions, _) = render(&mut bp, now, false, true, vec![], quiet);
-                    assert!(actions.is_empty());
-                    assert!(!delays.contains(&Duration::ZERO), "idle mode {swapping}, scale {scale}: {delays:?}");
-                    if !swapping {
-                        assert!(delays.contains(&Duration::from_millis(375)), "keep the real caret phase timer: {delays:?}");
-                    } else {
-                        assert!(delays.is_empty(), "stable Swap needs no timer: {delays:?}");
-                    }
-                }
-                let (delays, _, _) = render(&mut bp, 3.25, false, false, vec![], quiet);
-                assert!(delays.contains(&Duration::from_millis(240)));
-                assert!(!delays.contains(&Duration::ZERO), "pending readback uses a bounded retry");
-                render(&mut bp, 3.49, false, true, vec![], quiet);
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        ctx.set_repaint_observer({
+            let requests = requests.clone();
+            move |info| requests.lock().unwrap().push(info.delay)
+        });
 
-                if !swapping {
-                    // Reduced motion must not keep a hidden blink ticker alive.
-                    paint::set_reduced_motion_ctx(&ctx, true);
-                    let (delays, _, _) = render(&mut bp, 3.625, false, true, vec![], quiet);
-                    assert!(delays.is_empty(), "reduced-motion idle editor: {delays:?}");
-                    let (_, actions, shapes) = render(&mut bp, 3.75, false, true, vec![Event::Text("\u{00e9}".into())], quiet);
-                    assert!(actions.is_empty());
-                    let view = read(&ctx).unwrap();
-                    assert_eq!(view.current.as_ref().unwrap().slots[0], "");
-                    assert_eq!(view.draft.unwrap().text, "\u{00e9}");
-                    assert!(shapes.iter().any(|shape| {
-                        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "\u{00e9}")
-                    }), "first fresh character paints on the same frame");
-                    let (_, actions, _) = render(&mut bp, 3.85, false, true, vec![key(Key::Enter, true)], quiet);
-                    assert!(actions.iter().any(|action| matches!(action, Action::Toast(_))),
-                        "fresh Save reaches the real offline-guarded write path");
-                    assert_eq!(read(&ctx).unwrap().draft.unwrap().text, "\u{00e9}", "denied write retains the draft");
-                } else {
-                    let nav = |dir, confirm| osk::OskInput { dir, confirm, ..Default::default() };
-                    render(&mut bp, 3.75, false, true, vec![], nav(None, true));
-                    render(&mut bp, 3.85, false, true, vec![], nav(Some(Dir::Right), false));
-                    render(&mut bp, 3.95, false, true, vec![], nav(None, true));
-                    assert_eq!(read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair(), Some((0, 1)),
-                        "fresh D-pad gestures still select slots after idle");
-                }
-                let restore = if swapping { swap_id() } else { field_id(0) };
-                render(&mut bp, 4.1, false, true, vec![key(Key::Escape, true)], quiet);
-                assert!(read(&ctx).unwrap().draft.is_none());
-                assert_eq!(bp.focus.current, Some(restore));
-                assert_eq!(bp.settings.last_focus, Some(restore));
-                let rows = bp.scroller("rows");
-                assert_eq!((rows.pos, rows.target), origin);
+        bp.active = true;
+        steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open_settings_at(KEYBOARD, 1.0);
+        let scope = Scope {
+            owner: 17, epoch: 3, visit: bp.page_focus_epoch, viewport: egui::ViewportId::ROOT,
+        };
+        let before = prefs::synthetic_snapshot(scope.owner, 41, "");
+        let origin = (31.0, 47.0);
+        { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
+        let mut first_frame = true;
+        let mut render = |bp: &mut BigPicture, now, begin, readback, events: Vec<Event>, mut nav: osk::OskInput| {
+            let mut first = true;
+            let mut delays = Vec::new();
+            let mut frame_error = None;
+            let mut actions = Vec::new();
+            let log_first = std::mem::take(&mut first_frame);
+            if log_first { eprintln!("quick-chat visit fixture: first frame begin"); }
+            let mut output = ctx.run_ui(
+                egui::RawInput { focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default() },
+                |ui| {
+                    if !std::mem::take(&mut first) { return; }
+                    let ctx = ui.ctx();
+                    if !surface_live(bp, ctx) { frame_error = Some("surface must be live"); return; }
+                    let current = if readback { Some(before.clone()) } else { None };
+                    write(ctx, refresh_visit(scope, Pass::read(ctx), current, read(ctx)));
+                    let mut frame = Frame {
+                        app: &mut *app, actions: &mut actions, t: ::ui::Theme::default(),
+                        s: scale, view: screen, pad: 24.0, now, x: false, y: false,
+                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                    };
+                    if super::scope(bp, &frame, ctx) != Some(scope) { frame_error = Some("exact scope"); return; }
+                    if begin {
+                        open(bp, &mut frame, ctx, 0, swapping);
+                        let Some(keyboard) = read(ctx).and_then(|v| v.draft).map(|d| d.keyboard) else {
+                            frame_error = Some("opened draft has no keyboard"); return;
+                        };
+                        let Ok(mut keyboard) = keyboard.lock() else {
+                            frame_error = Some("draft keyboard lock poisoned"); return;
+                        };
+                        keyboard.nav_sounds = false;
+                    }
+                    for press in input::keyboard(ctx, true) {
+                        nav.handle_press(press, true);
+                    }
+                    // Observe all requests within the actual modal draw, even when an
+                    // unrelated zero delay would hide their source in ViewportOutput.
+                    requests.lock().unwrap().clear();
+                    draw_editor(bp, ui, &mut frame, nav, false, false);
+                    delays = std::mem::take(&mut *requests.lock().unwrap());
+                },
+            );
+            textures.finish(&mut output);
+            if log_first { eprintln!("quick-chat visit fixture: first frame consumed"); }
+            assert!(frame_error.is_none(), "{frame_error:?}");
+            (delays, actions, output.shapes)
+        };
+        let quiet = osk::OskInput::default();
+        render(bp, 1.0, true, true, vec![], quiet);
+        for now in [1.34, 1.60, 1.90, 2.10] {
+            render(bp, now, false, true, vec![], quiet);
+        }
+        for now in [2.125, 2.625, 3.125] {
+            let (delays, actions, _) = render(bp, now, false, true, vec![], quiet);
+            assert!(actions.is_empty());
+            assert!(!delays.contains(&Duration::ZERO), "idle mode {swapping}, scale {scale}: {delays:?}");
+            if !swapping {
+                assert!(delays.contains(&Duration::from_millis(375)), "keep the real caret phase timer: {delays:?}");
+            } else {
+                assert!(delays.is_empty(), "stable Swap needs no timer: {delays:?}");
             }
         }
-        println!("{DONE}");
+        let (delays, _, _) = render(bp, 3.25, false, false, vec![], quiet);
+        assert!(delays.contains(&Duration::from_millis(240)));
+        assert!(!delays.contains(&Duration::ZERO), "pending readback uses a bounded retry");
+        render(bp, 3.49, false, true, vec![], quiet);
+
+        if !swapping {
+            // Reduced motion must not keep a hidden blink ticker alive.
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let (delays, _, _) = render(bp, 3.625, false, true, vec![], quiet);
+            assert!(delays.is_empty(), "reduced-motion idle editor: {delays:?}");
+            let (_, actions, shapes) = render(bp, 3.75, false, true, vec![Event::Text("\u{00e9}".into())], quiet);
+            assert!(actions.is_empty());
+            let view = read(&ctx).unwrap();
+            assert_eq!(view.current.as_ref().unwrap().slots[0], "");
+            assert_eq!(view.draft.unwrap().text, "\u{00e9}");
+            assert!(shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "\u{00e9}")
+            }), "first fresh character paints on the same frame");
+            let (_, actions, _) = render(bp, 3.85, false, true, vec![key(Key::Enter, true)], quiet);
+            assert!(actions.iter().any(|action| matches!(action, Action::Toast(_))),
+                "fresh Save reaches the real offline-guarded write path");
+            assert_eq!(read(&ctx).unwrap().draft.unwrap().text, "\u{00e9}", "denied write retains the draft");
+        } else {
+            let nav = |dir, confirm| osk::OskInput { dir, confirm, ..Default::default() };
+            render(bp, 3.75, false, true, vec![], nav(None, true));
+            render(bp, 3.85, false, true, vec![], nav(Some(Dir::Right), false));
+            render(bp, 3.95, false, true, vec![], nav(None, true));
+            assert_eq!(read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair(), Some((0, 1)),
+                "fresh D-pad gestures still select slots after idle");
+        }
+        let restore = if swapping { swap_id() } else { field_id(0) };
+        render(bp, 4.1, false, true, vec![key(Key::Escape, true)], quiet);
+        assert!(read(&ctx).unwrap().draft.is_none());
+        assert_eq!(bp.focus.current, Some(restore));
+        assert_eq!(bp.settings.last_focus, Some(restore));
+        let rows = bp.scroller("rows");
+        assert_eq!((rows.pos, rows.target), origin);
     }
 
     #[test]
@@ -2873,9 +2920,6 @@ mod tests {
 
     #[test]
     fn w53_quick_chat_swap_exact_pointer_and_touch_edges() {
-        use crate::bigpicture::steam_skin_switch;
-        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
-
         const CHILD: &str = "AURORA_W53_QUICK_CHAT_SWAP_EDGES";
         const DONE: &str = "w53-quick-chat-swap-edges-done";
         if std::env::var_os(CHILD).is_none() {
@@ -2895,10 +2939,19 @@ mod tests {
         let _profile = client::store::begin_demo_preview(std::env::args_os())
             .unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
-        let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
-        let mut app = super::super::replay_host::app(&cc);
-        app.demo = false;
+        for scale in [1.0, 1.5] {
+            i18n::set_language(i18n::Lang::English);
+            with_quick_visit(&format!("swap exact edges scale={scale}"), |_| {},
+                |app, bp| run_swap_quick_visit(app, bp, scale));
+        }
+        i18n::set_language(i18n::Lang::English);
+        println!("{DONE}");
+    }
 
+    #[inline(never)]
+    fn run_swap_quick_visit(app: &mut crate::app::SteamApp, bp: &mut BigPicture, scale: f32) {
+        use crate::bigpicture::steam_skin_switch;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let mouse = |pos, pressed| Event::PointerButton {
             pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
         };
@@ -2914,115 +2967,116 @@ mod tests {
         let confirm = osk::OskInput { confirm: true, ..Default::default() };
         let origin = (31.0, 47.0);
 
-        for scale in [1.0, 1.5] {
-            i18n::set_language(i18n::Lang::English);
-            let ctx = egui::Context::default();
-            let mut textures = FrameTextures::default();
-            let mut bp = super::super::replay_host::page();
-            bp.active = true;
-            steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
-            bp.sync_skin_with_ctx(&ctx);
-            bp.open_settings_at(KEYBOARD, 1.0);
-            { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
-            let mut before = prefs::synthetic_snapshot(17, 44, "synthetic first");
-            before.slots[1] = "synthetic second".into();
-            let mut now = 1.0;
-            let mut render = |bp: &mut BigPicture, screen: Rect, owner, begin,
-                events: Vec<Event>, nav: osk::OskInput| {
-                now += 0.08;
-                app.state = quick_chat_login(owner, 3);
-                let mut actions = Vec::new();
-                let mut first = true;
-                let mut output = ctx.run_ui(egui::RawInput {
-                    focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default()
-                }, |ui| {
-                    if !std::mem::take(&mut first) { return; }
-                    let ctx = ui.ctx();
-                    let scope = Scope { owner, epoch: 3, visit: bp.page_focus_epoch, viewport: ctx.viewport_id() };
-                    let observed = if owner == 17 { before.clone() }
-                        else { prefs::synthetic_snapshot(owner, 44, "other synthetic owner") };
-                    write(ctx, refresh_visit(scope, Pass::read(ctx), Some(observed), read(ctx)));
-                    let mut frame = Frame {
-                        app: &mut app, actions: &mut actions, t: ::ui::Theme::default(),
-                        s: scale, view: screen, pad: 24.0, now, x: false, y: false,
-                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
-                    };
-                    assert!(super::scope(bp, &frame, ctx) == Some(scope));
-                    if begin { open(bp, &mut frame, ctx, 0, true); }
-                    draw_editor(bp, ui, &mut frame, nav, false, false);
-                });
-                textures.finish(&mut output);
-                assert!(actions.iter().all(|a| matches!(a, Action::Toast(_))), "Swap must never insert chat");
-                (actions.len(), output.shapes)
-            };
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
 
-            let cells = swap_rects(wide, scale).unwrap().1;
-            let save = cells[8].center();
-            assert_eq!(render(&mut bp, wide, 17, true, vec![], quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, tap(cells[0].center()), quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, tap(cells[1].center()), quiet).0, 0);
-            let pair = || read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair();
+        bp.active = true;
+        steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open_settings_at(KEYBOARD, 1.0);
+        { let rows = bp.scroller("rows"); (rows.pos, rows.target) = origin; }
+        let mut before = prefs::synthetic_snapshot(17, 44, "synthetic first");
+        before.slots[1] = "synthetic second".into();
+        let mut now = 1.0;
+        let mut first_frame = true;
+        let mut render = |bp: &mut BigPicture, screen: Rect, owner, begin,
+            events: Vec<Event>, nav: osk::OskInput| {
+            now += 0.08;
+            native_quick_chat_replay::set_owner(app, owner, 3);
+            let mut actions = Vec::new();
+            let mut first = true;
+            let mut frame_error = None;
+            let log_first = std::mem::take(&mut first_frame);
+            if log_first { eprintln!("quick-chat visit fixture: first frame begin"); }
+            let mut output = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), time: Some(now), events, ..Default::default()
+            }, |ui| {
+                if !std::mem::take(&mut first) { return; }
+                let ctx = ui.ctx();
+                let scope = Scope { owner, epoch: 3, visit: bp.page_focus_epoch, viewport: ctx.viewport_id() };
+                let observed = if owner == 17 { before.clone() }
+                    else { prefs::synthetic_snapshot(owner, 44, "other synthetic owner") };
+                write(ctx, refresh_visit(scope, Pass::read(ctx), Some(observed), read(ctx)));
+                let mut frame = Frame {
+                    app: &mut *app, actions: &mut actions, t: ::ui::Theme::default(),
+                    s: scale, view: screen, pad: 24.0, now, x: false, y: false,
+                    lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0,
+                };
+                if super::scope(bp, &frame, ctx) != Some(scope) { frame_error = Some("exact scope"); return; }
+                if begin { open(bp, &mut frame, ctx, 0, true); }
+                draw_editor(bp, ui, &mut frame, nav, false, false);
+            });
+            textures.finish(&mut output);
+            if log_first { eprintln!("quick-chat visit fixture: first frame consumed"); }
+            assert!(frame_error.is_none(), "{frame_error:?}");
+            assert!(actions.iter().all(|a| matches!(a, Action::Toast(_))), "Swap must never insert chat");
+            (actions.len(), output.shapes)
+        };
+
+        let cells = swap_rects(wide, scale).unwrap().1;
+        let save = cells[8].center();
+        assert_eq!(render(bp, wide, 17, true, vec![], quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, tap(cells[0].center()), quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, tap(cells[1].center()), quiet).0, 0);
+        let pair = || read(&ctx).unwrap().draft.unwrap().swap.unwrap().pair();
+        assert_eq!(pair(), Some((0, 1)));
+
+        for down in [cells[2].center(), outside] {
+            assert_eq!(render(bp, wide, 17, false,
+                vec![mouse(down, true), mouse(save, false)], quiet).0, 0);
             assert_eq!(pair(), Some((0, 1)));
-
-            for down in [cells[2].center(), outside] {
-                assert_eq!(render(&mut bp, wide, 17, false,
-                    vec![mouse(down, true), mouse(save, false)], quiet).0, 0);
-                assert_eq!(pair(), Some((0, 1)));
-            }
-            assert_eq!(render(&mut bp, wide, 17, false,
-                vec![touch(1, TouchPhase::Start, save), touch(2, TouchPhase::End, save)], quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, vec![touch(1, TouchPhase::Cancel, save)], quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, vec![
-                mouse(save, true), Event::PointerMoved(outside), mouse(save, false),
-            ], quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, vec![
-                mouse(cells[2].center(), true), touch(8, TouchPhase::Start, save),
-                mouse(save, false), touch(8, TouchPhase::End, save),
-            ], quiet).0, 0);
-            assert_eq!(render(&mut bp, wide, 17, false, tap(save), confirm).0, 0);
-            assert_eq!(pair(), Some((0, 1)));
-
-            assert_eq!(render(&mut bp, wide, 17, false, vec![mouse(save, true)], quiet).0, 0);
-            let new_save = swap_rects(reflow, scale).unwrap().1[8].center();
-            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
-            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, true)], quiet).0, 0);
-            i18n::set_language(i18n::Lang::SimplifiedChinese);
-            assert_eq!(render(&mut bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
-
-            // Both event streams report the same physical tap. Only one can
-            // reach the real offline-guarded CAS, and it leaves the draft live.
-            assert_eq!(render(&mut bp, reflow, 17, false, vec![
-                mouse(new_save, true), touch(3, TouchPhase::Start, new_save),
-                mouse(new_save, false), touch(3, TouchPhase::End, new_save), Event::PointerGone,
-            ], quiet).0, 1);
-            assert_eq!(render(&mut bp, reflow, 17, false, vec![], quiet).0, 0);
-            assert_eq!(pair(), Some((0, 1)));
-            assert!(read(&ctx).unwrap().current.as_ref() == Some(&before));
-
-            assert!(swap_rects(narrow, scale).is_none());
-            let cancel = narrow.center();
-            let (_, shapes) = render(&mut bp, narrow, 17, false, vec![], quiet);
-            assert!(shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Text(text) if text.galley.job.text == t!("Cancel"))));
-            assert_eq!(render(&mut bp, narrow, 17, false,
-                vec![mouse(outside, true), mouse(cancel, false)], quiet).0, 0);
-            assert_eq!(pair(), Some((0, 1)));
-            assert_eq!(render(&mut bp, narrow, 17, false, vec![touch(4, TouchPhase::Start, cancel)], quiet).0, 0);
-            assert_eq!(render(&mut bp, narrow, 17, false, vec![touch(4, TouchPhase::End, cancel)], quiet).0, 0);
-            assert!(read(&ctx).unwrap().draft.is_none());
-            assert_eq!(bp.focus.current, Some(swap_id()));
-            let rows = bp.scroller("rows");
-            assert_eq!((rows.pos, rows.target), origin);
-
-            render(&mut bp, wide, 17, true, vec![], quiet);
-            render(&mut bp, wide, 17, false, tap(cells[0].center()), quiet);
-            render(&mut bp, wide, 17, false, tap(cells[1].center()), quiet);
-            render(&mut bp, wide, 17, false, vec![mouse(save, true)], quiet);
-            assert_eq!(render(&mut bp, wide, 18, false, vec![mouse(save, false)], quiet).0, 0);
-            assert!(read(&ctx).unwrap().draft.is_none(), "a prior owner's gesture cannot survive a handoff");
         }
-        i18n::set_language(i18n::Lang::English);
-        println!("{DONE}");
+        assert_eq!(render(bp, wide, 17, false,
+            vec![touch(1, TouchPhase::Start, save), touch(2, TouchPhase::End, save)], quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, vec![touch(1, TouchPhase::Cancel, save)], quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, vec![
+            mouse(save, true), Event::PointerMoved(outside), mouse(save, false),
+        ], quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, vec![
+            mouse(cells[2].center(), true), touch(8, TouchPhase::Start, save),
+            mouse(save, false), touch(8, TouchPhase::End, save),
+        ], quiet).0, 0);
+        assert_eq!(render(bp, wide, 17, false, tap(save), confirm).0, 0);
+        assert_eq!(pair(), Some((0, 1)));
+
+        assert_eq!(render(bp, wide, 17, false, vec![mouse(save, true)], quiet).0, 0);
+        let new_save = swap_rects(reflow, scale).unwrap().1[8].center();
+        assert_eq!(render(bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
+        assert_eq!(render(bp, reflow, 17, false, vec![mouse(new_save, true)], quiet).0, 0);
+        i18n::set_language(i18n::Lang::SimplifiedChinese);
+        assert_eq!(render(bp, reflow, 17, false, vec![mouse(new_save, false)], quiet).0, 0);
+
+        // Both event streams report the same physical tap. Only one can
+        // reach the real offline-guarded CAS, and it leaves the draft live.
+        assert_eq!(render(bp, reflow, 17, false, vec![
+            mouse(new_save, true), touch(3, TouchPhase::Start, new_save),
+            mouse(new_save, false), touch(3, TouchPhase::End, new_save), Event::PointerGone,
+        ], quiet).0, 1);
+        assert_eq!(render(bp, reflow, 17, false, vec![], quiet).0, 0);
+        assert_eq!(pair(), Some((0, 1)));
+        assert!(read(&ctx).unwrap().current.as_ref() == Some(&before));
+
+        assert!(swap_rects(narrow, scale).is_none());
+        let cancel = narrow.center();
+        let (_, shapes) = render(bp, narrow, 17, false, vec![], quiet);
+        assert!(shapes.iter().any(|s| matches!(&s.shape,
+            egui::Shape::Text(text) if text.galley.job.text == t!("Cancel"))));
+        assert_eq!(render(bp, narrow, 17, false,
+            vec![mouse(outside, true), mouse(cancel, false)], quiet).0, 0);
+        assert_eq!(pair(), Some((0, 1)));
+        assert_eq!(render(bp, narrow, 17, false, vec![touch(4, TouchPhase::Start, cancel)], quiet).0, 0);
+        assert_eq!(render(bp, narrow, 17, false, vec![touch(4, TouchPhase::End, cancel)], quiet).0, 0);
+        assert!(read(&ctx).unwrap().draft.is_none());
+        assert_eq!(bp.focus.current, Some(swap_id()));
+        let rows = bp.scroller("rows");
+        assert_eq!((rows.pos, rows.target), origin);
+
+        render(bp, wide, 17, true, vec![], quiet);
+        render(bp, wide, 17, false, tap(cells[0].center()), quiet);
+        render(bp, wide, 17, false, tap(cells[1].center()), quiet);
+        render(bp, wide, 17, false, vec![mouse(save, true)], quiet);
+        assert_eq!(render(bp, wide, 18, false, vec![mouse(save, false)], quiet).0, 0);
+        assert!(read(&ctx).unwrap().draft.is_none(), "a prior owner's gesture cannot survive a handoff");
     }
 
     #[test]
