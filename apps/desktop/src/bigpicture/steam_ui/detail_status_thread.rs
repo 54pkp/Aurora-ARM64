@@ -1458,6 +1458,50 @@ mod tests {
         *state = client::State::default();
     }
 
+    // Event and Command are wide enums even for the two small replies used
+    // here. Do not reserve their debug-build temporaries in the frame that
+    // calls SteamApp::new, resets State, and constructs the second BigPicture.
+    #[inline(never)]
+    fn seed_reader_news(
+        state: &mut client::State, app_id: u32, viewer: u64, actor: u64, lang: &'static str,
+    ) -> DetailActivityTarget {
+        state.phase = client::state::Phase::LoggedIn;
+        state.link = client::Link::Online;
+        state.steam_id = viewer;
+        state.account = "fixture".into();
+        state.friends.insert(actor, model::Relationship::Friend);
+        state.personas.insert(actor, model::Persona {
+            steam_id: actor,
+            name: "Friend".into(),
+            ..Default::default()
+        });
+        state.apply(&client::Event::LaunchEpoch { owner: viewer, epoch: 2 });
+        state.family = Some(Ok(model::FamilyStatus {
+            role: model::FamilyRole::Adult,
+            family: Some(model::Family {
+                id: 2,
+                members: vec![model::FamilyMember {
+                    steam_id: viewer,
+                    role: model::FamilyRole::Adult,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let post = model::detail_social::AppUserNewsEvent {
+            app_id,
+            actor,
+            time: 101,
+            kind: model::detail_social::AppUserNewsKind::UserStatus("friend status 中文".into()),
+        };
+        let target = DetailActivityTarget::from_event(&post);
+        let client::Command::LoadAppUserNews { read, .. } = state.refresh_app_user_news(app_id, lang).unwrap()
+            else { panic!("detail news read ticket"); };
+        state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![post]) });
+        target
+    }
+
     #[inline(never)]
     fn synthetic_detail_reader_env(
         ctx: &Context,
@@ -1478,40 +1522,7 @@ mod tests {
         assert_eq!(detail_language(), lang);
         app.demo = false;
         reset_reader_state(&mut app.state);
-        app.state.phase = client::state::Phase::LoggedIn;
-        app.state.link = client::Link::Online;
-        app.state.steam_id = viewer;
-        app.state.account = "fixture".into();
-        app.state.friends.insert(actor, model::Relationship::Friend);
-        app.state.personas.insert(actor, model::Persona {
-            steam_id: actor,
-            name: "Friend".into(),
-            ..Default::default()
-        });
-        app.state.apply(&client::Event::LaunchEpoch { owner: viewer, epoch: 2 });
-        app.state.family = Some(Ok(model::FamilyStatus {
-            role: model::FamilyRole::Adult,
-            family: Some(model::Family {
-                id: 2,
-                members: vec![model::FamilyMember {
-                    steam_id: viewer,
-                    role: model::FamilyRole::Adult,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            }),
-            ..Default::default()
-        }));
-        let post = model::detail_social::AppUserNewsEvent {
-            app_id,
-            actor,
-            time: 101,
-            kind: model::detail_social::AppUserNewsKind::UserStatus("friend status 中文".into()),
-        };
-        let target = DetailActivityTarget::from_event(&post);
-        let client::Command::LoadAppUserNews { read, .. } = app.state.refresh_app_user_news(app_id, lang).unwrap()
-            else { panic!("detail news read ticket"); };
-        app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![post]) });
+        let target = seed_reader_news(&mut app.state, app_id, viewer, actor, lang);
 
         let mut bp = boxed_reader_bigpicture();
         bp.active = true;
@@ -1910,7 +1921,17 @@ mod tests {
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
             let (mut app, mut bp, origin, family) = synthetic_detail_reader_env(&ctx, 42, scale);
+            replay(&ctx, &mut textures, &mut bp, &mut app, origin, family, scale, view, draft);
+        }
 
+        // The host constructor may use a sizeable return slot. Build both
+        // boxed fixtures before entering the nine-frame replay, not below it.
+        #[inline(never)]
+        fn replay(
+            ctx: &Context, textures: &mut crate::test_textures::FrameTextures,
+            bp: &mut BigPicture, app: &mut SteamApp, origin: Origin, family: u64,
+            scale: f32, view: Rect, draft: &str,
+        ) {
             let run_retire = |ctx: &Context,
                               textures: &mut crate::test_textures::FrameTextures,
                               bp: &mut BigPicture,
@@ -1955,11 +1976,11 @@ mod tests {
             };
 
             // 1. Focused editor -> focus_only_blur holds editor/draft/cursor while retiring ParkedReply -> refocus keeps draft/cursor.
-            let (stored, expected_cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, true, false, 1.0).is_none());
-            assert!(saved(&ctx).is_some());
+            let (stored, expected_cursor) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
+            assert!(run_retire(ctx, textures, bp, app, true, false, 1.0).is_none());
+            assert!(saved(ctx).is_some());
 
-            put_parked(&ctx, ParkedReply {
+            put_parked(ctx, ParkedReply {
                 origin,
                 family,
                 text: "parked draft".into(),
@@ -1968,64 +1989,77 @@ mod tests {
                 target: 24.0,
                 scale,
             });
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 2.0).is_none());
-            assert!(saved(&ctx).is_some(), "focus_only_blur must hold active detail editor at scale={scale}");
-            assert!(take_parked(&ctx, origin, Some(family)).is_none(), "ParkedReply must still retire on blur");
+            assert!(run_retire(ctx, textures, bp, app, false, false, 2.0).is_none());
+            assert!(saved(ctx).is_some(), "focus_only_blur must hold active detail editor at scale={scale}");
+            assert!(take_parked(ctx, origin, Some(family)).is_none(), "ParkedReply must still retire on blur");
             {
                 let reader = stored.lock().unwrap();
                 assert!(reader.actions.editor.is_some());
                 assert_eq!(reader.actions.draft, draft);
                 assert_eq!(reader.actions.cursor, expected_cursor);
+                assert!(!reader.actions.sending && reader.actions.pending.is_none() && reader.intent.is_none(),
+                    "losing focus must not submit the draft");
             }
             // Refocus back to window: draft and cursor remain intact.
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, true, false, 3.0).is_none());
-            assert!(saved(&ctx).is_some());
+            assert!(run_retire(ctx, textures, bp, app, true, false, 3.0).is_none());
+            assert!(saved(ctx).is_some());
             {
                 let reader = stored.lock().unwrap();
                 assert!(reader.actions.editor.is_some());
                 assert_eq!(reader.actions.draft, draft);
                 assert_eq!(reader.actions.cursor, expected_cursor);
+                assert!(!reader.actions.sending && reader.actions.pending.is_none() && reader.intent.is_none(),
+                    "regaining focus must not submit the draft");
             }
 
             // 2. Minimized while editing -> retires immediately and clears draft.
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, true, 4.0).is_some());
-            assert!(saved(&ctx).is_none());
+            assert!(run_retire(ctx, textures, bp, app, false, true, 4.0).is_some());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 3. Lost access while focus_only_blur -> retires immediately.
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, false);
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 5.0).is_some());
-            assert!(saved(&ctx).is_none());
+            let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, false);
+            assert!(run_retire(ctx, textures, bp, app, false, false, 5.0).is_some());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 4. Non-editing blur -> retires immediately.
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 6.0).is_some());
-            assert!(saved(&ctx).is_none());
+            let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, false, true);
+            assert!(run_retire(ctx, textures, bp, app, false, false, 6.0).is_some());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 5. Popup occlusion (QAM) while blurred editor -> retires immediately.
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
-            bp.open_quick_access(&ctx, crate::bigpicture::quick_access::Section::System, 7.0);
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 7.0).is_some());
-            assert!(saved(&ctx).is_none());
+            let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
+            bp.open_quick_access(ctx, crate::bigpicture::quick_access::Section::System, 7.0);
+            assert!(bp.quick_access.is_some(), "the observed blur is actually occluded by QAM");
+            assert!(run_retire(ctx, textures, bp, app, false, false, 7.0).is_some());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
-            bp.quick_access = None;
+            clear_qam(bp);
 
             // 6. Tab switch while blurred editor -> retires immediately.
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
             bp.steam_detail_tab = DetailTab::GameInfo;
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 8.0).is_some());
-            assert!(saved(&ctx).is_none());
+            assert!(run_retire(ctx, textures, bp, app, false, false, 8.0).is_some());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
             bp.steam_detail_tab = DetailTab::Activity;
 
             // 7. Game switch while blurred editor -> retires immediately.
-            let (stored, _) = install_synthetic_reader(&ctx, &app, origin, scale, draft, true, true);
+            let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
             bp.open(Page::Game(99), 9.0);
-            assert!(run_retire(&ctx, &mut textures, &mut bp, &mut app, false, false, 9.0).is_none());
-            assert!(saved(&ctx).is_none());
+            assert!(run_retire(ctx, textures, bp, app, false, false, 9.0).is_none());
+            assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
+        }
+
+        // QuickAccess embeds the native panels by value. At opt-level 0 an
+        // assignment can reserve an Option<QuickAccess> temporary even for
+        // None. The slot must not be live while opening QAM or running egui.
+        #[inline(never)]
+        fn clear_qam(bp: &mut BigPicture) {
+            bp.quick_access = None;
         }
     }
 
