@@ -2178,6 +2178,269 @@ mod tests {
         assert_eq!(n.queue.len(), 1, "equal title and numeric ID in a new AppId are independent");
     }
 
+
+    #[test]
+    fn w53_unlock_same_locale_reentry_expiry_and_scaled_real_paint() {
+        use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot, PerfOverlayLevel};
+        use crate::bigpicture::steam_skin_overlay::{self as skin, GuideScreenshotHint, TOAST_HEIGHT};
+        use super::super::{HudQuiet, paint_game_notice_stack, paint_hook_perf_panel, sync_overlay_active_skin_ctx};
+        use client::{Event, State};
+        use egui::{FontData, FontDefinitions, FontFamily, Shape};
+        use std::sync::Arc;
+
+        const A: AppId = 2_089_002_401;
+        const B: AppId = A + 1;
+        const KEY: u32 = 17;
+        for (lang, steam_lang, title, description) in [
+            (i18n::Lang::English, "english",
+                "An unexpected triumph beyond the northern mountains and ancient fortresses",
+                "Recovered the hidden map and returned safely before the ancient gates closed."),
+            (i18n::Lang::SimplifiedChinese, "schinese",
+                "翻越北方崇山峻岭并寻回失落城堡深处的古代宝藏与星空下的秘密地图",
+                "在城门关闭之前寻找城堡里失落的宝藏并安全返回最初启程的营地。"),
+        ] {
+            for scale in [1.0_f32, 1.5] {
+                crate::builtin::with_language(lang, || {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    // Actual bundled fonts only: the CJK fixture supplies Han glyphs
+                    // rather than testing with missing-character boxes/system fonts.
+                    let mut fonts = FontDefinitions::default();
+                    for (name, bytes) in [
+                        ("unlock-bold", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-Bold.ttf"))[..]),
+                        ("unlock-semi", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/fonts/Inter-SemiBold.ttf"))[..]),
+                        ("unlock-han", &include_bytes!("../bigpicture/steam_ui/sort_font_w52/DroidSansFallback-W52.ttf")[..]),
+                        ("unlock-icons", &include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../crates/ui/assets/Phosphor.ttf"))[..]),
+                    ] {
+                        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
+                    }
+                    fonts.families.entry(FontFamily::Proportional).or_default().push("unlock-han".into());
+                    for (family, name) in [("bold", "unlock-bold"), ("semibold", "unlock-semi"), ("medium", "unlock-semi")] {
+                        fonts.families.insert(FontFamily::Name(family.into()),
+                            vec![name.into(), "unlock-han".into(), "unlock-icons".into()]);
+                    }
+                    ctx.set_fonts(fonts);
+                    sync_overlay_active_skin_ctx(&ctx, true);
+                    let theme = Theme::aurora();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0) / scale);
+                    let perf = PerfHudSnapshot { native_fps: Some(60.0), ..Default::default() };
+                    let at = Instant::now() + Duration::from_secs(30);
+                    let obs = NativeHookAchievements {
+                        scope: Some(HookAchievementScope { owner: 11, login: 5, app: A, launch: 9 }),
+                        output: Some(HookAchievementOutput { connection: 1, output: 2, resource: 3, peer: 4, birth: 5 }),
+                    };
+                    let obscured = NativeHookAchievements { scope: obs.scope, output: None };
+
+                    // Same reducer and receipt branches as g13_02, with explicit
+                    // Unix and monotonic timestamps (never reset visible_until).
+                    let mut state = State::default();
+                    let mut n = Notifications::default();
+                    n.start_at(A, 100);
+                    let snapshot = |app_id, row: Achievement| Event::Achievements {
+                        app_id, language: steam_lang.into(), result: Ok(vec![row]),
+                    };
+                    let consume = |state: &mut State, n: &mut Notifications, event: Event, second: u64| {
+                        let now = at + Duration::from_secs(second);
+                        match &event {
+                            Event::GameAchievementsUnlocked { app_id, achievements } =>
+                                n.enqueue_stored_at(*app_id, achievements, now, 100 + second),
+                            Event::AchievementUnlocks { app_id, since, achievements } =>
+                                n.enqueue_at(*app_id, *since, achievements, now, 100 + second),
+                            _ => {}
+                        }
+                        state.apply(&event);
+                    };
+                    let mut render = |n: &mut Notifications, time: Instant, observation: NativeHookAchievements,
+                                      prompt: bool, sync_root: bool| {
+                        if sync_root {
+                            n.sync_native_hook(observation, &ctx, time);
+                        }
+                        let mut panel = None;
+                        let mut stack = StackFootprint::default();
+                        let mut guide = None;
+                        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            panel = paint_hook_perf_panel(ui.ctx(), PerfOverlayLevel::FpsOnly, &perf, HudCorner::TopRight,
+                                observation.scope.map_or((A, 9), |s| (s.app, s.launch)), [None; 2]);
+                            let mut placement = ToastPlacement::new(ui.ctx().content_rect(), Align2::RIGHT_TOP, false);
+                            placement.hook_perf = panel;
+                            stack = paint_game_notice_stack(n, observation.visible(), Some(observation),
+                                HudQuiet::default().allowed(&[]), false, true, ui.ctx(), &theme,
+                                1.0, time, true, true, placement, true, false);
+                            if prompt {
+                                // Covered view: real controller prompt painter,
+                                // not a fabricated action in the achievement card.
+                                guide = Some(skin::paint_chord_sheet(ui.painter(), screen, 1.0,
+                                    GuideScreenshotHint::Unavailable));
+                            }
+                        });
+                        textures.finish(&mut out);
+                        (panel, stack, guide, out)
+                    };
+
+                    let locate = |out: &egui::FullOutput, copy: &str| {
+                        out.shapes.iter().filter(|shape| matches!(&shape.shape, Shape::Text(t)
+                            if t.galley.job.text == copy)).cloned().collect::<Vec<_>>()
+                    };
+                    let verify_ink = |out: &egui::FullOutput, copy: &str, panel: Rect, card: Rect, max_rows| {
+                        let shapes = locate(out, copy);
+                        assert_eq!(shapes.len(), 1, "one real visible label: {copy}");
+                        let layer = &shapes[0];
+                        let Shape::Text(text) = &layer.shape else { panic!("actual text expected"); };
+                        assert!(!text.galley.rows.is_empty() && text.galley.rows.len() <= max_rows);
+                        let ink = layer.shape.visual_bounding_rect();
+                        assert!(ink.is_positive() && layer.clip_rect.expand(0.5).contains_rect(ink));
+                        assert!(card.expand(0.5).contains_rect(ink) && !panel.intersect(ink).is_positive());
+                        let mut drawn = false;
+                        for part in ctx.tessellate(shapes, out.pixels_per_point) {
+                            if let egui::epaint::Primitive::Mesh(mesh) = part.primitive {
+                                let mut b = Rect::NOTHING;
+                                for vertex in mesh.vertices.iter().filter(|v| v.color.a() > 0) {
+                                    b.extend_with(vertex.pos);
+                                }
+                                let b = b.intersect(part.clip_rect);
+                                if b.is_positive() {
+                                    assert!(card.expand(0.5).contains_rect(b) && !panel.intersect(b).is_positive());
+                                    drawn = true;
+                                }
+                            }
+                        }
+                        assert!(drawn, "the real galley must produce visible mesh ink: {copy}");
+                        ink
+                    };
+                    let assert_empty = |stack: StackFootprint, out: &egui::FullOutput| {
+                        assert_eq!(stack.count, 0);
+                        assert!(stack.occupied.is_none());
+                        assert!(locate(out, title).is_empty());
+                        assert!(locate(out, t!("Achievement unlocked")).is_empty());
+                        assert!(locate(out, icons::TROPHY).is_empty());
+                    };
+
+                    let a = Achievement { name: title.into(), description: description.into(),
+                        unlocked: true, unlock_time: 100, ..Default::default() };
+                    consume(&mut state, &mut n, snapshot(A, Achievement { unlocked: false, ..a.clone() }), 0);
+                    consume(&mut state, &mut n, snapshot(A, a.clone()), 0);
+                    consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: A,
+                        achievements: vec![a.clone()] }, 0);
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY, a.clone())] }, 0);
+
+                    let (panel, stack, _, out) = render(&mut n, at, obs, false, true);
+                    let panel = panel.expect("real performance panel");
+                    let card = stack.occupied.expect("one actual achievement card");
+                    assert_eq!(stack.count, 1);
+                    assert!(card.height() > TOAST_HEIGHT && !card.intersect(panel).is_positive(),
+                        "a long title/body must reserve real expanded height rather than clip the nominal card");
+                    let title_ink = verify_ink(&out, title, panel, card, 2);
+                    let body_ink = verify_ink(&out, description, panel, card, 2);
+                    assert!(title_ink.bottom() <= body_ink.top());
+                    verify_ink(&out, t!("Achievement unlocked"), panel, card, 1);
+                    verify_ink(&out, icons::TROPHY, panel, card, 1);
+                    let first_id = n.active.front().unwrap().id;
+                    assert_eq!(n.active.front().unwrap().visible_until.get(), Some(at + TOAST_DURATION));
+
+                    // Manual reload of same language + repeated typed poll and
+                    // immediate event must not generate a second card or reset age.
+                    consume(&mut state, &mut n, snapshot(A, a.clone()), 1);
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY, a.clone())] }, 1);
+                    consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: A,
+                        achievements: vec![a.clone()] }, 1);
+                    let (panel, stack, _, out) = render(&mut n, at + Duration::from_secs(1), obs, false, true);
+                    assert_eq!(stack.count, 1);
+                    verify_ink(&out, title, panel.unwrap(), stack.occupied.unwrap(), 2);
+                    assert_eq!(n.active.front().unwrap().id, first_id);
+                    assert_eq!(n.active.front().unwrap().visible_until.get(), Some(at + TOAST_DURATION));
+                    assert_eq!(state.achievements.get(&A), Some(&(1, 1)));
+                    assert_eq!(state.achievement_list.get(&A).and_then(|x| x.as_ref().ok()).unwrap().len(), 1);
+
+                    // Leave the visible output, preserving the same authenticated
+                    // visit. Use an actual controller prompt on the covered frame.
+                    let (_, stack, guide, out) = render(&mut n, at + Duration::from_secs(2), obscured, true, true);
+                    assert_empty(stack, &out);
+                    let guide = guide.expect("actual covered-view chord prompt");
+                    let prompt = t!("Hold STEAM / Guide and press a button");
+                    let prompt_shapes = locate(&out, prompt);
+                    assert_eq!(prompt_shapes.len(), 1);
+                    let layer = &prompt_shapes[0];
+                    let ink = layer.shape.visual_bounding_rect();
+                    assert!(ink.is_positive() && guide.header_rect.expand(0.5).contains_rect(ink)
+                        && layer.clip_rect.expand(0.5).contains_rect(ink));
+                    consume(&mut state, &mut n, snapshot(A, a.clone()), 3);
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY, a.clone())] }, 3);
+                    // Paint cannot grant a retired output by itself, then the
+                    // same ROOT-authenticated visit returns without replay.
+                    for sync in [false, true] {
+                        let (_, stack, _, out) = render(&mut n, at + Duration::from_secs(3), obs, false, sync);
+                        assert_empty(stack, &out);
+                    }
+
+                    // A different confirmed award starts its own real paint
+                    // clock. At the exact deadline no raw or tessellated title
+                    // survives, even if the last cleanup tick hasn't run.
+                    let second_title = format!("{title} II");
+                    let b = Achievement { name: second_title.clone(), unlock_time: 104, ..a.clone() };
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY + 1, b.clone())] }, 4);
+                    let (panel, stack, _, out) = render(&mut n, at + Duration::from_secs(4), obs, false, true);
+                    assert_eq!(stack.count, 1);
+                    verify_ink(&out, &second_title, panel.unwrap(), stack.occupied.unwrap(), 2);
+                    assert_eq!(n.active.front().unwrap().visible_until.get(),
+                        Some(at + Duration::from_secs(4) + TOAST_DURATION));
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY + 1, b)] }, 9);
+                    for sync in [false, true] {
+                        let (_, stack, _, out) = render(&mut n, at + Duration::from_secs(9), obs, false, sync);
+                        assert_empty(stack, &out);
+                        assert!(locate(&out, &second_title).is_empty());
+                    }
+
+                    // A never-painted dated receipt expires on its original
+                    // pending TTL while covered; a duplicate cannot resurrect it.
+                    let (_, stack, _, out) = render(&mut n, at + Duration::from_secs(12), obscured, false, true);
+                    assert_empty(stack, &out);
+                    let late = Achievement { name: "Unpainted TTL fixture".into(), unlock_time: 112, ..a.clone() };
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY + 2, late.clone())] }, 12);
+                    let expiry = at + Duration::from_secs(12) + PENDING_TOAST_TTL;
+                    let (_, stack, _, out) = render(&mut n, expiry, obs, false, true);
+                    assert_empty(stack, &out);
+                    assert!(locate(&out, &late.name).is_empty());
+                    consume(&mut state, &mut n, Event::GameAchievementsUnlocked { app_id: A,
+                        achievements: vec![late.clone()] }, 33);
+                    let (_, stack, _, out) = render(&mut n, at + Duration::from_secs(33), obs, false, true);
+                    assert_empty(stack, &out);
+                    assert!(locate(&out, &late.name).is_empty());
+
+                    // New app reuses numeric KEY legitimately; stale A poll
+                    // cannot paint or update B's achievement list.
+                    n.start_at(B, 140);
+                    let other = NativeHookAchievements {
+                        scope: Some(HookAchievementScope { app: B, launch: 10, ..obs.scope.unwrap() }),
+                        output: obs.output,
+                    };
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: A, since: 100,
+                        achievements: vec![(KEY, a.clone())] }, 40);
+                    let (_, stack, _, out) = render(&mut n, at + Duration::from_secs(40), other, false, true);
+                    assert_empty(stack, &out);
+                    assert!(state.achievements.get(&B).is_none());
+                    let own = Achievement { unlock_time: 140, ..a.clone() };
+                    consume(&mut state, &mut n, Event::AchievementUnlocks { app_id: B, since: 140,
+                        achievements: vec![(KEY, own.clone())] }, 40);
+                    let (panel, stack, _, out) = render(&mut n, at + Duration::from_secs(40), other, false, true);
+                    assert_eq!(stack.count, 1);
+                    verify_ink(&out, title, panel.unwrap(), stack.occupied.unwrap(), 2);
+                    assert!(state.achievements.get(&B).is_none(), "cue is not a list completion");
+                    consume(&mut state, &mut n, snapshot(B, own), 40);
+                    assert_eq!(state.achievements.get(&B), Some(&(1, 1)));
+                    assert_eq!(state.achievements.get(&A), Some(&(1, 1)));
+                });
+            }
+        }
+    }
+
     #[test]
     fn w45_dated_poll_keeps_its_age_across_wait_and_app_switch() {
         let mut n = Notifications::default();
