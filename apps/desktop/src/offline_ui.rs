@@ -1588,6 +1588,63 @@ pub fn account_items(app: &mut SteamApp, ui: &mut Ui, t: &Theme) {
     ui.separator();
 }
 
+fn offline_page_primary(
+    ui: &mut Ui, t: &Theme, page: &str, scope: Option<LinkUiScope>,
+    face: Option<crate::bigpicture::quick_access::DesktopOnlineAction>, reconnecting: bool, lang: i18n::Lang,
+) -> egui::Response {
+    use crate::bigpicture::quick_access::DesktopOnlineAction as Face;
+    let (icon, key) = match face {
+        Some(Face::Account(_)) => (icons::USER_CIRCLE, "Sign in again to go online."),
+        Some(Face::Waiting) => (icons::GLOBE, "Pending"),
+        _ if reconnecting => (icons::GLOBE, "Try again now"),
+        _ => (icons::GLOBE, "Go online"),
+    };
+    let label = i18n::tr_for_language(lang, key);
+    // Replacing the intent or its authenticated scope also replaces its
+    // widget ID: a press cannot release onto a different action.
+    ui.push_id(("steam-link-page", page, scope, face), |ui| {
+        ui.add_enabled_ui(scope.is_some() && (reconnecting || matches!(face, Some(Face::Connect | Face::Account(_)))), |ui| {
+            w::button(ui, t, Some(icon), label, w::Kind::Primary, w::Size::Md)
+        }).inner
+    }).inner
+}
+
+#[cfg(test)]
+#[test]
+fn w53_desktop_offline_primary_release_cannot_cross_the_typed_face() {
+    use crate::bigpicture::quick_access::DesktopOnlineAction as Face;
+    use egui::{Event, Modifiers, PointerButton, RawInput, Rect, pos2};
+    assert!(!needs_steam("library") && needs_steam("store") && needs_steam("community"));
+    for (lang, factor) in [(i18n::Lang::English, 1.0), (i18n::Lang::English, 1.5),
+        (i18n::Lang::SimplifiedChinese, 1.0), (i18n::Lang::SimplifiedChinese, 1.5)] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.set_zoom_factor(factor);
+        let theme = Theme::default();
+        let mut paint = |face, owner, events: Vec<Event>| {
+            let mut result = None;
+            let mut out = ctx.run_ui(RawInput { events, screen_rect: Some(Rect::from_min_size(
+                pos2(0.0, 0.0), vec2(560.0, 220.0))), ..Default::default() }, |ui| {
+                let r = offline_page_primary(ui, &theme, "store", Some((owner, 2, 9, 1)), Some(face), false, lang);
+                result = Some((r.id, r.rect.center(), r.clicked()));
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            result.unwrap()
+        };
+        let (id, point, _) = paint(Face::Connect, 7, vec![]);
+        let edge = |p, pressed| Event::PointerButton { pos:p, button:PointerButton::Primary, pressed, modifiers:Modifiers::NONE };
+        assert!(!paint(Face::Connect, 7, vec![Event::PointerMoved(point),edge(point,true)]).2);
+        let (guidance, account, clicked) = paint(Face::Account(1), 7, vec![edge(point,false)]);
+        assert_ne!(id, guidance);
+        assert!(!clicked);
+        assert!(!paint(Face::Account(1), 7, vec![Event::PointerMoved(account),edge(account,true)]).2);
+        assert!(!paint(Face::Connect, 8, vec![edge(account,false)]).2);
+        let (_,fresh,_) = paint(Face::Connect, 8, vec![]);
+        assert!(!paint(Face::Connect, 8, vec![Event::PointerMoved(fresh),edge(fresh,true)]).2);
+        assert!(paint(Face::Connect, 8, vec![edge(fresh,false)]).2);
+    }
+}
+
 /// Explain why a Steam-only page is unavailable. The Library link is a
 /// browsing route, not proof that any installed game can currently launch.
 pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
@@ -1615,19 +1672,19 @@ pub fn page(app: &mut SteamApp, ui: &mut Ui, page: &str) -> bool {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             ui.add_space(clamp_finite_space((ui.available_width() - 340.0) / 2.0));
-            let label = if status == SteamSurfaceStatus::Reconnecting {
-                t!("Try again now")
-            } else {
-                t!("Go online")
-            };
+            use crate::bigpicture::quick_access::{desktop_online_action, issue_desktop_online, DesktopOnlineAction as Face};
             let scope = live_link_ui_scope(app);
-            let clicked = ui.push_id(("steam-link-page", page, scope), |ui| {
-                ui.add_enabled_ui(scope.is_some(), |ui| {
-                    w::button(ui, &t, Some(icons::GLOBE), label, w::Kind::Primary, w::Size::Md).clicked()
-                }).inner
-            }).inner;
-            if clicked && scope.is_some() && live_link_ui_scope(app) == scope {
-                app.client.send(Command::GoOnline);
+            let face = desktop_online_action(app);
+            let reconnecting = status == SteamSurfaceStatus::Reconnecting;
+            let clicked = offline_page_primary(ui, &t, page, scope, face, reconnecting, i18n::language()).clicked();
+            if clicked && !ui.ctx().will_discard() && ui.input(|i| i.focused)
+                && scope.is_some() && live_link_ui_scope(app) == scope && desktop_online_action(app) == face {
+                match face {
+                    Some(Face::Connect) => issue_desktop_online(app, ui.ctx()),
+                    Some(Face::Account(_)) => app.navigate("settings".into(), Some("account-details".into())),
+                    None if reconnecting => app.client.send(Command::GoOnline),
+                    _ => {}
+                }
             }
             if w::button(ui, &t, Some(icons::BOOKS), t!("Library"), w::Kind::Secondary, w::Size::Md).clicked() {
                 app.navigate("library".into(), None);
