@@ -717,10 +717,10 @@ mod tests {
                     assert_eq!(focus.focused(), Some((row, Place::Page)));
                     assert_eq!(ui.ctx().read_response(id).is_some(), pane.contains_rect(row));
                 });
+                textures.finish(&mut out);
                 let painted = out.shapes.iter().any(|shape| matches!(&shape.shape,
                     egui::Shape::Text(t) if t.galley.job.text == t!("More options")));
                 assert_eq!(painted, pane.contains_rect(row));
-                textures.finish(&mut out);
                 activated
             };
             let at = pos2(row.center().x, pane.bottom() - 4.0);
