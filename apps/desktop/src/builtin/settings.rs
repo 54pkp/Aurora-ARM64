@@ -2,6 +2,8 @@
 
 use i18n::t;
 pub(super) mod account_web;
+// Present even when covered (None); only the actual embedded paint grants a visit.
+pub(crate) const FAMILY_WEB_VISIT_TAG: &str = "aurora.bp.family.web-visible-visit";
 use account_web::Site;
 use client::Command;
 use egui::{Align, Layout, Margin, Sense, Ui, vec2};
@@ -346,35 +348,10 @@ impl Extension for Settings {
     fn page(&mut self, page: &str, ui: &mut Ui, ctx: &mut Ctx) {
         let t = ctx.theme.clone();
         if page == "bp-family-management" {
-            // Reuse the account-bound FamilyGroups view and its confirmations,
-            // not the desktop settings rail or a second family state machine.
-            use crate::bigpicture::gap8::{FAMILY_HEADER_TAG, FamilyHeader};
-            let header = ui.stack().info.tags.get_any(FAMILY_HEADER_TAG)
-                .and_then(|v| v.downcast_ref::<FamilyHeader>()).copied();
-            egui::ScrollArea::vertical().id_salt("bp-family-body").show(ui, |ui| {
-                if let Some(h) = header {
-                    // This passive public header scrolls out with the same form.
-                    // Never reserve a fixed overlay above native inputs/confirmation.
-                    let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), h.height), Sense::hover());
-                    let p = ui.painter_at(banner);
-                    let account = t!("Account details");
-                    let family = t!("Family management");
-                    p.text(banner.min + vec2(0.0,h.account_y), egui::Align2::LEFT_TOP,
-                        account, w::font_bold(33.0 * h.unit), t.text_dim);
-                    p.text(banner.min + vec2(0.0,h.title_y), egui::Align2::LEFT_TOP,
-                        family, w::font_bold(42.0 * h.unit), t.text);
-                }
-                self.acct.family_page(ui, &t, ctx, true, header.is_some());
-                // Keep the active, native control visible while traversing a
-                // long roster. Never scroll the base form to a modal's widget.
-                if let Some(id) = ui.memory(|m| m.focused())
-                    && let Some(r) = ui.ctx().read_response(id)
-                    && r.layer_id == ui.layer_id() && r.gained_focus() {
-                    r.scroll_to_me(None);
-                }
-            });
+            embedded_family_page(&mut self.acct, ui, &t, ctx);
             return;
         }
+        self.acct.web.bind_surface(account_web::Surface::Desktop);
         egui::Panel::left("settings-nav")
             .exact_size(240.0)
             .resizable(false)
@@ -442,6 +419,106 @@ impl Extension for Settings {
             });
         });
         self.acct.web.show(ui, &t, ctx);
+    }
+}
+
+fn embedded_family_page(acct: &mut super::settings_account::AccountPages, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
+    // Reuse the account-bound FamilyGroups view and its confirmations,
+    // not the desktop settings rail or a second family state machine.
+    use crate::bigpicture::gap8::{FAMILY_HEADER_TAG, FamilyHeader};
+    let visit = ui.stack().info.tags.get_any(FAMILY_WEB_VISIT_TAG)
+        .and_then(|v| v.downcast_ref::<Option<u64>>()).copied().flatten();
+    acct.web.bind_surface(visit.map_or(account_web::Surface::Covered, account_web::Surface::Family));
+    let header = ui.stack().info.tags.get_any(FAMILY_HEADER_TAG)
+        .and_then(|v| v.downcast_ref::<FamilyHeader>()).copied();
+    egui::ScrollArea::vertical().id_salt("bp-family-body").show(ui, |ui| {
+        if let Some(h) = header {
+            // This passive public header scrolls out with the same form.
+            // Never reserve a fixed overlay above native inputs/confirmation.
+            let (banner, _) = ui.allocate_exact_size(vec2(ui.available_width(), h.height), Sense::hover());
+            let p = ui.painter_at(banner);
+            let account = t!("Account details");
+            let family = t!("Family management");
+            p.text(banner.min + vec2(0.0,h.account_y), egui::Align2::LEFT_TOP,
+                account, w::font_bold(33.0 * h.unit), t.text_dim);
+            p.text(banner.min + vec2(0.0,h.title_y), egui::Align2::LEFT_TOP,
+                family, w::font_bold(42.0 * h.unit), t.text);
+        }
+        acct.family_page(ui, t, ctx, true, header.is_some());
+        // Keep the active, native control visible while traversing a
+        // long roster. Never scroll the base form to a modal's widget.
+        if let Some(id) = ui.memory(|m| m.focused())
+            && let Some(r) = ui.ctx().read_response(id)
+            && r.layer_id == ui.layer_id() && r.gained_focus() {
+            r.scroll_to_me(None);
+        }
+    });
+    // Publish actual presentation after both the native form and its child
+    // have consumed this frame, including cancellation or a retired visit.
+    let web_open = acct.web.show(ui, t, ctx);
+    let key = egui::Id::unique("bp_family_submodal_open");
+    ui.ctx().data_mut(|d| {
+        let native = d.get_temp::<bool>(key).unwrap_or(false);
+        d.insert_temp(key, native || web_open);
+    });
+}
+
+#[cfg(test)]
+pub(in crate::builtin) mod family_render_fixture {
+    use super::*;
+    use super::super::settings_account::AccountPages;
+
+    pub(in crate::builtin) struct Frames {
+        pub(in crate::builtin) gui: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        theme: Theme,
+        local: local::LocalState,
+        client: client::Client,
+        commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        size: egui::Vec2,
+        tick: u64,
+    }
+
+    impl Frames {
+        pub(in crate::builtin) fn new(width: f32, zoom: f32) -> Self {
+            let gui = egui::Context::default();
+            ui::install_fonts(&gui);
+            gui.set_zoom_factor(zoom);
+            let (sender, commands) = tokio::sync::mpsc::unbounded_channel();
+            Self { gui, textures: Default::default(), theme: Theme::default(), local: Default::default(),
+                client: client::Client::from_sender(sender), commands, size: vec2(width, 820.0), tick: 0 }
+        }
+
+        pub(in crate::builtin) fn paint(&mut self, acct: &mut AccountPages, state: &client::State,
+            visit: Option<u64>, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+            self.tick += 1;
+            let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+                focused: true, events, time: Some(self.tick as f64 * 0.05), ..Default::default() };
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let mut ctx = Ctx::new(state, &self.local, &self.theme, 1.0, &self.client, &mut registry, &mut actions);
+            let mut out = self.gui.run_ui(raw, |ui| {
+                let tags = egui::UiStackInfo::default().with_tag_value(FAMILY_WEB_VISIT_TAG, visit);
+                let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(ui.available_rect_before_wrap()).ui_stack_info(tags));
+                embedded_family_page(acct, &mut inner, &self.theme, &mut ctx);
+            });
+            self.textures.finish(&mut out);
+            assert!(actions.is_empty(), "no external/native action in the offline fixture");
+            assert!(self.commands.try_recv().is_err(), "no Steam command in the presentation fixture");
+            fn collect(shape: &egui::Shape, clip: egui::Rect, list: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        let center = t.galley.mesh_bounds.translate(t.pos.to_vec2()).center();
+                        if clip.contains(center) { list.push((t.galley.text().into(), center)); }
+                    }
+                    egui::Shape::Vec(items) => for child in items { collect(child, clip, list); },
+                    _ => {}
+                }
+            }
+            let mut rows = Vec::new();
+            for clipped in &out.shapes { collect(&clipped.shape, clipped.clip_rect, &mut rows); }
+            rows
+        }
     }
 }
 

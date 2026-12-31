@@ -142,6 +142,27 @@ fn copy_occupancy_summary(pool: &client::family::CopyOccupancy, owners: &[SteamI
     Some(line)
 }
 
+struct NativeFamilyVisit {
+    owner: SteamId,
+    epoch: u64,
+    attempt: Option<u64>,
+    key: Option<std::sync::Weak<()>>,
+}
+
+impl NativeFamilyVisit {
+    fn current(state: &client::State) -> Self {
+        Self { owner: family_owner(state), epoch: state.launch_epoch, attempt: state.connection_attempt,
+            key: state.inventory_access.as_ref().map(std::sync::Arc::downgrade) }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.owner == other.owner && self.epoch == other.epoch && self.attempt == other.attempt
+            && match (&self.key, &other.key) {
+                (Some(a), Some(b)) => a.ptr_eq(b), (None, None) => true, _ => false,
+            }
+    }
+}
+
 pub struct AccountPages {
     pub view: AccountView,
     pub(super) web: Handoff,
@@ -163,6 +184,7 @@ pub struct AccountPages {
     family_confirm_fresh: bool,
     family_busy: bool,
     family_owner: SteamId,
+    family_visit: Option<NativeFamilyVisit>,
     family_pending: bool,
     family_entry_focus: bool,
     /// Temporary focus owner for the embedded offline/loading status only.
@@ -194,6 +216,7 @@ impl Default for AccountPages {
             family_confirm_fresh: false,
             family_busy: false,
             family_owner: 0,
+            family_visit: None,
             family_pending: false,
             family_entry_focus: false,
             family_status_focus: None,
@@ -287,6 +310,23 @@ fn shared_game_ownership_label(
 
 fn family_matches(me: SteamId, status: &model::FamilyStatus) -> bool {
     client::family::status_matches_viewer(me, status)
+}
+
+// Compare to the ordered reducer, not just the Steam ID in a late reply.
+fn current_family_status(state: &client::State, status: &model::FamilyStatus) -> bool {
+    let me = family_owner(state);
+    let Some(Ok(live)) = state.family.as_ref() else { return false };
+    if !state.online() || !family_matches(me, status) || live.role != status.role
+        || live.invites != status.invites { return false; }
+    match (&status.family, &live.family) {
+        (None, None) => true, // Verified invitations may arrive after leaving.
+        (Some(group), Some(now)) => client::family::family_guard_scope(state).is_some()
+            && group.id == now.id && group.invites == now.invites
+            && group.members.len() == now.members.len()
+            && group.members.iter().zip(&now.members).all(|(a,b)|
+                (a.steam_id, a.role, a.joined) == (b.steam_id, b.role, b.joined)),
+        _ => false,
+    }
 }
 
 // Only surface bounded, user-facing validation messages. Transport details
@@ -765,6 +805,20 @@ impl AccountPages {
         self.family_confirm_fresh = true;
     }
 
+    fn sync_family_visit(&mut self, state: &client::State) {
+        let next = NativeFamilyVisit::current(state);
+        if self.family_visit.as_ref().is_some_and(|old| !old.same(&next)) {
+            self.web.clear();
+            self.invalidate_family();
+            if state.online() || next.owner != self.family_owner {
+                self.family_cache = None;
+                self.shared_filter.clear();
+                self.family_notice = None;
+            }
+        }
+        self.family_visit = Some(next);
+    }
+
     fn bind_family(&mut self, owner: SteamId) {
         if self.family_owner != owner {
             self.family_owner = owner;
@@ -796,6 +850,7 @@ impl AccountPages {
 
     pub(super) fn family_event(&mut self, event: &client::Event, state: &client::State) {
         use client::Event;
+        self.sync_family_visit(state);
         if matches!(event, Event::Purchases { .. }) {
             self.loading_more = false;
         }
@@ -850,17 +905,26 @@ impl AccountPages {
             self.invalidate_family();
             return;
         }
+        if matches!(event, Event::FamilyAction(Ok(FamilyActionDone::Left | FamilyActionDone::Deleted))) {
+            self.family_cache = None;
+            self.family_fresh = false;
+            self.discard_family_edits();
+            self.web.clear();
+        }
         match event {
             Event::Family { steam_id, result } if me != 0 && *steam_id == me => {
+                if let Ok(status) = result && !current_family_status(state, status) {
+                    self.family_cache = None;
+                    self.family_fresh = false;
+                    self.discard_family_edits();
+                    // Only the trusted reload can settle the post-mutation wait.
+                    return;
+                }
                 self.family_pending = false;
                 self.asked[3] = true;
                 self.discard_family_edits();
                 self.family_fresh = false;
                 if let Ok(status) = result {
-                    if !family_matches(me, status) {
-                        self.family_cache = None;
-                        return;
-                    }
                     if self.family_cache.as_ref().and_then(|s| s.family.as_ref()).map(|f| f.id)
                         != status.family.as_ref().map(|f| f.id)
                     {
@@ -969,6 +1033,8 @@ impl AccountPages {
             && me == self.family_owner
             && self.family_fresh
             && !self.family_busy
+            && self.family_visit.as_ref().is_some_and(|v| v.same(&NativeFamilyVisit::current(state)))
+            && self.family_cache.as_deref().is_some_and(|s| current_family_status(state, s))
             && self.family_confirm_matches(&confirm, me);
         if cancelled || !live {
             self.family_confirm = None;
@@ -1186,9 +1252,8 @@ impl AccountPages {
                     wrapped(ui, w::text(parental_controls_boundary_notice(role), 13.0, t.text_dim));
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm).clicked() {
-                        self.request_web_action(ui, ctx, Site::Family);
-                    }
+                    let trigger = w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Secondary, w::Size::Sm);
+                    self.web.family_trigger(ui, ctx, &trigger);
                 });
             });
         });
@@ -1216,7 +1281,14 @@ impl AccountPages {
 
     fn draw_family_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, embedded: bool, has_header: bool) {
         let me = family_owner(ctx.state);
+        self.sync_family_visit(ctx.state);
         self.bind_family(me);
+        if self.family_fresh && !self.family_cache.as_deref().is_some_and(|s| current_family_status(ctx.state, s)) {
+            self.family_fresh = false;
+            if ctx.state.online() { self.family_cache = None; }
+            self.discard_family_edits();
+            self.web.clear();
+        }
         if !has_header {
             let title = if embedded { t!("Family management") } else { t!("Family") };
             w::page_title(ui, t, title, Some(t!("Steam Families: share your library and set limits for children.")));
@@ -1383,12 +1455,9 @@ impl AccountPages {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm)
-                    .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"))
-                    .clicked()
-                {
-                    self.request_web_action(ui, ctx, Site::Family);
-                }
+                let trigger = w::button(ui, t, Some(icons::GEAR), t!("Open on Steam"), w::Kind::Ghost, w::Size::Sm)
+                    .on_hover_text(t!("Parental controls and purchase requests open on Steam's site"));
+                self.web.family_trigger(ui, ctx, &trigger);
                 ui.add_enabled_ui(editable && !self.family_busy, |ui| {
                     if is_adult && family.members.len() <= 1 {
                         if w::button(ui, t, Some(icons::TRASH), t!("Delete family"), w::Kind::Danger, w::Size::Sm).clicked() {
@@ -1591,6 +1660,11 @@ mod family_access_tests {
         state
     }
 
+    fn deliver(page: &mut AccountPages, state: &mut State, event: Event) {
+        state.apply(&event);
+        page.family_event(&event, state);
+    }
+
     fn group(role: FamilyRole) -> model::FamilyStatus {
         model::FamilyStatus {
             role,
@@ -1778,11 +1852,66 @@ mod family_access_tests {
     }
 
     #[test]
+    fn m29zt_native_family_late_roster_after_leave_stays_unverified() {
+        crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+            for (action, width, zoom) in [(FamilyActionDone::Left, 900.0, 1.0), (FamilyActionDone::Deleted, 640.0, 1.35)] {
+                let mut frames = crate::builtin::settings::family_render_fixture::Frames::new(width, zoom);
+                let old = || {
+                    let mut status = group(FamilyRole::Adult);
+                    status.family.as_mut().unwrap().name = "Synthetic older group".into();
+                    status
+                };
+                let mut state = live();
+                let mut page = AccountPages::default();
+                deliver(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 });
+                deliver(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+                let family = |status| Event::Family { steam_id: 7, result: Ok(status) };
+                deliver(&mut page, &mut state, family(old()));
+                assert!(page.family_fresh);
+                frames.paint(&mut page, &state, Some(1), vec![]);
+                let adult_rows = frames.paint(&mut page, &state, Some(1), vec![]);
+                assert!(adult_rows.iter().any(|(text, _)| text == "Synthetic older group"));
+                assert!(adult_rows.iter().any(|(text, _)| text.ends_with(t!("Rename"))));
+                page.family_busy = true;
+                deliver(&mut page, &mut state, Event::FamilyAction(Ok(action)));
+                deliver(&mut page, &mut state, family(old()));
+                assert!(!page.family_fresh && page.family_cache.is_none() && page.family_pending);
+                assert!(!page.family_owns_dialog() && !page.request_family(true));
+                let rejected = frames.paint(&mut page, &state, Some(1), vec![]);
+                assert!(rejected.iter().any(|(text, _)| text == t!("Loading…")));
+                assert!(!rejected.iter().any(|(text, _)| text == "Synthetic older group" || text.ends_with(t!("Rename"))));
+                let offer = model::FamilyStatus { invites: vec![model::FamilyInvite {
+                    family_id: 22, inviter: 9, role: FamilyRole::Child, awaiting_2fa: false,
+                }], ..Default::default() };
+                deliver(&mut page, &mut state, family(offer));
+                assert!(page.family_fresh && !page.family_pending);
+                assert_eq!(page.family_cache.as_ref().unwrap().invites.len(), 1);
+                let invitations = frames.paint(&mut page, &state, Some(1), vec![]);
+                assert!(invitations.iter().any(|(text, _)| text == t!("Pending invitations")));
+                page.family_busy = true;
+                deliver(&mut page, &mut state, Event::FamilyAction(Ok(FamilyActionDone::Joined { needs_2fa: false })));
+                assert!(!page.family_fresh && page.family_cache.is_none());
+                let mut joined = group(FamilyRole::Child);
+                joined.family.as_mut().unwrap().id = 22;
+                joined.family.as_mut().unwrap().name = "Synthetic new group".into();
+                deliver(&mut page, &mut state, family(joined));
+                assert!(page.family_fresh && page.family_cache.as_deref().is_some_and(|s| current_family_status(&state, s)));
+                let joined = frames.paint(&mut page, &state, Some(1), vec![]);
+                assert!(joined.iter().any(|(text, _)| text == "Synthetic new group"));
+                assert!(!joined.iter().any(|(text, _)| text.ends_with(t!("Rename"))));
+                page.family_renaming = true;
+                deliver(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) });
+                assert!(!page.family_fresh && !page.family_renaming && page.family_cache.is_none());
+            }
+        });
+    }
+
+    #[test]
     fn family_reconnect_requires_a_fresh_matching_reply() {
         let mut state = live();
         let mut page = AccountPages::default();
         let snapshot = Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) };
-        page.family_event(&snapshot, &state);
+        deliver(&mut page, &mut state, snapshot);
         assert!(page.family_fresh);
         page.family_invite_open = true;
         page.family_busy = true;
@@ -1796,14 +1925,14 @@ mod family_access_tests {
         page.family_event(&up, &state);
         assert!(page.request_family(state.online()));
         assert!(!page.request_family(state.online()));
-        page.family_event(&Event::Family { steam_id: 8, result: Ok(group(FamilyRole::Adult)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 8, result: Ok(group(FamilyRole::Adult)) });
         assert!(page.family_pending && !page.family_fresh);
-        page.family_event(&Event::Family { steam_id: 7, result: Err("timeout".into()) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Err("timeout".into()) });
         assert!(!page.family_pending && !page.family_fresh && page.family_cache.is_some());
         assert!(!page.request_family(true));
         page.asked[3] = false;
         assert!(page.request_family(true));
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Child)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Child)) });
         assert!(page.family_fresh && !page.family_renaming);
         assert_eq!(page.family_cache.unwrap().role, FamilyRole::Child);
     }
@@ -1827,7 +1956,7 @@ mod family_access_tests {
     fn family_switch_clears_confirmations_and_late_notices() {
         let mut state = live();
         let mut page = AccountPages::default();
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) });
         page.family_confirm = Some(FamilyConfirm::DeleteFamily { family_id: 11, family_name: "old".into() });
         page.family_rename_text = "draft".into();
         page.family_busy = true;
@@ -1851,7 +1980,7 @@ mod family_access_tests {
             ..Default::default()
         });
         status.family.as_mut().unwrap().invites.push((12, FamilyRole::Child));
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(status) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) });
 
         // Cancel wins over simultaneous confirm and fires no command.
         page.open_family_confirm(FamilyConfirm::RemoveMember { family_id: 11, steam_id: 9, name: "kid".into() });
@@ -1879,7 +2008,7 @@ mod family_access_tests {
 
         // Back online with a fresh child role rejects adult-only actions and mismatched family IDs.
         state.apply(&Event::Link(Link::Online));
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Child)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Child)) });
         page.open_family_confirm(FamilyConfirm::DeleteFamily { family_id: 11, family_name: "fam".into() });
         assert!(page.resolve_family_confirm(&state, true, false).is_none());
         assert!(page.family_confirm.is_none());
@@ -1895,7 +2024,7 @@ mod family_access_tests {
             invites: vec![model::FamilyInvite { family_id: 22, inviter: 9, role: FamilyRole::Adult, awaiting_2fa: false }],
             ..Default::default()
         };
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(pending_invite) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(pending_invite) });
         page.open_family_confirm(FamilyConfirm::DeclineInvite { family_id: 22, inviter_name: "host".into() });
         assert!(matches!(
             page.resolve_family_confirm(&state, true, false),
@@ -1911,7 +2040,7 @@ mod family_access_tests {
         page.asked = [true, true, true, true];
         page.loading_more = true;
         page.license_filter = "portal".into();
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) });
         page.open_family_confirm(FamilyConfirm::DeleteFamily { family_id: 11, family_name: "fam".into() });
 
         // Purchases reply settles loading_more.
@@ -1963,7 +2092,7 @@ mod family_access_tests {
         // FamilyAction when idle or offline never fabricates a completion notice or edits cache.
         let mut page = AccountPages::default();
         state = live();
-        page.family_event(&Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) }, &state);
+        deliver(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(group(FamilyRole::Adult)) });
         page.family_event(&Event::FamilyAction(Ok(FamilyActionDone::Renamed)), &state);
         assert!(page.family_notice.is_none() && page.family_fresh && page.family_cache.is_some());
 
