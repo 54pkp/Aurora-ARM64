@@ -145,6 +145,22 @@ impl ReviewGate {
     }
 }
 
+/// UI-only position in the parent Properties body, never an operation permit.
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture) struct RootScrollReturn {
+    pub opener: Id,
+    pub layout: Id,
+    pub pos: f32,
+    pub target: f32,
+}
+
+#[derive(Clone, Copy)]
+struct ParentScroll {
+    scope: Scope,
+    status: Status,
+    scroll: RootScrollReturn,
+}
+
 struct Review {
     gate: ReviewGate,
     mode: ReviewMode,
@@ -187,6 +203,8 @@ pub(in crate::bigpicture) struct Panel {
     pending: Option<PendingChange>,
     fault: Option<Status>,
     review_return: Option<Scope>,
+    review_parent_scroll: Option<ParentScroll>,
+    cancelled_parent_scroll: Option<(u64, ParentScroll)>,
     #[cfg(test)]
     synthetic_status: Option<(Scope, Status)>,
     #[cfg(test)]
@@ -204,6 +222,8 @@ impl Panel {
         self.pending = None;
         self.fault = None;
         self.review_return = None;
+        self.review_parent_scroll = None;
+        self.cancelled_parent_scroll = None;
         self.scope = None;
         self.frame = None;
         #[cfg(test)]
@@ -235,6 +255,8 @@ impl Panel {
 
     fn fail(&mut self, reason: Status) {
         self.watch = None;
+        self.review_parent_scroll = None;
+        self.cancelled_parent_scroll = None;
         if let Some(review) = self.review.take() {
             self.review_return = Some(review.gate.scope);
         }
@@ -400,19 +422,67 @@ impl Panel {
         true
     }
 
+    /// Record only after the guarded Properties gesture actually opens a
+    /// review. Keep the parent's painted position and in-flight target apart.
+    pub(in crate::bigpicture) fn remember_review_parent(
+        &mut self, scope: Scope, status: Status, frame: u64, layout: Id, pos: f32, target: f32,
+    ) {
+        if self.scope != Some(scope) || self.frame != Some(frame)
+            || !pos.is_finite() || !target.is_finite() || pos < 0.0 || target < 0.0
+        {
+            return;
+        }
+        let Some((desired, _, opener, mode)) = self.review_details() else { return };
+        if review_mode_for_status(status, desired) == Some(mode) {
+            self.review_parent_scroll = Some(ParentScroll {
+                scope, status, scroll: RootScrollReturn { opener, layout, pos, target },
+            });
+        }
+    }
+
+    fn save_cancelled_parent_scroll(&mut self, opener: Id) {
+        let Some((frame, parent)) = self.frame.zip(self.review_parent_scroll.take()) else { return };
+        if parent.scroll.opener == opener {
+            self.cancelled_parent_scroll = Some((frame, parent));
+        }
+    }
+
+    pub(in crate::bigpicture) fn has_cancelled_parent_scroll(&self) -> bool {
+        self.cancelled_parent_scroll.is_some()
+    }
+
+    /// Consume exactly at the next Properties frame. A revoked scope or
+    /// changed readback cannot restore either the position or the old opener.
+    pub(in crate::bigpicture) fn take_cancelled_parent_scroll(
+        &mut self, scope: Option<Scope>, state: &State, frame: u64,
+    ) -> Option<RootScrollReturn> {
+        let (last_review_frame, parent) = self.cancelled_parent_scroll.take()?;
+        if last_review_frame.checked_add(1) != Some(frame)
+            || self.scope != scope || scope != Some(parent.scope)
+            || self.status(state) != parent.status
+        {
+            return None;
+        }
+        Some(parent.scroll)
+    }
+
     pub(in crate::bigpicture) fn cancel_review(&mut self) -> Option<Id> {
         #[cfg(test)]
         if let Some(review) = self.synthetic_review.take() {
+            self.save_cancelled_parent_scroll(review.opener);
             self.bump();
             return Some(review.opener);
         }
         let opener = self.review.take()?.opener;
+        self.save_cancelled_parent_scroll(opener);
         self.bump();
         Some(opener)
     }
 
     pub(in crate::bigpicture) fn confirm(&mut self, scope: Option<Scope>, state: &State,
         client: &Client, frame: u64, revision: u64) -> bool {
+        self.review_parent_scroll = None;
+        self.cancelled_parent_scroll = None;
         #[cfg(test)]
         if let Some(review) = self.synthetic_review.take() {
             self.bump();
@@ -509,6 +579,86 @@ mod tests {
     use super::*;
     fn scope(owner: u64, epoch: u64, app: AppId, visit: u64) -> Scope {
         Scope { owner, epoch, app, visit: Id::new(visit) }
+    }
+
+    #[test]
+    fn m34f_cancelled_privacy_scroll_rejects_old_scope_frame_and_readback() {
+        use client::{CurrentCatalogLicense, Event, Link};
+        let live = scope(7, 9, 42, 1);
+        let opener = Id::new("m34f-opener");
+        let layout = Id::new("m34f-layout");
+        let mut state = State::default();
+        state.apply(&Event::LoggedIn { steam_id: 7, account: "owner_a".into() });
+        state.apply(&Event::Link(Link::Online));
+        state.apply(&Event::LaunchEpoch { owner: 7, epoch: 9 });
+        state.apply(&Event::Apps(vec![
+            model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
+        ]));
+        state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
+            owner: 7, epoch: 9, turn: 1, apps: Some(std::sync::Arc::new([42].into_iter().collect())),
+        }));
+        let status = Status::Ready { private: false, dlc: 0, mixed: false };
+        let opened = |state: &State, pos, target| {
+            let mut panel = Panel::default();
+            panel.enter(Some(live), 10);
+            panel.inject_test_status(live, status);
+            assert!(panel.begin_review(live, state, 10, opener, true));
+            panel.remember_review_parent(live, status, 10, layout, pos, target);
+            panel.enter(Some(live), 11);
+            panel
+        };
+        let cancelled = |state: &State, pos, target| {
+            let mut panel = opened(state, pos, target);
+            assert_eq!(panel.cancel_review(), Some(opener));
+            assert!(!panel.reviewing());
+            assert!(panel.take_test_confirm_writes().is_empty());
+            panel
+        };
+
+        // Original owner/epoch/app/visit with no review scrolling also restores
+        // both independent values once; it does not synthesize another gesture.
+        let mut valid = cancelled(&state, 36.0, 51.0);
+        let ret = valid.take_cancelled_parent_scroll(Some(live), &state, 12).unwrap();
+        assert_eq!((ret.opener, ret.layout, ret.pos, ret.target), (opener, layout, 36.0, 51.0));
+        assert!(valid.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+        assert!(valid.cancel_review().is_none());
+
+        for (current, frame) in [
+            (None, 12), // cover, leaf/window loss or a different tab
+            (Some(scope(8, 9, 42, 1)), 12),
+            (Some(scope(7, 10, 42, 1)), 12),
+            (Some(scope(7, 9, 43, 1)), 12),
+            (Some(scope(7, 9, 42, 2)), 12),
+            (Some(live), 11),
+            (Some(live), 13),
+        ] {
+            let mut panel = cancelled(&state, 36.0, 51.0);
+            assert!(panel.take_cancelled_parent_scroll(current, &state, frame).is_none());
+            assert!(panel.take_cancelled_parent_scroll(Some(live), &state, 12).is_none(),
+                "a rejected receipt must not survive for later replay");
+        }
+        for status in [Status::Loading, Status::Applying, Status::Unconfirmed] {
+            let mut panel = cancelled(&state, 36.0, 51.0);
+            panel.inject_test_status(live, status);
+            assert!(panel.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+            assert!(panel.take_test_confirm_writes().is_empty());
+        }
+        for (pos, target) in [(f32::NAN, 0.0), (0.0, f32::INFINITY), (0.0, -1.0)] {
+            assert!(cancelled(&state, pos, target)
+                .take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+        }
+        let mut retired = cancelled(&state, 36.0, 51.0);
+        retired.enter(None, 12);
+        assert!(retired.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+
+        let mut offline = cancelled(&state, 36.0, 51.0);
+        let mut switched = cancelled(&state, 36.0, 51.0);
+        state.apply(&Event::Link(Link::Offline));
+        assert!(offline.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+        state.apply(&Event::LoggedIn { steam_id: 8, account: "owner_b".into() });
+        state.apply(&Event::LaunchEpoch { owner: 8, epoch: 10 });
+        state.apply(&Event::Link(Link::Online));
+        assert!(switched.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
     }
 
     #[test]

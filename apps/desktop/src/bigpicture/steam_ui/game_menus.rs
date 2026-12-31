@@ -9197,20 +9197,95 @@ fn account_privacy_align_copy(private: bool, lang: i18n::Lang) -> (&'static str,
 }
 
 fn account_privacy_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId) -> Option<AccountPrivacyScope> {
+    account_privacy_scope_for_state(bp, ui, &f.app.state, id, f.app.demo || f.app.exiting)
+}
+
+fn account_privacy_scope_for_state(
+    bp: &BigPicture, ui: &Ui, state: &client::State, id: AppId, restricted: bool,
+) -> Option<AccountPrivacyScope> {
     let foreign_confirm = bp.manage.confirm_uninstall || bp.manage.cleanup_plan.is_some()
         || bp.manage.beta_preview.is_some() || bp.manage.dlc_plan.is_some();
-    if !bp.active || !bp.is_steam_skin() || bp.in_game() || f.app.demo || f.app.exiting
+    if !bp.active || !bp.is_steam_skin() || bp.in_game() || restricted
         || bp.manage.property_tab != GamePropertiesTab::Privacy || bp.pin_modal_open()
         || bp.is_lock_screen_active() || bp.cloud_conflict.is_open() || bp.activate_product.is_open()
         || !ui.is_visible() || ui.opacity() < 0.99 || ui.ctx().will_discard()
         || !property_view_clear(bp, ui, id, foreign_confirm) {
         return None;
     }
-    let state = &f.app.state;
     let owner = identity::viewer(state)?;
     let scope = AccountPrivacyScope { owner, epoch: state.launch_epoch, app: id,
         visit: property_preference_key(bp, ui, id, Some(owner), state, foreign_confirm)? };
     scope.current(state).then_some(scope)
+}
+
+// This change covers the native launcher ROOT lane, not Windows/X11 or a
+// streamed/in-game surface. Tests exercise the same code on a synthetic ROOT.
+fn privacy_root_layout(
+    ui: &Ui, view: Rect, scale: f32, pad: f32, lang: i18n::Lang,
+) -> Option<Id> {
+    let ctx = ui.ctx();
+    if !cfg!(any(test, all(target_os = "linux", target_arch = "aarch64")))
+        || ctx.viewport_id() != egui::ViewportId::ROOT || !view.is_finite()
+        || !view.is_positive() || !scale.is_finite() || !pad.is_finite()
+    {
+        return None;
+    }
+    Some(Id::new((
+        [view.left().to_bits(), view.top().to_bits(), view.right().to_bits(), view.bottom().to_bits()],
+        scale.to_bits(), pad.to_bits(), ctx.pixels_per_point().to_bits(),
+        super::settings_paint::native_text_scale_pct(ctx), lang as u8,
+    )))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PrivacyRootReturn {
+    None,
+    Reveal,
+    Restored,
+}
+
+// Call from ROOT after applying page content occlusion and before drawing the
+// parent. ROOT alone knows the resulting body height and must clamp afterward.
+#[allow(dead_code)] // ROOT host hookup is delivered in the cumulative integration.
+pub(crate) fn take_account_privacy_root_return(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame<'_>, body_live: bool,
+) -> PrivacyRootReturn {
+    if !bp.manage.account_privacy.has_cancelled_parent_scroll() {
+        return PrivacyRootReturn::None;
+    }
+    let scope = match bp.page() {
+        Page::GameManage(id) if body_live && ui.is_rect_visible(f.view) => {
+            account_privacy_scope(bp, ui, f, id)
+                .filter(|_| !crate::builtin::is_soundtrack_app(&f.app.state, &f.app.local, id))
+        }
+        _ => None,
+    };
+    let layout = privacy_root_layout(ui, f.view, f.s, f.pad, i18n::language());
+    apply_account_privacy_root_return(bp, ui.ctx(), &f.app.state, scope, layout)
+}
+
+fn apply_account_privacy_root_return(
+    bp: &mut BigPicture, ctx: &egui::Context, state: &client::State,
+    scope: Option<AccountPrivacyScope>, layout: Option<Id>,
+) -> PrivacyRootReturn {
+    let Some(receipt) = bp.manage.account_privacy.take_cancelled_parent_scroll(
+        scope.filter(|_| layout.is_some()), state, ctx.cumulative_frame_nr(),
+    ) else { return PrivacyRootReturn::None };
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.current = Some(receipt.opener);
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.preferred = Some(receipt.opener);
+    ctx.request_repaint();
+    if layout != Some(receipt.layout) {
+        // Reflow invalidates absolute offsets. Let the live opener geometry
+        // drive ROOT's ordinary reveal; do not move to stale coordinates.
+        return PrivacyRootReturn::Reveal;
+    }
+    let root = bp.scroller("page");
+    (root.pos, root.target) = (receipt.pos, receipt.target);
+    PrivacyRootReturn::Restored
 }
 
 fn account_privacy_text(ui: &Ui, area: Rect, clip: Rect, text: &str, s: f32) -> f32 {
@@ -9252,9 +9327,11 @@ fn account_privacy_action(ui: &mut Ui, focus: &mut Focus, row: Id, area: Rect, c
 fn paint_account_game_privacy(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId,
     area: Rect, clip: Rect, s: f32, card: bool, scope: Option<AccountPrivacyScope>) -> f32 {
     let live_scope = account_privacy_scope(bp, ui, f, id);
+    let lang = i18n::language();
+    let root_layout = privacy_root_layout(ui, f.view, f.s, f.pad, lang);
     paint_account_game_privacy_with_lang(
         bp, ui, &f.app.state, &f.app.client, id, area, clip, s, card,
-        scope, live_scope, i18n::language(),
+        scope, live_scope, lang, root_layout,
     )
 }
 
@@ -9272,6 +9349,7 @@ fn paint_account_game_privacy_with_lang(
     scope: Option<AccountPrivacyScope>,
     live_scope: Option<AccountPrivacyScope>,
     lang: i18n::Lang,
+    root_layout: Option<Id>,
 ) -> f32 {
     let frame = ui.ctx().cumulative_frame_nr();
     let status = bp.manage.account_privacy.status(state);
@@ -9361,14 +9439,17 @@ fn paint_account_game_privacy_with_lang(
         let refresh = account_privacy_action(ui, &mut bp.focus, refresh_id, row_at(y), clip,
             key.map(|k| k.with("refresh")), t!("Refresh", @lang lang), card, s);
         y += row_h + gap;
-        if change && live_scope == Some(scope)
-            && bp.manage.account_privacy.begin_review(scope, state, frame, action_id, !private) {
-            bp.focus.take_press(); bp.focus.pause_frame();
-            bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
-            bp.preferred = Some(cancel_id);
-            ui.ctx().request_repaint();
-        } else if align && live_scope == Some(scope)
-            && bp.manage.account_privacy.begin_review(scope, state, frame, align_id, private) {
+        let opened = live_scope == Some(scope) && (
+            (change && bp.manage.account_privacy.begin_review(scope, state, frame, action_id, !private))
+            || (align && bp.manage.account_privacy.begin_review(scope, state, frame, align_id, private))
+        );
+        if opened {
+            if let Some(layout) = root_layout {
+                let root = *bp.scroller("page");
+                bp.manage.account_privacy.remember_review_parent(
+                    scope, status, frame, layout, root.pos, root.target,
+                );
+            }
             bp.focus.take_press(); bp.focus.pause_frame();
             bp.focus.current = Some(cancel_id); bp.focus.by_pointer = false; bp.focus.moved = true;
             bp.preferred = Some(cancel_id);
@@ -14360,7 +14441,7 @@ mod tests {
         use client::{CurrentCatalogLicense, Event, Link};
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
-            for s in [1.0_f32, 1.5_f32] {
+            for s in [1.0_f32, 1.42_f32, 1.5_f32] {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 ctx.set_pixels_per_point(s);
@@ -14400,17 +14481,24 @@ mod tests {
                 let confirm_id = Id::unique(("bp-steam-game-privacy-confirm", 42u32));
                 let refresh_id = Id::unique(("bp-steam-game-privacy-refresh", 42u32));
 
+                let resized = std::cell::Cell::new(false);
                 let mut paint_step = |bp: &mut BigPicture, state: &client::State, live: Option<AccountPrivacyScope>, accept: bool| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true, ..Default::default() };
                     raw.viewports.entry(egui::ViewportId::ROOT).or_default().focused = Some(true);
+                    let mut returned = PrivacyRootReturn::None;
                     let mut out = ctx.run_ui(raw, |ui| {
                         bp.focus.begin(ui, None, accept);
+                        let mut view = screen;
+                        if resized.get() { view.max.x -= 96.0; }
+                        let layout = privacy_root_layout(ui, view, s, 24.0, lang);
+                        returned = apply_account_privacy_root_return(bp, ui.ctx(), state, live, layout);
                         bp.manage.account_privacy.enter(live, ui.ctx().cumulative_frame_nr());
+                        let pos = bp.scroller("page").pos;
                         let _ = paint_account_game_privacy_with_lang(
                             bp, ui, state, &client, 42,
-                            Rect::from_min_size(pos2(300.0, 40.0), vec2(780.0, 1.0)),
-                            screen, s, true, live, live, lang,
+                            Rect::from_min_size(pos2(300.0, 96.0 - pos), vec2(380.0, 1.0)),
+                            view, s, true, live, live, lang, layout,
                         );
                         let pref = bp.preferred.unwrap_or(refresh_id);
                         bp.focus.end(&[pref], pref);
@@ -14432,6 +14520,7 @@ mod tests {
                                 "uncertain write must not expose confirmation or change action");
                         }
                     }
+                    returned
                 };
 
                 // 1. Non-mixed ready (private=true, mixed=false): no Align row exposed.
@@ -14448,27 +14537,58 @@ mod tests {
                 paint_step(&mut bp, &state, Some(scope), false);
                 assert!(bp.focus.exists(action_id) && bp.focus.exists(align_id) && bp.focus.exists(refresh_id));
                 bp.focus.current = Some(align_id);
+                (bp.scroller("page").pos, bp.scroller("page").target) = (38.0, 51.0);
                 paint_step(&mut bp, &state, Some(scope), false);
+                let parent_row = bp.focus.focused();
+                assert!(parent_row.is_some(), "fixture must paint the real Align row");
                 paint_step(&mut bp, &state, Some(scope), true);
                 assert_eq!(bp.manage.account_privacy.review_details(), Some((true, 2, align_id, AccountPrivacyReviewMode::AlignDlcToGame)));
                 assert_eq!(bp.focus.current, Some(cancel_id));
 
-                // Cancel review restores focus to align_id with zero writes.
+                // Scroll the exclusive review before cancelling through the actual row.
+                (bp.scroller("page").pos, bp.scroller("page").target) = (83.0, 96.0);
+                paint_step(&mut bp, &state, Some(scope), false);
                 paint_step(&mut bp, &state, Some(scope), false);
                 paint_step(&mut bp, &state, Some(scope), true);
                 assert!(!bp.manage.account_privacy.reviewing());
+                assert_eq!(paint_step(&mut bp, &state, Some(scope), true), PrivacyRootReturn::Restored);
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (38.0, 51.0));
                 assert_eq!(bp.focus.current, Some(align_id));
+                assert_eq!(bp.focus.focused(), parent_row);
                 assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+                assert_eq!(paint_step(&mut bp, &state, Some(scope), false), PrivacyRootReturn::None);
 
-                // Reopen Align review, then Back (`cancel_inline_confirm`) cancels with zero writes.
+                // Reopen Align review, then the physical B route cancels with zero writes.
                 paint_step(&mut bp, &state, Some(scope), false);
                 paint_step(&mut bp, &state, Some(scope), false);
                 paint_step(&mut bp, &state, Some(scope), true);
                 assert!(bp.manage.account_privacy.reviewing());
-                assert!(bp.manage.cancel_inline_confirm(&mut bp.focus));
+                paint_step(&mut bp, &state, Some(scope), false);
+                (bp.scroller("page").pos, bp.scroller("page").target) = (91.0, 104.0);
+                assert!(consume_properties_physical_back(&mut bp, &ctx, Some(7)));
                 assert!(!bp.manage.account_privacy.reviewing());
+                assert_eq!(paint_step(&mut bp, &state, Some(scope), false), PrivacyRootReturn::Restored);
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (38.0, 51.0));
+                assert_eq!(bp.focus.current, Some(align_id));
+                assert_eq!(bp.focus.focused(), parent_row);
+                assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+
+                // A changed viewport restores the still-valid opener but uses a live reveal,
+                // not the captured offset. Nothing is left to apply after the old size returns.
+                paint_step(&mut bp, &state, Some(scope), false);
+                paint_step(&mut bp, &state, Some(scope), true);
+                assert!(bp.manage.account_privacy.reviewing());
+                paint_step(&mut bp, &state, Some(scope), false);
+                (bp.scroller("page").pos, bp.scroller("page").target) = (91.0, 104.0);
+                assert!(consume_properties_physical_back(&mut bp, &ctx, Some(7)));
+                resized.set(true);
+                assert_eq!(paint_step(&mut bp, &state, Some(scope), false), PrivacyRootReturn::Reveal);
+                assert_eq!((bp.scroller("page").pos, bp.scroller("page").target), (91.0, 104.0));
                 assert_eq!(bp.focus.current, Some(align_id));
                 assert!(bp.manage.account_privacy.take_test_confirm_writes().is_empty());
+                resized.set(false);
+                assert_eq!(paint_step(&mut bp, &state, Some(scope), false), PrivacyRootReturn::None);
+                (bp.scroller("page").pos, bp.scroller("page").target) = (38.0, 51.0);
 
                 // Reopen Align review and confirm on later frame -> records desired=true AlignDlcToGame.
                 paint_step(&mut bp, &state, Some(scope), false);
