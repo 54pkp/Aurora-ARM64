@@ -665,7 +665,10 @@ fn home_news_tail_phase(
         let old = take_home_temp::<NewsTailWitness>(d, key);
         let exhausted = !pending && old.as_ref().is_some_and(|o|
             o.scope == read.scope && o.visit == bp.page_focus_epoch
-            && matches!(frame.checked_sub(o.frame), Some(0 | 1)) && o.cards == cards
+            && matches!(frame.checked_sub(o.frame), Some(0 | 1))
+            // A newer duplicate may rank an existing GID differently. That
+            // changes neither the set of published cards nor article rights.
+            && o.cards.len() == cards.len() && cards.iter().all(|gid| o.cards.contains(gid))
             && (o.exhausted || o.sources.iter().any(|s| s.publication.is_err()))
             && o.sources.len() == read.sources.len()
             && o.sources.iter().zip(&read.sources).all(|(a,b)| {
@@ -8576,7 +8579,7 @@ mod tests {
         use crate::builtin::library::Library;
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             for scale in [1.0_f32, 1.42, 1.5] {
-                for case in ["duplicate", "empty", "new", "filtered", "failed", "unread", "offline", "visit", "selector", "scope", "covered", "clipped"] {
+                for case in ["duplicate", "reordered", "empty", "new", "filtered", "failed", "unread", "offline", "visit", "selector", "scope", "covered", "clipped"] {
                     crate::builtin::with_language(lang, || {
                         let ctx = egui::Context::default();
                         let mut textures = crate::test_textures::FrameTextures::default();
@@ -8601,6 +8604,7 @@ mod tests {
                             if step == 3 {
                                 finish.take().unwrap()(match case {
                                     "failed" => None, "new" => Some("other"), "filtered" => Some("filtered"),
+                                    "reordered" => Some("reorder-fixture"),
                                     "empty" => Some(""), _ => Some("tail"),
                                 });
                                 if case == "visit" { bp.page_focus_epoch += 1; }
@@ -8656,13 +8660,16 @@ mod tests {
                                 matches!(s, Shape::Text(txt) if txt.galley.job.text == label));
                             let loading = matches!(step, 1 | 2) && !(step == 2 && matches!(case,"covered"|"clipped"));
                             assert_eq!(has(t!("Loading…")), loading, "{case}/{step}/{scale}");
-                            let no_new = step >= 3 && matches!(case,"duplicate"|"empty");
+                            let no_new = step >= 3 && matches!(case,"duplicate"|"reordered"|"empty");
                             assert_eq!(has(HomeNewsPhase::NoNewFromSources.label().unwrap()), no_new,
                                 "only the completed, witnessed same source may produce this feedback: {case}/{step}");
                             assert_eq!(has(t!("Couldn't load news")), case == "failed" && step >= 3);
                             if case == "failed" && step >= 3 { assert!(!has(t!("Retry")), "first failure has only automatic retry"); }
                             if case == "offline" && step >= 3 { assert!(has(t!("Offline"))); }
                             assert!(action.is_none() && !retry);
+                            if case == "reordered" && step >= 3 {
+                                assert_eq!(model.news.iter().map(|x| x.gid.as_str()).collect::<Vec<_>>(), ["tail","first"]);
+                            }
                             if matches!(case,"duplicate"|"empty") && step >= 1 {
                                 assert_eq!(model.news.len(), 2);
                                 assert_eq!(source_count, 2);

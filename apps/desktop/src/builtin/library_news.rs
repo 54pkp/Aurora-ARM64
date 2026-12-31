@@ -1496,8 +1496,9 @@ impl Library {
         lib.events.insert(20, peer.clone());
         (lib, state, move |gid: Option<&str>| {
             let result = gid.map(|g| EventRead {
-                events: if g.is_empty() { Vec::new() } else { vec![sample_news_event(g, "Peer response",
-                    if g == "filtered" { 1 } else { now - 2 })] },
+                events: if g.is_empty() { Vec::new() }
+                    else if g == "reorder-fixture" { vec![sample_news_event("tail", "Promoted duplicate", now + 3)] }
+                    else { vec![sample_news_event(g, "Peer response", if g == "filtered" { 1 } else { now - 2 })] },
                 verified: true, ..Default::default()
             });
             peer.lock().unwrap().finish(request, result, Instant::now(), now);
