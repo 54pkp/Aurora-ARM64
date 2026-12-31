@@ -2413,11 +2413,14 @@ struct W08Contact {
     origin: Pos2,
     last: Pos2,
     scrolling: bool,
+    dragged: bool,
 }
 
 #[derive(Default)]
 struct W08TouchSample {
     delta: f32,
+    // Only a vertical drag takes the scroller from controller follow.
+    scrolled: bool,
     blocks_tap: bool,
 }
 
@@ -2434,6 +2437,10 @@ impl W08Touch {
     /// Keep touch motion local to the scrollable list. A swipe that begins
     /// over a row must not commit a facet or a sort on release.
     fn read(&mut self, ui: &Ui, viewport: Rect) -> W08TouchSample {
+        self.read_gesture(ui, viewport, false)
+    }
+
+    fn read_gesture(&mut self, ui: &Ui, viewport: Rect, guard_row_drag: bool) -> W08TouchSample {
         let mut sample = W08TouchSample::default();
         ui.input(|input| {
             for event in &input.events {
@@ -2441,17 +2448,19 @@ impl W08Touch {
                 match phase {
                     egui::TouchPhase::Start if viewport.contains(*pos) && self.contact.is_none() => {
                         self.contact = Some(W08Contact {
-                            device: *device_id, id: *id, origin: *pos, last: *pos, scrolling: false,
+                            device: *device_id, id: *id, origin: *pos, last: *pos, scrolling: false, dragged: false,
                         });
                     }
                     egui::TouchPhase::Move => {
                         if let Some(c) = &mut self.contact && c.device == *device_id && c.id == *id {
                             let offset = *pos - c.origin;
+                            c.dragged |= guard_row_drag && offset.length_sq() >= 9.0 * 9.0;
                             if !c.scrolling && offset.y.abs() >= 9.0 && offset.y.abs() >= offset.x.abs() {
                                 c.scrolling = true;
                             }
                             if c.scrolling {
                                 sample.delta += c.last.y - pos.y;
+                                sample.scrolled = true;
                                 sample.blocks_tap = true;
                             }
                             c.last = *pos;
@@ -2460,14 +2469,19 @@ impl W08Touch {
                     egui::TouchPhase::End | egui::TouchPhase::Cancel => {
                         if self.contact.as_ref().is_some_and(|c| c.device == *device_id && c.id == *id) {
                             let c = self.contact.take().unwrap();
-                            sample.blocks_tap |= c.scrolling || *phase == egui::TouchPhase::Cancel;
+                            sample.scrolled |= c.scrolling;
+                            // End can move without an intermediate Move: egui-winit's
+                            // projected primary up still uses its last pointer position.
+                            sample.blocks_tap |= c.scrolling || c.dragged || *phase == egui::TouchPhase::Cancel
+                                || (guard_row_drag && pos.distance_sq(c.origin) >= 9.0 * 9.0);
                         }
                     }
                     _ => {}
                 }
             }
         });
-        sample.blocks_tap |= self.contact.as_ref().is_some_and(|c| c.scrolling);
+        sample.scrolled |= self.contact.as_ref().is_some_and(|c| c.scrolling);
+        sample.blocks_tap |= sample.scrolled || self.contact.as_ref().is_some_and(|c| c.dragged);
         sample
     }
 }
