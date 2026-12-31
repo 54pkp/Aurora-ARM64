@@ -6710,10 +6710,7 @@ impl CalFeed {
         let mut all_keys: Vec<_> = next.controllers.iter().map(|p|
             client::pads::device_calibration_key(p.vendor_id,p.product_id,&p.name)).collect();
         all_keys.sort_unstable();
-        let mut pads: Vec<_> = next.controllers.iter().filter_map(|p| Some(CalPad {
-            device: CalDevice::from_pad(p)?,
-            axes: [p.live.raw_lx,p.live.raw_ly,p.live.raw_rx,p.live.raw_ry],
-        })).collect();
+        let mut pads: Vec<_> = next.controllers.iter().filter_map(CalPad::from_pad).collect();
         pads.sort_by(|a,b| a.device.id.cmp(&b.device.id));
         let generations: BTreeMap<_, _> = pads.iter().filter_map(|p| generation(&p.device.id)
             .filter(|&g| g != 0).map(|g| (p.device.id.clone(), g))).collect();
@@ -16300,6 +16297,7 @@ mod tests {
                 connection: client::ConnectionKind::Unknown, slot: Some(0), battery_percent: None,
                 backend: "SDL3", has_rumble: false, has_gyro: false,
                 live: client::LiveInput { raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9,
+                    pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), None, None, None, None], ..Default::default() },
                     ..Default::default() },
             }
         }
@@ -19475,7 +19473,9 @@ mod tests {
     fn ui_w07_cal_fixture(id:&str, vendor:u16, backend:&'static str) -> client::DetectedController {
         client::DetectedController { id:id.into(), name:"Synthetic fixture".into(), family:client::pads::ControllerFamily::Xbox,
             vendor_id:vendor,product_id:1,connection:client::ConnectionKind::Wired,slot:Some(1),battery_percent:None,
-            backend,has_rumble:false,has_gyro:false,live:client::LiveInput {raw_lx:0.3,raw_ly:0.4,raw_rx:-0.6,raw_ry:-0.7,..Default::default()} }
+            backend,has_rumble:false,has_gyro:false,live:client::LiveInput {raw_lx:0.3,raw_ly:0.4,raw_rx:-0.6,raw_ry:-0.7,
+                pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), None, None, None, None], ..Default::default() },
+                ..Default::default()} }
     }
 
     #[test]
@@ -19503,6 +19503,153 @@ mod tests {
         assert!(!feed.unique_key(&d));
         assert!(!feed.writeable(&d, Side::Left, now, |_| Some(1)));
     }
+
+    #[test]
+    fn w53_calibration_sdl_left_pair_requires_current_axis_proof_in_both_feeds() {
+        use cal_paint::StickCalibrationSide as Side;
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let pad = ui_w07_cal_fixture("axis-fixture", 50, "SDL3");
+        let device = CalDevice::from_pad(&pad).unwrap();
+        let mut snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: vec![pad], note: None };
+        let generation = |_: &str| Some(7);
+        let proof = |_: &client::DetectedController| panic!("global reader never resolves native proof");
+        let mut passive = ReadOnlyStickFeed::<u32>::new(at, None);
+        let mut writable = CalFeed::default();
+        let right = Some((-0.6, 0.7));
+        let mut binding = None;
+        for (i, (axes, left_raw, expected)) in [
+            ([Some(true), Some(true)], [0.3, 0.4], Some((0.3, -0.4))),
+            ([Some(false), Some(true)], [0.0, 0.4], None),
+            ([Some(true), Some(false)], [0.3, 0.0], None),
+            ([None, Some(true)], [0.0, 0.0], None),
+            ([Some(true), None], [0.0, 0.0], None),
+            ([None, None], [0.0, 0.0], None),
+            ([Some(true), Some(true)], [f32::NAN, 0.0], None),
+            ([Some(true), Some(true)], [0.0, 0.0], Some((0.0, 0.0))),
+        ].into_iter().enumerate() {
+            let now = at + Duration::from_millis(20 * i as u64);
+            let live = &mut snapshot.controllers[0].live;
+            live.pad_test.axes[0] = axes[0];
+            live.pad_test.axes[1] = axes[1];
+            live.raw_lx = left_raw[0];
+            live.raw_ly = left_raw[1];
+            passive.permitted_at = now;
+            passive.ingest(&snapshot, now, generation, proof);
+            let sample = passive.read(now, generation, proof).unwrap();
+            assert_eq!((sample.instance, sample.observation), (7, i as u64 + 1));
+            assert_eq!(sample.left, expected, "passive report {i}");
+            assert_eq!(sample.right, right);
+            writable.ingest(&snapshot, now, generation);
+            if i == 0 {
+                assert!(writable.bind(&device));
+                binding = writable.binding(&device, now, generation);
+            }
+            let shown = binding.unwrap();
+            assert_eq!(writable.binding(&device, now, generation), Some(shown));
+            let live = writable.resolve(&device, now).unwrap();
+            assert_eq!(live.stick(Side::Left), expected, "editable report {i}");
+            assert_eq!(live.stick(Side::Right), right);
+            assert_eq!(writable.authorizes(&device, shown, Side::Left, now, generation), expected.is_some());
+            assert!(writable.authorizes(&device, shown, Side::Right, now, generation));
+        }
+        // Same printed ID but another generation cannot resurrect the old point.
+        let now = at + Duration::from_millis(180);
+        passive.ingest(&snapshot, now, |_| Some(8), proof);
+        writable.ingest(&snapshot, now, |_| Some(8));
+        assert!(passive.retired && passive.read(now, |_| Some(8), proof).is_none());
+        assert!(writable.lost && writable.resolve(&device, now).is_none());
+        assert!(!writable.authorizes(&device, binding.unwrap(), Side::Left, now, |_| Some(8)));
+    }
+
+    #[test]
+    fn w53_calibration_proved_pair_paints_only_current_live_dot_for_both_feeds() {
+        use cal_paint::StickCalibrationSide as Side;
+        use std::time::{Duration, Instant};
+        // English/Chinese synthetic labels, normal/narrow and 100%, Auto-
+        // representative 1.42, 150% effective painter scales. Every Context
+        // shares a persistent texture consumer through all its frame changes.
+        for (size, scale, zh) in [
+            (vec2(1280.0, 900.0), 1.0, false),
+            (vec2(1920.0, 1000.0), 1.42, false),
+            (vec2(720.0, 880.0), 1.5, true),
+        ] {
+            let view = Rect::from_min_size(pos2(0.0, 0.0), size);
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let at = Instant::now();
+            let pad = ui_w07_cal_fixture("paint-axis-fixture", 50, "SDL3");
+            let device = CalDevice::from_pad(&pad).unwrap();
+            let mut snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: vec![pad], note: None };
+            let generation = |_: &str| Some(7);
+            let proof = |_: &client::DetectedController| panic!("global reader never resolves native proof");
+            let mut passive = ReadOnlyStickFeed::<u32>::new(at, None);
+            let mut writable = CalFeed::default();
+            let tabs = if zh { ["左摇杆", "右摇杆"] } else { ["Left Stick", "Right Stick"] };
+            let mut paint_frame = |side, xy: Option<(f32, f32)>| {
+                let mut gauge = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                    let (_, measured) = cal_paint::paint_calibration_page(ui.painter(), view, scale,
+                        if zh { "校准与高级设置" } else { "Calibration & Advanced Settings" },
+                        side, true, false, &tabs, 10000, xy.unwrap_or((f32::NAN, f32::NAN)),
+                        if zh { "摇杆死区" } else { "Joystick Deadzone" },
+                        if zh { "调整死区并保存" } else { "Adjust the deadzone, then save." });
+                    gauge = Some(measured);
+                });
+                textures.finish(&mut output);
+                let gauge = gauge.expect("real calibration painter returned gauge");
+                let shapes = &output.shapes;
+                assert!(shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Circle(c)
+                    if c.fill == cal_paint::CALIBRATION_OUTER_FILL && c.center == gauge.center)));
+                assert!(shapes.iter().any(|sh| matches!(&sh.shape, egui::Shape::Circle(c)
+                    if c.fill == cal_paint::CALIBRATION_INNER_FILL && c.center == gauge.center)));
+                let dots: Vec<_> = shapes.iter().filter_map(|sh| match &sh.shape {
+                    egui::Shape::Circle(c) if c.fill == cal_paint::CALIBRATION_DOT_FILL => Some(c.center),
+                    _ => None,
+                }).collect();
+                let halos = shapes.iter().filter(|sh| matches!(&sh.shape, egui::Shape::Circle(c)
+                    if c.fill == cal_paint::CALIBRATION_DOT_HALO)).count();
+                if let Some((x, y)) = xy {
+                    let expected = gauge.center + vec2(x, y) * (gauge.outer_radius - gauge.dot_radius).max(0.0);
+                    assert_eq!(dots.len(), 2);
+                    assert_eq!(halos, 1);
+                    assert!(dots.iter().all(|p| p.distance(expected) < 0.01));
+                    if x == 0.0 && y == 0.0 { assert!(dots.iter().all(|p| *p == gauge.center)); }
+                    else { assert!(dots.iter().all(|p| p.distance(gauge.center) > 0.1)); }
+                } else {
+                    assert!(dots.is_empty() && halos == 0, "no stale or manufactured center dot");
+                }
+            };
+            for (i, (axes, pair, expected)) in [
+                ([Some(true), Some(true)], [0.3, 0.4], Some((0.3, -0.4))),
+                ([Some(false), Some(true)], [0.0, 0.4], None),
+                ([Some(true), None], [0.0, 0.0], None),
+                ([None, None], [0.0, 0.0], None),
+                ([Some(true), Some(true)], [0.0, 0.0], Some((0.0, 0.0))),
+            ].into_iter().enumerate() {
+                let now = at + Duration::from_millis(20 * i as u64);
+                let live = &mut snapshot.controllers[0].live;
+                live.pad_test.axes[0] = axes[0];
+                live.pad_test.axes[1] = axes[1];
+                live.raw_lx = pair[0];
+                live.raw_ly = pair[1];
+                passive.permitted_at = now;
+                passive.ingest(&snapshot, now, generation, proof);
+                writable.ingest(&snapshot, now, generation);
+                if i == 0 { assert!(writable.bind(&device)); }
+                let read = passive.read(now, generation, proof).unwrap();
+                let write = writable.resolve(&device, now).unwrap();
+                assert_eq!(read.left, expected);
+                assert_eq!(write.stick(Side::Left), expected);
+                assert_eq!(read.right, Some((-0.6, 0.7)));
+                assert_eq!(write.stick(Side::Right), read.right);
+                paint_frame(Side::Left, read.left);
+                paint_frame(Side::Left, write.stick(Side::Left));
+                paint_frame(Side::Right, read.right);
+            }
+        }
+    }
+
 
     #[test]
     fn w30_calibration_same_name_same_id_new_generation_is_not_the_old_visit() {
