@@ -710,7 +710,6 @@ struct PcmSourceSnapshot {
 
 // Read-only timing evidence for one previously proved same-source rejoin.
 // It is not a receipt, a permission to read, or a new watchdog epoch.
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct ProvedRejoinBlock {
     pub(super) generation:u64,
@@ -1327,6 +1326,29 @@ impl SampleClock {
         self.commit_packet(epoch, now_ns, pcm, false)
     }
 
+    // Sampled by delivery_time AFTER read_step, while the caller still has
+    // to prove this generation is current. A read started before the cutoff
+    // can finish on its far side. Later video backpressure is unrelated.
+    fn finish_live_read(
+        &mut self, epoch: u64, generation: u64, observed_ns: u64,
+        rejoin: Option<ProvedRejoinBlock>, pcm: &mut Vec<u8>,
+    ) -> io::Result<TimestampedPcm> {
+        if let Some(proof) = rejoin {
+            if !self.first || generation != proof.generation || self.next_pts_ns != proof.anchor_ns {
+                pcm.fill(0);
+                return Err(invalid("stale PCM rejoin window"));
+            }
+            if observed_ns >= proof.deadline_ns {
+                self.retired = true;
+                pcm.fill(0);
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        let mut packet = self.packet(epoch, observed_ns, std::mem::take(pcm))?;
+        packet.source_generation = generation;
+        Ok(packet)
+    }
+
     fn finish_tail(&mut self, epoch: u64, now_ns: u64, pcm: Vec<u8>) -> io::Result<TimestampedPcm> {
         self.commit_packet(epoch, now_ns, pcm, true)
     }
@@ -1559,10 +1581,10 @@ impl GameAudio {
         {let _=(epoch,previous_generation,now);None}
     }
 
-    pub(crate) fn next_pcm(&mut self, deadline: Instant) -> io::Result<Option<TimestampedPcm>> {
+    pub(super) fn next_pcm(&mut self, deadline: Instant, rejoin: Option<ProvedRejoinBlock>) -> io::Result<Option<TimestampedPcm>> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
         {
-            match self.backend.next(&self.grant, deadline) {
+            match self.backend.next(&self.grant, deadline, rejoin) {
                 Ok(packet) => Ok(packet),
                 Err(error) if matches!(error.kind(),io::ErrorKind::PermissionDenied|io::ErrorKind::Interrupted)
                     && self.grant.stop_tail_current()
@@ -1577,7 +1599,7 @@ impl GameAudio {
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
         {
-            let _ = deadline;
+            let _ = (deadline, rejoin);
             if !self.is_current(self.grant.epoch) {
                 return Err(self.grant.error());
             }
@@ -2757,6 +2779,7 @@ mod linux {
             &mut self,
             grant: &Admission,
             deadline: Instant,
+            rejoin: Option<ProvedRejoinBlock>,
         ) -> io::Result<Option<TimestampedPcm>> {
             loop {
                 if Instant::now()>=deadline{return Ok(None);}
@@ -2786,9 +2809,7 @@ mod linux {
                     PcmRead::Packet(mut pcm) => {
                         let now=delivery::validate_pcm(&mut pcm,||delivery_time(grant))?;
                         return grant.source_fence.observe_generation(Some(generation),||{
-                            let mut packet=self.clock.packet(grant.epoch,now,std::mem::take(&mut pcm))?;
-                            packet.source_generation=generation;
-                            Ok(packet)
+                            self.clock.finish_live_read(grant.epoch, generation, now, rejoin, &mut pcm)
                         }).inspect_err(|_|pcm.fill(0)).map(Some);
                     }
                     PcmRead::Stalled=>{
@@ -3986,6 +4007,44 @@ mod tests {
         assert_eq!(fresh.pts_ns-old.end_ns().unwrap(),290_000_000);
         assert!(grant.source_fence.submit_generation(0,true,||->io::Result<()>{panic!("late old packet enters new episode")}).is_err());
         grant.source_fence.submit_generation(1,false,||Ok(())).unwrap();
+    }
+
+    #[test]
+    fn w53_rejoin_cutoff_uses_post_read_clock_only_for_the_proved_first_block() {
+        let anchor = 3_995_000_000;
+        let proof = proved_rejoin_block_fixture(1_100_000_000, anchor, anchor + 1, 0, true, true).unwrap();
+        let deadline = proof.deadline_ns;
+        for observed in [deadline - 1, deadline, deadline + 1] {
+            let mut clock = SampleClock::after_drain(7, anchor).unwrap();
+            assert!(matches!(clock.observe_read(7, anchor + 1, || Ok(PcmRead::Partial)).unwrap(),
+                PcmRead::Partial));
+            let PcmRead::Packet(mut bytes) = clock.observe_read(7, deadline - 1,
+                || Ok(PcmRead::Packet(vec![1; CHUNK_BYTES]))).unwrap() else { panic!("full block") };
+            let result = clock.finish_live_read(7, proof.generation, observed, Some(proof), &mut bytes);
+            if observed < deadline {
+                let packet = result.unwrap();
+                assert!(proof.matches_first(packet.source_generation, packet.pts_ns, packet.end_ns().unwrap()));
+                assert_eq!(packet.pcm.len(), CHUNK_BYTES);
+                assert!(bytes.is_empty());
+                assert!(!clock.first);
+            } else {
+                assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::TimedOut));
+                assert!(clock.retired && clock.first);
+                assert_eq!(clock.next_pts_ns, anchor);
+                assert_eq!(bytes, vec![0; CHUNK_BYTES]);
+            }
+        }
+        // A normal first packet retains SampleClock's inclusive drift rule.
+        let mut normal = SampleClock::after_drain(7, anchor).unwrap();
+        let mut bytes = vec![1; CHUNK_BYTES];
+        assert!(normal.finish_live_read(7, 0, deadline, None, &mut bytes).is_ok());
+        for (generation, start) in [(0, anchor), (2, anchor), (1, anchor + 1)] {
+            let mut other = SampleClock::after_drain(7, start).unwrap();
+            let mut bytes = vec![1; CHUNK_BYTES];
+            assert!(other.finish_live_read(7, generation, deadline - 1, Some(proof), &mut bytes).is_err());
+            assert!(other.first && other.next_pts_ns == start);
+            assert_eq!(bytes, vec![0; CHUNK_BYTES]);
+        }
     }
 
     #[test]

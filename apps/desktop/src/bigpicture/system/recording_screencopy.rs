@@ -2068,7 +2068,7 @@ impl PcmFeed {
                     // Receipt revocation itself can stop the private receiver
                     // during an ordinary cover. Do not classify that stop as a
                     // broken source, but latch an error observed while live.
-                    let Some(mut packet)=source.next_pcm(read_deadline).inspect_err(|_| {
+                    let Some(mut packet)=source.next_pcm(read_deadline, rejoin).inspect_err(|_| {
                         proof_fault |= expected();
                     })? else {continue;};
                     if !current(&source){packet.pcm.fill(0);return Err(cancelled());}
