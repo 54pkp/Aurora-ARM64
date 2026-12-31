@@ -383,10 +383,13 @@ impl RenderOnly {
                     capture_footer::Legend::KeyboardNavigation, language, canvas.dpr,
                 );
             });
+            // Consume or reject the real texture commands before any early
+            // return. Preserve the footer's existing DPR-error precedence.
+            let atlas = TexturePixels::from_delta(&mut out.textures_delta);
             if out.pixels_per_point != canvas.dpr {
                 return Err("Detail footer did not apply the capture DPR");
             }
-            let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;
+            let atlas = atlas?;
             let ink = footer_ctx.tessellate(out.shapes, out.pixels_per_point);
             frame.paint_primitives(&ink, &atlas, &[], canvas.dpr, BackdropPass::None)?;
         }
