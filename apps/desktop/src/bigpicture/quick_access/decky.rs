@@ -729,6 +729,26 @@ impl Panel {
         self.loader_condition().map(condition_error_text)
     }
 
+    fn picker_status_notice(&self, installed: &Inventory) -> Option<&'static str> {
+        match self.loader_condition() {
+            Some(loader::standard::LoaderCondition::NotInstalled) => Some(if installed.unavailable {
+                t!("Decky Loader is not installed.")
+            } else {
+                condition_error_text(loader::standard::LoaderCondition::NotInstalled)
+            }),
+            Some(loader::standard::LoaderCondition::Stopped) => Some(t!("Decky Loader is not running.")),
+            Some(loader::standard::LoaderCondition::Unreachable) => Some(t!("Could not connect to Decky Loader.")),
+            Some(loader::standard::LoaderCondition::Other(Failure::Version)) => Some(
+                if self.aux.picker_install.is_none() {
+                    t!("The local Decky plugin folder could not be verified.")
+                } else {
+                    t!("Loader did not report a usable version.")
+                },
+            ),
+            _ => self.status_notice(),
+        }
+    }
+
     pub(super) fn update_dot(&self,f:&Frame<'_>,ctx:&egui::Context)->bool{
         if self.fixture||self.lock_screen_active||isolated_probe()||!dedicated_session()
             ||self.pending.is_some()||f.app.exiting{return false;}
@@ -964,6 +984,16 @@ impl Panel {
         self.recovery.on_manual_reconnect();
         loader::reset_connect_backoff();
         host::reset_recoverable_plugin_backoff();
+    }
+
+    fn reset_manual_refresh_backoffs(&mut self) {
+        // Explicit user Refresh starts a fresh probe across NotInstalled,
+        // Stopped, Auth/NotDeckyService circuit trips, and post-Steam exits.
+        // Automatic DisconnectRecovery::poll keeps its backoff & Steam hard
+        // yield, and connect_once() still runs check_session() before touching
+        // Decky so a live official Steam session remains blocked.
+        self.recovery.on_manual_reconnect();
+        loader::reset_connect_backoff();
     }
 
     fn manual_reconnect(&mut self, f: &Frame<'_>, ctx: egui::Context) {
@@ -1499,17 +1529,7 @@ impl Panel {
             && !isolated_probe();
         let condition = self.loader_condition();
         let not_installed = matches!(condition, Some(loader::standard::LoaderCondition::NotInstalled));
-        let status_notice = match condition {
-            Some(loader::standard::LoaderCondition::NotInstalled) => Some(if installed.unavailable {
-                t!("Decky Loader is not installed.")
-            } else {
-                condition_error_text(loader::standard::LoaderCondition::NotInstalled)
-            }),
-            Some(loader::standard::LoaderCondition::Stopped) => Some(t!("Decky Loader is not running.")),
-            Some(loader::standard::LoaderCondition::Unreachable) => Some(t!("Could not connect to Decky Loader.")),
-            Some(loader::standard::LoaderCondition::Other(Failure::Version)) => Some(t!("The local Decky plugin folder could not be verified.")),
-            _ => self.status_notice(),
-        };
+        let status_notice = self.picker_status_notice(installed);
         match render_picker_body(not_installed,
             rows,
             installed,
@@ -1527,6 +1547,7 @@ impl Panel {
         ) {
             PickerAction::None => None,
             PickerAction::Refresh => {
+                self.reset_manual_refresh_backoffs();
                 self.start(f, rows.ui.ctx().clone());
                 rows.ui.ctx().request_repaint();
                 None
@@ -3899,7 +3920,60 @@ fn quarantine_view(
     None
 }
 
+fn detail_unready_notice(plugin: &Plugin, mode: grants::ConsentMode) -> Option<String> {
+    if plugin.status != Status::Loaded || ready_for(plugin, mode) {
+        return None;
+    }
+    let api_supported = matches!(plugin.api_version, Some(0 | 1 | 2))
+        || (plugin.api_version == Some(3) && !mode.strict_consent());
+    if !api_supported {
+        return Some(match plugin.api_version {
+            Some(api) => format!("{} (API {api}) · {}", t!("Decky plugin"), t!("Unsupported")),
+            None => format!(
+                "{} (API {}) · {}",
+                t!("Decky plugin"),
+                t!("Unknown"),
+                t!("Unsupported")
+            ),
+        });
+    }
+    if plugin.version.is_none() {
+        return Some(format!(
+            "{} · {}",
+            t!("Installed version unknown."),
+            t!("Local metadata could not be verified.")
+        ));
+    }
+    if loader::standard::HostSafetyPolicy::is_npu_plugin(&plugin.name)
+        && mode.strict_consent()
+        && (plugin.api_version != Some(1)
+            || plugin.version.as_deref()
+                != Some(loader::standard::HostSafetyPolicy::NPU_AUDITED_VERSION))
+    {
+        let installed = plugin.version.as_deref().unwrap_or_else(|| t!("Unknown"));
+        return Some(t!(
+            "Requires Odin3 NPU Power {version} with API 1. Installed version {installed}.",
+            version = loader::standard::HostSafetyPolicy::NPU_AUDITED_VERSION,
+            installed = installed
+        ));
+    }
+    if plugin.loaded_version.is_none() {
+        return Some(t!("Loader did not report a usable version.").to_owned());
+    }
+    Some(error_text(Failure::Version).to_owned())
+}
+
 fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failure>, checking: bool) -> Option<Navigation> {
+    details_for(rows, plugin, runtime, checking, grants::ConsentMode::native())
+}
+
+fn details_for(
+    rows: &mut DrawerRows<'_>,
+    plugin: &Plugin,
+    runtime: Result<(), Failure>,
+    checking: bool,
+    mode: grants::ConsentMode,
+) -> Option<Navigation> {
     if rows.button(qa_id("decky-back"), icons::BACK, t!("Back to plugins"), "", false) {
         return Some(Navigation::Back);
     }
@@ -3928,8 +4002,8 @@ fn details(rows: &mut DrawerRows<'_>, plugin: &Plugin, runtime: Result<(), Failu
             return Some(Navigation::Reconnect);
         }
     }
-    if plugin.status == Status::Loaded && !ready(plugin) {
-        rows.note(error_text(Failure::Version));
+    if let Some(notice) = detail_unready_notice(plugin, mode) {
+        rows.note(&notice);
     }
     None
 }
@@ -9088,6 +9162,405 @@ mod tests {
         for name in [loader_target, renderer_target, sibling, source_target, quarantined] {
             host::reset_verified_plugin_backoff(name);
             let _ = management::clear_plugin_quarantine(name);
+        }
+    }
+
+    #[test]
+    fn m31m_manual_refresh_resets_backoff_and_auth_guard_while_auto_poll_keeps_backoff_and_steam_yield() {
+        use super::super::super::focus::{Focus, Place};
+
+        loader::reset_connect_backoff();
+        let t0 = Instant::now();
+
+        // 1. NotInstalled / Stopped: cooldown blocks auto/repeated probe as Busy;
+        //    explicit Refresh clears CONNECT_BACKOFF and DisconnectRecovery.
+        for (loader_installed, failure) in [(false, Failure::NoLoader), (true, Failure::NoLoader)] {
+            let mut panel = Panel::default();
+            panel.snapshot = Some(Snapshot {
+                local: Inventory {
+                    loader_installed,
+                    ..Default::default()
+                },
+                runtime: Err(failure),
+            });
+            let _ = panel.recovery.record_failure(failure, t0);
+            loader::standard::record_guarded_connect_outcome::<()>(&Err(failure), false, t0);
+            assert_eq!(panel.recovery.poll(t0), RecoveryDecision::ManualRequired);
+            assert_eq!(
+                loader::standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+                Err(Failure::Busy)
+            );
+
+            panel.reset_manual_refresh_backoffs();
+            assert_eq!(panel.recovery.poll(t0), RecoveryDecision::Ready);
+            assert_eq!(
+                loader::standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+                Ok(())
+            );
+        }
+
+        // 2. Steam hard yield: automatic poll stays YieldedToSteam (even after late Interrupted),
+        //    while explicit Refresh clears cooldown + yield so user can re-probe after exiting Steam
+        //    and subsequent transient Interrupted can schedule bounded auto-retry.
+        let mut steam_panel = Panel::default();
+        steam_panel.snapshot = Some(Snapshot {
+            local: Inventory {
+                loader_installed: true,
+                ..Default::default()
+            },
+            runtime: Err(Failure::Steam),
+        });
+        assert_eq!(steam_panel.recovery.record_failure(Failure::Steam, t0), None);
+        assert_eq!(steam_panel.recovery.record_failure(Failure::Interrupted, t0 + Duration::from_millis(10)), None);
+        assert_eq!(steam_panel.recovery.poll(t0 + Duration::from_secs(10)), RecoveryDecision::YieldedToSteam);
+        loader::standard::record_guarded_connect_outcome::<()>(&Err(Failure::Steam), false, t0);
+        assert_eq!(
+            loader::standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Err(Failure::Steam)
+        );
+
+        steam_panel.reset_manual_refresh_backoffs();
+        assert_eq!(steam_panel.recovery.poll(t0 + Duration::from_millis(50)), RecoveryDecision::Ready);
+        assert_eq!(
+            loader::standard::check_guarded_connect_backoff(t0 + Duration::from_millis(50)),
+            Ok(())
+        );
+        // Transient disconnect after Steam exited now schedules bounded auto-recovery (Wait -> RetryNow).
+        let auto_delay = steam_panel
+            .recovery
+            .record_failure(Failure::Interrupted, t0 + Duration::from_millis(50))
+            .expect("post-Steam transient disconnect must schedule bounded auto-retry");
+        assert!(matches!(
+            steam_panel.recovery.poll(t0 + Duration::from_millis(60)),
+            RecoveryDecision::Wait { .. }
+        ));
+        assert!(matches!(
+            steam_panel.recovery.poll(t0 + Duration::from_millis(50) + auto_delay),
+            RecoveryDecision::RetryNow { .. }
+        ));
+
+        // 3. Auth / NotDeckyService 30s circuit trips on 2 failures; explicit Refresh resets both.
+        for auth_err in [Failure::Auth, Failure::NotDeckyService] {
+            let mut auth_panel = Panel::default();
+            auth_panel.snapshot = Some(Snapshot {
+                local: Inventory {
+                    loader_installed: true,
+                    ..Default::default()
+                },
+                runtime: Err(auth_err),
+            });
+            let _ = auth_panel.recovery.record_failure(auth_err, t0);
+            loader::standard::record_guarded_connect_outcome::<()>(&Err(auth_err), false, t0);
+            let t1 = t0 + loader::BACKOFF_BASE;
+            assert_eq!(loader::standard::check_guarded_connect_backoff(t1), Ok(()));
+            loader::standard::record_guarded_connect_outcome::<()>(&Err(auth_err), false, t1);
+            assert_eq!(
+                loader::standard::check_guarded_connect_backoff(t1 + Duration::from_secs(15)),
+                Err(auth_err)
+            );
+            assert_eq!(auth_panel.recovery.poll(t1), RecoveryDecision::ManualRequired);
+
+            auth_panel.reset_manual_refresh_backoffs();
+            assert_eq!(auth_panel.recovery.poll(t1), RecoveryDecision::Ready);
+            assert_eq!(
+                loader::standard::check_guarded_connect_backoff(t1 + Duration::from_secs(1)),
+                Ok(())
+            );
+        }
+
+        // 4. Headless picker verification across zh-CN / English and 100% / 142%:
+        //    NotInstalled offers Refresh (no Reconnect); Steam offers Refresh (no Reconnect).
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::default();
+                for scale in [1.0_f32, 1.42_f32] {
+                    let viewport = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(380.0 * scale, 640.0 * scale),
+                    );
+                    let mut focus = Focus::default();
+                    let mut cache = std::collections::HashMap::new();
+                    let inv_not_installed = Inventory {
+                        loader_installed: false,
+                        ..Default::default()
+                    };
+                    let mut panel = Panel::default();
+                    panel.snapshot = Some(Snapshot {
+                        local: Inventory {
+                            loader_installed: false,
+                            ..Default::default()
+                        },
+                        runtime: Err(Failure::NoLoader),
+                    });
+                    let notice = panel.picker_status_notice(&inv_not_installed);
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(12.0 * scale),
+                                y: 0.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let _ = render_picker_body(
+                                true,
+                                &mut rows,
+                                &inv_not_installed,
+                                false,
+                                false,
+                                notice,
+                                &[],
+                                &mut cache,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                            );
+                        },
+                    );
+                    textures.finish(&mut out);
+                    assert!(
+                        out.shapes.iter().any(|shape| matches!(
+                            &shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Refresh")
+                        )),
+                        "{lang:?} scale={scale}: NotInstalled must render Refresh CTA"
+                    );
+                    assert!(
+                        !out.shapes.iter().any(|shape| matches!(
+                            &shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Reconnect Decky")
+                        )),
+                        "{lang:?} scale={scale}: NotInstalled must not render Reconnect Decky"
+                    );
+                }
+            });
+        }
+
+        loader::reset_connect_backoff();
+    }
+
+    #[test]
+    fn m31m_details_compat_display_and_loader_version_notice_distinguish_format_from_folder() {
+        use super::super::super::focus::{Focus, Place};
+        use std::ffi::OsStr;
+
+        let default_mode = grants::ConsentMode::from_setting(None);
+        let strict_mode = grants::ConsentMode::from_setting(Some(OsStr::new("1")));
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                let ctx = wave10_test_context();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = ui::Theme::default();
+                let version_changed_text = error_text(Failure::Version);
+                let folder_unverified_text = t!("The local Decky plugin folder could not be verified.");
+                let loader_version_bad_text = t!("Loader did not report a usable version.");
+
+                // 1. Details view: api_version None / 4 / strict-3 / missing package.json version
+                //    must report incompatibility/metadata error instead of "version changed".
+                let api_none = Plugin {
+                    name: "CompatNone".into(),
+                    version: Some("1.0.0".into()),
+                    api_version: None,
+                    root: false,
+                    status: Status::Loaded,
+                    loaded_version: Some("1.0.0".into()),
+                };
+                let api_4 = Plugin {
+                    name: "CompatV4".into(),
+                    api_version: Some(4),
+                    ..api_none.clone()
+                };
+                let api_3 = Plugin {
+                    name: "CompatV3".into(),
+                    api_version: Some(3),
+                    ..api_none.clone()
+                };
+                let missing_pkg = Plugin {
+                    name: "MissingPkg".into(),
+                    version: None,
+                    api_version: Some(1),
+                    loaded_version: Some("1.0.0".into()),
+                    ..api_none.clone()
+                };
+                let genuine_mismatch = Plugin {
+                    name: "VersionChanged".into(),
+                    version: Some("1.0.0".into()),
+                    api_version: Some(1),
+                    loaded_version: Some("1.1.0".into()),
+                    ..api_none.clone()
+                };
+
+                assert_eq!(detail_unready_notice(&api_3, default_mode), None);
+                assert_ne!(
+                    detail_unready_notice(&api_3, strict_mode).as_deref(),
+                    Some(version_changed_text)
+                );
+                assert!(detail_unready_notice(&api_3, strict_mode).is_some());
+
+                for scale in [1.0_f32, 1.42_f32] {
+                    let viewport = egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(380.0 * scale, 640.0 * scale),
+                    );
+                    let mut focus = Focus::default();
+
+                    for (plugin, mode, expect_text, forbid_version_changed) in [
+                        (&api_none, default_mode, t!("Unsupported"), true),
+                        (&api_4, default_mode, t!("Unsupported"), true),
+                        (&api_3, strict_mode, t!("Unsupported"), true),
+                        (&missing_pkg, default_mode, t!("Installed version unknown."), true),
+                        (&genuine_mismatch, default_mode, version_changed_text, false),
+                    ] {
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(viewport),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                focus.begin_drawer(ui, None, false, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui,
+                                    theme: &theme,
+                                    focus: &mut focus,
+                                    clip: viewport,
+                                    span: viewport.x_range().shrink(12.0 * scale),
+                                    y: 0.0,
+                                    s: scale,
+                                    active: true,
+                                    place: Place::Page,
+                                    open_style: true,
+                                };
+                                assert!(details_for(&mut rows, plugin, Ok(()), false, mode).is_none());
+                            },
+                        );
+                        textures.finish(&mut out);
+                        let rendered: Vec<String> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                                _ => None,
+                            })
+                            .collect();
+                        assert!(
+                            rendered.iter().any(|text| text.contains(expect_text)),
+                            "{lang:?} scale={scale} plugin={}: expected {expect_text:?} in {rendered:?}",
+                            plugin.name
+                        );
+                        if forbid_version_changed {
+                            assert!(
+                                !rendered.iter().any(|text| text == version_changed_text),
+                                "{lang:?} scale={scale} plugin={}: incompatible plugin must not claim version changed: {rendered:?}",
+                                plugin.name
+                            );
+                        }
+                    }
+
+                    // 2. Picker Failure::Version notice:
+                    //    aux.picker_install.is_some() => Loader version incompatible (NOT local folder error);
+                    //    aux.picker_install.is_none() => local folder verification error.
+                    let inv = Inventory {
+                        loader_installed: true,
+                        ..Default::default()
+                    };
+                    let mut verified_folder_panel = Panel::default();
+                    verified_folder_panel.snapshot = Some(Snapshot {
+                        local: Inventory {
+                            loader_installed: true,
+                            ..Default::default()
+                        },
+                        runtime: Err(Failure::Version),
+                    });
+                    verified_folder_panel.aux.picker_install = Some(scoped_picker_root(11, 22));
+                    let loader_notice = verified_folder_panel.picker_status_notice(&inv);
+                    assert_eq!(loader_notice, Some(loader_version_bad_text));
+                    assert_ne!(loader_notice, Some(folder_unverified_text));
+
+                    let mut unverified_folder_panel = Panel::default();
+                    unverified_folder_panel.snapshot = Some(Snapshot {
+                        local: Inventory {
+                            loader_installed: true,
+                            ..Default::default()
+                        },
+                        runtime: Err(Failure::Version),
+                    });
+                    unverified_folder_panel.aux.picker_install = None;
+                    let folder_notice = unverified_folder_panel.picker_status_notice(&inv);
+                    assert_eq!(folder_notice, Some(folder_unverified_text));
+
+                    let mut cache = std::collections::HashMap::new();
+                    let mut out_picker = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(12.0 * scale),
+                                y: 0.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let _ = render_picker_body(
+                                false,
+                                &mut rows,
+                                &inv,
+                                false,
+                                false,
+                                loader_notice,
+                                &[],
+                                &mut cache,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false,
+                                false,
+                            );
+                        },
+                    );
+                    textures.finish(&mut out_picker);
+                    let picker_texts: Vec<String> = out_picker
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(
+                        picker_texts.iter().any(|text| text == loader_version_bad_text),
+                        "{lang:?} scale={scale}: expected Loader version notice in {picker_texts:?}"
+                    );
+                    assert!(
+                        !picker_texts.iter().any(|text| text == folder_unverified_text),
+                        "{lang:?} scale={scale}: verified local folder must not show folder error: {picker_texts:?}"
+                    );
+                }
+            });
         }
     }
 }

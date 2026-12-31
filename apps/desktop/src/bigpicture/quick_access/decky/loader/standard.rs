@@ -1371,13 +1371,26 @@ impl AuthRetryGuard {
     }
 }
 
-pub(super) fn check_guarded_connect_backoff(now: StdInstant) -> Result<(), Failure> {
+pub(in super::super) fn check_guarded_connect_backoff(now: StdInstant) -> Result<(), Failure> {
     let backoff = check_connect_backoff(now);
     let mut guard = AUTH_RETRY_GUARD.lock().unwrap_or_else(|e| e.into_inner());
     guard.check(backoff, now)
 }
 
-pub(super) fn record_guarded_connect_outcome<T>(
+pub(super) fn reset_auth_retry_guard() {
+    let mut guard = AUTH_RETRY_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    guard.reset();
+}
+
+#[cfg(test)]
+pub(super) fn auth_retry_guard_failures_for_test() -> u8 {
+    AUTH_RETRY_GUARD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .consecutive_auth_failures()
+}
+
+pub(in super::super) fn record_guarded_connect_outcome<T>(
     result: &Result<T, Failure>,
     cancelled: bool,
     now: StdInstant,
@@ -1478,15 +1491,17 @@ impl Identity {
         if matches!(plugin.status, Status::Disabled | Status::Missing) {
             return Err(Failure::Unavailable);
         }
-        // Accept modern (API 1, 2 & 3) and legacy (API 0) backend manifests.
-        // Odin3 NPU Power remains strictly pinned to audited API 1 / version 0.1.1.
+        // Accept modern (API 1, 2 & default-mode 3) and legacy (API 0) backend manifests.
+        // Strict consent rejects API 3 (matching decky.rs::ready_for) and pins
+        // Odin3 NPU Power to audited API 1 / version 0.1.1.
         let version = plugin.version.as_deref().filter(|v| displayable(v)).ok_or(Failure::Version)?;
         let Some(api_version @ (0 | 1 | 2 | 3)) = plugin.api_version else {
             return Err(Failure::Version);
         };
-        if (strict_consent
-            && HostSafetyPolicy::is_npu_plugin(&plugin.name)
-            && (api_version != 1 || version != HostSafetyPolicy::NPU_AUDITED_VERSION))
+        if (strict_consent && api_version == 3)
+            || (strict_consent
+                && HostSafetyPolicy::is_npu_plugin(&plugin.name)
+                && (api_version != 1 || version != HostSafetyPolicy::NPU_AUDITED_VERSION))
             || plugin.loaded_version.as_deref().is_some_and(|loaded| loaded != version)
         {
             return Err(Failure::Version);
@@ -3596,7 +3611,8 @@ mod resilience_tests {
                 .is_ok()
         );
         plugin.api_version = Some(3);
-        let id3 = Identity::from_plugin(&plugin, true).expect("api_version 3 accepted");
+        assert!(matches!(Identity::from_plugin(&plugin, true), Err(Failure::Version)));
+        let id3 = Identity::from_plugin(&plugin, false).expect("api_version 3 accepted in default mode");
         assert!(
             id3.verify(json!([{"name": "Universal Decky Plugin", "version": "1.2.0", "disabled": false, "load_type": 2}]))
                 .is_ok()

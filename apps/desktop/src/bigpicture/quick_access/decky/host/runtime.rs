@@ -1622,6 +1622,13 @@ impl Fault {
         )
     }
 
+    fn is_verified_lifecycle_fault(self) -> bool {
+        matches!(
+            self,
+            Self::Loader(loader::Failure::Unavailable | loader::Failure::Version)
+        )
+    }
+
     /// Every plugin fault isolates and tears down only the failing view so QAM
     /// focus is always released back to the host drawer.
     #[cfg(test)]
@@ -1730,6 +1737,16 @@ impl PluginRecovery {
             .retain(|_, entry| !entry.last_fault.is_recoverable());
     }
 
+    fn clear_verified_lifecycle(&mut self, plugin_name: &str) {
+        if self
+            .entries
+            .get(plugin_name)
+            .is_some_and(|entry| entry.last_fault.is_verified_lifecycle_fault())
+        {
+            self.entries.remove(plugin_name);
+        }
+    }
+
     #[cfg(test)]
     fn status(&self, plugin_name: &str, now: Instant) -> PluginHealth {
         match self.entries.get(plugin_name) {
@@ -1779,6 +1796,18 @@ pub(super) fn clear_recoverable_plugin_recovery() {
         .lock()
         .unwrap_or_else(|poison| poison.into_inner())
         .clear_recoverable();
+}
+
+/// Narrowly clears stale reload/disable/version lifecycle faults
+/// (`Fault::Loader(Failure::Unavailable | Failure::Version)`) for one
+/// verified `Status::Loaded` plugin whose installed and loaded versions
+/// match. Never clears `Fault::Source`, recoverable/other faults, sibling
+/// plugins, or HealthGuard quarantine.
+pub(super) fn clear_verified_lifecycle_backoff(plugin_name: &str) {
+    PLUGIN_RECOVERY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear_verified_lifecycle(plugin_name);
 }
 
 #[cfg(test)]
@@ -7956,6 +7985,105 @@ mod tests {
             ),
             FAULT_BACKOFF_BASE
         );
+    }
+
+    #[test]
+    fn m31m_clear_verified_lifecycle_backoff_clears_only_target_unavailable_and_version() {
+        let mut recovery = PluginRecovery::new();
+        let t0 = Instant::now();
+        let within_backoff = t0 + Duration::from_millis(100);
+
+        let _ = recovery.record_fault(
+            "M31mUnavailableTarget",
+            Fault::Loader(loader::Failure::Unavailable),
+            t0,
+        );
+        let _ = recovery.record_fault(
+            "M31mVersionTarget",
+            Fault::Loader(loader::Failure::Version),
+            t0,
+        );
+        let _ = recovery.record_fault("M31mSourceTarget", Fault::Source, t0);
+        let _ = recovery.record_fault("M31mRendererTarget", Fault::Renderer, t0);
+        let _ = recovery.record_fault(
+            "M31mSteamTarget",
+            Fault::Loader(loader::Failure::Steam),
+            t0,
+        );
+        let _ = recovery.record_fault(
+            "M31mSiblingUnavailable",
+            Fault::Loader(loader::Failure::Unavailable),
+            t0,
+        );
+
+        // M30ZU's clear_recoverable leaves non-recoverable lifecycle faults intact.
+        assert!(!Fault::Loader(loader::Failure::Unavailable).is_recoverable());
+        assert!(!Fault::Loader(loader::Failure::Version).is_recoverable());
+        assert_eq!(
+            recovery.check_attach("M31mUnavailableTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Unavailable))
+        );
+        assert_eq!(
+            recovery.check_attach("M31mVersionTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Version))
+        );
+
+        // Narrow lifecycle clear unblocks only the verified Unavailable/Version targets.
+        recovery.clear_verified_lifecycle("M31mUnavailableTarget");
+        recovery.clear_verified_lifecycle("M31mVersionTarget");
+        recovery.clear_verified_lifecycle("M31mSourceTarget");
+        recovery.clear_verified_lifecycle("M31mRendererTarget");
+        recovery.clear_verified_lifecycle("M31mSteamTarget");
+
+        assert_eq!(recovery.check_attach("M31mUnavailableTarget", within_backoff), Ok(()));
+        assert_eq!(recovery.status("M31mUnavailableTarget", within_backoff), PluginHealth::Healthy);
+        assert_eq!(recovery.check_attach("M31mVersionTarget", within_backoff), Ok(()));
+        assert_eq!(recovery.status("M31mVersionTarget", within_backoff), PluginHealth::Healthy);
+        assert_eq!(
+            recovery.check_attach("M31mSourceTarget", within_backoff),
+            Err(Fault::Source)
+        );
+        assert_eq!(
+            recovery.check_attach("M31mRendererTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Busy))
+        );
+        assert_eq!(
+            recovery.check_attach("M31mSteamTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Steam))
+        );
+        assert_eq!(
+            recovery.check_attach("M31mSiblingUnavailable", within_backoff),
+            Err(Fault::Loader(loader::Failure::Unavailable))
+        );
+
+        // Exercise the global PLUGIN_RECOVERY entry point as well.
+        let global_unavail = "M31mGlobalUnavailable";
+        let global_ver = "M31mGlobalVersion";
+        let global_src = "M31mGlobalSource";
+        let global_sib = "M31mGlobalSibling";
+        for name in [global_unavail, global_ver, global_src, global_sib] {
+            clear_plugin_recovery(name);
+        }
+        record_plugin_fault_for_test(global_unavail, Fault::Loader(loader::Failure::Unavailable));
+        record_plugin_fault_for_test(global_ver, Fault::Loader(loader::Failure::Version));
+        record_plugin_fault_for_test(global_src, Fault::Source);
+        record_plugin_fault_for_test(global_sib, Fault::Loader(loader::Failure::Unavailable));
+
+        clear_verified_lifecycle_backoff(global_unavail);
+        clear_verified_lifecycle_backoff(global_ver);
+        clear_verified_lifecycle_backoff(global_src);
+
+        assert_eq!(check_plugin_attach_for_test(global_unavail), Ok(()));
+        assert_eq!(check_plugin_attach_for_test(global_ver), Ok(()));
+        assert_eq!(check_plugin_attach_for_test(global_src), Err(Fault::Source));
+        assert_eq!(
+            check_plugin_attach_for_test(global_sib),
+            Err(Fault::Loader(loader::Failure::Unavailable))
+        );
+
+        for name in [global_unavail, global_ver, global_src, global_sib] {
+            clear_plugin_recovery(name);
+        }
     }
 
     #[test]
