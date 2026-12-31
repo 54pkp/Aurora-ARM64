@@ -2034,6 +2034,11 @@ impl Scroller {
         }
         if super::paint::is_reduced_motion_ctx(ui.ctx()) {
             self.pos = self.target;
+            // Snap without animation, but correct the already-painted ROOT
+            // body if clamp or reveal changed its offset after drawing.
+            if painted_pos.is_some_and(|painted| painted != self.pos) {
+                repaint();
+            }
             return false;
         }
         let raw_dt = ui.input(|i| i.stable_dt);
@@ -2336,8 +2341,8 @@ mod tests {
                     ..Default::default()
                 };
                 raw.viewports.entry(viewport).or_default().native_pixels_per_point = Some(scale);
+                let mut frame = None;
                 let mut out = ctx.run_ui(raw, |ui| {
-                    assert_eq!(ui.ctx().viewport_id(), viewport);
                     let _cap = (mode != "child").then(|| {
                         let owner = if mode == "foreign" { &other } else { ui.ctx() };
                         enter_frame_cap_wait_at(Some(owner), wait, start)
@@ -2357,7 +2362,7 @@ mod tests {
                     let painted = scroll.pos;
                     let row = offscreen.translate(egui::vec2(0.0, -painted));
                     let clip = Rect::from_min_max(screen.min, egui::pos2(screen.right(), 100.0));
-                    assert_eq!(focus.item(ui, opener, row, clip, Place::Page).activated, press);
+                    let activated = focus.item(ui, opener, row, clip, Place::Page).activated;
                     ui.painter().text(row.left_top(), egui::Align2::LEFT_TOP,
                         if locale == "zh-CN" { "浏览项目" } else { "Browse items" },
                         egui::FontId::proportional(14.0), egui::Color32::WHITE);
@@ -2370,19 +2375,23 @@ mod tests {
                     observed.lock().unwrap().clear();
                     let moving = scroll.step_root_at(ui, painted, || start + Duration::from_millis(spend));
                     let actual = observed.lock().unwrap().clone();
-                    assert_eq!(actual, expected.map(|d| (viewport, d)).into_iter().collect::<Vec<_>>(), "{mode}");
-                    assert_eq!(focus.current, Some(opener));
-                    if mode == "snap" {
-                        assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
-                    } else if mode == "idle" || mode == "hold" {
-                        assert!(!moving && painted == scroll.pos && scroll.pos == scroll.target);
-                    } else if mode == "reduced" {
-                        assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
-                    } else if mode != "warm" {
-                        assert!(moving && scroll.pos < scroll.target);
-                    }
+                    frame = Some((ui.ctx().viewport_id(), activated, press, moving, painted, actual));
                 });
                 textures.finish(&mut out);
+                let (actual_viewport, activated, press, moving, painted, actual) = frame.unwrap();
+                assert_eq!(actual_viewport, viewport);
+                assert_eq!(activated, press);
+                assert_eq!(actual, expected.map(|d| (viewport, d)).into_iter().collect::<Vec<_>>(), "{mode}");
+                assert_eq!(focus.current, Some(opener));
+                if mode == "snap" {
+                    assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
+                } else if mode == "idle" || mode == "hold" {
+                    assert!(!moving && painted == scroll.pos && scroll.pos == scroll.target);
+                } else if mode == "reduced" {
+                    assert!(!moving && painted < scroll.pos && scroll.pos == scroll.target);
+                } else if mode != "warm" {
+                    assert!(moving && scroll.pos < scroll.target);
+                }
                 if mode == "input" {
                     assert_eq!(out.viewport_output[&root].repaint_delay, Duration::ZERO);
                 } else if mode == "capped" {
@@ -2400,7 +2409,97 @@ mod tests {
             pass("snap", Some(remaining));
             pass("idle", None);
             pass("hold", None);
-            pass("reduced", None);
+            pass("reduced", Some(remaining));
+        }
+    }
+
+    #[test]
+    fn w53_reduced_root_scroller_repaints_shortened_body_once() {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+        use super::super::frame_pacer::{cap_fps_wait, enter_frame_cap_wait_at};
+
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 180.0));
+        let body = Rect::from_min_size(egui::pos2(0.0, 20.0), egui::vec2(320.0, 100.0));
+        let earliest = Duration::from_millis(3);
+        let wait = cap_fps_wait(true, None).unwrap();
+        let cap_delay = wait - earliest;
+        let marker = egui::Color32::from_rgb(53, 155, 69);
+        let root = egui::ViewportId::ROOT;
+        let footer = Id::new("w53-reduced-info-footer");
+
+        for language in ["en", "zh-CN"] {
+            for scale in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                let foreign = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let observer = requests.clone();
+                ctx.set_repaint_observer(move |info| {
+                    observer.lock().unwrap().push((info.viewport_id, info.delay));
+                });
+
+                let mut scroll = Scroller { pos: 240.0, target: 240.0, ..Default::default() };
+                let mut focus = Focus { current: Some(footer), ..Default::default() };
+                for (index, (height, owner, admitted, visible, offset, wake)) in [
+                    (340.0, true, true, true, 240.0, None),
+                    (200.0, true, true, false, 100.0, Some(cap_delay)),
+                    (200.0, true, true, true, 100.0, None),
+                    (200.0, true, true, true, 100.0, None),
+                    // A covered body has no admitted step; do not schedule work.
+                    (160.0, true, false, true, 100.0, None),
+                    // A different ROOT context cannot schedule a late correction.
+                    (100.0, false, true, false, 0.0, None),
+                    (100.0, true, true, true, 0.0, None),
+                ].into_iter().enumerate() {
+                    let started = Instant::now();
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(1.0 + index as f64 / 60.0),
+                        ..Default::default()
+                    };
+                    raw.viewports.entry(root).or_default().native_pixels_per_point = Some(scale);
+                    let mut moving = false;
+                    let mut activated = false;
+                    let mut actual = Vec::new();
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let _frame = enter_frame_cap_wait_at(Some(if owner { ui.ctx() } else { &foreign }), Some(wait), started);
+                        super::super::paint::set_reduced_motion_ctx(ui.ctx(), true);
+                        let painted_pos = scroll.pos;
+                        let end_row = Rect::from_min_size(
+                            egui::pos2(body.left() + 8.0, body.top() + height - 18.0 - painted_pos),
+                            egui::vec2(250.0, 16.0),
+                        );
+                        let painter = ui.painter().with_clip_rect(body);
+                        painter.rect_filled(end_row, 0.0, marker);
+                        painter.text(end_row.left_top(), egui::Align2::LEFT_TOP,
+                            if language == "zh-CN" { "\u{6e38}\u{620f}\u{8d44}\u{6599}" } else { "Game description" },
+                            egui::FontId::proportional(14.0), egui::Color32::WHITE);
+                        focus.begin(ui, None, false);
+                        activated = focus.item(ui, footer, end_row, body, Place::Page).activated;
+                        // The production ROOT paints, then clamps to the current extent.
+                        requests.lock().unwrap().clear();
+                        if admitted {
+                            scroll.clamp(height, body.height());
+                            moving = scroll.step_root_at(ui, painted_pos, || started + earliest);
+                        }
+                        actual = requests.lock().unwrap().clone();
+                    });
+                    textures.finish(&mut out);
+
+                    let frame_has_end_row = out.shapes.iter().any(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == marker =>
+                            shape.clip_rect.contains_rect(rect.rect),
+                        _ => false,
+                    });
+                    let where_ = (language, scale, index);
+                    assert_eq!(actual, wake.map(|delay| (root, delay)).into_iter().collect::<Vec<_>>(), "{where_:?}");
+                    assert_eq!(scroll.pos, offset, "{where_:?}");
+                    assert_eq!(frame_has_end_row, visible, "{where_:?}");
+                    assert_eq!(focus.current, Some(footer), "{where_:?}");
+                    assert!(!moving && !activated, "{where_:?}");
+                }
+            }
         }
     }
 
