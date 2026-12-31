@@ -3876,6 +3876,9 @@ struct PropertiesDropdownSession {
     preference_key: Option<Id>,
     back: Option<PropertiesPickerReturn>,
     steam_input_review: Option<SteamInputReview>,
+    // A staged file is not an applied policy. Only this exact visible sheet
+    // can take its token through the final compare, rename, sync and readback.
+    steam_input_pending: Option<(u64, u8)>,
     // The passive parent image must not outlive the controller topology it displayed.
     steam_input_devices: Option<Id>,
     auto_update_expected: Option<u8>,
@@ -3905,7 +3908,7 @@ impl PropertiesDropdownSession {
             .then_some(Self {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
-                steam_input_review: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
+                steam_input_review: None, steam_input_pending: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
                 language_review: None,
             })
     }
@@ -5672,12 +5675,10 @@ fn current_steam_input_review(id: AppId) -> Option<SteamInputReview> {
 
 fn commit_steam_input_review(
     opening: Option<SteamInputReview>, current: Option<SteamInputReview>, choice: u8,
-    apply: impl FnMut(u8) -> Option<(u8, u8)>,
+    stage: impl FnOnce(u8) -> bool,
 ) -> bool {
-    opening.is_some_and(|review| review.current(current)
-        && super::super::settings::property_input::commit_property_steam_input(
-            review.mode, review.mode, choice, apply,
-        ))
+    opening.is_some_and(|review| review.current(current) && review.mode <= 2 && choice <= 2
+        && (choice == review.mode || stage(choice)))
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5759,6 +5760,13 @@ fn w13_properties_steam_input_sheet_has_real_policy_indices_and_cancel_never_wri
     }
     assert_eq!(steam_input_choice_value(3), None);
     assert_eq!(steam_input_choice_index(255), None);
+    let review = SteamInputReview { mode: 0, family_mask: 15, revision: 9 };
+    for outcome in [SpDropdownOutcome::Cancelled, SpDropdownOutcome::Selected(3),
+        SpDropdownOutcome::Selected(1)] {
+        if let SpDropdownOutcome::Selected(i) = outcome && let Some(value) = steam_input_choice_value(i) {
+            assert!(commit_steam_input_review(Some(review),Some(review),value,|_| panic!("cancel/no-change wrote")));
+        }
+    }
 }
 
 fn resolution_choices(current: Option<&str>) -> Vec<&str> {
@@ -11178,7 +11186,18 @@ fn draw_properties_inner(
                 _ => None,
             }
         } else { None };
-        let outcome = if let Some(menu) = adaptive_menu {
+        let outcome = if let Some((_,choice)) = sheet.steam_input_pending {
+            // The passive parent still shows the last confirmed option. No row
+            // or held A/touch can start another write while the stage is open.
+            sheet.last_frame = frame;
+            bp.focus.take_press();
+            let busy_rect = Rect::from_center_size(orig_view.center(), vec2(orig_view.width().min(300.0*s),36.0*s));
+            ui.painter().rect_filled(busy_rect,4.0,SpPalette::GREYNEUTRAL_8);
+            primitives::sp_section_header(ui.painter(),busy_rect,t!("Busy"),s);
+            if !ui.ctx().will_discard() {
+                steam_input_choice_index(choice).map_or(SpDropdownOutcome::Cancelled, SpDropdownOutcome::Selected)
+            } else { SpDropdownOutcome::Open }
+        } else if let Some(menu) = adaptive_menu {
             sheet.last_frame = frame;
             show_properties_adaptive_picker(
                 ui, &mut bp.focus, orig_view, signature.with(("properties-picker", sheet.opened_frame)),
@@ -11333,19 +11352,35 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::SteamInput => {
-                        if let Some(choice) = steam_input_choice_value(idx)
-                            && !commit_steam_input_review(
-                                sheet.steam_input_review, current_steam_input_review(id), choice, |value| {
-                                    with_library(f.app, f.actions, |lib, _| {
-                                        lib.set_game_controller(id, value);
-                                        (client::app_controller(id),
-                                         client::controller_settings().app_overrides.get(&id).copied().unwrap_or(0))
-                                    })
-                                },
-                            )
-                        {
-                            f.actions.push(extensions::Action::Toast(
-                                t!("Could not save controller settings.").to_owned()));
+                        if let (Some(choice),Some(review)) = (steam_input_choice_value(idx),sheet.steam_input_review) {
+                            let live = current_steam_input_review(id);
+                            let mut failed = false;
+                            if let Some((token, pending)) = sheet.steam_input_pending {
+                                if pending != choice || !review.current(live) {
+                                    failed = true;
+                                } else {
+                                    match with_library(f.app,f.actions,|lib,cx| {
+                                        lib.finish_game_input(cx.state,sheet.scope.owner,id,token,frame)
+                                    }) {
+                                        Some(None) => keep_open = true,
+                                        Some(Some(true)) => {}
+                                        _ => failed = true,
+                                    }
+                                }
+                            } else {
+                                failed = !commit_steam_input_review(Some(review),live,choice,|value| {
+                                    let Some(token) = with_library(f.app,f.actions,|lib,cx| {
+                                        lib.stage_game_input(cx.state,sheet.scope.owner,id,review.mode,value,review.revision,frame)
+                                    }).flatten() else { return false };
+                                    sheet.steam_input_pending = Some((token,value));
+                                    keep_open = true;
+                                    true
+                                });
+                            }
+                            if failed {
+                                f.actions.push(extensions::Action::Toast(t!("Could not save controller settings.").to_owned()));
+                            }
+                            if keep_open { ui.ctx().request_repaint_after(std::time::Duration::from_millis(30)); }
                         }
                     }
                 }
@@ -19538,7 +19573,7 @@ mod tests {
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
                 // boundary; Updates uses the exact new synthetic policy.
-                steam_input_review: None, steam_input_devices: None,
+                steam_input_review: None, steam_input_pending: None, steam_input_devices: None,
                 auto_update_expected: (kind==PropertiesDropdownKind::AutoUpdate).then_some(0),
                 update_policy_review: kind.is_updates().then_some(UpdatePolicyReview{
                     auto:0,background:0,global_auto:Some(true),global_auto_revision:1,hard_gate:Some(true),global_background:Some(false)}),
@@ -21940,9 +21975,11 @@ mod tests {
         let mut wrote = None;
         assert!(commit_steam_input_review(Some(review), Some(review), 1, |choice| {
             wrote = Some(choice);
-            Some((choice, choice))
+            true
         }));
         assert_eq!(wrote, Some(1));
+        assert!(!commit_steam_input_review(Some(review), Some(review), 1, |_| false),
+            "agreement between both runtime indexes cannot make a rejected stage succeed");
     }
 
     #[test]

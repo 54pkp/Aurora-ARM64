@@ -4732,14 +4732,83 @@ fn w53_move_completion_notice_requires_current_ticket_and_scanned_destination() 
 static NEXT_BP_COLLECTION_SNAPSHOT_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
+// Native per-game Steam Input policy can be account-scoped, but old Library
+// and app prefs are not. Preserve each mirror's original value independently;
+// in particular, an explicit owner-scoped inherit must not erase a legacy value.
+#[derive(Default)]
+struct SteamInputLegacy {
+    before: BTreeMap<AppId,(u8,u8)>,
+    projected: BTreeMap<AppId,u8>,
+    transient: BTreeSet<AppId>,
+}
+
+impl SteamInputLegacy {
+    fn remember(&mut self, id: AppId, library: u8, client: u8, shown: u8, existed: bool) {
+        self.before.entry(id).or_insert((library,client));
+        self.projected.insert(id,shown);
+        if !existed { self.transient.insert(id); }
+    }
+
+    fn strip_blank(id: AppId, games: &mut HashMap<AppId,GameSettings>) {
+        // Do not leak a newly materialized account-only AppID into a shared
+        // snapshot. Never discard an otherwise edited or unencodable entry.
+        if games.get(&id).is_some_and(|s| matches!(
+            (serde_json::to_value(s),serde_json::to_value(GameSettings::default())),
+            (Ok(actual),Ok(empty)) if actual == empty
+        )) { games.remove(&id); }
+    }
+
+    fn mask_library(&self, games: &mut HashMap<AppId,GameSettings>) {
+        for (&id,&(original,_)) in &self.before {
+            if let Some(settings) = games.get_mut(&id) && self.projected.get(&id) == Some(&settings.controller) {
+                settings.controller = original;
+                if self.transient.contains(&id) { Self::strip_blank(id,games); }
+            }
+        }
+    }
+
+    fn mask_client(&self, settings: &mut client::ControllerSettings) {
+        for (&id,&(_,original)) in &self.before {
+            if self.projected.get(&id).copied() != Some(settings.app_overrides.get(&id).copied().unwrap_or(0)) { continue; }
+            if original == 0 { settings.app_overrides.remove(&id); }
+            else { settings.app_overrides.insert(id,original); }
+        }
+    }
+}
+
+#[test]
+fn m34f_steam_input_legacy_mirrors_keep_unrelated_settings_and_distinct_defaults() {
+    let mut legacy = SteamInputLegacy::default();
+    legacy.remember(42,2,0,1,true);
+    legacy.remember(42,1,1,1,true); // a second edit cannot replace the original values
+    legacy.remember(77,0,2,1,true);
+    let mut games = HashMap::from([
+        (42,GameSettings { controller: 1, args: "synthetic".into(), ..Default::default() }),
+        (77,GameSettings { controller: 1, ..Default::default() }),
+        (91,GameSettings { controller: 2, ..Default::default() }),
+    ]);
+    let mut settings = client::ControllerSettings::default();
+    settings.app_overrides = BTreeMap::from([(42,1),(77,1),(91,2)]);
+    legacy.mask_library(&mut games);
+    legacy.mask_client(&mut settings);
+    assert_eq!((games[&42].controller,games[&77].controller,games[&91].controller),(2,0,2));
+    assert_eq!(games[&42].args,"synthetic");
+    assert_eq!(settings.app_overrides,BTreeMap::from([(77,2),(91,2)]));
+    settings.app_overrides.insert(42,2); // unrelated later edit, no longer our projection
+    legacy.mask_client(&mut settings);
+    assert_eq!(settings.app_overrides[&42],2);
+}
+
 #[derive(Default)]
 pub struct Library {
+    steam_input_legacy: SteamInputLegacy,
     recent_history_read: Option<RecentHistoryRead>,
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
     // Keep the legacy values separate from the current account's projection,
     // so neither the old eframe snapshot nor a new account inherits the latter.
     language_legacy: BTreeMap<AppId, String>,
     branch_legacy: BTreeMap<AppId, String>,
+    steam_input_properties: props::SteamInputProperties,
     #[cfg(test)]
     branch_store_dir: Option<PathBuf>,
     #[cfg(test)]
@@ -5219,6 +5288,7 @@ impl Extension for Library {
         let switched = matches!(event, client::Event::LoggedIn { steam_id, .. }
             if self.account.is_some_and(|owner| owner != *steam_id));
         if switched || matches!(event, client::Event::LoggedOut { .. } | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.bind_game_input(None);
             self.replace_game_language_projection(BTreeMap::new());
             self.replace_game_branch_projection(BTreeMap::new(), false);
             self.reader = None;
@@ -5341,6 +5411,8 @@ impl Extension for Library {
                     self.plugin_selected = None;
                 }
                 self.account = Some(*steam_id);
+                self.bind_game_input((*steam_id != 0 && ctx.state.account != "demo" && ctx.state.launch_epoch != 0)
+                    .then_some((*steam_id, ctx.state.launch_epoch)));
                 #[cfg(not(test))]
                 self.restore_saved_game_languages(client::family::viewer(ctx.state)
                     .filter(|owner| *owner == *steam_id && ctx.state.launch_epoch != 0));
@@ -5750,6 +5822,7 @@ impl Extension for Library {
             }
         }
         let mut games = self.games.clone();
+        self.steam_input_legacy.mask_library(&mut games);
         for (&app, legacy) in &self.language_legacy {
             if let Some(settings) = games.get_mut(&app) {
                 settings.language.clone_from(legacy);
@@ -5792,6 +5865,7 @@ impl Extension for Library {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) {
+        self.poll_game_input_load(ctx.state);
         self.bind_shortcut_art(ctx.state);
         self.finish_uninstalls(ctx);
         self.sync_plugin_shortcuts_for_ctx(ctx, false);
@@ -5812,6 +5886,8 @@ impl Extension for Library {
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         let gate = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates)).unwrap_or(false);
         self.restore_update_preferences(&saved, gate);
+        let input_scope = self.steam_input_properties.scope;
+        self.bind_game_input(None);
         self.games = saved.games;
         self.language_legacy.clear();
         #[cfg(not(test))]
@@ -5863,6 +5939,7 @@ impl Extension for Library {
         self.through_steam = saved.through_steam;
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
+        self.bind_game_input(input_scope);
         self.sync_overlay_overrides();
         self.sync_background_download_overrides();
         self.shortcut_after_install = saved.pending_shortcuts;

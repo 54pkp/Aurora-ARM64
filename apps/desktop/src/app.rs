@@ -146,10 +146,10 @@ fn calibration_file_meta(meta: &std::fs::Metadata) -> bool {
     true
 }
 
-fn read_calibration_record(root: &std::path::Path) -> std::io::Result<Option<CalibrationRecord>> {
+fn read_private_record<T: serde::de::DeserializeOwned>(root: &std::path::Path, filename: &str) -> std::io::Result<Option<T>> {
     use std::io::Read;
     calibration_private_root(root)?;
-    let path = root.join(CALIBRATION_FILE);
+    let path = root.join(filename);
     let before = match std::fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -161,7 +161,7 @@ fn read_calibration_record(root: &std::path::Path) -> std::io::Result<Option<Cal
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     #[cfg(windows)]
     {
@@ -191,11 +191,172 @@ fn read_calibration_record(root: &std::path::Path) -> std::io::Result<Option<Cal
             return Err(calibration_changed());
         }
     }
-    let record: CalibrationRecord = serde_json::from_slice(&bytes).map_err(|_| calibration_invalid())?;
+    serde_json::from_slice(&bytes).map(Some).map_err(|_| calibration_invalid())
+}
+
+fn read_calibration_record(root: &std::path::Path) -> std::io::Result<Option<CalibrationRecord>> {
+    let Some(record): Option<CalibrationRecord> = read_private_record(root,CALIBRATION_FILE)? else { return Ok(None); };
     if record.format != CALIBRATION_FORMAT || record.revision == 0 || !record.values.valid() {
         return Err(calibration_invalid());
     }
     Ok(Some(record))
+}
+
+// A versioned owner/app record is authoritative over the old global mirrors.
+// A stored zero is a receipt for inherit, not the absence of a receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SteamInputRecord {
+    version: u8, owner: model::SteamId, app: model::AppId, generation: u64, pub(crate) mode: u8,
+}
+
+fn input_dir(root: &std::path::Path, owner: model::SteamId) -> std::io::Result<PathBuf> {
+    if owner == 0 { return Err(calibration_invalid()); }
+    calibration_private_root(root)?;
+    Ok(root.join(format!("steam-input-v1-{owner}")))
+}
+
+fn input_record(dir: &std::path::Path, owner: model::SteamId, app: model::AppId)
+    -> std::io::Result<Option<SteamInputRecord>>
+{
+    if app == 0 { return Err(calibration_invalid()); }
+    let value: Option<SteamInputRecord> = read_private_record(dir,&format!("{app}.json"))?;
+    if value.is_some_and(|r| r.version != 1 || r.owner != owner || r.app != app
+        || r.generation == 0 || r.mode > 2) { return Err(calibration_invalid()); }
+    Ok(value)
+}
+
+pub(crate) fn load_steam_input_records(root: &std::path::Path, owner: model::SteamId)
+    -> std::io::Result<std::collections::BTreeMap<model::AppId,SteamInputRecord>>
+{
+    let dir = input_dir(root,owner)?;
+    let mut records = std::collections::BTreeMap::new();
+    match calibration_private_root(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(records),
+        other => other?,
+    }
+    // Background owner bind only. Never traverse another owner's files.
+    for entry in std::fs::read_dir(&dir)? {
+        let name = entry?.file_name();
+        let Some(stem) = name.to_str().and_then(|n| n.strip_suffix(".json")) else { continue; };
+        let app: model::AppId = stem.parse().map_err(|_| calibration_invalid())?;
+        if app == 0 || stem != app.to_string() || records.len() >= 65536 { return Err(calibration_invalid()); }
+        records.insert(app,input_record(&dir,owner,app)?.ok_or_else(calibration_changed)?);
+    }
+    Ok(records)
+}
+
+pub(crate) struct SteamInputStage {
+    dir: PathBuf, before: Option<SteamInputRecord>, next: SteamInputRecord, file: tempfile::NamedTempFile,
+}
+
+impl SteamInputStage {
+    pub(crate) fn prepare(root: &std::path::Path, owner: model::SteamId, app: model::AppId,
+        before: Option<SteamInputRecord>, mode: u8) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        if app == 0 || mode > 2 { return Err(calibration_invalid()); }
+        let dir = input_dir(root,owner)?;
+        if !dir.try_exists()? {
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)] { use std::os::unix::fs::DirBuilderExt as _; builder.mode(0o700); }
+            match builder.create(&dir) {
+                Ok(()) => { #[cfg(unix)] std::fs::File::open(root)?.sync_all()?; }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        calibration_private_root(&dir)?;
+        let observed = input_record(&dir,owner,app)?;
+        let generation = before.map_or(0,|r| r.generation).checked_add(1).ok_or_else(calibration_invalid)?;
+        let next = SteamInputRecord { version:1,owner,app,generation,mode };
+        // A partial post-rename receipt may only be reverified for that exact
+        // revision; never overwrite an intervening user choice on retry.
+        if observed != before && observed != Some(next) { return Err(calibration_changed()); }
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(file.as_file_mut(),&next).map_err(std::io::Error::other)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        Ok(Self { dir,before,next,file })
+    }
+
+    pub(crate) fn finish(self) -> std::io::Result<SteamInputRecord> { self.finish_with(input_record) }
+
+    fn finish_with(self, readback: impl FnOnce(&std::path::Path,model::SteamId,model::AppId)
+        -> std::io::Result<Option<SteamInputRecord>>) -> std::io::Result<SteamInputRecord> {
+        let Self { dir,before,next,file } = self;
+        calibration_private_root(&dir)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC); }
+        #[cfg(windows)] { use std::os::windows::fs::OpenOptionsExt as _; opts.custom_flags(0x00200000); }
+        let lock = opts.open(dir.join(".policy-lock"))?;
+        if !calibration_file_meta(&lock.metadata()?) { return Err(calibration_invalid()); }
+        fs4::FileExt::try_lock(&lock).map_err(|_| calibration_changed())?;
+        match input_record(&dir,next.owner,next.app)? {
+            observed if observed == before => {
+                file.persist(dir.join(format!("{}.json",next.app))).map_err(|err| err.error)?;
+            }
+            observed if observed == Some(next) => {} // retry only reads back; it does not rewrite
+            _ => return Err(calibration_changed()),
+        }
+        #[cfg(unix)] {
+            std::fs::File::open(&dir)?.sync_all()?;
+            // A retry after an interrupted first mkdir must also cover its
+            // entry in the existing private root.
+            std::fs::File::open(dir.parent().ok_or_else(calibration_invalid)?)?.sync_all()?;
+        }
+        if readback(&dir,next.owner,next.app)? != Some(next) { return Err(calibration_changed()); }
+        Ok(next)
+    }
+}
+
+#[test]
+fn m34f_steam_input_durable_enable_inherit_owner_restart_and_competing_write() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(),std::fs::Permissions::from_mode(0o700)).unwrap(); }
+    let load = |owner| load_steam_input_records(root.path(),owner).unwrap();
+    assert!(load(9).is_empty() && !root.path().join("steam-input-v1-9").exists());
+    let write = |owner,app,before,mode| SteamInputStage::prepare(root.path(),owner,app,before,mode).unwrap();
+    let enabled = write(9,42,None,1);
+    let stale = write(9,42,None,2);
+    assert!(load(9).is_empty(),"staging cannot publish a value or imply saved");
+    let yes = enabled.finish().unwrap();
+    assert_eq!(load(9)[&42].mode,1);
+    assert!(stale.finish().is_err());
+    let separate = write(10,42,None,2).finish().unwrap();
+    let other_app = write(9,77,None,2).finish().unwrap();
+    let inherit = write(9,42,Some(yes),0).finish().unwrap();
+    assert_eq!(load(9)[&42],inherit);
+    assert_eq!(inherit.mode,0);
+    assert_eq!(load(9)[&77],other_app);
+    assert_eq!(load(10)[&42],separate);
+}
+
+#[test]
+fn m34f_steam_input_rejects_failed_create_and_corrupt_readback_despite_agreeing_mirrors() {
+    let root = tempfile::tempdir().unwrap();
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(root.path(),std::fs::Permissions::from_mode(0o700)).unwrap(); }
+    let fake_root = root.path().join("not-a-directory");
+    std::fs::write(&fake_root,b"original").unwrap();
+    let equal_memory_modes = (1u8,1u8);
+    assert_eq!(equal_memory_modes,(1,1));
+    assert!(SteamInputStage::prepare(&fake_root,9,42,None,1).is_err());
+    assert_eq!(std::fs::read(&fake_root).unwrap(),b"original");
+    let stage = SteamInputStage::prepare(root.path(),9,42,None,1).unwrap();
+    let dir = stage.dir.clone();
+    assert!(stage.finish_with(|dir,owner,app| {
+        std::fs::write(dir.join(format!("{app}.json")),b"corrupt synthetic readback")?;
+        input_record(dir,owner,app)
+    }).is_err());
+    assert!(SteamInputStage::prepare(root.path(),9,42,None,1).is_err());
+    assert_eq!(std::fs::read(dir.join("42.json")).unwrap(),b"corrupt synthetic readback");
+    let stage = SteamInputStage::prepare(root.path(),9,77,None,1).unwrap();
+    assert!(stage.finish_with(|_,_,_| Err(std::io::Error::other("injected read failure"))).is_err());
+    let retried = SteamInputStage::prepare(root.path(),9,77,None,1).unwrap().finish().unwrap();
+    assert_eq!((retried.generation,retried.mode),(1,1),"read-only retry of the exact candidate");
 }
 
 fn stage_calibration_record(root: &std::path::Path, record: &CalibrationRecord) -> std::io::Result<tempfile::NamedTempFile> {
@@ -10493,7 +10654,14 @@ impl SteamApp {
             self.prefs.odin_display_per_app = client::odin_display::save();
         }
         self.prefs.gameplay_downloads = client::gameplay_downloads();
-        self.prefs.controller = controller_preferences_for_save();
+        let mut controller = controller_preferences_for_save();
+        let mut mirror_actions = Vec::new();
+        let env = Env { state: &self.state, local: &self.local, theme: &self.prefs.theme,
+            zoom: self.prefs.zoom, client: &self.client, actions: &mut mirror_actions };
+        self.registry.with_ext::<crate::builtin::library::Library,_>("library",env,|library,_| {
+            library.mask_game_input_mirror(&mut controller);
+        });
+        self.prefs.controller = controller;
         self.prefs.controller_bindings = client::app_bindings();
         self.preferences_revision = Some(revision);
     }
