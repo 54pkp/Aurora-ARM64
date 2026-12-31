@@ -876,6 +876,56 @@ fn selection_sound_request(action: PlaybackAction, enable: impl FnOnce() -> bool
     })
 }
 
+fn selection_sound_label(sound: bool, held_eof: bool, current_picture: bool, sound_available: bool) -> &'static str {
+    if sound && !held_eof { t!("Preview selection (with sound)") }
+    else if current_picture && !sound_available { t!("Selection audio unavailable") }
+    else { t!("Play selection with sound") }
+}
+
+/// Tracks one explicit `SelectionSound` request in this session so an
+/// asynchronous worker retirement to `!active && !available` notifies once
+/// before `HoldEnd`, user pause/seek, reproof or close, without leaking across
+/// close/reopen/source switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SelectionSoundNotice {
+    pending_epoch: Option<u64>,
+    reported: bool,
+}
+
+impl SelectionSoundNotice {
+    fn arm(&mut self, epoch: Option<u64>) {
+        self.pending_epoch = epoch.filter(|_| !self.reported);
+    }
+
+    fn clear(&mut self) {
+        self.pending_epoch = None;
+    }
+
+    fn observe(
+        &mut self,
+        current_epoch: Option<u64>,
+        active: bool,
+        available: bool,
+        suppressed: bool,
+    ) -> Option<&'static str> {
+        let expected = self.pending_epoch?;
+        if suppressed || current_epoch != Some(expected) {
+            self.pending_epoch = None;
+            return None;
+        }
+        if active {
+            return None;
+        }
+        self.pending_epoch = None;
+        if !available && !self.reported {
+            self.reported = true;
+            Some(t!("Selection audio unavailable"))
+        } else {
+            None
+        }
+    }
+}
+
 fn selection_seek_target(range: ClipTrimRangeMs, relative: f64) -> Option<f64> {
     if !relative.is_finite() || range.start_ms >= range.end_ms { return None; }
     let start = range.start_ms.checked_mul(1_000)?;
@@ -1034,6 +1084,7 @@ pub(super) struct Session {
     resume_anchor: f64,
     proved_tail: Option<ProvedPlaybackTail>,
     selection_played: bool,
+    selection_sound: SelectionSoundNotice,
     closing: Option<Instant>,
     notice: Option<PlaybackNotice>,
     seek_draft: Option<RailDraft>,
@@ -1249,7 +1300,9 @@ impl Session {
             positioned_after_eof: false, play_on_frame: selection.is_none(),
             resume_anchor: selection.as_ref().map_or(0.0,|p| p.key.range.start_ms as f64/1000.0),
             proved_tail: None,
-            selection_played: false, closing: None, notice: None,
+            selection_played: false,
+            selection_sound: SelectionSoundNotice::default(),
+            closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
             rail_focus: Default::default(), back_pointer: Default::default(), button_gestures: Default::default(),
@@ -1324,6 +1377,7 @@ impl Session {
         // cannot be carried into a fresh verification epoch.
         self.verified = None;
         self.play_on_frame = false;
+        self.selection_sound.clear();
         self.player.pause();
         if self.selection.is_some() {
             self.player.set_muted(true);
@@ -1456,6 +1510,7 @@ impl Session {
         self.verified = None;
         self.reproof = None;
         self.play_on_frame = false;
+        self.selection_sound.clear();
         self.held_eof = false;
         self.positioned_after_eof = false;
         self.proved_tail = None;
@@ -1584,6 +1639,7 @@ impl Session {
         self.resume_anchor = target;
         self.play_on_frame = resume_muted;
         self.selection_played = resume_muted;
+        self.selection_sound.clear();
         self.player.seek(target);
         if self.player.local_decoded_frame().is_some() {
             self.stop(Some(PlaybackNotice::CheckUnavailable));
@@ -2076,6 +2132,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                     s.player.set_volume(0.0);
                     s.held_eof = true;
                     s.play_on_frame = false;
+                    s.selection_sound.clear();
                     s.retire_picture_intents();
                 }
                 SelectionStep::Close => s.close(),
@@ -2202,9 +2259,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         let timeline = proof.zip(presented_pts).and_then(|(proof, pts)|
             selection_readback(&mut s.proved_tail, proof.verified, range, pts, terminal));
         let current_picture = proof.is_some() && timeline.is_some() && s.closing.is_none();
-        let sound_label = if sound && !s.held_eof { t!("Preview selection (with sound)") }
-            else if current_picture && !sound_available { t!("Selection audio unavailable") }
-            else { t!("Play selection with sound") };
+        let sound_label = selection_sound_label(sound, s.held_eof, current_picture, sound_available);
         let transport = ButtonIntent::transport(s.player.is_paused(), s.held_eof);
         let window = SeekWindow::new(transport, range.duration_ms() as f64 / 1000.0, timeline);
         let top = layout.ordinary_buttons_top();
@@ -2312,6 +2367,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                                 s.player.set_muted(true);
                                 s.player.set_volume(0.0);
                                 s.selection_played = true;
+                                s.selection_sound.clear();
                                 s.player.play();
                             } else if let Some(result) = selection_sound_request(action,
                                 || s.player.enable_local_selection_audio(&s.lease, &frame))
@@ -2323,8 +2379,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                                         s.resume_anchor = range.start_ms as f64 / 1000.0;
                                         s.selection_played = true;
                                         s.play_on_frame = true;
+                                        s.selection_sound.arm(s.player.local_decode_epoch());
                                     }
-                                    Err(message) => f.app.toast(f.now, message, ""),
+                                    Err(message) => {
+                                        s.selection_sound.clear();
+                                        f.app.toast(f.now, message, "");
+                                    }
                                 }
                                 retired_picture = true;
                             }
@@ -2351,6 +2411,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
             painter.rect_filled(rail, 0.0, Color32::BLACK);
             draw_rail(&painter, rail, rail, scale, "–:– / –:–", None, None, false, f.t.text);
             s.retire_picture_intents();
+        }
+        if s.closing.is_none()
+            && let Some(message) = s.selection_sound.observe(
+                s.player.local_decode_epoch(),
+                s.player.local_selection_audio_active(),
+                s.player.local_selection_audio_available(),
+                s.held_eof || s.reproof.is_some(),
+            )
+        {
+            f.app.toast(f.now, message, "");
         }
         bp.media.local_player = Some(s);
         ui.ctx().request_repaint_after(SETTLE);
@@ -2596,6 +2666,159 @@ use crate::test_textures::FrameTextures;
         for other in [PlaybackAction::Back, PlaybackAction::Seek(0.0),
             PlaybackAction::Button(ButtonIntent::SelectionMuted)] {
             assert_eq!(selection_sound_request(other, || panic!("unexpected audio grant")), None);
+        }
+    }
+
+    #[test]
+    fn w53_m30ze_selection_sound_async_retirement_reports_unavailable_once() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let theme = ui::Theme::aurora();
+        let range = ClipTrimRangeMs { start_ms: 1_000, end_ms: 2_000 };
+        let mut focus = crate::bigpicture::focus::Focus::default();
+        let sound_action = PlaybackAction::Button(ButtonIntent::SelectionSound);
+
+        for (locale, expected) in [
+            (i18n::Lang::English, "Selection audio unavailable"),
+            (i18n::Lang::SimplifiedChinese, "所选片段的音频不可用"),
+        ] {
+            crate::builtin::with_language(locale, || {
+                assert_eq!(t!("Selection audio unavailable"), expected);
+
+                for scale in [1.0_f32, 1.5_f32] {
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1920.0 / scale, 1080.0 / scale));
+                    let layout = PlayerLayout::new(screen, screen, scale, true).unwrap();
+                    let top = layout.ordinary_buttons_top();
+                    let sound_rect = layout.button_rect(top, 5, 3, 2.0 * scale);
+                    assert!(sound_rect.is_positive() && screen.contains_rect(sound_rect));
+                    assert!(sound_rect.height() >= 44.0);
+
+                    let mut run_frame = |notice: &mut SelectionSoundNotice,
+                                         epoch: Option<u64>,
+                                         active: bool,
+                                         available: bool,
+                                         held_eof: bool,
+                                         reproof: bool,
+                                         request_sound: bool| -> Option<&'static str> {
+                        let mut input = egui::RawInput {
+                            focused: true,
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        let mut emitted = None;
+                        let mut out = ctx.run_ui(input, |ui| {
+                            focus.begin(ui, None, false);
+                            let mode = if !held_eof && active {
+                                t!("Preview selection (with sound)")
+                            } else {
+                                t!("Preview selection (muted)")
+                            };
+                            let font = w::font_bold(16.0 * scale);
+                            let header_text = selection_header_label(mode, range, |text| {
+                                paint::text_width(ui.painter(), text, font.clone()) <= screen.width()
+                            });
+                            assert!(!header_text.is_empty());
+                            paint::line(
+                                ui.painter(),
+                                pos2(screen.center().x, screen.top() + layout.header * 0.5),
+                                Align2::CENTER_CENTER,
+                                &header_text,
+                                font,
+                                theme.text,
+                                screen.width(),
+                            );
+                            let label = selection_sound_label(active, held_eof, true, available);
+                            let enabled = available && !active;
+                            let id = Id::new(("w53-m30ze-sound", locale as u8, scale.to_bits()));
+                            let hit = shelf_hit(enabled, || focus.item(ui, id, sound_rect, screen, Place::Page));
+                            paint::pill(
+                                ui,
+                                &theme,
+                                sound_rect,
+                                None,
+                                label,
+                                if enabled { Kind::Secondary } else { Kind::Muted },
+                                &hit,
+                                scale,
+                                None,
+                            );
+                            if request_sound {
+                                assert_eq!(selection_sound_request(sound_action, || true), Some(Ok(())));
+                                notice.arm(epoch);
+                            }
+                            emitted = notice.observe(epoch, active, available, held_eof || reproof);
+                            focus.end(&[id], id);
+                        });
+                        textures.finish(&mut out);
+                        assert!(!out.shapes.is_empty());
+                        emitted
+                    };
+
+                    // Without an explicit SelectionSound request, unavailable audio never toasts.
+                    let mut notice = SelectionSoundNotice::default();
+                    let mut toasts: Vec<&'static str> = Vec::new();
+                    if let Some(m) = run_frame(&mut notice, Some(3), false, false, false, false, false) {
+                        toasts.push(m);
+                    }
+                    assert!(toasts.is_empty());
+                    assert_eq!(selection_sound_label(false, false, true, false), expected);
+
+                    // Explicit SelectionSound armed on epoch 4: stays silent while active,
+                    // then notifies exactly once on asynchronous retirement to !active && !available.
+                    if let Some(m) = run_frame(&mut notice, Some(4), true, true, false, false, true) {
+                        toasts.push(m);
+                    }
+                    assert!(toasts.is_empty());
+                    assert_eq!(selection_sound_label(true, false, true, true), t!("Preview selection (with sound)"));
+                    if let Some(m) = run_frame(&mut notice, Some(4), false, false, false, false, false) {
+                        toasts.push(m);
+                    }
+                    assert_eq!(toasts, vec![expected]);
+                    assert_eq!(selection_sound_label(false, false, true, false), expected);
+                    // Subsequent frames or re-arming in the same session never notify a second time.
+                    if let Some(m) = run_frame(&mut notice, Some(4), false, false, false, false, false) {
+                        toasts.push(m);
+                    }
+                    if let Some(m) = run_frame(&mut notice, Some(5), false, false, false, false, true) {
+                        toasts.push(m);
+                    }
+                    assert_eq!(toasts, vec![expected]);
+
+                    // Clean audio completion (!active && available) does not toast, and a later
+                    // explicit request in the same session can still report an actual async failure once.
+                    let mut clean = SelectionSoundNotice::default();
+                    assert_eq!(run_frame(&mut clean, Some(4), true, true, false, false, true), None);
+                    assert_eq!(run_frame(&mut clean, Some(4), false, true, false, false, false), None);
+                    assert_eq!(run_frame(&mut clean, Some(5), false, false, false, false, true), Some(expected));
+                    assert_eq!(run_frame(&mut clean, Some(5), false, false, false, false, false), None);
+
+                    // HoldEnd, reproof, user pause/seek/close, epoch change and revoked lease all
+                    // retire the in-flight request without emitting a toast.
+                    for (held_eof, reproof, clear_before, observed_epoch) in [
+                        (true, false, false, Some(4)),
+                        (false, true, false, Some(4)),
+                        (false, false, true, Some(4)),
+                        (false, false, false, Some(5)),
+                        (false, false, false, None),
+                    ] {
+                        let mut retired = SelectionSoundNotice::default();
+                        assert_eq!(run_frame(&mut retired, Some(4), true, true, false, false, true), None);
+                        if clear_before {
+                            retired.clear();
+                        }
+                        assert_eq!(run_frame(&mut retired, observed_epoch, false, false, held_eof, reproof, false), None);
+                        assert_eq!(run_frame(&mut retired, Some(4), false, false, false, false, false), None);
+                    }
+
+                    // Closing/reopening or switching source starts a fresh session with no leaked state.
+                    let mut reopened = SelectionSoundNotice::default();
+                    assert_eq!(run_frame(&mut reopened, Some(1), false, false, false, false, false), None);
+                    assert_eq!(run_frame(&mut reopened, Some(2), true, true, false, false, true), None);
+                    assert_eq!(run_frame(&mut reopened, Some(2), false, false, false, false, false), Some(expected));
+                    assert_eq!(run_frame(&mut reopened, Some(2), false, false, false, false, false), None);
+                }
+            });
         }
     }
 
