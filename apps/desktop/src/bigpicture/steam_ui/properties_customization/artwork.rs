@@ -578,7 +578,7 @@ fn draw_bound(
     // After that check, an unfocused view with a surviving picker can only paint
     // already submitted pixels. It does not acquire activation/receipt authority.
     let passive = !available && route_open && !discarding
-        && !super::super::super::handoff::focused(ui.ctx()) && picker.kind().is_some();
+        && !crate::bigpicture::handoff::focused(ui.ctx()) && picker.kind().is_some();
     let paint_binding = binding.filter(|_| available || passive);
     let mut painted = (!discarding)
         .then(|| PaintedPreviews::begin(ui.ctx(), paint_binding, available)).flatten();
