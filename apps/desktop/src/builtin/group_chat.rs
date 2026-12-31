@@ -2921,10 +2921,19 @@ mod tests {
                 assert_eq!(ctx.dragged_id(), Some(captured), "real capture across sidebar: {input:?}");
             }
             let offset = || egui::scroll_area::State::load(&ctx, id).unwrap().clamped_offset().y;
-            let once = offset();
+            let event_offset = offset();
+            if !manual {
+                // With egui 0.37's default animated ScrollArea, even a zero-duration
+                // scroll_with_delta installs a target in end(); the next begin commits it.
+                assert!((event_offset - saved.offset).abs() <= 1., "target is staged: {input:?}");
+            }
+            paint(&state, &mut view, true, vec![]);
+            // User-owned motion is visible on its event. Prepend-owned motion is
+            // visible at target commit. Retain the original three quiet paints in all.
+            let once = if manual { event_offset } else { offset() };
             // Keep the held drag still; this isolates any second correction from
             // release velocity. The same actor receipt must never scroll twice.
-            for _ in 0..3 { paint(&state, &mut view, true, vec![]); }
+            for _ in 0..2 { paint(&state, &mut view, true, vec![]); }
             let settled = *view.reading_anchors.values().next().expect("stable visible row");
             if manual {
                 assert!((once - saved.offset).abs() > 0.5, "real user scroll was applied: {input:?}");

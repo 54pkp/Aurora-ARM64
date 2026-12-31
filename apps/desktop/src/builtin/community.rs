@@ -2540,14 +2540,37 @@ mod tests {
         textures.finish(&mut out);
         assert!(!proof_while_picking);
 
-        // 5. Online, focused, visible, uncovered with loaded history: emits MarkRead(peer).
+        // Removing the picker payload does not retire its painted layer immediately.
+        // egui still hit-tests the closing modal on the first conversation paint.
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+            assert!(community.notice_direct.is_none_or(|proof| !proof.uncovered(ui.ctx())));
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 0, "the retiring picker must not acknowledge the DM");
+
+        // 5. First uncovered paint with the same online, focused, loaded transcript.
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            community.conversation(ui, &theme, &mut c, peer);
+            assert!(community.notice_direct.is_some_and(|proof| proof.uncovered(ui.ctx())));
+        });
+        textures.finish(&mut out);
+        assert_eq!(has_mark_read(&actions), 1);
+
+        // The actor has applied that receipt; displaying the same transcript again
+        // must not acknowledge an already-read DM a second time.
+        state.unread.remove(&peer);
         actions.clear();
         let mut out = ctx.run_ui(raw, |ui| {
             let mut c = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             community.conversation(ui, &theme, &mut c, peer);
         });
         textures.finish(&mut out);
-        assert_eq!(has_mark_read(&actions), 1);
+        assert_eq!(has_mark_read(&actions), 0);
         assert!(rx.try_recv().is_err());
     }
 }
