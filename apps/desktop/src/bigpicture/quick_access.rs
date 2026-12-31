@@ -15342,6 +15342,16 @@ fn steam_quick_settings_rows(
     {
         quick_settings::retire_quick_level_drag(rows.ui, "volume", Some(key.id));
     }
+    // Retire before sampling any held contact in this paint. A failed older
+    // request cannot create a new intent in the same frame or retire a newer
+    // press that was never bound to it.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    if let Some(receipt) = sys.controls.qam_mixer_receipt()
+        && Some(receipt.request_id()) == *mic_gain_request
+        && (receipt.is_timed_out() || receipt.is_rejected_stale() || receipt.is_unconfirmed())
+    {
+        quick_settings::retire_quick_level_drag(rows.ui, "microphone", Some(receipt.request_id()));
+    }
     let (end_y, action) = quick_settings::draw_scoped_quick_settings_sections(
         rows.ui,
         rows.focus,
@@ -15519,7 +15529,7 @@ fn steam_quick_settings_rows(
                     &output, seen, muted, pct.min(100), &ctx)
                 {
                     Ok(key) => {
-                        quick_settings::bind_quick_output_drag(rows.ui, key.id);
+                        quick_settings::bind_quick_level_drag(rows.ui, "volume", key.id);
                         qam_output.receipt = Some(key);
                         play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                     }
@@ -15551,10 +15561,14 @@ fn steam_quick_settings_rows(
             {
                 let result = bp.system.set_qam_mic_gain_receipted(expected, source_id, clamped, &ctx);
                 if let Some(request_id) = result.accepted_request_id() {
+                    quick_settings::bind_quick_level_drag(rows.ui, "microphone", request_id);
                     *mic_gain_request = Some(request_id);
                     *action_admitted = true;
                     play_sound(rows.ui.ctx(), bp, f, Cue::FocusMove);
                 } else {
+                    if !result.is_busy() {
+                        quick_settings::retire_quick_level_drag(rows.ui, "microphone", None);
+                    }
                     rows.note(if result.is_busy() { t!("Audio change pending.") }
                         else { t!("Audio source changed.") });
                 }
