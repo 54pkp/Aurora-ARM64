@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::bigpicture::startup_movie::owned_cache::{
-    self, AssetSpec, CacheStatus, LoginScope, VerifiedClip,
+    self, AssetSpec, CacheStatus, LoginScope, OfflineStatus, VerifiedClip,
 };
 use model::ProfileItemChoice;
 use std::cell::Cell;
@@ -378,11 +378,21 @@ impl Catalog {
         self
     }
 
+    fn offline_for(scope: Scope) -> Self {
+        let login = scope.login_scope();
+        let clips = owned_cache::offline_catalog(login);
+        // Zero queries the current login's receipt without probing any item.
+        if clips.is_empty() && owned_cache::offline_status(login, 0) == OfflineStatus::Unconfirmed {
+            return Self::default();
+        }
+        Self::from_offline_clips(&clips)
+    }
+
     fn current_for(scope: Scope, online: bool, state: &client::State) -> Self {
         if online {
             Self::current(state).for_gate(LOAD.with(Cell::get), scope.login())
         } else {
-            Self::from_offline_clips(&owned_cache::offline_catalog(scope.login_scope()))
+            Self::offline_for(scope)
         }
     }
 
@@ -482,6 +492,14 @@ impl Selection {
         catalog.has_playable() || (!wanted && self.shuffle_preference(owner))
     }
 
+    fn resume_preference(self, owner: u64) -> bool {
+        owner != 0 && self.owner == owner && self.resume
+    }
+
+    fn can_set_resume(self, current: Self, wanted: bool) -> bool {
+        current.id != 0 || current.shuffle || (!wanted && self.resume_preference(current.owner))
+    }
+
     fn next(self, owner: u64, catalog: &Catalog, intent: &Change) -> Option<Self> {
         if owner == 0 {
             return None;
@@ -500,16 +518,19 @@ impl Selection {
             Change::Shuffle(value) if self.can_set_shuffle(owner, catalog, *value) => {
                 next.shuffle = *value;
             }
-            Change::Resume(value) if next.id != 0 || next.shuffle => next.resume = *value,
+            Change::Resume(value) if self.can_set_resume(next, *value) => next.resume = *value,
             _ => return None,
         }
         // A temporary inventory gap invalidates playback, not the owner's
         // stored choice. Restore that choice before judging the saved wake
         // preference: disabling shuffle must not mistake an unavailable fixed
-        // movie for an explicit Default selection. Effective playback and the
-        // Resume action above still require a verified current playable item.
+        // movie for an explicit Default selection. Turning wake off is a
+        // preference-only action, not permission to play an unverified item.
         if self.owner == owner && !matches!(intent, Change::Choose(_)) {
             next.id = self.id;
+            if matches!(intent, Change::Resume(_)) {
+                next.shuffle = self.shuffle;
+            }
         }
         if next.id == 0 && !next.shuffle {
             next.resume = false;
@@ -945,15 +966,21 @@ fn append_movie_cards_with_cache(
                             ),
                         ));
                     }
-                    Some(CacheStatus::Downloaded) | None => {}
+                    Some(CacheStatus::Downloaded | CacheStatus::CachedOnly) | None => {}
                 }
             }
         } else {
-            // Same semantic card identity, but no action. The production
-            // settings pass paints this as a passive, non-focusable card.
-            // It never becomes a playable choice or a download receipt.
+            // No local decoder: keep the verified poster cache-only and
+            // the card passive, with neither selection nor preview action.
+            let key = row.key(scope, "unavailable");
+            if cache_statuses.get(&row.id) == Some(&CacheStatus::CachedOnly) {
+                owned_cache::publish_card_readout(
+                    key.clone(), row.id, CacheStatus::CachedOnly,
+                    if online { None } else { row.thumbnail.clone() },
+                );
+            }
             out.push(row_button(
-                row.key(scope, "unavailable"),
+                key,
                 icons::PLAY,
                 row.name.clone(),
                 false,
@@ -1147,6 +1174,22 @@ fn catalog_intro_status(
     }
 }
 
+fn offline_intro_status(catalog: &Catalog, active: bool) -> &'static str {
+    if !catalog.available {
+        t!("Offline: Steam hasn't confirmed your startup movie list yet.")
+    } else if catalog.has_playable() {
+        if active {
+            t!("Offline: your startup movie selection is available from cache.")
+        } else {
+            t!("Offline: cached startup movies are available.")
+        }
+    } else if catalog.rows.is_empty() {
+        t!("Offline: no verified startup movies are cached.")
+    } else {
+        t!("Offline: this device can't play the cached movie formats.")
+    }
+}
+
 fn movie_intro_copy(status: Option<&str>) -> String {
     // A persistent description, independent of transient catalog status.
     let help = loc("#Settings_Customization_StartupVideo_Desc",
@@ -1171,6 +1214,16 @@ fn movie_toggle_note(shuffle: bool, unavailable: Option<&str>) -> String {
     }
 }
 
+fn wake_toggle_note(playable: bool, saved: bool) -> String {
+    if playable {
+        movie_toggle_note(false, None)
+    } else if saved {
+        t!("Saved, but no movie is playable.").into()
+    } else {
+        t!("Choose a playable movie first.").into()
+    }
+}
+
 fn fixed_movie_control_key(scope: Scope, control: &str) -> String {
     // Refresh changes the action's exact stamp, not this focus identity.
     scope.key(Id::new("startup-movie-fixed-control"), control)
@@ -1190,12 +1243,17 @@ fn append_online_movie_rows(
     online: bool,
     cache_statuses: &HashMap<u64, CacheStatus>,
 ) {
-    out.push(info(
-        heading,
-        movie_intro_copy(if online { catalog_intro_status(catalog, stamp, gate, now) } else { Some(t!("Offline")) }),
-    ));
     let current = observed.effective(scope.owner, catalog);
     let mode = observed.launch_mode(current, catalog.available);
+    out.push(info(
+        heading,
+        movie_intro_copy(if online {
+            catalog_intro_status(catalog, stamp, gate, now)
+        } else {
+            let active = retry_wait.is_none() && matches!(mode, LaunchMode::Fixed(_) | LaunchMode::Shuffle);
+            Some(offline_intro_status(catalog, active))
+        }),
+    ));
 
     let shuffle_title = loc(
         "#Settings_Customization_StartupVideo_Shuffle",
@@ -1210,11 +1268,11 @@ fn append_online_movie_rows(
     // play it. A user can turn it off without waiting for the list to reload.
     let shuffle_on = observed.shuffle_preference(scope.owner);
     let can_toggle_shuffle = observed.can_set_shuffle(scope.owner, catalog, !shuffle_on);
-    let can_resume = current.id != 0 || current.shuffle;
-    // Match official two-line toggles: the intro carries transient catalog
-    // status once so neither switch repeats "Loading…" or squeezes cards below.
+    let resume_on = observed.resume_preference(scope.owner);
+    let can_toggle_resume = observed.can_set_resume(current, !resume_on);
+    // Keep the official title + description geometry without a third line.
     let shuffle_note = movie_toggle_note(true, None);
-    let resume_note = movie_toggle_note(false, None);
+    let resume_note = wake_toggle_note(current.id != 0 || current.shuffle, resume_on);
     out.push(toggle_enabled(
         fixed_movie_control_key(scope, "shuffle"),
         &shuffle_title,
@@ -1227,18 +1285,25 @@ fn append_online_movie_rows(
         fixed_movie_control_key(scope, "resume"),
         &resume_title,
         &resume_note,
-        observed.owner == scope.owner && observed.resume,
-        can_resume,
-        change_act_for(scope, stamp, observed, online, Change::Resume(!current.resume)),
+        resume_on,
+        can_toggle_resume,
+        change_act_for(scope, stamp, observed, online, Change::Resume(!resume_on)),
     ));
 
-    out.push(row_button(
-        fixed_movie_control_key(scope, "default"),
-        icons::PLAY,
-        loc("#Settings_Customization_StartupVideo_Default", "Startup"),
-        mode == LaunchMode::Default,
-        change_act_for(scope, stamp, observed, online, Change::Choose(None)),
-    ));
+    let default_title = loc("#Settings_Customization_StartupVideo_Default", "Startup");
+    if online || !catalog.rows.is_empty() {
+        out.push(row_button(
+            fixed_movie_control_key(scope, "default"),
+            icons::PLAY,
+            default_title,
+            mode == LaunchMode::Default,
+            change_act_for(scope, stamp, observed, online, Change::Choose(None)),
+        ));
+    } else {
+        // No new selection actions when the offline catalog has no entries;
+        // the saved switches above can still explicitly be turned off.
+        out.push(info(default_title, t!("Default")));
+    }
     if mode == LaunchMode::Fallback || retry_wait.is_some() {
         out.push(info(
             t!("Startup movie"),
@@ -1286,21 +1351,17 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         return Vec::new();
     }
     let heading = loc("#Settings_Customization_StartupVideo", "Startup Movie");
-    let captured = Scope::capture_authenticated(bp, f);
-    let offline = captured.filter(|(_, online)| !*online).map(|(scope, _)| {
-        Catalog::from_offline_clips(&owned_cache::offline_catalog(scope.login_scope()))
-    });
-    let Some((scope, online)) = captured.filter(|_| !offline.as_ref().is_some_and(|c| c.rows.is_empty())) else {
+    let Some((scope, online)) = Scope::capture_authenticated(bp, f) else {
         reset_load_if_logged_out(f);
-        let unavailable = t!("This page needs a connection to Steam.");
-        let mut out = vec![info(heading, movie_intro_copy(Some(unavailable)))];
+        let status = t!("Connect to Steam to confirm your startup movie list.");
+        let mut out = vec![info(heading, movie_intro_copy(Some(status)))];
         // No owner receipt: keep official help without inventing switch values
         // or duplicating the connection notice on every row.
         out.push(info(loc("#Settings_Customization_StartupVideo_Shuffle", "Shuffle Startup Movie"),
             movie_toggle_note(true, None)));
         out.push(info(loc("#Settings_Customization_StartupVideo_Resume", "Use as Wake Movie"),
             movie_toggle_note(false, None)));
-        out.push(info(t!("Default"), unavailable));
+        out.push(info(t!("Startup"), t!("Default")));
         if bp.is_steam_skin() && !bp.in_game() {
             append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
         }
@@ -1309,7 +1370,11 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
             None,crate::bigpicture::screen_saver::ShotView::default());
         return out;
     };
-    let (catalog, gate) = if let Some(catalog) = offline {
+    let (catalog, gate) = if !online {
+        let catalog = Catalog::offline_for(scope);
+        if catalog.rows.is_empty() {
+            reset_load_if_logged_out(f);
+        }
         (catalog, LoadGate::default())
     } else {
         let received = Catalog::current(&f.app.state);
@@ -1320,13 +1385,20 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
     let mut cache_statuses = HashMap::new();
     if catalog.available {
         for row in &catalog.rows {
-            if let Some(item) = &row.playable &&
-                let Some(spec) = row_asset_spec(scope.owner, item, &row.name, row.thumbnail.as_deref()) {
-                if !online {
-                    cache_statuses.insert(row.id, CacheStatus::Downloaded);
-                } else if let Some(status) = owned_cache::status_of(scope.login_scope(), &spec) {
-                    cache_statuses.insert(row.id, status);
-                }
+            if !online {
+                // Offline rows already carry verification and current-login
+                // admission. The playable field adds local decoder evidence.
+                let status = if row.playable.is_some() {
+                    CacheStatus::Downloaded
+                } else {
+                    CacheStatus::CachedOnly
+                };
+                cache_statuses.insert(row.id, status);
+            } else if let Some(item) = &row.playable
+                && let Some(spec) = row_asset_spec(scope.owner, item, &row.name, row.thumbnail.as_deref())
+                && let Some(status) = owned_cache::status_of(scope.login_scope(), &spec)
+            {
+                cache_statuses.insert(row.id, status);
             }
         }
     }
@@ -1542,6 +1614,84 @@ mod tests {
     }
 
     #[test]
+    fn m32i_offline_rows_distinguish_receipt_cache_decoder_and_playable() {
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let playable = synthetic_catalog();
+        let mut cached_only = playable.clone();
+        cached_only.rows[0].playable = None;
+        let id = cached_only.rows[0].id;
+        let unavailable_key = cached_only.rows[0].key(scope, "unavailable");
+        let saved = Selection { owner: scope.owner, id, shuffle: true, resume: true };
+
+        let cases = [
+            (Catalog::default(), None,
+                t!("Offline: Steam hasn't confirmed your startup movie list yet.")),
+            (Catalog::from_offline_clips(&[]), None,
+                t!("Offline: no verified startup movies are cached.")),
+            (cached_only, Some(CacheStatus::CachedOnly),
+                t!("Offline: this device can't play the cached movie formats.")),
+            (playable, Some(CacheStatus::Downloaded),
+                t!("Offline: your startup movie selection is available from cache.")),
+        ];
+        assert_eq!(offline_intro_status(&cases[3].0, false),
+            t!("Offline: cached startup movies are available."));
+        for (catalog, status, expected_intro) in cases {
+            owned_cache::clear_card_readouts();
+            let cache_statuses = status.into_iter().map(|status| (id, status)).collect();
+            let mut rows = Vec::new();
+            append_online_movie_rows(&mut rows, "Fixture startup movie".into(), scope,
+                &catalog, catalog.stamp(), LoadGate::default(), saved, 0.0, None, false,
+                false, &cache_statuses);
+            assert!(matches!(&rows[0], Row::Info { value, .. }
+                if value == &movie_intro_copy(Some(expected_intro))));
+            assert!(matches!(&rows[2], Row::Toggle {
+                on: true, enabled: true, note, ..
+            } if note == &wake_toggle_note(catalog.has_playable(), true)));
+            let preview_present = rows.iter().any(|r| matches!(r,
+                Row::Button { key, .. } if key.ends_with(&format!("-preview-{id}"))));
+            assert_eq!(preview_present, catalog.has_playable());
+            if status == Some(CacheStatus::CachedOnly) {
+                assert!(rows.iter().any(|r| matches!(r, Row::Button { key, checked: false, .. }
+                    if key == &unavailable_key)));
+                assert_eq!(owned_cache::lookup_card_status(&unavailable_key).map(|(s, _)| s),
+                    Some(CacheStatus::CachedOnly));
+            }
+            assert!(!rows.iter().any(|r| matches!(r, Row::Button { key, .. }
+                if key.contains("-cache-") || key.ends_with("-retry"))));
+        }
+        owned_cache::clear_card_readouts();
+    }
+
+    #[test]
+    fn m32i_wake_offline_disable_keeps_shuffle_and_cannot_enable_without_movie() {
+        let owner = 11;
+        let unknown = Catalog::default();
+        let confirmed = Catalog::from_offline_clips(&[]);
+        let saved = Selection { owner, id: 9, shuffle: true, resume: true };
+        let off = Selection { resume: false, ..saved };
+        for catalog in [&unknown, &confirmed] {
+            let effective = saved.effective(owner, catalog);
+            assert!(!effective.resume);
+            assert!(saved.resume_preference(owner));
+            assert!(saved.can_set_resume(effective, false));
+            assert_eq!(saved.next(owner, catalog, &Change::Resume(false)), Some(off));
+            assert_eq!(off.next(owner, catalog, &Change::Resume(true)), None);
+            assert_eq!(saved.next(owner + 1, catalog, &Change::Resume(false)), None);
+        }
+        assert_eq!(off.next(owner, &synthetic_catalog(), &Change::Resume(true)), Some(saved));
+        let default = Selection { owner, ..Selection::default() };
+        let catalog = synthetic_catalog();
+        assert_eq!(default.next(owner, &catalog, &Change::Resume(true)), None);
+        let mut rows = Vec::new();
+        let scope = Scope { owner, epoch: 2, visit: 5, since: 0 };
+        append_online_movie_rows(&mut rows, "Fixture startup movie".into(), scope,
+            &catalog, catalog.stamp(), LoadGate::default(), default, 0.0, None, false,
+            true, &HashMap::new());
+        assert!(matches!(&rows[2], Row::Toggle { on: false, enabled: false, note, .. }
+            if note == &wake_toggle_note(false, false)));
+    }
+
+    #[test]
     fn w52_saver_source_projection_does_not_invent_writers_or_screenshot_access() {
         let scope = Scope { owner: 11, epoch: 2, visit: 3, since: 4 };
         let mut rows = Vec::new();
@@ -1740,8 +1890,11 @@ mod tests {
                 LaunchMode::Pending);
             assert!(missing.needs_available_refresh(fixed, 11));
             assert!(checked(fixed, &missing).is_empty(), "movie 9 must not become the checked fixed choice");
-            assert!(fixed.next(11, &missing, &Change::Resume(!resume)).is_none(),
-                "saved wake preference is not live playback authority");
+            assert_eq!(
+                fixed.next(11, &missing, &Change::Resume(!resume)),
+                resume.then_some(Selection { resume: false, ..fixed }),
+                "only disabling saved wake is allowed without a playable selection"
+            );
 
             // The very same owner's fixed item returns, not the other
             // playable choice. Only now may the saved wake preference apply.
@@ -2558,7 +2711,12 @@ mod tests {
             assert_eq!(sk, &fixed_movie_control_key(scope, "shuffle"));
             assert_eq!(rk, &fixed_movie_control_key(scope, "resume"));
             assert_eq!(sn, &shuffle_help, "{name}: shuffle note must stay two-line");
-            assert_eq!(rn, &resume_help, "{name}: resume note must stay two-line");
+            let expected_wake = if name == "mixed-selected" {
+                resume_help.clone()
+            } else {
+                wake_toggle_note(false, false)
+            };
+            assert_eq!(rn, &expected_wake, "{name}: resume note must stay two-line");
             for note in [sn, rn] {
                 assert!(!note.contains('\n'), "{name}: toggle note must not stack lines");
                 assert!(!note.contains(t!("Loading…")), "{name}: toggle must not repeat Loading");
@@ -2633,6 +2791,7 @@ mod tests {
                         measure(&s_title, &recorded_notes[0].0),
                         measure(&r_title, &recorded_notes[0].1),
                     );
+                    assert_eq!(measure(&r_title, &wake_toggle_note(false, true)), first_pair.1);
                     for (sn, rn) in &recorded_notes[1..] {
                         assert_eq!(measure(&s_title, sn), first_pair.0);
                         assert_eq!(measure(&r_title, rn), first_pair.1);

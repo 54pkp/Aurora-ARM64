@@ -12,6 +12,7 @@ pub(super) enum MovieCard {
     Owned(u64),
     OwnedCached(u64, CacheStatus, u64),
     Unavailable(u64),
+    UnavailableCached(u64, u64),
 }
 
 impl MovieCard {
@@ -33,12 +34,17 @@ impl MovieCard {
                     Some(Self::Owned(id))
                 }
             }
-            "unavailable" => Some(Self::Unavailable(id)),
+            "unavailable" => match owned_cache::lookup_card_status(key) {
+                Some((CacheStatus::CachedOnly, hash)) => Some(Self::UnavailableCached(id, hash)),
+                _ => Some(Self::Unavailable(id)),
+            },
             _ => None,
         }
     }
 
-    pub(super) fn enabled(self) -> bool { !matches!(self, Self::Unavailable(_)) }
+    pub(super) fn enabled(self) -> bool {
+        !matches!(self, Self::Unavailable(_) | Self::UnavailableCached(..))
+    }
 
     /// The optional current authenticated inventory must contain exactly this
     /// item and a sanctioned public thumbnail. Offline cached cards may use
@@ -48,6 +54,7 @@ impl MovieCard {
         let (id, offline_hash) = match self {
             Self::Default => return None,
             Self::Owned(id) | Self::Unavailable(id) => (id, None),
+            Self::UnavailableCached(id, hash) => (id, Some(hash)),
             Self::OwnedCached(id, status, hash) => {
                 (id, (status == CacheStatus::Downloaded).then_some(hash))
             }
@@ -67,7 +74,11 @@ impl MovieCard {
     }
 
     pub(super) fn id(self) -> Option<u64> {
-        match self { Self::Default => None, Self::Owned(id) | Self::OwnedCached(id, _, _) | Self::Unavailable(id) => Some(id) }
+        match self {
+            Self::Default => None,
+            Self::Owned(id) | Self::OwnedCached(id, _, _)
+            | Self::Unavailable(id) | Self::UnavailableCached(id, _) => Some(id),
+        }
     }
 
     pub(super) fn note(self, status: crate::bigpicture::startup_movie::CardSourceStatus) -> String {
@@ -75,16 +86,22 @@ impl MovieCard {
         if self == Self::Default {
             return t!("Default").into();
         }
+        let cached_only = t!("Cached; this format isn't supported offline.");
         let status: String = match (self, status) {
             (_, CardSourceStatus::RecentFailure(_)) => t!("Could not play startup movie.").into(),
+            (Self::UnavailableCached(..), _)
+            | (Self::OwnedCached(_, CacheStatus::CachedOnly, _), CardSourceStatus::Missing) => {
+                cached_only.into()
+            }
             (Self::Unavailable(_), _) | (_, CardSourceStatus::Missing) => t!("Unavailable: no verified playable startup movie.").into(),
             (Self::OwnedCached(_, cached, _), CardSourceStatus::Unknown) => match cached {
+                CacheStatus::CachedOnly => cached_only.into(),
                 CacheStatus::Downloaded => t!("Downloaded").into(),
                 CacheStatus::Downloading => t!("Downloading").into(),
                 CacheStatus::Failed => t!("Download failed").into(),
                 CacheStatus::NotDownloaded => i18n::steam_loc_or("#Settings_Customization_StartupVideo_NotDownloaded", t!("Not downloaded")),
             },
-            (_, CardSourceStatus::Unknown) => t!("Download status unknown").into(),
+            (_, CardSourceStatus::Unknown) => t!("Download status not confirmed").into(),
         };
         format!("{} · {}", i18n::steam_loc_or(
             "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"), status)
@@ -364,7 +381,7 @@ mod tests {
         // Without a published readout, status remains honestly unknown.
         let unknown = MovieCard::from_key(key).unwrap();
         assert_eq!(unknown, MovieCard::Owned(7));
-        assert!(unknown.note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown).contains(t!("Download status unknown")));
+        assert!(unknown.note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown).contains(t!("Download status not confirmed")));
         assert!(unknown.art(None).is_none());
 
         for (status, expected_fragment) in [
@@ -400,6 +417,34 @@ mod tests {
         }
         owned_cache::clear_card_readouts();
         assert_eq!(MovieCard::from_key(key), Some(MovieCard::Owned(7)));
+    }
+
+    #[test]
+    fn m32i_cached_without_decoder_is_passive_but_keeps_verified_offline_poster() {
+        use crate::bigpicture::startup_movie::CardSourceStatus;
+        let key = "startup-movie-0123456789abcdef-unavailable-7";
+        let select = "startup-movie-0123456789abcdef-select-7";
+        let another = "startup-movie-1111111111111111-unavailable-7";
+        let thumb = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/poster.png";
+        owned_cache::clear_card_readouts();
+        owned_cache::publish_card_readout(key.to_owned(), 7, CacheStatus::CachedOnly,
+            Some(thumb.to_owned()));
+        owned_cache::publish_card_readout(select.to_owned(), 7, CacheStatus::CachedOnly, None);
+
+        let card = MovieCard::from_key(key).unwrap();
+        assert!(!card.enabled());
+        assert_eq!(card.id(), Some(7));
+        assert_eq!(card.art(None).as_deref(),
+            Some(format!("{}{thumb}", crate::image_cache::CACHED_ART_PREFIX).as_str()));
+        let note = card.note(CardSourceStatus::Missing);
+        assert!(note.contains(t!("Cached; this format isn't supported offline.")));
+        assert!(!note.contains(t!("Downloaded")));
+        assert!(MovieCard::from_key(select).unwrap().note(CardSourceStatus::Unknown)
+            .contains(t!("Cached; this format isn't supported offline.")));
+        assert!(MovieCard::from_key(another).unwrap().art(None).is_none());
+        owned_cache::clear_card_readouts();
+        assert_eq!(MovieCard::from_key(key), Some(MovieCard::Unavailable(7)));
+        assert!(MovieCard::from_key(key).unwrap().art(None).is_none());
     }
 
     #[test]
