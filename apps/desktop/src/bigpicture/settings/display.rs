@@ -7438,6 +7438,22 @@ fn toggle_accessibility_motion(
 }
 
 
+/// Publish both consumers in the same settings action, after confirmed readback.
+fn apply_accessibility_motion_toggle(
+    ctx: &egui::Context,
+    prefs: &mut crate::app::Prefs,
+    live: &mut accessibility::AccessibilityConfig,
+    shown: (bool, bool),
+    persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig)
+        -> std::io::Result<accessibility::AccessibilityConfig>,
+) -> std::io::Result<()> {
+    toggle_accessibility_motion(live, &mut prefs.bigpicture_instant_menus, shown, persist)?;
+    let (motion, _, _) = crate::bigpicture::publish_decky_live_accessibility_keys(ctx, prefs, live);
+    crate::bigpicture::paint::set_reduced_motion_ctx(ctx, motion);
+    ctx.request_repaint();
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct AppearanceVisit {
     viewport: egui::ViewportId,
@@ -7864,19 +7880,13 @@ fn accessibility_rows_with_view(bp: &mut BigPicture, instant_menus: bool, steam_
             reduced_motion,
             act(move |bp, f, ctx| {
                 if !appearance_edit_allowed(bp, f, ctx, ticket) { return; }
-                if let Err(error) = toggle_accessibility_motion(
-                    &mut bp.settings.accessibility_cfg, &mut f.app.prefs.bigpicture_instant_menus,
+                if let Err(error) = apply_accessibility_motion_toggle(
+                    ctx, &mut f.app.prefs, &mut bp.settings.accessibility_cfg,
                     motion_sources, display_ergonomics::commit_accessibility_appearance,
                 ) {
                     recheck_appearance_after_failed_save(bp, f, ctx, ticket);
                     display_save_error(f.actions, t!("Could not save accessibility settings."), error);
-                    return;
                 }
-                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
-                    ctx,
-                    &f.app.prefs,
-                    &bp.settings.accessibility_cfg,
-                );
             }),
         ),
         choice(
@@ -8236,6 +8246,99 @@ fn w52_accessibility_motion_row_matches_root_after_restoring_preferences() {
             assert_eq!(*menu, !effective);
             assert_eq!(crate::bigpicture::merged_decky_live_accessibility(&prefs, live).0, !effective);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_disabling_reduced_motion_updates_paint_ctx_and_invalidates_decky_css_same_frame() {
+    use crate::bigpicture::paint;
+
+    let motion_key = Id::unique("aurora_decky_live_reduced_motion");
+    let scale_key = Id::unique("aurora_decky_live_scale_pct");
+    let css_key = Id::unique("aurora_decky_live_theme_css");
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        crate::builtin::with_language(lang, || {
+            for (scale, scale_pct) in [(1.0, 100_u8), (1.5, 150_u8)] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                ctx.set_zoom_factor(scale);
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                let mut prefs = crate::app::Prefs::default();
+                prefs.bigpicture_instant_menus = true;
+                prefs.bigpicture_scale = scale;
+                let mut cfg = accessibility::AccessibilityConfig::default();
+                cfg.reduced_motion = true;
+                cfg.high_contrast = true;
+                bp.settings.set_accessibility_for_test(cfg);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let _ = crate::bigpicture::publish_decky_live_accessibility_keys(
+                    &ctx, &prefs, &bp.settings.accessibility_cfg,
+                );
+                ctx.data_mut(|d| d.insert_temp(css_key, "cached reduced motion".to_owned()));
+
+                let row = |bp: &mut BigPicture, prefs: &crate::app::Prefs| {
+                    accessibility_rows(bp, prefs.bigpicture_instant_menus, true, None)
+                        .into_iter()
+                        .find_map(|row| match row {
+                            Row::Toggle { key, label, on, .. } if key == "disp-acc-reduced-motion" => {
+                                Some((label, on))
+                            }
+                            _ => None,
+                        })
+                };
+                let mut before = None;
+                let mut after = None;
+                let mut rejection = None;
+                let mut restored = None;
+                let mut confirmed = false;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    before = row(&mut bp, &prefs);
+                    let result = apply_accessibility_motion_toggle(
+                        ui.ctx(), &mut prefs, &mut bp.settings.accessibility_cfg,
+                        (true, true), |_, _| Err(std::io::ErrorKind::PermissionDenied.into()),
+                    );
+                    rejection = Some((
+                        result.err().map(|e| e.kind()),
+                        paint::is_reduced_motion_ctx(ui.ctx()),
+                        ui.ctx().data(|d| d.get_temp::<String>(css_key)),
+                    ));
+
+                    confirmed = apply_accessibility_motion_toggle(
+                        ui.ctx(), &mut prefs, &mut bp.settings.accessibility_cfg,
+                        (true, true), |_, desired| Ok(desired.clone()),
+                    ).is_ok();
+                    restored = Some((
+                        paint::is_reduced_motion_ctx(ui.ctx()),
+                        ui.ctx().data(|d| (
+                            d.get_temp::<bool>(motion_key),
+                            d.get_temp::<u8>(scale_key),
+                            d.get_temp::<String>(css_key),
+                        )),
+                    ));
+                    after = row(&mut bp, &prefs);
+                    if let Some((label, _)) = &after {
+                        ui.label(label.as_str());
+                    }
+                });
+                crate::test_textures::finish_frame(&ctx, &mut out);
+
+                let label = t!("Reduce Motion").to_owned();
+                assert_eq!(before, Some((label.clone(), true)));
+                assert_eq!(rejection, Some((
+                    Some(std::io::ErrorKind::PermissionDenied),
+                    true,
+                    Some("cached reduced motion".to_owned()),
+                )));
+                assert!(confirmed);
+                assert_eq!(restored, Some((false, (Some(false), Some(scale_pct), None))));
+                assert_eq!(after, Some((label, false)));
+                assert!(!prefs.bigpicture_instant_menus);
+                assert!(!bp.settings.accessibility_cfg.reduced_motion);
+                assert!(bp.settings.accessibility_cfg.high_contrast);
+            }
+        });
     }
 }
 
