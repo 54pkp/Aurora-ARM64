@@ -393,42 +393,54 @@ impl Profile {
     }
 
     fn reviews_list(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx, id: SteamId, name: &str, mine: bool) {
+        self.review_retry_painted = true;
         // Profile::on_navigate resets the page when opening a different profile.
         let page = self.review_page.max(1);
         let title = if mine { t!("Your reviews").to_string() } else { t!("{name}'s reviews", name = name) };
         ui.add(egui::Label::new(w::text_bold(title, 24.0, t.text)).wrap());
         if !super::profile_session_live(ctx.state) {
+            if self.review_retry.is_some_and(|retry| !retry.interrupted) { self.interrupt_review_retry(); }
             ui.add_space(10.0);
             ui.add(egui::Label::new(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim)).wrap());
             return;
         }
         let scope = (ctx.state.steam_id, ctx.state.launch_epoch, id, page);
         let key = (id, Section::Reviews, page);
+        if self.review_retry_for(scope).is_some_and(|retry| !retry.interrupted)
+            && self.review_retry_ticket.as_ref().is_none_or(|(_, request)| !ctx.state.profile_review_request_current(request))
+        {
+            // Even a missed link notification cannot revive a retired token.
+            self.interrupt_review_retry();
+        }
         let retry = self.review_retry_for(scope);
         let retry_id = ("profile-review-retry", scope, self.review_retry_input_epoch);
-        if let Some(retry) = retry {
+        let result = if let Some(retry) = retry {
             if retry.interrupted {
                 // The old result/cache cannot revive an interrupted explicit retry.
                 ui.add_space(10.0);
                 ui.add(egui::Label::new(w::text(t!("Unavailable"), 13.5, t.text_dim)).wrap());
                 if ui.push_id(retry_id, |ui| {
                     w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
-                }).inner && self.lists_requested.insert(key) {
-                    self.review_retry = Some(super::ProfileReviewRetry { scope, interrupted: false });
-                    ctx.send(Command::LoadReviews { steam_id: id, page });
+                }).inner {
+                    self.start_review_retry(ctx, scope);
                 }
                 return;
             }
-            if self.lists_requested.contains(&key) {
+            // Keep the scoped ticket for both pending and terminal display.
+            // Legacy sidebar or old same-page results cannot satisfy it.
+            let Some(result) = self.review_retry_ticket.as_ref().and_then(|(_, request)|
+                ctx.state.scoped_profile_review_for(request)).cloned() else {
                 return skeleton_rows(ui, t, 120.0);
+            };
+            self.lists_requested.remove(&key);
+            Some(result)
+        } else {
+            if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert(key) {
+                ctx.send(Command::LoadReviews { steam_id: id, page });
             }
-            self.review_retry = None;
-        }
-
-        if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert(key) {
-            ctx.send(Command::LoadReviews { steam_id: id, page });
-        }
-        let reviews = match ctx.state.reviews.get(&(id, page)).cloned() {
+            ctx.state.reviews.get(&(id, page)).cloned()
+        };
+        let reviews = match result {
             None => return skeleton_rows(ui, t, 120.0),
             Some(Err(e)) => {
                 hidden(ui, t, &e, t!("These reviews are hidden"));
@@ -436,10 +448,8 @@ impl Profile {
                     && ui.push_id(retry_id, |ui| {
                         w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
                     }).inner
-                    && self.lists_requested.insert(key)
                 {
-                    self.review_retry = Some(super::ProfileReviewRetry { scope, interrupted: false });
-                    ctx.send(Command::LoadReviews { steam_id: id, page });
+                    self.start_review_retry(ctx, scope);
                 }
                 return;
             }
@@ -462,10 +472,12 @@ impl Profile {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled_ui(pager.can_prev, |ui| w::button(ui, t, Some(icons::CARET_LEFT), t!("Previous"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+                    self.retire_review_retry();
                     self.review_page = pager.prev_page;
                 }
                 ui.label(w::text(t!("Page {n} of {total}", n = pager.page, total = pager.pages), 13.0, t.text_dim));
                 if ui.add_enabled_ui(pager.can_next, |ui| w::button(ui, t, Some(icons::CARET_RIGHT), t!("Next"), w::Kind::Secondary, w::Size::Sm)).inner.clicked() {
+                    self.retire_review_retry();
                     self.review_page = pager.next_page;
                 }
             });
@@ -1018,7 +1030,10 @@ mod tests {
             let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![egui::Event::PointerMoved(hit)]);
             let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![pointer(true)]);
             let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![pointer(false)]);
-            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            let Ok(Command::LoadProfileReviewsScoped { request: old_request }) = rx.try_recv() else {
+                panic!("explicit Retry requires its own receipt identity");
+            };
+            assert_eq!(old_request.scope(), (VIEWER, 1, SUBJECT, 2));
             assert!(rx.try_recv().is_err());
             assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
 
@@ -1034,6 +1049,9 @@ mod tests {
             assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
 
             // A receipt that predates the new user action cannot open the old result over Retry.
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::ProfileReviewsScoped { request: old_request.clone(), result: Err("old scoped receipt".into()) });
+            assert!(state.scoped_profile_review_for(&old_request).is_none());
             apply(&mut profile, &mut state, &mut registry, &mut actions,
                 Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("old interrupted receipt".into()) });
             let (labels, recovered_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
@@ -1060,10 +1078,51 @@ mod tests {
             assert!(rx.try_recv().is_err(), "press alone must not retry");
             let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions,
                 vec![recovered_pointer(false)]);
-            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            let Ok(Command::LoadProfileReviewsScoped { request: current }) = rx.try_recv() else {
+                panic!("fresh explicit Retry needs a new request identity");
+            };
+            assert_eq!(current.scope(), old_request.scope());
+            assert!(!current.same_request(&old_request));
             let (_, pending_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
             assert!(pending_retry.is_none(), "the fresh retry must retire its own button while pending");
             assert!(rx.try_recv().is_err(), "a repaint must not duplicate the fresh retry");
+
+            // The formerly interrupted worker returns *after* the new
+            // same-viewer/login/subject/page request is started. Neither it
+            // nor the legacy sidebar event may complete the current slot.
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::ProfileReviewsScoped { request: old_request.clone(), result: Ok(model::UserReviews {
+                    items: vec![model::UserReview { text: "late old synthetic review".into(), capsule: Some("bytes://m35c-offline-fixture.png".into()), ..Default::default() }], total: 12,
+                }) });
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("late legacy receipt".into()) });
+            assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            assert!(state.scoped_profile_review_for(&current).is_none());
+            let (labels, retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(retry.is_none() && !labels.iter().any(|s| s.contains("late old synthetic review") || s.contains("late legacy receipt")));
+            assert!(rx.try_recv().is_err());
+
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::ProfileReviewsScoped { request: current.clone(), result: Ok(model::UserReviews {
+                    items: vec![model::UserReview { text: "fresh scoped synthetic review".into(), capsule: Some("bytes://m35c-offline-fixture.png".into()), ..Default::default() }], total: 12,
+                }) });
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            let (labels, retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(retry.is_none() && labels.iter().any(|s| s.contains("fresh scoped synthetic review")));
+            assert!(!labels.iter().any(|s| s.contains("late old synthetic review") || s.contains("late legacy receipt")));
+            assert!(rx.try_recv().is_err());
+            {
+                let mut ctx = Ctx::new(&state, &local, &theme, zoom, &client, &mut registry, &mut actions);
+                profile.tick(&mut ctx); // final visible paint
+                assert!(state.scoped_profile_review_for(&current).is_some());
+                profile.tick(&mut ctx); // list no longer painted / route left
+            }
+            assert!(profile.review_retry_for((VIEWER, 1, SUBJECT, 2)).is_some_and(|retry| retry.interrupted));
+            profile.retire_review_retry();
+            assert!(state.scoped_profile_review_for(&current).is_none());
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::ProfileReviewsScoped { request: current, result: Err("late cancelled".into()) });
+            assert!(rx.try_recv().is_err());
         }
     }
 
