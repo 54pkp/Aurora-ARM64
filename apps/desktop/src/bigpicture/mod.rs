@@ -1105,6 +1105,8 @@ pub(crate) enum LauncherAchievementControl {
 struct LauncherAchievementVisit {
     scope:LauncherAchievementScope, visible:Vec<(LauncherAchievementControl,Rect)>,
     focused:Option<LauncherAchievementControl>, painted:Option<u64>, input_frame:u64,
+    painted_focus:Option<(LauncherAchievementControl,Rect)>,
+    retired_focus_pending:bool,
     scroll: f32,
     enabled:bool, confirm:Option<(LauncherAchievementControl,Rect)>,
     contact:Option<(LauncherAchievementControl,Rect)>, compare_open:bool, editing:bool, cancel_search:bool,
@@ -1114,6 +1116,8 @@ struct LauncherAchievementFrame {
     visit:LauncherAchievementVisit, frame:u64, allowed:bool, seen:bool,
     prior_visible:Vec<(LauncherAchievementControl,Rect)>, prior_painted:Option<u64>, changed:bool, action_taken:bool, accepted_pad:Option<LauncherAchievementControl>,
     open_search:Option<String>,
+    prior_focus:Option<(LauncherAchievementControl,Rect)>,
+    locked_retired:Option<(Rect,bool)>, manual_scroll:bool,
 }
 struct LauncherAchievementEdit { scope:LauncherAchievementScope, text:String }
 #[derive(Clone)]
@@ -1138,11 +1142,67 @@ fn launcher_achievement_confirm(visit:&LauncherAchievementVisit,control:Launcher
     visit.confirm==Some((control,rect)) && visit.focused==Some(control)
 }
 
+// A target selected after the painter ran is only navigation state, never
+// the witnessed focus for the next confirmation edge.
+fn launcher_achievement_arm(visit:&LauncherAchievementVisit)->Option<(LauncherAchievementControl,Rect)> {
+    visit.painted_focus.filter(|target|Some(target.0)==visit.focused && visit.visible.contains(target))
+}
+
+fn launcher_locked_survivor(prior:&[(LauncherAchievementControl,Rect)],
+    current:&[(LauncherAchievementControl,Rect)],old:Rect,empty:bool)->Option<LauncherAchievementControl>{
+    use LauncherAchievementControl::*;
+    current.iter().filter(|(c,_)|matches!(c,Row(_)) && prior.iter().any(|(p,_)|p==c))
+        .min_by(|(_,a),(_,b)|(a.center()-old.center()).length_sq().total_cmp(&(b.center()-old.center()).length_sq()))
+        .map(|(c,_)|*c)
+        .or_else(||empty.then(||[Clear,Filter(2)].into_iter().find(|c|current.iter().any(|(k,_)|k==c))).flatten())
+}
+
+pub(crate) fn launcher_achievement_locked_refresh(ui:&Ui,unlocked:&[Id],empty:bool){
+    let ctx=ui.ctx();let key=launcher_achievement_key(ctx,"frame");let frame=ctx.cumulative_frame_nr();
+    let scroll=ui.input(|i|i.is_scrolling() || i.smooth_scroll_delta!=egui::Vec2::ZERO);
+    ctx.data_mut(|d| {
+        let Some(mut f)=d.get_temp::<LauncherAchievementFrame>(key) else {return;};
+        if !f.allowed || !f.seen || f.changed || f.action_taken || f.frame!=frame
+            || f.visit.compare_open || f.visit.editing || f.prior_painted.and_then(|p|p.checked_add(1))!=Some(frame) {return;}
+        let Some((LauncherAchievementControl::Row(id),rect))=f.prior_focus else {return;};
+        if f.visit.focused!=Some(LauncherAchievementControl::Row(id)) || !unlocked.contains(&id)
+            || !f.prior_visible.contains(&(LauncherAchievementControl::Row(id),rect)) {return;}
+        f.locked_retired=Some((rect,empty));
+        f.manual_scroll |= scroll;
+        f.visit.confirm=None; f.visit.contact=None;
+        d.insert_temp(key,f);
+    });
+}
+
 impl LauncherAchievementVisit {
+    fn finish_focus(&mut self,frame:u64,changed:bool,action_taken:bool,
+        retired:Option<(Rect,bool)>,manual_scroll:bool,prior:&[(LauncherAchievementControl,Rect)])->bool {
+        let previous_focus=self.focused;
+        if changed {self.visible.clear();}
+        let retired=retired.filter(|_|!changed&&!action_taken);
+        if let Some((old,empty))=retired {
+            // The prior public row is now unlocked, not simply offscreen.
+            // Pick an actually presented survivor near its former geometry;
+            // never scroll to an unpainted or ambiguous row.
+            self.focused=if manual_scroll {None}
+                else {launcher_locked_survivor(prior,&self.visible,old,empty)};
+            self.painted_focus=None;self.confirm=None;self.contact=None;self.retired_focus_pending=true;
+        } else {
+            if changed {self.retired_focus_pending=false;}
+            self.focused=self.focused.filter(|c|changed||self.visible.iter().any(|(k,_)|k==c))
+                .or_else(||(!self.retired_focus_pending).then(||self.visible.first().map(|(c,_)|*c)).flatten());
+        }
+        self.painted=(!changed).then_some(frame);
+        if launcher_achievement_arm(self).is_none(){self.painted_focus=None;}
+        else {self.retired_focus_pending=false;}
+        retired.is_some() || (self.focused!=previous_focus && self.focused.is_some())
+    }
+
     fn navigate(&mut self, dir: Dir, scale: f32) -> Option<nav_sound::Cue> {
         if let Some(next) = launcher_achievement_direction(&self.visible, self.focused, dir) {
             if self.focused != Some(next) {
                 self.focused = Some(next);
+                self.retired_focus_pending=false;
                 return Some(nav_sound::Cue::FocusMove);
             }
         } else if matches!(dir, Dir::Up | Dir::Down) {
@@ -1202,10 +1262,11 @@ pub(crate) fn launcher_achievement_control(ui:&Ui,response:&egui::Response,contr
         let pointer=pointer_click&&released&&stable&&f.visit.contact==Some(target)&&!f.action_taken;
         let keyboard=clicked&&!pointer_click&&!pressed&&!down&&!released&&stable&&!f.action_taken;
         let pad=!pointer&&!keyboard&&!f.action_taken&&launcher_achievement_confirm(&f.visit,control,response.rect);
-        if pointer||keyboard{f.visit.focused=Some(control);}
+        if pointer||keyboard{f.visit.focused=Some(control);f.visit.retired_focus_pending=false;}
         if pointer||keyboard||pad{f.visit.confirm=None;f.action_taken=true;}
         if pad{f.accepted_pad=Some(control);}
         let focused=f.visit.focused==Some(control);
+        if focused {f.visit.painted_focus=Some(target);}
         d.insert_temp(key,f);(pointer||keyboard||pad,focused)
     });
     if focused {ui.painter().rect_stroke(response.rect,egui::CornerRadius::same(3),
@@ -1258,12 +1319,84 @@ fn w52_launcher_achievement_route_scope_and_old_hit_are_exact(){
     let a=Rect::from_min_size(pos2(10.0,20.0),vec2(50.0,40.0));
     let b=a.translate(vec2(70.0,0.0));
     let v=LauncherAchievementVisit{scope:LauncherAchievementScope{owner:1,login:2,app:42,friend:None,visit:8,online:true},
-        visible:vec![(Search,a),(Tab(true),b)],focused:Some(Search),painted:Some(10),input_frame:11,scroll:0.0,
+        visible:vec![(Search,a),(Tab(true),b)],focused:Some(Search),painted:Some(10),input_frame:11,scroll:0.0,painted_focus:Some((Search,a)),retired_focus_pending:false,
         enabled:true,confirm:Some((Search,a)),contact:None,compare_open:false,editing:false,cancel_search:false};
     assert!(launcher_achievement_confirm(&v,Search,a));
     assert!(!launcher_achievement_confirm(&v,Search,b));
     assert!(!launcher_achievement_confirm(&v,Tab(true),a));
     assert_eq!(launcher_achievement_direction(&v.visible,v.focused,Dir::Right),Some(Tab(true)));
+}
+
+#[test]
+fn w53_launcher_locked_refresh_retires_unpainted_fallback() {
+    use LauncherAchievementControl::*;
+    let ctx=egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let (early,removed,late)=(Row(Id::new("early")),Row(Id::new("removed")),Row(Id::new("late")));
+    let Row(removed_id)=removed else {unreachable!()};
+    let rect=Rect::from_min_size(pos2(25.0,35.0),vec2(130.0,30.0));
+    let old=rect.translate(vec2(0.0,90.0));
+    let next=old.translate(vec2(0.0,5.0));
+    let prior=vec![(Search,rect),(early,rect.translate(vec2(0.0,40.0))),(removed,old),(late,old.translate(vec2(0.0,40.0)))];
+    let mut v=LauncherAchievementVisit{
+        scope:LauncherAchievementScope{owner:1,login:2,app:42,friend:None,visit:8,online:true},
+        visible:vec![],focused:Some(removed),painted:None,input_frame:0,scroll:0.0,
+        painted_focus:None,retired_focus_pending:false,enabled:true,confirm:None,contact:None,
+        compare_open:false,editing:false,cancel_search:false,
+    };
+    // First paint an actual prior focused row. Then the membership change
+    // enters the same control registration and finish path as production;
+    // the first A after choosing the new row still has no painted witness.
+    let key=launcher_achievement_key(&ctx,"frame");
+    for phase in 0..4 {
+        let mut accepted=false;
+        let mut retired=false;
+        let mut out=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
+            let frame=ctx.cumulative_frame_nr();
+            v.confirm=launcher_achievement_arm(&v);
+            if phase==1 {v.contact=Some((removed,old));}
+            let previous=std::mem::take(&mut v.visible);
+            let prior_focus=v.painted_focus.take();
+            ctx.data_mut(|d|d.insert_temp(key,LauncherAchievementFrame{
+                visit:v.clone(),frame,allowed:true,seen:true,prior_visible:previous,
+                prior_painted:v.painted,changed:false,action_taken:false,accepted_pad:None,
+                open_search:None,prior_focus,locked_retired:None,manual_scroll:false,
+            }));
+            if phase==1 {launcher_achievement_locked_refresh(ui,&[removed_id],false);}
+            let current=if phase==0 {prior.clone()}
+                else {vec![(Search,rect),(early,rect.translate(vec2(0.0,40.0))),(late,next)]};
+            for (control,r) in current {
+                let response=ui.interact(r,ui.id().with(("locked-test",r.top().to_bits())),egui::Sense::click());
+                accepted|=launcher_achievement_control(ui,&response,control);
+            }
+            if let Some(f)=ctx.data_mut(|d|{let f=d.get_temp::<LauncherAchievementFrame>(key);d.remove::<LauncherAchievementFrame>(key);f}) {
+                v=f.visit;
+                retired=v.finish_focus(f.frame,f.changed,f.action_taken,f.locked_retired,f.manual_scroll,&f.prior_visible);
+            }
+        });
+        textures.finish(&mut out);
+        assert_eq!(v.focused,Some(if phase==0{removed}else{late}));
+        assert_eq!(retired,phase==1);
+        assert_eq!(accepted,phase==3);
+        assert_eq!(launcher_achievement_arm(&v),match phase {0=>Some((removed,old)),1=>None,_=>Some((late,next))});
+        assert!(v.contact.is_none());
+    }
+    // Earlier survivor and proven-empty fallback are both scoped to actually
+    // registered controls. A clipped or ambiguous row is never selected.
+    assert_eq!(launcher_locked_survivor(&prior,&[(Search,rect),(early,old)],old,false),Some(early));
+    assert_eq!(launcher_locked_survivor(&prior,&[(Search,rect)],old,false),None);
+    assert_eq!(launcher_locked_survivor(&prior,&[(Filter(2),rect),(Clear,next)],old,true),Some(Clear));
+    assert_eq!(launcher_locked_survivor(&prior,&[(Filter(2),rect)],old,true),Some(Filter(2)));
+    v.visible=vec![(early,old)];v.contact=Some((removed,old));
+    assert!(v.finish_focus(10,false,false,Some((old,false)),true,&prior));
+    assert!(v.focused.is_none()&&v.confirm.is_none()&&v.contact.is_none());
+    assert!(launcher_achievement_arm(&v).is_none());
+    // A subsequent idle paint must not silently pick the first unrelated row.
+    v.finish_focus(11,false,false,None,false,&prior);
+    assert!(v.focused.is_none());
+    assert!(v.navigate(Dir::Down,1.0).is_some());
+    assert_eq!(v.focused,Some(early));
+    assert!(launcher_achievement_arm(&v).is_none());
 }
 
 #[test]
@@ -1274,7 +1407,7 @@ fn w52_launcher_achievement_moves_before_scrolling_and_never_defers_the_edge() {
     let mut visit = LauncherAchievementVisit {
         scope: LauncherAchievementScope { owner: 1, login: 2, app: 42, friend: None, visit: 3, online: true },
         visible: vec![(Search, rect), (row, rect.translate(vec2(0.0, 60.0)))],
-        focused: Some(Search), painted: Some(7), input_frame: 8, scroll: 0.0,
+        focused: Some(Search), painted: Some(7), input_frame: 8, scroll: 0.0, painted_focus: Some((Search,rect)),retired_focus_pending:false,
         enabled: true, confirm: None, contact: None, compare_open: false, editing: false, cancel_search: false,
     };
     assert!(visit.navigate(Dir::Down, 1.5).is_some());
@@ -12594,7 +12727,7 @@ impl BigPicture {
         }
         let mut v=old.filter(|v|v.scope==scope)
             .unwrap_or(LauncherAchievementVisit{scope,visible:vec![],focused:None,painted:None,
-                input_frame:0,scroll:0.0,enabled:false,confirm:None,contact:None,compare_open:false,editing:false,cancel_search:false});
+                input_frame:0,scroll:0.0,enabled:false,confirm:None,contact:None,compare_open:false,editing:false,cancel_search:false,painted_focus:None,retired_focus_pending:false});
         v.confirm=None;v.cancel_search=false;v.input_frame=frame;v.scroll=0.0;
         v.enabled=!covered && self.launcher_achievement_edit.is_none() && handoff::focused(ctx)
             && ctx.current_pass_index()==0 && !ctx.will_discard() && !self.chat_input_blocked
@@ -12622,7 +12755,7 @@ impl BigPicture {
             }else if let [Press::Move(dir)]=edges.as_slice(){
                 cue = v.navigate(*dir, scale);
             }else if edges.as_slice()==[Press::A] || (edges.as_slice()==[Press::ToggleOsk] && v.focused==Some(LauncherAchievementControl::Search)){
-                v.confirm=v.visible.iter().find(|(c,_)|Some(*c)==v.focused).copied();
+                v.confirm=launcher_achievement_arm(&v);
             }else if let [Press::Scroll(delta)]=edges.as_slice(){v.scroll = -(*delta as f32) * 110.0 * scale;}
         }
         if !edges.is_empty(){ctx.request_repaint();}
@@ -12636,7 +12769,8 @@ impl BigPicture {
         let publish=visit.filter(|v|Some(v.scope)==current).map(|mut v|{
             let allowed=visible&&v.enabled&&v.input_frame==frame&&!app.demo&&!app.exiting;
             let prior_visible=std::mem::take(&mut v.visible);let prior_painted=v.painted;
-            LauncherAchievementFrame{visit:v,frame,allowed,seen:false,prior_visible,prior_painted,changed:false,action_taken:false,accepted_pad:None,open_search:None}
+            let prior_focus=v.painted_focus.take();let manual_scroll=v.scroll!=0.0;
+            LauncherAchievementFrame{visit:v,frame,allowed,seen:false,prior_visible,prior_painted,changed:false,action_taken:false,accepted_pad:None,open_search:None,prior_focus,locked_retired:None,manual_scroll}
         });
         ctx.data_mut(|d|{d.remove::<LauncherAchievementFrame>(key);if let Some(f)=publish{d.insert_temp(key,f);}});
     }
@@ -12656,12 +12790,12 @@ impl BigPicture {
                 v.editing=false;v.visible.clear();v.painted=None;
                 ctx.request_repaint();
             }else{
-                if f.changed{v.visible.clear();}
-                v.focused=v.focused.filter(|c|f.changed||v.visible.iter().any(|(k,_)|k==c))
-                    .or_else(||v.visible.first().map(|(c,_)|*c));
-                v.painted=(!f.changed).then_some(f.frame);
+                if v.finish_focus(f.frame,f.changed,f.action_taken,f.locked_retired,f.manual_scroll,&f.prior_visible) {
+                    ctx.request_repaint();
+                }
             }
         }else{v.visible.clear();v.painted=None;}
+        if v.painted.is_none(){v.painted_focus=None;}
         let held=ctx.input(|i|i.pointer.primary_down());
         if !held||f.changed||v.contact.is_some_and(|c|!v.visible.contains(&c)){v.contact=None;}
         ctx.data_mut(|d|d.insert_temp(vk,v));
