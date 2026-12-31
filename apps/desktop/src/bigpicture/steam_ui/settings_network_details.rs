@@ -40,8 +40,30 @@ pub(super) struct ReturnFocus {
     pub scroll_target: f32,
 }
 
+/// A leaf owns only a presented body in its current visit. Egui resolves a
+/// pointer down using the preceding paint, so a covered/reopened/resized body
+/// must not inherit that contact or its release. No input outside this UI.
+#[derive(Default)]
+struct LeafScroll {
+    presented: Option<(egui::ViewportId, u64, Rect)>,
+    retired_contact: bool,
+    dragging: bool,
+    manual_frame: bool,
+    block_frame: bool,
+}
+
+#[derive(Default)]
+pub(super) struct LeafScrollSample {
+    pub interactive: bool,
+    pub delta: f32,
+    pub drag: Option<f32>,
+    pub manual: bool,
+    pub block_actions: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
+    scroll: LeafScroll,
     parent: Option<ReturnFocus>,
     visit: Option<(u64,u64)>,
     opened_at: Option<std::time::Instant>,
@@ -77,6 +99,7 @@ impl Navigation {
             scroll_target: finite_scroll(scroll_target),
         });
         self.opened_at = Some(std::time::Instant::now());
+        self.scroll = LeafScroll::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.connected_origin = None; }
         true
@@ -113,6 +136,87 @@ impl Navigation {
         self.visit==Some(visit)
     }
 
+    pub(super) fn retire_scroll_body(&mut self) {
+        self.scroll.presented = None;
+        self.scroll.retired_contact = true;
+        self.scroll.dragging = false;
+    }
+
+    pub(super) fn scroll_body(
+        &mut self, ui: &Ui, body: Rect, active: bool, stick: f32,
+    ) -> LeafScrollSample {
+        let ctx = ui.ctx();
+        let frame = ctx.cumulative_frame_nr();
+        let viewport = ctx.viewport_id();
+        let (down, released, native_focused) = ui.input(|i| (
+            i.pointer.primary_down(),
+            i.pointer.button_released(egui::PointerButton::Primary),
+            i.viewport().focused.unwrap_or(i.raw.focused)
+                && i.viewport().minimized != Some(true)
+                && !i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))),
+        ));
+        if !active || !ui.is_enabled() || !ui.is_visible() || !native_focused
+            || !body.is_positive() || !body.min.x.is_finite() || !body.min.y.is_finite()
+            || !body.max.x.is_finite() || !body.max.y.is_finite()
+            || !self.is_open()
+        {
+            self.retire_scroll_body();
+            return LeafScrollSample::default();
+        }
+        // Including the actual open stamp prevents egui from routing an
+        // old visit's latched drag to a new leaf with the same semantic row.
+        let id = back_id().with(("leaf-body-drag", self.visit, self.opened_at, viewport));
+        let pointer_in_body = ui.rect_contains_pointer(body);
+        let response = ui.interact(body, id, egui::Sense::drag());
+        let key = (viewport, frame, body);
+        let state = &mut self.scroll;
+        if state.presented == Some(key) {
+            return LeafScrollSample {
+                interactive: true,
+                manual: state.manual_frame, block_actions: state.block_frame,
+                ..Default::default()
+            };
+        }
+        let continuous = state.presented.is_some_and(|(v, old, rect)|
+            v == viewport && frame.checked_sub(old) == Some(1) && rect == body);
+        state.presented = Some(key);
+        // A contact leaving the clipped body is retired for its whole
+        // lifetime, including re-entry and the up event over a moved row.
+        if !continuous || !pointer_in_body {
+            state.retired_contact |= down || released;
+            state.retired_contact |= state.dragging;
+        }
+        let retired = state.retired_contact;
+        let was_dragging = state.dragging;
+        state.dragging = continuous && !retired && down && pointer_in_body
+            && response.dragged_by(egui::PointerButton::Primary);
+        let drag = state.dragging.then(|| response.drag_delta().y)
+            .filter(|delta| delta.is_finite());
+        let block_contact = retired && (down || released) || was_dragging || state.dragging;
+        if !down {
+            state.retired_contact = false;
+            state.dragging = false;
+        }
+        // No first/return paint consumes a stick or wheel packet from
+        // the previous owner. A primary drag has priority over other axes.
+        let wheel = if pointer_in_body { ui.input(|i| i.smooth_scroll_delta.y) } else { 0.0 };
+        let stick = if stick.is_finite() { stick } else { 0.0 };
+        let wheel = if wheel.is_finite() { wheel } else { 0.0 };
+        let manual = drag.is_some() || block_contact || stick != 0.0 || wheel != 0.0;
+        // Keep semantic focus during the down-to-drag arbitration. An
+        // independent click still resolves normally on its unretired up.
+        let block_actions = manual || down && pointer_in_body;
+        let delta = stick - wheel;
+        state.manual_frame = manual;
+        state.block_frame = block_actions;
+        LeafScrollSample {
+            interactive: true,
+            delta: if continuous && !retired && drag.is_none() && !block_contact
+                && delta.is_finite() { delta } else { 0.0 },
+            drag, manual, block_actions,
+        }
+    }
+
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     pub(super) fn opened_at(&self) -> Option<std::time::Instant> {
         self.opened_at
@@ -120,6 +224,7 @@ impl Navigation {
 
     pub(super) fn back(&mut self) -> Option<ReturnFocus> {
         self.opened_at = None;
+        self.scroll = LeafScroll::default();
         self.parent.take()
     }
 
@@ -127,6 +232,7 @@ impl Navigation {
         self.parent = None;
         self.visit = None;
         self.opened_at = None;
+        self.scroll = LeafScroll::default();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.connected_origin = None; }
     }
@@ -876,7 +982,7 @@ pub(super) fn reveal_reflow(
     origin: f32,
     focused_readout: Option<(Id, Rect)>,
 ) {
-    reveal_reflow_inner(ui, focus, page, clip, origin, focused_readout, false);
+    reveal_reflow_inner(ui, focus, page, clip, origin, focused_readout, false, false);
 }
 
 fn reveal_reflow_inner(
@@ -887,6 +993,7 @@ fn reveal_reflow_inner(
     origin: f32,
     focused_readout: Option<(Id, Rect)>,
     recover_lost_partial: bool,
+    manual_scroll: bool,
 ) {
     let ctx = ui.ctx();
     let key = page.with((ctx.viewport_id(), "cached-readout-geometry"));
@@ -910,7 +1017,7 @@ fn reveal_reflow_inner(
         previous
     });
     let manual = ui.rect_contains_pointer(clip) && ui.input(|i| i.smooth_scroll_delta.y != 0.0);
-    if !focus.by_pointer && !manual
+    if !focus.by_pointer && !manual && !manual_scroll
         && previous.zip(current).is_some_and(|(old, new)| old.needs_reveal(new, recover_lost_partial))
     {
         focus.moved = true;
@@ -1051,6 +1158,30 @@ pub(super) fn draw_with_default_routes(
     default_routes: Option<DefaultRouteDetails<&str>>,
     no_wifi_dns_reported: bool,
 ) -> BodyResult {
+    draw_with_default_routes_and_scroll(ui, focus, clip, span, start_y, scale, active, place,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates,
+        default_routes, no_wifi_dns_reported, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_with_default_routes_and_scroll(
+    ui: &Ui,
+    focus: &mut Focus,
+    clip: Rect,
+    span: Rangef,
+    start_y: f32,
+    scale: f32,
+    active: bool,
+    place: Place,
+    snapshot: &CachedNetwork<'_>,
+    ipv6: Option<CachedIpv6>,
+    ethernet: Option<&EthernetReadback>,
+    wifi_rate_kbps: Option<u64>,
+    wifi_directional_rates: Option<WifiLinkRates>,
+    default_routes: Option<DefaultRouteDetails<&str>>,
+    no_wifi_dns_reported: bool,
+    manual_scroll: bool,
+) -> BodyResult {
     let s = primitives::sanitize_scale(scale);
     let clip = clip.intersect(ui.clip_rect());
     let active = active && ui.is_enabled();
@@ -1148,7 +1279,7 @@ pub(super) fn draw_with_default_routes(
     if active {
         // An asynchronously changing lease can move a partly visible wrapped
         // route completely out of view. Keep the same read-only row reachable.
-        reveal_reflow_inner(ui, focus, back_id(), clip, start_y, focused_readout, true);
+        reveal_reflow_inner(ui, focus, back_id(), clip, start_y, focused_readout, true, manual_scroll);
     }
     BodyResult { next_y: y, action, readout_scroll }
 }

@@ -13301,7 +13301,7 @@ pub(super) fn draw_cached_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     snapshot: &network_details::CachedNetwork<'_>,
 ) {
-    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None, None, false);
+    draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, snapshot, None, None, None, false, 0.0);
 }
 
 fn draw_cached_network_details_with_ipv6(
@@ -13309,11 +13309,12 @@ fn draw_cached_network_details_with_ipv6(
     snapshot: &network_details::CachedNetwork<'_>, ipv6: Option<network_details::CachedIpv6>,
     ethernet: Option<&crate::bigpicture::system::net_diag::EthernetReadback>,
     route_readouts: Option<(Option<u64>, Option<net_diag::WifiLinkRates>, network_details::DefaultRouteDetails<String>)>,
-    no_wifi_dns_reported: bool,
+    no_wifi_dns_reported: bool, stick_scroll: f32,
 ) {
     let s = primitives::sanitize_scale(scale);
     let clip = view.intersect(ui.clip_rect());
     if !clip.is_positive() {
+        bp.settings.network_details.retire_scroll_body();
         return;
     }
     let title = t!("Network details");
@@ -13326,7 +13327,17 @@ fn draw_cached_network_details_with_ipv6(
         pos2((clip.right() - pad).max(left), (clip.bottom() - 6.0 * s).max(top + 68.0 * s)),
     ).intersect(clip);
     if !body.is_positive() {
+        bp.settings.network_details.retire_scroll_body();
         return;
+    }
+    let owns_body = ui.is_enabled() && network_details_open(bp);
+    let manual = bp.settings.network_details.scroll_body(ui, body, owns_body, stick_scroll);
+    let active = manual.interactive;
+    if active && manual.block_actions {
+        // Only the leaf's drag/scroll is actionable for this frame, not a
+        // pointer release over a newly placed Back row or held confirm.
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
     }
     bp.preferred = Some(network_details::back_id());
     let pos = bp.scroller("network-details").pos;
@@ -13336,28 +13347,31 @@ fn draw_cached_network_details_with_ipv6(
         .map(|(legacy, directions, _)| (*legacy, *directions)).unwrap_or_default();
     let default_routes = route_readouts.as_ref()
         .map(|(_, _, routes)| routes.each_ref().map(|(interface, absent)| (interface.as_deref(), *absent)));
-    let body_result = network_details::draw_with_default_routes(ui, &mut bp.focus, body,
-        egui::Rangef::new(body.left(), body.right()), origin, s, ui.is_enabled(), Place::Page,
-        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_routes, no_wifi_dns_reported);
+    let body_result = network_details::draw_with_default_routes_and_scroll(ui, &mut bp.focus, body,
+        egui::Rangef::new(body.left(), body.right()), origin, s, active, Place::Page,
+        snapshot, ipv6, ethernet, wifi_rate_kbps, wifi_directional_rates, default_routes,
+        no_wifi_dns_reported, manual.manual);
     if body_result.action == Some(network_details::DetailsAction::Back) {
         if close_network_details(bp) {
             ui.ctx().request_repaint();
         }
         return;
     }
-    if !ui.is_enabled() {
+    if !active {
         return;
     }
     let reveal = bp.focus.moved.then(|| bp.focus.focused()).flatten()
         .map(|(rect, _)| (rect.top() - origin, rect.bottom() - origin));
     let scroller = bp.scroller("network-details");
-    let wheel = if ui.rect_contains_pointer(body) {
-        ui.input(|i| i.smooth_scroll_delta.y)
-    } else {
-        0.0
-    };
-    scroller.target -= wheel;
-    if let Some(offset) = body_result.readout_scroll.filter(|_| wheel == 0.0) {
+    if let Some(drag) = manual.drag {
+        // A direct gesture uses the actual displayed pose, not a pending
+        // smooth target. Retire any older automatic reveal attraction.
+        scroller.pos -= drag;
+        scroller.target = scroller.pos;
+        ui.ctx().request_repaint();
+    } else if manual.manual {
+        scroller.target += manual.delta;
+    } else if let Some(offset) = body_result.readout_scroll {
         // Paging a tall readout never changes focus, routes, or the B action.
         scroller.target = offset;
     } else if let Some((start, end)) = reveal {
@@ -13376,10 +13390,10 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
             bp.system.refresh_ethernet_details_for_visit(ui.ctx(), bp.settings.network_details.opened_at());
             bp.system.refresh_default_route_details(ui.ctx());
         }
-        draw_live_network_details_from_cache(bp, ui, f.view, f.pad, f.s, f.app.demo || f.app.exiting, clock);
+        draw_live_network_details_from_cache(bp, ui, f.view, f.pad, f.s, f.app.demo || f.app.exiting, clock, f.stick_scroll);
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-    draw_cached_network_details(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
+    draw_cached_network_details_with_ipv6(bp, ui, f.view, f.pad, f.s, &network_details::CachedNetwork {
         link: network_details::Link::Unknown,
         status_label: None,
         observed_ssid: None,
@@ -13388,7 +13402,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
         address_receipt_current: false,
         addresses: None,
         clock_status: clock,
-    });
+    }, None, None, None, false, f.stick_scroll);
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -13466,7 +13480,7 @@ fn draw_projected_network_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     projected: &ProjectedNetworkDetails,
     ethernet: Option<&net_diag::EthernetReadback>,
-    clock: Option<&str>,
+    clock: Option<&str>, stick_scroll: f32,
 ) {
     let ipv6 = network_details::CachedIpv6 {
         address: projected.ipv6_address,
@@ -13490,13 +13504,13 @@ fn draw_projected_network_details(
         clock_status: clock,
     };
     draw_cached_network_details_with_ipv6(bp, ui, view, pad, scale, &snapshot,
-        Some(ipv6), ethernet, projected.route_readouts.clone(), projected.no_dns_reported);
+        Some(ipv6), ethernet, projected.route_readouts.clone(), projected.no_dns_reported, stick_scroll);
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn draw_live_network_details_from_cache(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
-    hide_host: bool, clock: Option<&str>,
+    hide_host: bool, clock: Option<&str>, stick_scroll: f32,
 ) {
     let unsettled = hide_host || bp.sys_status.wifi_snapshot_unsettled();
     let link = if hide_host { default_network_details::Wifi::Unknown }
@@ -13522,7 +13536,7 @@ fn draw_live_network_details_from_cache(
     let projected = project_scoped_network_details(
         link, unsettled, readback, wifi_read_pending, default_routes,
     );
-    draw_projected_network_details(bp, ui, view, pad, scale, &projected, ethernet.as_ref(), clock);
+    draw_projected_network_details(bp, ui, view, pad, scale, &projected, ethernet.as_ref(), clock, stick_scroll);
 }
 
 #[cfg(test)]
@@ -13588,7 +13602,7 @@ mod w41_network_settings_tests {
     fn live_details_frame_size(bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool, size: egui::Vec2) -> Vec<String> {
         details_frame_with_size(bp, ctx, textures, covered, size, |bp, ui, screen| {
-            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
+            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None, 0.0);
         })
     }
 
@@ -13639,7 +13653,7 @@ mod w41_network_settings_tests {
             link, unsettled, readback, false, Some([(None, false), (None, false)]),
         );
         details_frame_with(bp, ctx, textures, covered, |bp, ui, screen| {
-            draw_projected_network_details(bp, ui, screen, 12.0, 1.0, &projected, ethernet, None);
+            draw_projected_network_details(bp, ui, screen, 12.0, 1.0, &projected, ethernet, None, 0.0);
         })
     }
 
@@ -13649,8 +13663,190 @@ mod w41_network_settings_tests {
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
     ) -> Vec<String> {
         details_frame_with(bp, ctx, textures, covered, |bp, ui, screen| {
-            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None);
+            draw_live_network_details_from_cache(bp, ui, screen, 12.0, 1.0, false, None, 0.0);
         })
+    }
+
+    fn manual_leaf_frame(
+        bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        screen: Rect, events: Vec<egui::Event>, covered: bool, press: bool,
+        moved: bool, stick: f32, projected: &ProjectedNetworkDetails,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut output = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), events, ..Default::default()
+        }, |ui| {
+            if covered { ui.disable(); }
+            if !covered {
+                bp.focus.begin(ui, None, press);
+                apply_network_transition_focus(bp);
+                if moved { bp.focus.moved = true; }
+            }
+            draw_projected_network_details(bp, ui, screen, 12.0, 1.0, projected, None, None, stick);
+        });
+        textures.finish(&mut output);
+        output.shapes
+    }
+
+    fn manual_leaf_fixture() -> ProjectedNetworkDetails {
+        let mut sample = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+        sample.network.detail.dns = (1..=8)
+            .map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}")).collect();
+        let mut result = project_scoped_network_details(
+            Wifi::Connected, false, Some(&sample), false, None);
+        result.ipv6_address = Some(("2001:db8:1234:ab00:abcd:ef01:2345:6789".parse().unwrap(), 64));
+        result.ipv6_gateway = Some("2001:db8:1234:ab00::1".parse().unwrap());
+        result
+    }
+
+    fn manual_leaf_paints_dns_tail(shapes: &[egui::epaint::ClippedShape], value: &str) -> bool {
+        shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.job.text == value => {
+                let bottom = text.pos.y + text.galley.rect.bottom();
+                !text.galley.elided && bottom > shape.clip_rect.top()
+                    && bottom <= shape.clip_rect.bottom() + 0.5
+            }
+            _ => false,
+        })
+    }
+
+    #[test]
+    fn w53_network_details_manual_scroll_keeps_owner_and_readout_tail() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for pct in [100_u8, 150] {
+                for touch in [false, true] {
+                    let ctx = egui::Context::default();
+                    ::ui::install_fonts(&ctx);
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 360.0));
+                    let projected = manual_leaf_fixture();
+                    let value = projected.dns.join(", ");
+                    let id = Id::unique(("bp-settings-network-details", "dns"));
+                    bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                    bp.open(Page::Settings, 1.0);
+                    bp.settings.section = INTERNET;
+                    bp.scroller("rows").pos = 24.0;
+                    bp.scroller("rows").target = 38.0;
+                    assert!(enter_network_details(&mut bp));
+                    manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, false,
+                        false, 0.0, &projected);
+                    bp.focus.current = Some(id);
+                    let start = pos2(160.0, 300.0);
+                    let end = pos2(160.0, 125.0);
+                    let edge = |pos, pressed| Event::PointerButton {
+                        pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+                    };
+                    let mut seen_tail = false;
+                    for _ in 0..100 {
+                        if touch {
+                            manual_leaf_frame(&mut bp, &ctx, &mut textures, screen,
+                                vec![Event::PointerMoved(start), edge(start, true)], false, false,
+                                false, 0.0, &projected);
+                            let moved_frame = manual_leaf_frame(&mut bp, &ctx, &mut textures, screen,
+                                vec![Event::PointerMoved(end)], false, false, true, 0.0, &projected);
+                            seen_tail |= manual_leaf_paints_dns_tail(&moved_frame, &value);
+                            let release_frame = manual_leaf_frame(&mut bp, &ctx, &mut textures, screen,
+                                vec![edge(end, false)], false, true, false, 0.0, &projected);
+                            seen_tail |= manual_leaf_paints_dns_tail(&release_frame, &value);
+                        } else {
+                            let before = bp.scroller("network-details").target;
+                            let shapes = manual_leaf_frame(&mut bp, &ctx, &mut textures, screen,
+                                vec![], false, false, true, 55.0, &projected);
+                            let after = bp.scroller("network-details").target;
+                            assert!(after >= before && after <= before + 55.01);
+                            seen_tail |= manual_leaf_paints_dns_tail(&shapes, &value);
+                        }
+                        assert!(network_details_open(&bp));
+                        assert_eq!(bp.focus.current, Some(id));
+                        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (24.0, 38.0));
+                        if seen_tail { break; }
+                    }
+                    assert!(seen_tail, "manual scroll must paint the unelided DNS tail; {lang:?}/{pct}/touch={touch}");
+                    assert!(bp.scroller("network-details").pos > 0.0);
+                    assert!(close_network_details(&mut bp));
+                    assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (24.0, 38.0));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_network_details_manual_scroll_retires_covered_outside_and_old_visit_contacts() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 360.0));
+        let projection = manual_leaf_fixture();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = INTERNET;
+        bp.scroller("rows").pos = 24.0;
+        bp.scroller("rows").target = 38.0;
+        assert!(enter_network_details(&mut bp));
+        let back = network_details::back_id();
+        let start = pos2(160.0, 290.0);
+        let outside = pos2(160.0, 30.0);
+        let edge = |pos, pressed| Event::PointerButton {
+            pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+        };
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, false, false, 0.0, &projection);
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![Event::PointerMoved(start), edge(start, true)],
+            false, false, false, 0.0, &projection);
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![Event::PointerMoved(outside)],
+            false, true, false, 50.0, &projection);
+        assert!(network_details_open(&bp));
+        assert_eq!(bp.scroller("network-details").target, 0.0);
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![Event::PointerMoved(start)],
+            true, true, false, 50.0, &projection);
+        assert_eq!(bp.scroller("network-details").target, 0.0);
+        // Old pointer contact remains down through cover and re-entry.
+        assert!(close_network_details(&mut bp));
+        assert!(enter_network_details(&mut bp));
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![edge(start, false)],
+            false, true, false, 90.0, &projection);
+        assert!(network_details_open(&bp));
+        assert_eq!(bp.focus.current, Some(back));
+        assert_eq!(bp.scroller("network-details").target, 0.0);
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (24.0, 38.0));
+        // Fresh explicit A still returns, and restores the original root pose.
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, true, false, 0.0, &projection);
+        assert!(!network_details_open(&bp));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (24.0, 38.0));
+    }
+
+    #[test]
+    fn w53_network_details_manual_scroll_beats_cache_reflow_and_keeps_focus() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 360.0));
+        let fresh = manual_leaf_fixture();
+        let stale = project_scoped_network_details(Wifi::Unknown, true, None, false, None);
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = INTERNET;
+        bp.scroller("rows").pos = 24.0;
+        bp.scroller("rows").target = 38.0;
+        assert!(enter_network_details(&mut bp));
+        let dns = Id::unique(("bp-settings-network-details", "dns"));
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, false, false, 0.0, &stale);
+        bp.focus.current = Some(dns);
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, false, false, 0.0, &stale);
+        let before = bp.scroller("network-details").target;
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, true, true, 55.0, &fresh);
+        let after = bp.scroller("network-details").target;
+        assert_eq!(after, before + 55.0, "fresh long readout reveal must not override the manual delta");
+        assert_eq!(bp.focus.current, Some(dns));
+        assert!(network_details_open(&bp));
+        manual_leaf_frame(&mut bp, &ctx, &mut textures, screen, vec![], false, true, true, -35.0, &stale);
+        assert!(bp.scroller("network-details").target <= after);
+        assert_eq!(bp.focus.current, Some(dns));
+        assert!(network_details_open(&bp));
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (24.0, 38.0));
     }
 
     // Exercise the exact worker-to-visit boundary without constructing an
