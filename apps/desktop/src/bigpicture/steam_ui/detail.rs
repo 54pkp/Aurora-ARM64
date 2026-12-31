@@ -4285,11 +4285,18 @@ fn draw_inner_observed(
     if let Some(row) = family_recheck_rect {
         strip_top = strip_top.max(row.bottom() + 16.0 * s);
     }
-    let caption = caption_below_cover
+    // A named native game can need the fallback after its artwork resolves.
+    // Reserve its strip before the first paint, independent of the current
+    // art result. Otherwise a late logo result moves the natural tabs and
+    // reading point under an unchanged page scroller (even when tabs pin).
+    // Presentation below still requires current, positively missing logo art.
+    let caption_slot = (caption_below_cover
+        || (input.steam_launcher && !model.is_soundtrack && !model.name.trim().is_empty()))
         .then(|| Rect::from_min_size(pos2(content_left, strip_top), vec2(content_w, 53.0 * s)));
-    if let Some(caption) = caption {
-        strip_top = caption.bottom();
+    if let Some(slot) = caption_slot {
+        strip_top = slot.bottom();
     }
+    let caption = caption_slot.filter(|_| caption_below_cover);
     let flow_strip = super::tab_band_paint::detail_tab_flow(content_left, strip_top, content_w, s);
     let native_playbar = style.native_rail && input.interface_high_contrast.is_some();
     let sticky_tabs = native_playbar && super::gap2_wide(view, s);
@@ -4634,7 +4641,8 @@ fn draw_inner_observed(
         }
     }
     if let Some(caption) = caption.filter(|caption| caption.intersect(clip).is_positive()) {
-        paint::wrapped(ui.painter(), caption.min, &prepared.title, w::font_bold(20.0 * s),
+        let painter = ui.painter().with_clip_rect(caption.intersect(clip));
+        paint::wrapped(&painter, caption.min, &prepared.title, w::font_bold(20.0 * s),
             SpPalette::HIGH_EMPHASIS, content_w, 2);
     }
     // Retire even an earlier pass for the same app when disabled/covered.
@@ -13036,7 +13044,7 @@ mod tests {
                 }
                 if uri.starts_with(&self.logo) {
                     return if phase == 2 { pending() }
-                        else if phase >= 3 { Err(LoadError::NotSupported) }
+                        else if (3..=7).contains(&phase) { Err(LoadError::NotSupported) }
                         else { ready(902, vec2(600.0, 240.0)) };
                 }
                 if uri.starts_with(&self.header) && phase != 4 {
@@ -13115,6 +13123,91 @@ mod tests {
                     && m.vertices.iter().all(|v| expected.expand(1.0).contains(v.pos)))),
                     "actual local image, not the failed custom URI, selects the anchor");
             }
+        }
+
+        // Follow the real Detail layout and painter, not just the artwork
+        // classifier above. A ready cover stays live while the same logo goes
+        // Pending -> Missing -> Ready. Each route shares the same texture
+        // consumer as the initial art frames, including viewport changes.
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        model.friends_playing.clear();
+        model.has_community_news_page = false;
+        model.activities[0].subtitle.clear();
+        let article = model.activities[0].title.clone();
+        bp.focus.current = Some(DetailTab::Activity.id());
+        for (lang, title, width, scale, preference) in [
+            (i18n::Lang::English, "Synthetic caption for an unusually long title", 1280.0, 1.0, ViewScalePreference::Manual(1.0)),
+            (i18n::Lang::SimplifiedChinese, "用于回归测试的合成长标题游戏", 1360.0, 1.42, ViewScalePreference::Auto { restore: 1.0 }),
+            (i18n::Lang::English, "Synthetic caption for an unusually long title", 960.0, 1.5, ViewScalePreference::Manual(1.5)),
+        ] {
+            model.name = title.to_owned();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 72.0), pos2(width, 1008.0));
+            crate::builtin::with_language(lang, || {
+                let mut frame = |mode: u8, scroll: f32| {
+                    phase.store(mode, Ordering::Relaxed);
+                    let mut result = (0.0, None);
+                    let mut tabs = None;
+                    let mut body_clip = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(view);
+                        bp.focus.begin(ui, None, false);
+                        let (height, action, _, _) = draw_inner_observed(&mut bp, ui, DetailDrawInput {
+                            view, top: view.top() - scroll, scale, lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                            interface_high_contrast: Some(false), steam_launcher: true,
+                            standard_text_scale: true, steam_art: None, store_shots: Vec::new(),
+                            social: None, share: None, family: None, primary_scope: None,
+                            secondary_scope: None,
+                        }, &model, None, None, None, None, DetailNavView::default(), Some(preference));
+                        result = (height, action);
+                        tabs = ui.ctx().read_response(DetailTab::Activity.id()).map(|r| r.rect);
+                        body_clip = detail_reveal(ui.ctx(), &Page::Game(model.app_id), bp.page_focus_epoch)
+                            .map(|g| (g.body, g.pinned));
+                    });
+                    textures.finish(&mut out);
+                    assert!(result.1.is_none(), "art readback is not navigation");
+                    assert_eq!(bp.focus.current, Some(DetailTab::Activity.id()));
+                    let text = |label: &str| out.shapes.iter().find_map(|row| match &row.shape {
+                        Shape::Text(t) if t.galley.text() == label => Some((t.pos, row.clip_rect)),
+                        _ => None,
+                    });
+                    (result.0, tabs, body_clip, text(&article), text(title))
+                };
+                let top_pending = frame(2, 0.0);
+                let top_missing = frame(7, 0.0);
+                let top_ready = frame(8, 0.0);
+                assert!(top_pending.4.is_none() && top_ready.4.is_none(),
+                    "never render fallback title for pending or ready logo");
+                assert!(top_missing.4.is_some(), "known missing logo with live cover draws the title");
+                let top_row = top_pending.3.expect("actual Activity headline in the production paint");
+                let tab = top_pending.1.expect("Activity tab at top");
+                // Measure the real top frame. Probe just before the pin and
+                // with the headline reading point shortly below the pinned clip.
+                let near = (tab.top() - view.top() - 10.0).max(0.0);
+                let deep = (top_row.0.y - view.top() - tab.height() - 14.0).max(near);
+                for scroll in [0.0, near, deep] {
+                    let pending = frame(2, scroll);
+                    for after in [frame(7, scroll), frame(8, scroll)] {
+                        assert_eq!(pending.0, after.0, "natural page extent changed at scale {scale}");
+                        assert_eq!(pending.1, after.1, "tab geometry changed at scroll {scroll}");
+                        assert_eq!(pending.2, after.2, "body clip/ownership changed");
+                        assert_eq!(pending.3, after.3, "reading point changed without input");
+                        assert!(after.3.is_some(), "test cannot pass with a clipped-away headline");
+                    }
+                }
+                if top_pending.2.is_some() {
+                    assert!(frame(2, deep).2.is_some_and(|(_, pinned)| pinned),
+                        "the wide case must exercise genuinely pinned tabs");
+                }
+                // A fresh scroll distance still translates the same body row.
+                let y = frame(8, near).3.unwrap().0.y;
+                let moved = frame(7, near + 8.0).3.unwrap().0.y;
+                assert!((y - moved - 8.0).abs() < 0.5, "art transition must not consume user scroll");
+            });
         }
     }
 
