@@ -1306,7 +1306,7 @@ pub mod local {
         pub fn new_library(categories: BTreeSet<u32>, install: BTreeSet<FacetInstall>,
             languages: BTreeSet<String>) -> Result<Self, Error> {
             let rule = Self { version: 2, categories, install, compatibility:None,
-                languages: languages.into_iter().map(|s| s.trim().to_ascii_lowercase()).collect() };
+                languages: languages.into_iter().map(|s| i18n::library_language_key(&s).into_owned()).collect() };
             rule.validate()?;
             Ok(rule)
         }
@@ -1316,7 +1316,7 @@ pub mod local {
             languages:BTreeSet<String>,compatibility:FacetCompatibility)->Result<Self,Error> {
             if !compatibility.active() {return Self::new_library(categories,install,languages);}
             let rule=Self{version:3,categories,install,compatibility:Some(compatibility),
-                languages:languages.into_iter().map(|s|s.trim().to_ascii_lowercase()).collect()};
+                languages:languages.into_iter().map(|s|i18n::library_language_key(&s).into_owned()).collect()};
             rule.validate()?;
             Ok(rule)
         }
@@ -2157,6 +2157,81 @@ pub mod local {
             let mut bad=decoded.clone();
             bad.facet_rules.get_mut(&decoded.id(1)).unwrap().version=3;
             assert!(Shelf::decode(41,Ok(serde_json::to_vec(&bad).unwrap())).is_err());
+        }
+
+        #[test]
+        fn w53_library_facet_rules_use_live_language_identity() {
+            let categories = BTreeSet::from([2, 29]);
+            let install = BTreeSet::from([FacetInstall::Local]);
+            let compat = FacetCompatibility { controller_full: true, deck: FacetDeck::Verified,
+                steamos: FacetSteamOs::Compatible };
+            let steam = Member::Steam(7);
+            let shortcut = Member::Shortcut { owner: 41, app_id: 7,
+                source: ShortcutSource::UserImport, entity: "a".repeat(64) };
+            let facts = |language: &str| FacetFacts {
+                categories: vec![2, 29, 28], languages: vec![language.into()],
+                installed_local: Some(true), installed_remote: Some(false),
+                deck_compat: Some(3), steamos_compat: Some(2),
+            };
+            let aliases: [(&str, &str, &[&str], &str); 4] = [
+                (" KO ", "koreana", &["koreana", " korean ", "ko"], "japanese"),
+                ("Simplified Chinese", "schinese",
+                    &["schinese", "zh-cn", "Simplified Chinese", "sc_schinese"], "tchinese"),
+                ("Brazilian Portuguese", "brazilian", &["brazilian", "pt-br"], "portuguese"),
+                ("es-419", "latam", &["latam", "es-419"], "spanish"),
+            ];
+            for (input, canonical, aliases, other) in aliases {
+                let wanted = BTreeSet::from([input.to_owned()]);
+                let v2 = FacetRule::new_library(categories.clone(), install.clone(), wanted.clone()).unwrap();
+                let v3 = FacetRule::new_library_compat(categories.clone(), install.clone(), wanted, compat).unwrap();
+                for rule in [v2, v3] {
+                    assert_eq!(rule.languages, BTreeSet::from([canonical.to_owned()]));
+                    assert!(rule.project(41, std::iter::empty()).unwrap().is_empty());
+                    for alias in aliases {
+                        let current = facts(alias);
+                        assert_eq!(rule.project(41, [(&steam, &current), (&shortcut, &current)]).unwrap(),
+                            BTreeSet::from([steam.clone()]));
+                    }
+                    for mismatch in [facts(other), facts("  "), FacetFacts {
+                        languages: Vec::new(), ..facts(canonical)
+                    }, FacetFacts { categories: vec![29, 28], ..facts(canonical)
+                    }, FacetFacts { installed_local: Some(false), ..facts(canonical) }] {
+                        assert!(rule.project(41, [(&steam, &mismatch)]).unwrap().is_empty());
+                    }
+                    let unverified = FacetFacts { deck_compat: Some(2), ..facts(canonical) };
+                    assert_eq!(rule.project(41, [(&steam, &unverified)]).unwrap().is_empty(), rule.version == 3);
+                }
+            }
+
+            // Reopening an older rule must not require rewriting its saved key.
+            let v2 = FacetRule::new_library(categories.clone(), install.clone(),
+                BTreeSet::from(["schinese".to_owned()])).unwrap();
+            let v3 = FacetRule::new_library_compat(categories.clone(), install.clone(),
+                BTreeSet::from(["schinese".to_owned()]), compat).unwrap();
+            for rule in [v2, v3] {
+                let mut saved = serde_json::to_value(rule).unwrap();
+                saved["languages"] = serde_json::json!(["zh-cn"]);
+                let reopened: FacetRule = serde_json::from_value(saved).unwrap();
+                assert_eq!(reopened.languages, BTreeSet::from(["zh-cn".to_owned()]));
+                assert_eq!(reopened.project(41, [(&steam, &facts("Simplified Chinese"))]).unwrap(),
+                    BTreeSet::from([steam.clone()]));
+            }
+
+            let v1 = FacetRule::new(categories.clone(), install.clone(),
+                BTreeSet::from(["schinese".to_owned()])).unwrap();
+            assert_eq!(v1.project(41, [(&steam, &facts("SCHINESE"))]).unwrap(),
+                BTreeSet::from([steam.clone()]));
+            for alias in ["zh-cn", " SCHINESE "] {
+                assert!(v1.project(41, [(&steam, &facts(alias))]).unwrap().is_empty());
+            }
+            for invalid in ["Unlisted Dialect".to_owned(), "  ".to_owned(), "a".repeat(65)] {
+                let invalid = BTreeSet::from([invalid]);
+                assert!(FacetRule::new_library(categories.clone(), install.clone(), invalid.clone()).is_err());
+                assert!(FacetRule::new_library_compat(categories.clone(), install.clone(), invalid, compat).is_err());
+            }
+            let multiple = BTreeSet::from(["ko".to_owned(), "zh-cn".to_owned()]);
+            assert!(FacetRule::new_library(categories.clone(), install.clone(), multiple.clone()).is_err());
+            assert!(FacetRule::new_library_compat(categories, install, multiple, compat).is_err());
         }
 
         #[test]
