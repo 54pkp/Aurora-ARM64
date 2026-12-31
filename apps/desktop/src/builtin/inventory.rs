@@ -1702,52 +1702,32 @@ mod inventory_write_tests {
                     let mut state = client::State::default();
                     state.steam_id = 91;
                     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 500.0));
-                    // The pinned baseline predates M28LM. Keep a real CPU texture
-                    // sink across frames; migrate this fixture to FrameTextures
-                    // once that shared test helper is available on the base.
-                    let mut textures = std::collections::HashMap::<egui::TextureId, egui::epaint::ColorImage>::new();
+                    // One renderer-side cache for this context across all pages.
+                    let mut textures = crate::test_textures::FrameTextures::default();
                     let mut frame = |state: &client::State, registry: &mut extensions::Registry,
                                      wanted: u64, selected: Option<u64>| {
                         let mut out = gui.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                             let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
                             assert!(registry.show_page("inventory", ui, env));
                         });
-                        let mut delta = std::mem::take(&mut out.textures_delta);
-                        for (id, changes) in delta.set.drain() {
-                            for change in changes {
-                                let egui::epaint::ImageData::Color(image) = change.image;
-                                if let Some([x, y]) = change.pos {
-                                    let atlas = textures.get_mut(&id).expect("partial upload requires a texture");
-                                    let [w, h] = image.size;
-                                    assert!(x + w <= atlas.size[0] && y + h <= atlas.size[1]);
-                                    for row in 0..h {
-                                        let start = (y + row) * atlas.size[0] + x;
-                                        atlas.pixels[start..start + w].copy_from_slice(&image.pixels[row*w..(row + 1)*w]);
-                                    }
-                                } else {
-                                    textures.insert(id, (*image).clone());
+                        let texts = textures.with_frame(&mut out, |frame, output| {
+                            let mut texts = Vec::new();
+                            let mut pending: Vec<_> = output.shapes.iter().map(|s| &s.shape).collect();
+                            while let Some(shape) = pending.pop() {
+                                match shape {
+                                    egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                                    egui::Shape::Vec(shapes) => pending.extend(shapes),
+                                    _ => {}
                                 }
                             }
-                        }
-
-                        let mut texts = Vec::new();
-                        let mut pending: Vec<_> = out.shapes.iter().map(|s| &s.shape).collect();
-                        while let Some(shape) = pending.pop() {
-                            match shape {
-                                egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
-                                egui::Shape::Vec(shapes) => pending.extend(shapes),
-                                _ => {}
-                            }
-                        }
-                        let meshes = gui.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-                        let painted_atlas = meshes.iter().any(|m| matches!(&m.primitive, egui::epaint::Primitive::Mesh(mesh)
-                            if !mesh.indices.is_empty() && mesh.texture_id == egui::TextureId::Managed(0)
-                                && textures.get(&mesh.texture_id).is_some_and(|image| image.pixels.iter().any(|p| p.a() != 0))));
-                        for id in delta.free.drain() {
-                            textures.remove(&id);
-                        }
-                        assert_eq!(out.pixels_per_point, zoom);
-                        assert!(painted_atlas);
+                            let meshes = gui.tessellate(output.shapes.clone(), output.pixels_per_point);
+                            let painted_atlas = meshes.iter().any(|m| matches!(&m.primitive, egui::epaint::Primitive::Mesh(mesh)
+                                if !mesh.indices.is_empty() && mesh.texture_id == egui::TextureId::Managed(0)
+                                    && frame.image(mesh.texture_id).is_some_and(|image| image.pixels.iter().any(|p| p.a() != 0))));
+                            assert_eq!(output.pixels_per_point, zoom);
+                            assert!(painted_atlas);
+                            texts
+                        });
                         let env = extensions::Env { state, local: &local, theme: &theme, zoom, client: &client, actions: &mut Vec::new() };
                         assert_eq!(registry.with_ext::<Inventory, _>("inventory", env, |page, _|
                             (page.want_asset, page.selected)), Some((Some(wanted), selected)));
