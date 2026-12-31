@@ -4103,6 +4103,12 @@ pub(super) fn resolve_osk_theme_dropdown(
     Ok(())
 }
 
+/// Use the actual reserved Settings chrome, before the layout computes any
+/// card rect or interaction target. Clipping only paint would leave old hits.
+pub(super) fn settings_picker_body(screen: Rect, view: Rect) -> Rect {
+    screen.intersect(view)
+}
+
 pub(in crate::bigpicture) fn draw_settings_dropdown(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, screen: Rect, input: &SettingsDropdownFrame,
     draw_cancel_footer: impl FnOnce(&mut BigPicture),
@@ -4134,12 +4140,7 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
             .is_some_and(|(origin, _)| gap4_menu(origin.section, origin.row).is_some()) {
             gap7_view_unit(bp, ui.ctx(), f.view, f.s)
         } else { None };
-        let sheet_screen = if bp.settings.listed_dropdown.opened.as_ref()
-            .is_some_and(|(origin, _)| option_sheet::applies(origin.section, origin.row)) {
-            // f.view is the live body between the actual reserved top and
-            // bottom chrome, not guessed pixel bands or an old row rect.
-            screen.intersect(f.view)
-        } else { screen };
+        let sheet_screen = settings_picker_body(screen, f.view);
         bp.remember_reader_language_opening(ui.ctx(), f.app);
         if let Some((section, row, pick)) = bp.settings.listed_dropdown.draw(ui, sheet_screen, f.s, input, reference) {
             restore_listed_choice(bp, section, row);
@@ -4151,7 +4152,7 @@ pub(in crate::bigpicture) fn draw_settings_dropdown(
     }
     let writable = !f.app.demo && !f.app.exiting;
     let result = draw_settings_dropdown_host(
-        bp, ui, screen, f.s, input, draw_cancel_footer,
+        bp, ui, settings_picker_body(screen, f.view), f.s, input, draw_cancel_footer,
         |prefs| persist_osk_prefs_or_toast(prefs, |a| f.actions.push(a)),
         |before, next| {
             if !writable { return Err(std::io::ErrorKind::PermissionDenied.into()); }
@@ -5795,6 +5796,104 @@ fn w52_night_time_faces_fit_scaled_clock_values_without_joining_the_two_carets()
     }
 }
 
+#[test]
+fn w53_settings_non_option_sheet_and_keyboard_picker_clear_top_and_bottom_chrome() {
+    use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+    let base_ink = Color32::from_rgb(35, 38, 46);
+    for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(language, || {
+            for size in [vec2(1353.5,761.5), vec2(640.,360.)] {
+                for pct in [100,150] {
+                    let screen = Rect::from_min_size(pos2(0.,0.), size);
+                    let body = Rect::from_min_max(pos2(0.,40.), pos2(size.x,size.y-42.));
+                    for (section, key, title, n, measured) in [
+                        (SYSTEM, "gen-lang", t!("Language"), client::game_language::PLATFORM.len(), true),
+                        (DISPLAY, "disp-resolution", t!("Resolution"), 15, true),
+                        (DISPLAY, "disp-night-from", t!("From"), 24, false),
+                    ] {
+                        let ctx = egui::Context::default();
+                        ctx.options_mut(|o| o.max_passes=1.try_into().unwrap());
+                        ui::install_fonts(&ctx);
+                        publish_native_text_scale(&ctx,pct);
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let row = Id::unique(("bp-set-row",section,key));
+                        assert!(!option_sheet::applies(section,row));
+                        let mut bp = BigPicture::default();
+                        bp.open_settings_at(section,0.);
+                        let mut tick = 0u32;
+                        let mut sheet_key = Id::NULL;
+                        let mut owner_ui = Id::NULL;
+                        // The actual picker engine receives the same body as the Frame-bearing host.
+                        for frame in 0..5 {
+                            tick+=1;
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                focused:true, screen_rect:Some(screen), time:Some(f64::from(tick)*0.25),
+                                ..Default::default()
+                            }, |ui| {
+                                owner_ui = ui.id();
+                                let step = if key=="gen-lang" {
+                                    let Row::Choice {step,..}=super::account::system_language_row_for(language,Some("latam"))
+                                        else {panic!("real System language row")};
+                                    step
+                                } else { keyed_menu_step((0..n).map(|i| {
+                                    if key=="disp-night-from" {
+                                        (format!("night-window:7:1:1:1349:405:{i}"),super::display::night_hour_label(i as u8,0))
+                                    } else if key=="disp-resolution" {
+                                        (i.to_string(),format!("{}x{}",640+i*80,360+i*45))
+                                    } else {
+                                        (i.to_string(),format!("{} {i}",t!("Language")))
+                                    }
+                                }),Some(0),|_,_,_,_| panic!("only navigation, no setting write")) };
+                                let origin = ListedChoiceOrigin { section, row, title:title.into(),
+                                    value:step.menu.as_ref().unwrap().entries[step.menu.as_ref().unwrap().selected.unwrap_or(0)].1.clone(),
+                                    options:step.menu.clone().unwrap() };
+                                bp.settings.listed_dropdown.route_row(&ctx,origin,step,frame==0);
+                                let opened=bp.settings.listed_dropdown.opened.as_ref().unwrap().1;
+                                sheet_key=row.with(("listed-options",section,opened));
+                                let result=bp.settings.listed_dropdown.draw(ui,
+                                    settings_picker_body(screen,body),1.,&SettingsDropdownFrame::default(),
+                                    (measured && pct==100).then_some(1.));
+                                assert!(result.is_none());
+                            });
+                            textures.finish(&mut out);
+                            if frame==4 {
+                                let card=out.shapes.iter().filter_map(|clipped| {
+                                    let egui::Shape::Rect(r)=&clipped.shape else {return None;};
+                                    (r.fill==base_ink).then_some(r.rect)
+                                }).max_by(|a,b| (a.width()*a.height()).total_cmp(&(b.width()*b.height()))).expect("actual painted picker card");
+                                assert!(body.contains_rect(card), "{key} card {card:?} / body {body:?}");
+                                let instance=owner_ui.with(("sp-dropdown-owned",sheet_key)).with(0u64);
+                                let mut count=0;
+                                for index in 0..=n {
+                                    let id=if measured {sheet_key.with(index as usize)}
+                                        else {instance.with(("option",index as usize))};
+                                    if let Some(response)=ctx.read_response(id) {
+                                        let hot=response.interact_rect;
+                                        if hot.is_positive() {
+                                            count+=1;
+                                            assert!(body.contains_rect(hot), "{key} option {index}: {hot:?}");
+                                        }
+                                    }
+                                }
+                                assert!(count>0, "must see real option targets for {key}");
+                                for clipped in &out.shapes {
+                                    if let egui::Shape::Text(text)=&clipped.shape {
+                                        let ink=Rect::from_min_size(text.pos,text.galley.size()).intersect(clipped.clip_rect);
+                                        if ink.is_positive() {assert!(body.contains_rect(ink), "{key} painted text {ink:?}");}
+                                    }
+                                }
+                            }
+                        }
+                        assert!(consume_listed_back(&mut bp));
+                        assert!(!bp.settings.listed_dropdown.is_open());
+                        assert_eq!(bp.focus.current,Some(row));
+                        assert_eq!(bp.settings.last_focus,Some(row));
+                    }
+                }
+            }
+        });
+    }
+}
 #[test]
 fn night_picker_navigates_hour_then_minute_at_wide_and_large_text_sizes() {
     let source = Id::unique(("bp-set-row",DISPLAY,"disp-night-from"));
