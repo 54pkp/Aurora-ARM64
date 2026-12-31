@@ -2011,21 +2011,45 @@ mod tests {
             assert!(page.show_list_empty(false, false));
             assert_eq!(page.internet.len(), 2);
 
-            for tab in [ServerTab::Favorites, ServerTab::History] {
+            let mut last_request = refreshed;
+            for (tab, port) in [(ServerTab::Favorites, 27016), (ServerTab::History, 27018)] {
                 page.set_tab(tab);
                 page.internet_coverage = Some(MasterFilter { vac_secure: true, ..Default::default() });
                 page.search = "fixture".into();
                 assert!(!page.internet_needs_refresh());
-                let mut cached_rows = page.filter_rows(vec![inside.clone()], true);
+                assert_eq!(page.request_seq, last_request, "switching tabs never starts discovery");
+                assert!(page.no_password);
+                // Distinct saved row identities, even though these examples share an IP address.
+                let saved = SavedServer { addr: format!("192.0.2.11:{port}"), name: inside.name.clone(), app_id: inside.app_id, ..Default::default() };
+                assert!(page.filter_rows(vec![page.merge_saved(&saved)], true).is_empty(),
+                    "a cached row cannot certify No Password without matching info");
+                let info = a2s::ServerInfo {
+                    name: saved.name.clone(),
+                    map: inside.map.clone(),
+                    players: inside.players as u8,
+                    max_players: 32,
+                    vac: inside.secure,
+                    ..Default::default()
+                };
+                let reply = BrowserServerPart::Info(Ok(info));
+                let saved_request = page.probe_saved_row(&page.merge_saved(&saved)).expect("new synthetic saved-row request");
+                page.apply_browser_part(last_request, &saved.addr, &reply);
+                page.apply_browser_part(saved_request, "192.0.2.12:27015", &reply);
+                assert!(page.filter_rows(vec![page.merge_saved(&saved)], true).is_empty(),
+                    "a retired request or different endpoint cannot validate the row");
+                page.apply_browser_part(saved_request, &saved.addr, &reply);
+                let mut cached_rows = page.filter_rows(vec![page.merge_saved(&saved)], true);
+                assert_eq!(cached_rows.len(), 1, "current saved-row readback verifies No Password");
                 let row_key = cached_rows[0].0.clone();
                 page.reconcile_rows(&cached_rows);
                 let id = page.row_visits[&row_key];
                 page.selected = Some((row_key.clone(), id));
                 page.search = "match".into();
-                cached_rows = page.filter_rows(vec![inside.clone()], true);
+                cached_rows = page.filter_rows(vec![page.merge_saved(&saved)], true);
                 assert!(page.reconcile_rows(&cached_rows).is_empty());
                 assert_eq!(page.selected, Some((row_key, id)));
-                assert_eq!(page.request_seq, refreshed);
+                assert_eq!(page.request_seq, saved_request, "changing saved-row search never starts discovery");
+                last_request = saved_request;
             }
         }
     }
