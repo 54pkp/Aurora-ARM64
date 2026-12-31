@@ -3931,6 +3931,7 @@ struct PropertiesDropdownSession {
     resolution_more: bool,
     // Visual-only exact parent catalogue witness; never a save permission.
     resolution_parent: Option<Id>,
+    resolution_backdrop: Option<Id>,
     resolution_return_pending: bool,
     language_review: Option<game_language::PreferenceReview>,
 }
@@ -3944,6 +3945,7 @@ struct PropertiesDropdownInput {
     // A compatibility repaint can retain presentation through a held
     // contact, never an activation edge or a stale logical option.
     retained_compat_row: Option<usize>,
+    watch_resolution_edges: bool,
     compat_wait_enter_up: bool,
     // Keep the exact More opener through any held contact and distinguish its
     // first retained paint from the later independent activation edge.
@@ -3959,7 +3961,7 @@ impl PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key: None, back: None,
                 steam_input_review: None, steam_input_pending: None, steam_input_devices: None, auto_update_expected: None, update_policy_review: None, resolution_more: false,
-                resolution_parent: None, resolution_return_pending: false,
+                resolution_parent: None, resolution_backdrop: None, resolution_return_pending: false,
                 language_review: None,
             })
     }
@@ -4392,7 +4394,7 @@ fn show_properties_adaptive_picker_impl(
 ) -> SpDropdownOutcome {
     let frame = ui.ctx().cumulative_frame_nr();
     let (down, pressed, released) = properties_dropdown_pointer(ui);
-    let (touch, enter_active) = if compat.is_some()
+    let (touch, enter_active) = if compat.is_some() || input.watch_resolution_edges
         || input.resolution_return_focus.is_some() || input.compat_wait_enter_up {
         ui.input(|i| (
             i.any_touches() || i.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })),
@@ -7301,7 +7303,7 @@ fn display_apply_notice(ctx: &egui::Context, scope: Id, value: &DisplayPreferenc
 }
 
 enum DisplayPreferenceEdit<'a> {
-    Resolution(&'a str),
+    Resolution(&'a str, PropertyOutputView, Option<Id>),
     Internal(bool),
 }
 
@@ -7312,20 +7314,26 @@ fn commit_display_preference(
     displayed: &client::runtime_config::AppRuntimeConfig,
     edit: DisplayPreferenceEdit<'_>,
     preference_scope: Id,
-) {
+) -> bool {
     use super::super::settings::property_input::{PropertyCommit, commit_property_value};
     let rendered = display_preference_value(displayed);
     let mut wanted = rendered.clone();
     match &edit {
-        DisplayPreferenceEdit::Resolution(mode) => wanted.0 = (*mode != "Default").then(|| (*mode).to_owned()),
+        DisplayPreferenceEdit::Resolution(mode, ..) => wanted.0 = (*mode != "Default").then(|| (*mode).to_owned()),
         DisplayPreferenceEdit::Internal(value) => wanted.1 = *value,
     }
     let current = display_preference_value(&client::runtime_config::get(id));
+    // Recheck after the potentially slow configuration read, immediately before CAS.
+    if let DisplayPreferenceEdit::Resolution(_, output, visit) = &edit
+        && !output.permits(property_output_view(ui.ctx(), f, *visit, false)) {
+        ui.ctx().request_repaint();
+        return false;
+    }
     let result = commit_property_value(&rendered, Some(current), wanted, |wanted| {
         // Both setters return the committed snapshot after the existing atomic
         // store or private QA transport succeeds. Do not publish a draft here.
         let receipt = match &edit {
-            DisplayPreferenceEdit::Resolution(_) => client::runtime_config::set_resolution_override(id, wanted.0.clone()),
+            DisplayPreferenceEdit::Resolution(..) => client::runtime_config::set_resolution_override(id, wanted.0.clone()),
             DisplayPreferenceEdit::Internal(_) => client::runtime_config::set_apply_resolution_to_internal(id, wanted.1),
         }?;
         Ok::<_, std::io::Error>((display_preference_value(&receipt) == *wanted)
@@ -7361,6 +7369,7 @@ fn commit_display_preference(
             t!("Could not confirm the display preference.").to_owned())),
     }
     ui.ctx().request_repaint();
+    true
 }
 
 
@@ -7484,22 +7493,32 @@ fn w23_resolution_current_scope_pending_applied_rejected_and_preferences() {
     assert_eq!(property_resolution_scope(7, 8, 42, Some(42), 0), None);
 }
 
+#[cfg(test)]
 fn property_resolution_readout(mode: &str, physical_mode: Option<(u32, u32)>) -> String {
+    property_resolution_readout_for(mode, physical_mode, i18n::language())
+}
+
+fn property_resolution_readout_for(mode: &str, physical_mode: Option<(u32, u32)>, language: i18n::Lang) -> String {
     match (mode, physical_mode) {
         ("Default", Some((width, height))) if width > 0 && height > 0 => {
-            t!("Use global display setting ({width}×{height})", width = width, height = height)
+            t!("Use global display setting ({width}×{height})", @lang language, width = width, height = height)
         }
-        _ => resolution_label(mode).to_owned(),
+        _ => resolution_label_for(mode, language).to_owned(),
     }
 }
 
 fn property_resolution_caption(mode: &str, inherited: Option<(u32,u32)>, physical: Option<(u32,u32)>) -> String {
+    property_resolution_caption_for(mode, inherited, physical, i18n::language())
+}
+
+fn property_resolution_caption_for(mode: &str, inherited: Option<(u32,u32)>, physical: Option<(u32,u32)>,
+    language: i18n::Lang) -> String {
     if mode == "Native" && let Some((w,h)) = physical.filter(|&(w,h)| w>0 && h>0) {
-        return format!("{} ({w}×{h})", resolution_label(mode));
+        return format!("{} ({w}×{h})", resolution_label_for(mode, language));
     }
     // An explicit global game cap takes precedence over the output mode.
     // Default with no cap may describe the verified output, never a buffer.
-    property_resolution_readout(mode, inherited.or(physical))
+    property_resolution_readout_for(mode, inherited.or(physical), language)
 }
 
 #[test]
@@ -7513,47 +7532,275 @@ fn w50_property_resolution_caption_matches_actual_inherited_cap_and_native_outpu
     assert_eq!(property_resolution_caption("800x450",Some((1280,720)),Some((1920,1080))),"800x450");
 }
 
-/// Probe only the verified live native output's post-transform physical axes.
-/// A per-visit cache cannot claim this is a title render-buffer size, a saved
-/// cap, or a prior visit's mode.
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-fn property_current_output_mode(
-    ctx: &egui::Context,
-    f: &Frame<'_>,
-    visit: Id,
-) -> Option<(u32, u32)> {
-    use std::time::{Duration, Instant};
-    type Measured = (Instant, (u32, u32));
-    type Sample = (Instant, Option<Measured>);
-    const REFRESH: Duration = Duration::from_secs(3);
-    const EXPIRES: Duration = Duration::from_secs(4);
-    let request = crate::odin_sway::feedback::Request::detect(f.app.demo)?;
-    let key = visit.with("current-output-mode");
-    let now = Instant::now();
-    let (start, value) = ctx.data_mut(|data| {
-        let previous = data.get_temp::<Sample>(key);
-        let visible = previous.and_then(|(_, sample)| sample)
-            .filter(|(measured, _)| now.saturating_duration_since(*measured) < EXPIRES);
-        if previous.is_some_and(|(requested, _)| now.saturating_duration_since(requested) < REFRESH) {
-            return (false, visible.map(|(_, mode)| mode));
-        }
-        data.insert_temp::<Sample>(key, (now, visible));
-        (true, visible.map(|(_, mode)| mode))
-    });
-    if start {
-        let ctx = ctx.clone();
-        let _ = f.app._rt.spawn(async move {
-            let mode = request.read_property_display_size().await;
-            ctx.data_mut(|data| {
-                if data.get_temp::<Sample>(key).is_some_and(|(at, _)| at == now) {
-                    data.insert_temp::<Sample>(key, (now, mode.map(|mode| (Instant::now(), mode))));
-                }
-            });
-            ctx.request_repaint();
-        });
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum PropertyOutputView {
+    // Other platforms keep their existing explicit game cap picker, not a fake display.
+    #[default]
+    Unmanaged,
+    Checking,
+    Unavailable,
+    Current { display: Id, sample: Id, size: (u32, u32) },
+}
+
+impl PropertyOutputView {
+    fn size(self) -> Option<(u32, u32)> {
+        if let Self::Current { size, .. } = self { Some(size) } else { None }
     }
-    ctx.request_repaint_after(REFRESH);
-    value
+
+    fn note(self, language: i18n::Lang) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some(t!("Checking…", @lang language)),
+            Self::Unavailable => Some(t!("Unavailable", @lang language)),
+            _ => None,
+        }
+    }
+
+    fn permits(self, live: Self) -> bool {
+        matches!(self, Self::Current { .. } | Self::Unmanaged) && self == live
+    }
+
+    // The passive parent may retain stable geometry; the input signature may
+    // not: a different readback (including an ABA at the same size) needs paint.
+    fn backdrop(self, inherited: Option<(u32, u32)>) -> Id {
+        let projection = match self {
+            Self::Current { display, size, .. } => Id::new((display, size)),
+            other => Id::new(other),
+        };
+        projection.with(inherited)
+    }
+
+    fn catalogue(self, current: Option<&str>, inherited: Option<(u32,u32)>, grouped: bool)
+        -> (Vec<&str>, Vec<&str>) {
+        if !self.permits(self) { return (Vec::new(), Vec::new()); }
+        if grouped { resolution_picker_groups(current, self.size(), inherited) }
+        else { (resolution_choices(current), Vec::new()) }
+    }
+
+    fn labels(self, modes: &[&str], inherited: Option<(u32, u32)>, more: Option<bool>, language: i18n::Lang)
+        -> Vec<String> {
+        // This status has no mode index. Cancel/physical Back remain available.
+        if let Some(note) = self.note(language) { return vec![note.to_owned()]; }
+        let mut labels = modes.iter().map(|mode|
+            property_resolution_caption_for(mode, inherited, self.size(), language)).collect::<Vec<_>>();
+        if let Some(enter) = more {
+            labels.push(if enter { t!("More options", @lang language) } else { t!("Back", @lang language) }.to_owned());
+        }
+        labels
+    }
+
+    fn caption(self, mode: &str, inherited: Option<(u32, u32)>) -> String {
+        let caption = property_resolution_caption(mode, inherited, self.size());
+        if (mode == "Native" || mode == "Default" && inherited.is_none())
+            && let Some(note) = self.note(i18n::language()) {
+            return format!("{caption} · {note}");
+        }
+        caption
+    }
+}
+
+// The nominal sample alone is in native KMS order (not the transformed axes).
+// Join the already-authorized transformed read to ONE exact accepted watch
+// receipt. A new broker reply must never inherit the old query's dimensions.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PropertyAxesProbe { sample: Id, token: Id, answer: Option<Option<(u32, u32)>> }
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl PropertyAxesProbe {
+    fn finish(&mut self, token: Id, native: (u32, u32), size: Option<(u32, u32)>) {
+        if self.token == token && self.answer.is_none() {
+            // The two authorized reads must describe the same physical axes;
+            // a different connector mode during the join is not a witness.
+            self.answer = Some(size.filter(|&(w,h)| w != 0 && h != 0 && ((w,h) == native || (h,w) == native)));
+        }
+    }
+
+    fn view(self, display: Id, sample: Id) -> PropertyOutputView {
+        if self.sample != sample { return PropertyOutputView::Checking; }
+        match self.answer {
+            Some(Some(size)) => PropertyOutputView::Current { display, sample: self.token, size },
+            Some(None) => PropertyOutputView::Unavailable,
+            None => PropertyOutputView::Checking,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn property_output_view(ctx: &egui::Context, f: &Frame<'_>, visit: Option<Id>, schedule: bool) -> PropertyOutputView {
+    use crate::odin_sway::feedback::{self, NominalOutputReadback};
+    use std::time::Instant;
+    use PropertyOutputView::*;
+    if !client::odin_sway_direct_resolution() { return Unmanaged; }
+    let Some(visit) = visit else { return Unavailable; };
+    let wake = crate::odin_resume::recovery::global_wake_epoch();
+    let key = visit.with(("current-output-witness", wake));
+    let floor_key = key.with("query-floor");
+    // Entering this visit cannot authorize a sample started in another one.
+    let after = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(floor_key, Instant::now));
+    if schedule { feedback::schedule_nominal_output_feedback(ctx, wake, after); }
+    let current = match feedback::live_current_output_mode(wake, after) {
+        NominalOutputReadback::Current(sample) => sample,
+        other => {
+            ctx.data_mut(|d| d.remove::<PropertyAxesProbe>(key));
+            return if matches!(other, NominalOutputReadback::Waiting) { Checking } else { Unavailable };
+        }
+    };
+    let display = key.with((current.observed_generation, current.mode.connector.as_str(),
+        current.mode.width_px, current.mode.height_px, current.mode.refresh_mhz));
+    let native = (current.mode.width_px, current.mode.height_px);
+    let sample = display.with((current.began, current.observed_at));
+    if let Some(probe) = ctx.data(|d| d.get_temp::<PropertyAxesProbe>(key))
+        && probe.sample == sample { return probe.view(display, sample); }
+    if !schedule { return Checking; }
+    let Some(request) = feedback::Request::detect(f.app.demo) else { return Unavailable; };
+    // A transient unavailability may retire and then reissue reads against
+    // the same nominal receipt. An earlier asynchronous completion cannot win.
+    let serial_key = key.with("attempt");
+    let Some(token) = ctx.data_mut(|d| {
+        let serial = d.get_temp_mut_or_default::<u64>(serial_key);
+        *serial = serial.checked_add(1)?;
+        let token = sample.with(*serial);
+        d.insert_temp(key, PropertyAxesProbe { sample, token, answer: None });
+        Some(token)
+    }) else { return Unavailable; };
+    let ctx = ctx.clone();
+    let _ = f.app._rt.spawn(async move {
+        let size = request.read_property_display_size().await;
+        ctx.data_mut(|d| {
+            if let Some(mut probe) = d.get_temp::<PropertyAxesProbe>(key) {
+                probe.finish(token, native, size);
+                d.insert_temp(key, probe);
+            }
+        });
+        ctx.request_repaint();
+    });
+    Checking
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn property_output_view(_: &egui::Context, _: &Frame<'_>, _: Option<Id>, _: bool) -> PropertyOutputView {
+    PropertyOutputView::Unmanaged
+}
+
+#[test]
+fn w53_m35s_resolution_witness_rejects_late_reads_retries_and_old_caps_as_timings() {
+    use PropertyOutputView::*;
+    let display = Id::new("display");
+    let epoch = Id::new("verified nominal read");
+    let mut probe = PropertyAxesProbe { sample: epoch, token: epoch.with(2), answer: None };
+    probe.finish(epoch.with(1), (1920,1080), Some((1920,1080)));
+    assert_eq!(probe.view(display, epoch), Checking, "late reply from the previous attempt");
+    probe.finish(epoch.with(2), (1280,800), Some((800,1280)));
+    let rotated = probe.view(display, epoch);
+    assert_eq!(rotated.size(), Some((800,1280)));
+    assert!(rotated.permits(rotated));
+    assert_eq!(probe.view(display, epoch.with("revalidation")), Checking);
+    let repeated = Current { display, sample: epoch.with(3), size: (800,1280) };
+    assert_eq!(rotated.backdrop(None), repeated.backdrop(None), "unchanged caption and catalogue");
+    assert!(!rotated.permits(repeated), "same dimensions are not the same activation receipt");
+    for missing in [None, Some((0,800)), Some((1920,1080))] {
+        let mut failed = PropertyAxesProbe { sample: epoch, token: epoch.with(4), answer: None };
+        failed.finish(epoch.with(4), (1280,800), missing);
+        assert_eq!(failed.view(display, epoch), Unavailable);
+        failed.finish(epoch.with(4), (1280,800), Some((1280,800)));
+        assert_eq!(failed.view(display, epoch), Unavailable, "failure is terminal for this attempt");
+    }
+    for locale in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        for unavailable in [Checking, Unavailable] {
+            assert!(!unavailable.permits(unavailable) && !rotated.permits(unavailable));
+            let (modes, more) = unavailable.catalogue(Some("1680x1050"), Some((1024,576)), true);
+            assert!(modes.is_empty() && more.is_empty() && resolution_picker_choice(&modes,0,None).is_none());
+            assert_eq!(unavailable.labels(&modes,None,None,locale), vec![unavailable.note(locale).unwrap().to_owned()]);
+        }
+        let (main, more) = rotated.catalogue(Some("1680x1050"), Some((1024,576)), true);
+        assert!(main.contains(&"1024x576") && more.contains(&"1280x800") && more.contains(&"1680x1050"));
+        let labels = rotated.labels(&main,Some((1024,576)),Some(true),locale);
+        assert!(labels[0].contains("800×1280") && !labels[0].contains("1024×576"));
+        assert!(labels[1].contains("1024×576") && !labels[1].contains("800×1280"));
+        assert_eq!(labels.last().unwrap(), t!("More options", @lang locale));
+        assert!(rotated.labels(&main,None,None,locale)[1].contains("800×1280"));
+    }
+}
+
+#[test]
+fn w53_m35s_resolution_reflow_requires_fresh_pad_enter_or_touch_after_paint() {
+    use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use super::gap5_geometry::Menu;
+    let display = Id::new("synthetic-output");
+    let old = PropertyOutputView::Current { display, sample: display.with(1), size: (1920,1080) };
+    let new = PropertyOutputView::Current { display, sample: display.with(2), size: (1280,800) };
+    let key_event = |pressed, repeat| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter),
+        pressed, repeat, modifiers: Modifiers::NONE };
+    let contact = |pos, down| vec![Event::PointerMoved(pos),
+        Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+            phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
+        Event::PointerButton { pos, button: PointerButton::Primary, pressed: down, modifiers: Modifiers::NONE }];
+    for locale in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        for (layout, text_pct) in [(ViewScalePreference::Auto { restore: 1.0 }, 100),
+            (ViewScalePreference::Manual(1.5), 150)] {
+            for route in 0..3 {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let mut input = PropertiesDropdownInput { watch_resolution_edges: true, ..Default::default() };
+                super::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                let title = format!("{} · {}", t!("Maximum game resolution", @lang locale),
+                    t!("Native display resolution", @lang locale));
+                let mut draw = |evidence: PropertyOutputView, width: f32, confirm: bool, events: Vec<Event>| {
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 420.));
+                    let body = Rect::from_min_max(pos2(4.,36.),pos2(width-4.,408.));
+                    let (modes,more) = evidence.catalogue(Some("Native"),None,true);
+                    let captions = evidence.labels(&modes,None,(!more.is_empty()).then_some(true),locale);
+                    let options = captions.iter().map(String::as_str).collect::<Vec<_>>();
+                    let selected = modes.iter().position(|&mode| mode == "Native");
+                    let id = Id::new(("live-resolution-sheet", evidence, &options, selected));
+                    let mut outcome = SpDropdownOutcome::Open;
+                    let mut row = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        events, ..Default::default() }, |ui| {
+                        let (scale,_) = properties_frame_scale(ui,body,match layout {
+                            ViewScalePreference::Manual(value) => value, _ => 1.0,
+                        },true,true,Some(layout));
+                        focus.begin(ui,None,confirm);
+                        outcome = show_properties_adaptive_picker(ui,&mut focus,body,id,Menu::Resolution,
+                            &options,selected,scale,&title,&mut input);
+                        row = painted_picker_return_row(ui.ctx(), &focus, id.with(0usize));
+                    });
+                    textures.finish(&mut out);
+                    let painted = out.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.job.text.as_str()), _ => None,
+                    }).collect::<Vec<_>>().join(" ");
+                    (outcome,row,painted)
+                };
+                draw(old,640.,false,vec![]);
+                let (_, row, old_ink) = draw(old,640.,false,vec![]);
+                assert!(old_ink.contains("1920×1080"));
+                let old_point = row.expect("real old first row").center();
+                assert_eq!(draw(old,640.,false,contact(old_point,true)).0, SpDropdownOutcome::Open);
+                let (rejected, _, pending_ink) = draw(PropertyOutputView::Checking,530.,false,contact(old_point,false));
+                assert_eq!(rejected, SpDropdownOutcome::Open);
+                assert!(!pending_ink.contains("1920×1080") && pending_ink.contains(t!("Checking…", @lang locale)));
+                // The old Enter/held-repeat cannot cross either the pending or the new paint.
+                assert_eq!(draw(new,530.,true,vec![key_event(true,false)]).0, SpDropdownOutcome::Open);
+                assert_eq!(draw(new,530.,true,vec![key_event(true,true)]).0, SpDropdownOutcome::Open);
+                assert_eq!(draw(new,530.,false,vec![key_event(false,false)]).0, SpDropdownOutcome::Open);
+                let (_, row, ink) = draw(new,530.,false,vec![]);
+                assert!(ink.contains("1280×800") && !ink.contains("1920×1080"));
+                let rect = row.expect("real fresh first row");
+                assert!(rect.is_positive() && rect.left() >= 0. && rect.right() <= 530.);
+                let selected = match route {
+                    0 => draw(new,530.,true,vec![]).0,
+                    1 => draw(new,530.,true,vec![key_event(true,false)]).0,
+                    _ => {
+                        assert_eq!(draw(new,530.,false,contact(rect.center(),true)).0,SpDropdownOutcome::Open);
+                        draw(new,530.,false,contact(rect.center(),false)).0
+                    }
+                };
+                assert_eq!(selected,SpDropdownOutcome::Selected(0),"only an independent input may select");
+            }
+        }
+    }
 }
 
 #[test]
@@ -7566,8 +7813,15 @@ fn w13_properties_global_resolution_never_guesses_a_title_buffer_or_missing_outp
     assert_eq!(property_resolution_readout("640x360", Some((1280, 800))), "640x360");
 }
 
-fn resolution_label(mode: &str) -> &str {
-    match mode { "Default" => t!("Use global display setting"), "Native" => t!("Native display resolution"), other => other }
+#[cfg(test)]
+fn resolution_label(mode: &str) -> &str { resolution_label_for(mode, i18n::language()) }
+
+fn resolution_label_for(mode: &str, language: i18n::Lang) -> &str {
+    match mode {
+        "Default" => t!("Use global display setting", @lang language),
+        "Native" => t!("Native display resolution", @lang language),
+        other => other,
+    }
 }
 
 #[cfg(all(test,target_os = "linux"))]
@@ -11667,6 +11921,8 @@ fn draw_properties_inner(
     let mut dropdown_session = ui.ctx().data(|d| d.get_temp::<PropertiesDropdownSession>(dropdown_key));
     let mut active_dropdown: Option<PropertiesDropdownKind> = None;
     let mut opening_steam_input = None;
+    let mut resolution_repaint: Option<PropertiesDropdownSession> = None;
+    let mut opening_resolution_backdrop = None;
     // No disconnected/default provider or a demo may authorize a native
     // preference write. This narrows the old app-only modal cache.
     let dropdown_owner = identity::viewer(&f.app.state).filter(|_| {
@@ -12167,6 +12423,32 @@ fn draw_properties_inner(
         }
     }
 
+    let resolution_visit = property_preference_epoch(dropdown_owner, f.app.state.steam_id, f.app.state.launch_epoch)
+        .map(|epoch| Id::new((id, dropdown_owner, Some(epoch), bp.page_focus_epoch, bp.page_since.to_bits())));
+    let watching_resolution = dropdown_session.is_some_and(|sheet| sheet.kind == PropertiesDropdownKind::Resolution);
+    let sheet_output = if watching_resolution { property_output_view(ui.ctx(), f, resolution_visit, true) }
+        else { PropertyOutputView::Unmanaged };
+    let inherited_resolution = f.app.prefs.display_resolution.game_max.dimensions();
+    let resolution_cfg = watching_resolution.then(|| client::runtime_config::get(id));
+    let backdrop = sheet_output.backdrop(inherited_resolution).with(resolution_cfg.as_ref().map(display_preference_value));
+    if let Some(sheet) = dropdown_session.filter(|sheet| sheet.kind == PropertiesDropdownKind::Resolution)
+        && sheet.resolution_backdrop != Some(backdrop) {
+        // Replace the actual parent ink, not just the popup captions. Preserve
+        // child Back semantics for the same catalogue; never transfer its press.
+        resolution_repaint = Some(sheet);
+        reflow_opener = Some(sheet.kind.origin(id));
+        active_dropdown = Some(sheet.kind);
+        retire_properties_dropdown(ui.ctx());
+        dropdown_session = None;
+        retired_dropdown = true;
+        bp.focus.take_press();
+        bp.focus.pause_frame();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        bp.focus.set_first_page_entry(false);
+        bp.focus.current = Some(sheet.kind.origin(id));
+        ui.ctx().request_repaint();
+    }
+
     // If a verified dropdown is open, paint passive background chrome and
     // route exclusive gamepad focus into the existing shared overlay renderer.
     if let Some(sheet) = dropdown_session && !replay_parent_ink(ui, live_scope, orig_view, orig_s) {
@@ -12185,40 +12467,27 @@ fn draw_properties_inner(
     {
         restore_properties_scroll(bp, offset);
         let dd_kind = sheet.kind;
-        let resolution_cfg = (dd_kind == PropertiesDropdownKind::Resolution).then(|| client::runtime_config::get(id));
         let resolution_value = resolution_cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref());
-        let inherited_resolution = f.app.prefs.display_resolution.game_max.dimensions();
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let resolution_output = (resolution_cfg.is_some() && client::odin_sway_direct_resolution())
-            .then(|| property_preference_epoch(dropdown_owner, f.app.state.steam_id, f.app.state.launch_epoch))
-            .flatten().and_then(|epoch| property_current_output_mode(ui.ctx(), f, Id::new((
-                id, dropdown_owner, Some(epoch), bp.page_focus_epoch, bp.page_since.to_bits()))));
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let resolution_output = None;
+        let output_block = sheet_output.note(i18n::language());
         let mut resolution_parent = None;
-        let (choices, resolution_more_item) = if resolution_cfg.is_some() && steam_launcher {
-            let (main, more) = resolution_picker_groups(resolution_value, resolution_output, inherited_resolution);
+        let (choices, resolution_more_item) = if resolution_cfg.is_some() {
+            let (main, more) = sheet_output.catalogue(resolution_value, inherited_resolution, steam_launcher);
             resolution_parent = (!more.is_empty()).then(|| Id::new((
-                "properties-resolution-parent", sheet.preference_key, resolution_output, inherited_resolution,
+                "properties-resolution-parent", sheet.preference_key, sheet_output.backdrop(inherited_resolution),
                 resolution_cfg.as_ref().map(display_preference_value), &main, &more,
                 t!("More options"), t!("Back"),
             )));
             if sheet.resolution_more && !more.is_empty() { (more, Some(false)) }
             else { (main, (!more.is_empty()).then_some(true)) }
-        } else if resolution_cfg.is_some() { (resolution_choices(resolution_value), None) }
-        else { (Vec::new(), None) };
-        if dd_kind == PropertiesDropdownKind::Resolution && !sheet.resolution_parent_current(resolution_parent) {
+        } else { (Vec::new(), None) };
+        if dd_kind == PropertiesDropdownKind::Resolution && output_block.is_none() && !sheet.resolution_parent_current(resolution_parent) {
             // An output/catalogue/readback change cannot restore an old
             // dropdown or feed an old edge into the replacement.
             retire_properties_dropdown(ui.ctx());
             queue_properties_picker_return(bp, ui.ctx(), sheet.scope, f.app.state.launch_epoch, dd_kind.origin(id));
             return parent_extent;
         }
-        let mut resolution_labels = choices.iter().map(|mode|
-            property_resolution_caption(mode, inherited_resolution, resolution_output)).collect::<Vec<_>>();
-        if let Some(enter) = resolution_more_item {
-            resolution_labels.push(if enter { t!("More options") } else { t!("Back") }.into());
-        }
+        let resolution_labels = sheet_output.labels(&choices, inherited_resolution, resolution_more_item, i18n::language());
         // A picker may lose its options, owner or installation between frames.
         // Fail closed rather than applying an index from the previous catalog.
         let (language_codes, language_selected) = if dd_kind == PropertiesDropdownKind::Language {
@@ -12322,7 +12591,7 @@ fn draw_properties_inner(
         let signature = Id::new(("properties-dropdown-options", sheet.scope, dd_kind,
             dd_title, &options, selected, &choices, &language_codes,
             resolution_cfg.as_ref().map(display_preference_value),
-            (sheet.resolution_more, resolution_more_item), (sheet.steam_input_review, sheet.update_policy_review),
+            (sheet.resolution_more, resolution_more_item, sheet_output), (sheet.steam_input_review, sheet.update_policy_review),
             (dd_kind == PropertiesDropdownKind::Language).then_some((language_signature, language_confirmation))));
         let adaptive_menu = if dd_kind == PropertiesDropdownKind::Language {
             Some(super::gap5_geometry::Menu::Language)
@@ -12349,6 +12618,7 @@ fn draw_properties_inner(
                 _ => None,
             }
         } else { None };
+        sheet.input.watch_resolution_edges = dd_kind == PropertiesDropdownKind::Resolution && sheet_output != PropertyOutputView::Unmanaged;
         let mut returned_more_visible = false;
         let outcome = if let Some((_,choice)) = sheet.steam_input_pending {
             // The passive parent still shows the last confirmed option. No row
@@ -12480,28 +12750,42 @@ fn draw_properties_inner(
                         }
                     }
                     PropertiesDropdownKind::Resolution => {
-                        match resolution_picker_choice(&choices, idx, resolution_more_item) {
-                            Some(ResolutionPickerChoice::Navigate(enter)) => {
-                                if !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0 {
-                                    if enter {
-                                        if let Some(parent) = resolution_parent { sheet.enter_resolution_more(parent); }
-                                    } else {
-                                        sheet.return_resolution_more();
+                        if !sheet_output.permits(property_output_view(ui.ctx(), f, resolution_visit, false)) {
+                            sheet.input = PropertiesDropdownInput::default();
+                            bp.focus.take_press();
+                            bp.focus.retire_drawer_pointer_for_repaint();
+                            ui.ctx().request_repaint();
+                            keep_open = true;
+                        } else {
+                            match resolution_picker_choice(&choices, idx, resolution_more_item) {
+                                Some(ResolutionPickerChoice::Navigate(enter)) => {
+                                    if !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0 {
+                                        if enter {
+                                            if let Some(parent) = resolution_parent { sheet.enter_resolution_more(parent); }
+                                        } else {
+                                            sheet.return_resolution_more();
+                                        }
+                                    }
+                                    bp.focus.take_press();
+                                    bp.focus.retire_drawer_pointer_for_repaint();
+                                    ui.ctx().request_repaint();
+                                    keep_open = true;
+                                }
+                                Some(ResolutionPickerChoice::Value(choice)) => {
+                                    if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 {
+                                        keep_open = true;
+                                    } else if let (Some(displayed), Some(key)) = (resolution_cfg.as_ref(), sheet.preference_key) {
+                                        if !commit_display_preference(ui, f, id, displayed,
+                                            DisplayPreferenceEdit::Resolution(choice, sheet_output, resolution_visit), key) {
+                                            sheet.input = PropertiesDropdownInput::default();
+                                            bp.focus.take_press();
+                                            bp.focus.retire_drawer_pointer_for_repaint();
+                                            keep_open = true;
+                                        }
                                     }
                                 }
-                                bp.focus.take_press();
-                                bp.focus.retire_drawer_pointer_for_repaint();
-                                ui.ctx().request_repaint();
-                                keep_open = true;
+                                None => {}
                             }
-                            Some(ResolutionPickerChoice::Value(choice)) => {
-                                if ui.ctx().will_discard() || ui.ctx().current_pass_index() != 0 {
-                                    keep_open = true;
-                                } else if let (Some(displayed), Some(key)) = (resolution_cfg.as_ref(), sheet.preference_key) {
-                                    commit_display_preference(ui, f, id, displayed, DisplayPreferenceEdit::Resolution(choice), key);
-                                }
-                            }
-                            None => {}
                         }
                     }
                     PropertiesDropdownKind::AutoUpdate | PropertiesDropdownKind::BackgroundDownloads => {
@@ -13092,17 +13376,12 @@ fn draw_properties_inner(
                 let cfg = read_epoch.map(|_| client::runtime_config::get(id));
                 let mode = cfg.as_ref().and_then(|cfg| cfg.resolution_override.as_deref()).unwrap_or("Default");
                 let direct = client::odin_sway_direct_resolution();
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                let physical_mode = (direct && read_epoch.is_some())
-                    .then(|| property_current_output_mode(
-                        ui.ctx(), f, Id::new((id, properties_owner, read_epoch,
-                            bp.page_focus_epoch, bp.page_since.to_bits())),
-                    ))
-                    .flatten();
-                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-                let physical_mode = None;
+                let output_visit = read_epoch.map(|_| Id::new((id, properties_owner, read_epoch,
+                    bp.page_focus_epoch, bp.page_since.to_bits())));
+                let output = property_output_view(ui.ctx(), f, output_visit, true);
+                opening_resolution_backdrop = Some(output.backdrop(inherited_resolution).with(cfg.as_ref().map(display_preference_value)));
                 let value = cfg.as_ref().map_or_else(|| t!("Not verified").to_owned(),
-                    |_| property_resolution_caption(mode, f.app.prefs.display_resolution.game_max.dimensions(), physical_mode));
+                    |_| output.caption(mode, inherited_resolution));
                 let saved = cfg.as_ref().map_or(Ok(None), |cfg|
                     property_resolution_saved_limit(mode, f.app.prefs.display_resolution.game_max,
                         cfg.apply_resolution_to_internal));
@@ -13165,9 +13444,11 @@ fn draw_properties_inner(
                     let status = managed_hint.as_deref().unwrap_or("");
                     f.actions.push(extensions::Action::Toast(format!("{explanation} {saved_description} {status}")));
                 }
-                let resolution_input = preference_key.filter(|_| resolution_block.is_none() && clean_input && !resolution_help)
-                    .map(|key| key.with((mode, cfg.as_ref().map(|value| value.apply_resolution_to_internal))));
-                let read_only_hint = resolution_block.map(|reason|
+                // Output evidence gates the size picker, never the separately saved internal-display switch.
+                let row_block = resolution_block.or_else(|| output.note(i18n::language()));
+                let resolution_input = preference_key.filter(|_| row_block.is_none() && clean_input && !resolution_help)
+                    .map(|key| key.with((mode, cfg.as_ref().map(|value| value.apply_resolution_to_internal), output)));
+                let read_only_hint = row_block.map(|reason|
                     hint.map_or_else(|| reason.to_owned(), |hint| format!("{hint} · {reason}")));
                 let status = read_only_hint.as_deref().or(hint);
                 let rejection = preference_key.zip(cfg.as_ref()).and_then(|(scope, cfg)|
@@ -13180,7 +13461,7 @@ fn draw_properties_inner(
                 let mut resolution_end = resolution_rect.bottom();
                 let resolution_hit = guarded_complete_property_row(ui, &mut bp.focus, resolution_id,
                     resolution_rect, clip, resolution_input, |ui, focus| {
-                    if resolution_block.is_some() {
+                    if row_block.is_some() {
                         paint_readonly_property_preference(ui, focus, resolution_id, resolution_rect, clip,
                             read_help, |ui, focus| {
                                 if compact {
@@ -13211,7 +13492,7 @@ fn draw_properties_inner(
                     record_qa_focus_label(resolution_id, resolution_rect, clip, bp.focus.current == Some(resolution_id),
                         t!("Maximum game resolution"));
                 }
-                if resolution_hit && !resolution_help {
+                if resolution_hit && !resolution_help && output.permits(property_output_view(ui.ctx(), f, output_visit, false)) {
                     active_dropdown = Some(PropertiesDropdownKind::Resolution);
                     ui.ctx().request_repaint();
                 }
@@ -15167,6 +15448,15 @@ fn draw_properties_inner(
         }
         let scope = live_scope?;
         let mut sheet = PropertiesDropdownSession::new(scope, kind, frame)?;
+        if kind == PropertiesDropdownKind::Resolution {
+            sheet.resolution_backdrop = Some(opening_resolution_backdrop?);
+            if let Some(previous) = resolution_repaint.filter(|previous| previous.scope == scope) {
+                sheet.resolution_more = previous.resolution_more;
+                sheet.resolution_parent = previous.resolution_parent;
+                sheet.resolution_return_pending = previous.resolution_return_pending;
+                sheet.back = previous.back;
+            }
+        }
         if kind.is_updates() {
             sheet.update_policy_review=Some(update_policy_review?);
             if kind==PropertiesDropdownKind::AutoUpdate {sheet.auto_update_expected=Some(auto_update_review?);}
@@ -15180,9 +15470,11 @@ fn draw_properties_inner(
             sheet.steam_input_review = Some(review);
             sheet.steam_input_devices = Some(devices);
         }
-        sheet.back = Some(PropertiesPickerReturn::capture(
-            bp, ui.ctx(), scope, f.app.state.launch_epoch, kind.origin(id),
-        ));
+        if sheet.back.is_none() {
+            sheet.back = Some(PropertiesPickerReturn::capture(
+                bp, ui.ctx(), scope, f.app.state.launch_epoch, kind.origin(id),
+            ));
+        }
         if kind.requires_preference_key() {
             sheet.preference_key = Some(property_preference_key(
                 bp, ui, id, dropdown_owner, &f.app.state, has_inline_confirm,
@@ -21656,7 +21948,7 @@ mod tests {
             let sheet = PropertiesDropdownSession {
                 scope, kind, last_frame: frame, opened_frame: frame,
                 input: PropertiesDropdownInput::default(), preference_key, resolution_more: false,
-                resolution_parent: None, resolution_return_pending: false,
+                resolution_parent: None, resolution_backdrop: None, resolution_return_pending: false,
                 language_review: (kind == PropertiesDropdownKind::Language).then(||
                     game_language::PreferenceReview::stage(Id::new("language-review-before-back"), 1, frame)),
                 // Non-controller fixture retains the M22S device review
