@@ -648,12 +648,17 @@ pub(crate) fn layout_downloads_active_top_section(
 
     // 1. DownloadGraphStats (strictly 3 columns, gap = 10 CSS).
     let stats_h = (34.0 * s).min(inner.height() * 0.30);
-    let col_gap = (10.0 * s).min(inner.width() * 0.06);
-    let cell_w = ((inner.width() - 2.0 * col_gap) / 3.0).max(0.0);
+    // On a narrow banner, use some of the column's lateral padding for the
+    // legend only. The graph, progress bars, ETA, and action keep their lanes.
+    // This is a width budget, not a guarantee that any localized value fits.
+    let stats_pad = pad_l.min(((right_rect.width() - 92.0 * s) * 0.5).max(2.0 * s));
+    let stats_width = (right_rect.width() - 2.0 * stats_pad).max(0.0);
+    let col_gap = (10.0 * s).min(stats_width * 0.06);
+    let cell_w = ((stats_width - 2.0 * col_gap) / 3.0).max(0.0);
     let mut stat_cells = [Rect::NOTHING; 3];
     for (i, cell) in stat_cells.iter_mut().enumerate() {
         *cell = safe_rect(
-            pos2(inner.left() + i as f32 * (cell_w + col_gap), inner.top()),
+            pos2(right_rect.left() + stats_pad + i as f32 * (cell_w + col_gap), inner.top()),
             vec2(cell_w, stats_h),
         );
     }
@@ -999,6 +1004,33 @@ fn download_legend_marker(p: &Painter, rect: Rect, network: bool, s: f32) {
     }
 }
 
+// Logical advance alone misses the last glyph's right-side overhang. Keep
+// both the layout and the ink inside the painter's actual visible bounds.
+fn paint_download_legend_row_fits(
+    anchor: Pos2,
+    align: Align2,
+    galley: &egui::Galley,
+    visible: Rect,
+) -> Option<(Pos2, Rect)> {
+    if galley.elided || !visible.is_positive() {
+        return None;
+    }
+    let positioned = |at| {
+        let r = align.anchor_size(at, galley.size());
+        let origin = r.min - galley.rect.min.to_vec2();
+        r.union(galley.mesh_bounds.translate(origin.to_vec2()))
+    };
+    let bounds = positioned(anchor);
+    if bounds.width() > visible.width() || bounds.height() > visible.height() {
+        return None;
+    }
+    let dx = (visible.left() - bounds.left()).max(0.0) + (visible.right() - bounds.right()).min(0.0);
+    let dy = (visible.top() - bounds.top()).max(0.0) + (visible.bottom() - bounds.bottom()).min(0.0);
+    let at = anchor + vec2(dx, dy);
+    let bounds = positioned(at);
+    visible.contains_rect(bounds).then_some((at, bounds))
+}
+
 /// The original three equal cells stay unchanged when all values fit. On
 /// narrow surfaces the same band holds three rows sharing its full width.
 /// Measure the actual glyphs, not a character count or viewport breakpoint.
@@ -1064,11 +1096,25 @@ fn paint_download_legend(
             if rate_g.size().y > h {
                 continue;
             }
+            let visible = row_p.clip_rect();
+            let Some((rate_at, rate_ink)) =
+                paint_download_legend_row_fits(row.right_center(), Align2::RIGHT_CENTER, &rate_g, visible)
+            else {
+                continue;
+            };
             for (label, icon) in [(full.as_str(), true), (short, true), (short, false)] {
                 let label_g = row_p.layout_no_wrap(label.to_owned(), w::font_bold(size.min(10.0) * s), STEAM_TEXT_SECONDARY);
                 let inset = if icon { marker + gap } else { 0.0 };
-                if label_g.size().y <= h && inset + label_g.size().x + gap + rate_g.size().x <= row.width() {
-                    fitted = Some((label, label_g, rate_g.clone(), inset));
+                let label_at = row.left_center() + vec2(inset, 0.0);
+                let label_visible = Rect::from_min_max(pos2(label_at.x, visible.top()), visible.max).intersect(visible);
+                // Give the exact value priority in the last, markerless
+                // layout while retaining a real separation from its label.
+                let text_gap = if icon { gap } else { gap.min(s) };
+                if let Some((label_at, label_ink)) =
+                    paint_download_legend_row_fits(label_at, Align2::LEFT_CENTER, &label_g, label_visible)
+                    && label_ink.right() + text_gap <= rate_ink.left()
+                {
+                    fitted = Some((label, label_g, rate_g.clone(), inset, label_at, rate_at));
                     break;
                 }
             }
@@ -1076,14 +1122,14 @@ fn paint_download_legend(
                 break;
             }
         }
-        if let Some((label, label_g, rate_g, inset)) = fitted {
+        if let Some((label, label_g, rate_g, inset, label_at, rate_at)) = fitted {
             if inset > 0.0 {
                 let rect = safe_rect(pos2(row.left(), row.center().y - marker * 0.5), vec2(marker, marker));
                 download_legend_marker(&row_p, rect, i != 2, s);
             }
-            paint::line_galley(&row_p, row.left_center() + vec2(inset, 0.0), Align2::LEFT_CENTER,
+            paint::line_galley(&row_p, label_at, Align2::LEFT_CENTER,
                 label, label_g, STEAM_TEXT_SECONDARY);
-            paint::line_galley(&row_p, row.right_center(), Align2::RIGHT_CENTER, rate, rate_g, STEAM_TEXT_PRIMARY);
+            paint::line_galley(&row_p, rate_at, Align2::RIGHT_CENTER, rate, rate_g, STEAM_TEXT_PRIMARY);
         } else {
             needs_readout = true;
             // No misleading, unitless fragment. The same three exact values
@@ -3462,7 +3508,17 @@ mod tests {
 
     #[test]
     fn w53_download_legend_preserves_number_unit_and_pad_readout_at_narrow_scale() {
+        assert_download_legend_at_narrow_scales(&egui::Context::default());
+    }
+
+    #[test]
+    fn m35b_download_legend_checks_live_font_ink_at_narrow_scale() {
         let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        assert_download_legend_at_narrow_scales(&ctx);
+    }
+
+    fn assert_download_legend_at_narrow_scales(ctx: &egui::Context) {
         let mut textures = FrameTextures::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 620.0));
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
