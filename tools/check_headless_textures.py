@@ -28,6 +28,21 @@ CONTEXT_READERS = {"data", "memory", "options"}
 CONTEXT_GETTERS = {"viewport_id", "cumulative_frame_nr", "cumulative_pass_nr"}
 HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
 DISCARD_CALLS = {"drop", "mem::forget"}
+PRE_FINISH_PANIC_MACROS = {
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "panic",
+    "unreachable",
+    "unimplemented",
+    "todo",
+}
+PRE_FINISH_UNWRAP_METHODS = {"unwrap", "expect", "unwrap_err", "expect_err"}
+CLOSURE_PREV = {"(", "[", "{", ",", ";", "=", "=>", ":", "return", "break", "yield", "move", "async", "&", "mut"}
+NON_TRY_PREV = {"dyn", "where", "impl", "for", "as", "return", "let", "mut", "ref", "in", "if", "else", "match", "while", "loop"}
 FRAME_TYPES = {"FullOutput", "TexturesDelta"}
 TOKEN = re.compile(r"(?:[^\W\d]\w*|\d[\w.]*)|::|=>|->|==|!=|<=|>=|&&|\|\||[^\s]", re.UNICODE)
 RAW = re.compile(r"(?:br|cr|r)(?P<hash>#{0,255})\"")
@@ -44,6 +59,7 @@ REASONS = {
     "wrong-context-finish": "finish_frame receives a different egui Context than the one that produced this frame; pass the producing Context or its clone",
     "mixed-frame-cache": "same egui Context is consumed by independent texture caches (or one cache is shared across distinct Contexts); keep one cache per Context",
     "unconsumed-clone": "FullOutput/TexturesDelta is cloned before the original frame is consumed, leaving an unconsumed texture delta",
+    "panic-before-finish": "may panic or exit before FullOutput's TexturesDelta is guarded (epaint Drop double-panics and aborts); finish the frame first or move raw texture assertions into with_frame",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
@@ -693,6 +709,331 @@ class Syntax:
                 else:
                     handled = True  # return, explicit assignment or whole-output handoff
         return handled, shapes, cleared, dropped
+
+    def _guard_consumer_at(self, pos: int) -> tuple[int, str] | None:
+        """Match finish_frame(..., &mut name), .finish(&mut name), or .with_frame(&mut name, ...)."""
+        parens = self.call_parens(pos)
+        if parens is None:
+            return None
+        call, call_op, call_close = parens
+        if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(call_op)):
+            return None
+        var = self.at(pos)
+        if call == "finish_frame":
+            if self.at(pos - 3) not in {"(", ","} or self.at(pos + 1) not in {",", ")"}:
+                return None
+            if self.at(call_op - 2) == "::" and not self.seq(call_op - 3, "test_textures", "::"):
+                return None
+            return call_op, f"finish_frame(..., &mut {var})"
+        if call == "finish":
+            if self.at(call_op - 2) != "." or pos != call_op + 3:
+                return None
+            if call_close == pos + 1 or (self.at(pos + 1) == "," and call_close == pos + 2):
+                return call_op, f".finish(&mut {var})"
+        if call == "with_frame":
+            if self.at(call_op - 2) != "." or pos != call_op + 3 or self.at(pos + 1) != ",":
+                return None
+            return call_op, f".with_frame(&mut {var}, ...)"
+        return None
+
+    def _first_guard_consumer(
+        self, name: str, start: int, scan_start: int, depth: int = 0
+    ) -> tuple[int, str, set[str]] | None:
+        """Return (call_op, consumer_label, tracked_names) if the first consumer is a guard."""
+        scope = self.parent[start]
+        limit = self.scope_end(start)
+        parts: set[str] = set()
+        shadow_end = -1
+        for j in range(scan_start, limit):
+            if j < shadow_end or self.at(j) != name or self.at(j - 1) in {".", "::"}:
+                continue
+            if self.declaration(j):
+                if self.parent[j] == scope:
+                    break
+                shadow_end = self.scope_end(j)
+                continue
+            if self.at(j + 1) == "=" and self.parent[j] == scope:
+                break
+            if (
+                self.seq(j + 1, ".", "textures_delta", ".", "clone", "(", ")")
+                or self.seq(j + 1, ".", "clone", "(", ")")
+                or (
+                    self.at(j - 1) == "&"
+                    and (self._qualified_clone_call(j, True) is not None
+                         or self._qualified_clone_call(j, False) is not None)
+                )
+            ):
+                continue
+            call = self.call_name(j)
+            if self.wildcard(j) or call in DISCARD_CALLS:
+                return None
+            if self.seq(j + 1, ".", "drop_without_applying_deltas", "("):
+                return None
+            if self.seq(j + 1, ".", "textures_delta"):
+                if self.seq(j + 3, ".", "clear", "(") or (
+                    self.at(j + 3) == "." and self.at(j + 4) in {"set", "free"}
+                    and self.seq(j + 5, ".", "clear", "(")
+                ):
+                    return None
+                if self.at(j + 3) == ".":
+                    part, method = self.at(j + 4), self.at(j + 6)
+                    if part in {"set", "free"}:
+                        if self.seq(j - 2, "&", "mut") and call in {"take", "replace"}:
+                            parens = self.call_parens(j)
+                            if parens is not None and self.take_result_consumed(parens[1], parens[2])[0]:
+                                parts.add(part)
+                                if parts == {"set", "free"}:
+                                    return None
+                        elif (self.seq(j - 2, "&", "mut") and call in {"swap", "append"}) or (
+                            self.at(j + 5) == "." and method in {"drain", "into_iter"}
+                        ):
+                            parts.add(part)
+                            if parts == {"set", "free"}:
+                                return None
+                elif self.seq(j - 2, "&", "mut"):
+                    return None  # real mutable delta consumer or mem::take
+                elif self.at(j - 1) != "&":
+                    return None  # by-value delta transfer
+                continue
+            if self.at(j + 1) == ".":
+                continue
+            if self.seq(j - 2, "&", "mut"):
+                guard = self._guard_consumer_at(j)
+                return (guard[0], guard[1], {name}) if guard is not None else None
+            if self.at(j - 1) != "&" and not call.endswith("!"):
+                if (
+                    depth < 16
+                    and self.parent[j] == scope
+                    and self.at(j - 1) == "="
+                    and self.at(j + 1) == ";"
+                    and self.declaration(j - 2)
+                    and IDENT.fullmatch(self.at(j - 2))
+                ):
+                    alias = self.at(j - 2)
+                    if alias == "_":
+                        return None
+                    res = self._first_guard_consumer(alias, j, j + 2, depth + 1)
+                    return (res[0], res[1], {name} | res[2]) if res is not None else None
+                return None  # whole-output transfer or return
+        return None
+
+    def _is_closure_brace(self, blk: int) -> bool:
+        if self.at(blk) != "{":
+            return False
+        if self.at(blk - 1) in {"|", "||"}:
+            return True
+        head = self.t[self.statement_start(blk):blk]
+        if "->" in head and "fn" not in head:
+            arrow = head.index("->")
+            if arrow > 0 and head[arrow - 1] in {"|", "||"}:
+                return True
+        return False
+
+    def _skip_closure(self, k: int, end: int) -> int | None:
+        """If `k` begins a Rust closure (`|...|` or `||`), return token index after its body."""
+        if self.at(k - 1) not in CLOSURE_PREV:
+            return None
+        if self.at(k) == "||":
+            close_bar = k
+        else:
+            close_bar = -1
+            for p in self.siblings(k + 1, end):
+                w = self.at(p)
+                if w == "|":
+                    close_bar = p
+                    break
+                if w in {";", "=>", "{"}:
+                    return None
+            if close_bar < 0:
+                return None
+        # Reject leading `|` match arm patterns (`| A | B => ...`).
+        for p in self.siblings(close_bar + 1, end):
+            w = self.at(p)
+            if w == "=>":
+                return None
+            if w in {",", ";"}:
+                break
+        body = close_bar + 1
+        if self.at(body) == "->":
+            brace = next((p for p in self.siblings(body + 1, end) if self.at(p) in {"{", ";", ","}), -1)
+            return self.pair[brace] + 1 if brace >= 0 and self.at(brace) == "{" else None
+        if self.at(body) == "{":
+            return self.pair[body] + 1
+        for p in self.siblings(body, end):
+            if self.at(p) in {",", ";"}:
+                return p
+        return end
+
+    def pre_finish_panics(
+        self, name: str, start: int, scan_start: int, path: str, reported: set[int]
+    ) -> list[Finding]:
+        """Flag direct assertions, explicit panics, unwrap/expect, or early exits before guard."""
+        guard = self._first_guard_consumer(name, start, scan_start)
+        if guard is None:
+            return []
+        call_op, guard_label, names = guard
+        scope = self.parent[start]
+        anc = call_op
+        while self.parent[anc] > scope:
+            par = self.parent[anc]
+            if self.at(par) == "{" and not self._is_closure_brace(par):
+                break
+            anc = par
+        guard_limit = self.statement_start(anc)
+        if guard_limit <= scan_start:
+            return []
+
+        results: list[Finding] = []
+
+        def touches_raw_delta(lo: int, hi: int) -> str | None:
+            for m in range(lo, hi - 2):
+                if (
+                    self.at(m) in names
+                    and self.at(m - 1) not in {".", "::"}
+                    and self.seq(m + 1, ".", "textures_delta")
+                ):
+                    return self.at(m)
+            return None
+
+        def emit(line_tok: int, sig_start: int, sig_end: int, trigger: str) -> None:
+            raw_var = touches_raw_delta(sig_start, sig_end)
+            if raw_var is not None:
+                detail = (
+                    f"{trigger} inspects {raw_var}.textures_delta before {guard_label}; "
+                    f"move raw texture assertion into with_frame"
+                )
+            else:
+                detail = f"{trigger} before {guard_label} while `{name}` is unconsumed"
+            f = self.evidence(sig_start, sig_end, "panic-before-finish", path, line_tok)
+            results.append(Finding(f.path, f.line, f.code, f.signature, detail))
+
+        def walk(seg_start: int, seg_end: int, loop_depth: int, in_match: bool, stmt_hit: bool) -> bool:
+            k = seg_start
+            while k < seg_end:
+                w = self.at(k)
+                if w == ";" or (in_match and w in {",", "=>"}):
+                    stmt_hit = False
+                    k += 1
+                    continue
+                if w == "#":
+                    if self.at(k + 1) == "[":
+                        k = self.pair[k + 1] + 1
+                        continue
+                    if self.seq(k + 1, "!", "["):
+                        k = self.pair[k + 2] + 1
+                        continue
+                if w in {"|", "||"}:
+                    skip_to = self._skip_closure(k, seg_end)
+                    if skip_to is not None:
+                        k = skip_to
+                        continue
+                if w == "async":
+                    if self.at(k + 1) == "{":
+                        k = self.pair[k + 1] + 1
+                        continue
+                    if self.seq(k + 1, "move", "{"):
+                        k = self.pair[k + 2] + 1
+                        continue
+                if w in {"fn", "struct", "enum", "union", "trait", "impl", "mod"} and self.at(k - 1) not in {".", "::"}:
+                    end_item = next(
+                        (p for p in self.siblings(k + 1, seg_end) if self.at(p) in {"{", ";"}),
+                        seg_end,
+                    )
+                    if end_item < seg_end and self.at(end_item) == "{":
+                        k = self.pair[end_item] + 1
+                    else:
+                        k = end_item + 1
+                    stmt_hit = False
+                    continue
+                if w == "const" and self.at(k + 1) == "{":
+                    k = self.pair[k + 1] + 1
+                    continue
+                if (
+                    w in {"const", "static", "type", "use"}
+                    and self.at(k - 1) not in {".", "::", "*", "'", "&"}
+                    and (
+                        w in {"type", "use"}
+                        or bool(IDENT.fullmatch(self.at(k + 1)))
+                        or (self.at(k + 1) == "mut" and bool(IDENT.fullmatch(self.at(k + 2))))
+                    )
+                ):
+                    end_item = next((p for p in self.siblings(k + 1, seg_end) if self.at(p) == ";"), seg_end)
+                    k = end_item + 1
+                    stmt_hit = False
+                    continue
+                if IDENT.fullmatch(w) and self.at(k + 1) == "!" and self.at(k + 2) in OPEN:
+                    macro_close = self.pair[k + 2]
+                    if w in PRE_FINISH_PANIC_MACROS and not stmt_hit and k not in reported:
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, k, macro_close + 1, f"{w}!")
+                    k = macro_close + 1
+                    continue
+                if (
+                    w in PRE_FINISH_UNWRAP_METHODS
+                    and self.at(k - 1) == "."
+                    and self.at(k + 1) == "("
+                    and (w in {"expect", "expect_err"} or self.pair[k + 1] == k + 2)
+                ):
+                    call_close = self.pair[k + 1]
+                    if not stmt_hit and k not in reported:
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, self.statement_start(k), call_close + 1, f".{w}()")
+                    k = call_close + 1
+                    continue
+                if w == "return" and self.at(k - 1) not in {".", "::"}:
+                    if not stmt_hit and k not in reported:
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, self.statement_start(k), k + 1, "early `return`")
+                    k += 1
+                    continue
+                if w in {"break", "continue"} and loop_depth == 0 and self.at(k - 1) not in {".", "::"}:
+                    if not stmt_hit and k not in reported:
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, self.statement_start(k), k + 1, f"early `{w}`")
+                    k += 1
+                    continue
+                if (
+                    w == "?"
+                    and self.at(k + 1) != "Sized"
+                    and (
+                        self.at(k - 1) in {")", "]", "}"}
+                        or (bool(IDENT.fullmatch(self.at(k - 1))) and self.at(k - 1) not in NON_TRY_PREV)
+                    )
+                ):
+                    if not stmt_hit and k not in reported:
+                        reported.add(k)
+                        stmt_hit = True
+                        emit(k, self.statement_start(k), k + 1, "early `?`")
+                    k += 1
+                    continue
+                if w == "{":
+                    close_b = self.pair[k]
+                    head = self.t[self.statement_start(k):k]
+                    if len(head) >= 3 and head[0] == "'" and head[2] == ":":
+                        head = head[3:]
+                    is_loop = head[:1] in (["loop"], ["while"]) or (head[:1] == ["for"] and "in" in head)
+                    is_match = head[:1] == ["match"] or (
+                        "match" in head
+                        and head[head.index("match") - 1] in {"=", "(", "[", "{", ",", "=>", "return"}
+                    )
+                    walk(k + 1, min(close_b, seg_end), loop_depth + int(is_loop), is_match, False)
+                    stmt_hit = False
+                    k = close_b + 1
+                    continue
+                if w in {"(", "["}:
+                    close_d = self.pair[k]
+                    stmt_hit = walk(k + 1, min(close_d, seg_end), loop_depth, False, stmt_hit)
+                    k = close_d + 1
+                    continue
+                k += 1
+            return stmt_hit
+
+        walk(scan_start, guard_limit, 0, False, False)
+        return results
 
     def siblings(self, start: int, end: int):
         """Tokens at one delimiter depth, with calls/blocks/patterns kept whole."""
@@ -2238,6 +2579,7 @@ class Syntax:
     def scan(self, path: str) -> list[Finding]:
         findings = []
         reported_forgets = set()
+        reported_pre_finish: set[int] = set()
         clone_findings: list[Finding] = []
         seen_clones: set[int] = set()
 
@@ -2305,6 +2647,10 @@ class Syntax:
                     reported_forgets=reported_forgets, seen_clones=seen_clones,
                 )
                 if cleared or handled:
+                    if handled and not cleared:
+                        findings.extend(
+                            self.pre_finish_panics(name, i - 1, close + 2, path, reported_pre_finish)
+                        )
                     continue  # explicit bare-clear already emitted, or valid transfer
                 code = "explicit-discard" if dropped is not None else ("shapes-only" if shapes else "unconsumed-output")
                 findings.append(self.evidence(beginning, close + 1, code, path, i))
@@ -2330,7 +2676,7 @@ class Syntax:
         if need_ctx_checks:
             extra.extend(self.context_reentries(path))
         findings.extend(extra)
-        if extra or "forget" in self.t:
+        if extra or reported_pre_finish or "forget" in self.t:
             findings.sort(key=lambda finding: finding.line)
         return findings
 
