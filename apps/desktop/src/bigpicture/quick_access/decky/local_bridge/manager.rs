@@ -468,6 +468,9 @@ enum HandleState {
         /// Strictly O(1) (at most one `<= MAX_PROJECTED_STATE` snapshot per
         /// handle) and flushed when the 1-second `RateGate` window rolls over.
         pending_state: Option<(String, u64)>,
+        // A same-version reinstall can replace the directory/command without
+        // changing any backend metadata. Detect task completion on this socket.
+        install_activity: Option<String>,
     },
 }
 
@@ -772,6 +775,7 @@ impl Manager {
                         requests: RequestGate::default(),
                         invalid: 0,
                         pending_state: None,
+                        install_activity: None,
                     };
                     opened = true;
                 }
@@ -1222,30 +1226,7 @@ impl Manager {
                     let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
                     return;
                 };
-                let Some(bound) = self.last_identity.as_ref() else {
-                    self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
-                    return;
-                };
-                #[cfg(not(test))]
-                let verified = verify_backend(&self.config, Some(bound)).await;
-                #[cfg(test)]
-                let verified = match self.readonly_verifier_fixture {
-                    Some(verify) => verify(Some(bound)),
-                    None => verify_backend(&self.config, Some(bound)).await,
-                };
-                match verified {
-                    Ok(identity) => self.last_identity = Some(identity),
-                    Err(err) if err!=VerifyError::NotRunning => {
-                        self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
-                        return;
-                    }
-                    Err(_) => {
-                        self.close_handle(id, true).await;
-                        self.health.on_bridge_status(BridgeStatus::BackendUnavailable,Instant::now());
-                        let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
-                        return;
-                    }
-                }
+                if !self.verify_state_backend(id).await { return; }
                 let Some(sender) = self.senders.get(&id).cloned() else {
                     self.close_handle(id, true).await;
                     return;
@@ -1269,12 +1250,74 @@ impl Manager {
         &self, id: u64, action: &CompatWriteAction,
         registration: Option<&client::runtime_config::WineCellarRegistration>,
     ) -> bool {
-        match action {
-            CompatWriteAction::SelectAppTool { choice: client::compat::ToolChoice::Named(name), .. }
-                if client::compat::WINE_CELLAR_NEEDS_ARM64 => registration.is_some_and(|witness|
-                    self.shown_registrations.get(&id).and_then(|rows| rows.get(name)) == Some(witness)),
+        self.matches_shown_registration_for(id, action, registration, client::compat::WINE_CELLAR_NEEDS_ARM64)
+    }
+
+    fn matches_shown_registration_for(
+        &self, id: u64, action: &CompatWriteAction,
+        registration: Option<&client::runtime_config::WineCellarRegistration>, needs_registration: bool,
+    ) -> bool {
+        match action.named_selection() {
+            Some(name) if needs_registration => registration.is_some_and(|witness|
+                self.shown_registrations.get(&id).and_then(|rows| rows.get(name)) == Some(witness)),
             _ => registration.is_none(),
         }
+    }
+
+    async fn verify_state_backend(&mut self, id: u64) -> bool {
+        let Some(bound) = self.last_identity.as_ref() else {
+            self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+            return false;
+        };
+        #[cfg(not(test))]
+        let verified = verify_backend(&self.config, Some(bound)).await;
+        #[cfg(test)]
+        let verified = match self.readonly_verifier_fixture {
+            Some(verify) => verify(Some(bound)),
+            None => verify_backend(&self.config, Some(bound)).await,
+        };
+        match verified {
+            Ok(identity) => self.last_identity = Some(identity),
+            Err(err) if err!=VerifyError::NotRunning => {
+                self.abort_view(BridgeStatus::BackendChanged, Auth::Denied).await;
+                return false;
+            }
+            Err(_) => {
+                self.close_handle(id, true).await;
+                self.health.on_bridge_status(BridgeStatus::BackendUnavailable,Instant::now());
+                let _ = self.output.send(BridgeOutput::Status(BridgeStatus::BackendUnavailable)).await;
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Invalidate every handle first. One root scan supplies only open manager
+    /// sockets; a missing root, failed scan or undelivered request grants none.
+    async fn refresh_manager_selections(&mut self, source: u64) -> bool {
+        self.shown_registrations.clear();
+        if !self.config.live_host_context { return true; }
+        let read = self.selection_projection();
+        let live = if let Some(root) = self.config.steam_root.clone() {
+            tokio::task::spawn_blocking(move || read(None, Some(&root))).await.ok().flatten()
+        } else { None };
+        let Some((text, shown)) = live.and_then(|(rows, shown)|
+            request_state_payload(Some(&rows)).map(|text| (text, shown))) else {
+            let _ = self.output.send(BridgeOutput::Status(BridgeStatus::ToolsUnavailable)).await;
+            return true;
+        };
+        // Refresh is another RequestState, not a new permission. Reuse the
+        // explicit query's bound endpoint verification before sending any rows.
+        if !self.verify_state_backend(source).await { return false; }
+        for (&id, handle) in &self.handles {
+            if matches!(&handle.state, HandleState::Open { role: Role::Manager, .. })
+                && let Some(sender) = self.senders.get(&id)
+                && sender.try_send(ConnCommand::Send(text.clone())).is_ok()
+            {
+                self.shown_registrations.insert(id, shown.clone());
+            }
+        }
+        true
     }
 
     fn selection_projection(&self) -> SelectionProjection {
@@ -1810,17 +1853,16 @@ impl Manager {
                 match result {
                     Ok(notice) => {
                         if let Some(ctx) = self.config.write_context.as_mut() {
-                            ctx.installed
-                                .retain(|t| !t.name.eq_ignore_ascii_case(&removed_name));
+                            // A manifest may expose more than one key for this
+                            // directory. Keep unrelated same-name registrations.
+                            ctx.installed.retain(|entry| match (plan.confined_path.as_deref(), entry.dir.as_deref()) {
+                                (Some(removed), Some(dir)) => dir != removed,
+                                _ => !entry.name.eq_ignore_ascii_case(&removed_name),
+                            });
                         }
-                        self.known_installed_tools.retain(|t| {
-                            !t.internal_name
-                                .as_deref()
-                                .is_some_and(|n| n.eq_ignore_ascii_case(&removed_name))
-                                && !t
-                                    .directory_name
-                                    .as_deref()
-                                    .is_some_and(|d| d.eq_ignore_ascii_case(&removed_dir))
+                        self.known_installed_tools.retain(|t| match t.directory_name.as_deref() {
+                            Some(dir) => !dir.eq_ignore_ascii_case(&removed_dir),
+                            None => !t.internal_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&removed_name)),
                         });
                         self.clear_stale_write_rejection().await;
                         if let Some(fallback) = notice {
@@ -1828,26 +1870,7 @@ impl Manager {
                         } else {
                             self.send_page_notice(id, &plan.disclosure()).await;
                         }
-                        // Refresh wine-cask's state using a host-rebuilt read-only
-                        // RequestState (never forwarding the page's Task frame) so
-                        // the Dashboard UI immediately drops the uninstalled tool.
-                        if self.config.live_host_context
-                            && let Some(root) = self.config.steam_root.clone()
-                            && let Some(sender) = self.senders.get(&id).cloned()
-                        {
-                            let read = self.selection_projection();
-                            let live = tokio::task::spawn_blocking(move || {
-                                read(None, Some(&root))
-                            })
-                            .await
-                            .ok()
-                            .flatten();
-                            self.shown_registrations.remove(&id);
-                            if let Some((rows, shown)) = live
-                                && let Some(text) = request_state_payload(Some(&rows))
-                                && sender.try_send(ConnCommand::Send(text)).is_ok()
-                            { self.shown_registrations.insert(id, shown); }
-                        }
+                        self.refresh_manager_selections(id).await;
                     }
                     Err(CompatWriteError::MissingTool(notice)) => {
                         self.last_write_rejected = true;
@@ -1953,10 +1976,31 @@ impl Manager {
                         let changed = self.known_releases != catalog.releases;
                         self.install_catalog.observe(checking,checked,changed);
                         self.known_releases = catalog.releases;
+                        // A new inventory or a finished/replaced install task
+                        // invalidates the native selection witnesses, not just
+                        // the backend's uninstall descriptors. Repeated progress
+                        // and RequestState echoes must not start a refresh loop.
+                        let activity = state["in_progress"]["url"].as_str()
+                            .or_else(|| state["in_progress"]["name"].as_str())
+                            .or_else(|| state["task_queue"].get(0)?["install"]["release"]["url"].as_str());
+                        let mut completed = false;
+                        if let Some(HandleState::Open { install_activity, .. }) =
+                            self.handles.get_mut(&id).map(|h| &mut h.state)
+                            && install_activity.as_deref() != activity
+                        {
+                            completed = install_activity.is_some();
+                            *install_activity = activity.map(str::to_owned);
+                        }
+                        let inventory_changed = self.known_installed_tools != catalog.installed_tools;
                         self.known_installed_tools = catalog.installed_tools;
+                        if (inventory_changed || completed) && !self.refresh_manager_selections(id).await {
+                            return;
+                        }
                     } else {
                         self.install_catalog.invalidate();
                         self.known_releases.clear();
+                        self.known_installed_tools.clear();
+                        self.shown_registrations.clear();
                     }
                     let epoch = self.install_catalog.epoch;
                     let body = value.to_string();
@@ -2739,6 +2783,7 @@ mod tests {
                     requests: protocol::RequestGate::default(),
                     invalid: 0,
                     pending_state: None,
+                    install_activity: None,
                 },
             },
         );
@@ -2853,6 +2898,7 @@ mod tests {
                     requests: protocol::RequestGate::default(),
                     invalid: 0,
                     pending_state: None,
+                    install_activity: None,
                 },
             },
         );
@@ -3823,6 +3869,140 @@ mod tests {
         assert!(tool_dir.is_dir());
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn w53_wine_cellar_global_default_requires_arm64_registration_and_post_install_refreshes_shown() {
+        use client::compat::{CompatWriteAction, CompatWriteError};
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::Path;
+
+        const KEY: &str = "fixture-proton";
+        fn fixture(dir: &Path, machine: u16) {
+            fs::create_dir_all(dir).unwrap();
+            fs::write(dir.join("compatibilitytool.vdf"), format!(
+                r#""compatibilitytools" {{ "compat_tools" {{ "{KEY}" {{ "display_name" "Fixture" }} }} }}"#
+            )).unwrap();
+            // Only identity/architecture is read. No installed tool is executed.
+            let mut elf = [0u8; 120];
+            elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+            elf[18..20].copy_from_slice(&machine.to_le_bytes());
+            elf[20] = 1; elf[32] = 64; elf[52] = 64; elf[54] = 56; elf[56] = 1;
+            let file = dir.join("proton");
+            fs::write(&file, elf).unwrap();
+            fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fn catalog(root: Option<&Path>) -> Option<client::runtime_config::GlobalCompatCatalog> {
+            let root = root?;
+            Some(client::runtime_config::global_compat_catalog_from_root(root, [root.join("compatibilitytools.d")]))
+        }
+        fn state(installed: bool, busy: bool) -> String {
+            let rows = if installed { json!([{"flavor":"Unknown","display_name":"Fixture",
+                "directory_name":"A","requires_restart":false,"used_by_games":[]}]) } else { json!([]) };
+            let progress = if busy { json!({"name":"Fixture","state":"Extracting","progress":null}) }
+                else { Value::Null };
+            json!({"type":"UpdateState", "app_state":{"available_flavors":[],
+                "installed_compatibility_tools":rows,"task_queue":[],"in_progress":progress,
+                "updater_state":"Idle","updater_last_check":null}}).to_string()
+        }
+        fn expect_rows(rx: &mut mpsc::Receiver<super::ConnCommand>, expected: &[&str]) {
+            let super::ConnCommand::Send(text) = rx.try_recv().expect("rebuilt RequestState") else {
+                panic!("refresh must not close a live manager")
+            };
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(frame["type"], "RequestState");
+            let names: Vec<_> = frame["available_compat_tools"].as_array().unwrap().iter()
+                .map(|row| row["strToolName"].as_str().unwrap()).collect();
+            assert_eq!(names.as_slice(), expected);
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("synthetic-steam");
+        let dirs = root.join("compatibilitytools.d");
+        fs::create_dir_all(root.join("steamapps")).unwrap();
+        fs::create_dir_all(&dirs).unwrap();
+        let a = dirs.join("A");
+        let ctx = CompatWriteContext {
+            policy: WritePolicy::PermissionGated, steam_root: Some(root.clone()),
+            // Deliberately model the collapsed management inventory, never proof
+            // of the unique architecture or physical identity for the name.
+            installed: vec![CompatToolEntry { name:KEY.into(), display:"Fixture".into(),
+                dir:Some(a.clone()), valve_managed:false }],
+            global_default:None, per_app:BTreeMap::new(), active:ActiveSession::idle(),
+        };
+        let request = json!({"type":"Task","task":{"type":"SetGlobalDefaultCompatibilityTool","tool":KEY}}).to_string();
+        let review = || wine_cellar::validate_reviewed_task_with(&ctx, &request, true, catalog);
+        let (mut manager, _out) = test_manager(WritePolicy::PermissionGated, Some(ctx.clone()));
+        manager.config.steam_root = Some(root.clone());
+        manager.config.live_host_context = true;
+        manager.selection_projection_fixture = Some(|snapshot, root|
+            wine_cellar::selection_tools_with(snapshot, root, true, catalog));
+        manager.last_identity = Some(super::BackendIdentity::fixture(2000, 4242));
+        manager.readonly_verifier_fixture = Some(confirmed_fixture_result);
+        for (id, role) in [(2, Role::Manager), (3, Role::Observer)] {
+            manager.handles.insert(id, Handle { state:HandleState::Open {
+                role, gate:protocol::RateGate::new(Instant::now(), 32, 1024*1024),
+                notify:protocol::RateGate::new(Instant::now(), 10, 16*1024),
+                requests:protocol::RequestGate::default(), invalid:0, pending_state:None, install_activity:None,
+            }});
+        }
+        let (one, mut rx1) = mpsc::channel(8);
+        let (two, mut rx2) = mpsc::channel(8);
+        let (observer, mut rx3) = mpsc::channel(8);
+        manager.senders.extend([(1,one),(2,two),(3,observer)]);
+
+        fixture(&a, 62); // visible non-ARM tool cannot become the global default
+        manager.frame(1, state(true,false)).await;
+        expect_rows(&mut rx1,&[]); expect_rows(&mut rx2,&[]);
+        assert!(matches!(review(), Err(wine_cellar::TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged))));
+
+        manager.frame(1, state(true,true)).await;
+        fs::rename(&a, tmp.path().join("old-x64")).unwrap();
+        fixture(&a, 183);
+        manager.frame(1, state(true,false)).await; // same backend row; task completed
+        expect_rows(&mut rx1,&[KEY]); expect_rows(&mut rx2,&[KEY]);
+        let (plan, original) = review().unwrap();
+        assert_eq!(plan.action, CompatWriteAction::SetGlobalDefault{tool:Some(KEY.into())});
+        for id in [1,2] {
+            assert!(manager.matches_shown_registration_for(id, &plan.action, original.as_ref(), true));
+        }
+        assert!(!manager.matches_shown_registration_for(3, &plan.action, original.as_ref(), true));
+        manager.frame(1, state(true,false)).await;
+        assert!(rx1.try_recv().is_err() && rx2.try_recv().is_err(), "state echo must not trigger another request");
+
+        manager.frame(1, state(true,true)).await;
+        fs::rename(&a, tmp.path().join("prior-arm")).unwrap(); // keep original inode alive
+        fixture(&a, 183);
+        let (_, replacement) = review().unwrap();
+        assert!(!original.as_ref().unwrap().is_current(KEY, &catalog(Some(&root)).unwrap()));
+        assert!(!manager.matches_shown_registration_for(1,&plan.action,replacement.as_ref(),true));
+        manager.frame(1, state(true,false)).await;
+        expect_rows(&mut rx1,&[KEY]); expect_rows(&mut rx2,&[KEY]);
+        assert!(!manager.matches_shown_registration_for(1,&plan.action,original.as_ref(),true));
+        assert!(manager.matches_shown_registration_for(2,&plan.action,replacement.as_ref(),true));
+
+        manager.frame(1, state(true,true)).await;
+        fixture(&dirs.join("B"), 183); // identical key and label, second physical registration
+        manager.frame(1, state(true,false)).await;
+        expect_rows(&mut rx1,&[]); expect_rows(&mut rx2,&[]);
+        assert!(matches!(review(), Err(wine_cellar::TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged))));
+        assert!(rx3.try_recv().is_err(), "observer must not receive a tool list");
+
+        fs::rename(dirs.join("B"), tmp.path().join("retired-B")).unwrap();
+        manager.frame(1, state(false,false)).await; // use real host scan, not backend row names
+        expect_rows(&mut rx1,&[KEY]); expect_rows(&mut rx2,&[KEY]);
+        for stale_root in [Some(root.join("absent")), None] {
+            manager.config.steam_root = Some(root.clone());
+            assert!(manager.refresh_manager_selections(1).await);
+            expect_rows(&mut rx1,&[KEY]); expect_rows(&mut rx2,&[KEY]);
+            manager.config.steam_root = stale_root;
+            // Even if a display snapshot still exists, failed refresh grants nothing.
+            assert!(manager.refresh_manager_selections(1).await);
+            assert!(manager.shown_registrations.is_empty());
+            assert!(rx1.try_recv().is_err() && rx2.try_recv().is_err());
+        }
+    }
+
     fn synthetic_install_catalog(release: Value, checking: bool, checked: Option<u64>) -> Value {
         json!({"type":"UpdateState","app_state":{
             "available_flavors":[{"flavor":"Luxtorpeda","releases":[release]}],
@@ -3928,7 +4108,7 @@ mod tests {
         manager.handles.insert(1,Handle { state:HandleState::Open {
             role:Role::Manager,gate:protocol::RateGate::new(t0,1,1024*1024),
             notify:protocol::RateGate::new(t0,10,16*1024),requests:protocol::RequestGate::default(),
-            invalid:0,pending_state:None,
+            invalid:0,pending_state:None,install_activity:None,
         }});
         let first=synthetic_release(201);
         let second=synthetic_release(202);
@@ -4145,6 +4325,7 @@ mod tests {
                     requests: protocol::RequestGate::default(),
                     invalid: 0,
                     pending_state: None,
+                    install_activity: None,
                 },
             },
         );
@@ -4160,6 +4341,7 @@ mod tests {
                     requests: protocol::RequestGate::default(),
                     invalid: 0,
                     pending_state: None,
+                    install_activity: None,
                 },
             },
         );
