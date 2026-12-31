@@ -4,6 +4,8 @@ mod egl;
 mod navigation;
 pub(crate) use navigation::Navigation;
 mod seat;
+#[cfg(test)]
+pub(crate) use seat::GameSeatFixture;
 pub(crate) mod text;
 use crate::odin_sway::text_target::{self, FloatingPlacement, Guard, Owner, ShortcutBatteryWindow};
 pub(crate) use crate::odin_sway::text_target::ShortcutBatteryScope;
@@ -204,6 +206,19 @@ pub(crate) use client::text_request::TextRequestKey;
 pub(crate) struct KeyboardTarget {
     pub owner: Owner,
     pub floating: Option<TextRequestKey>,
+    // Explicit request kind: a native text method may be Active behind a
+    // Steamworks password dialog. That alone is not an ordinary hotkey draft.
+    ordinary_hotkey_draft: bool,
+}
+
+impl KeyboardTarget {
+    pub(crate) fn steamworks(owner: Owner, floating: Option<TextRequestKey>) -> Self {
+        Self { owner, floating, ordinary_hotkey_draft: false }
+    }
+
+    pub(crate) fn hotkey(owner: Owner, probe: bool) -> Self {
+        Self { owner, floating: None, ordinary_hotkey_draft: !probe && owner != Owner::Demo }
+    }
 }
 
 pub(crate) enum Message {
@@ -1190,7 +1205,9 @@ fn worker(
         // This controls geometry polling only. Commits retain their independent
         // peer/field/focus verification and protected-input checks.
         let xwayland = target.as_ref().is_some_and(Guard::floating_is_xwayland);
-        state.seat = Default::default();
+        state.seat = seat::Input::for_draft_route(
+            keyboard.as_ref().is_some_and(|request| request.ordinary_hotkey_draft),
+        );
         if policy.bind_seat {
             state.seat.bind(&globals, &q);
         }

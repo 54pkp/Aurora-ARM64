@@ -2367,7 +2367,9 @@ impl Drawer {
         let has_swaysock = std::env::var_os("SWAYSOCK").is_some_and(|v| !v.is_empty());
         let owner = steamworks_keyboard_owner(&req, has_swaysock);
         let floating = (req.floating && req.rect.is_some()).then(|| req.key());
-        let keyboard = owner.map(|owner| KeyboardTarget { owner, floating });
+        // Steamworks request kinds (including passwords) keep their existing
+        // input policy. Only the manual native Guide+X editor opts in.
+        let keyboard = owner.map(|owner| KeyboardTarget::steamworks(owner, floating));
         let mut drawer = Self::open(main, app, Press::ToggleOsk, keyboard, false, bridge_owned, &mut warm_pool)?;
         drawer.bind_steamworks_editor(req, Self::keyboard_epoch(app));
         Ok(drawer)
@@ -6420,7 +6422,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             } else {
                 None
             };
-            match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget { owner, floating: None }), probe, from_bridge, &mut layer.warm) {
+            match Drawer::open(main, app, key, keyboard.map(|owner| KeyboardTarget::hotkey(owner, probe)), probe, from_bridge, &mut layer.warm) {
                 Ok(mut drawer) => {
                     drawer.bind_sound_owner(&bp, app);
                     drawer.claim_open_bridge(layer.controller.as_mut(), acquire_drawer_bridge);
@@ -6535,7 +6537,7 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             let capture_current = retired.osk_after_close.as_ref().and_then(|handoff| handoff.capture.as_ref())
                 .is_none_or(|epoch| layer.controller.as_ref().is_some_and(|bridge| bridge.accepts_capture(epoch)));
             match retired.finish(&mut bp, can_open_overlay && !layer.paused && capture_current, |owner, owned| {
-                Drawer::open(main, app, Press::ToggleOsk, Some(KeyboardTarget { owner, floating: None }), probe, owned, &mut layer.warm)
+                Drawer::open(main, app, Press::ToggleOsk, Some(KeyboardTarget::hotkey(owner, probe)), probe, owned, &mut layer.warm)
             }) {
                 Ok(mut next) => {
                     if let Some(keyboard) = &mut next {

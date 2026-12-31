@@ -725,10 +725,6 @@ impl RootCollectionPlan {
 
 #[derive(Clone, Copy, PartialEq)]
 struct RootCollectionStamp {
-    view: Rect,
-    scale: u32,
-    pixels: u32,
-    strip_unit: Option<u32>,
     scope: Option<FilterScope>,
     sort: Option<CollectionSort>,
 }
@@ -739,25 +735,31 @@ struct RootCollectionCache {
     plan: std::sync::Arc<RootCollectionPlan>,
 }
 
+impl RootCollectionCache {
+    fn matches(&self, source: &std::sync::Arc<LibraryModel>, stamp: RootCollectionStamp) -> bool {
+        // Do not accept an equal card count, signature, or recycled address.
+        self.stamp == stamp
+            && self.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
+    }
+}
+
 fn root_collection_sort_for_model(ctx: &egui::Context, model: &LibraryModel) -> Option<CollectionSort> {
     model.root_collection_sort_scope().map(|scope| root_collection_sort(ctx, scope.owner))
 }
 
 fn root_collection_plan(
-    ui: &Ui, in_game: bool, view: Rect, scale: f32, strip_unit: Option<f32>,
-    source: &std::sync::Arc<LibraryModel>,
+    ui: &Ui, in_game: bool, source: &std::sync::Arc<LibraryModel>,
 ) -> std::sync::Arc<RootCollectionPlan> {
     let key = Id::unique(("bp-library-root-collection-plan", ui.ctx().viewport_id(), in_game));
+    // The plan is only the order and identity index. The live draw still
+    // computes clips, hit rectangles and strip geometry on every frame.
     let stamp = RootCollectionStamp {
-        view, scale: scale.to_bits(), pixels: ui.ctx().pixels_per_point().to_bits(),
-        strip_unit: strip_unit.map(f32::to_bits), scope: source.root_collection_sort_scope(),
+        scope: source.root_collection_sort_scope(),
         sort: root_collection_sort_for_model(ui.ctx(), source),
     };
-    // The retained allocation is the exact, immutable filtered model. Never
-    // accept a recycled address, signature or equal card count as identity.
+    // The retained allocation is the exact, immutable filtered model.
     if let Some(entry) = ui.data(|d| d.get_temp::<std::sync::Arc<RootCollectionCache>>(key))
-        && entry.stamp == stamp
-        && entry.source.upgrade().is_some_and(|old| std::sync::Arc::ptr_eq(&old, source))
+        && entry.matches(source, stamp)
     {
         return std::sync::Arc::clone(&entry.plan);
     }
@@ -2708,7 +2710,7 @@ pub(crate) fn draw(
     }
     let strip_unit = responsive.filter(|_| !model.search_open
         && model.search_query.is_empty() && model.drilled_collection.is_none());
-    let root_plan = root.then(|| root_collection_plan(ui, bp.in_game(), f.view, f.s, strip_unit, model));
+    let root_plan = root.then(|| root_collection_plan(ui, bp.in_game(), model));
     let root_collections = root_plan.as_deref().map(|plan| RootCollectionView { model, plan });
     let returned_collection = if returned_hidden.is_none() {
         live_collection_scope.and_then(|(owner, login)| take_nested_collection_return(bp, ui, model, owner, login, root_collections))
@@ -16983,15 +16985,22 @@ mod tests {
         model
     }
 
+    fn w52_root_raw_input(screen: Rect, density: f32) -> egui::RawInput {
+        let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(density);
+        raw
+    }
+
     fn w52_root_plan_frame(
-        ctx: &egui::Context, source: &std::sync::Arc<LibraryModel>,
-        view: Rect, scale: f32, strip: Option<f32>, in_game: bool,
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        source: &std::sync::Arc<LibraryModel>, screen: Rect, density: f32, in_game: bool,
     ) -> std::sync::Arc<RootCollectionPlan> {
         let mut result = None;
-        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
-            result = Some(root_collection_plan(ui, in_game, view, scale, strip, source));
+        let mut frame = ctx.run_ui(w52_root_raw_input(screen, density), |ui| {
+            result = Some(root_collection_plan(ui, in_game, source));
         });
-        crate::test_textures::finish_frame(&ctx, &mut frame);
+        textures.finish(&mut frame);
+        assert_eq!(frame.pixels_per_point, density);
         result.expect("root projection")
     }
 
@@ -17001,12 +17010,21 @@ mod tests {
 
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let view = screen.shrink(24.0);
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut plan_frame = |source: &Arc<LibraryModel>, rect, density, in_game| {
+            w52_root_plan_frame(&ctx, &mut textures, source, rect, density, in_game)
+        };
 
         let source = Arc::new(w52_synthetic_root_collections());
-        let base = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
-        for _ in 0..128 {
-            assert!(Arc::ptr_eq(&base, &w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false)));
+        let base = plan_frame(&source, screen, 1.0, false);
+        for i in 0..128 {
+            let plan = if i % 2 == 0 {
+                plan_frame(&source, compact, 1.5, false)
+            } else {
+                plan_frame(&source, screen, 1.0, false)
+            };
+            assert!(Arc::ptr_eq(&base, &plan), "resize and DPR changes reuse the exact plan");
         }
         assert_eq!(Arc::strong_count(&source), 1, "cache retains only a weak source");
         for sort in [CollectionSort::NameAscending, CollectionSort::NameDescending,
@@ -17014,7 +17032,7 @@ mod tests {
         {
             set_root_collection_sort(&ctx, 7, sort);
             let expected = root_collection_order(&source.collections, sort);
-            let plan = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
+            let plan = plan_frame(&source, screen, 1.0, false);
             let cards = RootCollectionView { model: &source, plan: &plan };
             assert_eq!(plan.order, expected);
             assert!(cards.iter().zip(&expected).all(|(card, &i)| std::ptr::eq(card, &source.collections[i])));
@@ -17022,7 +17040,7 @@ mod tests {
             assert!(plan.supports_responsive);
         }
 
-        let before = w52_root_plan_frame(&ctx, &source, view, 1.0, Some(1.0), false);
+        let before = plan_frame(&source, screen, 1.0, false);
         assert!(!Arc::ptr_eq(&base, &before), "sort changes the plan with the same Arc");
         let mut filtered = (*source).clone();
         filtered.controller_full_only = true;
@@ -17038,7 +17056,7 @@ mod tests {
         };
         let scope = filtered.filter_scope.unwrap();
         let filtered = Arc::new(filtered);
-        let reprojected = w52_root_plan_frame(&ctx, &filtered, view, 1.0, Some(1.0), false);
+        let reprojected = plan_frame(&filtered, screen, 1.0, false);
         let cards = RootCollectionView { model: &filtered, plan: &reprojected };
         assert_eq!(cards.len(), source.collections.len());
         assert!(!Arc::ptr_eq(&before, &reprojected));
@@ -17048,40 +17066,43 @@ mod tests {
         let anchor = RootCollectionAnchor { scope, id, index: 0, following: Some(next), preceding: None };
         assert_eq!(anchor.replacement(cards, Some(id)), Some(next));
 
-        for (other_view, other_scale, other_strip, other_in_game) in [
-            (view.translate(vec2(1.0, 0.0)), 1.0, Some(1.0), false),
-            (view, 1.15, Some(1.0), false),
-            (view, 1.0, None, false),
-            (view, 1.0, Some(1.0), true),
-        ] {
-            let prior = w52_root_plan_frame(&ctx, &filtered, view, 1.0, Some(1.0), false);
-            let changed = w52_root_plan_frame(&ctx, &filtered, other_view, other_scale, other_strip, other_in_game);
-            assert!(!Arc::ptr_eq(&prior, &changed));
-            assert_eq!(prior.order, changed.order, "layout never reorders identities");
-        }
+        let changed_geometry = plan_frame(&filtered, compact, 1.5, false);
+        assert!(Arc::ptr_eq(&reprojected, &changed_geometry));
+        let other_surface = plan_frame(&filtered, screen, 1.0, true);
+        assert!(!Arc::ptr_eq(&reprojected, &other_surface));
+        assert_eq!(reprojected.order, other_surface.order);
+        assert!(Arc::ptr_eq(&reprojected, &plan_frame(&filtered, screen, 1.0, false)));
 
         let mut reopened = (*filtered).clone();
         reopened.filter_scope = Some(FilterScope { epoch: scope.epoch + 1, ..scope });
         let reopened = Arc::new(reopened);
-        let reopened_plan = w52_root_plan_frame(&ctx, &reopened, view, 1.0, Some(1.0), false);
+        let reopened_plan = plan_frame(&reopened, screen, 1.0, false);
         assert!(!Arc::ptr_eq(&reprojected, &reopened_plan));
         assert_eq!(anchor.replacement(RootCollectionView { model: &reopened, plan: &reopened_plan }, Some(id)), None);
+
+        let mut other_account = (*reopened).clone();
+        other_account.filter_scope = Some(FilterScope { owner: 71, ..scope });
+        let other_account = Arc::new(other_account);
+        let other_plan = plan_frame(&other_account, screen, 1.0, false);
+        assert!(!Arc::ptr_eq(&reopened_plan, &other_plan));
+        assert!(other_plan.first_owned.is_none(), "the prior account's cards are not admitted");
     }
 
     fn w52_render_root_projection(
-        source: &std::sync::Arc<LibraryModel>, scale: f32, strip: Option<f32>, cached: bool,
-        preferred: Id, focused: Id,
-    ) -> (f32, Rect) {
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
-        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1920.0, 1003.0));
+        renderer: (&egui::Context, &mut crate::test_textures::FrameTextures),
+        source: &std::sync::Arc<LibraryModel>, width: f32, density: f32,
+        scale: f32, strip: Option<f32>, cached: bool, focused: Id,
+    ) -> ((f32, Rect, Option<Id>), Option<std::sync::Arc<RootCollectionPlan>>) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(width, 1003.0));
         let theme = Theme::default();
-        let ctx = egui::Context::default();
+        let (ctx, textures) = renderer;
         let mut bp = BigPicture::default();
         bp.focus.current = Some(focused);
         let mut geometry = None;
-        let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+        let mut frame = ctx.run_ui(w52_root_raw_input(screen, density), |ui| {
             bp.focus.begin(ui, None, false);
-            let plan = if cached { Some(root_collection_plan(ui, false, view, scale, strip, source)) } else { None };
+            let plan = cached.then(|| root_collection_plan(ui, false, source));
             let mut input = base_draw_input(view, &theme);
             input.scale = scale;
             input.strip_unit = strip;
@@ -17090,28 +17111,47 @@ mod tests {
                 input.root_collections = Some(RootCollectionView { model: source, plan });
             }
             let (height, action) = draw_inner(&mut bp, ui, input, source);
-            assert!(action.is_none());
-            assert_eq!(bp.preferred, Some(preferred));
-            assert_eq!(bp.focus.current, Some(focused));
-            let rect = bp.focus.focused().expect("controller can find a remote key").0;
-            assert!(rect.is_positive() && !rect.intersects(view));
-            geometry = Some((height, rect));
+            geometry = Some((height, action, bp.preferred, bp.focus.current, bp.focus.focused().map(|hit| hit.0), plan));
         });
-        crate::test_textures::finish_frame(&ctx, &mut frame);
-        geometry.expect("actual root layout registered focus")
+        textures.finish(&mut frame);
+        let (height, action, preferred, current, rect, plan) = geometry.expect("actual root layout");
+        assert!(action.is_none());
+        assert_eq!(current, Some(focused));
+        let rect = rect.expect("controller can find a remote key");
+        assert!(rect.is_positive() && !rect.intersects(view));
+        ((height, rect, preferred), plan)
     }
 
     #[test]
     fn w52_root_collection_projection_keeps_preferred_hit_extent_at_four_scales() {
-        let source = std::sync::Arc::new(w52_synthetic_root_collections());
+        use crate::test_textures::FrameTextures;
+        use std::sync::Arc;
+
+        let source = Arc::new(w52_synthetic_root_collections());
         let expected = root_collection_order(&source.collections, CollectionSort::NameAscending);
         let preferred = collection_card_id(&source.collections[expected[0]].key);
         let focused = collection_card_id(&source.collections[expected[1500]].key);
-        for scale in [1.0, 1.15, 1.25, 1.50] {
-            for strip in [None, Some(scale)] {
-                let fresh = w52_render_root_projection(&source, scale, strip, false, preferred, focused);
-                let cached = w52_render_root_projection(&source, scale, strip, true, preferred, focused);
-                assert_eq!(fresh, cached, "both layout paths keep extent and hit geometry");
+
+        let fresh_ctx = egui::Context::default();
+        let cached_ctx = egui::Context::default();
+        let mut fresh_textures = FrameTextures::default();
+        let mut cached_textures = FrameTextures::default();
+        let mut original_plan = None;
+        for (width, density) in [(1920.0, 1.0), (1000.0, 1.5)] {
+            for scale in [1.0, 1.15, 1.25, 1.50] {
+                for strip in [None, Some(scale)] {
+                    let (fresh, _) = w52_render_root_projection(
+                        (&fresh_ctx, &mut fresh_textures), &source, width, density, scale, strip, false, focused,
+                    );
+                    let (cached, plan) = w52_render_root_projection(
+                        (&cached_ctx, &mut cached_textures), &source, width, density, scale, strip, true, focused,
+                    );
+                    assert_eq!(fresh, cached, "both draw paths keep live extent and hit geometry");
+                    assert_eq!(cached.2, Some(preferred));
+                    let plan = plan.expect("cached draw uses the retained plan");
+                    let original = original_plan.get_or_insert_with(|| Arc::clone(&plan));
+                    assert!(Arc::ptr_eq(original, &plan), "window, DPR, scale and strip changes do not rebuild");
+                }
             }
         }
     }
