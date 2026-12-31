@@ -5145,8 +5145,12 @@ mod tests {
         let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
         app.client=client::Client::from_sender(tx); app.demo=false;
         let owner=76_561_198_000_000_011_u64; let peer=owner+1; let epoch=4;
+        struct FrameText {
+            labels: Vec<String>,
+            fully_painted_retry: usize,
+        }
         fn frame(ctx:&egui::Context, textures:&mut crate::test_textures::FrameTextures,
-            bp:&mut BigPicture, app:&mut crate::app::SteamApp, scale:f32, now:&mut f64, press:bool) -> Vec<String> {
+            bp:&mut BigPicture, app:&mut crate::app::SteamApp, scale:f32, now:&mut f64, press:bool) -> FrameText {
             *now+=0.3;
             let screen=Rect::from_min_size(pos2(0.,0.),vec2(1600.*scale,1300.*scale));
             let mut out=ctx.run_ui(egui::RawInput{focused:true,time:Some(*now),screen_rect:Some(screen),..Default::default()},|ui|{
@@ -5163,9 +5167,25 @@ mod tests {
                 let first:Vec<_>=bp.preferred.into_iter().collect();
                 bp.focus.end(&first,Id::NULL);
             });
-            textures.with_frame(&mut out,|_,out|out.shapes.iter().filter_map(|s|match &s.shape {
-                egui::Shape::Text(t)=>Some(t.galley.job.text.clone()),_=>None
-            }).collect())
+            textures.with_frame(&mut out, |_, out| {
+                // Steam's Zoo button paints its icon and localised caption as
+                // one galley. Demand the exact, fully visible action, not a
+                // bare label or a substring from some other status text.
+                let caption = format!("{}  {}", icons::REFRESH, t!("Retry"));
+                let mut observed = FrameText { labels: Vec::new(), fully_painted_retry: 0 };
+                for entry in &out.shapes {
+                    if let egui::Shape::Text(text) = &entry.shape {
+                        let label = &text.galley.job.text;
+                        if label == &caption && !text.galley.elided
+                            && entry.clip_rect.contains_rect(text.visual_bounding_rect())
+                        {
+                            observed.fully_painted_retry += 1;
+                        }
+                        observed.labels.push(label.clone());
+                    }
+                }
+                observed
+            })
         }
         for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] { for scale in [1.,1.5] {
             i18n::set_language(lang);
@@ -5199,31 +5219,54 @@ mod tests {
                 assert!(bp.focus.exists(tile)); bp.focus.current=Some(tile);
                 frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
                 assert_eq!(bp.page(),Page::ProfileBadges(peer));
-                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
-                assert!(labels.iter().any(|s|s==t!("Retry")));
-                while rx.try_recv().is_ok() {}
+                let shown=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert_eq!(shown.fully_painted_retry, 1);
+                let caption = format!("{}  {}", icons::REFRESH, t!("Retry"));
+                while let Ok(command) = rx.try_recv() {
+                    assert!(!matches!(command, Command::LoadBadges { .. }), "a cached failure must not auto-retry");
+                }
                 let key=bp.profile.badge_visit(&app.state,bp.page_focus_epoch,peer).unwrap();
-                bp.focus.current=Some(Id::unique(("bp-prof-retry-badges",key)));
+                let retry_id = Id::unique(("bp-prof-retry-badges", key));
+                assert!(bp.focus.exists(retry_id));
+                bp.focus.current=Some(retry_id);
                 frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
-                frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                let waiting=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                assert!(!waiting.labels.iter().any(|s|s==&caption));
                 assert!(matches!(rx.try_recv(),Ok(Command::LoadBadges{steam_id}) if steam_id==peer));
                 assert!(rx.try_recv().is_err(),"no duplicate, comments, reviews or other target read");
+
+                // An unrelated peer's late failure cannot re-arm this action.
+                observe(&mut bp,&mut app,Event::Badges {
+                    steam_id: peer + 1, result: Err("operation timed out".into()),
+                });
+                let waiting=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(!waiting.labels.iter().any(|s|s==&caption));
+                assert!(rx.try_recv().is_err(), "no implicit retry for either peer");
+
                 observe(&mut bp,&mut app,err("private"));
-                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
-                assert!(labels.iter().any(|s|s==t!("These badges are hidden")));
-                assert!(!labels.iter().any(|s|s==t!("Retry")));
+                bp.focus.current=Some(retry_id); // Deliberately replay the retired target, not Back.
+                let hidden=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,true);
+                assert!(hidden.labels.iter().any(|s|s==t!("These badges are hidden")));
+                assert!(!hidden.labels.iter().any(|s|s==t!("Retry") || s==&caption));
+                assert!(!bp.focus.exists(retry_id));
+                assert!(rx.try_recv().is_err(), "private result cannot inherit the old Retry action");
                 observe(&mut bp,&mut app,Event::Badges{steam_id:peer,result:Ok(model::Badges{level:0,..Default::default()})});
-                let labels=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
-                assert!(labels.iter().any(|s|s==&t!("Level {n}",n=0)));
+                let success=frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
+                assert!(success.labels.iter().any(|s|s==&t!("Level {n}",n=0)));
+                assert!(!success.labels.iter().any(|s|s==&caption));
                 bp.back(now+0.1);assert_eq!(bp.page(),Page::Profile(peer));assert_eq!(bp.focus.current,Some(tile));
+                // Reintroduce an otherwise retryable failure after leaving the old visit.
+                observe(&mut bp,&mut app,err("operation timed out"));
+                assert!(!bp.profile.retry_badges(&app.state,&app.client,key,bp.page_focus_epoch));
                 observe(&mut bp,&mut app,Event::LoggedIn{steam_id:owner+10,account:"fixture-next".into()});
                 assert!(!bp.profile.retry_badges(&app.state,&app.client,key,bp.page_focus_epoch));
+                assert!(rx.try_recv().is_err(), "back and owner change retire the retry ticket");
             } else {
-                assert!(labels.iter().any(|s|s==t!("Unknown")));
+                assert!(labels.labels.iter().any(|s|s==t!("Unknown")));
                 let stamp=|status,game| Event::LibraryFriendPresence{owner,epoch,deltas:vec![client::state::LibraryFriendPresenceDelta{
                     peer,status:Some(Some(status)),game:client::state::LibraryFriendGameDelta::Known(game)}]};
                 observe(&mut bp,&mut app,stamp(model::PersonaState::Offline,None));
-                assert!(frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false).iter().any(|s|s==t!("Offline")));
+                assert!(frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false).labels.iter().any(|s|s==t!("Offline")));
                 observe(&mut bp,&mut app,stamp(model::PersonaState::Online,Some(17)));
                 frame(&ctx,&mut textures,&mut bp,&mut app,scale,&mut now,false);
                 assert!(bp.focus.exists(Id::unique(("bp-prof-ingame",peer,17_u32))));
