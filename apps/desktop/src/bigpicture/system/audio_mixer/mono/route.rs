@@ -229,6 +229,23 @@ impl Graph {
         }
         Some(Target { node, device_id, device_serial, ports })
     }
+    // Wire device Route params are the selected hardware route (not EnumRoute
+    // choices or FL/FR graph ports). Never identify a jack by its sink label.
+    fn host_port_matches(&self, target: &Target, expected: Option<&str>) -> bool {
+        let Some(device) = unique(self.rows.iter().filter(|r| interface(r, "Device")
+            && id(r) == Some(target.device_id) && serial(&props(r)["object.serial"]) == Some(target.device_serial)))
+            else { return false };
+        let Some(routes) = device.pointer("/info/params/Route").and_then(Value::as_array) else { return false };
+        if routes.iter().any(|r| !matches!(r["direction"].as_str(), Some("Input" | "Output"))) { return false; }
+        let mut outputs = routes.iter().filter(|r| r["direction"] == "Output");
+        let Some(name) = expected else { return outputs.next().is_none() };
+        let Some(node) = self.node_row(&target.node.name) else { return false };
+        let Some(profile_device) = integer(&props(node)["card.profile.device"]) else { return false };
+        if outputs.clone().any(|r| integer(&r["device"]).is_none()) { return false; }
+        unique(outputs.filter(|r| integer(&r["device"]) == Some(profile_device)))
+            .is_some_and(|r| r["name"].as_str() == Some(name) && r["available"].as_str() != Some("no"))
+    }
+
     fn playback_readback(&self, target: &Target, inlet: &Node, outlet: &Node) -> Readback {
         // The owned pair is already proven. Prove the *upstream* side as
         // well: the default is not evidence for an independently routed app.
@@ -454,6 +471,8 @@ impl RestoreAuthority {
 
 #[derive(Debug)]
 struct Plan {
+    // None only in unbound pure graph fixtures; runtime always binds a verified port (including portless).
+    physical_port: Option<Option<String>>,
     target: Target,
     authority: Authority,
     configured: Option<String>,
@@ -467,15 +486,27 @@ impl Plan {
         let target = graph.physical(&graph.default)?;
         let group = format!("{PREFIX}{unique_token}");
         Some(Self {
-            target, authority: graph.authority.clone(), configured: graph.configured.clone(),
+            physical_port: None, target, authority: graph.authority.clone(), configured: graph.configured.clone(),
             inlet: format!("{group}.in"), outlet: format!("{group}.out"), group,
         })
+    }
+    fn for_output(graph: &Graph, token: &str, output: &super::PhysicalOutput) -> Option<Self> {
+        let mut plan = Self::new(graph, token)?;
+        // Pulse indices and Wire node ids are different namespaces. The
+        // pinned local server, object.serial, exact native name and selected
+        // physical port join the two independent, current observations.
+        if graph.authority.pulse != output.target.server.cookie
+            || plan.target.node.serial != output.target.serial || plan.target.node.name != output.target.name
+            || !graph.host_port_matches(&plan.target, output.port.as_deref()) { return None; }
+        plan.physical_port = Some(output.port.clone());
+        Some(plan)
     }
     fn same_policy(&self, graph: &Graph) -> bool {
         graph.authority == self.authority && graph.configured == self.configured
     }
     fn same_target(&self, graph: &Graph) -> bool {
         graph.physical(&self.target.node.name).as_ref() == Some(&self.target)
+            && self.physical_port.as_ref().is_none_or(|port| graph.host_port_matches(&self.target, port.as_deref()))
     }
     fn argv(&self) -> Vec<String> {
         // The loopback common layout is one MONO channel. PipeWire converts
@@ -677,9 +708,20 @@ mod runtime {
         f.take(cap + 1).read_to_end(&mut bytes).ok()?;
         (current() && bytes.len() as u64 <= cap).then_some(bytes)
     }
-    fn observe(current: &impl Fn()->bool) -> Option<Graph> {
+    fn local_peer(want: &super::super::PhysicalOutput) -> Option<String> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let root = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR")?);
+        if !root.is_absolute() { return None; }
+        let owner = std::fs::symlink_metadata(&root).ok()?;
+        let path = root.join("pulse").join("native");
+        let socket = std::fs::symlink_metadata(&path).ok()?;
+        (owner.is_dir() && socket.file_type().is_socket() && socket.uid() == owner.uid()
+            && socket.dev() == want.target.server.socket_device && socket.ino() == want.target.server.socket_inode)
+            .then(|| path.to_str().map(|p| format!("unix:{p}"))).flatten()
+    }
+    fn observe(peer: &str, current: &impl Fn()->bool) -> Option<Graph> {
         let dump = output("/usr/bin/pw-dump",&["-N".into()],DUMP_LIMIT,current)?;
-        let raw = output("/usr/bin/pactl",&["info".into()],65536,current)?;
+        let raw = output("/usr/bin/pactl",&["--server".into(),peer.to_owned(),"info".into()],65536,current)?;
         let text = std::str::from_utf8(&raw).ok()?;
         let (pulse, sink, _) = super::super::super::settings_audio_server_info(text)?;
         Graph::parse(&dump,pulse,sink?)
@@ -690,6 +732,7 @@ mod runtime {
     }
 
     pub(crate) struct Lease {
+        peer: String,
         plan: Plan,
         child: Child,
         inlet: Option<Node>,
@@ -700,15 +743,18 @@ mod runtime {
         _exclusive: Exclusive,
     }
     impl Lease {
-        pub(crate) fn activate(current: &impl Fn()->bool) -> Result<Self, bool> {
+        pub(crate) fn activate(want: &super::super::PhysicalOutput, current: &impl Fn()->bool) -> Result<Self, bool> {
+            let live = || current() && want.current(Instant::now());
+            if !live() { return Err(false); }
             let exclusive = Exclusive::take().ok_or(false)?;
-            let graph = observe(current).ok_or(false)?;
+            let peer = local_peer(want).ok_or(false)?;
+            let graph = observe(&peer, &live).ok_or(false)?;
             let token = format!("{}-{}", std::process::id(), NEXT.fetch_add(1,Ordering::Relaxed));
-            let plan = Plan::new(&graph,&token).ok_or(false)?;
-            if !current() { return Err(false); }
+            let plan = Plan::for_output(&graph,&token,want).ok_or(false)?;
+            if !live() || local_peer(want).as_deref() != Some(peer.as_str()) { return Err(false); }
             let child = command("/usr/bin/pw-loopback").args(plan.argv()).stdout(Stdio::null()).spawn().map_err(|_| false)?;
             let mut lease = Self {
-                plan,
+                peer, plan,
                 child,
                 inlet: None,
                 outlet: None,
@@ -717,15 +763,15 @@ mod runtime {
                 restore_deadline: Instant::now(),
                 _exclusive: exclusive,
             };
-            if !lease.start(current) { return Err(!lease.release()); }
+            if !lease.start(want, current) { return Err(!lease.release()); }
             Ok(lease)
         }
         fn alive(&mut self) -> bool { matches!(self.child.try_wait(), Ok(None)) }
-        fn start(&mut self, current: &impl Fn()->bool) -> bool {
+        fn start(&mut self, want: &super::super::PhysicalOutput, current: &impl Fn()->bool) -> bool {
             let until = Instant::now() + Duration::from_secs(3);
             let pid = self.child.id();
             while current() && Instant::now() < until && self.alive() {
-                if let Some(graph) = observe(current) {
+                if let Some(graph) = observe(&self.peer, current) {
                     if !self.plan.same_policy(&graph) || !self.plan.same_target(&graph)
                         || (graph.default != self.plan.target.node.name && graph.default != self.plan.inlet) {
                         return false;
@@ -735,7 +781,7 @@ mod runtime {
                         self.outlet = Some(outlet);
                         if !current() { return false; }
                         if graph.default != self.plan.inlet {
-                            if !set_default(&self.plan.inlet, current) {
+                            if !want.current(Instant::now()) || !set_default(&self.plan.inlet, current) {
                                 return false;
                             }
                             self.restore.published();
@@ -748,7 +794,7 @@ mod runtime {
                         let confirm_current = || current() && Instant::now() < confirm_until;
                         let mut saw_inlet_default = graph.default == self.plan.inlet;
                         while confirm_current() && self.alive() {
-                            let observed = observe(&confirm_current);
+                            let observed = observe(&self.peer, &confirm_current);
                             let readback = self.plan.activation_readback(
                                 observed.as_ref(), pid, self.inlet.as_ref(), self.outlet.as_ref(),
                                 &mut saw_inlet_default,
@@ -782,7 +828,7 @@ mod runtime {
             if !current() || !self.alive() {
                 return Readback::Revoked;
             }
-            let graph = observe(current);
+            let graph = observe(&self.peer, current);
             let readback = self.plan.readback(
                 graph.as_ref(), self.child.id(), self.inlet.as_ref(), self.outlet.as_ref(),
             );
@@ -813,7 +859,7 @@ mod runtime {
             let deadline = self.restore_deadline;
             let fresh = || authority.within_window(Instant::now(), deadline);
             let restored = if fresh() && self.alive() {
-                match observe(&fresh) {
+                match observe(&self.peer, &fresh) {
                     Some(graph) if fresh() => {
                         self.restore.release_target(&self.plan, &graph, pid,
                             self.inlet.as_ref(), self.outlet.as_ref())
@@ -834,7 +880,7 @@ mod runtime {
             let until = Instant::now() + Duration::from_millis(1500);
             let remaining = || until.saturating_duration_since(Instant::now());
             let settled = poll_release(remaining,
-                || self.plan.release_settled(observe(&|| Instant::now() < until).as_ref()),
+                || self.plan.release_settled(observe(&self.peer, &|| Instant::now() < until).as_ref()),
                 std::thread::sleep);
             restored && stopped && settled
         }
@@ -871,6 +917,40 @@ mod tests {
     }
     fn graph(rows:&[Value],name:&str) -> Option<Graph> {
         Graph::parse(&serde_json::to_vec(rows).unwrap(),7,name)
+    }
+    #[test]
+    fn w53_m34k_first_graph_cannot_substitute_reused_output_or_active_port() {
+        use super::super::PhysicalOutput;
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        let name = "alsa_output.card.stereo";
+        let mut rows = graph_rows();
+        rows[4]["info"]["props"]["card.profile.device"] = json!(0);
+        rows[3]["info"]["params"]["Route"] = json!([{"device":0,"direction":"Output","name":"speaker"}]);
+        let target = SettingsAudioTarget { kind: SettingsAudioKind::Output, index: 77, serial: 50,
+            name: name.into(), server: SettingsAudioServer { cookie:7, socket_device:1, socket_inode:2 } };
+        let witness = PhysicalOutput { target, port:Some("speaker".into()), epoch:0,
+            lease: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)), sampled_at: Instant::now() };
+        let plan = |r:&[Value], w:&PhysicalOutput| Plan::for_output(&graph(r,name).unwrap(),"fixture",w);
+        let original = plan(&rows,&witness).expect("distinct Pulse index and Wire id join by object.serial");
+        let mut switched = rows.clone();
+        switched[4]["info"]["props"]["object.serial"] = json!(150);
+        assert!(plan(&switched,&witness).is_none(), "same name and node number, different birth");
+        switched = rows.clone();
+        switched[3]["info"]["params"]["Route"][0]["name"] = json!("headphone");
+        assert!(plan(&switched,&witness).is_none());
+        assert!(!original.same_target(&graph(&switched,name).unwrap()));
+        let mut fresh = witness.clone();
+        fresh.port = Some("headphone".into());
+        assert!(plan(&switched,&fresh).is_some());
+        fresh.target.server.cookie += 1;
+        assert!(plan(&switched,&fresh).is_none());
+        switched[3]["info"]["params"]["Route"] = Value::Null;
+        assert!(plan(&switched,&witness).is_none());
+        let mut portless = witness.clone();
+        portless.port = None;
+        assert!(plan(&switched,&portless).is_none(), "unknown is not portless");
+        switched[3]["info"]["params"]["Route"] = json!([]);
+        assert!(plan(&switched,&portless).is_some());
     }
     fn create(rows:&mut Vec<Value>,plan:&Plan) {
         rows.extend([

@@ -1,6 +1,6 @@
 //! Launcher-owned, receipt-driven Mono Audio settings row.
 use super::*;
-use crate::bigpicture::system::audio_mixer::mono::{MonoController, MonoFailure, MonoSnapshot};
+use crate::bigpicture::system::audio_mixer::mono::{MonoController, MonoFailure, MonoSnapshot, PhysicalOutput};
 
 type Observed = MonoSnapshot;
 
@@ -53,8 +53,29 @@ struct EdgeFence {
     shown: Option<Presented>,
     last_request: Option<(Visit, u64)>,
     retire_pointer: bool,
+    off_output: Option<PhysicalOutput>,
 }
 impl EdgeFence {
+    // A refreshed sample of the exact same live lease is not a new route.
+    // Losing it even briefly retires the previous presentation and held edge.
+    fn observe_output(&mut self, actual: Observed, output: Option<&PhysicalOutput>, now: std::time::Instant) -> bool {
+        let needs_output = !actual.pending && !actual.enabled;
+        let current = output.filter(|o| needs_output && o.current(now));
+        let unchanged = match (&self.off_output, current) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.same_route(new),
+            _ => false,
+        };
+        if !unchanged { self.shown = None; }
+        self.off_output = current.cloned();
+        !needs_output || current.is_some()
+    }
+
+    fn output_current(&self, actual: Observed, output: Option<&PhysicalOutput>, now: std::time::Instant) -> bool {
+        actual.enabled || self.off_output.as_ref().zip(output)
+            .is_some_and(|(held, live)| live.current(now) && held.same_route(live))
+    }
+
     fn present_frame(&mut self, visit: Option<Visit>, actual: Observed, ctx: &egui::Context)
         -> (Option<Presented>, bool)
     {
@@ -133,12 +154,25 @@ fn readback_repaint(actual: Observed) -> Option<std::time::Duration> {
     }
 }
 
+// Projection of an existing managed observation only. Merely visiting this
+// row never starts a host probe or creates a route.
+fn current_output(bp: &BigPicture) -> Option<PhysicalOutput> {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { bp.sys_status.controls.mono_output_witness(std::time::Instant::now()) }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { let _ = bp; None }
+}
+
 pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
     let visit = Visit::capture(bp, ctx).filter(|_| crate::bigpicture::handoff::focused(ctx));
     let supported = native_supported();
+    let actual = bp.settings.mono_audio.controller.snapshot();
+    let output = if supported && visit.is_some() && !actual.enabled && !actual.pending {
+        current_output(bp)
+    } else { None };
     let panel = &mut bp.settings.mono_audio;
-    let actual = panel.controller.snapshot();
-    let (shown, down) = panel.edge.present_frame(visit.filter(|_| supported), actual, ctx);
+    let authorized = panel.edge.observe_output(actual, output.as_ref(), std::time::Instant::now());
+    let (shown, down) = panel.edge.present_frame(visit.filter(|_| supported && authorized), actual, ctx);
     let enabled = shown.is_some_and(|shown| !shown.blocked && !shown.actual.pending);
     // An idle page must retire a checked switch when the worker loses the
     // route. Repaint from shared readback only while this visit is visible and
@@ -151,15 +185,17 @@ pub(super) fn row(bp: &mut BigPicture, ctx: &egui::Context) -> Row {
     if shown.is_some_and(|shown| shown.blocked) && !actual.pending && !down {
         ctx.request_repaint();
     }
-    toggle_enabled(ROW_KEY, t!("Mono Audio"), &description(actual, supported, visit.is_some()),
+    toggle_enabled(ROW_KEY, t!("Mono Audio"), &description(actual, supported, visit.is_some() && authorized),
         actual.enabled, enabled, act(move |bp, f, ctx| {
             let Some(shown) = shown else { return; };
             let admitted = native_supported() && shown.frame == ctx.cumulative_frame_nr()
                 && shown.visit.current(bp, f, ctx);
+            let live = bp.settings.mono_audio.controller.snapshot();
+            let live_output = if !live.enabled && !live.pending { current_output(bp) } else { None };
             let panel = &mut bp.settings.mono_audio;
-            let live = panel.controller.snapshot();
-            if let Some(desired) = panel.edge.accept(shown, live, admitted) {
-                panel.controller.request_if_current(live, desired);
+            let same = panel.edge.output_current(live, live_output.as_ref(), std::time::Instant::now());
+            if let Some(desired) = panel.edge.accept(shown, live, admitted && same) {
+                panel.controller.request_if_current(live, desired, live_output);
             }
             // Repaint only from real receipt, no speculative checkmark.
             ctx.request_repaint();
@@ -171,6 +207,58 @@ mod tests {
     use super::*;
     fn visit() -> Visit {
         Visit { viewport: egui::ViewportId::ROOT, visit: 1, opened: 2, layout: [0; 5] }
+    }
+
+    #[test]
+    fn w53_m34k_mono_off_held_release_requires_current_physical_output() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        use crate::bigpicture::system::audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+        let now = std::time::Instant::now();
+        let target = SettingsAudioTarget {
+            server: SettingsAudioServer { cookie: 7, socket_device: 9, socket_inode: 11 },
+            kind: SettingsAudioKind::Output, index: 5, serial: 50, name: "equal-name".into(),
+        };
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let epoch = crate::bigpicture::system::Controls::settings_output_epoch();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let epoch = 0;
+        let a = PhysicalOutput { target, port: Some("speaker".into()), epoch,
+            lease: Arc::new(AtomicBool::new(true)), sampled_at: now };
+        let mut b = a.clone();
+        b.target.serial += 1; // recycled Pulse index and native name; same visible row
+        b.lease = Arc::new(AtomicBool::new(true));
+        let off = Observed::default();
+        let mut fence = EdgeFence::default();
+        let frame = |f: &mut EdgeFence, key: Option<Visit>, at, state, out: Option<&PhysicalOutput>, down, edge| {
+            let ok = f.observe_output(state, out, now);
+            f.present(key.filter(|_| ok), at, state, down, edge)
+        };
+        frame(&mut fence, Some(visit()), 1, off, Some(&a), false, false);
+        let held = frame(&mut fence, Some(visit()), 2, off, Some(&a), true, true).unwrap();
+        assert!(!held.blocked && !fence.output_current(off, Some(&b), now));
+        let released = frame(&mut fence, Some(visit()), 3, off, Some(&b), false, true).unwrap();
+        assert!(released.blocked);
+        assert_eq!(fence.accept(held, off, true), None);
+        assert_eq!(fence.accept(released, off, true), None);
+        assert!(frame(&mut fence, Some(visit()), 4, off, None, true, true).is_none());
+        let back = frame(&mut fence, Some(visit()), 5, off, Some(&b), false, true).unwrap();
+        assert_eq!(fence.accept(back, off, true), None);
+        frame(&mut fence, Some(visit()), 6, off, Some(&b), false, false);
+        let press = frame(&mut fence, Some(visit()), 7, off, Some(&b), true, true).unwrap();
+        assert!(!press.blocked);
+        let fresh = frame(&mut fence, Some(visit()), 8, off, Some(&b), false, true).unwrap();
+        assert!(fence.output_current(off, Some(&b), now));
+        assert_eq!(fence.accept(fresh, off, true), Some(true));
+        b.lease.store(false, std::sync::atomic::Ordering::Release);
+        assert!(!fence.output_current(off, Some(&b), now));
+        // Off revokes an already owned lease. Physical observation is normally
+        // absent because our virtual inlet, not the hardware, is default.
+        let on = Observed { enabled: true, input_epoch: 1, ..off };
+        frame(&mut fence, Some(visit()), 9, on, None, false, false);
+        frame(&mut fence, Some(visit()), 10, on, None, true, true);
+        let on_release = frame(&mut fence, Some(visit()), 11, on, None, false, true).unwrap();
+        assert!(fence.output_current(on, None, now));
+        assert_eq!(fence.accept(on_release, on, true), Some(false));
     }
 
     #[test]
