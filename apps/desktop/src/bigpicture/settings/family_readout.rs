@@ -514,7 +514,10 @@ impl Snapshot {
         // Keep IDs only inside this account-scoped receipt to reject same-group
         // membership/role/rejoin changes. Never use them in public row labels or keys.
         let mut roles: Vec<_> = group.members.iter().map(|m| (m.steam_id, m.role, m.joined)).collect();
-        roles.sort_by_key(|&(member, _, _)| member != me);
+        // Preserve the ordinal (and its Settings focus key) when Steam sends
+        // the same verified members in a different order. Use private receipt
+        // fields only: viewer first, then join time, with a stable tie-breaker.
+        roles.sort_by_key(|&(member, _, joined)| (member != me, joined, member));
         Some(Self::Family {
             id: group.id,
             name: caption(&group.name),
@@ -1398,6 +1401,195 @@ mod tests {
         apply(&mut page, &mut state, Event::Family { steam_id: 7,
             result: Ok(fixture("Original", 7)) }, Some(now), now);
         assert!(english(|| page.rows(&ctx, &state, now)).iter().any(|(l, v)| l == "Member 2" && v == "Child"));
+    }
+
+    #[test]
+    fn family_settings_same_roster_permutation_keeps_member_focus() {
+        const CHILD: &str = "AURORA_FAMILY_ORDER_FIXTURE";
+        const DONE: &str = "family-order-fixture-done";
+        // Use the existing isolated Demo boot for the real settings painter.
+        // All account events below are synthetic reducer input, never sent to the client.
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+
+        use super::super::{BigPicture, Frame, SettingsRowPass, FAMILY_READOUT, dropdowns, gap1a};
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap()
+            .expect("private fixture profile");
+        crate::builtin::store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 1080.0));
+        let area = egui::Rect::from_min_max(egui::pos2(380.0, 45.0), egui::pos2(1420.0, 1000.0));
+        let persona = |steam_id, name: &str, state| model::Persona {
+            steam_id, name: name.into(), state, ..Default::default()
+        };
+
+        // Same join timestamp exercises the stable private tie-breaker, while
+        // the viewer's ID is larger than both to detect a sort that loses self-first.
+        let mut roster = fixture("Fixture game", 70);
+        let members = &mut roster.family.as_mut().unwrap().members;
+        members[1].joined = 10;
+        members.push(FamilyMember { steam_id: 12, role: FamilyRole::Adult, joined: 10,
+            ..Default::default() });
+        let mut reordered = roster.clone();
+        reordered.family.as_mut().unwrap().members.swap(1, 2);
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5] {
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.skin.set_skin(super::super::ActiveSkin::SteamGameMode);
+                    bp.open_settings_at(FAMILY_READOUT, 1.0);
+                    let mut state = State::default();
+                    let mut page = FamilyReadout::default();
+                    let at = FamilyReceiptStamp::now();
+                    apply(&mut page, &mut state, login(70), None, at);
+                    apply(&mut page, &mut state, Event::Link(Link::Online), None, at);
+                    apply(&mut page, &mut state, Event::LaunchEpoch { owner: 70, epoch: 9 }, None, at);
+                    apply(&mut page, &mut state, Event::InventoryAccess { owner: 70,
+                        key: std::sync::Arc::new(()) }, None, at);
+
+                    let label = |n| format!("{} {n}", t!("Member"));
+                    let value = |role, presence, name| format!("{role} · {presence}\n{name}");
+                    let card_a = |presence| value(t!("Child"), presence, "Fixture A");
+                    let card_b = value(t!("Adult"), t!("Offline"), "Fixture B");
+
+                    let mut frame_time = 1.0;
+                    let mut render = |bp: &mut BigPicture, rows: Vec<Row>, focused, expected_a: &str| {
+                        let index = |n| {
+                            rows.iter().enumerate().find_map(|(i, row)| match row {
+                                Row::Info { label: l, value: v } if l.as_str() == label(n) => {
+                                    assert_eq!(v, if n == 2 { expected_a } else { &card_b });
+                                    Some(i)
+                                }
+                                _ => None,
+                            }).expect("readonly member row")
+                        };
+                        let (index_a, index_b) = (index(2), index(3));
+                        assert!(rows.iter().any(|row| matches!(row,
+                            Row::Info { label, value } if label == t!("You") && value == t!("Adult"))));
+                        let a_label = label(2);
+                        let b_label = label(3);
+                        let a_key = egui::Id::unique(("bp-gap1a-readout", FAMILY_READOUT, index_a, a_label.as_str()));
+                        let b_key = egui::Id::unique(("bp-gap1a-readout", FAMILY_READOUT, index_b, b_label.as_str()));
+                        if focused { bp.focus.current = Some(a_key); }
+                        frame_time += 1.0 / 60.0;
+                        let mut result = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            time: Some(frame_time), focused: true, ..Default::default() }, |ui| {
+                            let gutter = area.left() + 12.0;
+                            let rows_top = area.top() + 8.0;
+                            let mut actions = Vec::new();
+                            let mut f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view: area, pad: 20.0, now: frame_time, x:false,y:false,lt:false,rt:false,
+                                lb:false,rb:false,start:false,stick_scroll:0.0 };
+                            bp.scroller("rows").pos = 850.0 * scale;
+                            bp.scroller("rows").target = 850.0 * scale;
+                            bp.focus.begin(ui, None, true); // readonly entries must not produce an action
+                            let reference = gap1a::Reference { unit: scale };
+                            let pass = SettingsRowPass { area, rows_top, x:gutter, width:area.width()-24.0,
+                                reduced_motion:true, header_scrolls:false, steam_skin:true, steam_launcher:true,
+                                launcher_page_scale:None, reference:None, gap_style:Some(reference), gap_group:None,
+                                gap2:false, gap2_system:false, gap7_screen:false, gap8_downloads:false,
+                                download_unit:None, gap1b_cards:false, gap19_security:false, controller_inventory:false,
+                                visible_controller_cards:0, gap18_inventory:false, gap18_advanced:false,
+                                security_grouped:false, security_more_open:false, security_more_id:egui::Id::NULL,
+                                skin_overlay:false, dir:None };
+                            let body = dropdowns::W21BodyInput { native:true, active:true, scrolling:false,
+                                direction:None, clip:area.intersect(ui.clip_rect()), reveal:std::cell::Cell::new(None) };
+                            let pass_rows = rows.iter().filter_map(|row| match row {
+                                Row::Info { label, value } => Some(Row::Info { label: label.clone(), value: value.clone() }),
+                                _ => None,
+                            }).collect();
+                            let painted = pass.render(bp, ui, &mut f, pass_rows, &body);
+                            let read_only = painted.picked.is_none() && painted.picked_step.is_none() && f.actions.is_empty();
+                            let reveal = painted.reveal.map(|(id, _, _)| id);
+                            bp.focus.end(&[a_key], a_key);
+                            result = Some((painted.rendered_rows, reveal, bp.focus.current, read_only,
+                                rows_top - 850.0 * scale));
+                        });
+                        crate::test_textures::finish_frame(&ctx, &mut out);
+                        let (painted, reveal, focus, read_only, origin) = result.expect("rendered settings rows");
+                        assert!(read_only);
+                        assert_eq!(focus, Some(a_key));
+                        assert_eq!(reveal, Some(a_key));
+                        for (key, expected) in [(a_key, expected_a), (b_key, card_b.as_str())] {
+                            let (_, top, bottom) = painted.iter().find(|(id, _, _)| *id == key).unwrap();
+                            assert!(out.shapes.iter().any(|clipped| matches!(&clipped.shape,
+                                egui::Shape::Text(text) if text.galley.text() == expected
+                                    && text.pos.y >= origin + top
+                                    && text.pos.y + text.galley.size().y <= origin + bottom
+                                    && text.pos.y >= clipped.clip_rect.top()
+                                    && text.pos.y + text.galley.size().y <= clipped.clip_rect.bottom())));
+                        }
+                        a_key
+                    };
+                    let read = |page: &mut FamilyReadout, state: &mut State, status: FamilyStatus, requested| {
+                        let mut request = None;
+                        assert!(page.submit_refresh(state, requested, true, |r| { request = Some(r); true }));
+                        let received = advance(requested, Duration::from_secs(1));
+                        // As in the real actor, the passive event owns the reducer's roster;
+                        // only the matching Settings receipt can publish this page's snapshot.
+                        apply(page, state, Event::Family { steam_id: 70, result: Ok(status.clone()) },
+                            Some(received), received);
+                        apply(page, state, Event::SettingsFamilyReadback {
+                            request: request.unwrap(), result: Ok(status),
+                        }, Some(received), received);
+                        received
+                    };
+                    let first = read(&mut page, &mut state, roster.clone(), at);
+                    apply(&mut page, &mut state, Event::Personas(vec![
+                        persona(9, "Fixture A", PersonaState::Away),
+                        persona(12, "Fixture B", PersonaState::Offline),
+                    ]), None, first);
+                    let key = render(&mut bp, page.rows(&ctx, &state, first), true, &card_a(t!("Away")));
+
+                    let second = read(&mut page, &mut state, reordered.clone(), advance(first, MANUAL_RETRY));
+                    let unbound = page.rows(&ctx, &state, second);
+                    assert!(unbound.iter().any(|row| matches!(row,
+                        Row::Info { label: l, value } if *l == label(2) && value == t!("Child"))));
+                    assert!(!unbound.iter().any(|row| matches!(row,
+                        Row::Info { value, .. } if value.contains("Fixture A") || value.contains("Fixture B"))));
+                    apply(&mut page, &mut state, Event::Personas(vec![
+                        persona(12, "Fixture B", PersonaState::Offline),
+                        persona(9, "Fixture A", PersonaState::Online),
+                    ]), None, second);
+                    assert_eq!(render(&mut bp, page.rows(&ctx, &state, second), false, &card_a(t!("Online"))), key);
+
+                    // Same group and connection are insufficient when membership changes.
+                    let mut check_at = second;
+                    for replace in [true, false] {
+                        let mut changed = reordered.clone();
+                        let member = changed.family.as_mut().unwrap().members.iter_mut()
+                            .find(|m| m.steam_id == 9).unwrap();
+                        if replace { member.steam_id = 10; } else { member.joined += 1; }
+                        if replace { changed.family.as_mut().unwrap().shared[0].owners[1] = 10; }
+                        let event = Event::Family { steam_id: 70, result: Ok(changed) };
+                        state.apply(&event);
+                        assert!(page.current(&state, check_at).is_none());
+                        assert!(!page.rows(&ctx, &state, check_at).iter().any(|row| matches!(row,
+                            Row::Info { label, value } if label.starts_with(t!("Member")) || value.contains("Fixture A"))));
+                        if replace {
+                            check_at = read(&mut page, &mut state, reordered.clone(), advance(second, MANUAL_RETRY));
+                            assert!(page.current(&state, check_at).is_some());
+                        }
+                    }
+                }
+            });
+        }
+        println!("{DONE}");
     }
 
     #[test]
