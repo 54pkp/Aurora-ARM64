@@ -15236,10 +15236,22 @@ struct ControllerCalibrationVisit {
     wake: Option<crate::odin_resume::InputStamp>,
 }
 
-fn clear_controller_calibration(ui: &egui::Context) {
-    ui.data_mut(|data| data.remove::<ControllerCalibrationVisit>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)));
+#[derive(Clone)]
+struct ControllerCalibrationRoute<E = client::pads::NativeEndpoint> {
+    visit: ControllerCalibrationVisit,
+    page_epoch: u64,
+    viewport: egui::ViewportId,
+    target: Option<controller_layout::ReadOnlyStickTarget<E>>,
+}
+
+fn clear_controller_calibration_route<E: Clone + Send + Sync + 'static>(ui: &egui::Context) {
+    ui.data_mut(|data| data.remove::<ControllerCalibrationRoute<E>>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)));
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     controller_layout::clear_read_only_sticks(ui);
+}
+
+fn clear_controller_calibration(ui: &egui::Context) {
+    clear_controller_calibration_route::<client::pads::NativeEndpoint>(ui);
 }
 
 fn running_calibration_revision(
@@ -15290,6 +15302,42 @@ fn controller_calibration_context(
     })
 }
 
+fn open_controller_calibration<E: Clone + Send + Sync + 'static>(
+    bp: &mut BigPicture, ui: &Ui, now: f64, owner: model::SteamId, id: AppId,
+    target: Option<controller_layout::ReadOnlyStickTarget<E>>,
+    context: impl FnOnce(&BigPicture) -> Option<ControllerCalibrationVisit>,
+) {
+    clear_controller_calibration_route::<E>(ui.ctx());
+    bp.open(Page::ControllerCalibration(owner, id), now);
+    if bp.page() == Page::ControllerCalibration(owner, id)
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
+        && let Some(visit) = context(bp)
+    {
+        let route = ControllerCalibrationRoute {
+            visit, page_epoch: bp.page_focus_epoch, viewport: ui.ctx().viewport_id(), target,
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID), route));
+    }
+}
+
+fn current_controller_calibration_route<E: Clone + Send + Sync + 'static>(
+    bp: &BigPicture, ui: &egui::Context, owner: model::SteamId, id: AppId,
+    current: Option<ControllerCalibrationVisit>,
+) -> Option<ControllerCalibrationRoute<E>> {
+    let route = ui.data(|data| data.get_temp::<ControllerCalibrationRoute<E>>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)))?;
+    (Some(route.visit) == current && route.visit.owner == owner
+        && route.page_epoch == bp.page_focus_epoch && route.viewport == ui.viewport_id()
+        && bp.page() == Page::ControllerCalibration(owner, id)
+        && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))).then_some(route)
+}
+
+fn leave_controller_calibration<E: Clone + Send + Sync + 'static>(
+    bp: &mut BigPicture, ui: &egui::Context, now: f64,
+) {
+    clear_controller_calibration_route::<E>(ui);
+    bp.back(now);
+}
+
 fn controller_calibration_uncovered(bp: &BigPicture, ui: &Ui) -> bool {
     ui.is_enabled() && super::handoff::focused(ui.ctx())
         && !bp.pin_modal_open() && bp.menu.is_none() && bp.quick_access.is_none()
@@ -15330,13 +15378,9 @@ fn controller_calibration_readback(
             super::steam_skin::SpPalette::PROPERTIES_CONTENT_BG,
         );
     }
-    let authorized_visit = ui.ctx().data(|data|
-        data.get_temp::<ControllerCalibrationVisit>(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID)));
-    let current = controller_calibration_context(bp, ui, f.app, id).filter(|visit| {
-        Some(*visit) == authorized_visit && visit.owner == owner
-            && bp.page() == Page::ControllerCalibration(owner, id)
-            && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
-    });
+    let current = current_controller_calibration_route::<client::pads::NativeEndpoint>(
+        bp, ui.ctx(), owner, id, controller_calibration_context(bp, ui, f.app, id),
+    );
     if current.is_none() {
         clear_controller_calibration(ui.ctx());
     }
@@ -15344,13 +15388,13 @@ fn controller_calibration_readback(
     // own explicit visit and is never the mutable calibration/test wizard.
     let idle_owner = controller_calibration_owner(bp, f.app, id);
     let visible = controller_calibration_visible(bp, ui);
-    let current_owner = idle_owner.or_else(|| current.filter(|_| visible).map(|v| v.owner));
+    let current_owner = idle_owner.or_else(|| current.as_ref().filter(|_| visible).map(|r| r.visit.owner));
     let values = controller_calibration_values(bp, owner, id, current_owner,
         || client::controller_settings().calibration);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let axes = if let Some(v) = current.filter(|_| visible) {
-        controller_layout::read_only_sticks(ui.ctx()).map(|sample| controller::ControllerAxesReadback {
-            owner, app: id, visit: v.opened, instance: sample.instance, observation: sample.observation,
+    let axes = if let Some(route) = current.as_ref().filter(|_| visible) {
+        controller_layout::read_only_sticks(ui.ctx(), route.target.as_ref()).map(|sample| controller::ControllerAxesReadback {
+            owner, app: id, visit: route.visit.opened, instance: sample.instance, observation: sample.observation,
             left: sample.left, right: sample.right,
         })
     } else {
@@ -15365,8 +15409,7 @@ fn controller_calibration_readback(
         ui, &mut bp.focus, f.view, top, f.s, id, values, axes, mode,
     );
     if back && super::handoff::focused(ui.ctx()) {
-        clear_controller_calibration(ui.ctx());
-        bp.back(f.now);
+        leave_controller_calibration::<client::pads::NativeEndpoint>(bp, ui.ctx(), f.now);
     }
     height
 }
@@ -15494,14 +15537,8 @@ fn steam_controller_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
             if !bp.focus.moved && controller_calibration_uncovered(bp, ui) =>
         {
             if let Some(owner) = calibration_owner {
-                clear_controller_calibration(ui.ctx());
-                bp.open(Page::ControllerCalibration(owner, id), f.now);
-                if bp.page() == Page::ControllerCalibration(owner, id)
-                    && bp.stack.iter().rev().nth(1) == Some(&Page::Controller(id))
-                    && let Some(visit) = controller_calibration_context(bp, ui, f.app, id)
-                {
-                    ui.ctx().data_mut(|data| data.insert_temp(Id::unique(CONTROLLER_CALIBRATION_VISIT_ID), visit));
-                }
+                open_controller_calibration::<client::pads::NativeEndpoint>(bp, ui, f.now, owner, id, None,
+                    |bp| controller_calibration_context(bp, ui, f.app, id));
             }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -15727,14 +15764,125 @@ fn calibration_readback_checks_current_route_owner_and_pin_before_reading_settin
     bp.stack.pop();
     bp.stack.pop();
     bp.stack.push(Page::Controller(game + 1));
-    bp.stack.push(route);
+    bp.stack.push(route.clone());
     assert!(controller_calibration_values(&bp, owner, game, Some(owner), unexpected_read).is_none());
     bp.stack.pop();
     bp.stack.pop();
+    bp.stack.push(Page::Controller(game));
+    bp.stack.push(route.clone());
     let pin = PinCode::from_digits("1234").expect("fixture PIN");
     let record = PinLockRecord::with_salt(&pin, "abcdef0123456789", LockScreenPolicy::default());
     bp.pin_controller = Some(PinLockController::from_record(record));
     assert!(controller_calibration_values(&bp, owner, game, Some(owner), unexpected_read).is_none());
+
+    // Drive the real Calibration gear row, its route store, passive feed and
+    // real readback/back widgets. The synthetic producer never touches SDL.
+    use super::steam_ui::controller::{self, ControllerAxesReadback};
+    use super::steam_skin_switch::ActiveSkin;
+    use super::system::display_ergonomics::ViewScalePreference;
+    use controller_layout::{ReadOnlyStickFeed, ReadOnlyStickTarget};
+    use std::time::Instant;
+    let route = Page::ControllerCalibration(owner, game);
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(2200.0, 1500.0));
+    let a = client::DetectedController {
+        id: "fixture-a".into(), name: "Same name".into(), family: client::ControllerFamily::Xbox,
+        vendor_id: 1, product_id: 2, connection: client::ConnectionKind::Unknown, slot: Some(0),
+        battery_percent: None, backend: "SDL3", has_rumble: false, has_gyro: false,
+        live: client::LiveInput { raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9, ..Default::default() },
+    };
+    let b = client::DetectedController { id: "fixture-b".into(), slot: Some(1),
+        live: client::LiveInput { raw_lx: 0.75, raw_ly: 0.65, ..Default::default() }, ..a.clone() };
+    let generation = |id: &str| (id == "fixture-a").then_some(31);
+    let proof = |pad: &client::DetectedController| (pad.id == "fixture-a").then_some(81_u32);
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (pct, scale) in [(100_u8, 1.0), (150, 1.5)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                    d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), pct);
+                });
+                let mut bp = BigPicture::default();
+                bp.stack.push(Page::Controller(game));
+                let point = pos2(100.0, 32.0);
+                let click = |pressed| egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                    pressed, modifiers: egui::Modifiers::NONE };
+                let mut captured = None;
+                for (events, expected) in [(vec![], false), (vec![egui::Event::PointerMoved(point), click(true)], false),
+                    (vec![click(false)], true)]
+                {
+                    let mut activated = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, events,
+                        ..Default::default() }, |ui| {
+                        activated = controller_device_menu::draw_calibration_choice_for_test(&mut bp, ui, scale, screen);
+                        if activated {
+                            controller_device_menu::open_calibration(&mut bp, ui, 4.0, owner, game,
+                                ReadOnlyStickTarget::synthetic("fixture-a", 31, 81), |bp| {
+                                    let visit = ControllerCalibrationVisit { owner, app: game, opened: bp.page_since.to_bits(),
+                                        login: 5, actor_login: 6, playing_revision: None, wake: None };
+                                    captured = Some(visit);
+                                    Some(visit)
+                                });
+                        }
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(activated, expected);
+                }
+                assert_eq!(bp.page(), route);
+                let ticket = current_controller_calibration_route::<u32>(&bp, &ctx, owner, game, captured).unwrap();
+                let target = ticket.target.unwrap();
+                for (pads, replacement, proof_expired, present) in [
+                    (vec![b.clone(), a.clone()], false, false, true),
+                    (vec![b.clone()], false, false, false),
+                    (vec![a.clone(), a.clone(), b.clone()], false, false, false),
+                    (vec![a.clone(), b.clone()], true, false, false),
+                    (vec![a.clone(), b.clone()], false, true, false),
+                ] {
+                    let begin = Instant::now();
+                    let snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: pads, note: None };
+                    let mut feed = ReadOnlyStickFeed::new(begin, Some(target.clone()));
+                    feed.ingest(&snapshot, begin, |id| generation(id).map(|g| g + u32::from(replacement)), proof);
+                    let sample = feed.read(begin, generation, |pad| if proof_expired { None } else { proof(pad) });
+                    assert_eq!(sample.is_some(), present);
+                    let axes = sample.map(|a| ControllerAxesReadback { owner, app: game,
+                        visit: ticket.visit.opened, instance: a.instance, observation: a.observation, left: a.left, right: a.right });
+                    for _ in 0..2 {
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                            ..Default::default() }, |ui| {
+                            bp.focus.begin(ui, None, false);
+                            controller::draw_calibration_with_axes_mode(ui, &mut bp.focus, screen, screen.top(),
+                                scale, game, Some(fixture), axes, Some(ViewScalePreference::Manual(scale)));
+                        });
+                        textures.finish(&mut out);
+                        let painted = |label: &str| out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if !t.galley.elided && t.galley.text() == label));
+                        assert!(painted(&format!("{} ({})", t!("Global settings"), t!("Read-only"))));
+                        assert!(painted(t!("Nintendo face-button layout (global)")));
+                        assert_eq!(painted("+0.250"), present);
+                        assert!(!painted("+0.750"));
+                        assert_eq!(painted(t!("Unavailable")), !present);
+                    }
+                }
+                assert!(current_controller_calibration_route::<u32>(&bp, &ctx, owner + 1, game, captured).is_none());
+                let mut back = false;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    ..Default::default() }, |ui| {
+                    bp.focus.current = Some(controller::calibration_back_id(game));
+                    bp.focus.begin(ui, None, true);
+                    back = controller::draw_calibration_with_axes_mode(ui, &mut bp.focus, screen, screen.top(),
+                        scale, game, Some(fixture), None, Some(ViewScalePreference::Manual(scale))).1;
+                    if back { leave_controller_calibration::<u32>(&mut bp, ui.ctx(), 5.0); }
+                });
+                textures.finish(&mut out);
+                assert!(back);
+                assert_eq!(bp.page(), Page::Controller(game));
+                bp.open(route.clone(), 4.0);
+                assert!(current_controller_calibration_route::<u32>(&bp, &ctx, owner, game, captured).is_none());
+            }
+        });
+    }
 }
 
 #[test]
