@@ -143,11 +143,30 @@ struct NotifVisit {
 fn observe_notif_visit(ctx: &egui::Context, path: std::path::PathBuf, scope: NotifUiScope) -> bool {
     let current = NotifVisit { path, scope, frame: ctx.cumulative_frame_nr() };
     let id = Id::new(("notif-policy-visit", ctx.viewport_id()));
+    let preview_id = notification_preview_state_id(ctx);
     ctx.data_mut(|data| {
-        let continuous = data.get_temp::<NotifVisit>(id).is_some_and(|prior| {
-            prior.path == current.path && prior.scope == current.scope
+        let prior = data.get_temp::<NotifVisit>(id);
+        let contiguous = |prior: &NotifVisit| {
+            prior.path == current.path
                 && (prior.frame == current.frame || prior.frame.checked_add(1) == Some(current.frame))
+        };
+        let continuous = prior.as_ref().is_some_and(|prior|
+            contiguous(prior) && prior.scope == current.scope);
+        // A preview belongs to a Settings visit, not an observation receipt.
+        // Keep it during a same-visit temporary disconnect/eligibility change;
+        // the stricter policy/gesture identity still retires edits separately.
+        let same_preview_visit = prior.as_ref().is_some_and(|prior| {
+            contiguous(prior) && prior.scope.owner == current.scope.owner
+                && prior.scope.login_epoch == current.scope.login_epoch
+                && prior.scope.logged_in == current.scope.logged_in
+                && prior.scope.visit == current.scope.visit
+                && prior.scope.entered_at == current.scope.entered_at
         });
+        if !same_preview_visit {
+            // Remove only the transient category, so both preview and adjacent
+            // action derive the existing Achievement unlocked default.
+            data.remove::<usize>(preview_id);
+        }
         data.insert_temp(id, current);
         !continuous
     })
@@ -1685,11 +1704,22 @@ fn notification_channel_label(channels: (bool, bool)) -> &'static str {
     }
 }
 
+fn notification_preview_state_id(ctx: &egui::Context) -> Id {
+    Id::new(("notif-preview-category", ctx.viewport_id()))
+}
+
 fn notification_preview_selection(ctx: &egui::Context) -> (Id, usize) {
-    let id = Id::new(("notif-preview-category", ctx.viewport_id()));
+    let id = notification_preview_state_id(ctx);
     let index = ctx.data(|data| data.get_temp::<usize>(id))
         .filter(|&i| i < NOTIFICATION_PREVIEW_EVENTS.len()).unwrap_or(0);
     (id, index)
+}
+
+fn apply_notification_preview_selection(ctx: &egui::Context, state: Id, selected: usize, change: ChoiceChange) {
+    // View-only, no policy edit or notification dispatch.
+    let next = change.index(NOTIFICATION_PREVIEW_EVENTS.len(), selected);
+    ctx.data_mut(|data| data.insert_temp(state, next));
+    ctx.request_repaint();
 }
 
 fn notification_playing_choices(key: &str) -> [(String, String); 2] {
@@ -1707,11 +1737,15 @@ fn notification_playing_target(
         .then_some(notif_rules::PolicyEdit::Cell(category, Channel::WhilePlaying, target))
 }
 
+fn notification_playing_category(ctx: &egui::Context) -> (EventCategory, &'static str) {
+    let (category, key, _) = NOTIFICATION_PREVIEW_EVENTS[notification_preview_selection(ctx).1];
+    (category, key)
+}
+
 fn notification_playing_override_row(
     ctx: &egui::Context, observation: Option<&notif_rules::PolicyObservation>,
 ) -> Row {
-    let (_, selected) = notification_preview_selection(ctx);
-    let (category, category_key, _) = NOTIFICATION_PREVIEW_EVENTS[selected];
+    let (category, category_key) = notification_playing_category(ctx);
     let current = observation.and_then(|receipt| receipt.policy.cell_value(category, Channel::WhilePlaying));
     let step = match (current, observation.cloned()) {
         (Some(on), Some(receipt)) => keyed_menu_step(
@@ -1750,9 +1784,7 @@ fn notification_preview_rows(
             move |_, _, ctx, change| {
                 // This is view-only state. Cancel never runs a ChoiceEffect,
                 // and no selection can write preferences or dispatch a toast.
-                let next = change.index(NOTIFICATION_PREVIEW_EVENTS.len(), selected);
-                ctx.data_mut(|data| data.insert_temp(state, next));
-                ctx.request_repaint();
+                apply_notification_preview_selection(ctx, state, selected, change);
             },
         )
     } else {
@@ -4310,6 +4342,125 @@ mod notif_persist_tests {
         assert_eq!(frame(&mut textures, 8, 20, 4, true, Some(&path)), Some(true)); // same login reconnect
         assert_eq!(frame(&mut textures, 8, 20, 5, true, Some(&path)), Some(true)); // same owner, new login
         assert_eq!(frame(&mut textures, 8, 20, 5, true, Some(std::path::Path::new("other-fixture.json"))), Some(true));
+    }
+
+    #[test]
+    fn m35o_notification_preview_resets_only_on_real_entry_multiframe() {
+        let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
+        let policy = notif_rules::NotificationPolicy::default();
+        let before = policy.clone();
+        let screenshot = NOTIFICATION_PREVIEW_EVENTS.iter()
+            .position(|entry| entry.0 == EventCategory::ScreenshotSaved).unwrap();
+        let default = NOTIFICATION_PREVIEW_EVENTS[0].0;
+        assert_eq!(default, EventCategory::AchievementUnlocked);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for (width, ppp) in [(500.0, 1.42), (260.0, 1.5)] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = FrameTextures::default();
+                let mut picker = ListedDropdown::default();
+                let path = std::path::PathBuf::from("synthetic-no-file-access.json");
+                let scope = NotifUiScope { owner: 7, login_epoch: 2, logged_in: true, online: true,
+                    visit: 9, entered_at: 1, in_game: false };
+                let mut frame = |scope: NotifUiScope, on_page: bool, readable: bool,
+                    pick: Option<usize>, open: bool, cancel: bool| {
+                    let mut observed = None;
+                    let mut view = None;
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 480.0))),
+                        ..Default::default()
+                    };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+                    let mut output = ctx.run_ui(input, |ui| {
+                        if !on_page {
+                            ui.label("Other settings");
+                            return;
+                        }
+                        // Exact entry hook used by notification_rows, before
+                        // building the production preview/playing rows.
+                        let fresh = observe_notif_visit(ui.ctx(), path.clone(), scope);
+                        observed = Some(fresh);
+                        let retired = (fresh || !readable) && retire_notif_picker(&mut picker, ui.ctx());
+                        if let Some(next) = pick {
+                            let (state, selected) = notification_preview_selection(ui.ctx());
+                            apply_notification_preview_selection(ui.ctx(), state, selected, ChoiceChange::Pick(next));
+                        }
+                        let mut rows = notification_preview_rows(ui.ctx(), readable.then_some(&policy), flags, true);
+                        if let Row::Choice { key, label, value, step, .. } = rows.remove(0) {
+                            let selected = step.menu.as_ref().and_then(|menu| menu.selected);
+                            let selected_event = notification_playing_category(ui.ctx());
+                            let keys = notification_playing_choices(selected_event.1);
+                            // Same production policy-target function rejects
+                            // an obsolete screenshot action after re-entry.
+                            let old_target = notification_playing_target(EventCategory::ScreenshotSaved,
+                                selected_event.0, false, ChoiceChange::Pick(1)).is_some();
+                            ui.label(label.as_str());
+                            ui.label(value.as_str());
+                            if open && let Some(options) = step.menu.clone() {
+                                let origin = Id::unique(("bp-set-row", NOTIFICATIONS, key.as_str()));
+                                picker.route_row(ui.ctx(), ListedChoiceOrigin {
+                                    section: NOTIFICATIONS, row: origin, title: label, value: value.clone(), options,
+                                }, step, true);
+                            }
+                            if cancel { let _ = picker.close(ui.ctx()); }
+                            let action_locked = matches!(notification_playing_override_row(ui.ctx(), None),
+                                Row::Choice { step, at_start: true, at_end: true, .. } if step.menu.is_none());
+                            view = Some((value, selected, keys[1].0.clone(), old_target, retired, picker.is_open(), action_locked));
+                        }
+                        for row in rows {
+                            if let Row::Info { label, value } = row { ui.label(label); ui.label(value); }
+                        }
+                    });
+                    textures.finish(&mut output);
+                    if let Some((value, ..)) = &view {
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == value.as_str())),
+                            "the production preview value must actually be painted");
+                    }
+                    (observed, view)
+                };
+                let check = |r: (Option<bool>, Option<(String, Option<usize>, String, bool, bool, bool, bool)>),
+                    fresh: bool, index: usize, readable: bool, retired: bool, opened: bool| {
+                    assert_eq!(r.0, Some(fresh));
+                    let (value, selected, key, old_target, did_retire, is_open, action_locked) = r.1.expect("preview row");
+                    let expected = NOTIFICATION_PREVIEW_EVENTS[index];
+                    assert_eq!(value, (expected.2)());
+                    assert_eq!(selected, readable.then_some(index));
+                    assert_eq!(key, format!("{}:on", expected.1));
+                    assert_eq!(old_target, index == screenshot);
+                    assert_eq!((did_retire, is_open, action_locked), (retired, opened, true));
+                };
+                // First entry, choose a non-default non-chat preview, same
+                // visit scroll/repaint, then real picker cancel and recovery.
+                check(frame(scope, true, true, None, false, false), true, 0, true, false, false);
+                check(frame(scope, true, true, Some(screenshot), false, false), false, screenshot, true, false, false);
+                check(frame(scope, true, true, None, false, false), false, screenshot, true, false, false);
+                check(frame(scope, true, true, None, true, true), false, screenshot, true, false, false);
+                check(frame(scope, true, false, None, false, false), false, screenshot, false, false, false);
+                check(frame(scope, true, true, None, false, false), false, screenshot, true, false, false);
+                // Eligibility changed, but the visit did not. Policy receipt
+                // still forces refresh; the pure viewed selection survives.
+                check(frame(NotifUiScope { online: false, ..scope }, true, false, None, false, false),
+                    true, screenshot, false, false, false);
+                check(frame(scope, true, true, None, false, false), true, screenshot, true, false, false);
+                // Leave a real picker open, paint another settings section,
+                // re-enter same viewport. Old input cannot reopen picker.
+                check(frame(scope, true, true, None, true, false), false, screenshot, true, false, true);
+                assert_eq!(frame(scope, false, true, None, false, false).0, None);
+                check(frame(scope, true, true, None, true, false), true, 0, true, true, false);
+                check(frame(scope, true, true, Some(screenshot), false, false), false, screenshot, true, false, false);
+                // B out of Settings/reopen can have consecutive paint frames,
+                // so page/entry epoch must independently reset the category.
+                let reopened = NotifUiScope { visit: 10, entered_at: 2, ..scope };
+                check(frame(reopened, true, true, None, false, false), true, 0, true, false, false);
+                check(frame(reopened, true, true, Some(screenshot), false, false), false, screenshot, true, false, false);
+                let replacement = NotifUiScope { owner: 8, login_epoch: 3, ..reopened };
+                check(frame(replacement, true, false, None, false, false), true, 0, false, false, false);
+                check(frame(replacement, true, true, None, false, false), false, 0, true, false, false);
+                assert_eq!(policy, before);
+            });
+        }
     }
 
     #[test]
