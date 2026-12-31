@@ -246,8 +246,8 @@ impl Settings {
         self.controller.native_community_snapshot(state, scope, visit)
     }
     pub(crate) fn native_community_request(&mut self, ctx: &Ctx, scope: NativeCommunityScope,
-        visit: &std::sync::Arc<()>, first: bool) -> bool {
-        if let Some(command) = self.controller.native_community_request(ctx.state, scope, visit, first) {
+        visit: &std::sync::Arc<()>, first: bool, query: client::CommunityQuery) -> bool {
+        if let Some(command) = self.controller.native_community_request_scoped(ctx.state, scope, visit, first, query) {
             ctx.send(command);
             true
         } else { false }

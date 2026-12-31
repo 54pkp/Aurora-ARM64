@@ -110,7 +110,7 @@ pub use input_config::community::{CurrentControllerLookup, CurrentControllerPrev
     CurrentControllerSource, CurrentControllerStatus, CurrentControllerVisit};
 pub use input_config::current::CurrentReadError;
 pub use input_config::{
-    ActionSetSummary, BindingChoice, BindingOption, BindingOrigin, BuiltInTemplate, CommunityCursor, CommunityLayout,
+    ActionSetSummary, BindingChoice, BindingOption, BindingOrigin, BuiltInTemplate, CommunityCursor, CommunityQuery, CommunitySort, CommunityLayout,
     CommunityDownload, CommunityPage, Control, InputConfigReport, LayoutDocument, LayoutId, LayoutRequest, Output, TemplateChoice,
     TemplateFileName, app_binding, app_bindings, binding_document, controller_key_name,
     inspect_local as inspect_input_config_local,
@@ -1775,6 +1775,16 @@ pub enum Command {
     /// Inspect Steam Input controller configurations (local + Workshop + official) for a game.
     InspectInputConfig { key: LayoutRequest, install_dir: PathBuf },
     QueryControllerLayouts { key: LayoutRequest, cursor: Option<CommunityCursor> },
+    QueryControllerLayoutsScoped { key: LayoutRequest, cursor: Option<CommunityCursor>,
+        owner: model::SteamId, epoch: u64, visit: std::sync::Weak<()>, query: CommunityQuery },
+    /// Memory-only review and PICS-only official source report, separate
+    /// from the cache-writing download path and active-selection inspection.
+    ReviewCommunityLayout { owner: model::SteamId, epoch: u64, app_id: AppId,
+        device: (String, u32), visit: std::sync::Weak<()>, row: CommunityLayout,
+        reply: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Result<LayoutDocument, String>>>>> },
+    ReadOfficialControllerSources { owner: model::SteamId, epoch: u64, app_id: AppId,
+        device: (String, u32), visit: std::sync::Weak<()>,
+        reply: Arc<std::sync::Mutex<Option<std::sync::mpsc::SyncSender<Result<InputConfigReport, String>>>>> },
     DownloadControllerLayout { ticket: CommunityDownload },
     /// Explicit read-only current Steam Input selection/preview, not a personal catalog.
     InspectCurrentControllerConfig { lookup: CurrentControllerLookup },
@@ -2261,7 +2271,9 @@ impl std::fmt::Debug for Command {
             Command::SyncWorkshop { app_id } => f.debug_struct("SyncWorkshop").field("app_id", app_id).finish(),
             Command::SyncWorkshopScoped(ticket) => f.debug_tuple("SyncWorkshopScoped").field(ticket).finish(),
             Command::InspectInputConfig { key, .. } => f.debug_tuple("InspectInputConfig").field(key).finish(),
-            Command::QueryControllerLayouts { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
+            Command::QueryControllerLayouts { key, .. } | Command::QueryControllerLayoutsScoped { key, .. } => f.debug_tuple("QueryControllerLayouts").field(key).finish(),
+            Command::ReviewCommunityLayout { app_id, row, .. } => f.debug_tuple("ReviewCommunityLayout").field(app_id).field(&row.id).finish(),
+            Command::ReadOfficialControllerSources { app_id, .. } => f.debug_tuple("ReadOfficialControllerSources").field(app_id).finish(),
             Command::DownloadControllerLayout { ticket } => f.debug_tuple("DownloadControllerLayout").field(&ticket.key()).finish(),
             Command::InspectCurrentControllerConfig { .. } => f.write_str("InspectCurrentControllerConfig"),
             Command::LoadWorkshopTags { app_id, language, .. } => f.debug_struct("LoadWorkshopTags").field("app_id", app_id).field("language", language).finish(),

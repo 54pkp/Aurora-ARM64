@@ -4485,6 +4485,11 @@ pub(in crate::bigpicture) struct Picker {
     catalog_search: CatalogSearch,
     community_state: game_input::CommunityCache,
     live_community: Option<community_browse::LiveBrowse>,
+    official_browse: Option<community_browse::ScopedRead<client::InputConfigReport>>,
+    official_review: Option<community_browse::OfficialOpener>,
+    return_official: Option<community_browse::OfficialOpener>,
+    remote_review: Option<community_browse::RemoteReview>,
+    return_remote: Option<community_browse::RemoteOpener>,
     return_catalog: Option<CatalogOpener>,
     catalog_opener: Option<CatalogOpener>,
     community_review: Option<CommunityReview>,
@@ -5254,6 +5259,9 @@ impl Picker {
 
     fn switch(&mut self, view: View) {
         if !matches!(view, View::Templates | View::CachedCommunity) { self.live_community = None; }
+        if !matches!(view,View::Templates | View::CachedCommunity) { self.official_browse = None; }
+        if view != View::Templates { self.return_remote = None; self.return_official = None; }
+        if view != View::CachedCommunity { self.remote_review = None; self.official_review = None; }
         self.virtual_menu_confirm = None;
         self.virtual_menu_paint = None;
         if view != View::OdinMotion { self.odin_motion = None; }
@@ -5568,6 +5576,20 @@ impl Picker {
         if self.view == View::ActionSetHelp {
             self.switch(View::Browse);
             self.help_return = true;
+            return true;
+        }
+        if self.view == View::CachedCommunity && let Some(official) = self.official_review.take() {
+            self.switch(View::Templates);
+            self.choose_tab = 4;
+            self.return_official = Some(official);
+            return true;
+        }
+        if self.view == View::CachedCommunity && let Some(remote) = self.remote_review.take() {
+            self.document = None;
+            self.selection.preview = None;
+            self.switch(View::Templates);
+            self.choose_tab = 3;
+            self.return_remote = Some(remote.opener);
             return true;
         }
         if self.view == View::CachedCommunity ||
@@ -8401,8 +8423,8 @@ fn draw_steam_configurator_editor(
     (y - top + trailing).max(view.height())
 }
 
-/// Search is view-local and only narrows already admitted, displayed layouts.
-/// Neither editing nor committing a term loads a new catalog or writes a layout.
+/// Draft search stays local. A committed Community term/sort starts a new scoped read.
+/// Neither draft editing nor catalog lookup writes a layout.
 #[derive(Default)]
 struct CatalogSearch {
     query: String,
@@ -8410,6 +8432,9 @@ struct CatalogSearch {
     keyboard: Option<crate::bigpicture::osk::OskState>,
     restore: bool,
     revision: u64,
+    community_sort: client::CommunitySort,
+    community_requested: bool,
+    show_all: bool,
 }
 
 fn clean_catalog_query(text: &str) -> String {
@@ -8452,8 +8477,35 @@ impl CatalogSearch {
     fn set_query(&mut self, query: String) {
         if self.query != query {
             self.query = query;
+            self.community_requested = true;
             self.revision = self.revision.wrapping_add(1);
         }
+    }
+}
+
+fn draw_attested_official_descriptor(
+    bp: &mut BigPicture, ui: &Ui, f: &Frame, picker: &mut Picker, scope: Visit,
+    y: &mut f32, device: Option<&CommunityDevice>,
+) {
+    let Some(official) = picker.official_review.as_ref() else { return; };
+    let current = personal_template_surface(bp,ui,f,scope) &&
+        picker.official_browse.as_ref().is_some_and(|read| read.current(f,scope,device)
+            && official.exact(read.result.as_ref().and_then(|r|r.as_ref().ok()),scope.game));
+    if current {
+        heading(ui,f,y,t!("Official Layouts"));
+        note(ui,f,y,&format!("{} · {}",community_browse::official_label(&official.row),summary_caption(&official.row.controller_type)));
+        note(ui,f,y,t!("Read-only"));
+        // PICS supplies a source descriptor, not a parsed body.
+        // Do not display a local/community body or select/apply it.
+        note(ui,f,y,t!("Source layout unavailable"));
+    } else {
+        let opener = picker.official_review.take();
+        picker.official_browse = None;
+        picker.choose_tab = 4;
+        picker.switch(View::Templates);
+        picker.return_official = opener;
+        bp.focus.retire_drawer_pointer_for_repaint();
+        ui.ctx().request_repaint();
     }
 }
 
@@ -8469,17 +8521,36 @@ fn draw_steam_choose_config(
     ready: bool,
     saved: &BindingChoice,
     evidence: &ChooserEvidence,
+    device: Option<CommunityDevice>,
 ) -> f32 {
+    let remote_query = client::CommunityQuery::new(&picker.catalog_search.query, picker.catalog_search.community_sort);
+    let official_return = picker.return_official.take();
+    let official_exact = official_return.as_ref().is_some_and(|opener|
+        picker.official_browse.as_ref().is_some_and(|read| read.current(f,scope,device.as_ref())
+            && opener.exact(read.result.as_ref().and_then(|r|r.as_ref().ok()),id))
+        && community_browse::compatible_visible(picker.catalog_search.show_all,device.as_ref(),&opener.row.controller_type)
+        && catalog_matches(&picker.catalog_search.query,&[&opener.row.label,&community_browse::official_label(&opener.row),&opener.row.controller_type]));
+    let remote_return = picker.return_remote.take();
+    let returned_page = remote_return.as_ref().and_then(|_| picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope)));
+    let remote_exact = remote_return.as_ref().is_some_and(|opener|
+        opener.current(f, scope, &remote_query, device.as_ref(), picker.catalog_search.show_all)
+            && opener.exact(returned_page.as_ref()));
     let restored = picker.take_catalog_return_for_render(scope, catalog_login(f));
     let template_restored = picker.return_template_opener.take().filter(|opener|
         opener.current(scope, catalog_login(f)) && picker.return_template == Some(opener.template));
     let personal_restored = picker.return_personal_catalog.take().filter(|opener|
         opener.current(scope, catalog_login(f), picker.catalog_search.revision));
     let (restored_row, catalog_scroll) = restored.as_ref()
-        .map_or((None, 0.0), |opener| opener.return_position_filtered(&picker.selection.items,&picker.catalog_search.query,evidence));
+        .map_or((None, 0.0), |opener| {
+            let (index, scroll) = opener.return_position_filtered(&picker.selection.items,&picker.catalog_search.query,evidence);
+            if community_browse::compatible_visible(picker.catalog_search.show_all, device.as_ref(), &opener.item.kind) { (index,scroll) }
+            else { (None,0.0) }
+        });
     // A removed, ambiguous or replaced record returns to the tab header,
     // not to the scroll position and focus of a different row.
-    let restore_scroll = restored.as_ref().map(|opener| (opener.tab, catalog_scroll))
+    let restore_scroll = official_return.as_ref().map(|opener| (4,if official_exact { opener.scroll } else { 0.0 }))
+        .or_else(|| remote_return.as_ref().map(|opener| (3, if remote_exact { opener.scroll } else { 0.0 })))
+        .or_else(|| restored.as_ref().map(|opener| (opener.tab, catalog_scroll)))
         .or_else(|| template_restored.as_ref().map(|opener| (0, if community_browse::template_matches(&picker.catalog_search.query,opener.template) {opener.scroll} else {0.0})))
         .or_else(|| personal_restored.as_ref().map(|opener| {
             let available = match &opener.target {
@@ -8511,13 +8582,13 @@ fn draw_steam_choose_config(
         (f.view.bottom()-cfg_paint::FOOTER_HEIGHT_CSS*cs).max(f.view.top())));
     let hit_clip = body_view.intersect(ui.clip_rect());
     let family = bp.active_glyph_family(bp.pads > 0);
-    let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community")];
+    let tabs = [t!("Templates"), t!("Local Layouts"), t!("Current"), t!("Community"), t!("Official Layouts")];
     let editing = picker.catalog_search.editing();
     let ready = ready && !editing && restored.is_none() && template_restored.is_none()
-        && personal_restored.is_none();
+        && personal_restored.is_none() && remote_return.is_none() && official_return.is_none();
     let return_template = picker.return_template.take();
     // Ignore bumper or release edges belonging to the retired preview.
-    if restored.is_none() && personal_restored.is_none() {
+    if restored.is_none() && personal_restored.is_none() && remote_return.is_none() && official_return.is_none() {
         if return_template.is_some() {
             picker.choose_tab = 0;
         } else if ready && f.lb {
@@ -8529,8 +8600,28 @@ fn draw_steam_choose_config(
         }
     }
     let active_tab = picker.choose_tab.min(tabs.len() - 1);
-    if active_tab != 3 || picker.live_community.as_ref().is_some_and(|live| !live.current(f, scope)) {
+    let read_allowed = personal_template_surface(bp,ui,f,scope);
+    if active_tab != 4 || !read_allowed || picker.official_browse.as_ref().is_some_and(|read| !read.current(f,scope,device.as_ref())) {
+        picker.official_browse = None;
+    }
+    if active_tab == 4 && read_allowed && picker.official_browse.is_none() && let Some(device) = device.clone() {
+        picker.official_browse = community_browse::begin_official(f,scope,device);
+    }
+    if let Some(read) = picker.official_browse.as_mut() {
+        if read.poll() { ui.ctx().request_repaint(); }
+        else if read.result.is_none() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)); }
+    }
+    if active_tab != 3 || !read_allowed || picker.live_community.as_ref().is_some_and(|live| !live.current(f, scope) || live.query != remote_query) {
         picker.live_community = None;
+    }
+    if active_tab == 3 && picker.live_community.is_none() && (picker.catalog_search.community_requested || remote_query != client::CommunityQuery::default())
+        && read_allowed && !editing && f.app.state.online() && f.app.state.launch_epoch != 0 {
+        let mut live = community_browse::LiveBrowse::new(f, scope, remote_query.clone());
+        let _ = live.request(f, scope, true);
+        picker.live_community = Some(live);
+        picker.catalog_search.community_requested = false;
+        *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
     }
     let remote_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope));
 
@@ -8545,7 +8636,7 @@ fn draw_steam_choose_config(
         family,
     );
     let mut focused_tab = None;
-    if restored.is_some() || template_restored.is_some() || personal_restored.is_some() {
+    if restored.is_some() || template_restored.is_some() || personal_restored.is_some() || remote_return.is_some() || official_return.is_some() {
         // If the exact card is absent or no longer matches the filter, return
         // to its tab, never to a similarly titled layout.
         restore_template_focus(bp, Id::unique(("bp-steam-choose-tab", scope.owner, id, picker.epoch, active_tab)));
@@ -8600,7 +8691,8 @@ fn draw_steam_choose_config(
         if field_focused || clear_focused { bp.focus.hide_ring(); }
     }
     if search_transition { ui.ctx().request_repaint(); }
-    let can_activate = ready && !bp.focus.moved && !search_transition && picker.choose_tab == active_tab;
+    let mut toggle_all = ready && !search_transition && !bp.focus.moved && f.x && picker.choose_tab == active_tab;
+    let can_activate = ready && !bp.focus.moved && !search_transition && !toggle_all && picker.choose_tab == active_tab;
     let query = picker.catalog_search.query.as_str();
     let revision = picker.catalog_search.revision;
     let card_gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
@@ -8610,15 +8702,23 @@ fn draw_steam_choose_config(
     let mut activated_catalog: Option<Item> = None;
     let mut activated_personal = false;
     let mut query_remote = None;
+    let mut sort_changed = false;
+    let mut activated_remote = None;
+    let mut official_retry = false;
+    let mut activated_official = None;
     let mut selectable_card_focus = false;
     let mut matching_layout_rows = 0usize;
 
+    // Footer X is rendered and hit-tested from the same prompt geometry.
+    let all_label = if picker.catalog_search.show_all { t!("Show compatible layouts") } else { t!("Show all layouts") };
     if active_tab == 0 {
         for (idx, tpl_id) in ControllerTemplateId::ALL.into_iter().enumerate() {
             let name = i18n::tr(tpl_id.name_en());
             let description = i18n::tr(tpl_id.template().description_en);
             let badge = if evidence.snapshots.contains(&tpl_id) { format!("{} · {}", t!("Saved"), t!("Read-only")) }
                 else if !snapshot_template_supported(tpl_id) { t!("Unavailable").to_owned() } else { t!("Read-only").to_owned() };
+            // Generic templates do not attest a physical controller type.
+            let badge = format!("{} · {}",badge,community_browse::compatibility_caption(None,""));
             if !community_browse::template_matches(query,tpl_id) { continue; }
             let author = Some(badge.as_str());
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,name,description,author);
@@ -8654,11 +8754,12 @@ fn draw_steam_choose_config(
         if active_tab == 3 {
             use crate::builtin::settings::NativeCommunityStatus as Status;
             let online = f.app.state.online() && f.app.state.launch_epoch != 0;
-            let (status, first) = community_browse::live_query_state(
+            let (mut status, first) = community_browse::live_query_state(
                 remote_page.as_ref(),
                 picker.live_community.as_ref().and_then(|live| live.failed_request),
             );
-            let can_query = online && status != Status::Loading;
+            if search_transition { status = Status::Loading; }
+            let can_query = online && read_allowed && status != Status::Loading;
             let first_label = if status == Status::Failed { t!("Retry") } else { t!("Refresh") };
             let status_note = if !online {
                 if f.app.state.online() { t!("Unavailable") } else { t!("Sign in and go online to browse Community Layouts.") }
@@ -8667,15 +8768,29 @@ fn draw_steam_choose_config(
                     Status::Idle => t!("Community Layouts"),
                     Status::Loading => t!("Loading…"),
                     Status::Failed => t!("Failed"),
+                    Status::Partial => t!("Partial results: 2048 loaded. Refine search or refresh."),
                     Status::Ready => if remote_page.as_ref().is_some_and(|p| p.rows.is_empty() && !p.more) {
                         t!("No community controller layouts found for this game yet.")
                     } else { t!("Community Layouts") },
                 }};
-            // First/refresh/retry and next are real explicit actions, not
-            // an automatic request on every tab paint or an import operation.
+            let sort_label = match picker.catalog_search.community_sort {
+                client::CommunitySort::Votes => t!("Most popular"),
+                client::CommunitySort::Recent => t!("Most recent"),
+            };
+            let sort_rect = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, sort_label, "", None);
+            let sort_id = Id::unique(("bp-community-sort", scope.owner, id, picker.epoch, revision));
+            let sort_focused = if !editing && !search_transition {
+                let hit = bp.focus.item(ui, sort_id, sort_rect, hit_clip, Place::Page);
+                if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(sort_rect); }
+                sort_changed = can_activate && hit.activated && hit_clip.contains_rect(sort_rect);
+                hit.focused
+            } else { false };
+            cards.push((sort_label.to_owned(), String::new(), None, false, sort_focused));
+            y = sort_rect.bottom() + card_gap;
+            // Explicit refresh/retry and continuation only; no paint-driven retry.
             let info = if can_query { first_label } else { status_note };
             let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, info, status_note, None);
-            let qid = Id::unique(("bp-community-query", scope.owner, id, picker.epoch));
+            let qid = Id::unique(("bp-community-query", scope.owner, id, picker.epoch, revision));
             let focused = if can_query && !editing && !search_transition {
                 let hit = bp.focus.item(ui, qid, rr, hit_clip, Place::Page);
                 if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
@@ -8684,24 +8799,41 @@ fn draw_steam_choose_config(
             } else { false };
             cards.push((info.to_owned(), status_note.to_owned(), None, false, focused));
             y = rr.bottom() + card_gap;
-            if let Some(page) = &remote_page {
+            if let Some(page) = &remote_page && !search_transition && !sort_changed {
                 for row in page.rows.iter() {
                     // Service metadata is not a verified VDF or a cache entry.
                     // Render its stated title/type/description only, no Apply.
                     let title = if row.title.is_empty() { format!("{} #{}", t!("Community"), row.id) }
                         else { summary_caption(&row.title) };
-                    let label = format!("{} · {} · {}", t!("Read-only"), t!("Source layout unavailable"), summary_caption(&row.controller_type));
+                    if !community_browse::compatible_visible(picker.catalog_search.show_all, device.as_ref(), &row.controller_type) { continue; }
+                    let reviewable = community_browse::reviewable(row) && device.is_some() && online && read_allowed
+                        && matches!(page.status, Status::Ready | Status::Partial);
+                    let label = format!("{} · {} · {}", t!("Read-only"),
+                        if reviewable { t!("Review layout") } else { t!("Source layout unavailable") },
+                        community_browse::compatibility_caption(device.as_ref(), &row.controller_type));
                     let note = if row.description.is_empty() { label }
                         else { format!("{} · {}", label, summary_caption(&row.description)) };
-                    if !catalog_matches(query, &[&title, &note]) { continue; }
+                    // The service may match fields not present in metadata.
+                    // Do not hide verified same-query rows with a second local filter.
                     matching_layout_rows += 1;
                     let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, &title, &note, None);
                     // Focus to reveal long metadata, but never treat A here as
                     // a valid preview or a download when no body is proven.
-                    let rid = Id::unique(("bp-community-metadata", scope.owner, id, picker.epoch, row.id));
+                    let rid = Id::unique(("bp-community-metadata", scope.owner, id, picker.epoch, revision,
+                        row.id, row.content_handle, row.updated_at));
+                    if remote_exact && remote_return.as_ref().is_some_and(|opener| opener.row == *row) {
+                        restore_template_focus(bp, rid);
+                        let scroll = bp.scroller("page");
+                        if let Some((start,end)) = community_browse::restored_card_reveal_span(scroll.pos, rr, hit_clip) {
+                            scroll.reveal(start,end,hit_clip.height(),4.0*cs);
+                        }
+                    }
                     let focused = if !editing && !search_transition {
                         let hit = bp.focus.item(ui, rid, rr, hit_clip, Place::Page);
-                        if hit.focused { bp.focus.hide_ring(); }
+                        if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= reviewable && hit_clip.contains_rect(rr); }
+                        if reviewable && personal_action_ready(ui,f,can_activate && !toggle_all && !sort_changed && hit_clip.contains_rect(rr),&hit,rr) {
+                            activated_remote = Some(row.clone());
+                        }
                         hit.focused
                     } else { false };
                     cards.push((title,note,None,false,focused));
@@ -8710,7 +8842,7 @@ fn draw_steam_choose_config(
                 if page.more && status != Status::Loading && status != Status::Failed {
                     let label = t!("Load more");
                     let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, label, "", None);
-                    let rid = Id::unique(("bp-community-next", scope.owner, id, picker.epoch));
+                    let rid = Id::unique(("bp-community-next", scope.owner, id, picker.epoch, revision));
                     let focused = if can_query && !editing && !search_transition {
                         let hit = bp.focus.item(ui, rid, rr, hit_clip, Place::Page);
                         if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
@@ -8768,7 +8900,9 @@ fn draw_steam_choose_config(
             community_browse::catalog_tab(&item.choice) == active_tab) {
             let (label,value,is_saved,selectable) = community_browse::catalog_row_presentation(
                 &picker.selection.items,idx,active_tab,evidence);
-            if !catalog_matches(query, &[&label, &value]) { continue; }
+            if !community_browse::compatible_visible(picker.catalog_search.show_all, device.as_ref(), &item.kind)
+                || !catalog_matches(query, &[&label, &value]) { continue; }
+            let value = format!("{} · {}", value, community_browse::compatibility_caption(device.as_ref(), &item.kind));
             matching_layout_rows += 1;
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&label,&value,None);
             let cid = Id::unique(("bp-steam-choose-cat", scope.owner, id, picker.epoch, revision,
@@ -8800,11 +8934,68 @@ fn draw_steam_choose_config(
             y = rect.bottom()+card_gap;
         }
         // Refresh/status/cache rows are not matching layouts.
-        if active_tab == 3 && community_browse::catalog_empty_query_notice(query,matching_layout_rows) {
+        if active_tab == 3 && !search_transition && !sort_changed
+            && picker.live_community.as_ref().is_some_and(|live| live.failed_request.is_none())
+            && remote_page.as_ref().is_some_and(|page| page.status == crate::builtin::settings::NativeCommunityStatus::Ready && !page.more)
+            && community_browse::catalog_empty_query_notice(query,matching_layout_rows) {
             let label = t!("No matching layouts.");
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,label,"",None);
             cards.push((label.to_owned(),String::new(),None,false,false));
             y = rect.bottom()+card_gap;
+        }
+    } else if active_tab == 4 {
+        let report = picker.official_browse.as_ref().and_then(|read| read.result.as_ref());
+        let status = match report {
+            Some(Ok(_)) => t!("Official Layouts"),
+            Some(Err(_)) => t!("Source layout unavailable"),
+            None if picker.official_browse.is_some() => t!("Loading…"),
+            None => t!("Source layout unavailable"),
+        };
+        let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, status, t!("Read-only"), None);
+        let rid = Id::unique(("bp-official-status",scope.owner,id,picker.epoch,revision));
+        let mut focused = false;
+        if matches!(report, Some(Err(_))) && device.is_some() && !editing && !search_transition {
+            let hit = bp.focus.item(ui,rid,rr,hit_clip,Place::Page);
+            focused = hit.focused;
+            if focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
+            official_retry = can_activate && !toggle_all && hit.activated && hit_clip.contains_rect(rr);
+        }
+        cards.push((status.to_owned(),if matches!(report,Some(Err(_))) { t!("Retry").to_owned() } else { t!("Read-only").to_owned() },None,false,focused));
+        y = rr.bottom()+card_gap;
+        if let Some(Ok(report)) = report {
+            let rows = community_browse::official_rows(report,id);
+            let mut count = 0;
+            for row in rows {
+                if !community_browse::compatible_visible(picker.catalog_search.show_all,device.as_ref(),&row.controller_type)
+                    || !catalog_matches(query,&[&row.label,&community_browse::official_label(row),&row.controller_type]) { continue; }
+                let title = community_browse::official_label(row);
+                let value = format!("{} · {} · {}", t!("Read-only"), t!("Source layout unavailable"),
+                    community_browse::compatibility_caption(device.as_ref(),&row.controller_type));
+                let rr = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,&title,&value,None);
+                let rid = Id::unique(("bp-official-card",scope.owner,id,picker.epoch,revision,row.workshop_id));
+                if official_exact && official_return.as_ref().is_some_and(|opener| &opener.row == row) {
+                    restore_template_focus(bp,rid);
+                    let scroll = bp.scroller("page");
+                    if let Some((start,end)) = community_browse::restored_card_reveal_span(scroll.pos,rr,hit_clip) {
+                        scroll.reveal(start,end,hit_clip.height(),4.0*cs);
+                    }
+                }
+                let focused = if !editing && !search_transition {
+                    let hit = bp.focus.item(ui,rid,rr,hit_clip,Place::Page);
+                    if hit.focused { bp.focus.hide_ring(); selectable_card_focus |= hit_clip.contains_rect(rr); }
+                    if read_allowed && personal_action_ready(ui,f,can_activate && !toggle_all && hit_clip.contains_rect(rr),&hit,rr) {
+                        activated_official = Some(row.clone());
+                    }
+                    hit.focused
+                } else { false };
+                cards.push((title,value,None,false,focused)); y = rr.bottom()+card_gap;
+                count += 1;
+            }
+            if count == 0 {
+                let label = t!("No matching layouts.");
+                let rr = cfg_paint::choose_config_card_rect(ui.painter(), &probe,y,label,"",None);
+                cards.push((label.to_owned(),String::new(),None,false,false)); y = rr.bottom()+card_gap;
+            }
         }
     } else {
         // Current is a description, not a selectable layout.
@@ -8879,18 +9070,39 @@ fn draw_steam_choose_config(
         paint::line(&p, clear.center(), egui::Align2::CENTER_CENTER, t!("Clear"), w::font(13.0 * cs),
             if clear_focused { SpPalette::FOCUS_INK } else { SpPalette::HIGH_EMPHASIS }, clear.width().max(1.0));
     }
-    let hints = [(SteamGlyph::FaceConfirm, t!("Select")), (SteamGlyph::FaceBack, t!("Back"))];
+    let mut hints = vec![(SteamGlyph::FaceX, all_label), (SteamGlyph::FaceBack, t!("Back"))];
     let can_select = ready && !editing && !search_transition && picker.choose_tab == active_tab && ((field_focused && hit_clip.contains_rect(field))
         || (clear_focused && hit_clip.contains_rect(clear))
         || focused_tab.is_some_and(|idx| hit_clip.contains_rect(probe.pill_rects[idx]))
         || selectable_card_focus);
+    if can_select { hints.insert(1, (SteamGlyph::FaceConfirm, t!("Select"))); }
+    // Mirror the shared footer's right-aligned actual prompt extents, including
+    // locale-specific glyph/text widths, and never let a stale release hit a
+    // new device/filter revision. Body focus is unchanged.
+    let footer = Rect::from_min_max(pos2(f.view.left(),f.view.bottom()-cfg_paint::FOOTER_HEIGHT_CSS*cs),f.view.max);
+    let mut right = f.view.right()-31.0*cs;
+    for (glyph,label) in hints.iter().rev() {
+        let mut job = egui::text::LayoutJob::default();
+        job.append(&label.to_uppercase(),0.0,egui::TextFormat {
+            font_id: w::font_bold(12.0*cs), extra_letter_spacing: 0.5*cs, ..Default::default()
+        });
+        let width = ui.painter().layout_job(job).size().x + 33.0*cs;
+        let hit = Rect::from_min_max(pos2(right-width,footer.top()),pos2(right,footer.bottom()));
+        if *glyph == SteamGlyph::FaceX && ready && !editing && !search_transition
+            && picker.choose_tab==active_tab && footer.contains_rect(hit) && ui.clip_rect().contains_rect(hit)
+            && ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard() {
+            let response = ui.interact(hit,Id::unique(("bp-chooser-compatibility",scope.owner,id,picker.epoch,revision)),egui::Sense::click());
+            toggle_all |= response.clicked();
+        }
+        right -= width + 16.0*cs;
+    }
     cfg_paint::paint_controller_footer_bar(
         ui.painter(),
         f.view,
         cs,
         family,
         t!("Menu"),
-        if can_select { &hints[..] } else { &hints[1..] },
+        &hints,
     );
 
     if editing {
@@ -8924,9 +9136,52 @@ fn draw_steam_choose_config(
                 ui.ctx().request_repaint();
             }
         }
+    } else if toggle_all {
+        picker.catalog_search.show_all = !picker.catalog_search.show_all;
+        picker.catalog_search.revision = picker.catalog_search.revision.wrapping_add(1);
+        picker.displayed = None;
+        bp.focus.retire_drawer_pointer_for_repaint();
+        *bp.scroller("page") = Default::default();
+        ui.ctx().request_repaint();
+    } else if official_retry {
+        picker.official_browse = None;
+        picker.displayed = None;
+        ui.ctx().request_repaint();
+    } else if let Some(row) = activated_official {
+        let scroll = bp.scroller("page").pos.max(0.0);
+        picker.switch(View::CachedCommunity);
+        picker.official_review = Some(community_browse::OfficialOpener { row, scroll });
+        picker.summary_set = 0;
+        picker.selection.preview = None;
+        picker.document = None;
+        bp.focus.retire_drawer_pointer_for_repaint();
+        ui.ctx().request_repaint();
+    } else if let Some(row) = activated_remote {
+        if let (Some(live), Some(device)) = (picker.live_community.as_ref(), device.clone()) {
+            let scroll = bp.scroller("page").pos.max(0.0);
+            if let Some(review) = community_browse::RemoteReview::begin(f,scope,live,row,device,picker.catalog_search.show_all,scroll) {
+                picker.switch(View::CachedCommunity);
+                picker.remote_review = Some(review);
+                picker.summary_set = 0;
+                picker.selection.preview = None;
+                picker.document = None;
+                bp.focus.retire_drawer_pointer_for_repaint();
+                ui.ctx().request_repaint();
+            }
+        }
+    } else if sort_changed {
+        picker.catalog_search.community_sort = match picker.catalog_search.community_sort {
+            client::CommunitySort::Votes => client::CommunitySort::Recent,
+            client::CommunitySort::Recent => client::CommunitySort::Votes,
+        };
+        picker.catalog_search.revision = picker.catalog_search.revision.wrapping_add(1);
+        picker.catalog_search.community_requested = true;
+        picker.live_community = None;
+        picker.displayed = None;
+        ui.ctx().request_repaint();
     } else if let Some(first) = query_remote {
-        if picker.choose_tab == 3 && active_tab == 3 && !bp.focus.moved && ready {
-            if picker.live_community.is_none() { picker.live_community = Some(community_browse::LiveBrowse::new(f, scope)); }
+        if picker.choose_tab == 3 && active_tab == 3 && read_allowed && !bp.focus.moved && ready {
+            if picker.live_community.is_none() { picker.live_community = Some(community_browse::LiveBrowse::new(f, scope, remote_query)); }
             if let Some(live) = &mut picker.live_community {
                 let _ = live.request(f, scope, first);
             }
@@ -11342,7 +11597,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         ui.ctx().request_repaint();
         return Some(0.0);
     }
-    let wants_personal_proof = matches!(picker.view, View::KeyBinding(..) | View::CachedCommunity);
+    let wants_personal_proof = matches!(picker.view, View::KeyBinding(..))
+        || (picker.view == View::CachedCommunity && picker.remote_review.is_none() && picker.official_review.is_none());
     if first_view_frame && wants_personal_proof && picker.personal_proof.is_none() {
         picker.personal_proof = PersonalProof::read(bp, f, scope, &saved, picker.native_endpoint.as_ref()).map(std::sync::Arc::new);
         if matches!(picker.view, View::KeyBinding(..)) && picker.personal_edit.is_none() {
@@ -12568,7 +12824,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         return Some(height);
     }
     if f.is_steam_skin() && picker.view == View::Templates {
-        let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready, &saved, &chooser_evidence);
+        let device = community_browse::current_device(&picker);
+        let height = draw_steam_choose_config(bp, ui, f, &mut picker, scope, id, top, ready,
+            &saved, &chooser_evidence, device);
         picker.poll();
         bp.bg_want = Some(id);
         bp.settings.layout = picker;
@@ -12632,6 +12890,54 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 } else { note(ui, f, &mut y, display.caption()); }
             }
             View::CachedCommunity => {
+                if picker.official_review.is_some() {
+                    let device = community_browse::current_device(&picker);
+                    draw_attested_official_descriptor(bp, ui, f, &mut picker, scope, &mut y, device.as_ref());
+                } else if picker.remote_review.is_some() {
+                    let now_device = community_browse::current_device(&picker);
+                    let query = client::CommunityQuery::new(&picker.catalog_search.query,picker.catalog_search.community_sort);
+                    let live_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f,scope));
+                    let current = personal_template_surface(bp,ui,f,scope) && picker.remote_review.as_ref().is_some_and(|remote|
+                        remote.read.current(f,scope,now_device.as_ref())
+                            && remote.opener.current(f,scope,&query,now_device.as_ref(),picker.catalog_search.show_all)
+                            && remote.opener.exact(live_page.as_ref()));
+                    if !current {
+                        let opener = picker.remote_review.take().map(|review|review.opener);
+                        picker.choose_tab = 3;
+                        picker.switch(View::Templates);
+                        picker.return_remote = opener;
+                        bp.focus.retire_drawer_pointer_for_repaint();
+                        ui.ctx().request_repaint();
+                    } else {
+                        heading(ui,f,&mut y,t!("Review layout"));
+                        let remote = picker.remote_review.as_mut().unwrap();
+                        let changed = remote.poll();
+                        if changed {
+                            bp.focus.take_press();
+                            bp.focus.retire_drawer_pointer_for_repaint();
+                            ui.ctx().request_repaint();
+                        }
+                        note(ui,f,&mut y,&format!("{} · #{} · {}", summary_caption(&remote.opener.row.title),
+                            remote.opener.row.id,t!("Read-only")));
+                        if let Some(preview) = remote.preview.as_ref() {
+                            let selector=key(19_699);
+                            let (selected_set,change)=community_browse::review_set_control(
+                                bp,ui,f,preview,&mut y,selector,picker.summary_set,ready && !changed);
+                            if selected_set==0 {
+                                show_document(preview,bp,ui,f,&mut y,|index|key(20_000+index),ready&&!changed&&change.is_none(),key(0));
+                                if preview.rows.is_empty() { note(ui,f,&mut y,t!("No legacy button mappings in this layout.")); }
+                            } else {
+                                personal_save::paint_selected_review(preview,selected_set,bp,ui,f,&mut y,key(20_001));
+                            }
+                            if let Some(next)=change { community_browse::settle_review_set(bp,ui,&mut picker,selector,next); }
+                        } else if remote.read.result.is_some() {
+                            note(ui,f,&mut y,t!("Source layout unavailable"));
+                        } else {
+                            note(ui,f,&mut y,t!("Loading…"));
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    }
+                } else {
                 let retired = picker.refresh_cached_preview(ui, f, scope);
                 if retired {
                     picker.review_contact_retired |= ui.input(|i|i.pointer.primary_down());
@@ -12695,6 +13001,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 }
                 if matches!(picker.notice, Some(Notice::ControllerSaveFailed)) {
                     note(ui, f, &mut y, t!("Could not verify the saved copy. Reopen the layout."));
+                }
                 }
             }
             View::KeyBinding(control, gear) => {
@@ -14415,6 +14722,319 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
 
 #[cfg(test)]
 mod tests {
+
+
+    // Replay production paint and input. The demo child supplies only a
+    // synthetic roster and scripted receipts, with no session actor attached.
+    #[test]
+    fn m29zr_community_official_real_frames_multiscale_input_and_late_receipts() {
+        use super::*;
+        use crate::app::SteamApp;
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        use extensions::Extension;
+
+        const NAME: &str = "m29zr_community_official_real_frames_multiscale_input_and_late_receipts";
+        const CHILD: &str = "AURORA_M29ZR_COMMUNITY_FRAMES_CHILD";
+        const DONE: &str = "M29ZR_COMMUNITY_FRAMES_OK";
+        const GAME: AppId = 4242;
+        const LOGIN: u64 = 17;
+        const WORKSHOP: u64 = 78001;
+        const TERMS: &str = "fixture coop";
+        const HIDDEN: &str = "M29ZR Incompatible Community Row";
+        const STALE: &str = "M29ZR Stale Community Row";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &format!("{module}::{NAME}"), "--nocapture", "--skip",
+                "--demo", "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1")
+                .env("AURORA_WAYLAND_PROBE", "1")
+                .env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        crate::store::disable_for_preview().unwrap();
+
+        struct Replay {
+            ctx: egui::Context,
+            app: SteamApp,
+            bp: BigPicture,
+            commands: tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+            scale: f32,
+            device: CommunityDevice,
+        }
+        #[derive(Default)]
+        struct Edges {
+            confirm: bool,
+            next_tab: bool,
+            compatibility: bool,
+            events: Vec<Event>,
+        }
+        fn device(next: bool) -> CommunityDevice {
+            if next {
+                ("m29zr-pad-b".into(), "SDL3", 0x054c, 0x0ce6, Some(0), Some(8))
+            } else {
+                ("m29zr-pad-a".into(), "SDL3", 0x045e, 0x0b12, Some(0), Some(7))
+            }
+        }
+        fn roster(d: &CommunityDevice) -> EditorDeviceRoster {
+            vec![(CalDevice {
+                id: d.0.clone(), name: d.0.clone(), backend: d.1, vendor: d.2, product: d.3,
+                slot: d.4, transport: client::ConnectionKind::Wired, key: d.0.clone(),
+            }, d.5)]
+        }
+        fn ink(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                egui::Shape::Vec(children) => {
+                    for child in children { ink(child, out); }
+                }
+                _ => {}
+            }
+        }
+        fn sees(labels: &[String], label: &str) -> bool {
+            labels.iter().any(|s| s.contains(label))
+        }
+        fn touch(pos: egui::Pos2, pressed: bool) -> Edges {
+            Edges { events: vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed,
+                    modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(53), id: TouchId(1), pos, force: None,
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End } },
+            ], ..Default::default() }
+        }
+        fn remote_row(id: u64, title: &str, controller_type: &str) -> client::CommunityLayout {
+            client::CommunityLayout { id, author: 7, title: title.into(), description: String::new(),
+                controller_type: controller_type.into(), votes_up: 4, votes_down: 0, sessions: 6,
+                content_handle: Some(id + 1), updated_at: Some(1234) }
+        }
+        impl Replay {
+            fn new(scale: f32) -> Self {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                assert!(app.demo && app.local.games.is_empty());
+                let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
+                app.client = client::Client::from_sender(tx);
+                // The real predicates only see this invented logged-in
+                // projection after detaching the transport.
+                app.demo = false;
+                app.state = client::State::default();
+                app.state.phase = client::state::Phase::LoggedIn;
+                app.state.link = client::Link::Online;
+                app.state.steam_id = model::account_to_steam_id(91);
+                app.state.account = "m29zr-fixture".into();
+                app.state.launch_epoch = LOGIN;
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.surface = crate::bigpicture::PictureSurface::Launcher;
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Controller(GAME), 1.0);
+                bp.pads = 1;
+                let d = device(false);
+                let picker = &mut bp.settings.layout;
+                picker.switch(View::Templates);
+                picker.choose_tab = 3;
+                let _ = picker.sync_device_roster(1, Some(roster(&d)));
+                picker.catalog_search.set_query(TERMS.into());
+                Self { ctx, app, bp, commands, scale, device: d }
+            }
+            fn owner(&self) -> model::SteamId { self.app.state.steam_id }
+            fn frame(&mut self, edges: Edges) -> Vec<String> {
+                let Self { ctx, app, bp, scale, device, .. } = self;
+                // Wide enough that the Auto cap, if present, exceeds all
+                // three multipliers; exercise the requested logical scales.
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(2048.0, 1152.0));
+                let now = 5.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
+                    events: edges.events, focused: true, ..Default::default() }, |ui| {
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s: *scale, view, pad: 24.0, now, x: edges.compatibility, y: false,
+                        lb: false, rb: edges.next_tab, lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                    let scope = visit(bp, &f, GAME).expect("active synthetic game visit");
+                    bp.focus.begin(ui, None, edges.confirm);
+                    let mut picker = std::mem::take(&mut bp.settings.layout);
+                    match picker.view {
+                        View::Templates => {
+                            assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
+                            draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME, 32.0,
+                                true, &BindingChoice::Auto, &ChooserEvidence::default(), Some(device.clone()));
+                        }
+                        View::CachedCommunity => {
+                            assert!(picker.official_review.is_some(), "not a cached or fetched body");
+                            let mut y = 64.0;
+                            draw_attested_official_descriptor(bp, ui, &f, &mut picker, scope, &mut y, Some(device));
+                        }
+                        other => panic!("unexpected fixture view: {other:?}"),
+                    }
+                    if let Some(id) = bp.preferred { bp.focus.end(&[id], Id::NULL); }
+                    bp.settings.layout = picker;
+                    assert!(actions.is_empty(), "read-only chooser emitted a side effect");
+                });
+                crate::test_textures::finish_frame(ctx, &mut out);
+                let mut labels = Vec::new();
+                for shape in &out.shapes {
+                    if shape.clip_rect.is_positive() { ink(&shape.shape, &mut labels); }
+                }
+                assert!(!labels.is_empty(), "must inspect actual painted shapes");
+                labels
+            }
+            fn query(&mut self, sort: client::CommunitySort) -> (client::LayoutRequest, std::sync::Weak<()>) {
+                let client::Command::QueryControllerLayoutsScoped { key, cursor, owner, epoch, visit, query } =
+                    self.commands.try_recv().expect("one read-only Community request") else { panic!("not scoped Community") };
+                assert_eq!((owner, epoch, key.account, key.app_id), (self.owner(), LOGIN, 91, GAME));
+                assert_eq!(query, client::CommunityQuery::new(TERMS, sort));
+                assert!(visit.upgrade().is_some() && cursor.is_none());
+                (key, visit)
+            }
+            fn page(&mut self, key: client::LayoutRequest, item: client::CommunityLayout) {
+                use crate::builtin::settings::Settings;
+                let mut actions = Vec::new();
+                let app = &mut self.app;
+                let event = client::Event::ControllerLayouts { key, result: Ok(client::CommunityPage {
+                    items: vec![item], next: None,
+                }) };
+                app.registry.with_ext::<Settings, _>("settings", extensions::Env {
+                    state: &app.state, local: &app.local, theme: &app.prefs.theme,
+                    zoom: app.prefs.zoom, client: &app.client, actions: &mut actions,
+                }, |settings, ctx| settings.on_event(&event, ctx)).expect("real Settings event reducer");
+                assert!(actions.is_empty());
+            }
+            fn official_reply(&mut self, controller_type: &str, app: AppId) {
+                let client::Command::ReadOfficialControllerSources { owner, epoch, app_id, device, visit, reply } =
+                    self.commands.try_recv().expect("one scoped Official source request") else { panic!("not an Official read") };
+                assert_eq!((owner, epoch, app_id), (self.owner(), LOGIN, GAME));
+                assert_eq!(device, (self.device.0.clone(), self.device.5.unwrap()));
+                assert!(visit.upgrade().is_some());
+                let row = client::BindingOption { choice: BindingChoice::Workshop(WORKSHOP),
+                    origin: client::BindingOrigin::Official(WORKSHOP), controller_type: controller_type.into(),
+                    label: "opaque official fixture".into(), path: None, workshop_id: Some(WORKSHOP) };
+                reply.lock().unwrap().take().unwrap().send(Ok(client::InputConfigReport {
+                    app_id: app, available: vec![row], ..Default::default()
+                })).unwrap();
+            }
+            fn official_card(&self) -> Id {
+                let p = &self.bp.settings.layout;
+                Id::unique(("bp-official-card", self.owner(), GAME, p.epoch, p.catalog_search.revision, Some(WORKSHOP)))
+            }
+            fn back(&mut self) {
+                // ARM uses the native B reviewer; Windows calls the same
+                // production Picker reducer (its host B branch is ARM-only).
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                assert!(self.bp.cancel_layout_review());
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                assert!(self.bp.settings.layout.back());
+            }
+        }
+
+        for (lang, heading) in [(i18n::Lang::English, "Choose Layout"),
+            (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
+            for scale in [1.0, 1.42, 1.5] {
+                let mut r = Replay::new(scale);
+                crate::builtin::with_language(lang, || {
+                    let first = r.frame(Edges::default());
+                    assert!(sees(&first, heading) && sees(&first, i18n::tr("Most popular")), "{lang:?} {scale}");
+                    let (old, old_visit) = r.query(client::CommunitySort::Votes);
+
+                    let p = &r.bp.settings.layout;
+                    let sort = Id::unique(("bp-community-sort", r.owner(), GAME, p.epoch, p.catalog_search.revision));
+                    assert!(r.ctx.read_response(sort).unwrap().interact_rect.is_positive());
+                    r.bp.focus.current = Some(sort);
+                    r.frame(Edges { confirm: true, ..Default::default() });
+                    r.frame(Edges::default());
+                    let (current, _) = r.query(client::CommunitySort::Recent);
+                    assert_ne!(old, current);
+                    assert!(old_visit.upgrade().is_none());
+
+                    let matching = remote_row(61003, STALE, "controller_xboxone");
+                    r.page(old, matching.clone());
+                    r.page(client::LayoutRequest { app_id: GAME + 1, ..current }, matching.clone());
+                    r.page(client::LayoutRequest { account: 92, ..current }, matching);
+                    let waiting = r.frame(Edges::default());
+                    let empty = i18n::tr("No matching layouts.");
+                    assert!(!sees(&waiting, STALE) && !sees(&waiting, empty));
+                    r.page(current, remote_row(61004, HIDDEN, "controller_ps5"));
+                    let zero = r.frame(Edges::default());
+                    assert!(sees(&zero, i18n::tr("Most recent")) && sees(&zero, empty));
+                    assert!(!sees(&zero, HIDDEN) && !sees(&zero, STALE));
+                    assert!(!sees(&zero, i18n::tr("No community controller layouts found for this game yet.")));
+                    r.frame(Edges { compatibility: true, ..Default::default() });
+                    let all = r.frame(Edges::default());
+                    assert!(sees(&all, HIDDEN) && !sees(&all, STALE) && !sees(&all, empty));
+                    assert!(sees(&all, i18n::tr("Read-only")));
+
+                    r.bp.settings.layout.catalog_search.set_query(String::new());
+                    r.frame(Edges { next_tab: true, ..Default::default() });
+                    r.official_reply("controller_xboxone", GAME);
+                    let current = r.frame(Edges::default());
+                    let label = t!("Official Workshop #{id}", id = WORKSHOP);
+                    assert!(sees(&current, &label));
+                    let id = r.official_card();
+                    let pos = r.ctx.read_response(id).unwrap().interact_rect.center();
+                    r.frame(touch(pos, true));
+                    assert_eq!(r.bp.settings.layout.view, View::Templates, "press is not release");
+                    r.frame(touch(pos, false));
+                    assert_eq!(r.bp.settings.layout.view, View::CachedCommunity);
+                    let descriptor = r.frame(Edges::default());
+                    assert!(sees(&descriptor, &label) && sees(&descriptor, i18n::tr("Read-only")));
+                    assert!(sees(&descriptor, i18n::tr("Source layout unavailable")));
+                    assert!(r.bp.settings.layout.document.is_none() && r.bp.settings.layout.selection.preview.is_none());
+                    assert!(!sees(&descriptor, i18n::tr("Apply Layout")));
+                    r.back();
+                    r.frame(Edges { confirm: true, next_tab: true, ..Default::default() });
+                    let returned = r.official_card();
+                    assert_ne!(returned, id);
+                    assert_eq!(r.bp.settings.layout.choose_tab, 4);
+                    assert_eq!(r.bp.settings.layout.view, View::Templates);
+                    assert_eq!(r.bp.preferred, Some(returned));
+                    assert_eq!(r.bp.focus.current, Some(returned));
+                    assert_eq!(r.ctx.read_response(returned).unwrap().interact_rect.center(), pos);
+
+                    // Same count, new attestation: hold the old touch until
+                    // a same-ID card has actually returned on the other pad.
+                    r.frame(Edges::default());
+                    r.frame(touch(pos, true));
+                    let replacement = device(true);
+                    assert!(r.bp.settings.layout.sync_device_roster(1, Some(roster(&replacement))));
+                    r.device = replacement;
+                    r.frame(Edges::default());
+                    r.official_reply("controller_ps5", GAME + 1);
+                    assert!(!sees(&r.frame(Edges::default()), &label));
+                    let mut reconnected = r.device.clone();
+                    reconnected.5 = Some(9);
+                    assert!(r.bp.settings.layout.sync_device_roster(1, Some(roster(&reconnected))));
+                    r.device = reconnected;
+                    r.frame(Edges::default());
+                    r.official_reply("controller_ps5", GAME);
+                    assert!(sees(&r.frame(Edges::default()), &label));
+                    let replacement_id = r.official_card();
+                    assert_ne!(replacement_id, returned);
+                    assert_eq!(r.ctx.read_response(replacement_id).unwrap().interact_rect.center(), pos);
+                    r.frame(touch(pos, false));
+                    assert_eq!(r.bp.settings.layout.view, View::Templates, "stale contact crossed devices");
+                    assert!(r.bp.settings.layout.official_review.is_none());
+
+                    r.frame(Edges::default());
+                    r.bp.focus.current = Some(replacement_id);
+                    r.frame(Edges { confirm: true, ..Default::default() });
+                    assert_eq!(r.bp.settings.layout.view, View::CachedCommunity);
+                    assert!(sees(&r.frame(Edges::default()), "controller_ps5"));
+                    assert!(r.commands.try_recv().is_err(), "no download, apply or other actual command");
+                });
+            }
+        }
+        println!("{DONE}");
+    }
 
     #[test]
     fn w40_summary_caption_keeps_all_unicode_and_trackpad_bindings() {
