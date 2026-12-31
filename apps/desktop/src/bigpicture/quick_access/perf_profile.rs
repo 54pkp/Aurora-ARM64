@@ -9531,10 +9531,19 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
     let ctx = rows.ui.ctx().clone();
     let enabled = rows.active && rows.ui.is_visible() && rows.ui.is_enabled() && !ctx.will_discard();
     let was_focused = rows.focus.current == Some(item);
-    let bar = paint_hud_overlay_slider(&rows.ui.painter().with_clip_rect(clip), rect,
-        title, overlay_level_label(overlay), fraction(selected),
-        &[t!("Off"), "1", "2", "3", "4"], was_focused && enabled, rows.s,
+    let painter = rows.ui.painter().with_clip_rect(clip);
+    let layer = painter.layer_id();
+    let scale = rows.s;
+    let paint_level = |level: OverlayLevel| paint_hud_overlay_slider(&painter, rect,
+        title, overlay_level_label(level), fraction(usize::from(level.as_u8())),
+        &[t!("Off"), "1", "2", "3", "4"], was_focused && enabled, scale,
         enabled.then_some(SpSliderFocus { id: item, animate: rect.intersects(clip) }));
+    // Admission must use the complete rail actually painted in this pass, never an
+    // inferred or previous rectangle. Keep just this row's shape range for a commit.
+    let next_shape = || ctx.graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0));
+    let first = next_shape();
+    let bar = paint_level(overlay);
+    let row_shapes = first..next_shape();
     let binding = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
@@ -9615,8 +9624,23 @@ fn steam_overlay_choice(rows: &mut DrawerRows<'_>, step: Step, store: &mut Profi
         gate.used_frame = Some(frame);
         true
     });
-    accepted && OverlayLevel::ALL.get(next).is_some_and(|&next|
+    if !accepted || !OverlayLevel::ALL.get(next).is_some_and(|&next|
         store.update_active(active_app, |profile| profile.overlay_level = next))
+    {
+        return false;
+    }
+
+    // The downstream preview reads the committed store in this very pass. Replace
+    // the entire previous row (including fill/halo); simply overpainting leaves
+    // the old thumb visible on a translucent surface. No second admission or write.
+    ctx.graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        for i in row_shapes {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |entry| entry.shape = egui::Shape::Noop);
+        }
+    });
+    let _ = paint_level(store.active_profile(active_app).overlay_level);
+    true
 }
 
 // Resolve the destination at edit time: enabling per-game above already switched this frame.
@@ -12994,6 +13018,108 @@ mod tests {
         assert_eq!(power.availability, PowerLimitAvailability::NoVerifiedProvider);
         assert_eq!((power.writable, power.readback_mw, power.legal_range_mw), (false, None, None));
         assert_eq!(native_tdp_note(), t!("No verified CPU, GPU or system power-limit range or readback."));
+    }
+
+    #[test]
+    fn m36b_hud_committed_frame_has_one_current_thumb_fill_and_preview() {
+        use crate::bigpicture::{focus::Place, quick_access as qa, steam_skin::SpPalette};
+        use egui::{Event, Id, Modifiers, PointerButton, Shape};
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::daylight();
+        let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(620.0, 720.0));
+        let scope = qa::ManagedHudSession { owner: 7, launch_epoch: 8, login: 9, app: 42,
+            playing_revision: 10, game_instance: 11, wake: 12 };
+        let app = Some(scope.app);
+        let mut panel = Panel::default();
+        panel.loaded = true;
+        panel.last_app = app;
+        panel.save_session = Some(ProfileSaveSession { owner: scope.owner, login: scope.login,
+            transport: scope.launch_epoch, authenticated: true, isolated: false });
+        panel.live_context = Some(LiveProfileContext::new(scope.owner, scope.launch_epoch, app, scope.playing_revision));
+        assert!(panel.store.set_per_game_enabled(scope.app, true));
+        assert!(panel.store.update_active(app, |p| p.overlay_level = OverlayLevel::ALL[4]));
+        let global = panel.store.global;
+        let item = qa_id("perf-profile-overlay");
+        let left = pos2(38.0, 68.0);
+        let right = pos2(581.0, 68.0);
+        let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        for (settled, a, delta, events, write, index) in [
+            (true, false, 0, vec![], false, 4),
+            (false, true, 0, vec![], false, 4), // covered; cannot lend its input
+            (true, false, 0, vec![], false, 4), // settle the returned row
+            (true, true, 0, vec![], true, 0),   // a new A wraps 4 -> Off
+            (true, false, 1, vec![], true, 1),  // Off -> 1
+            (true, false, 0, vec![Event::PointerMoved(right), button(right, true)], true, 4),
+            (true, false, 0, vec![Event::PointerMoved(left)], true, 0), // owned drag to Off
+            (true, false, 0, vec![button(left, false)], false, 0),
+        ] {
+            let mut focus = Focus::default();
+            let mut changed = false;
+            let mut track = None;
+            let mut preview = None;
+            let pending = qa::PendingInput { press: a, dir: (delta != 0).then_some(Dir::Right),
+                block_activate: delta != 0, ..Default::default() };
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), events, ..Default::default() }, |ui| {
+                focus.current = Some(item);
+                focus.begin(ui, None, a);
+                qa::begin_qam_perf_edits(ui.ctx(), Id::new("m36b-same-game-visit"), bounds,
+                    qa::QamPerfEditInput::from_pending(&pending, settled, Some(item), false));
+                qa::qam_perf_edit_profile(ui.ctx(), panel.store.active_scope(app), false, false);
+                let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: bounds,
+                    span: egui::Rangef::new(36.0, 584.0), y: 30.0, s: 1.0,
+                    active: settled, place: Place::Page, open_style: true };
+                changed |= steam_overlay_choice(&mut rows, Step { item: Some(item), delta }, &mut panel.store, app);
+                track = ui.ctx().data(|data| data.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key())?
+                    .current?.rows.into_iter().find(|(id, _)| *id == item.with("hud-track")).map(|(_, r)| r));
+                let witness = qa::hud_state::CoveredHudVisit::new(scope, qa::NativeQamPaintScope {
+                    viewport: ui.ctx().viewport_id(), pass: ui.ctx().cumulative_pass_nr(), instance: 2,
+                    visit: 3, page: 4, tab: qa::SteamRailTab::Performance }, Some(6), ui.ctx().cumulative_frame_nr());
+                // Native QAM uses this same gate for both the preview and its observation note.
+                preview = qa::hud_state::preview_level(if settled { witness } else { None }, witness,
+                    panel.current_qam_hud_level(scope));
+                if let Some(level) = preview {
+                    qa::hud_state::paint_preview(&mut rows, level, 100);
+                }
+                let _ = qa::end_qam_perf_edits(ui.ctx());
+            });
+            textures.finish(&mut out);
+            let expected = OverlayLevel::ALL[index];
+            let hud = PerfOverlayLevel::from_profile_level(expected);
+            assert_eq!(changed, write);
+            assert_eq!(panel.store.active_profile(app).overlay_level, expected);
+            assert_eq!(panel.store.global, global);
+            assert_eq!(preview, (settled && hud.is_visible()).then_some(hud));
+            if !write { continue; }
+            let bar = track.expect("committed row supplied its actual rail");
+            let x = bar.left() + bar.width() * index as f32 / 4.0;
+            let mut rails = Vec::new();
+            let mut thumbs = Vec::new();
+            let mut fills = Vec::new();
+            for draw in &out.shapes {
+                match &draw.shape {
+                    Shape::Rect(r) if r.fill == SpPalette::SLIDER_TRACK_UNFILLED
+                        && draw.clip_rect.contains_rect(r.rect) && (r.rect.center().y - bar.center().y).abs() < 0.01 => rails.push(r.rect),
+                    Shape::Circle(c) if c.fill == SpPalette::FOCUS_BG && draw.clip_rect.contains(c.center)
+                        && (c.center.y - bar.center().y).abs() < 0.01 => thumbs.push(c.center.x),
+                    Shape::Rect(r) if r.fill == SpPalette::BLUE_8 && draw.clip_rect.contains_rect(r.rect)
+                        && (r.rect.center().y - bar.center().y).abs() < 0.01 => fills.push(r.rect),
+                    _ => {}
+                }
+            }
+            assert_eq!((rails.len(), thumbs.len(), fills.len()), (1, 1, usize::from(index != 0)));
+            assert!((thumbs[0] - x).abs() < 0.01, "retained thumb must already match the new level");
+            if let Some(fill) = fills.first() {
+                let end = if index == 4 { rails[0].right() } else { x };
+                assert!((fill.left() - rails[0].left()).abs() < 0.01 && (fill.right() - end).abs() < 0.01);
+            }
+            let has_preview = out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+                if t.galley.text() == t!("Overlay preview")));
+            assert_eq!(has_preview, index != 0, "Off keeps the slider, not a preview");
+        }
     }
 
     #[test]
