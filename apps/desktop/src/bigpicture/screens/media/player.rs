@@ -745,6 +745,44 @@ impl RailFocusRecovery {
     }
 }
 
+/// Navigation only, bound to the exact successor of a committed transport command.
+#[derive(Default)]
+struct TransportFocusRecovery(Option<(Id, FrameProof)>);
+
+fn transport_successor_slot(action: PlaybackAction, selection: bool) -> Option<usize> {
+    let PlaybackAction::Button(intent @ (ButtonIntent::Pause | ButtonIntent::Replay
+        | ButtonIntent::SkipBack | ButtonIntent::SkipForward)) = action else { return None; };
+    Some(if selection && intent.slot() == 0 { 9 } else { intent.slot() })
+}
+
+impl TransportFocusRecovery {
+    fn arm(&mut self, id: Id, shown: FrameProof, epoch: Option<u64>) {
+        self.0 = epoch.filter(|epoch| Some(*epoch) == shown.decode_epoch.checked_add(1))
+            .map(|decode_epoch| (id, FrameProof { decode_epoch, ..shown }));
+    }
+
+    fn observe(
+        &mut self, focus: &mut crate::bigpicture::focus::Focus, back: Id,
+        live: Option<FrameProof>, painted: Option<FrameProof>, abandon: bool, defer: bool,
+        visible: impl FnOnce(Id) -> bool,
+    ) {
+        let Some((target, expected)) = self.0 else { return; };
+        if abandon || live != Some(expected) || painted.is_some_and(|proof| proof != expected)
+            || focus.current.is_some_and(|id| id != back && id != target)
+        {
+            self.0 = None;
+            return;
+        }
+        // Back can be the automatic fallback. An A aimed at that fallback
+        // during recovery isn't explicit navigation. B and pointer Back still
+        // use the normal close paths; a direction also yields ownership.
+        focus.take_press();
+        if painted.is_none() || defer { return; }
+        self.0 = None;
+        if visible(target) { restore_focus(focus, target); }
+    }
+}
+
 fn matching_player_return(
     anchor: &MediaAssetReturn, scope: &(u64, AppId, PathBuf), login_epoch: u64,
     visit: u64, path: &Path, stamp: FileStamp,
@@ -1092,6 +1130,7 @@ pub(super) struct Session {
     seek_pointer: TimelinePointer<RailView>,
     volume_pointer: TimelinePointer<RailView>,
     rail_focus: RailFocusRecovery,
+    transport_focus: TransportFocusRecovery,
     back_pointer: TimelinePointer<BackView>,
     button_gestures: [ButtonGesture; 4],
     preferred: bool,
@@ -1305,7 +1344,8 @@ impl Session {
             closing: None, notice: None,
             seek_draft: None, volume_draft: None,
             seek_pointer: Default::default(), volume_pointer: Default::default(),
-            rail_focus: Default::default(), back_pointer: Default::default(), button_gestures: Default::default(),
+            rail_focus: Default::default(), transport_focus: Default::default(),
+            back_pointer: Default::default(), button_gestures: Default::default(),
             preferred: true, selection,
         })
     }
@@ -1342,8 +1382,8 @@ impl Session {
         self.seek_pointer = Default::default();
         self.volume_pointer = Default::default();
         self.button_gestures = Default::default();
-        // RailFocusRecovery and the separately scoped Back gesture deliberately
-        // survive a proof wait. They preserve focus only, never a media action.
+        // Focus recovery and the separately scoped Back gesture deliberately
+        // survive an expected picture wait. They preserve no media action.
     }
 
     fn retire_publication(&mut self) -> Result<(), PlaybackNotice> {
@@ -1519,6 +1559,7 @@ impl Session {
         self.seek_pointer = Default::default();
         self.volume_pointer = Default::default();
         self.rail_focus = Default::default();
+        self.transport_focus = Default::default();
         self.back_pointer = Default::default();
         self.button_gestures = Default::default();
         self.cancelled.store(true, Ordering::Release);
@@ -1649,6 +1690,21 @@ impl Session {
 
     fn control(&self, slot: usize) -> Id {
         Id::new(("managed-clip", self.lease.ticket(), slot))
+    }
+
+    fn live_transport_proof(&self) -> Option<FrameProof> {
+        Some(FrameProof { ticket: self.lease.ticket(),
+            decode_epoch: self.player.local_decode_epoch()?, verified: self.verified? })
+    }
+
+    fn remember_transport_focus(
+        &mut self, action: PlaybackAction, shown: Option<FrameProof>, focused: Option<Id>,
+    ) {
+        let Some(slot) = transport_successor_slot(action, self.selection.is_some()) else { return; };
+        let id = self.control(slot);
+        if self.closing.is_none() && focused == Some(id) && let Some(shown) = shown {
+            self.transport_focus.arm(id, shown, self.player.local_decode_epoch());
+        }
     }
 }
 
@@ -2012,6 +2068,24 @@ impl PlayerLayout {
     }
 }
 
+fn playback_pointer(ui: &Ui, back_rect: Rect, clip: Rect) -> (bool, bool, bool) {
+    ui.input(|input| {
+        let busy = input.pointer.primary_pressed() || input.pointer.primary_down() || input.pointer.primary_released();
+        let cancelled = input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
+        let pointing_back = busy && input.pointer.latest_pos().is_some_and(|pos|
+            back_rect.contains(pos) && clip.contains(pos));
+        (busy, input.raw.focused && !cancelled, pointing_back)
+    })
+}
+
+fn transport_focus_abandoned(
+    focus: &crate::bigpicture::focus::Focus, back: Id, pointing_back: bool, pointer_live: bool,
+) -> bool {
+    !pointer_live || pointing_back || focus.moved || focus.direction_source_id().is_some()
+        || focus.current == Some(back) && focus.by_pointer
+}
+
 fn restore_player_origin(gallery: &mut Gallery, focus: &mut crate::bigpicture::focus::Focus, target: Id) {
     focus.take_press();
     gallery.pending_focus = Some(target);
@@ -2278,13 +2352,17 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
         ];
         let count = controls.len();
         let frame_nr = ui.ctx().cumulative_frame_nr();
-        let (pointer_busy, pointer_context_live) = ui.input(|input| {
-            let pressed = input.pointer.primary_pressed();
-            let cancelled = input.raw.events.iter().any(|event| matches!(event,
-                egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
-            (pressed || input.pointer.primary_down() || input.pointer.primary_released(),
-                input.raw.focused && !cancelled)
-        });
+        let back_rect = layout.button_rect(top, count, count - 1, 2.0 * scale);
+        let (pointer_busy, pointer_context_live, pointing_back) = playback_pointer(ui, back_rect, clip);
+        let live = s.live_transport_proof();
+        let targets = controls.map(|(slot, _, enabled, _)| (s.control(slot), enabled));
+        let abandon = transport_focus_abandoned(&bp.focus, back, pointing_back, pointer_context_live);
+        s.transport_focus.observe(&mut bp.focus, back, live, proof, abandon,
+            pointer_busy || ui.ctx().will_discard(), |target| {
+                s.seek_draft.is_none() && targets.iter().enumerate().any(|(i, &(id, enabled))| {
+                    id == target && enabled && media_d01_visible(ui, layout.button_rect(top, count, i, 2.0 * scale), clip)
+                })
+            });
         let rail_ready = current_picture && visible_rail_geometry(ui, rail, axis, clip, scale).is_some();
         let navigated = bp.focus.moved || bp.focus.direction_source_id().is_some()
             || bp.focus.current == Some(back) && (bp.focus.by_pointer || bp.focus.controller_press_on(back));
@@ -2361,6 +2439,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         {
                             if let Some((relative, resume)) = selection_position_request(action, transport, readback) {
                                 retired_picture = s.selection_position(relative, resume);
+                                if retired_picture {
+                                    s.remember_transport_focus(action, proof, bp.focus.current);
+                                }
                             } else if matches!(action, PlaybackAction::Button(ButtonIntent::SelectionMuted))
                                 && transport == ButtonIntent::Play && !s.player.local_selection_audio_active()
                             {
@@ -2459,14 +2540,18 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
     let back_id = s.control(3);
     let back_rect = layout.button_rect(center_y, count, count - 1, 2.0 * scale);
     let frame_nr = ui.ctx().cumulative_frame_nr();
-    let (pointer_busy, pointer_context_live, pointing_back) = ui.input(|input| {
-        let busy = input.pointer.primary_pressed() || input.pointer.primary_down() || input.pointer.primary_released();
-        let cancelled = input.raw.events.iter().any(|event| matches!(event,
-            egui::Event::WindowFocused(false) | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }));
-        let pointing_back = busy && input.pointer.latest_pos().is_some_and(|pos|
-            back_rect.contains(pos) && clip.contains(pos));
-        (busy, input.raw.focused && !cancelled, pointing_back)
-    });
+    let (pointer_busy, pointer_context_live, pointing_back) = playback_pointer(ui, back_rect, clip);
+    let live = s.live_transport_proof();
+    let targets = controls.map(|(slot, _, enabled, _)| (s.control(slot), enabled));
+    let abandon = transport_focus_abandoned(&bp.focus, back_id, pointing_back, pointer_context_live);
+    s.transport_focus.observe(&mut bp.focus, back_id, live, proof, abandon,
+        pointer_busy || ui.ctx().will_discard(), |target| {
+            s.seek_draft.is_none() && s.volume_draft.is_none()
+                && targets.iter().enumerate().any(|(i, &(id, enabled))| {
+                    id == target && enabled
+                        && media_d01_visible(ui, layout.button_rect(center_y, count, i, 2.0 * scale), clip)
+                })
+        });
     let navigated = bp.focus.moved || bp.focus.direction_source_id().is_some() || pointing_back
         || bp.focus.current == Some(back_id) && (bp.focus.by_pointer || bp.focus.controller_press_on(back_id));
     let eligible = |rail| visible_rail_geometry(ui, rail, axis(rail), clip, scale).is_some();
@@ -2587,6 +2672,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, area: Rect) 
                         let current = action.receipt_current(proof, latest_proof, window, latest_window);
                         if current {
                             s.playback_action(action, timeline);
+                            s.remember_transport_focus(action, proof, bp.focus.current);
                         }
                         let after = s.authorized_frame().zip(s.verified)
                             .map(|(frame, version)| FrameProof::from_frame(&frame, version));
@@ -3212,6 +3298,88 @@ use crate::test_textures::FrameTextures;
             assert_eq!(focus.observe(Some(seek), back, gone, true, false, false), None);
             assert_eq!(focus.observe(current, back, visibility, false, false, navigated), None);
             assert_eq!(focus.observe(Some(back), back, ready, false, false, false), None);
+        }
+    }
+
+    #[test]
+    fn w53_media_transport_focus_returns_only_after_same_session_fresh_frame() {
+        use crate::bigpicture::focus::Focus;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(768.0, 432.0));
+        let old = FrameProof { ticket: 23, decode_epoch: 7, verified: Version(1, 0, 0, 0, 0) };
+        let current = FrameProof { decode_epoch: 8, ..old };
+        let other = FrameProof { ticket: 24, ..current };
+
+        for (selection, scale) in [(false, 1.0), (true, 1.5)] {
+            for intent in [ButtonIntent::Pause, ButtonIntent::Replay, ButtonIntent::SkipBack, ButtonIntent::SkipForward] {
+                let action = PlaybackAction::Button(intent);
+                let slot = transport_successor_slot(action, selection).unwrap();
+                let target = Id::new(("managed-clip", old.ticket, slot));
+                let back = Id::new(("managed-clip", old.ticket, 3_usize));
+                for cancel in [None, Some("direction"), Some("pointer Back"), Some("cancel"),
+                    Some("old frame"), Some("wrong ticket"), Some("clipped")] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let mut focus = Focus::default();
+                    let mut recovery = TransportFocusRecovery::default();
+                    focus.current = Some(target);
+                    let mut prior_texture = Some(ctx.load_texture("old transport proof",
+                        egui::ColorImage::filled([2, 2], Color32::RED), Default::default()));
+                    let prior_id = prior_texture.as_ref().unwrap().id();
+
+                    for step in 0..5 {
+                        // The first two committed gap passes have no picture. A
+                        // successor can arrive only on step three of this fixture.
+                        let (live, painted) = match step {
+                            0 => (Some(old), Some(old)),
+                            1 | 2 => (Some(current), None),
+                            3 if cancel == Some("old frame") => (Some(current), Some(old)),
+                            3 if cancel == Some("wrong ticket") => (Some(other), Some(other)),
+                            _ => (Some(current), Some(current)),
+                        };
+                        if step == 1 { drop(prior_texture.take()); }
+                        let dir = (step == 2 && cancel == Some("direction")).then_some(Dir::Left);
+                        let press = step == 3 && cancel.is_none();
+                        let mut activated = false;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            focused: true, screen_rect: Some(screen), ..Default::default()
+                        }, |ui| {
+                            let Some(layout) = PlayerLayout::new(screen, ui.clip_rect(), scale, selection)
+                                else { return; };
+                            let top = layout.ordinary_buttons_top();
+                            let target_index = if slot == 0 || slot == 9 { 0 } else { slot };
+                            let rect = layout.button_rect(top, 5, target_index, 2.0 * scale);
+                            let back_rect = layout.button_rect(top, 5, 4, 2.0 * scale);
+                            let clip = ui.clip_rect();
+                            focus.begin(ui, dir, press);
+                            let abandon = transport_focus_abandoned(&focus, back,
+                                step == 2 && cancel == Some("pointer Back"),
+                                !(step == 2 && cancel == Some("cancel")));
+                            if let Some(texture) = prior_texture.as_ref() {
+                                ui.painter().image(texture.id(), layout.stage,
+                                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                            }
+                            recovery.observe(&mut focus, back, live, painted, abandon, false,
+                                |id| id == target && cancel != Some("clipped") && media_d01_visible(ui, rect, clip));
+                            if painted == live && painted.is_some() {
+                                activated |= focus.item(ui, target, rect, clip, Place::Page).activated;
+                            }
+                            activated |= focus.item(ui, back, back_rect, clip, Place::Page).activated;
+                            focus.end(&[back], back);
+                        });
+                        textures.finish(&mut out);
+                        assert!(!activated, "{intent:?} {selection} {cancel:?}, pass {step}");
+                        if step == 0 {
+                            assert!(textures.image(prior_id).is_some());
+                            assert_eq!(focus.current, Some(target));
+                            recovery.arm(target, old, Some(current.decode_epoch));
+                        } else {
+                            assert!(textures.image(prior_id).is_none(), "the old picture must not remain resident");
+                            let expected = if step >= 3 && cancel.is_none() { target } else { back };
+                            assert_eq!(focus.current, Some(expected), "{intent:?} {selection} {cancel:?}, pass {step}");
+                        }
+                    }
+                }
+            }
         }
     }
 
