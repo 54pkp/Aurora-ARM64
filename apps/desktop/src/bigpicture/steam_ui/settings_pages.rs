@@ -471,7 +471,7 @@ fn settings_final_scroll_paint_scope(display_pane: bool, root: bool, steam_launc
 {
     display_pane || (root && steam_launcher
         && matches!(section, host::SYSTEM | host::POWER | host::NOTIFICATIONS | host::FRIENDS_CHAT
-            | host::KEYBOARD | host::INTERNET | host::BLUETOOTH | host::STORAGE))
+            | host::KEYBOARD | host::INTERNET | host::BLUETOOTH | host::STORAGE | host::ACCESSIBILITY))
 }
 
 // Reader controls are range/reveal-only, never an A/Select action.
@@ -625,6 +625,12 @@ fn clear_scale_footer(ctx: &egui::Context) {
     let key = settings_scale_footer_key(ctx);
     ctx.data_mut(|data| data.remove::<SettingsScaleFooterStamp>(key));
 }
+
+#[cfg(test)]
+fn scale_fixture_probe() -> egui::Id {
+    egui::Id::unique("m29zi-scale-fixture")
+}
+
 
 fn scale_footer_row(section: usize, key: &str, kind: host::dropdowns::WideSliderKind) -> bool {
     use host::dropdowns::WideSliderKind::{AccessibilityViewScale, TextScale, ViewScale};
@@ -2044,9 +2050,10 @@ mod tests {
         for section in [host::DISPLAY, host::ACCESSIBILITY] {
             assert!(SettingsPageLayout::uses_scale_reveal(section, "disp-auto-ui-scale"));
             assert!(SettingsPageLayout::uses_scale_reveal(section, "gen-scale"));
-            assert!(!SettingsPageLayout::uses_scale_reveal(section, "disp-acc-text-scale"));
+            assert!(SettingsPageLayout::uses_scale_reveal(section, "disp-acc-text-scale"));
         }
         assert!(!SettingsPageLayout::uses_scale_reveal(host::INTERFACE, "gen-scale"));
+        assert!(!SettingsPageLayout::uses_scale_reveal(host::INTERFACE, "disp-acc-text-scale"));
         use crate::bigpicture::focus::{Hit, Scroller};
         use host::dropdowns::{W21BodyActivation as A, W21BodyInput};
         let rect = |x, y, w, h| Rect::from_min_size(pos2(x, y), vec2(w, h));
@@ -2943,7 +2950,8 @@ impl SettingsPageLayout {
     }
 
     fn uses_scale_reveal(section: usize, key: &str) -> bool {
-        matches!(section, host::DISPLAY | host::ACCESSIBILITY) && matches!(key, "disp-auto-ui-scale" | "gen-scale")
+        matches!(section, host::DISPLAY | host::ACCESSIBILITY)
+            && matches!(key, "disp-auto-ui-scale" | "gen-scale" | "disp-acc-text-scale")
     }
 
     /// Use the displayed scale control's actual W21 target. The scroll
@@ -7015,8 +7023,18 @@ mod row_renderer {
                                 } else { qa_title.unwrap_or("") };
                                 let row = register_row(bp, &child, &mut rendered_rows,
                                     &mut first_row, &mut reveal, key, rect, title);
-                                if key == "gen-scale" && row.1.focused
-                                    && SettingsPageLayout::uses_scale_reveal(section, key)
+                                #[cfg(test)]
+                                if key == "disp-acc-text-scale"
+                                    && let Some(slider) = scale_slider
+                                    && child.ctx().data(|d| d.get_temp::<bool>(super::scale_fixture_probe()).unwrap_or(false))
+                                {
+                                    let track = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale).0;
+                                    let clip = row_clip.intersect(body_input.clip).intersect(child.ctx().content_rect());
+                                    child.ctx().data_mut(|d| d.insert_temp(super::scale_fixture_probe().with("track"),
+                                        (row.2, track, clip, control_scale)));
+                                }
+
+                                if row.1.focused && SettingsPageLayout::uses_scale_reveal(section, key)
                                     && let Some(slider) = scale_slider
                                 {
                                     let (track, _) = dropdowns::settings_wide_slider_track(row.2, slider.kind, control_scale);
@@ -7081,6 +7099,14 @@ mod row_renderer {
                             super::publish_reader_footer(child.ctx(),id,bp.page_focus_epoch,bp.page_since.to_bits(),
                                 track,clip,if next_step.is_none(){steps}else{(false,false)});
                         }
+                        #[cfg(test)]
+                        if scale_slider.is_some_and(|slider| slider.kind == WideSliderKind::TextScale)
+                            && child.ctx().data(|d| d.get_temp::<bool>(super::scale_fixture_probe()).unwrap_or(false))
+                        {
+                            child.ctx().data_mut(|d| d.insert_temp(super::scale_fixture_probe().with("text-step"),
+                                next_step.as_ref().is_some_and(|(_, change)| matches!(change, ChoiceChange::Step(-1)))));
+                        }
+
                         if let Some((id, steps)) = scale_footer {
                             super::publish_scale_footer(child.ctx(), id, section, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), if next_step.is_none() { steps } else { (false, false) });
@@ -9393,6 +9419,241 @@ mod columns {
         }
     }
 
+    #[cfg(test)]
+    fn m29zi_isolated_settings_fixture(tag: &str, run: impl FnOnce()) {
+        const CHILD: &str = "AURORA_M29ZI_SETTINGS_FIXTURE";
+        const DONE: &str = "m29zi-settings-fixture-finished";
+        if std::env::var(CHILD).as_deref() != Ok(tag) {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip",
+                    "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, tag)
+                .env("RUST_MIN_STACK", "8388608")
+                .output()
+                .expect("launch isolated Settings demo");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
+        store::disable_for_preview().unwrap();
+        run();
+        println!("{DONE}");
+    }
+
+    #[cfg(test)]
+    type FixtureViewMode = crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+
+    #[cfg(test)]
+    struct ScaleFixture {
+        ctx: egui::Context,
+        app: crate::app::SteamApp,
+        bp: BigPicture,
+        screen: Rect,
+        view: Rect,
+        now: f64,
+    }
+
+    #[cfg(test)]
+    #[derive(Default)]
+    struct ScaleFrame {
+        readback: Option<(u8, f32, f32, bool)>,
+        ruler: Option<(Rect, Rect, Rect, bool, bool)>,
+        control: Option<(Rect, Rect, Rect, f32)>,
+        footer: Option<(bool, bool)>,
+        focus: Option<Id>,
+        target: f32,
+        painted_step: bool,
+    }
+
+    #[cfg(test)]
+    impl ScaleFixture {
+        fn new(section: usize, lang: i18n::Lang) -> Self {
+            let ctx = egui::Context::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = crate::app::SteamApp::new(&cc, None);
+            assert!(app.demo);
+            app.prefs.bigpicture_instant_menus = true;
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(section, 1.0);
+            i18n::set_language(lang);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            ctx.data_mut(|d| d.insert_temp(super::scale_fixture_probe(), true));
+            Self { ctx, app, bp, screen: Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0)),
+                view: Rect::from_min_max(pos2(0.0, 83.0), pos2(1920.0, 994.0)), now: 1.0 }
+        }
+
+        fn text_row(&self) -> Id {
+            Id::unique(("bp-set-row", self.bp.settings.section, "disp-acc-text-scale"))
+        }
+
+        fn restore_row(&mut self) {
+            let row = self.text_row();
+            self.bp.focus.current = Some(row);
+            self.bp.settings.last_focus = Some(row);
+            self.bp.settings.rows_paused = None;
+            let scroll = self.bp.scroller("rows");
+            scroll.pos = 0.0;
+            scroll.target = 0.0;
+        }
+
+        fn frame(&mut self, mode: FixtureViewMode, saved: u8, draft: Option<(u64, u8, u8)>,
+            focused: bool, dir: Option<Dir>, stick_scroll: f32, clip: Option<Rect>, events: Vec<egui::Event>,
+        ) -> ScaleFrame {
+            use crate::bigpicture::{steam_ui::chrome, system::accessibility::AccessibilityConfig};
+            let cfg = AccessibilityConfig { ui_text_scale_pct: saved, ui_view_scale: Some(mode),
+                ..Default::default() };
+            self.bp.settings.set_accessibility_for_test(cfg.clone());
+            self.now += 1.0 / 60.0;
+            let Self { ctx, app, bp, screen, view, now } = self;
+            let mut result = ScaleFrame::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(*screen),
+                focused, time: Some(*now), events, ..Default::default() }, |ui| {
+                if let Some(clip) = clip {
+                    ui.set_clip_rect(clip);
+                }
+                let ctx = ui.ctx().clone();
+                let s = bp.compute_scale(&ctx, *screen, mode.effective_multiplier());
+                chrome::publish_root_launcher_geometry_with_text(&ctx, *screen, Some(mode), s, f32::from(saved) / 100.0);
+                super::settings_paint::publish_native_text_scale(&ctx, saved);
+                if let Some((visit, expected, next)) = draft {
+                    display::seed_text_scale_preview_for_test(&ctx, bp.settings.section, visit, expected, next);
+                }
+                let mut actions = Vec::new();
+                let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(), s,
+                    view: *view, pad: 24.0, now: *now, x: false, y: false, lt: false, rt: false,
+                    lb: false, rb: false, start: false, stick_scroll };
+                bp.focus.begin(ui, dir, false);
+                SettingsPageLayout::draw_columns(bp, ui, &mut f, true, s);
+                result = ScaleFrame {
+                    readback: super::settings_paint::settings_scale_readback(&ctx),
+                    ruler: ctx.data_mut(|d| d.remove_temp(super::scale_fixture_probe().with("ruler"))),
+                    control: ctx.data_mut(|d| d.remove_temp(super::scale_fixture_probe().with("track"))),
+                    footer: bp.settings_scale_footer_adjust(&ctx),
+                    focus: bp.focus.current,
+                    target: bp.scroller("rows").target,
+                    painted_step: ctx.data_mut(|d| d.remove_temp(super::scale_fixture_probe().with("text-step"))).unwrap_or(false),
+                };
+                let _ = bp.focus.end(&[], nav_id(bp.settings.section));
+                assert_eq!(bp.settings.accessibility_cfg, cfg);
+                assert!(actions.is_empty(), "offline scale fixture must not emit app actions");
+                assert_eq!(super::settings_paint::native_text_scale_pct(&ctx), saved);
+            });
+            crate::test_textures::finish_frame(ctx, &mut out);
+            result
+        }
+    }
+
+    #[test]
+    fn m29zi_scale_preview_and_readback_share_effective_shell_policy() {
+        m29zi_isolated_settings_fixture("shell", || {
+            for (lang, mode) in [i18n::Lang::SimplifiedChinese, i18n::Lang::French].into_iter()
+                .flat_map(|lang| [FixtureViewMode::Auto { restore: 1.0 }, FixtureViewMode::Manual(1.25)]
+                    .map(|mode| (lang, mode)))
+            {
+                let mut fixture = ScaleFixture::new(ACCESSIBILITY, lang);
+                let visit = fixture.bp.page_focus_epoch;
+                let row = fixture.text_row();
+                for (saved, shown) in [(150, 100), (100, 150)] {
+                    fixture.restore_row();
+                    let preview = fixture.frame(mode, saved, Some((visit, saved, shown)), true, None, 0.0, None, vec![]);
+                    assert_eq!(preview.focus, Some(row));
+                    let draft = preview.readback.expect("draw_columns did not paint the preview");
+                    assert_eq!((draft.0, draft.3), (shown, true));
+                    assert_eq!(preview.ruler.expect("real Settings ruler").4, matches!(mode, FixtureViewMode::Manual(_)));
+                    let preview_track = preview.control.expect("focused real text track");
+                    assert!(preview_track.2.contains_rect(preview_track.1));
+                    assert!(preview.footer.is_some_and(|(left, right)| left || right));
+
+                    // Substitute synthetic saved readback, not an app command
+                    // or a user/profile write. This also retires the matching draft.
+                    fixture.restore_row();
+                    let readback = fixture.frame(mode, shown, None, true, None, 0.0, None, vec![]);
+                    assert_eq!(readback.readback, Some((shown, draft.1, draft.2, false)));
+                    assert_eq!(readback.focus, Some(row));
+                    assert_eq!(readback.ruler, preview.ruler, "rail, heading, pane, and shell mode");
+                    assert_eq!(readback.control, preview.control, "same real row, track, and clip");
+                    assert_eq!(readback.footer, preview.footer, "same current-frame footer directions");
+
+                    // Leaving the body (the real Back route) cancels the draft.
+                    fixture.restore_row();
+                    let _ = fixture.frame(mode, saved, Some((visit, saved, shown)), true, None, 0.0, None, vec![]);
+                    fixture.bp.focus.current = Some(nav_id(ACCESSIBILITY));
+                    let no_draft = fixture.frame(mode, saved, None, true, None, 0.0, None, vec![]);
+                    assert_eq!(no_draft.readback.map(|x| (x.0, x.3)), Some((saved, false)));
+                    assert!(no_draft.footer.is_none());
+
+                    fixture.restore_row();
+                    let unfocused = fixture.frame(mode, saved, Some((visit, saved, shown)), false, None, 0.0, None, vec![]);
+                    assert_eq!(unfocused.readback.map(|x| (x.0, x.3)), Some((saved, false)));
+                    assert!(unfocused.footer.is_none());
+                    fixture.restore_row();
+                    let stale = fixture.frame(mode, saved, Some((visit.wrapping_add(1), saved, shown)),
+                        true, None, 0.0, None, vec![]);
+                    assert_eq!(stale.readback.map(|x| (x.0, x.3)), Some((saved, false)));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn m29zi_text_scale_reveal_uses_actual_track_on_restored_focus() {
+        m29zi_isolated_settings_fixture("track", || {
+            let mode = FixtureViewMode::Manual(1.25);
+            let mut fixture = ScaleFixture::new(ACCESSIBILITY, i18n::Lang::French);
+            let row = fixture.text_row();
+            fixture.restore_row();
+            let full = fixture.frame(mode, 150, None, true, None, 0.0, None, vec![]);
+            let (card, track, original_clip, u) = full.control.expect("the real text scale track");
+            assert!(original_clip.contains_rect(track));
+            fixture.restore_row();
+            // Narrow the actual Settings viewport and intersect the Ui clip,
+            // leaving 55 rendered units from the start of the taller text card.
+            fixture.view.max.y = card.top() + 76.0 * u;
+            let short = Rect::from_min_max(pos2(original_clip.left(), card.top()),
+                pos2(original_clip.right(), card.top() + 55.0 * u));
+            assert!(track.bottom() > short.bottom());
+            let first = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
+            assert_eq!(first.focus, Some(row));
+            assert_eq!(first.footer, Some((false, false)));
+            assert!(first.target > 0.0);
+            let settled = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
+            let (_, visible_track, effective_clip, _) = settled.control.unwrap();
+            assert!(effective_clip.contains_rect(visible_track));
+            assert_eq!(settled.footer, Some((true, false)));
+            let stepped = fixture.frame(mode, 150, None, true, Some(Dir::Left), 0.0, Some(short), vec![]);
+            assert_eq!(stepped.focus, Some(row));
+            assert!(stepped.painted_step, "only the newly visible real range can accept a direction");
+            assert_eq!(stepped.footer, Some((false, false)));
+
+            fixture.restore_row();
+            let manual = fixture.frame(mode, 150, None, true, None, 1.0, Some(short), vec![]);
+            assert_eq!(manual.target, 1.0, "manual input must not be replaced by auto reveal");
+            assert_eq!(manual.footer, Some((false, false)));
+            let paused = fixture.frame(mode, 150, None, true, None, 0.0, Some(short), vec![]);
+            assert_eq!(paused.target, 1.0, "same-row follow remains paused after manual input");
+
+            fixture.restore_row();
+            let tiny = Rect::from_min_max(short.min, pos2(short.right(), short.top() + 12.0 * u));
+            let pointer = pos2(short.center().x, tiny.center().y);
+            let click = |pressed| egui::Event::PointerButton { pos: pointer,
+                button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            for (dir, events) in [(Some(Dir::Left), vec![]), (None, vec![egui::Event::PointerMoved(pointer), click(true)]),
+                (None, vec![click(false)])] {
+                let blocked = fixture.frame(mode, 150, None, true, dir, 0.0, Some(tiny), events);
+                let (_, track, clip, _) = blocked.control.unwrap();
+                assert!(track.height() > clip.height());
+                assert_eq!(blocked.footer.unwrap_or((false, false)), (false, false));
+                assert!(!blocked.painted_step);
+            }
+        });
+    }
+
+
+
     #[test]
     fn w19_settings_cold_manual_and_auto_preview_recompute_in_the_same_frame() {
         use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
@@ -9420,7 +9681,8 @@ mod columns {
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
-            let scale_section = matches!(section, DISPLAY | ACCESSIBILITY | INTERFACE);
+            let text_scale_section = matches!(section, DISPLAY | ACCESSIBILITY);
+            let scale_section = text_scale_section || section == INTERFACE;
             // The existing Back action gives focus to the rail. That retires a
             // preview as does leaving Settings, changing section or losing focus.
             let in_body = display::scale_preview_in_body(bp);
@@ -9429,15 +9691,26 @@ mod columns {
             let saved_preference = bp.settings.cached_view_scale_preference(legacy);
             let saved_accessibility = bp.settings.ensure_accessibility_loaded();
             let saved_text = saved_accessibility.ui_text_scale_pct;
+            let saved_high_contrast = saved_accessibility.high_contrast;
             let explicit_saved = saved_accessibility.ui_view_scale.and(saved_preference);
-            let current_root = (steam_skin && steam_launcher).then(||
-                crate::bigpicture::steam_ui::chrome::root_launcher_geometry_scale(ctx)).flatten();
+            let current_root = (steam_skin && steam_launcher).then(|| {
+                use crate::bigpicture::steam_ui::chrome;
+                // These pages decide their own text density. Read the same-pass
+                // committed ROOT geometry without the unrelated stock-text
+                // projection used by other body/menu consumers.
+                if text_scale_section {
+                    chrome::root_launcher_glass_scale(ctx)
+                } else {
+                    chrome::root_launcher_geometry_scale(ctx)
+                }
+            }).flatten();
             let committed_manual = settings_manual_root(section, explicit_saved, current_root);
             let use_view_layout = settings_uses_view_layout(section, explicit_saved, current_root);
             let draft = display::refresh_scale_preview(ctx, section, bp.page_focus_epoch,
                 steam_skin && scale_section && in_body && matches!(bp.page(), Page::Settings)
                     && crate::bigpicture::handoff::focused(ctx));
-            let preview = draft.filter(|p| p.matches_saved(saved_text, saved_preference));
+            let preview = draft.filter(|p| (text_scale_section || p.text().is_none())
+                && p.matches_saved(saved_text, saved_preference));
             if draft.is_some() && preview.is_none() {
                 display::refresh_scale_preview(ctx, section, bp.page_focus_epoch, false);
             }
@@ -9451,9 +9724,19 @@ mod columns {
             // value is therefore never a shortcut to reusing frame geometry.
             let s = settings_layout_from_view(s, use_view_layout.then_some(user_view),
                 |view| bp.compute_scale(ctx, screen, view));
-            let manual_root = committed_manual && preview.is_none();
-            let standard = steam_skin && steam_launcher && settings_reference_accessible(bp, ui)
-                && text_preview.is_none_or(|pct| pct == 100)
+            // A text draft is not a pending change to the committed V mode.
+            // A view draft cannot present itself as a committed manual ROOT.
+            let manual_root = committed_manual && preview.and_then(|draft| draft.view()).is_none();
+            let reference_accessible = if let Some(shown_text) = text_preview {
+                // Only the matching draft above can override the saved text
+                // gate, and only for this page with a current ROOT witness.
+                current_root.is_some() && shown_text == 100 && !saved_high_contrast
+                    && !ctx.data(|d| d.get_temp::<bool>(
+                        Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false))
+            } else {
+                settings_reference_accessible(bp, ui)
+            };
+            let standard = steam_skin && steam_launcher && reference_accessible
                 && settings_reference_scale_eligible(section, user_view, committed_manual);
             let reference = gap1a::Reference::detect(
                 screen, f.view, s, ppp, standard && bp.is_steam_skin(), || true);
@@ -9746,6 +10029,12 @@ mod columns {
                 } else {
                     steam_settings_heading_geometry(layout, s, steam_launcher)
                 };
+                #[cfg(test)]
+                if ctx.data(|d| d.get_temp::<bool>(super::scale_fixture_probe()).unwrap_or(false)) {
+                    ctx.data_mut(|d| d.insert_temp(super::scale_fixture_probe().with("ruler"),
+                        (body_view, layout.rail, header_rect, shell.is_some(), manual_root)));
+                }
+
                 let active_title = match bp.settings.section {
                     APPEARANCE if bp.settings.steam_theme_nav.is_open() => t!("Themes"),
                     CONTROLLER if bp.settings.controller_hub.is_some() => hub_title(bp.settings.controller_hub.as_ref().unwrap().pane),
@@ -10119,7 +10408,8 @@ mod columns {
             if let Some((id, target)) = reveal_only {
                 let pos = bp.scroller("rows").pos;
                 let origin = if header_scrolls { area.top() } else { rows_top } - pos;
-                let native_scale = steam_skin && steam_launcher && ["disp-auto-ui-scale", "gen-scale"].into_iter()
+                let native_scale = steam_skin && steam_launcher
+                    && ["disp-auto-ui-scale", "gen-scale", "disp-acc-text-scale"].into_iter()
                     .any(|key| Self::uses_scale_reveal(section, key) && id == Id::unique(("bp-set-row", section, key)));
                 let (a, b) = if native_scale && (display_pane || section == ACCESSIBILITY) {
                     Self::display_scale_reveal_span(target, area, body_input.clip, pos)

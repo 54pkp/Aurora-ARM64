@@ -5331,6 +5331,24 @@ fn scale_preview_id(ctx: &egui::Context) -> Id {
     Id::new(("aurora-settings-scale-local-preview", ctx.viewport_id()))
 }
 
+#[cfg(test)]
+pub(super) fn seed_text_scale_preview_for_test(
+    ctx: &egui::Context, section: usize, visit: u64, expected: u8, next: u8,
+) {
+    let id = scale_preview_id(ctx);
+    let draft = SettingsScalePreview {
+        section,
+        frame: ctx.cumulative_frame_nr(),
+        visit,
+        owner: ScaleFocusOwner::Text,
+        edit: ScaleEdit::Text { expected, next },
+        deadline: None,
+    };
+    ctx.data_mut(|d| d.insert_temp(id, draft));
+}
+
+
+
 fn accessibility_scale_preview_revision_id(ctx: &egui::Context) -> Id {
     Id::new(("aurora-accessibility-scale-preview-revision", ctx.viewport_id()))
 }
