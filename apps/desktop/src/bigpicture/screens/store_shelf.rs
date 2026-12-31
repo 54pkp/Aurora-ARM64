@@ -799,8 +799,8 @@ mod family_store_nav_tests {
         // Clean pointer press+release on a clamped narrow control (360px @ 2.0x).
         bp.focus.current = None;
         let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0));
-        let pad = 48.0;
-        let max_w = (360.0 - 2.0 * pad).max(1.0);
+        let pad = 48.0_f32;
+        let max_w = (360.0_f32 - 2.0 * pad).max(1.0);
         let ptr_id = Id::new("narrow-shelf-pointer-retry");
         let click_pt = pos2(pad + 40.0, 20.0 + 72.0);
         for (events, expect_activate) in [
