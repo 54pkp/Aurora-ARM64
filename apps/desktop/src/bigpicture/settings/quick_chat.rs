@@ -1353,8 +1353,6 @@ mod tests {
 
     #[test]
     fn w53_keyboard_root_swap_requires_current_readback_and_fresh_input() {
-        use crate::bigpicture::{nav_sound, settings::{quick_chat_host, SettingsPageLayout}, steam_skin_switch};
-        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         const CHILD: &str = "AURORA_W53_SNIPPET_SWAP_READ_FIXTURE";
         const DONE: &str = "w53-root-swap-read-finished";
         if std::env::var_os(CHILD).is_none() {
@@ -1369,6 +1367,53 @@ mod tests {
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private profile");
         store::disable_for_preview().unwrap();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for scale in [1.0, 1.5] {
+                i18n::set_language(lang);
+                let ctx = egui::Context::default();
+                with_root_readback_fixture(&ctx, |app, bp, ctx| {
+                    run_root_readback_visit(app, bp, ctx, lang, scale);
+                });
+            }
+        }
+        println!("{DONE}");
+    }
+
+    // Use exactly the Context that paints this language/scale visit when
+    // constructing the host. The staged heap fixtures lend references on the
+    // original thread rather than passing large by-value constructor slots
+    // to the scene. Keep the helper used by M39C unchanged.
+    #[inline(never)]
+    fn with_root_readback_fixture(
+        ctx: &egui::Context,
+        visit: impl FnOnce(&mut crate::app::SteamApp, &mut BigPicture, &egui::Context),
+    ) {
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        eprintln!("quick-chat root fixture: constructing host");
+        native_quick_chat_replay::with_native_fixture(|| crate::app::SteamApp::new(&cc, None), |app| {
+            eprintln!("quick-chat root fixture: host ready");
+            app.demo = false;
+            native_quick_chat_replay::set_owner(app, 17, 3);
+            app.prefs.bigpicture_instant_menus = true;
+            eprintln!("quick-chat root fixture: constructing page");
+            native_quick_chat_replay::with_native_fixture(BigPicture::default, |bp| {
+                eprintln!("quick-chat root fixture: page ready");
+                visit(app, bp, ctx);
+                eprintln!("quick-chat root fixture: scenario complete");
+            });
+        });
+    }
+
+    #[inline(never)]
+    fn run_root_readback_visit(
+        app: &mut crate::app::SteamApp,
+        bp: &mut BigPicture,
+        ctx: &egui::Context,
+        lang: i18n::Lang,
+        scale: f32,
+    ) {
+        use crate::bigpicture::{nav_sound, settings::{quick_chat_host, SettingsPageLayout}, steam_skin_switch};
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
         let key = |pressed| Event::Key { key: Key::Enter, physical_key: Some(Key::Enter), pressed,
             repeat: false, modifiers: Modifiers::NONE };
         let contact = |pos, down: bool| vec![
@@ -1376,130 +1421,121 @@ mod tests {
                 phase: if down { TouchPhase::Start } else { TouchPhase::End }, pos, force: None },
             Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary,
                 pressed: down, modifiers: Modifiers::NONE }];
-        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
-            for scale in [1.0, 1.5] {
-                i18n::set_language(lang);
-                let ctx = egui::Context::default();
-                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-                let mut app = super::super::replay_host::app(&cc);
-                app.demo = false;
-                app.state = quick_chat_login(17, 3);
-                app.prefs.bigpicture_instant_menus = true;
-                let mut bp = super::super::replay_host::page();
-                bp.active = true;
-                bp.settings.osk_prefs_loaded = true;
-                steam_skin_switch::publish_active_skin(&ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
-                bp.sync_skin_with_ctx(&ctx);
-                bp.open_settings_at(KEYBOARD, 1.0);
-                let fixture = prefs::visit_fixture::Fixture::warm(17);
-                fixture.external_edit(17, "private synthetic owner A");
-                let denied = prefs::denied_save_attempts();
-                let id = swap_id();
-                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
-                let view = screen.shrink2(vec2(0.0, 44.0));
-                let mut textures = FrameTextures::default();
-                let mut now = 1.0;
-                let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
-                    events: Vec<Event>, pad: bool, back: bool| {
-                    now += 0.24;
-                    let mut actions = Vec::new();
-                    let mut confirm = false;
-                    let mut whole = None;
-                    let mut editing = false;
-                    let mut first = true;
-                    let mut back_taken = false;
-                    let mut public_reasons = None;
-                    let (_, cues) = nav_sound::record_test_cues(|| {
-                        let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true,
-                            events, ..Default::default() };
-                        let mut out = ctx.run_ui(raw, |ui| {
-                            if !std::mem::take(&mut first) { return; }
-                            let cx = ui.ctx().clone();
-                            quick_chat_host::prepare_root(bp, &app.state, false, false, &cx);
-                            if back { back_taken = quick_chat_host::consume_exit(bp, &cx); }
-                            let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                            bp.focus.begin(ui, None, pad || enter);
-                            let mut f = Frame { app: &mut *app, actions: &mut actions, t: ::ui::Theme::default(),
-                                s: scale, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false, lb: false,
-                                rb: false, start: false, stick_scroll: 0.0 };
-                            SettingsPageLayout::draw_columns(bp, ui, &mut f, true, scale);
-                            whole = cx.read_response(id).map(|response| response.rect);
-                            editing = read(&cx).and_then(|v| v.draft).is_some_and(|d| d.swap.is_some());
-                            // Public row semantics come from the same provider used by draw_columns.
-                            let mut rows = Vec::new();
-                            append_rows(bp, &cx, &mut rows);
-                            public_reasons = Some(rows.iter().filter(|row| matches!(row,
-                                Row::Info { label, .. } if label == t!("Quick chat options unavailable."))).count());
-                            let stamp = (cx.viewport_id(), cx.cumulative_pass_nr());
-                            confirm = cx.data(|d| d.get_temp::<(egui::ViewportId,u64)>(
-                                Id::unique("w21-settings-body-confirm"))) == Some(stamp);
-                            bp.focus.end(&[], id);
-                        });
-                        textures.finish(&mut out);
-                    });
-                    if let Some(v) = read(&ctx) {
-                        assert_eq!(public_reasons, Some(usize::from(v.current.is_none())));
-                    }
-                    let toasts = actions.iter().filter(|a| matches!(a, Action::Toast(_))).count();
-                    (editing, confirm, cues.contains(&nav_sound::Cue::Confirm), toasts, whole, back_taken)
-                };
-                let quiet = |r: &(bool, bool, bool, usize, Option<Rect>, bool)| {
-                    assert_eq!((r.0,r.1,r.2,r.3), (false,false,false,0));
-                };
-                quiet(&frame(&mut bp,&mut app,vec![],false,false));
-                let a = fixture.take_load().expect("A started");
-                // Bring the same logical row into view by the real ROOT focus reveal.
-                bp.focus.current = Some(id);
-                bp.settings.last_focus = Some(id);
-                bp.settings.rows_paused = None;
-                quiet(&frame(&mut bp,&mut app,vec![],false,false));
-                let scroll = bp.scroller("rows");
-                scroll.pos = scroll.target;
-                let first = frame(&mut bp,&mut app,vec![],false,false);
-                quiet(&first);
-                let center = first.4.expect("painted Swap").center();
-                let fields: Vec<_> = (0..8).map(field_id).chain(std::iter::once(id)).collect();
-                assert!(bp.settings.root_row_ids.windows(9).any(|rows| rows == fields.as_slice()));
-                quiet(&frame(&mut bp,&mut app,vec![key(true)],false,false));
-                quiet(&frame(&mut bp,&mut app,vec![key(false)],false,false));
-                quiet(&frame(&mut bp,&mut app,vec![],true,false));
-                quiet(&frame(&mut bp,&mut app,contact(center,true),false,false));
-                quiet(&frame(&mut bp,&mut app,contact(center,false),false,false));
-                app.state = quick_chat_login(29, 4);
-                fixture.external_edit(29, "private synthetic owner B");
-                quiet(&frame(&mut bp,&mut app,vec![],false,false));
-                let b = fixture.take_load().expect("B started");
-                a();
-                quiet(&frame(&mut bp,&mut app,vec![],true,false));
-                quiet(&frame(&mut bp,&mut app,contact(center,true),false,false));
-                b();
-                quiet(&frame(&mut bp,&mut app,contact(center,false),false,false));
-                let scroll = bp.scroller("rows");
-                scroll.pos = scroll.target;
-                quiet(&frame(&mut bp,&mut app,vec![],false,false));
-                let ready = frame(&mut bp,&mut app,vec![],false,false);
-                quiet(&ready);
-                let center = ready.4.expect("current painted Swap").center();
-                let origin = { let s = bp.scroller("rows"); (s.pos,s.target) };
-                let opened = if lang == i18n::Lang::English && scale == 1.0 {
-                    quiet(&frame(&mut bp,&mut app,contact(center,true),false,false));
-                    frame(&mut bp,&mut app,contact(center,false),false,false)
-                } else if scale == 1.0 {
-                    frame(&mut bp,&mut app,vec![key(true)],false,false)
-                } else {
-                    frame(&mut bp,&mut app,vec![],true,false)
-                };
-                assert!(opened.0 && opened.3 == 0, "one fresh action opens Swap");
-                assert!(read(&ctx).and_then(|v| v.draft).is_some_and(|d|
-                    d.before.slots[0] == "private synthetic owner B" && d.return_scroll == origin));
-                let returned = frame(&mut bp,&mut app,vec![key(false)],false,true);
-                assert!(returned.5 && !returned.0 && returned.3 == 0);
-                assert_eq!(bp.focus.current, Some(id));
-                assert_eq!(prefs::denied_save_attempts(), denied);
-                assert!(fixture.take_load().is_none(), "no write or duplicate load on Back");
+        bp.active = true;
+        bp.settings.osk_prefs_loaded = true;
+        steam_skin_switch::publish_active_skin(ctx, steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(ctx);
+        bp.open_settings_at(KEYBOARD, 1.0);
+        let fixture = prefs::visit_fixture::Fixture::warm(17);
+        fixture.external_edit(17, "private synthetic owner A");
+        let denied = prefs::denied_save_attempts();
+        let id = swap_id();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 600.0));
+        let view = screen.shrink2(vec2(0.0, 44.0));
+        let mut textures = FrameTextures::default();
+        let mut now = 1.0;
+        let mut first_frame = true;
+        let mut frame = |bp: &mut BigPicture, app: &mut crate::app::SteamApp,
+            events: Vec<Event>, pad: bool, back: bool| {
+            now += 0.24;
+            let mut actions = Vec::new();
+            let mut confirm = false;
+            let mut whole = None;
+            let mut editing = false;
+            let mut first = true;
+            let mut back_taken = false;
+            let mut public_reasons = None;
+            let log_first = std::mem::take(&mut first_frame);
+            if log_first { eprintln!("quick-chat root fixture: first frame begin"); }
+            let (_, cues) = nav_sound::record_test_cues(|| {
+                let raw = egui::RawInput { screen_rect: Some(screen), time: Some(now), focused: true,
+                    events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    if !std::mem::take(&mut first) { return; }
+                    let cx = ui.ctx().clone();
+                    quick_chat_host::prepare_root(bp, &app.state, false, false, &cx);
+                    if back { back_taken = quick_chat_host::consume_exit(bp, &cx); }
+                    let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                    bp.focus.begin(ui, None, pad || enter);
+                    let mut f = Frame { app: &mut *app, actions: &mut actions, t: ::ui::Theme::default(),
+                        s: scale, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false, lb: false,
+                        rb: false, start: false, stick_scroll: 0.0 };
+                    SettingsPageLayout::draw_columns(bp, ui, &mut f, true, scale);
+                    whole = cx.read_response(id).map(|response| response.rect);
+                    editing = read(&cx).and_then(|v| v.draft).is_some_and(|d| d.swap.is_some());
+                    // Public row semantics come from the same provider used by draw_columns.
+                    let mut rows = Vec::new();
+                    append_rows(bp, &cx, &mut rows);
+                    public_reasons = Some(rows.iter().filter(|row| matches!(row,
+                        Row::Info { label, .. } if label == t!("Quick chat options unavailable."))).count());
+                    let stamp = (cx.viewport_id(), cx.cumulative_pass_nr());
+                    confirm = cx.data(|d| d.get_temp::<(egui::ViewportId,u64)>(
+                        Id::unique("w21-settings-body-confirm"))) == Some(stamp);
+                    bp.focus.end(&[], id);
+                });
+                textures.finish(&mut out);
+                if log_first { eprintln!("quick-chat root fixture: first frame consumed"); }
+            });
+            if let Some(v) = read(ctx) {
+                assert_eq!(public_reasons, Some(usize::from(v.current.is_none())));
             }
-        }
-        println!("{DONE}");
+            let toasts = actions.iter().filter(|a| matches!(a, Action::Toast(_))).count();
+            (editing, confirm, cues.contains(&nav_sound::Cue::Confirm), toasts, whole, back_taken)
+        };
+        let quiet = |r: &(bool, bool, bool, usize, Option<Rect>, bool)| {
+            assert_eq!((r.0,r.1,r.2,r.3), (false,false,false,0));
+        };
+        quiet(&frame(bp,app,vec![],false,false));
+        let a = fixture.take_load().expect("A started");
+        // Bring the same logical row into view by the real ROOT focus reveal.
+        bp.focus.current = Some(id);
+        bp.settings.last_focus = Some(id);
+        bp.settings.rows_paused = None;
+        quiet(&frame(bp,app,vec![],false,false));
+        let scroll = bp.scroller("rows");
+        scroll.pos = scroll.target;
+        let first = frame(bp,app,vec![],false,false);
+        quiet(&first);
+        let center = first.4.expect("painted Swap").center();
+        let fields: Vec<_> = (0..8).map(field_id).chain(std::iter::once(id)).collect();
+        assert!(bp.settings.root_row_ids.windows(9).any(|rows| rows == fields.as_slice()));
+        quiet(&frame(bp,app,vec![key(true)],false,false));
+        quiet(&frame(bp,app,vec![key(false)],false,false));
+        quiet(&frame(bp,app,vec![],true,false));
+        quiet(&frame(bp,app,contact(center,true),false,false));
+        quiet(&frame(bp,app,contact(center,false),false,false));
+        native_quick_chat_replay::set_owner(app, 29, 4);
+        fixture.external_edit(29, "private synthetic owner B");
+        quiet(&frame(bp,app,vec![],false,false));
+        let b = fixture.take_load().expect("B started");
+        a();
+        quiet(&frame(bp,app,vec![],true,false));
+        quiet(&frame(bp,app,contact(center,true),false,false));
+        b();
+        quiet(&frame(bp,app,contact(center,false),false,false));
+        let scroll = bp.scroller("rows");
+        scroll.pos = scroll.target;
+        quiet(&frame(bp,app,vec![],false,false));
+        let ready = frame(bp,app,vec![],false,false);
+        quiet(&ready);
+        let center = ready.4.expect("current painted Swap").center();
+        let origin = { let s = bp.scroller("rows"); (s.pos,s.target) };
+        let opened = if lang == i18n::Lang::English && scale == 1.0 {
+            quiet(&frame(bp,app,contact(center,true),false,false));
+            frame(bp,app,contact(center,false),false,false)
+        } else if scale == 1.0 {
+            frame(bp,app,vec![key(true)],false,false)
+        } else {
+            frame(bp,app,vec![],true,false)
+        };
+        assert!(opened.0 && opened.3 == 0, "one fresh action opens Swap");
+        assert!(read(ctx).and_then(|v| v.draft).is_some_and(|d|
+            d.before.slots[0] == "private synthetic owner B" && d.return_scroll == origin));
+        let returned = frame(bp,app,vec![key(false)],false,true);
+        assert!(returned.5 && !returned.0 && returned.3 == 0);
+        assert_eq!(bp.focus.current, Some(id));
+        assert_eq!(prefs::denied_save_attempts(), denied);
+        assert!(fixture.take_load().is_none(), "no write or duplicate load on Back");
     }
 
     // Keep the real app and page in separate pinned, borrowed fixtures on
