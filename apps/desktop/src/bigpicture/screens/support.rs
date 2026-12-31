@@ -394,25 +394,21 @@ fn support_hit(focus: &mut super::super::focus::Focus, ui: &Ui, id: Id, rect: Re
     hit
 }
 
-fn support_row(
+fn steam_support_row(
     bp: &mut BigPicture,
     ui: &Ui,
-    f: &Frame,
+    view: Rect,
+    pad: f32,
+    s: f32,
     id: Id,
     y: &mut f32,
     icon: &str,
     label: &str,
     badge: &str,
 ) -> Hit {
-    let s = f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let left = view.left() + pad;
+    let width = (view.width() - 2.0 * pad).max(1.0);
     let gap = (12.0 * s).max(8.0);
-    if !f.is_steam_skin() {
-        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, paint::row_height(62.0, s)));
-        *y = rect.bottom() + gap;
-        return compact_row(bp, ui, f, id, rect, icon, label, badge);
-    }
     let layout = layout_support_row(
         ui.painter(),
         width,
@@ -477,6 +473,28 @@ fn support_row(
     hit
 }
 
+fn support_row(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    f: &Frame,
+    id: Id,
+    y: &mut f32,
+    icon: &str,
+    label: &str,
+    badge: &str,
+) -> Hit {
+    if !f.is_steam_skin() {
+        let s = f.s;
+        let left = f.view.left() + f.pad;
+        let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+        let gap = (12.0 * s).max(8.0);
+        let rect = Rect::from_min_size(pos2(left, *y), vec2(width, paint::row_height(62.0, s)));
+        *y = rect.bottom() + gap;
+        return compact_row(bp, ui, f, id, rect, icon, label, badge);
+    }
+    steam_support_row(bp, ui, f.view, f.pad, f.s, id, y, icon, label, badge)
+}
+
 fn visibility(value: Visibility) -> &'static str {
     match value {
         Visibility::Public => t!("Public"),
@@ -490,23 +508,67 @@ fn local_text(p: &egui::Painter, pos: Pos2, width: f32, scale: f32, color: Color
     paint::wrapped(p, pos, text, w::font(21.0 * scale), color, width, usize::MAX)
 }
 
+#[derive(Clone, Copy)]
+struct SupportCanvas {
+    view: Rect,
+    pad: f32,
+    s: f32,
+    now: f64,
+    text: Color32,
+    steam_skin: bool,
+}
+
+impl SupportCanvas {
+    fn from_frame(f: &Frame) -> Self {
+        Self {
+            view: f.view,
+            pad: f.pad,
+            s: f.s,
+            now: f.now,
+            text: f.t.text,
+            steam_skin: f.is_steam_skin(),
+        }
+    }
+}
+
 fn in_game_page(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32,
     scope: (SteamId, Option<AppId>), active: bool, route_id: Id,
 ) -> f32 {
+    let canvas = SupportCanvas::from_frame(f);
+    in_game_page_with(
+        bp, ui, &f.app.state, &f.app.local.games, canvas, top, scope, active, route_id,
+        &mut |ui, y, title| { heading(ui, f, y, title); },
+        &mut |bp, ui, id, y, icon, label| detail::control(bp, ui, f, id, y, icon, label),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn in_game_page_with(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    state: &client::State,
+    local_games: &[model::InstalledGame],
+    canvas: SupportCanvas,
+    top: f32,
+    scope: (SteamId, Option<AppId>),
+    active: bool,
+    route_id: Id,
+    paint_heading: &mut impl FnMut(&Ui, &mut f32, &str),
+    paint_control: &mut impl FnMut(&mut BigPicture, &Ui, Id, &mut f32, &str, &str) -> (bool, Rect),
+) -> f32 {
     let visit = bp.page_focus_epoch;
-    let state = &f.app.state;
     let mut route = detail::GameVisit::observe(ui.data(|d| d.get_temp(route_id)), visit, state, scope.0, scope.1);
     let key = |tag| support_key(scope, tag);
     let back = key("ingame-back");
     let details = key("ingame-details");
     let close = key("ingame-details-back");
-    let mut y = top + 18.0 * f.s;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text };
+    let mut y = top + 18.0 * canvas.s;
+    let left = canvas.view.left() + canvas.pad;
+    let width = (canvas.view.width() - 2.0 * canvas.pad).max(1.0);
+    let ink = if canvas.steam_skin { SpPalette::GREYNEUTRAL_12 } else { canvas.text };
     let line = |y: &mut f32, text: &str| {
-        *y = local_text(ui.painter(), pos2(left, *y), width, f.s, ink, text).bottom() + 14.0 * f.s;
+        *y = local_text(ui.painter(), pos2(left, *y), width, canvas.s, ink, text).bottom() + 14.0 * canvas.s;
     };
     let can_act = active && !bp.focus.moved && ui.ctx().current_pass_index() == 0;
 
@@ -518,7 +580,7 @@ fn in_game_page(
         restore_local_game_focus(bp, active, details);
     }
 
-    heading(ui, f, &mut y, if route.details { t!("Details") } else { t!("Help with a game") });
+    paint_heading(ui, &mut y, if route.details { t!("Details") } else { t!("Help with a game") });
     let Some(app) = route.app() else {
         // Never retarget a stale support page to the game that replaced it.
         // Drop the old nested Back latch before offering a real page Back.
@@ -526,13 +588,13 @@ fn in_game_page(
             restore_local_game_focus(bp, active, back);
         }
         bp.preferred = Some(back);
-        let (pressed, _) = detail::control(bp, ui, f, back, &mut y, icons::CARET_LEFT, t!("Back"));
+        let (pressed, _) = paint_control(bp, ui, back, &mut y, icons::CARET_LEFT, t!("Back"));
         line(&mut y, t!("Unavailable"));
         ui.data_mut(|d| d.insert_temp(route_id, route));
         if pressed && can_act && !bp.focus.moved {
-            bp.back(f.now);
+            bp.back(canvas.now);
         }
-        return y - top + 20.0 * f.s;
+        return y - top + 20.0 * canvas.s;
     };
 
     // Keep the short action/recovery row before the potentially long title.
@@ -540,8 +602,8 @@ fn in_game_page(
     let shown_details = route.details;
     let back_row = if shown_details { close } else { back };
     bp.preferred = Some(back_row);
-    let (pressed, _) = detail::control(
-        bp, ui, f, back_row, &mut y, icons::CARET_LEFT,
+    let (pressed, _) = paint_control(
+        bp, ui, back_row, &mut y, icons::CARET_LEFT,
         if shown_details { t!("Close") } else { t!("Back") },
     );
     if pressed && can_act && !bp.focus.moved {
@@ -550,16 +612,16 @@ fn in_game_page(
             detail::restore_local_focus(bp, details);
             ui.ctx().request_repaint();
         } else {
-            bp.back(f.now);
+            bp.back(canvas.now);
             return 0.0;
         }
     } else if route.details && active {
         bp.support_local_detail_back = Some((scope, visit, false));
     }
     let name = crate::builtin::support_game_label(app, state.app_name(app),
-        f.app.local.games.iter().filter(|g| g.app_id == app).map(|g| g.name.as_str()));
+        local_games.iter().filter(|g| g.app_id == app).map(|g| g.name.as_str()));
     if !route.details {
-        let (pressed, _) = detail::control(bp, ui, f, details, &mut y, icons::INFO, t!("Details"));
+        let (pressed, _) = paint_control(bp, ui, details, &mut y, icons::INFO, t!("Details"));
         if pressed && can_act && !bp.focus.moved && !closing {
             route.details = true;
             bp.support_local_detail_back = Some((scope, visit, false));
@@ -575,10 +637,10 @@ fn in_game_page(
     if shown_details {
         // Do not start a folder probe in game or replay a previous launch
         // failure after this game is already running.
-        let mut local = f.app.local.games.iter().filter(|g| g.app_id == app);
+        let mut local = local_games.iter().filter(|g| g.app_id == app);
         let install = local.next().filter(|_| local.next().is_none()).map(|g| g.state);
         if let Some(status) = install.filter(|v| *v != InstallState::Unknown) {
-            line(&mut y, &format!("{} 路 {}", t!("Installed files"), i18n::tr_dyn(status.label())));
+            line(&mut y, &format!("{} · {}", t!("Installed files"), i18n::tr_dyn(status.label())));
             if matches!(status, InstallState::Downloading | InstallState::UpdateRequired) {
                 line(&mut y, advice(Some(status), None));
             }
@@ -587,10 +649,10 @@ fn in_game_page(
         }
     } else {
         line(&mut y, t!("In game"));
-        line(&mut y, &format!("{} 路 {}", t!("Steam Support"), t!("Available in the launcher")));
+        line(&mut y, &format!("{} · {}", t!("Steam Support"), t!("Available in the launcher")));
     }
     ui.data_mut(|d| d.insert_temp(route_id, route));
-    y - top + 20.0 * f.s
+    y - top + 20.0 * canvas.s
 }
 
 fn restore_local_game_focus(bp: &mut BigPicture, active: bool, id: Id) {
@@ -692,7 +754,10 @@ struct OwnedPicker {
 impl OwnedPicker {
     fn returning(&self, owner: SteamId, depth: usize, visit: u64) -> bool {
         self.owner == owner && self.depth == depth
-            && self.child.is_some_and(|c| c.child_visit.wrapping_add(1) == visit)
+            && self.child.is_some_and(|c| {
+                let delta = visit.wrapping_sub(c.child_visit);
+                delta > 0 && delta < (1_u64 << 63)
+            })
     }
 }
 
@@ -709,12 +774,12 @@ fn fence_picker_input(bp: &mut BigPicture) {
     bp.focus.retire_drawer_pointer_for_repaint();
 }
 
-fn picker_search(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, field: Id, query: &mut String, active: bool) -> bool {
+fn picker_search(bp: &mut BigPicture, ui: &Ui, canvas: SupportCanvas, y: &mut f32, field: Id, query: &mut String, active: bool) -> bool {
     let rect = Rect::from_min_size(
-        pos2(f.view.left() + f.pad, *y),
-        vec2((f.view.width() - 2.0 * f.pad).max(1.0), paint::row_height(52.0, f.s)),
+        pos2(canvas.view.left() + canvas.pad, *y),
+        vec2((canvas.view.width() - 2.0 * canvas.pad).max(1.0), paint::row_height(52.0, canvas.s)),
     );
-    *y = rect.bottom() + 12.0 * f.s;
+    *y = rect.bottom() + 12.0 * canvas.s;
     let hit = support_hit(&mut bp.focus, ui, field, rect);
     let edit = field.with("text");
     let enabled = active && !bp.focus.moved && ui.clip_rect().contains_rect(rect) && !ui.ctx().will_discard();
@@ -726,20 +791,40 @@ fn picker_search(bp: &mut BigPicture, ui: &Ui, f: &Frame, y: &mut f32, field: Id
         ui.ctx().memory_mut(|m| m.surrender_focus(edit));
     }
     let response = child.add_sized(rect.size(), egui::TextEdit::singleline(query)
-        .id(edit).font(w::font(17.0 * f.s)).hint_text(t!("Find a game you own")).char_limit(96));
+        .id(edit).font(w::font(17.0 * canvas.s)).hint_text(t!("Find a game you own")).char_limit(96));
     if enabled && response.clicked() {
         bp.focus.current = Some(field);
         bp.focus.by_pointer = false;
     }
     if enabled && hit.activated { response.request_focus(); }
     if bp.focus.current == Some(field) {
-        bp.focus.ring_around_clipped(rect, 4.0 * f.s, ui.clip_rect());
+        bp.focus.ring_around_clipped(rect, 4.0 * canvas.s, ui.clip_rect());
     }
     enabled && response.changed()
 }
 
 fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut f32, owner: SteamId, active: bool) -> bool {
-    let state = &f.app.state;
+    let canvas = SupportCanvas::from_frame(f);
+    draw_owned_picker_with(
+        bp, ui, &f.app.state, canvas, top, y, owner, active,
+        &mut |ui, y, title| { heading(ui, f, y, title); },
+        &mut |bp, ui, id, y, icon, label, badge| support_row(bp, ui, f, id, y, icon, label, badge),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_owned_picker_with(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    state: &client::State,
+    canvas: SupportCanvas,
+    top: f32,
+    y: &mut f32,
+    owner: SteamId,
+    active: bool,
+    paint_heading: &mut impl FnMut(&Ui, &mut f32, &str),
+    paint_row: &mut impl FnMut(&mut BigPicture, &Ui, Id, &mut f32, &str, &str, &str) -> Hit,
+) -> bool {
     let epoch = state.launch_epoch;
     let id = picker_state_id();
     let frame = ui.ctx().cumulative_frame_nr();
@@ -753,46 +838,44 @@ fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut 
         .unwrap_or_else(|| OwnedPicker { owner, epoch, visit, depth, query: String::new(),
             offset: 0, child: None, painted: None });
     let returned = returning.as_ref().and_then(|p| p.child);
+    let hold_return = returned.is_some() && !active;
     let back = support_key((owner, None), "back");
     let field = Id::unique(("support-owned-search", owner, epoch, visit));
     let mut restore = None;
-    if let Some(child) = returned {
-        if active {
-            fence_picker_input(bp);
-            if returning.as_ref().is_some_and(|p| p.epoch == epoch) && !child.retired && still_owned(state, owner, child.id) {
-                let proof = picker_catalog(state, owner).map_or(CatalogProof::Cached, |(_, proof)| proof);
-                let row = picker_row_id(owner, epoch, proof, child.id);
-                bp.focus.redirect_direction(row);
-                restore = Some((row, child.fraction));
-            } else {
-                bp.focus.redirect_direction(back);
-            }
-            picker.visit = visit;
-            picker.child = None;
-            picker.painted = None;
+    if let Some(child) = returned && active {
+        fence_picker_input(bp);
+        if returning.as_ref().is_some_and(|p| p.epoch == epoch) && !child.retired && still_owned(state, owner, child.id) {
+            let proof = picker_catalog(state, owner).map_or(CatalogProof::Cached, |(_, proof)| proof);
+            let row = picker_row_id(owner, epoch, proof, child.id);
+            bp.focus.redirect_direction(row);
+            restore = Some((row, child.fraction));
         } else {
-            // Wait until this page owns input before consuming the Back receipt.
-            return false;
+            bp.focus.redirect_direction(back);
         }
+        picker.visit = visit;
+        picker.child = None;
+        picker.painted = None;
     }
 
-    heading(ui, f, y, t!("Help with a game"));
+    paint_heading(ui, y, t!("Help with a game"));
     let mut text = |s: &str| {
-        let ink = if f.is_steam_skin() { SpPalette::GREYNEUTRAL_12 } else { f.t.text };
-        let r = local_text(ui.painter(), pos2(f.view.left() + f.pad, *y),
-            (f.view.width() - 2.0 * f.pad).max(1.0), f.s, ink, s);
-        *y = r.bottom() + 14.0 * f.s;
+        let ink = if canvas.steam_skin { SpPalette::GREYNEUTRAL_12 } else { canvas.text };
+        let r = local_text(ui.painter(), pos2(canvas.view.left() + canvas.pad, *y),
+            (canvas.view.width() - 2.0 * canvas.pad).max(1.0), canvas.s, ink, s);
+        *y = r.bottom() + 14.0 * canvas.s;
     };
     let Some((_, proof)) = picker_catalog(state, owner) else {
         text(t!("Not verified for this session"));
         picker.painted = None;
-        ui.data_mut(|d| d.insert_temp(id, picker));
+        if !hold_return {
+            ui.data_mut(|d| d.insert_temp(id, picker));
+        }
         return false;
     };
     if proof == CatalogProof::Cached {
         text(cached_library_caption());
     }
-    if picker_search(bp, ui, f, y, field, &mut picker.query, active && returned.is_none()) {
+    if picker_search(bp, ui, canvas, y, field, &mut picker.query, active && returned.is_none()) {
         picker.offset = 0;
         picker.painted = None;
     }
@@ -825,15 +908,15 @@ fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut 
     let allow = active && stable && returned.is_none() && !bp.focus.moved
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard();
     if shown.is_empty() {
-        let r = local_text(ui.painter(), pos2(f.view.left() + f.pad, *y),
-            (f.view.width() - 2.0 * f.pad).max(1.0), f.s, f.t.text, t!("No games match."));
-        *y = r.bottom() + 14.0 * f.s;
+        let r = local_text(ui.painter(), pos2(canvas.view.left() + canvas.pad, *y),
+            (canvas.view.width() - 2.0 * canvas.pad).max(1.0), canvas.s, canvas.text, t!("No games match."));
+        *y = r.bottom() + 14.0 * canvas.s;
     }
     for (app, title) in shown {
         let row = picker_row_id(owner, epoch, proof, *app);
-        let hit = support_row(bp, ui, f, row, y, icons::INFO, title, "");
+        let hit = paint_row(bp, ui, row, y, icons::INFO, title, "");
         if let Some((target, Some(fraction))) = restore && target == row
-            && restore_opener_placement(bp, row, aperture, f.view.top() - top, fraction)
+            && restore_opener_placement(bp, row, aperture, canvas.view.top() - top, fraction)
         {
             ui.ctx().request_repaint();
         }
@@ -843,7 +926,7 @@ fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut 
             });
             ui.ctx().memory_mut(|m| m.surrender_focus(field.with("text")));
             fence_picker_input(bp);
-            bp.open(Page::Support(owner, Some(*app)), f.now);
+            bp.open(Page::Support(owner, Some(*app)), canvas.now);
             if bp.page() == Page::Support(owner, Some(*app)) {
                 picker.child = Some(PickedGame { id: *app, child_visit: bp.page_focus_epoch,
                     fraction, retired: false });
@@ -858,7 +941,7 @@ fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut 
     ] {
         if !show { continue; }
         let action_key = field.with((action, picker.offset));
-        if support_row(bp, ui, f, action_key, y, icons::SEARCH, label, "").activated && allow {
+        if paint_row(bp, ui, action_key, y, icons::SEARCH, label, "").activated && allow {
             picker.offset = if action < 0 { picker.offset - PICKER_PAGE } else { picker.offset + PICKER_PAGE };
             picker.painted = None;
             fence_picker_input(bp);
@@ -867,7 +950,9 @@ fn draw_owned_picker(bp: &mut BigPicture, ui: &Ui, f: &Frame, top: f32, y: &mut 
             break;
         }
     }
-    ui.data_mut(|d| d.insert_temp(id, picker));
+    if !hold_return {
+        ui.data_mut(|d| d.insert_temp(id, picker));
+    }
     false
 }
 
@@ -1119,6 +1204,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
     .activated
         && can_act
     {
+        if app.is_none() {
+            ui.data_mut(|d| d.remove::<OwnedPicker>(picker_state_id()));
+        }
         bp.back(f.now);
         return 0.0;
     }
@@ -1289,6 +1377,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, owner:
             EntryKind::Local.badge(t!("Aurora")),
         );
         if hit.activated && can_act {
+            if matches!(action, LocalAction::Downloads) {
+                ui.data_mut(|d| d.remove::<OwnedPicker>(picker_state_id()));
+            }
             open_local_action(bp, action, f.now);
             return 0.0;
         }
@@ -1992,5 +2083,491 @@ mod tests {
         assert_eq!(count_ring_shapes(true, true), 0);
         assert!(count_ring_shapes(false, true) > 0);
         assert!(count_ring_shapes(true, false) > 0);
+    }
+
+    fn collect_shape_text(shape: &egui::Shape, into: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(run) => into.push(run.galley.job.text.clone()),
+            egui::Shape::Vec(shapes) => {
+                for child in shapes {
+                    collect_shape_text(child, into);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn w53_support_picker_b_back_survives_nested_manage_visit_and_unfocused_return() {
+        struct LangGuard(i18n::Lang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) { i18n::set_language(self.0); }
+        }
+        let _lang_guard = LangGuard(i18n::language());
+
+        let make_state = |owner: SteamId, epoch: u64, licensed: &[AppId]| {
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: owner, account: "fixture".to_owned() });
+            state.apply(&client::Event::LaunchEpoch { owner, epoch });
+            state.apply(&client::Event::Link(client::Link::Online));
+            let apps = (1..=10).map(|i| model::OwnedApp {
+                app_id: 100 + i,
+                name: format!("Alpha Game {i:02}"),
+                kind: "game".to_owned(),
+                ..Default::default()
+            }).collect();
+            state.apply(&client::Event::Apps(apps));
+            state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+                owner,
+                epoch,
+                turn: 1,
+                apps: Some(std::sync::Arc::new(licensed.iter().copied().collect())),
+            }));
+            state
+        };
+
+        let all_ids: Vec<AppId> = (101..=110).collect();
+        let target_app: AppId = 108; // Page 2 (index 7 >= PICKER_PAGE == 6)
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let owner: SteamId = 7;
+                let epoch: u64 = 10;
+                let state = make_state(owner, epoch, &all_ids);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0 * scale, 1000.0 * scale));
+                let canvas = SupportCanvas {
+                    view: screen,
+                    pad: 24.0 * scale,
+                    s: scale,
+                    now: 5.0,
+                    text: SpPalette::HIGH_EMPHASIS,
+                    steam_skin: true,
+                };
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::Support(owner, None), 1.0);
+                let parent_visit = bp.page_focus_epoch;
+                let parent_depth = bp.stack.len();
+
+                // Enter Support(owner, Some(target_app)) (visit=N), then Manage (N+1),
+                // B back to Support(owner, Some(target_app)) (N+2), B back to Support(owner, None) (N+3).
+                bp.open(Page::Support(owner, Some(target_app)), 2.0);
+                let child_visit = bp.page_focus_epoch;
+                let seeded = OwnedPicker {
+                    owner,
+                    epoch,
+                    visit: parent_visit,
+                    depth: parent_depth,
+                    query: "alpha".to_owned(),
+                    offset: PICKER_PAGE,
+                    child: Some(PickedGame {
+                        id: target_app,
+                        child_visit,
+                        fraction: Some(0.35),
+                        retired: false,
+                    }),
+                    painted: None,
+                };
+                ctx.data_mut(|d| d.insert_temp(picker_state_id(), seeded));
+
+                bp.open(Page::GameManage(target_app), 3.0);
+                assert_eq!(bp.page_focus_epoch, child_visit.wrapping_add(1));
+                bp.back(4.0);
+                assert_eq!(bp.page(), Page::Support(owner, Some(target_app)));
+                assert_eq!(bp.page_focus_epoch, child_visit.wrapping_add(2));
+                bp.back(5.0);
+                assert_eq!(bp.page(), Page::Support(owner, None));
+                assert_eq!(bp.stack.len(), parent_depth);
+                assert_eq!(bp.page_focus_epoch, child_visit.wrapping_add(3));
+
+                let stored = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert!(stored.returning(owner, bp.stack.len(), bp.page_focus_epoch));
+                assert!(!stored.returning(owner + 1, bp.stack.len(), bp.page_focus_epoch));
+                assert!(!stored.returning(owner, bp.stack.len() + 1, bp.page_focus_epoch));
+                assert!(!stored.returning(owner, bp.stack.len(), child_visit));
+
+                // 1) Unfocused / occluded return frame (!active): must still draw list
+                // in disabled state and must not consume the child receipt or alter scroll/focus.
+                bp.focus.current = None;
+                bp.scroller("page").target = 999.0;
+                let mut y_unfocused = 40.0 * scale;
+                let mut out_unfocused = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: false, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut r = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                            steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                        };
+                        let opened = draw_owned_picker_with(
+                            &mut bp, ui, &state, canvas, -120.0, &mut y_unfocused, owner, false, &mut h, &mut r,
+                        );
+                        assert!(!opened);
+                    },
+                );
+                textures.finish(&mut out_unfocused);
+                let mut unfocused_texts = Vec::new();
+                for shape in &out_unfocused.shapes {
+                    collect_shape_text(&shape.shape, &mut unfocused_texts);
+                }
+                assert!(y_unfocused > 40.0 * scale);
+                assert!(unfocused_texts.iter().any(|s| s == t!("Help with a game")));
+                assert!(unfocused_texts.iter().any(|s| s.contains("Alpha Game 08")));
+                assert_eq!(bp.focus.current, None);
+                assert_eq!(bp.scroller("page").target, 999.0);
+                let held = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert!(held.child.is_some());
+                assert_eq!(held.query, "alpha");
+                assert_eq!(held.offset, PICKER_PAGE);
+
+                // 2) Active return frame: consumes receipt, restores query, page offset,
+                // target game row focus, and exact restore_opener_placement scroll target.
+                let expected_row = picker_row_id(owner, epoch, CatalogProof::Current(1), target_app);
+                let mut y_active = 40.0 * scale;
+                let mut out_active = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut r = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                            steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                        };
+                        let opened = draw_owned_picker_with(
+                            &mut bp, ui, &state, canvas, -120.0, &mut y_active, owner, true, &mut h, &mut r,
+                        );
+                        assert!(!opened);
+                    },
+                );
+                textures.finish(&mut out_active);
+                let consumed = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert_eq!(consumed.query, "alpha");
+                assert_eq!(consumed.offset, PICKER_PAGE);
+                assert!(consumed.child.is_none());
+                assert_eq!(consumed.visit, bp.page_focus_epoch);
+                assert_eq!(bp.focus.current, Some(expected_row));
+                assert!((bp.scroller("page").target - 999.0).abs() > 1.0);
+                assert!(!bp.focus.moved);
+
+                // 3) Retired child boundary falls back safely to Back without applying old scroll.
+                let back = support_key((owner, None), "back");
+                let retired_visit = bp.page_focus_epoch;
+                bp.open(Page::Support(owner, Some(target_app)), 6.0);
+                let retired_child_visit = bp.page_focus_epoch;
+                ctx.data_mut(|d| {
+                    d.insert_temp(picker_state_id(), OwnedPicker {
+                        owner,
+                        epoch,
+                        visit: retired_visit,
+                        depth: parent_depth,
+                        query: "alpha".to_owned(),
+                        offset: PICKER_PAGE,
+                        child: Some(PickedGame {
+                            id: target_app,
+                            child_visit: retired_child_visit,
+                            fraction: Some(0.35),
+                            retired: true,
+                        }),
+                        painted: None,
+                    });
+                });
+                bp.open(Page::GameManage(target_app), 7.0);
+                bp.back(8.0);
+                bp.back(9.0);
+                bp.scroller("page").target = 777.0;
+                let mut y_retired = 40.0 * scale;
+                let mut out_retired = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut r = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                            steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                        };
+                        draw_owned_picker_with(
+                            &mut bp, ui, &state, canvas, -120.0, &mut y_retired, owner, true, &mut h, &mut r,
+                        );
+                    },
+                );
+                textures.finish(&mut out_retired);
+                assert_eq!(bp.focus.current, Some(back));
+                assert_eq!(bp.scroller("page").target, 777.0);
+
+                // 4) Relogin (new epoch) clears query/offset and redirects focus to Back.
+                let relogin_state = make_state(owner, epoch + 1, &all_ids);
+                let relogin_visit = bp.page_focus_epoch;
+                bp.open(Page::Support(owner, Some(target_app)), 10.0);
+                let relogin_child_visit = bp.page_focus_epoch;
+                ctx.data_mut(|d| {
+                    d.insert_temp(picker_state_id(), OwnedPicker {
+                        owner,
+                        epoch,
+                        visit: relogin_visit,
+                        depth: parent_depth,
+                        query: "alpha".to_owned(),
+                        offset: PICKER_PAGE,
+                        child: Some(PickedGame {
+                            id: target_app,
+                            child_visit: relogin_child_visit,
+                            fraction: Some(0.35),
+                            retired: false,
+                        }),
+                        painted: None,
+                    });
+                });
+                bp.open(Page::GameManage(target_app), 11.0);
+                bp.back(12.0);
+                bp.back(13.0);
+                let mut y_relogin = 40.0 * scale;
+                let mut out_relogin = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut r = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                            steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                        };
+                        draw_owned_picker_with(
+                            &mut bp, ui, &relogin_state, canvas, -120.0, &mut y_relogin, owner, true, &mut h, &mut r,
+                        );
+                    },
+                );
+                textures.finish(&mut out_relogin);
+                let reset_relogin = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert!(reset_relogin.query.is_empty());
+                assert_eq!(reset_relogin.offset, 0);
+                assert!(reset_relogin.child.is_none());
+                assert_eq!(bp.focus.current, Some(back));
+
+                // 5) Account switch (new owner) clears query/offset/child completely.
+                let other_owner: SteamId = 8;
+                let other_state = make_state(other_owner, epoch + 1, &all_ids);
+                ctx.data_mut(|d| {
+                    d.insert_temp(picker_state_id(), OwnedPicker {
+                        owner,
+                        epoch: epoch + 1,
+                        visit: bp.page_focus_epoch,
+                        depth: parent_depth,
+                        query: "alpha".to_owned(),
+                        offset: PICKER_PAGE,
+                        child: Some(PickedGame {
+                            id: target_app,
+                            child_visit: bp.page_focus_epoch.wrapping_sub(1),
+                            fraction: Some(0.35),
+                            retired: false,
+                        }),
+                        painted: None,
+                    });
+                });
+                let mut y_switch = 40.0 * scale;
+                let mut out_switch = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut r = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str, badge: &str| {
+                            steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, badge)
+                        };
+                        draw_owned_picker_with(
+                            &mut bp, ui, &other_state, canvas, 0.0, &mut y_switch, other_owner, true, &mut h, &mut r,
+                        );
+                    },
+                );
+                textures.finish(&mut out_switch);
+                let reset_switch = ctx.data(|d| d.get_temp::<OwnedPicker>(picker_state_id())).unwrap();
+                assert_eq!(reset_switch.owner, other_owner);
+                assert!(reset_switch.query.is_empty());
+                assert_eq!(reset_switch.offset, 0);
+                assert!(reset_switch.child.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_ingame_support_uses_middle_dot_separator_without_mojibake() {
+        struct LangGuard(i18n::Lang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) { i18n::set_language(self.0); }
+        }
+        let _lang_guard = LangGuard(i18n::language());
+
+        let owner: SteamId = 7;
+        let app: AppId = 42;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = owner;
+        state.launch_epoch = 9;
+        state.playing = Some(app);
+        state.playing_revision = 3;
+        state.link = client::Link::Online;
+        let local_games = vec![model::InstalledGame {
+            app_id: app,
+            name: "Synthetic In-Game Fixture".to_owned(),
+            install_dir: std::path::PathBuf::from("synthetic-game"),
+            library: std::path::PathBuf::from("synthetic-lib"),
+            size_on_disk: 1024,
+            last_updated: None,
+            last_update_bytes: None,
+            last_played: None,
+            playtime_minutes: None,
+            state: InstallState::Installed,
+        }];
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            let expected_main = format!("{} · {}", t!("Steam Support"), t!("Available in the launcher"));
+            let expected_detail = format!("{} · {}", t!("Installed files"), i18n::tr_dyn(InstallState::Installed.label()));
+
+            for scale in [1.0_f32, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0 * scale, 720.0 * scale));
+                let canvas = SupportCanvas {
+                    view: screen,
+                    pad: 24.0 * scale,
+                    s: scale,
+                    now: 2.0,
+                    text: SpPalette::HIGH_EMPHASIS,
+                    steam_skin: true,
+                };
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open(Page::Support(owner, Some(app)), 1.0);
+                let route_id = Id::unique(("support-ingame-copy-test", lang as u8, scale.to_bits()));
+
+                // Main in-game support view
+                let mut out_main = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut c = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str| {
+                            let top_y = *y;
+                            let hit = steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, "");
+                            let left = canvas.view.left() + canvas.pad;
+                            let width = (canvas.view.width() - 2.0 * canvas.pad).max(1.0);
+                            let gap = (12.0 * canvas.s).max(8.0);
+                            let row = Rect::from_min_max(pos2(left, top_y), pos2(left + width, *y - gap));
+                            (hit.activated, row)
+                        };
+                        let height = in_game_page_with(
+                            &mut bp, ui, &state, &local_games, canvas, 0.0, (owner, Some(app)), true, route_id,
+                            &mut h, &mut c,
+                        );
+                        assert!(height > 0.0);
+                    },
+                );
+                textures.finish(&mut out_main);
+                let mut main_texts = Vec::new();
+                for shape in &out_main.shapes {
+                    collect_shape_text(&shape.shape, &mut main_texts);
+                }
+                assert!(main_texts.iter().any(|s| s == &expected_main));
+                assert!(main_texts.iter().all(|s| !s.contains('\u{8def}')));
+
+                // Detail in-game support view
+                let mut route = detail::GameVisit::observe(None, bp.page_focus_epoch, &state, owner, Some(app));
+                route.details = true;
+                ctx.data_mut(|d| d.insert_temp(route_id, route));
+                let mut out_detail = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                    |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut h = |ui: &Ui, y: &mut f32, title: &str| {
+                            let r = local_text(
+                                ui.painter(),
+                                pos2(canvas.view.left() + canvas.pad, *y),
+                                (canvas.view.width() - 2.0 * canvas.pad).max(1.0),
+                                canvas.s,
+                                SpPalette::HIGH_EMPHASIS,
+                                title,
+                            );
+                            *y = r.bottom() + 12.0 * canvas.s;
+                        };
+                        let mut c = |bp: &mut BigPicture, ui: &Ui, id: Id, y: &mut f32, icon: &str, label: &str| {
+                            let top_y = *y;
+                            let hit = steam_support_row(bp, ui, canvas.view, canvas.pad, canvas.s, id, y, icon, label, "");
+                            let left = canvas.view.left() + canvas.pad;
+                            let width = (canvas.view.width() - 2.0 * canvas.pad).max(1.0);
+                            let gap = (12.0 * canvas.s).max(8.0);
+                            let row = Rect::from_min_max(pos2(left, top_y), pos2(left + width, *y - gap));
+                            (hit.activated, row)
+                        };
+                        let height = in_game_page_with(
+                            &mut bp, ui, &state, &local_games, canvas, 0.0, (owner, Some(app)), true, route_id,
+                            &mut h, &mut c,
+                        );
+                        assert!(height > 0.0);
+                    },
+                );
+                textures.finish(&mut out_detail);
+                let mut detail_texts = Vec::new();
+                for shape in &out_detail.shapes {
+                    collect_shape_text(&shape.shape, &mut detail_texts);
+                }
+                assert!(detail_texts.iter().any(|s| s == &expected_detail));
+                assert!(detail_texts.iter().all(|s| !s.contains('\u{8def}')));
+            }
+        }
     }
 }
