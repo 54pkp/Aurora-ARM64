@@ -2573,7 +2573,7 @@ fn admitted_detail_copy(
 #[derive(Clone, Copy, Default)]
 pub(super) struct DetailPresentation<'a> {
     titles: storage_top_apps::VolumeTitles<'a>,
-    title_generation: (Option<u64>, u64, u64, bool),
+    title_generation: (Option<u64>, u64, u64, bool, Option<(u64, u64)>),
     copy_media_verified: bool,
     accounted_media_mismatch: bool,
 }
@@ -2582,9 +2582,11 @@ impl<'a> DetailPresentation<'a> {
     pub(super) fn current(state: &'a client::State, apps_rev: u64, steam: bool,
         copy_media_verified: bool) -> Self
     {
+        let titles = storage_top_apps::VolumeTitles::current(state, steam);
         Self {
-            titles: storage_top_apps::VolumeTitles::current(state, steam),
-            title_generation: (crate::offline_ui::session_owner(state), state.launch_epoch, apps_rev, steam),
+            titles,
+            title_generation: (crate::offline_ui::session_owner(state), state.launch_epoch, apps_rev,
+                steam, titles.kind_receipt),
             copy_media_verified,
             accounted_media_mismatch: false,
         }
@@ -2624,7 +2626,7 @@ fn presented_volume_detail(
 struct DetailVisitProjection {
     selected: ReadOnlyLibrarySelection,
     copy: Option<StorageCopyRow>,
-    title_generation: (Option<u64>, u64, u64, bool),
+    title_generation: (Option<u64>, u64, u64, bool, Option<(u64, u64)>),
     visit: Id,
     frame: u64,
     entry: usize,
@@ -4187,10 +4189,12 @@ mod tests {
 
         // This existing positive fixture must carry the same current, typed
         // catalog receipt as production. Its manifest still supplies the long title.
-        let mut state = m33k_storage_scope();
-        state.apps = Some(std::collections::BTreeMap::from([(21, model::OwnedApp {
+        let mut state = m36m_card_login(1);
+        state.apply(&m36m_card_turn(1, 1, false));
+        state.apply(&client::Event::Apps(vec![model::OwnedApp {
             app_id: 21, kind: "game".into(), ..Default::default()
-        })]));
+        }]));
+        state.apply(&m36m_card_turn(1, 1, true));
         let presentation = DetailPresentation::current(&state, 1, true, false);
         let paint_projection = |snap| {
             let exact = observed_volume(&selected, snap).unwrap();
@@ -4299,6 +4303,20 @@ mod tests {
         println!("{DONE}");
     }
 
+    fn m36m_card_login(epoch: u64) -> client::State {
+        let mut s = client::State::default();
+        s.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic".into() });
+        s.apply(&client::Event::LaunchEpoch { owner: 7, epoch });
+        s.apply(&client::Event::Link(client::Link::Online));
+        s
+    }
+
+    fn m36m_card_turn(epoch: u64, turn: u64, accepted: bool) -> client::Event {
+        client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: 7, epoch, turn, apps: accepted.then(Default::default),
+        })
+    }
+
     #[test]
     fn w53_m36f_storage_game_evidence_from_manifest_through_detail_frames() {
         use i18n::Lang;
@@ -4365,10 +4383,12 @@ mod tests {
             root_focus_volume(entries[i].path.to_str().unwrap(), i as u64 + 90, receipt));
         let selections = keys.each_ref().map(ReadOnlyLibrarySelection::from_volume);
         let state_for = |record: Option<(model::AppId, &str)>| {
-            let mut state = m33k_storage_scope();
+            let mut state = m36m_card_login(1);
+            state.apply(&m36m_card_turn(1, 1, false));
             state.apps = record.map(|(id, kind)| std::collections::BTreeMap::from([(APP, model::OwnedApp {
                 app_id: id, name: "Shared".into(), kind: kind.into(), ..Default::default()
             })]));
+            state.apply(&m36m_card_turn(1, 1, true));
             state
         };
         let absent = state_for(None);
@@ -4467,6 +4487,62 @@ mod tests {
         verify(1, &absent, 8, true, 1, false, true); // common alone is not proof
         verify(1, &positive, 9, true, 1, true, true);
         verify(2, &positive, 9, true, 1, false, false); // different exact bytes
+
+        // Same physical card, same visit, same account. Run the actual login /
+        // saved preview / accepted directory event order through State::apply.
+        let apps = |kind: &str| client::Event::Apps(vec![model::OwnedApp {
+            app_id: APP, name: "Shared".into(), kind: kind.into(), ..Default::default()
+        }]);
+        let mut relog = m36m_card_login(10);
+        relog.apply(&m36m_card_turn(10, 1, false));
+        relog.apply(&apps("game"));
+        relog.apply(&m36m_card_turn(10, 1, true));
+        verify(1, &relog, 20, true, 1, true, true);
+        relog.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic".into() });
+        relog.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+        relog.apply(&client::Event::Link(client::Link::Online));
+        relog.apply(&apps("game")); // prior sign-in; still a measured 13 B copy
+        verify(1, &relog, 21, true, 1, false, true);
+        relog.apply(&m36m_card_turn(11, 1, false));
+        relog.apply(&client::Event::StoreOsCoverage(client::StoreOsCoveragePublication {
+            owner: 7, epoch: 11, generation: 0, turn: 1,
+            status: client::StoreOsCoverage::Incomplete, resume: None,
+        }));
+        relog.apply(&m36m_card_turn(10, 1, true)); // late old completion
+        verify(1, &relog, 21, true, 0, false, true);
+        for (index, kind) in ["music", "tool", "dlc", "", "game"].into_iter().enumerate() {
+            let turn = index as u64 + 2;
+            let rev = 20 + turn;
+            relog.apply(&m36m_card_turn(11, turn, false));
+            relog.apply(&apps(kind));
+            verify(1, &relog, rev, true, 1, false, true);
+            relog.apply(&m36m_card_turn(11, turn, true));
+            // Same row revision: the independent receipt invalidates cached
+            // geometry/content. Its empty ownership set does NOT imply type.
+            assert_eq!(game_focus, verify(1, &relog, rev, true, 1, kind == "game", true));
+            verify(1, &relog, rev, true, 0, kind == "game", true);
+        }
+        relog.apply(&m36m_card_turn(11, 6, false)); // matching revocation
+        verify(1, &relog, 26, true, 1, false, true);
+        relog.apply(&m36m_card_turn(11, 6, true)); // same-turn late reply
+        verify(1, &relog, 26, true, 0, false, true);
+
+        // A completed scoped coverage publication follows the fresh PICS
+        // rows even when there is no personal licence completion. Pending,
+        // cross-generation and retired publications cannot certify them.
+        let coverage = |generation, status| client::Event::StoreOsCoverage(client::StoreOsCoveragePublication {
+            owner: 7, epoch: 11, generation, turn: 7, status, resume: None,
+        });
+        relog.apply(&m36m_card_turn(11, 7, false));
+        relog.apply(&apps("game"));
+        relog.apply(&coverage(3, client::StoreOsCoverage::Loading));
+        verify(1, &relog, 27, true, 1, false, true);
+        relog.apply(&coverage(4, client::StoreOsCoverage::Complete));
+        verify(1, &relog, 27, true, 0, false, true);
+        relog.apply(&coverage(3, client::StoreOsCoverage::Complete));
+        verify(1, &relog, 27, true, 1, true, true);
+        relog.apply(&client::Event::Link(client::Link::Offline));
+        verify(1, &relog, 27, true, 1, false, true);
 
         // A same-root runtime receipt that contradicts the ordinary AppID
         // cannot certify a game. Preserve its original one-copy accounting.
