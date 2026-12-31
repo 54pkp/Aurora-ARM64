@@ -2867,16 +2867,24 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
 
 /// Resolve `$XDG_DATA_HOME/aurora/recordings` without touching Steam directories.
 pub(crate) fn default_recordings_dir() -> Option<PathBuf> {
+    default_recording_data_root().as_deref().map(recordings_below_data_root)
+}
+
+fn recordings_below_data_root(base: &Path) -> PathBuf {
+    base.join("aurora").join(RECORDINGS_DIR_NAME)
+}
+
+fn default_recording_data_root() -> Option<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
     {
         let base = PathBuf::from(xdg);
         if base.is_absolute() {
-            return Some(base.join("aurora").join(RECORDINGS_DIR_NAME));
+            return Some(base);
         }
     }
     directories::BaseDirs::new()
-        .map(|d| d.data_dir().join("aurora").join(RECORDINGS_DIR_NAME))
+        .map(|d| d.data_dir().to_owned())
 }
 
 /// Start or retry the bounded off-thread capability check. Never run a tool
@@ -3752,14 +3760,29 @@ const USAGE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const USAGE_SNAPSHOT_TTL: Duration = Duration::from_secs(6);
 const USAGE_PROBE_UNAVAILABLE: &str = "Unable to read local recording usage";
 
+// The settings readout needs positive evidence that the configured data base is
+// available. Quota consumers keep their inventory semantics; both projections
+// share one bounded scan, timeout, and retirement generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RecordingUsageObservation {
+    inventory: RecordingUsage,
+    data_root_readable: bool,
+}
+
+impl RecordingUsageObservation {
+    fn settings(self) -> Result<RecordingUsage, &'static str> {
+        self.data_root_readable.then_some(self.inventory).ok_or(USAGE_PROBE_UNAVAILABLE)
+    }
+}
+
 #[derive(Default)]
-struct UsageProbe {
+struct UsageProbe<T = RecordingUsage> {
     // Timeout revokes the right to publish, not ownership of the physical
     // worker slot. One replacement is possible while a retired read drains.
     workers: [Option<Instant>; 2],
     active: Option<usize>,
     last_finished: Option<Instant>,
-    sample: Option<(Instant, RecordingUsage)>,
+    sample: Option<(Instant, T)>,
     unavailable: bool,
 }
 
@@ -3767,7 +3790,7 @@ fn usage_within(now: Instant, since: Instant, limit: Duration) -> bool {
     now.checked_duration_since(since).is_some_and(|age| age < limit)
 }
 
-impl UsageProbe {
+impl<T: Copy> UsageProbe<T> {
     fn retire(&mut self, now: Instant) {
         self.active = None;
         self.last_finished = Some(now);
@@ -3792,7 +3815,7 @@ impl UsageProbe {
         Some(slot)
     }
 
-    fn finish(&mut self, slot: usize, now: Instant, value: Result<RecordingUsage, &'static str>) {
+    fn finish(&mut self, slot: usize, now: Instant, value: Result<T, &'static str>) {
         let Some(started) = self.workers[slot].take() else { return };
         // A retired worker can release only its own slot. It cannot overwrite
         // a replacement or turn its timeout into a fresh measurement.
@@ -3807,7 +3830,7 @@ impl UsageProbe {
         }
     }
 
-    fn snapshot(&self, now: Instant) -> Option<Result<RecordingUsage, &'static str>> {
+    fn snapshot(&self, now: Instant) -> Option<Result<T, &'static str>> {
         if self.unavailable {
             return Some(Err(USAGE_PROBE_UNAVAILABLE));
         }
@@ -3816,9 +3839,9 @@ impl UsageProbe {
     }
 }
 
-fn measure_usage_probe(
-    read: impl FnOnce() -> io::Result<RecordingUsage> + std::panic::UnwindSafe,
-) -> Result<RecordingUsage, &'static str> {
+fn measure_usage_probe<T>(
+    read: impl FnOnce() -> io::Result<T> + std::panic::UnwindSafe,
+) -> Result<T, &'static str> {
     std::panic::catch_unwind(read).ok().and_then(Result::ok).ok_or(USAGE_PROBE_UNAVAILABLE)
 }
 
@@ -3886,6 +3909,21 @@ fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
 
 fn recording_usage_with_check(root: &Path, check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsage> {
     scoped_recording_usage(root, InventoryScope::WithRing, 8192, check)
+}
+
+fn observe_recording_usage(root: &Path, data_root: Option<&Path>,
+    check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsageObservation> {
+    let inventory = recording_usage_with_check(root, &check)?;
+    check()?;
+    // A missing optional aurora/recordings leaf is empty only below a
+    // verified, readable data base. Probe only first entry/EOF; never walk
+    // unrelated names, collect metadata there, or create the directory.
+    // Recheck after inventory: losing the base during a scan is not proof of 0 B.
+    let data_root_readable = data_root.is_some_and(|base| {
+        root.starts_with(base) && matches!(existing_recording_directory(base), Ok(true))
+            && fs::read_dir(base).and_then(|mut entries| entries.next().transpose()).is_ok()
+    });
+    Ok(RecordingUsageObservation { inventory, data_root_readable })
 }
 
 #[derive(Clone, Copy)]
@@ -4284,7 +4322,8 @@ pub(crate) struct RecordingManager {
     // Monotonic process-local attempt identity. Wall-clock seconds, game ID
     // and output alone cannot distinguish two Manual segments.
     manual_attempt_serial:u64,
-    usage_probe: Arc<Mutex<UsageProbe>>,
+    recording_data_root: Option<PathBuf>,
+    usage_probe: Arc<Mutex<UsageProbe<RecordingUsageObservation>>>,
     #[cfg(target_os = "linux")]
     pending_ring: Option<PendingRing>,
     #[cfg(target_os = "linux")]
@@ -4408,7 +4447,8 @@ impl RecordingManager {
     fn load_or_default() -> Self {
         warm_backend_probe();
         let config_path = default_config_path();
-        let recordings_dir = default_recordings_dir();
+        let recording_data_root = default_recording_data_root();
+        let recordings_dir = recording_data_root.as_deref().map(recordings_below_data_root);
         let config = config_path.as_deref().map(load_config_from).unwrap_or_default();
         let quota_limit=Arc::new(AtomicU64::new(config.max_storage_bytes()));
         // Restore the preference, not permission to capture. Probe status is
@@ -4418,6 +4458,7 @@ impl RecordingManager {
             config,
             config_path,
             recordings_dir,
+            recording_data_root,
             quota_limit,
             state,
             active_output: None,
@@ -4463,6 +4504,7 @@ impl RecordingManager {
     ) -> Self {
         let mut manager = Self::in_memory_for_test(load_config_from(&config_path), backend_override);
         manager.config_path = Some(config_path);
+        manager.recording_data_root = recordings_dir.parent().map(Path::to_owned);
         manager.recordings_dir = Some(recordings_dir);
         manager
     }
@@ -4481,6 +4523,7 @@ impl RecordingManager {
             config,
             config_path: None,
             recordings_dir: None,
+            recording_data_root: None,
             quota_limit,
             state,
             active_output: None,
@@ -5373,6 +5416,14 @@ impl RecordingManager {
     }
 
     pub(crate) fn recording_usage_snapshot(&self) -> Option<Result<RecordingUsage, &'static str>> {
+        self.usage_observation_snapshot().map(|value| value.and_then(RecordingUsageObservation::settings))
+    }
+
+    fn budget_usage_snapshot(&self) -> Option<Result<RecordingUsage, &'static str>> {
+        self.usage_observation_snapshot().map(|value| value.map(|reading| reading.inventory))
+    }
+
+    fn usage_observation_snapshot(&self) -> Option<Result<RecordingUsageObservation, &'static str>> {
         let Some(root) = self.recordings_dir.as_ref() else {
             return Some(Err("Local recording directory is unavailable"));
         };
@@ -5380,9 +5431,10 @@ impl RecordingManager {
         let started = Instant::now();
         if let Some(slot) = probe.begin(started) {
             let root = root.clone();
+            let data_root = self.recording_data_root.clone();
             let shared = self.usage_probe.clone();
             if std::thread::Builder::new().name("aurora-rec-usage".into()).spawn(move || {
-                let value = measure_usage_probe(|| recording_usage_with_check(&root, || {
+                let value = measure_usage_probe(|| observe_recording_usage(&root, data_root.as_deref(), || {
                     // Cooperate between directory entries; an OS read that
                     // does not return still consumes its bounded worker slot.
                     if usage_within(Instant::now(), started, USAGE_PROBE_TIMEOUT) {
@@ -5669,7 +5721,7 @@ impl RecordingManager {
                     // A slow inventory never runs under the UI manager lock.
                     // Unknown usage is conservatively no new capture budget;
                     // actual saved bytes are checked by the publisher.
-                    let left=self.recording_usage_snapshot().and_then(Result::ok)
+                    let left=self.budget_usage_snapshot().and_then(Result::ok)
                         .map_or(0,|usage|clamped.max_storage_bytes().saturating_sub(usage.saved_bytes));
                     g.limit_storage_ceiling(clamped.max_storage_bytes());
                     g.set_budget(left);
@@ -6864,7 +6916,7 @@ impl RecordingManager {
         if self.config.mode == RecordingMode::Off {
             return Err(i18n::t!("Enable recording in Settings first"));
         }
-        if self.recording_usage_snapshot().is_some_and(|r| r.is_ok_and(|u|u.saved_bytes>=self.config.max_storage_bytes())) {
+        if self.budget_usage_snapshot().is_some_and(|r| r.is_ok_and(|u|u.saved_bytes>=self.config.max_storage_bytes())) {
             return Err(i18n::t!("Recording storage limit reached; review saved recordings in Media."));
         }
         // Snapshot only closed fragments from the live, opted-in session. A lease
@@ -11245,6 +11297,48 @@ mod tests {
             ||{assert_eq!(phase.get(),1);phase.set(2);true},
             |stamp|{assert_eq!(phase.get(),2);assert_eq!(stamp,decoded);Ok(())});
         assert!(indexed.index_result.is_ok()); // callback order only, not a media success receipt
+    }
+
+    #[test]
+    fn w53_m35o_usage_requires_current_data_root_and_recovers_without_changing_budget() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let mount = sandbox.path().join("synthetic-volume");
+        let data = mount.join("data");
+        let root = recordings_below_data_root(&data);
+        let detached = sandbox.path().join("detached");
+        let sample = || measure_usage_probe(|| observe_recording_usage(&root, Some(&data), || Ok(())));
+        let base = Instant::now();
+        let mut probe = UsageProbe::default();
+        let mut refresh = |seconds| {
+            let now = base + Duration::from_secs(seconds);
+            let slot = probe.begin(now).expect("fresh observation due");
+            probe.finish(slot, now, sample());
+            probe.snapshot(now).expect("current probe receipt")
+        };
+
+        fs::create_dir_all(&data).unwrap();
+        let zero = RecordingUsage::default();
+        assert_eq!(refresh(0).unwrap().settings(), Ok(zero)); // aurora/recordings never created
+        assert!(!root.exists());
+        fs::create_dir_all(&root).unwrap();
+        assert_eq!(refresh(4).unwrap().settings(), Ok(zero)); // actually empty shelf
+        fs::write(root.join("a.mp4"), b"1234").unwrap();
+        let first = RecordingUsage { saved_count: 1, saved_bytes: 4, ring_bytes: 0 };
+        assert_eq!(refresh(8).unwrap().settings(), Ok(first));
+
+        fs::rename(&mount, &detached).unwrap(); // synthetic ancestor loss; no mount/device access
+        let gone = refresh(12).unwrap();
+        assert_eq!(gone.settings(), Err(USAGE_PROBE_UNAVAILABLE)); // neither stale 4 nor measured 0
+        assert_eq!(gone.inventory, zero); // underlying quota inventory is unchanged
+        assert!(!mount.exists());
+
+        fs::create_dir(&mount).unwrap();
+        fs::write(&data, b"not a directory").unwrap();
+        assert_eq!(refresh(16), Err(USAGE_PROBE_UNAVAILABLE)); // a non-directory is never measured zero
+        fs::rename(&mount, sandbox.path().join("wrong-kind")).unwrap();
+        fs::rename(&detached, &mount).unwrap();
+        fs::write(root.join("a.mp4"), b"12").unwrap();
+        assert_eq!(refresh(20).unwrap().settings(), Ok(RecordingUsage { saved_bytes: 2, ..first }));
     }
 
     #[test]
