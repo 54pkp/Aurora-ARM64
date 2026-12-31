@@ -3105,6 +3105,9 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TriggerAnalog(TriggerField,client::pads::NativeTriggerProof),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
+    fn scoped_trigger(self)->bool {
+        matches!(self,Self::TriggerAnalog(..)) || matches!(self,Self::Native(source,_) if digital_trigger_side(source).is_some())
+    }
     fn menu(self)->Option<NativeMenuPage>{
         match self {
             Self::RadialCount|Self::RadialSlot(_)=>Some(NativeMenuPage::Radial),
@@ -3255,9 +3258,22 @@ impl ReviewOrigin {
         }
     }
 }
+// The trigger banks must never borrow the base layout when a previously
+// chosen action set no longer matches this exact document/device identity.
+fn trigger_selection_saved(cfg:&GameControllerConfig)->bool {
+    cfg.action_set_scope.is_some() || !cfg.action_set_history.is_empty()
+}
+fn trigger_bank_scope(ctx:&ActionSetContext,cfg:&GameControllerConfig)->Option<serde_json::Value> {
+    axis_controls::editor_axis_scope(&ctx.scope,ctx.selected(cfg).and_then(|i|ctx.identity(i)),trigger_selection_saved(cfg))
+}
+
 /// Capture a layout/roster snapshot once on opening, and verify it again on apply.
 fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
     roster:&[CalDevice],endpoint:Option<&NativeEndpoint>)->Option<serde_json::Value>{
+    native_ui_scope_checked(bp,f,visit,saved,cfg,roster,endpoint,false)
+}
+fn native_ui_scope_checked(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:&GameControllerConfig,
+    roster:&[CalDevice],endpoint:Option<&NativeEndpoint>,trigger:bool)->Option<serde_json::Value>{
     if !editable_key_source(saved) || visit.game==0 || model::account_id(visit.owner)==0 ||
         f.app.state.steam_id!=visit.owner || f.app.state.phase!=client::state::Phase::LoggedIn ||
         client::app_binding(visit.game)!=*saved {return None;}
@@ -3265,6 +3281,7 @@ fn native_ui_scope(bp:&BigPicture,f:&Frame,visit:Visit,saved:&BindingChoice,cfg:
     let device=ctx.device.as_ref()?;
     if roster.iter().filter(|d|*d==device).count()!=1 || ctx.scope.get("device").is_none(){return None;}
     if client::STANDALONE_ARM && ctx.endpoint.is_none(){return None;}
+    if trigger{return trigger_bank_scope(&ctx,cfg);}
     if let Some(i)=ctx.selected(cfg){return ctx.identity(i);}
     Some(ctx.scope)
 }
@@ -3620,6 +3637,61 @@ impl<E:PartialEq> StickReturn<E> {
         else{StickReturnDecision::Rail}
     }
 }
+// Return identity is focus-only. It carries the original field, exact
+// bank and endpoint/session, not the writable preference revision or value
+// (which an accepted save may legitimately change).
+struct TriggerReturn<E=NativeEndpoint> {
+    visit:Visit,saved:BindingChoice,session:(u64,u64),endpoint:Option<E>,
+    identity:Option<serde_json::Value>,kind:ReviewKind,origin:ReviewOrigin,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TriggerReturnDecision { Wait, Rail, Field(Id) }
+impl TriggerReturn {
+    fn capture(review:&ConfigReview)->Option<Self>{
+        if !review.kind.scoped_trigger(){return None;}
+        let (visit,session,endpoint,identity)=match review.kind {
+            ReviewKind::TriggerAnalog(..)=>review.axis_ticket.as_ref().map_or(
+                (review.scope,(review.native_epochs.0,review.native_epochs.1),None,None),
+                |ticket|(ticket.visit,(ticket.stamp.0,ticket.stamp.1),Some(ticket.endpoint.clone()),Some(ticket.scope.clone()))),
+            _=>(review.scope,(review.native_epochs.0,review.native_epochs.1),review.endpoint.clone(),review.native_scope.clone()),
+        };
+        Some(Self{visit,saved:review.saved.clone(),session,endpoint,identity,kind:review.kind,origin:review.origin})
+    }
+}
+impl<E:PartialEq> TriggerReturn<E> {
+    fn same_domain(&self,visit:Visit,saved:&BindingChoice,session:(u64,u64),endpoint:Option<&E>)->bool{
+        self.visit==visit && &self.saved==saved && self.session==session
+            && self.endpoint.is_some() && self.endpoint.as_ref()==endpoint && self.identity.is_some()
+    }
+    fn target(&self,visit:Visit,epoch:u64)->Option<Id>{
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        let tab=Tab::ALL.iter().position(|&t|t==Tab::Triggers)?;
+        let candidate=match self.kind {
+            ReviewKind::TriggerAnalog(field,_)=>{
+                let side=axis_controls::TRIGGER_GROUPS.iter().position(|group|group.right==field.right())?;
+                let offset=TriggerField::fields(field.right()).iter().position(|&v|v==field)?;
+                ReviewOrigin::Card(tab,"drop",20+side*3+offset)
+            }
+            ReviewKind::Native(source,gear)=>{
+                let ReviewOrigin::Card(_,_,index)=self.origin else{return None;};
+                let (actual,origin)=native_card(Tab::Triggers,index,gear)?;
+                if actual!=source {return None;}
+                origin
+            }
+            _=>return None,
+        };
+        (candidate.id(visit,epoch)==self.origin.id(visit,epoch)).then(||candidate.id(visit,epoch))
+    }
+    fn resolve(&self,visit:Visit,saved:&BindingChoice,session:(u64,u64),endpoint:Option<&E>,
+        checking:bool,identity:Option<&serde_json::Value>,available:bool,epoch:u64)->TriggerReturnDecision{
+        if !self.same_domain(visit,saved,session,endpoint){return TriggerReturnDecision::Rail;}
+        if checking{return TriggerReturnDecision::Wait;}
+        if available && self.identity.as_ref()==identity {
+            if let Some(target)=self.target(visit,epoch){return TriggerReturnDecision::Field(target);}
+        }
+        TriggerReturnDecision::Rail
+    }
+}
 struct NativeCommandReturn {
     origin:ReviewOrigin,
     visit:Visit,
@@ -3800,7 +3872,7 @@ impl ConfigReview {
         } else {
             (controller_config(scope.game), DeadzoneReadback::Unavailable, false)
         };
-        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) {Some(native_ui_scope(bp,f,scope,saved,&expected,&devices,endpoint)?)}else{None};
+        let native_scope=if kind.menu().is_some() || matches!(kind,ReviewKind::Native(..)|ReviewKind::DpadMode|ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)) {Some(native_ui_scope_checked(bp,f,scope,saved,&expected,&devices,endpoint,kind.scoped_trigger())?)}else{None};
         if matches!(kind, ReviewKind::Stick(_) | ReviewKind::TriggerAnalog(..))
             && expected.action_set_scope.is_some()
             && native_scope.as_ref().is_none_or(|scope| scope.get("set").is_none()) {
@@ -3981,7 +4053,7 @@ impl ConfigReview {
         self.native_command_current(bp,f,scope,saved,selected)
             && self.native_scope.as_ref().is_some_and(|identity|
                 client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)==self.document
-                && native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()==Some(identity))
+                && native_ui_scope_checked(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref(),self.kind.scoped_trigger()).as_ref()==Some(identity))
     }
 
     fn apply_native_commands(&self,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,
@@ -3991,7 +4063,8 @@ impl ConfigReview {
         if !self.native_command_write_current(bp,f,scope,saved,selected){return NativeCommandSave::Retired;}
         save_native_edit_result_guarded(scope.game,&self.expected,|groups|NativeBindingGroup::set_commands(scope.game,groups,identity,source,edit),
             ||self.native_command_scope_current(bp,f,scope,saved,selected)
-                && client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)==self.document)
+                && client::binding_document(saved,&f.app.local.steam_root,model::account_id(scope.owner),scope.game)==self.document
+                && (!self.kind.scoped_trigger() || native_ui_scope_checked(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref(),true).as_ref()==Some(identity)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4020,8 +4093,12 @@ impl ConfigReview {
             let Some(identity)=self.native_scope.as_ref() else{return false;};
             if !native_touch_source_current(self.endpoint.as_ref(),source){return false;}
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()) ||
-                native_ui_scope(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref()).as_ref()!=Some(identity){return false;}
-            return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied(),||native_touch_source_current(self.endpoint.as_ref(),source));
+                native_ui_scope_checked(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref(),self.kind.scoped_trigger()).as_ref()!=Some(identity){return false;}
+            if self.kind.scoped_trigger() && selected_endpoint(&client::poll_controllers(),selected)!=self.endpoint{return false;}
+            return save_native_target(scope.game,&self.expected,identity,source,index.checked_sub(1).and_then(|i|NativeTarget::CHOICES.get(i)).copied(),||
+                native_touch_source_current(self.endpoint.as_ref(),source) && (!self.kind.scoped_trigger()
+                    || (selected_endpoint(&client::poll_controllers(),selected)==self.endpoint
+                        && native_ui_scope_checked(bp,f,scope,saved,&self.expected,&self.devices,self.endpoint.as_ref(),true).as_ref()==Some(identity))));
         }
         if let ReviewKind::Axis(field)=self.kind{
             if !client::STANDALONE_ARM || self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
@@ -4648,6 +4725,7 @@ pub(in crate::bigpicture) struct Picker {
     // Receipt-only, consumed once the replacement checked rows are available.
     private_layer_return: Option<(DisplayKey,AddedLayerReceipt)>,
     stick_return: Option<StickReturn>,
+    trigger_return: Option<TriggerReturn>,
     private_return_drain: bool,
     private_set_status: Option<&'static str>,
 }
@@ -4947,8 +5025,12 @@ impl Picker {
         review.axis_ticket=Some(ticket);self.switch(View::ConfigChoice);self.config_review=Some(review);
     }
     fn open_config_review(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice) {
+        self.open_config_review_checked(kind,origin,bp,f,scope,saved,None);
+    }
+    fn open_config_review_checked(&mut self,kind:ReviewKind,origin:ReviewOrigin,bp:&BigPicture,f:&Frame,scope:Visit,saved:&BindingChoice,painted:Option<&serde_json::Value>) {
         if self.view!=View::Browse{return;}
         let Some(review)=ConfigReview::capture(kind,origin,scope,saved,bp,f,self.native_endpoint.as_ref()) else {self.record_controller_save(false);return;};
+        if kind.scoped_trigger() && (painted.is_none() || review.native_scope.as_ref()!=painted){self.record_controller_save(false);return;}
         // An observation can expire between painting and activation. Never
         // present an action-set menu consisting solely of Cancel.
         if kind==ReviewKind::ActionSet && review.action_indices().is_empty(){return;}
@@ -5361,6 +5443,7 @@ impl Picker {
         self.virtual_menu_paint = None;
         self.private_layer_return = None;
         self.stick_return = None;
+        self.trigger_return = None;
         if view != View::OdinMotion { self.odin_motion = None; }
         self.action_set_focus_return = None;
         self.native_command_return = None;
@@ -5574,7 +5657,7 @@ impl Picker {
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
             || (self.private_set_return.is_some() && self.displayed != Some(self.epoch))
-            || ((self.native_command_return.is_some() || self.stick_return.is_some()) && self.displayed != Some(self.epoch)) {
+            || ((self.native_command_return.is_some() || self.stick_return.is_some() || self.trigger_return.is_some()) && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
         }
@@ -5606,7 +5689,8 @@ impl Picker {
             self.command_draft=None;
             let review=self.config_review.take();
             let origin=review.as_ref().map(|r|r.origin);
-            let native_return=review.as_ref().and_then(NativeCommandReturn::capture);
+            let trigger_return=review.as_ref().and_then(TriggerReturn::capture);
+            let native_return=if trigger_return.is_none(){review.as_ref().and_then(NativeCommandReturn::capture)}else{None};
             let stick=review.as_ref().is_some_and(|r|matches!(r.kind,ReviewKind::Stick(_)));
             let stick_return=review.as_ref().and_then(StickReturn::capture);
             let action_return=review.as_ref().and_then(|r| {
@@ -5623,11 +5707,13 @@ impl Picker {
                 self.return_to_entry=true;
                 self.switch(View::Closed);
             }else{
-                self.config_return=if stick { None } else { origin };
+                let scoped=stick || trigger_return.is_some();
+                self.config_return=if scoped { None } else { origin };
                 self.switch(View::Browse);
                 self.native_command_return=native_return;
                 self.stick_return=stick_return;
-                if stick { self.private_return_drain=true; }
+                self.trigger_return=trigger_return;
+                if scoped { self.private_return_drain=true; }
             }
             self.action_set_focus_return=action_return;
             return true;
@@ -7636,6 +7722,7 @@ fn draw_steam_configurator_editor(
             picker.private_return_drain = false;
         }
         picker.stick_return = None;
+        picker.trigger_return = None;
         picker.key_return = None;
         picker.config_return = None;
         picker.native_command_return = None;
@@ -7887,10 +7974,19 @@ fn draw_steam_configurator_editor(
         !bp.focus.moved && editor_hit_ready(ui, f, ready, &hit, controls.inline_action_btn, body_clip)
     };
 
-    let native_identity=if matches!(active_tab,Tab::Triggers|Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
+    let native_selected=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+    let trigger_display=(active_tab==Tab::Triggers).then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()));
+    let checked_trigger=trigger_display.as_ref().and_then(DisplayState::ready);
+    let trigger_selection_stale=checked_trigger.is_some_and(|ctx| trigger_selection_saved(cfg) && ctx.selected(cfg).is_none());
+    let native_identity=if active_tab==Tab::Triggers {
+        checked_trigger.and_then(|ctx|{
+            if !editable_key_source(saved) || ctx.scope.get("device").is_none() || ctx.endpoint.as_ref()!=native_selected.as_ref()
+                || (client::STANDALONE_ARM && ctx.endpoint.is_none()){return None;}
+            trigger_bank_scope(ctx,cfg)
+        })
+    }else if matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::VirtualMenus) {
         picker.native_paint_scope(bp,ui,f,scope,saved,cfg)
     }else{None};
-    let native_selected=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
     let endpoint_available=native_selected.is_some();
     let native_touch_caps=native_selected.as_ref().and_then(client::pads::native_touch_capabilities);
     let digital_caps=(active_tab==Tab::Triggers).then(||native_selected.as_ref().and_then(client::pads::native_trigger_capabilities)).flatten();
@@ -7908,7 +8004,7 @@ fn draw_steam_configurator_editor(
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
             let reason=if !endpoint_available{
                 t!("Select controller")
-            }else if unsupported{t!("Unavailable")}else{t!("Source layout unavailable")};
+            }else if unsupported{t!("Unavailable")}else if active_tab==Tab::Triggers && trigger_selection_stale{t!("Saved selection unavailable")}else{t!("Source layout unavailable")};
             for key in [row_key("igear",index),row_key("iprim",index)]{
                 if bp.focus.current==Some(key){bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;}
             }
@@ -7929,14 +8025,15 @@ fn draw_steam_configurator_editor(
         let (primary,gear)=paint_binding_icon(bp,y,index,icon,label,&value,false);
         if (primary || gear) && !bp.focus.moved {
             let Some((_,origin))=native_card(active_tab,index,gear) else{return false;};
-            picker.open_config_review(ReviewKind::Native(source,gear),origin,bp,f,scope,saved);
+            picker.open_config_review_checked(ReviewKind::Native(source,gear),origin,bp,f,scope,saved,native_identity.as_ref());
             ui.ctx().request_repaint();
             return true;
         }
         false
     };
-    let axis_display=(client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads|Tab::Triggers))
-        .then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()));
+    let axis_display=if active_tab==Tab::Triggers && client::STANDALONE_ARM {trigger_display.clone()}
+        else {(client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads))
+            .then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()))};
     let axis_state=if let Some(display)=axis_display.as_ref(){
         let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
         axis_presentation(display,scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
@@ -8170,6 +8267,33 @@ fn draw_steam_configurator_editor(
             }
         }
         Tab::Triggers => {
+            let trigger_proof=native_selected.as_ref().and_then(client::pads::native_trigger_proof);
+            let caps=trigger_proof.map_or([false;2],|p|p.caps);
+            if let Some(witness)=picker.trigger_return.take(){
+                let session=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0);
+                let available=native_identity.is_some() && !overview_busy(f,id) && match witness.kind {
+                    ReviewKind::TriggerAnalog(field,proof)=>axis_state.tuning.is_some() && axis_state.proof.is_some()
+                        && trigger_proof==Some(proof) && field.supported(caps)
+                        && (!field.range_field() || proof.ranges[usize::from(field.right())].is_some()),
+                    ReviewKind::Native(source,_)=>!client::STANDALONE_ARM || digital_source_current(source,digital_caps),
+                    _=>false,
+                };
+                let rail=Id::unique(("bp-steam-cfg-rail",scope.owner,id,scope.opened,epoch,tab_idx));
+                let target=match witness.resolve(scope,saved,session,native_selected.as_ref(),
+                    matches!(trigger_display.as_ref(),Some(DisplayState::Checking)),native_identity.as_ref(),available,epoch){
+                    TriggerReturnDecision::Wait=>{
+                        picker.trigger_return=Some(witness);
+                        ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+                        rail
+                    }
+                    TriggerReturnDecision::Field(target)=>target,
+                    TriggerReturnDecision::Rail=>rail,
+                };
+                picker.private_return_drain=true;
+                bp.focus.take_press();bp.focus.suppress_drawer_pointer();
+                restore_template_focus(bp,target);
+                ui.ctx().request_repaint();
+            }
             let curve_label = saved_trigger_curve_label(id);
             let shared_curve = format!("{} (LT/RT)", t!("Trigger response curve"));
             for (side, group) in axis_controls::TRIGGER_GROUPS.into_iter().enumerate() {
@@ -8192,8 +8316,6 @@ fn draw_steam_configurator_editor(
                 // These are the actual independent analog source and range
                 // for this exact scoped controller, not digital command edits.
                 let tuning=axis_state.tuning.filter(|_|native_identity.is_some() && endpoint_available);
-                let trigger_proof=native_selected.as_ref().and_then(client::pads::native_trigger_proof);
-                let caps=trigger_proof.map_or([false;2],|p|p.caps);
                 for (n,field) in TriggerField::fields(group.right).into_iter().enumerate() {
                     let index=20+side*3+n;
                     let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
@@ -8201,6 +8323,13 @@ fn draw_steam_configurator_editor(
                     let enabled=tuning.is_some() && axis_state.proof.is_some() && field.supported(caps)
                         && (!field.range_field() || trigger_proof.is_some_and(|p|p.ranges[usize::from(field.right())].is_some()));
                     let row_id=row_key("drop",index);
+                    if enabled && bp.preferred==Some(row_id) {
+                        let scroll=bp.scroller("page");
+                        if let Some((start,end))=community_browse::restored_card_reveal_span(scroll.pos,card,body_clip){
+                            scroll.reveal(start,end,body_clip.height(),4.0*cs);
+                            ui.ctx().request_repaint();
+                        }
+                    }
                     if !enabled && bp.focus.current==Some(row_id){
                         bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
                     }
@@ -8208,6 +8337,7 @@ fn draw_steam_configurator_editor(
                     let focused=hit.as_ref().is_some_and(|h|h.focused);
                     if focused {bp.focus.hide_ring();}
                     let value=if !field.supported(caps){t!("Unavailable").into()}
+                        else if trigger_selection_stale{t!("Saved selection unavailable").into()}
                         else{tuning.zip(trigger_proof).map_or_else(||axis_state.reason(AxisField::StickGain).into(),|(t,p)|field.saved_effective(t,p))};
                     if !enabled && matches!(field,TriggerField::Output(_)) {
                         axis_controls::paint_trigger_axis(&body_painter,card,cs,group.axis,false,f.t.text_dim);
@@ -11985,7 +12115,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         picker.stick_return=None;
         picker.private_return_drain=true;
     }
-    if picker.view==View::Browse && (author_return||picker.stick_return.is_some()||picker.private_return_drain){
+    if picker.trigger_return.is_some() && (!uses_full_steam_editor(bp,ui,f)
+        || picker.steam_nav_tab.unwrap_or_else(||nav_tab_for_section(picker.steam_section))!=cfg_paint::ConfiguratorNavTab::Triggers) {
+        picker.trigger_return=None;
+        picker.private_return_drain=true;
+    }
+    if picker.view==View::Browse && (author_return||picker.stick_return.is_some()||picker.trigger_return.is_some()||picker.private_return_drain){
         if author_return && !uses_full_steam_editor(bp,ui,f) {
             picker.private_set_return=None;
             picker.private_layer_return=None;
@@ -11995,7 +12130,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         ready=false;
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
-        if !author_return && picker.stick_return.is_none() && neutral && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(){
+        if !author_return && picker.stick_return.is_none() && picker.trigger_return.is_none() && neutral && ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(){
             picker.private_return_drain=false;
             ui.ctx().request_repaint();
         }else{
@@ -12110,7 +12245,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
         == cfg_paint::ConfiguratorNavTab::ActionSets;
     let pending_action_return=matches!(picker.action_set_focus_return,Some((false,_)));
     let native_return=picker.native_command_return.take();
-    let config_return = if let Some(witness)=native_return {
+    let config_return = if picker.trigger_return.is_some() {
+        // The trigger painter itself will resolve the original bank using
+        // the exact checked display and endpoint that construct its rows.
+        picker.config_return=None;
+        None
+    } else if let Some(witness)=native_return {
         picker.config_return=None;
         // This is a focus return, not a new activation or selection. Wait for
         // the same asynchronous checked display used by native card paint.
@@ -15966,6 +16106,185 @@ mod tests {
     }
 
     #[test]
+    fn w53_trigger_review_back_resolves_actual_field_only_after_exact_scope() {
+        use crate::bigpicture::focus::Focus;
+        use cfg_paint::{ConfiguratorNavTab as Tab, ControlVisualState as State};
+        use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let visit=Visit{owner:7,game:42,opened:2};
+        let saved=BindingChoice::Auto;
+        let tab=Tab::ALL.iter().position(|&t|t==Tab::Triggers).unwrap();
+        let proof=client::pads::NativeTriggerProof{
+            caps:[true,true],ranges:[client::pads::NativeTriggerRange::from_readback(0.02,1.0);2]
+        };
+        let bank=serde_json::json!({"layout_sha256":"a","copy_sha256":"copy","set":"A","index":0});
+        let replacement=serde_json::json!({"layout_sha256":"b","copy_sha256":"copy","set":"B","index":0});
+        let a=("same endpoint",1_u32);let b=("same endpoint",2_u32);
+        for (side,group) in axis_controls::TRIGGER_GROUPS.iter().enumerate(){
+            for (offset,field) in TriggerField::fields(group.right).into_iter().enumerate(){
+                let origin=ReviewOrigin::Card(tab,"drop",20+side*3+offset);
+                // Actual Picker::back: an unproven review must not fall through to Card.
+                let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                    kind:ReviewKind::TriggerAnalog(field,proof),origin,scope:visit,saved:saved.clone(),revision:1,
+                    expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
+                    axis_ticket:None,native_epochs:(4,6,2),virtual_pref:None,
+                    deadzone:DeadzoneReadback::Unavailable,trigger_committed:false
+                }),..Default::default()};
+                assert!(picker.back() && picker.view==View::Browse && picker.config_review.is_none());
+                assert!(picker.config_return.is_none() && picker.trigger_return.is_some() && picker.private_return_drain);
+                assert!(picker.back() && picker.view==View::Browse,"duplicate Back before return paint");
+                let invalid=picker.trigger_return.as_ref().unwrap();
+                assert_eq!(invalid.resolve(visit,&saved,(4,6),None,true,None,false,picker.epoch),TriggerReturnDecision::Rail);
+                let witness=TriggerReturn{visit,saved:saved.clone(),session:(4,6),endpoint:Some(a),
+                    identity:Some(bank.clone()),kind:ReviewKind::TriggerAnalog(field,proof),origin};
+                let epoch=picker.epoch;
+                let field_id=origin.id(visit,epoch);
+                let rail_id=Id::unique(("bp-steam-cfg-rail",visit.owner,visit.game,visit.opened,epoch,tab));
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&a),true,None,false,epoch),TriggerReturnDecision::Wait);
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&a),false,Some(&bank),true,epoch),TriggerReturnDecision::Field(field_id));
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&a),false,Some(&replacement),true,epoch),TriggerReturnDecision::Rail);
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&b),true,None,false,epoch),TriggerReturnDecision::Rail);
+                assert_eq!(witness.resolve(Visit{opened:3,..visit},&saved,(4,6),Some(&a),false,Some(&bank),true,epoch),TriggerReturnDecision::Rail);
+                assert_eq!(witness.resolve(visit,&saved,(4,7),Some(&a),false,Some(&bank),true,epoch),TriggerReturnDecision::Rail);
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&a),false,None,false,epoch),TriggerReturnDecision::Rail);
+                assert_eq!(witness.resolve(visit,&saved,(4,6),Some(&a),false,Some(&bank),false,epoch),TriggerReturnDecision::Rail);
+                // Real trigger dropdown row painter and focus entry, with a
+                // retained context/atlas; first held A or old pointer contact
+                // cannot activate the return frame, including when scrolled.
+                if offset!=1{continue;}
+                for (scale,lang) in [1.0_f32,1.42,1.5].into_iter().flat_map(|scale|[i18n::Lang::English,i18n::Lang::SimplifiedChinese].into_iter().map(move |lang|(scale,lang))){
+                    crate::builtin::with_language(lang,||{
+                        for current in [&bank,&replacement]{
+                            let ctx=egui::Context::default();
+                            ui::install_fonts(&ctx);
+                            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                            let mut textures=crate::test_textures::FrameTextures::default();
+                            let mut focus=Focus::default();
+                            let screen=Rect::from_min_size(pos2(0.,0.),vec2(440.,260.));
+                            let body=Rect::from_min_max(pos2(5.,40.),pos2(435.,245.));
+                            let settled=Rect::from_min_size(pos2(10.,90.),vec2(410.,72.*scale));
+                            let control=cfg_paint::BindingRowControlLayout::compute(settled,scale).standalone_dropdown;
+                            let pos=control.center();
+                            let pointer=|pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+                            let touch=|pressed|Event::Touch{device_id:TouchDeviceId(4),id:TouchId(2),pos,force:None,
+                                phase:if pressed{TouchPhase::Start}else{TouchPhase::End}};
+                            let mut retained=Some(&witness);
+                            for step in 0..5 {
+                                let mut activated=false;
+                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,
+                                    time:Some(1.+step as f64*0.1),events:match step {0=>vec![Event::PointerMoved(pos),pointer(true),touch(true)],1=>vec![pointer(false),touch(false)],_=>vec![]},
+                                    ..Default::default()},|ui|{
+                                    focus.begin(ui,None,step<=1||step==4);
+                                    let rail_rect=Rect::from_min_size(pos2(5.,3.),vec2(100.,30.));
+                                    focus.item(ui,rail_id,rail_rect,screen,Place::Page);
+                                    let mut preferred=rail_id;
+                                    if let Some(w)=retained.take(){
+                                        focus.take_press();focus.suppress_drawer_pointer();
+                                        match w.resolve(visit,&saved,(4,6),Some(&a),step==0,(step>0).then_some(current),step>0,epoch) {
+                                            TriggerReturnDecision::Wait=>retained=Some(w),
+                                            TriggerReturnDecision::Field(target)=>{preferred=target;focus.current=None;},
+                                            TriggerReturnDecision::Rail=>{focus.current=None;},
+                                        }
+                                    }
+                                    if step>0 {
+                                        let card=if step==1{settled.translate(vec2(0.,body.height()+100.))}else{settled};
+                                        let hit_rect=cfg_paint::BindingRowControlLayout::compute(card,scale).standalone_dropdown;
+                                        let hit=focus.item(ui,field_id,hit_rect,body,Place::Page);
+                                        cfg_paint::paint_standalone_dropdown_row(ui.painter(),card,scale,hit.focused,field.title(),"15%",
+                                            if hit.focused{State::Focused}else{State::Normal});
+                                        activated=hit.activated && body.contains_rect(hit_rect) && hit.response.as_ref().is_some_and(|r|editor_control_fully_visible(hit_rect,body,r.rect));
+                                    }
+                                    focus.end(&[preferred],rail_id);
+                                });
+                                textures.finish(&mut out);
+                                assert_eq!(activated,step==4 && current==&bank,"fresh A only on current proven field");
+                                if step>=1{assert_eq!(focus.current,Some(if current==&bank{field_id}else{rail_id}));}
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_digital_trigger_bank_reproof_never_falls_back_to_base() {
+        let raw=r#""controller_mappings" {
+            "actions" {"A" {"title" "First"} "B" {"title" "Second"}}
+            "preset" {"id" "0" "name" "A"} "preset" {"id" "1" "name" "B"}
+        }"#;
+        let doc=LayoutDocument::parse(raw).unwrap();
+        let (_,sets)=client::parse_vdf_summary(&doc.write());
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,"login_epoch":9,"account":1,"game":42,
+            "choice":BindingChoice::Auto,"layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","vendor":0x28de,"product":0x1205,"generation":8,"epoch":"fixture"}});
+        let mut ctx=ActionSetContext{document:doc,digest:"a".repeat(64),device:None,endpoint:None,sets,choice:BindingChoice::Auto,
+            revision:1,scope:scope.clone(),install:None,root:PathBuf::from("fixture"),preferences:1,actor_login:9,ui_login:6};
+        let first=ctx.sets.iter().position(|s|s.name=="A").unwrap();
+        let second=ctx.sets.iter().position(|s|s.name=="B").unwrap();
+        let old=ctx.identity(first).unwrap();
+        let sources=[NativeSource::RtFull,NativeSource::RtSoft,NativeSource::LtFull,NativeSource::LtSoft];
+        let mut cfg=GameControllerConfig::default();
+        assert_eq!(trigger_bank_scope(&ctx,&cfg),Some(scope.clone()),"never-selected base remains editable");
+        for source in sources{
+            assert!(digital_source_current(source,Some([true,true])));
+            assert!(NativeBindingGroup::set(42,&mut cfg.native_bindings,&scope,source,Some(NativeTarget::B)));
+            assert!(NativeBindingGroup::set(42,&mut cfg.native_bindings,&old,source,Some(NativeTarget::A)));
+        }
+        cfg.action_set_scope=Some(old.clone());cfg.active_action_set=first;
+        assert_eq!(trigger_bank_scope(&ctx,&cfg),Some(old.clone()));
+        ctx.digest="c".repeat(64);ctx.scope["layout_sha256"]=ctx.digest.clone().into();
+        let changed_base=ctx.scope.clone();
+        for source in sources{
+            assert!(NativeBindingGroup::set(42,&mut cfg.native_bindings,&changed_base,source,Some(NativeTarget::B)));
+        }
+        assert!(trigger_bank_scope(&ctx,&cfg).is_none(),"stale saved selection is not base inheritance");
+        let mut historic=cfg.clone();historic.action_set_history.push(historic.action_set_scope.take().unwrap());
+        assert!(trigger_bank_scope(&ctx,&historic).is_none(),"history does not silently restore base");
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("fixture-trigger-set.json");
+        let mut store=GameControllerConfigStore::default();assert!(store.set(42,cfg.clone()));
+        save_controller_config_to_path(&path,&store).unwrap();let bytes=std::fs::read(&path).unwrap();
+        for source in sources{
+            assert_eq!(native_saved_target(&cfg,trigger_bank_scope(&ctx,&cfg).as_ref(),source),None);
+            let mut alleged=cfg.clone();
+            assert!(NativeBindingGroup::set(42,&mut alleged.native_bindings,&changed_base,source,Some(NativeTarget::X)));
+            let mut candidate=store.clone();assert!(candidate.set(42,alleged));
+            // Even a proposed base edit may not pass the trigger bank gate at staging.
+            assert!(commit_controller_config_guarded_at(&path,&store,&candidate,||
+                trigger_bank_scope(&ctx,&cfg).as_ref()==Some(&changed_base)).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(),bytes);
+        }
+        let exact=ctx.identity(second).unwrap();
+        cfg.action_set_scope=Some(exact.clone());cfg.active_action_set=second;
+        assert_eq!(trigger_bank_scope(&ctx,&cfg),Some(exact.clone()));
+        let visit=Visit{owner:76561197960265729,game:42,opened:7};
+        for index in 0..4{for gear in [false,true]{
+            let (source,origin)=native_card(cfg_paint::ConfiguratorNavTab::Triggers,index,gear).unwrap();
+            let witness=TriggerReturn{visit,saved:BindingChoice::Auto,session:(9,6),endpoint:Some(("fixture",8)),
+                identity:Some(old.clone()),kind:ReviewKind::Native(source,gear),origin};
+            assert_eq!(witness.resolve(visit,&BindingChoice::Auto,(9,6),Some(&("fixture",8)),false,Some(&old),true,11),TriggerReturnDecision::Field(origin.id(visit,11)));
+            assert_eq!(witness.resolve(visit,&BindingChoice::Auto,(9,6),Some(&("fixture",8)),false,Some(&exact),true,11),TriggerReturnDecision::Rail);
+        }}
+        for source in sources{
+            let program=NativeCommandProgram{commands:vec![
+                NativeCommand{id:1,target:NativeTarget::X,activator:NativeActivator::Press,subcommands:vec![]},
+                NativeCommand{id:2,target:NativeTarget::Y,activator:NativeActivator::LongPress{hold_ms:500},subcommands:vec![]}
+            ]};
+            let identity=trigger_bank_scope(&ctx,&cfg).unwrap();
+            assert!(NativeBindingGroup::set_commands(42,&mut cfg.native_bindings,&identity,source,NativeCommandEdit::Program(program)));
+        }
+        let mut selected=store.clone();assert!(selected.set(42,cfg.clone()));
+        commit_controller_config_guarded_at(&path,&store,&selected,||trigger_bank_scope(&ctx,&cfg).as_ref()==Some(&exact)).unwrap();
+        let shown=read_controller_config_strict(&path).unwrap().get(42);
+        for source in sources{
+            let current=trigger_bank_scope(&ctx,&shown).unwrap();
+            assert!(native_saved_program(&shown,Some(&current),source).is_some());
+            assert_eq!(native_saved_target(&shown,Some(&changed_base),source),Some(NativeTarget::B));
+            assert_eq!(native_saved_target(&shown,Some(&old),source),Some(NativeTarget::A));
+            assert!(native_saved_program(&shown,Some(&changed_base),source).is_none());
+        }
+    }
+
+    #[test]
     fn w50_dpad_mode_and_face_commands_follow_exact_selected_set() {
         let raw = r#""controller_mappings" {
             "actions" { "Walk" {"title" "Walk"} "Drive" {"title" "Drive"} }
@@ -18877,7 +19196,15 @@ mod w25_native_card_tests {
                         virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
                     assert!(p.back() && p.view==View::Browse);
                     assert!(p.config_review.is_none()); // Back retires the review, not just its view.
-                    assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                    if tab==Tab::Triggers {
+                        // The old slot-only assertion remains valid only with a proven trigger bank.
+                        assert!(p.config_return.is_none() && p.private_return_drain);
+                        let returned=p.trigger_return.as_ref().expect("trigger-specific return");
+                        assert_eq!(returned.target(visit,9),Some(origin.id(visit,9)));
+                        assert_eq!(returned.resolve(visit,&BindingChoice::Auto,(0,0),None,false,None,false,9),TriggerReturnDecision::Rail);
+                    } else {
+                        assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                    }
                 }
             }
         }
