@@ -42,6 +42,36 @@ impl Item {
     }
 }
 
+/// The surviving crossings are precedence constraints, not insertion commands.
+/// Their edges agree with the final draft, so they cannot form a cycle. Pull
+/// each row's unmet predecessors just before it, in the latest order, rather
+/// than allowing the old action sequence to invert unchanged relationships.
+fn rebase_layout_order(
+    latest: &[OskInputLanguage],
+    crossings: &[(OskInputLanguage, OskInputLanguage)],
+) -> Vec<OskInputLanguage> {
+    fn place(
+        layout: OskInputLanguage,
+        latest: &[OskInputLanguage],
+        crossings: &[(OskInputLanguage, OskInputLanguage)],
+        ordered: &mut Vec<OskInputLanguage>,
+    ) {
+        if ordered.contains(&layout) { return; }
+        for &earlier in latest {
+            if crossings.contains(&(earlier, layout)) {
+                place(earlier, latest, crossings, ordered);
+            }
+        }
+        ordered.push(layout);
+    }
+
+    let mut ordered = Vec::with_capacity(latest.len());
+    for &layout in latest {
+        place(layout, latest, crossings, &mut ordered);
+    }
+    ordered
+}
+
 #[derive(Clone, Debug)]
 struct LayoutValues {
     before: OskPreferences,
@@ -82,15 +112,8 @@ impl LayoutValues {
             !precedes(before, lang, anchor) && precedes(draft, lang, anchor)
                 && next.enabled_languages.contains(&lang) && next.enabled_languages.contains(&anchor)
         });
-        for &(lang, anchor) in &self.moves {
-            let (Some(from), Some(to)) = (
-                next.enabled_languages.iter().position(|&item| item == lang),
-                next.enabled_languages.iter().position(|&item| item == anchor),
-            ) else { continue; };
-            if from > to {
-                next.enabled_languages.remove(from);
-                next.enabled_languages.insert(to, lang);
-            }
+        if !self.moves.is_empty() {
+            next.enabled_languages = rebase_layout_order(&next.enabled_languages, &self.moves);
         }
 
         next.current_layout = actual.current_layout.and_then(|old|
@@ -1097,6 +1120,122 @@ mod tests {
             assert_eq!(next.current_layout,Some(EnUsColemak));
             Ok(())
         }).unwrap());
+    }
+
+
+    #[test]
+    fn w53_layout_order_rebase_keeps_concurrent_untouched_order_and_retires_missing_anchors() {
+        use OskInputLanguage::*;
+        let before=OskPreferences{enabled_languages:vec![EnUsQwerty,RuRu,FrFrAzerty],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        let mut values=LayoutValues::new(before.clone());
+        for lang in [FrFrAzerty,FrFrAzerty,RuRu,RuRu] {
+            assert!(values.choose(Item::Earlier(lang)));
+        }
+        assert_eq!(values.next.enabled_languages,[RuRu,FrFrAzerty,EnUsQwerty]);
+
+        let mut actual=before;
+        actual.current_layout=Some(FrFrAzerty);
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next.enabled_languages,[RuRu,FrFrAzerty,EnUsQwerty]);
+        assert_eq!(values.next.current_layout,Some(FrFrAzerty));
+
+        // Fr/Ru ended in their original relative order; a concurrent
+        // publication reversing them is not overwritten by the draft.
+        actual.enabled_languages=vec![EnUsQwerty,FrFrAzerty,ElGr,RuRu];
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next.enabled_languages,[FrFrAzerty,RuRu,EnUsQwerty,ElGr]);
+        // Once the crossed anchor is removed, neither refresh nor a later
+        // re-add may resurrect that retired move.
+        actual.enabled_languages=vec![ElGr,FrFrAzerty,RuRu];
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next.enabled_languages,actual.enabled_languages);
+        actual.enabled_languages.insert(0,EnUsQwerty);
+        assert!(values.refresh(&actual));
+        assert_eq!(values.next,actual);
+        assert!(!values.commit(&mut actual,|_,_|panic!("no edits left to save")).unwrap());
+    }
+
+    #[test]
+    fn w53_layout_order_real_four_moves_survive_publication_and_fresh_done() {
+        use OskInputLanguage::*;
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=FrameTextures::default();
+        let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(1100.,740.));
+        let mut bp=BigPicture::default();
+        bp.open_settings_at(KEYBOARD,0.);
+        bp.settings.osk_prefs_loaded=true;
+        let before=OskPreferences{enabled_languages:vec![EnUsQwerty,RuRu,FrFrAzerty],
+            current_layout:Some(EnUsQwerty),..Default::default()};
+        bp.settings.osk_prefs=before.clone();
+        notifications::publish_osk_prefs(&ctx,&before);
+        let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),owner:42,epoch:1};
+        let mut draft=LayoutDraft::new(scope,before.clone(),ctx.cumulative_frame_nr());
+        let root=opener().with(("keyboard-checklist",draft.opened));
+        let mut time=0.;
+        let mut pass=|bp:&BigPicture,draft:&mut LayoutDraft,presses:&[(Press,bool)]| {
+            time+=1./120.;
+            let mut closed=false;
+            let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(time),..Default::default()};
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point=Some(1.5);
+            let mut out=ctx.run_ui(raw,|ui| {
+                let input=capture(draft,&ctx,presses);
+                draft.refresh_snapshot(ctx.cumulative_frame_nr(),published_prefs(bp,&ctx));
+                closed=draw_draft(draft,ui,screen,1.5,&input);
+            });
+            textures.finish(&mut out);
+            closed
+        };
+        assert!(!pass(&bp,&mut draft,&[]));
+        assert!(!pass(&bp,&mut draft,&[]));
+        for (lang,expected) in [
+            (FrFrAzerty,[EnUsQwerty,FrFrAzerty,RuRu]),
+            (FrFrAzerty,[FrFrAzerty,EnUsQwerty,RuRu]),
+            (RuRu,[FrFrAzerty,RuRu,EnUsQwerty]),
+            (RuRu,[RuRu,FrFrAzerty,EnUsQwerty]),
+        ] {
+            let goal=Item::Earlier(lang);
+            let items=draft.values.items();
+            let goal_index=items.iter().position(|item|*item==goal).unwrap();
+            let current=items.iter().position(|item|Some(item.id(root))==draft.focus.current).unwrap();
+            let dir=if current<goal_index {Dir::Down} else {Dir::Up};
+            for _ in 0..current.abs_diff(goal_index) {
+                assert!(!pass(&bp,&mut draft,&[(Press::Move(dir),false)]));
+                assert!(!pass(&bp,&mut draft,&[]));
+            }
+            assert_eq!(draft.focus.current,Some(goal.id(root)));
+            assert!(draft.visible_rows.iter().any(|(item,rect)|*item==goal && screen.contains_rect(*rect)));
+            assert!(!pass(&bp,&mut draft,&[(Press::A,false)]));
+            assert_eq!(draft.values.next.enabled_languages,expected);
+            assert!(!pass(&bp,&mut draft,&[]));
+            assert!(!pass(&bp,&mut draft,&[]));
+        }
+        let expected=[RuRu,FrFrAzerty,EnUsQwerty];
+        assert_eq!(bp.settings.osk_prefs,before);
+        bp.settings.osk_prefs.current_layout=Some(FrFrAzerty);
+        notifications::publish_osk_prefs(&ctx,&bp.settings.osk_prefs);
+        let reviewed=bp.settings.osk_prefs.clone();
+        // A B/Done edge captured against the old publication must retire.
+        assert!(!pass(&bp,&mut draft,&[(Press::B,false)]));
+        assert_eq!(draft.values.next.enabled_languages,expected);
+        assert_eq!(draft.values.next.current_layout,Some(FrFrAzerty));
+        assert_eq!(bp.settings.osk_prefs,reviewed);
+        assert!(!pass(&bp,&mut draft,&[]));
+        assert!(pass(&bp,&mut draft,&[(Press::B,false)]));
+
+        // Keep settings I/O isolated. The unchanged Done path receives the
+        // exact current CAS witness and the ordered settings codec readback.
+        let mut readback=None;
+        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut bp.settings.osk_prefs,|old,next| {
+            assert_eq!(old,&reviewed);
+            assert!(readback.is_none());
+            readback=Some(OskPreferences::try_from_json(&next.to_json().unwrap()).unwrap());
+            Ok(())
+        }),SaveDisposition::Saved);
+        assert_eq!(readback.as_ref(),Some(&bp.settings.osk_prefs));
+        assert_eq!(bp.settings.osk_prefs.enabled_languages,expected);
+        assert_eq!(bp.settings.osk_prefs.current_layout,Some(FrFrAzerty));
     }
 
     #[test]
