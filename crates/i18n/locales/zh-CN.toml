@@ -7902,3 +7902,4 @@
 "Global fallback while playing: unknown" = "游戏期间的全局回退：未知"
 "Follows the schedule; does not start a download." = "按计划调度；选择此项不会开始下载。"
 "Prioritizes eligible updates; does not start a download." = "仅将已符合条件的更新排在前面；选择此项不会开始下载。"
+"An update is required before this game can launch. The launch method will be checked again after the update." = "需要先更新游戏才能启动。更新后将重新检查启动方式。"

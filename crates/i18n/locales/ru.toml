@@ -7918,3 +7918,4 @@
 "Global fallback while playing: unknown" = "Общая настройка для загрузок во время игры неизвестна"
 "Follows the schedule; does not start a download." = "По расписанию. Загрузка не начнётся."
 "Prioritizes eligible updates; does not start a download." = "Доступные обновления в приоритете. Загрузка не начнётся."
+"An update is required before this game can launch. The launch method will be checked again after the update." = "Перед запуском игру нужно обновить. После обновления способ запуска будет проверен ещё раз."

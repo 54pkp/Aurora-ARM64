@@ -7794,3 +7794,4 @@
 "Global fallback while playing: unknown" = "Le réglage global appliqué en jeu est inconnu"
 "Follows the schedule; does not start a download." = "Suit le calendrier. Aucun téléchargement lancé."
 "Prioritizes eligible updates; does not start a download." = "Priorité aux mises à jour admissibles. Aucun téléchargement lancé."
+"An update is required before this game can launch. The launch method will be checked again after the update." = "Une mise à jour est nécessaire pour lancer ce jeu. Le mode de lancement sera vérifié à nouveau après la mise à jour."
