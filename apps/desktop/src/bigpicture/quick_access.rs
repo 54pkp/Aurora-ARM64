@@ -5135,6 +5135,8 @@ pub struct QuickAccess {
     footer_help_visit: u64,
     footer_witness: Option<QamFooterWitness>,
     help_owner: Option<model::SteamId>,
+    help_support_identity: Option<HelpSupportIdentity>,
+    help_support_gate: QamPresentedGate<Id>,
     steam_mode: bool,
     tab_motion: QamTabMotion,
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
@@ -5287,6 +5289,8 @@ impl QuickAccess {
             footer_help_visit: 0,
             footer_witness: None,
             help_owner: None,
+            help_support_identity: None,
+            help_support_gate: QamPresentedGate::default(),
             // Input can arrive before the first paint publishes a context skin.
             steam_mode: super::steam_skin_switch::ActiveSkin::default().is_steam_game_mode(),
             tab_motion: QamTabMotion::default(),
@@ -5954,7 +5958,43 @@ impl QuickAccess {
         });
     }
 
+    // Only a still-current support detail may recover in place. A different
+    // account/launch/login or true loss of foreground retires the old visit.
+    // Changing availability refreshes its actual focus and retires both old
+    // press and old pointer. It never invokes the support route.
+    fn refresh_help_support(
+        &mut self, live: HelpSupport, identity: HelpSupportIdentity, foreground: bool,
+    ) -> bool {
+        let previous = self.help_support_identity.replace(identity);
+        let HelpVisit::Support { support } = &mut self.help_visit else {
+            self.help_support_gate = QamPresentedGate::default();
+            return false;
+        };
+        if !foreground || previous.is_some_and(|old| old != identity)
+            || matches!(live, HelpSupport::Local(_)) && (identity.1 == 0 || identity.2 == 0)
+        {
+            self.help_support_gate = QamPresentedGate::default();
+            self.queue_forced_help_back();
+            return false;
+        }
+        if *support == live { return false; }
+        *support = live;
+        self.footer_help_visit = self.footer_help_visit.wrapping_add(1);
+        self.help_support_gate = QamPresentedGate::default();
+        let focus = self.help_visit.default_focus().unwrap_or(qa_id("help-detail-back"));
+        self.help_state.focus.take_press();
+        self.help_state.focus.retire_drawer_pointer_for_repaint();
+        enter_help_view(&mut self.help_state, focus);
+        self.help_state.focus.retire_drawer_pointer_for_repaint();
+        self.pending.suppress_body_actions();
+        self.pending.block_activate = true;
+        if self.steam_mode { self.body_input_gate.selected(SteamRailTab::Help); }
+        true
+    }
+
+
     fn reset_help_visit(&mut self) {
+        self.help_support_gate = QamPresentedGate::default();
         self.retire_group_visit();
         self.help_discussion_return_reveal = None;
         if let Some(origin) = self.help_visit.origin() {
@@ -9311,7 +9351,14 @@ fn show_with_geometry(
             drawer.queue_forced_help_back();
         }
     }
+    let help_identity = (help_owner, f.app.qam_identity_epochs().0, f.app.state.launch_epoch);
+    let help_foreground = drawer.help_owner == help_owner && focused && bp.active
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && current_wake_epoch() == drawer.last_wake_epoch
+        && !f.app.exiting && !f.app.login.cancelling && f.app.login.signing_in.is_none();
     drawer.help_owner = help_owner;
+    if drawer.refresh_help_support(help_support, help_identity, help_foreground) {
+        ui.ctx().request_repaint();
+    }
     if !matches!(drawer.help_visit, HelpVisit::Report { preview: false, .. }) {
         ui.ctx().memory_mut(|m| m.surrender_focus(qa_id("help-draft-edit")));
     }
@@ -10203,6 +10250,22 @@ fn show_with_geometry(
                 &f.app.state, &f.app.client, &f.app._rt);
             false
     } else if help_active {
+        let recovered_support = matches!(&drawer.help_visit,
+            HelpVisit::Support { support: HelpSupport::Local(_) });
+        let support_scope = (recovered_support && matches!(&drawer.help_visit, HelpVisit::Support { support } if *support == help_support)
+            && drawer.help_support_identity == Some(help_identity)
+            && help_identity.1 != 0 && help_identity.2 != 0
+            && rows.active && focused && bp.active && modal_clear && !animating
+            && !body_input_blocked && !close && !editing && !f.app.demo && !f.app.exiting
+            && drawer.closing.is_none() && scoped_input_active
+            && !f.app.login.cancelling && f.app.login.signing_in.is_none()
+            && native_qam_uncovered(bp, rows.ui.ctx()) && rows.ui.is_visible()
+            && rows.ui.opacity() >= 0.99 && !rows.ui.is_sizing_pass() && !rows.ui.ctx().will_discard())
+            .then(|| Id::new((drawer.instance, drawer.visit, drawer.footer_help_visit,
+                help_identity, preset_scope.page_epoch, preset_scope.wake_epoch,
+                rows.ui.ctx().viewport_id(), s.to_bits(), ppp.to_bits())));
+        let support_ready = drawer.help_support_gate.observe(support_scope, input_frame);
+
         help_nav = if matches!(&drawer.help_visit, HelpVisit::Report { .. }) {
             let group_entry=group_entry_scope.and_then(|entry| {
                 let gesture=!input.help_back&&!input.block_activate
@@ -10231,6 +10294,31 @@ fn show_with_geometry(
                 input::active_pad_glyph_family());
             if input.help_back { Some(HelpNav::Back) } else { nav }
         };
+        if recovered_support {
+            // A newly-visible local action must be painted on a separate
+            // neutral frame. Neither the old A press nor a release from the
+            // offline body may enter the local destination.
+            let neutral = !input.press && !input.help_back && !input.block_activate
+                && input.dir.is_none() && !manual_scroll && rows.ui.input(|i|
+                    !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+                    && !i.key_down(egui::Key::Enter) && !i.key_pressed(egui::Key::Enter)
+                    && !i.key_down(egui::Key::Space) && !i.key_pressed(egui::Key::Space)
+                    && !i.key_down(egui::Key::Escape) && !i.key_pressed(egui::Key::Escape));
+            let complete = support_scope.is_some()
+                && rows.focus.current == Some(help_support_open_id())
+                && rows.focus.focused().is_some_and(|(rect, place)|
+                    matches!(place, Place::Page) && rect.is_positive() && rows.clip.contains_rect(rect)
+                    && rows.ui.clip_rect().contains_rect(rect)
+                    && rows.ui.painter().clip_rect().contains_rect(rect));
+            let explicit = !input.block_activate && !input.help_back && input.dir.is_none()
+                && !manual_scroll && (!repeat_confirm || fresh_confirm) && support_scope.is_some();
+            let (nav, repaint) = finish_recovered_support_input(&mut drawer.help_support_gate,
+                input_frame, support_ready, complete, neutral, explicit, help_nav);
+            help_nav = nav;
+            if repaint { rows.ui.ctx().request_repaint(); }
+        }
+
+
         if help_nav == Some(HelpNav::Enter(HelpEntry::Support))
             && let HelpSupport::Local(owner) = help_support
         {
@@ -21560,11 +21648,15 @@ impl HelpSupport {
     }
 }
 
+type HelpSupportIdentity = (Option<model::SteamId>, u64, u64);
+
+fn help_support_open_id() -> Id { qa_id("help-detail-support-open") }
+
 #[derive(Default)]
 enum HelpVisit {
     #[default]
     Root,
-    Support { needs_sign_in: bool },
+    Support { support: HelpSupport },
     Report { draft: String, preview: bool },
     Guide { shortcuts: bool },
 }
@@ -21582,6 +21674,7 @@ impl HelpVisit {
     fn default_focus(&self) -> Option<Id> {
         match self {
             Self::Root => None,
+            Self::Support { support: HelpSupport::Local(_) } => Some(help_support_open_id()),
             Self::Support { .. } | Self::Guide { shortcuts: true } => Some(qa_id("help-detail-back")),
             Self::Report { preview: true, .. } => Some(qa_id("help-draft-button")),
             Self::Report { preview: false, .. } => Some(qa_id("help-draft-field")),
@@ -21600,6 +21693,20 @@ enum HelpNav {
     OpenDiscussions,
 }
 
+// Shared by the actual Help paint and its synthetic regression: observation or
+// presentation alone cannot produce a local Support navigation.
+fn finish_recovered_support_input(
+    gate: &mut QamPresentedGate<Id>, frame: u64, ready: bool,
+    complete: bool, neutral: bool, explicit: bool, nav: Option<HelpNav>,
+) -> (Option<HelpNav>, bool) {
+    let repaint = gate.presented(frame, complete, neutral);
+    if nav != Some(HelpNav::Enter(HelpEntry::Support)) { return (nav, repaint); }
+    if !ready || !complete || !explicit { return (None, repaint); }
+    gate.spend(frame);
+    (nav, repaint)
+}
+
+
 fn enter_help_view(state: &mut SectionState, id: Id) {
     state.focus = Focus::default();
     state.focus.current = Some(id);
@@ -21612,8 +21719,8 @@ fn apply_help_nav(visit: &mut HelpVisit, state: &mut SectionState, nav: HelpNav,
         HelpNav::Enter(entry) if matches!(visit, HelpVisit::Root) => {
             *visit = match entry {
                 HelpEntry::Support => match support {
-                    HelpSupport::SignIn => HelpVisit::Support { needs_sign_in: true },
-                    HelpSupport::Offline => HelpVisit::Support { needs_sign_in: false },
+                    HelpSupport::SignIn => HelpVisit::Support { support: HelpSupport::SignIn },
+                    HelpSupport::Offline => HelpVisit::Support { support: HelpSupport::Offline },
                     HelpSupport::Local(_) => return, // The existing Page::Support owns this route.
                 },
                 HelpEntry::Report => HelpVisit::Report { draft: String::new(), preview: false },
@@ -21811,9 +21918,16 @@ fn draw_help_visit(
     let mut next = None;
     match visit {
         HelpVisit::Root => unreachable!(),
-        HelpVisit::Support { needs_sign_in } => {
-            help_caption(rows, if *needs_sign_in { t!("Sign in") } else { t!("You're offline") });
-        }
+        HelpVisit::Support { support } => match support {
+            HelpSupport::SignIn => help_caption(rows, t!("Sign in")),
+            HelpSupport::Offline => help_caption(rows, t!("You're offline")),
+            HelpSupport::Local(_) => {
+                let label = qam_help_fallback(t!("Steam Support"), "Steam Support", "Steam 客服");
+                if help_button(rows, style, help_support_open_id(), label) {
+                    next = Some(HelpNav::Enter(HelpEntry::Support));
+                }
+            }
+        },
         HelpVisit::Report { draft, preview } => {
             help_caption(rows, &format!("{} · {}", t!("Draft"), t!("Not sent")));
             help_paragraph(rows, match i18n::language() {
@@ -22451,6 +22565,138 @@ fn w53_qam_help_cached_launcher_returns_to_support_control() {
 }
 
 #[test]
+fn w53_qam_help_support_recovery_updates_actual_body_and_retires_old_input() {
+    const NAME: &str = "w53_qam_help_support_recovery_updates_actual_body_and_retires_old_input";
+    if !qam_painter_test_child(NAME) { return; }
+    let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let mut app = qam_painter_test_app(&ctx);
+    let mut seq = 0u64;
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || for (auto_view,pct) in [(true,100),(false,150)] {
+            let full = Rect::from_min_size(pos2(0.,0.),vec2(900.,700.));
+            let clip = Rect::from_min_size(pos2(420.,20.),vec2(460.,640.));
+            let (_,s) = rail::LauncherQamFrame{full,body:full,picture_scale:1.42,auto_view}
+                .layout(1.0,pct,false,1.0);
+            let theme = Theme::daylight();
+            let mut bp = BigPicture::default();
+            bp.active=true;
+            bp.skin.set_skin(super::steam_skin_switch::ActiveSkin::SteamGameMode);
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn{steam_id:7,account:"fixture".into()});
+            state.apply(&client::Event::LaunchEpoch{owner:7,epoch:9});
+            state.apply(&client::Event::Link(client::Link::Offline));
+            let identity=(Some(7),8,9);
+            let mut drawer=QuickAccess::new(0.,Section::System);
+            drawer.steam_mode=true;
+            drawer.help_active=true;
+            let offline=HelpSupport::for_viewer(Some(7),&state,false);
+            assert_eq!(offline,HelpSupport::Offline);
+            apply_help_nav(&mut drawer.help_visit,&mut drawer.help_state,HelpNav::Enter(HelpEntry::Support),offline);
+            let mut paint=|drawer:&mut QuickAccess,bp:&BigPicture,live,foreground,press,pointer_busy,events:Vec<egui::Event>|{
+                seq+=1;
+                let changed=drawer.refresh_help_support(live,identity,foreground);
+                let local=matches!(&drawer.help_visit,HelpVisit::Support{support:HelpSupport::Local(_)});
+                let scope=(local && foreground && !changed && !drawer.pending.help_back)
+                    .then(||Id::new((drawer.instance,drawer.visit,drawer.footer_help_visit,identity)));
+                let ready=drawer.help_support_gate.observe(scope,seq);
+                let mut result=None;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(full),
+                    time:Some(seq as f64*0.04+1.0),events,..Default::default()},|ui|{
+                    let mut actions=Vec::new();
+                    let f=Frame{app:&mut app,actions:&mut actions,t:theme.clone(),s,view:full,pad:0.,now:seq as f64*0.04,
+                        x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                    let body=clipped_child(ui,clip,clip);
+                    let mut visit=std::mem::take(&mut drawer.help_visit);
+                    let focus=&mut drawer.help_state.focus;
+                    focus.begin_drawer(&body,None,press,|_|false,false);
+                    let mut rows=DrawerRows{ui:&body,theme:&theme,focus,clip,span:clip.x_range(),y:clip.top(),
+                        s,active:foreground && !changed,place:Place::Page,open_style:true};
+                    let route=draw_help_visit(&mut rows,Gap12::for_surface(full,full,1.0,s,true),&mut visit,bp,&f,None);
+                    rows.focus.end(&[help_support_open_id(),qa_id("help-detail-back")],qa_id("help-detail-back"));
+                    let current=rows.focus.current;
+                    let rect=rows.focus.focused().map(|(r,_)|r);
+                    let complete=scope.is_some() && current==Some(help_support_open_id())
+                        && rect.is_some_and(|r|r.is_positive()&&clip.contains_rect(r));
+                    let neutral=!press&&!pointer_busy&&!body.input(|i|i.pointer.any_down()||i.pointer.any_pressed()||i.pointer.any_released());
+                    drawer.help_visit=visit;
+                    result=Some((route,current,rect,complete,neutral,actions.is_empty()));
+                });
+                let ink=textures.with_frame(&mut out,|_,out|out.shapes.iter().filter_map(|shape|
+                    match &shape.shape{egui::Shape::Text(t)=>Some(t.galley.text().to_owned()),_=>None}).collect::<Vec<_>>());
+                let (nav,current,rect,complete,neutral,no_actions)=result.unwrap();
+                assert!(no_actions,"drawing never emits an external action");
+                let (nav,_)=finish_recovered_support_input(&mut drawer.help_support_gate,seq,ready,
+                    complete,neutral,(press||pointer_busy)&&foreground,nav);
+                (nav,current,rect,ink)
+            };
+            let (nav,focus,old_rect,ink)=paint(&mut drawer,&bp,offline,true,false,false,vec![]);
+            assert!(nav.is_none() && ink.iter().any(|s|s==t!("You're offline")));
+            assert_eq!(focus,Some(qa_id("help-detail-back")));
+            let point=old_rect.unwrap().center();
+            let pointer=|pressed|egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            paint(&mut drawer,&bp,offline,true,false,true,vec![egui::Event::PointerMoved(point),pointer(true)]);
+            state.apply(&client::Event::Link(client::Link::Online));
+            let online=HelpSupport::for_viewer(Some(7),&state,false);
+            assert_eq!(online,HelpSupport::Local(7));
+            let (nav,focus,_,ink)=paint(&mut drawer,&bp,online,true,true,true,vec![pointer(false)]);
+            assert_ne!(nav,Some(HelpNav::Enter(HelpEntry::Support)),"old A/touch release cannot enter local support");
+            assert!(!ink.iter().any(|s|s==t!("You're offline")));
+            assert_eq!(focus,Some(help_support_open_id()));
+            assert!(ink.iter().any(|s|s==qam_help_fallback(t!("Steam Support"),"Steam Support","Steam 客服")));
+            let (held,_,_,_)=paint(&mut drawer,&bp,online,true,true,false,vec![]);
+            assert!(held.is_none());
+            let (neutral,_,_,_)=paint(&mut drawer,&bp,online,true,false,false,vec![]);
+            assert!(neutral.is_none());
+            let (fresh,_,_,_)=paint(&mut drawer,&bp,online,true,true,false,vec![]);
+            assert_eq!(fresh,Some(HelpNav::Enter(HelpEntry::Support)));
+            // Exact existing local navigation, no external support action.
+            bp.open_support_from_qam(7,4.0);
+            assert_eq!(bp.page(),Page::Support(7,None));
+            state.apply(&client::Event::Link(client::Link::Offline));
+            let offline=HelpSupport::for_viewer(Some(7),&state,false);
+            let (nav,focus,_,ink)=paint(&mut drawer,&bp,offline,true,false,false,vec![]);
+            assert_ne!(nav,Some(HelpNav::Enter(HelpEntry::Support)));
+            assert_eq!(focus,Some(qa_id("help-detail-back")));
+            assert!(ink.iter().any(|s|s==t!("You're offline")));
+            assert!(!drawer.refresh_help_support(HelpSupport::Local(7),(Some(7),99,10),true));
+            assert!(drawer.pending.help_back && drawer.pending.help_back_silent && !drawer.pending.press);
+            drawer.pending=PendingInput::default();
+            assert!(!drawer.refresh_help_support(HelpSupport::Local(7),identity,false));
+            assert!(drawer.pending.help_back && drawer.pending.help_back_silent);
+        });
+    }
+}
+
+#[test]
+fn w53_qam_help_recovered_support_gate_retires_covered_held_and_same_frame_input() {
+    let mut gate=QamPresentedGate::default();
+    let scope=Id::new("synthetic-help-recovery");
+    let open=Some(HelpNav::Enter(HelpEntry::Support));
+    let ready=gate.observe(Some(scope),1);
+    assert_eq!(finish_recovered_support_input(&mut gate,1,ready,true,false,true,open).0,None);
+    let ready=gate.observe(Some(scope),2);
+    assert_eq!(finish_recovered_support_input(&mut gate,2,ready,false,true,true,open).0,None);
+    let ready=gate.observe(Some(scope),3);
+    assert_eq!(finish_recovered_support_input(&mut gate,3,ready,true,true,false,None),(None,true));
+    let ready=gate.observe(Some(scope),3);
+    assert_eq!(finish_recovered_support_input(&mut gate,3,ready,true,false,true,open).0,None);
+    let ready=gate.observe(Some(scope),4);
+    assert_eq!(finish_recovered_support_input(&mut gate,4,ready,true,false,true,open).0,open);
+    let ready=gate.observe(Some(scope),4);
+    assert_eq!(finish_recovered_support_input(&mut gate,4,ready,true,false,true,open).0,None);
+    let ready=gate.observe(None,5);
+    assert_eq!(finish_recovered_support_input(&mut gate,5,ready,false,true,true,open).0,None);
+    let ready=gate.observe(Some(scope),6);
+    assert_eq!(finish_recovered_support_input(&mut gate,6,ready,true,false,true,open).0,None);
+}
+
+
+#[test]
 fn w07_qam_help_offline_back_restores_exact_origin_and_blocks_same_frame_confirm() {
     let mut drawer = QuickAccess::new(0.0, Section::System);
     drawer.steam_mode = true;
@@ -22469,7 +22715,7 @@ fn w07_qam_help_offline_back_restores_exact_origin_and_blocks_same_frame_confirm
         apply_help_nav(&mut drawer.help_visit, &mut drawer.help_state, HelpNav::Enter(entry), support);
         assert_eq!(drawer.help_visit.origin(), Some(entry));
         match &mut drawer.help_visit {
-            HelpVisit::Support { needs_sign_in } => assert_eq!(*needs_sign_in, support == signed_out),
+            HelpVisit::Support { support: current } => assert_eq!(*current, support),
             HelpVisit::Report { draft, .. } => draft.push_str("local fixture only"),
             HelpVisit::Guide { shortcuts } => {
                 assert!(!*shortcuts);
@@ -23480,7 +23726,7 @@ fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discuss
                 // Support and Guide{shortcuts:false} also use this_pass and retire half-clipped Back.
                 let gap12 = Gap12::for_surface(screen, clip, 1.0, s, true);
                 for subpage in [
-                    HelpVisit::Support { needs_sign_in: false },
+                    HelpVisit::Support { support: HelpSupport::Offline },
                     HelpVisit::Guide { shortcuts: false },
                 ] {
                     drawer.help_visit = subpage;
