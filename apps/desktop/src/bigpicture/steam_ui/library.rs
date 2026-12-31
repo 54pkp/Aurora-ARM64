@@ -4587,7 +4587,13 @@ fn observe_empty_grid(
     };
     if !old.empty && old.focused.map(|(id, _)| id) == bp.focus.current {
         let next = EmptyClearSelection::from_model(model).map(|_| Id::unique("bp-steam-lib-empty-clear-filters"))
-            .or_else(|| old.collection.as_ref().map(|key| collection_back_id(key, scope)));
+            .or_else(|| old.collection.as_ref().map(|key| collection_back_id(key, scope)))
+            // An unresolved Installed projection has no actionable body row.
+            // Keep its own registered tab instead of letting Focus::end pick
+            // an unrelated rail item by distance from the vanished tile.
+            .or_else(|| (model.active_tab == LibraryTab::Installed
+                && model.counts.installed_result_wait.is_some()
+                && bp.focus.exists(model.active_tab.id())).then(|| model.active_tab.id()));
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
         if let Some(id) = next {
@@ -15807,6 +15813,7 @@ mod tests {
                     assert_eq!(action,None);
                     assert!(labels.iter().any(|s|s==t!("Checking install folders…")));
                     assert!(!labels.iter().any(|s|s==t!("No games here")||s==t!("No matching games")));
+                    assert_eq!(bp.focus.current,Some(LibraryTab::Installed.id()));
                     model.counts.installed_count_wait=None;model.counts.installed_result_wait=None;
                     model.counts.installed_receipt=Some((3,30,true));
                     model.counts.note_installed_wait(O::Unavailable,true);
@@ -15814,6 +15821,8 @@ mod tests {
                     assert_eq!(action,None);
                     assert!(labels.iter().any(|s|s==t!("Unavailable")));
                     assert!(!labels.iter().any(|s|s==t!("No matching games")));
+
+                    assert_eq!(bp.focus.current,Some(LibraryTab::Installed.id()));
 
                     // Global unknown does not erase a positively proved no-match
                     // query or its original scoped Clear. Completeness restores zero.
@@ -15836,6 +15845,24 @@ mod tests {
                     frame(&mut bp,&model,false,vec![]);
                     bp.focus.current=Some(id);
                     assert_eq!(frame(&mut bp,&model,true,vec![]).0,Some(LibraryAction::OpenGame(app)));
+
+                    // A held card contact cannot select the neighbouring tab
+                    // after this Installed row disappears. A fresh rail click can.
+                    let card=ctx.read_response(id).unwrap().interact_rect.center();
+                    assert_eq!(frame(&mut bp,&model,false,vec![Event::PointerMoved(card),pointer(card,true)]).0,None);
+                    model.games.clear();
+                    model.counts.installed=0;
+                    model.counts.installed_receipt=Some((5,50,false));
+                    model.counts.note_installed_wait(O::Pending,true);
+                    assert_eq!(frame(&mut bp,&model,false,vec![]).0,None);
+                    assert_eq!(bp.focus.current,Some(LibraryTab::Installed.id()));
+                    let other=LibraryTab::AllGames;
+                    let rail=ctx.read_response(other.id()).unwrap().interact_rect;
+                    assert!(rail.is_positive());
+                    let tap=rail.center();
+                    assert_eq!(frame(&mut bp,&model,false,vec![Event::PointerMoved(tap),pointer(tap,false)]).0,None);
+                    assert_eq!(frame(&mut bp,&model,false,vec![pointer(tap,true)]).0,None);
+                    assert_eq!(frame(&mut bp,&model,false,vec![pointer(tap,false)]).0,Some(LibraryAction::SelectTab(other)));
                 }
             });
         }
