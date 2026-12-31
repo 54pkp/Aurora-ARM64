@@ -1653,7 +1653,9 @@ pub(crate) fn draw(
     }
     let achievement = detail_achievement_view(bp, ui, f, model, primary_scope.legacy_key);
     let expanded_achievements: Option<Vec<DetailAchievementItem>> = if achievement.is_some()
-        && detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch)
+        && (detail_achievements_expanded(ui.ctx(), model.app_id, bp.page_focus_epoch)
+            || (achievement.is_some_and(|view| view.read == AchievementRead::Ready)
+                && f.app.state.online()))
     {
         f.app.state.achievement_list.get(&model.app_id)
             .and_then(|res| res.as_ref().ok())
@@ -1687,6 +1689,7 @@ pub(crate) fn draw(
         recent_playtime: recent_playtime.as_deref(),
         expanded_achievements: expanded_achievements.as_deref(),
         achievement_stick_scrolling: f.stick_scroll != 0.0,
+        achievement_body_geometry: None,
         family_availability_retry,
         family_preference_recovery,
         tab_scope: (secondary_scope.is_some() && bp.menu.is_none() && bp.quick_access.is_none())
@@ -2078,6 +2081,8 @@ struct DetailNavView<'a> {
     recent_playtime: Option<&'a str>,
     expanded_achievements: Option<&'a [DetailAchievementItem]>,
     achievement_stick_scrolling: bool,
+    // Current unpinned Your Stuff body, supplied only by its real painter.
+    achievement_body_geometry: Option<DetailReveal>,
     // Only the achievement Hub can use this receipt offline. Other personal
     // destinations keep their existing online scope.
     achievement_scope: Option<(DetailNavScope, bool)>,
@@ -4770,10 +4775,19 @@ fn draw_inner_observed(
             (receipt_h + body_h, event)
         },
         DetailTab::YourStuff => {
+            let achievement_body_geometry = (live_surface && !sticky_tabs).then(|| DetailReveal {
+                app: model.app_id, pass: ui.ctx().cumulative_pass_nr(), viewport: ui.ctx().viewport_id(),
+                epoch: bp.page_focus_epoch, foreground: clip, body: body_clip,
+                pinned_body_top: body_clip.top(), pinned: false, painted_scroll: view.top() - top, scale: s,
+            });
             let (mut height, event, retry) = draw_your_stuff_tab(
                 bp, content_ui, panel_area, body_clip, model, s,
                 style.native_rail && !style.high_contrast, achievement,
-                DetailNavView { interactive:navigation.interactive && !gear_owns_input && action.is_none() && auxiliary.is_none(), ..navigation },
+                DetailNavView {
+                    interactive:navigation.interactive && !gear_owns_input && action.is_none() && auxiliary.is_none(),
+                    achievement_body_geometry,
+                    ..navigation
+                },
                 &mut auxiliary,
             );
             if action.is_none() && auxiliary.is_none() && event.is_none() {
@@ -7881,6 +7895,74 @@ fn register_achievement_read_stops(bp: &mut BigPicture, ui: &Ui, base_id: Id, re
     }
 }
 
+#[derive(Clone)]
+struct DetailAchievementReadPaint {
+    scope: DetailNavScope,
+    visit: Id,
+    language: &'static str,
+    frame: u64,
+    id: Id,
+    name: String,
+    description: String,
+    index: usize,
+    slice: usize,
+    scroll: f32,
+    scale: f32,
+    width: f32,
+    dpr: f32,
+    text_scale: u8,
+}
+
+fn achievement_public_identity(item: &DetailAchievementItem) -> Option<(&str, &str)> {
+    (!item.hidden || item.unlocked)
+        .then_some((item.name.as_str(), item.description.as_str()))
+        .filter(|(name, _)| !name.trim().is_empty())
+}
+
+fn achievement_public_index(items: &[DetailAchievementItem])
+    -> std::collections::HashMap<(&str, &str), Option<usize>>
+{
+    let mut index = std::collections::HashMap::new();
+    for (i, item) in items.iter().enumerate() {
+        if let Some(fields) = achievement_public_identity(item) {
+            index.entry(fields).and_modify(|entry| *entry = None).or_insert(Some(i));
+        }
+    }
+    index
+}
+
+fn achievement_read_reorder_key(ctx: &egui::Context) -> Id {
+    private_ui_id(("detail-achievement-reorder-read", ctx.viewport_id()))
+}
+
+fn achievement_read_list_generation(items: &[DetailAchievementItem]) -> Id {
+    // Ambiguous rows are not stable identities after a changed list. The
+    // sorting metadata can retire a generation, never disambiguate a row.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for item in items {
+        let fields = achievement_public_identity(item);
+        fields.hash(&mut h);
+        if fields.is_some() {
+            item.unlocked.hash(&mut h);
+            item.unlock_time.hash(&mut h);
+        }
+    }
+    private_ui_id(("detail-achievement-read-generation", h.finish()))
+}
+
+fn achievement_read_row_id(
+    app: AppId, epoch: u64, scope: Option<(DetailNavScope, Id)>, index: usize,
+    item: &DetailAchievementItem, unique: bool, generation: Id,
+) -> Id {
+    if let Some((scope, visit)) = scope {
+        private_ui_id(("detail-achievement-scoped-read", scope, visit, i18n::language().steam_name(),
+            index, achievement_public_identity(item), (!unique).then_some(generation)))
+    } else {
+        private_ui_id(("detail-achievement-read", app, epoch, index, &item.name))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_achievement_expand_toggle(
     bp: &mut BigPicture,
@@ -7983,6 +8065,17 @@ fn draw_your_stuff_tab(
         // gets its own controller or pointer gesture below on a later frame.
         bp.focus.take_press();
     }
+    // Only the immediately preceding real paint can provide a reading anchor.
+    let ctx = ui.ctx();
+    let reorder_key = achievement_read_reorder_key(ctx);
+    let reorder_frame = ctx.cumulative_frame_nr();
+    let previous_read = if !ctx.will_discard() {
+        ctx.data_mut(|d| {
+            let old = d.get_temp::<DetailAchievementReadPaint>(reorder_key);
+            d.remove::<DetailAchievementReadPaint>(reorder_key);
+            old.filter(|record| record.frame.checked_add(1) == Some(reorder_frame))
+        })
+    } else { None };
     if let Some(height) = draw_soundtrack_detail_notice(ui, area, clip, model, navigation, s) {
         return (height, None, None);
     }
@@ -8111,6 +8204,36 @@ fn draw_your_stuff_tab(
             && super::super::handoff::focused(ui.ctx())
             && ui.input(|i| i.smooth_scroll_delta.y == 0.0 && !i.pointer.any_down()
                 && !i.pointer.any_pressed() && !i.pointer.any_released()));
+        let read_scope = navigation.achievement_scope
+            .filter(|(scope, online)| *online && scope.app == model.app_id
+                && scope.visit == bp.page_focus_epoch && scope.tab == DetailTab::YourStuff)
+            .and_then(|(scope, _)| navigation.tab_scope.map(|visit| (scope, visit)));
+        let complete_public_list = read_scope.is_some()
+            && achievement.is_some_and(|view| view.read == AchievementRead::Ready
+                && view.disclosed_total == Some(items.len()));
+        let public_index = complete_public_list.then(|| achievement_public_index(items));
+        let generation = read_scope.map_or(Id::new("legacy-achievement-read"), |_| achievement_read_list_generation(items));
+        let real_body = detail_reveal(ctx, &Page::Game(model.app_id), bp.page_focus_epoch)
+            .or(navigation.achievement_body_geometry);
+        let language = i18n::language().steam_name();
+        let dpr = ctx.pixels_per_point();
+        let text_scale = super::settings_paint::native_text_scale_pct(ctx);
+        let active_read = complete_public_list && navigation.interactive
+            && ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
+            && super::super::handoff::focused(ctx) && !ctx.will_discard()
+            && real_body.is_some() && clip.intersect(ui.clip_rect()).is_positive()
+            && !bp.focus.by_pointer;
+        let pointer_or_scroll = navigation.achievement_stick_scrolling
+            || ui.input(|i| i.smooth_scroll_delta.y != 0.0 || i.pointer.any_down()
+                || i.pointer.any_pressed() || i.pointer.any_released());
+        let recover = previous_read.as_ref().filter(|old| active_read
+            && read_scope == Some((old.scope, old.visit)) && language == old.language
+            && bp.focus.current == Some(old.id) && bp.focus.last_dir.is_none()
+            && shift.is_none() && old.scale == s && old.width == width
+            && old.dpr == dpr && old.text_scale == text_scale)
+            .and_then(|old| public_index.as_ref()?.get(&(old.name.as_str(), old.description.as_str()))
+                .copied().flatten().filter(|index| *index < shown_count).map(|index| (old, index)));
+        let mut next_read = None;
         let mut listed_hidden = 0usize;
         for (index, item) in items.iter().take(shown_count).enumerate() {
             if item.hidden && !item.unlocked {
@@ -8119,8 +8242,37 @@ fn draw_your_stuff_tab(
             let h = draw_achievement_detail_row(ui, pos2(left, y), width, row_h, clip, item, show_rarity, s);
             let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, h));
             if navigation.interactive && ui.is_enabled() {
-                let read_id = private_ui_id(("detail-achievement-read", model.app_id,
-                    bp.page_focus_epoch, index, &item.name));
+                let public = achievement_public_identity(item);
+                let unique = public_index.as_ref().is_some_and(|map|
+                    public.is_some_and(|fields| map.get(&fields) == Some(&Some(index))));
+                let read_id = achievement_read_row_id(model.app_id, bp.page_focus_epoch,
+                    read_scope, index, item, unique, generation);
+                if let Some((old, target)) = recover.filter(|(_, target)| *target == index) {
+                    let mut slices = detail_read_slices(row_rect, s);
+                    let rect = if old.slice == 0 {
+                        Some(slices.next().unwrap_or(row_rect))
+                    } else { slices.nth(old.slice) };
+                    if let Some(rect) = rect {
+                        let id = read_id.with(old.slice);
+                        let body = clip.intersect(ui.clip_rect());
+                        // Manual scrolling owns this viewport. Keep the verified
+                        // passive target without requesting an automatic reveal.
+                        let reveal = !pointer_or_scroll && real_body.is_some_and(|g|
+                            g.painted_scroll == old.scroll) && !body.contains_rect(rect);
+                        if old.index != target || old.id != id || reveal {
+                            bp.focus.take_press();
+                            bp.focus.current = Some(id);
+                            bp.focus.by_pointer = false;
+                            bp.focus.moved = reveal;
+                            if reveal {
+                                if let Some(flow) = navigation.achievement_body_geometry {
+                                    ctx.data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), flow));
+                                }
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                }
                 if anchor.is_some_and(|shift| shift.expanded && shift.first_new == index) {
                     // Prefer what the player just disclosed, not the toggle
                     // now far below. Long rows use the first real read slice.
@@ -8129,8 +8281,44 @@ fn draw_your_stuff_tab(
                     anchor = None;
                 }
                 register_achievement_read_stops(bp, ui, read_id, row_rect, s);
+                if active_read && unique && !pointer_or_scroll
+                    && let (Some((scope, visit)), Some((name, description)), Some(g)) =
+                        (read_scope, public, real_body)
+                {
+                    let mut had_slice = false;
+                    // Same passive slice geometry as registration. The fallback
+                    // for short rows is ordinal zero.
+                    let mut seen = None;
+                    for (slice, rect) in detail_read_slices(row_rect, s).enumerate() {
+                        had_slice = true;
+                        if bp.focus.current == Some(read_id.with(slice))
+                            && bp.focus.exists(read_id.with(slice)) {
+                            seen = Some((slice, rect));
+                            break;
+                        }
+                    }
+                    if !had_slice && bp.focus.current == Some(read_id.with(0usize))
+                        && bp.focus.exists(read_id.with(0usize)) {
+                        seen = Some((0, row_rect));
+                    }
+                    if seen.is_some() && let Some(flow) = navigation.achievement_body_geometry {
+                        // The narrow unpinned body uses its actual clip for this
+                        // passive target only, not other page controls.
+                        ctx.data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), flow));
+                    }
+                    if let Some((slice, _)) = seen.filter(|(_, r)| clip.intersect(ui.clip_rect()).contains_rect(*r)) {
+                        next_read = Some(DetailAchievementReadPaint {
+                            scope, visit, language, frame: reorder_frame, id: read_id.with(slice),
+                            name: name.to_owned(), description: description.to_owned(), index, slice,
+                            scroll: g.painted_scroll, scale: s, width, dpr, text_scale,
+                        });
+                    }
+                }
             }
             y += h;
+        }
+        if let Some(record) = next_read {
+            ctx.data_mut(|d| d.insert_temp(reorder_key, record));
         }
         let extra_hidden = achievement
             .map_or(0, |view| view.hidden_locked_count)
@@ -17081,6 +17269,242 @@ mod tests {
                 assert!(!detail_achievements_expanded(&ctx, another.app_id, bp.page_focus_epoch));
                 assert_ne!(bp.focus.current, Some(first_new), "another game/visit cannot inherit the anchor");
             }
+        }
+    }
+
+    #[test]
+    fn m34n_achievement_public_index_rejects_ambiguous_and_secret_rows() {
+        let row = |name: &str, description: &str, hidden| DetailAchievementItem {
+            name: name.into(), description: description.into(),
+            unlocked: false, hidden, unlock_time: None, global_percent: None, icon: None,
+        };
+        let mut rows = vec![row("same", "first", false), row("same", "second", false),
+            row("same", "second", false), row("secret", "not disclosed", true), row("", "", false)];
+        let index = achievement_public_index(&rows);
+        assert_eq!(index.get(&("same", "first")), Some(&Some(0)));
+        assert_eq!(index.get(&("same", "second")), Some(&None));
+        assert!(!index.contains_key(&("secret", "not disclosed")));
+        assert!(!index.contains_key(&("", "")));
+        drop(index);
+        rows.swap(0, 1);
+        assert_eq!(achievement_public_index(&rows).get(&("same", "first")), Some(&Some(1)));
+        rows[1].hidden = true;
+        assert!(!achievement_public_index(&rows).contains_key(&("same", "first")));
+    }
+
+    #[test]
+    fn m34n_achievement_live_reorder_follows_visible_passive_slice() {
+        use super::super::super::focus::{Dir, Place, Scroller};
+        for (scale, chinese, expanded, start) in
+            [(1.0, false, false, 1usize), (1.42, true, true, 4usize), (1.5, false, false, 4usize)]
+        {
+            let lang = if chinese { i18n::Lang::SimplifiedChinese } else { i18n::Lang::English };
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                let mut sc = Scroller::default();
+                let width = if chinese { 1360.0 } else { 960.0 };
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 704.0));
+                let view = Rect::from_min_max(pos2(0.0, 48.0), pos2(width, 656.0));
+                let scale_pref = if chinese { ViewScalePreference::Auto { restore: 1.3 } }
+                    else { ViewScalePreference::Manual(scale) };
+                let mut model = sample_game_model(DetailTab::YourStuff);
+                model.achievements_unlocked = 1;
+                model.achievements_total = 8;
+                model.dlc_count = 0;
+                let title = if chinese { "同名成就" } else { "Same name" };
+                model.achievements = (0..8).map(|i| DetailAchievementItem {
+                    name: title.into(),
+                    description: format!("{i} {}", if chinese {
+                        "收集所有样本并返回检查点。".repeat(56)
+                    } else {
+                        "Collect the remaining samples without losing the first checkpoint. ".repeat(24)
+                    }),
+                    unlocked: i == 0, hidden: false, unlock_time: None, global_percent: None, icon: None,
+                }).collect();
+                let app = model.app_id;
+                let epoch = bp.page_focus_epoch;
+                let scope = DetailNavScope { owner: 101, epoch: 7, app, visit: epoch,
+                    arrived: 4, tab: DetailTab::YourStuff, language: lang.steam_name() };
+                let visit = private_ui_id(("m34n-achievement-live", scope));
+                set_detail_achievements_expanded(&ctx, app, epoch, expanded);
+                let id_at = |items: &[DetailAchievementItem], index| achievement_read_row_id(
+                    app, epoch, Some((scope, visit)), index, &items[index], true,
+                    achievement_read_list_generation(items)).with(1usize);
+                let source = id_at(&model.achievements, start);
+                let first_slice = achievement_read_row_id(app, epoch, Some((scope, visit)), start,
+                    &model.achievements[start], true, achievement_read_list_generation(&model.achievements)).with(0usize);
+                let read_key = achievement_read_reorder_key(&ctx);
+                let direction = std::cell::Cell::new(None::<Dir>);
+                let mut frame = |bp: &mut BigPicture, sc: &mut Scroller, model: &GameDetailModel,
+                    scope: DetailNavScope, interactive: bool, press: bool, stick: f32| {
+                    let mut observation = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), focused: true, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(view);
+                        bp.recording_fresh_a = press;
+                        bp.focus.begin(ui, direction.take(), press);
+                        let read = AchievementView {
+                            read: AchievementRead::Ready, keep_summary: true, retry: None,
+                            show_rarity: true, hidden_locked_count: 0,
+                            disclosed_total: Some(model.achievements.len()),
+                        };
+                        let (height, action, aux, _) = draw_inner_observed(bp, ui, DetailDrawInput {
+                            view, top: view.top() - sc.pos, scale, lb: false, rb: false, start: false,
+                            glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                            interface_high_contrast: Some(false), steam_launcher: true,
+                            standard_text_scale: false, steam_art: None, store_shots: vec![], social: None,
+                            share: None, family: None, primary_scope: None, secondary_scope: None,
+                        }, model, None, None, Some(read), None, DetailNavView {
+                            interactive, tab_scope: Some(visit), scope: Some(scope),
+                            achievement_scope: Some((scope, true)),
+                            expanded_achievements: Some(&model.achievements),
+                            achievement_stick_scrolling: stick != 0.0, ..Default::default()
+                        }, Some(scale_pref));
+                        let g = detail_reveal(&ctx, &Page::Game(model.app_id), bp.page_focus_epoch);
+                        let focused = bp.focus.focused().map(|(r, _)| r);
+                        let moved = bp.focus.moved;
+                        let id = bp.focus.current;
+                        sc.target += stick;
+                        if let (true, Some(g), Some(id), Some((rect, Place::Page))) =
+                            (moved, g, id, bp.focus.focused()) {
+                            g.reveal(sc, id, rect);
+                        }
+                        sc.clamp(height, view.height());
+                        sc.pos = sc.target;
+                        observation = Some((g, focused, id, moved, action.is_none() && aux.is_none()));
+                    });
+                    textures.finish(&mut out);
+                    let result = observation.unwrap();
+                    assert!(result.4, "passive reading must not produce a page action");
+                    result
+                };
+
+                let other = start + 1;
+                bp.focus.current = Some(first_slice);
+                let (g, r, _, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                let g = g.expect("real native body geometry");
+                g.reveal(&mut sc, first_slice, r.expect("actual first slice"));
+                sc.pos = sc.target;
+                frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                direction.set(Some(Dir::Down));
+                let (_, _, id, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                assert_eq!(id, Some(source), "D-pad enters the actual second reading slice");
+                let (g, r, id, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                assert_eq!(id, Some(source));
+                assert!(g.unwrap().body.contains_rect(r.unwrap()), "source slice fully presented");
+                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_some());
+                // The newer unlock is first, pushing the stationary public
+                // item down one row, as ordered_disclosed_achievements does.
+                let mut newly_unlocked = model.achievements.remove(7);
+                newly_unlocked.unlocked = true;
+                newly_unlocked.unlock_time = Some(50);
+                model.achievements.insert(0, newly_unlocked);
+                model.achievements_unlocked += 1;
+                let target = id_at(&model.achievements, other);
+                let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &model, scope, true, true, 0.0);
+                assert_eq!(id, Some(target), "same public description, not same-name neighboring row");
+                assert!(moved, "distant row requires a real body reveal");
+                let (g, r, id, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                assert_eq!(id, Some(target));
+                assert!(g.unwrap().body.contains_rect(r.unwrap()), "new slice fully presented");
+
+                // A live second reorder during manual scrolling keeps the
+                // passive identity but cannot take over the user's viewport.
+                let before = sc.pos;
+                let mut second_unlock = model.achievements.remove(7);
+                second_unlock.unlocked = true;
+                second_unlock.unlock_time = Some(100);
+                model.achievements.insert(0, second_unlock);
+                model.achievements_unlocked += 1;
+                let moved_index = other + 1;
+                let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 12.0);
+                if moved_index < DETAIL_ACHIEVEMENT_PREVIEW_LIMIT || expanded {
+                    assert_eq!(id, Some(id_at(&model.achievements, moved_index)));
+                } else {
+                    // It left the preview. The old focus is not restored to a
+                    // guessed row and normal navigation reconciliation owns it.
+                    assert_eq!(id, Some(target));
+                    assert!(!bp.focus.exists(target));
+                }
+                assert!(!moved);
+                assert!((sc.pos - before - 12.0).abs() < 0.1);
+                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_none());
+
+                // Re-establish a fully presented read before every retirement
+                // negative so they cannot pass merely because no anchor existed.
+                for retirement in 0..4 {
+                    let index = 2usize;
+                    let old_id = id_at(&model.achievements, index);
+                    bp.focus.current = Some(old_id);
+                    let (g, r, _, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                    g.unwrap().reveal(&mut sc, old_id, r.unwrap());
+                    sc.pos = sc.target;
+                    frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                    assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_some());
+                    let mut new_model = model.clone();
+                    new_model.achievements.swap(index, index + 1);
+                    let mut changed_scope = scope;
+                    let interactive = retirement != 0;
+                    if retirement == 1 {
+                        changed_scope.language = if chinese { "english" } else { "schinese" };
+                    } else if retirement == 2 {
+                        new_model.app_id += 1;
+                        changed_scope.app = new_model.app_id;
+                    } else if retirement == 3 {
+                        new_model.active_tab = DetailTab::Community;
+                        changed_scope.tab = DetailTab::Community;
+                    }
+                    let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &new_model, changed_scope,
+                        interactive, false, 0.0);
+                    let new_id = achievement_read_row_id(new_model.app_id, epoch,
+                        Some((changed_scope, visit)), index + 1, &new_model.achievements[index + 1],
+                        true, achievement_read_list_generation(&new_model.achievements)).with(1usize);
+                    assert_ne!(id, Some(new_id));
+                    assert!(!moved);
+                    // The re-entry frame may not resurrect the unconsumed prior
+                    // anchor after covered / other-tab / other identity paint.
+                    let (_, _, id, moved, _) = frame(&mut bp, &mut sc, &new_model,
+                        changed_scope, interactive, false, 0.0);
+                    assert_ne!(id, Some(new_id));
+                    assert!(!moved);
+                }
+
+                // A prior unique public item becoming ambiguous at the same
+                // numeric index must not keep the old usable focus ID.
+                let index = 2usize;
+                let clean = id_at(&model.achievements, index);
+                bp.focus.current = Some(clean);
+                let (g, r, _, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                g.unwrap().reveal(&mut sc, clean, r.unwrap());
+                sc.pos = sc.target;
+                frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_some());
+                model.achievements[3].description = model.achievements[index].description.clone();
+                let (_, _, _, moved, _) = frame(&mut bp, &mut sc, &model, scope, true, true, 0.0);
+                assert!(!bp.focus.exists(clean) && !moved);
+                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_none());
+
+                // Re-establish a different real visible read slice; hiding it
+                // or taking the row out of the list cannot restore it.
+                let source_index = 1usize;
+                let read_id = id_at(&model.achievements, source_index);
+                bp.focus.current = Some(read_id);
+                let (g, r, _, _, _) = frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                g.unwrap().reveal(&mut sc, read_id, r.unwrap());
+                sc.pos = sc.target;
+                frame(&mut bp, &mut sc, &model, scope, true, false, 0.0);
+                // Retired row absent from the newly projected public list.
+                model.achievements.remove(source_index);
+                let (_, _, _, moved, _) = frame(&mut bp, &mut sc, &model, scope, true, true, 0.0);
+                assert!(!bp.focus.exists(read_id) && !moved);
+                assert!(ctx.data(|d| d.get_temp::<DetailAchievementReadPaint>(read_key)).is_none());
+            });
         }
     }
 
