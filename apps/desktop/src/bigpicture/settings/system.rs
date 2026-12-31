@@ -4598,18 +4598,21 @@ fn bt_needs_identity_marker(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::
     let name = bt_display_name(dev).to_lowercase();
     snap.devices.iter().filter(|other| bt_display_name(other).to_lowercase() == name).count() > 1
 }
-fn bt_identity_marker(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::BluetoothDeviceInfo,
-    ticket: &BtRowTicket) -> Option<Option<String>> {
+fn bt_identity_entry<'a>(snap: &'a BluetoothProbeSnapshot, dev: &bluez_manager::BluetoothDeviceInfo,
+    ticket: &BtRowTicket) -> Option<Option<&'a BtIdentityPresentation>> {
     let mut matches = snap.presented_identities.iter().filter(|entry| entry.ticket == *ticket);
     if let Some(entry) = matches.next() {
         if matches.next().is_some() { return None; }
-        let marker = entry.marker();
-        if bt_needs_identity_marker(snap, dev) && marker.is_none() { return None; }
-        return Some(marker);
+        if bt_needs_identity_marker(snap, dev) && !entry.marked { return None; }
+        return Some(Some(entry));
     }
     // A unique, named row is the existing presentation, not an invented
     // number. Ambiguous or nameless rows without a real witness are inert.
     (!bt_needs_identity_marker(snap, dev)).then_some(None)
+}
+fn bt_identity_marker(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::BluetoothDeviceInfo,
+    ticket: &BtRowTicket) -> Option<Option<String>> {
+    Some(bt_identity_entry(snap, dev, ticket)?.and_then(BtIdentityPresentation::marker))
 }
 // Keep the terminal fallback and the actual interactive device row on
 // the same identity gate. A raw Device1 or a status-only row is not enough.
@@ -4758,6 +4761,66 @@ mod w34_bt_row_ticket_tests {
         assert_eq!(observe_bt_identities(&ctx, scope, Some(9), &fresh, Some(at)).len(), 2);
         assert!(observe_bt_identities(&ctx, scope, None, &fresh, Some(at)).is_empty());
         assert_eq!(observe_bt_identities(&ctx, scope, Some(10), &fresh, Some(at)).len(), 2);
+    }
+
+    #[test]
+    fn w53_bt_elided_names_get_current_visit_ordinals_on_action_and_forget_rows() {
+        let at = Instant::now();
+        let mut bp = BigPicture::default();
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let mut roster = BtIdentityRoster::new(scope, 9);
+        let mut snap = w52_focus_snapshot(at, true, false);
+        for (i, (dev, witness)) in snap.devices.iter_mut().zip(&mut snap.witnesses).enumerate() {
+            dev.name = format!("{}{}", "W".repeat(100), if i == 0 { "A" } else { "B" });
+            dev.paired = true;
+            witness.paired = true;
+        }
+        let macs = [snap.devices[0].mac.clone(), snap.devices[1].mac.clone()];
+        let read = |bp: &BigPicture, snap: &BluetoothProbeSnapshot, mac: &str, now: Instant| {
+            let ticket = BtRowTicket::capture(snap, mac, now).unwrap();
+            let key = ticket.key();
+            let device = bluetooth_button_presentation(bp, &key, now).unwrap();
+            let forget = bluetooth_button_presentation(bp, &format!("bt-forget-{key}"), now).unwrap();
+            assert_eq!(device.identity, forget.identity);
+            assert!(!device.mark_full_name && !forget.mark_full_name);
+            let ordinal = device.identity.unwrap();
+            assert!(!ordinal.contains(mac));
+            (key, ordinal)
+        };
+        snap.presented_identities = roster.reconcile(&snap, at);
+        bp.settings.bt_cache = Some((at, snap.clone()));
+        let a = read(&bp, &snap, &macs[0], at);
+        let b = read(&bp, &snap, &macs[1], at);
+        assert_ne!(a.1, b.1);
+
+        let next = at + Duration::from_millis(10);
+        snap.sampled_at = Some(next);
+        snap.devices.reverse();
+        snap.witnesses.reverse();
+        snap.devices[0].rssi = Some(-38);
+        snap.devices[1].rssi = Some(-81);
+        snap.presented_identities = roster.reconcile(&snap, next);
+        bp.settings.bt_cache = Some((next, snap.clone()));
+        assert_eq!(read(&bp, &snap, &macs[0], next).1, a.1);
+        assert_eq!(read(&bp, &snap, &macs[1], next).1, b.1);
+        assert!(bluetooth_button_presentation(&bp, &a.0, next).is_none());
+        let old = read(&bp, &snap, &macs[1], next).0;
+
+        let last = next + Duration::from_millis(10);
+        snap.sampled_at = Some(last);
+        snap.witnesses[0].owner = ":1.99".into();
+        snap.presented_identities = roster.reconcile(&snap, last);
+        bp.settings.bt_cache = Some((last, snap.clone()));
+        assert_ne!(read(&bp, &snap, &macs[1], last).1, b.1);
+        assert!(bluetooth_button_presentation(&bp, &old, last).is_none());
+        snap.devices[0].name = snap.devices[1].name.clone();
+        snap.presented_identities = roster.reconcile(&snap, last);
+        bp.settings.bt_cache = Some((last, snap.clone()));
+        for dev in &snap.devices {
+            let key = BtRowTicket::capture(&snap, &dev.mac, last).unwrap().key();
+            assert!(bluetooth_button_presentation(&bp, &key, last).unwrap().mark_full_name);
+        }
     }
 
     #[test]
@@ -7870,7 +7933,9 @@ pub(super) struct BtButtonPresentation {
     pub(super) name: String,
     pub(super) action: String,
     pub(super) battery: Option<u8>,
+    // Exact visit ordinal is available to the painter even for unique full names.
     pub(super) identity: Option<String>,
+    pub(super) mark_full_name: bool,
 }
 
 pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Instant)
@@ -7885,7 +7950,9 @@ pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Ins
         let expected = if forget { format!("bt-forget-{}", ticket.key()) } else { ticket.key() };
         if expected != key || (forget && !dev.paired) { return None; }
         let name = bt_display_name(dev);
-        let identity = bt_identity_marker(snap, dev, &ticket)?;
+        let entry = bt_identity_entry(snap, dev, &ticket)?;
+        let identity = entry.map(|entry| format!("#{}", entry.ordinal));
+        let mark_full_name = entry.is_some_and(|entry| entry.marked);
         let action = if forget { t!("Forget").to_owned() } else if dev.connected {
             format!("{} · {}", t!("Connected"), ticket.mode.label(None))
         } else if dev.paired {
@@ -7906,7 +7973,7 @@ pub(super) fn bluetooth_button_presentation(bp: &BigPicture, key: &str, now: Ins
         };
         let battery = dev.battery_pct.filter(|pct|
             !forget && !ticket.mode.needs_pair_session() && *pct <= 100);
-        Some(BtButtonPresentation { name, action, battery, identity })
+        Some(BtButtonPresentation { name, action, battery, identity, mark_full_name })
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
