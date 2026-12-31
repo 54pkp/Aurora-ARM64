@@ -581,9 +581,25 @@ mod tests {
         Scope { owner, epoch, app, visit: Id::new(visit) }
     }
 
+    fn license(scope: Scope, turn: u64, apps: Option<&[AppId]>) -> client::Event {
+        client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
+            owner: scope.owner, epoch: scope.epoch, turn,
+            apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
+        })
+    }
+
+    // The catalog actor opens the turn before it publishes its personal app set.
+    // A loaded library, or an unsolicited completion alone, is not ownership.
+    fn publish_license(state: &mut State, scope: Scope, ids: &[AppId]) {
+        state.apply(&license(scope, 1, None));
+        assert!(!scope.current(state));
+        state.apply(&license(scope, 1, Some(ids)));
+        assert!(scope.current(state));
+    }
+
     #[test]
     fn m34f_cancelled_privacy_scroll_rejects_old_scope_frame_and_readback() {
-        use client::{CurrentCatalogLicense, Event, Link};
+        use client::{Event, Link};
         let live = scope(7, 9, 42, 1);
         let opener = Id::new("m34f-opener");
         let layout = Id::new("m34f-layout");
@@ -594,9 +610,7 @@ mod tests {
         state.apply(&Event::Apps(vec![
             model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
         ]));
-        state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
-            owner: 7, epoch: 9, turn: 1, apps: Some(std::sync::Arc::new([42].into_iter().collect())),
-        }));
+        publish_license(&mut state, live, &[42]);
         let status = Status::Ready { private: false, dlc: 0, mixed: false };
         let opened = |state: &State, pos, target| {
             let mut panel = Panel::default();
@@ -650,6 +664,18 @@ mod tests {
         let mut retired = cancelled(&state, 36.0, 51.0);
         retired.enter(None, 12);
         assert!(retired.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+
+        // A fresh catalog turn withdraws the old proof even within the same
+        // visit. Neither a late completion nor recovery can replay Cancel.
+        let mut superseded = cancelled(&state, 36.0, 51.0);
+        state.apply(&license(live, 2, None));
+        state.apply(&license(live, 1, Some(&[42])));
+        assert!(!live.current(&state));
+        assert!(superseded.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+        state.apply(&license(live, 2, Some(&[42])));
+        assert!(live.current(&state));
+        assert!(superseded.take_cancelled_parent_scroll(Some(live), &state, 12).is_none());
+        assert!(superseded.take_test_confirm_writes().is_empty());
 
         let mut offline = cancelled(&state, 36.0, 51.0);
         let mut switched = cancelled(&state, 36.0, 51.0);
@@ -752,7 +778,7 @@ mod tests {
 
     #[test]
     fn m24l_private_game_confirmation_requires_matching_published_readback() {
-        use client::{CurrentCatalogLicense, Event, Link};
+        use client::{Event, Link};
         let public = Status::Ready { private: false, dlc: 2, mixed: false };
         let private = Status::Ready { private: true, dlc: 2, mixed: false };
         let mixed_private = Status::Ready { private: true, dlc: 2, mixed: true };
@@ -793,16 +819,18 @@ mod tests {
             model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
             model::OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() },
         ]));
-        let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
-            CurrentCatalogLicense {
-                owner, epoch, turn,
-                apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
-            },
-        );
-        state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+        let live = scope(7, 9, 42, 1);
+        let mut unsolicited = Panel::default();
+        unsolicited.enter(Some(live), 1);
+        unsolicited.inject_test_status(live, mixed_private);
+        state.apply(&license(live, 1, Some(&[42, 100, 101])));
+        assert!(!live.current(&state));
+        assert!(!unsolicited.begin_review(live, &state, 1, Id::new("unsolicited"), true));
+        assert!(!unsolicited.reviewing());
+        assert!(unsolicited.take_test_confirm_writes().is_empty());
+        publish_license(&mut state, live, &[42, 100, 101]);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Client::from_sender(tx);
-        let live = scope(7, 9, 42, 1);
         let align_opener = Id::unique("fixture-align");
         let invert_opener = Id::unique("fixture-invert");
 
@@ -876,7 +904,7 @@ mod tests {
         state.apply(&Event::Apps(vec![
             model::OwnedApp { app_id: 42, kind: "game".into(), ..Default::default() },
         ]));
-        state.apply(&receipt(8, 10, 1, &[42]));
+        publish_license(&mut state, scope(8, 10, 42, 2), &[42]);
         assert!(!panel.confirm(Some(live), &state, &client, 8, rev_before_switch));
         assert!(panel.take_test_confirm_writes().is_empty());
         assert_eq!(panel.status(&state), Status::Unavailable);
@@ -894,7 +922,7 @@ mod tests {
 
     #[test]
     fn w53_private_game_discloses_unconfirmed_write_after_timeout() {
-        use client::{CurrentCatalogLicense, Event, Link};
+        use client::{Event, Link};
         use client::profile_edit::private_apps::{PrivateAppChangeError as C, PrivateAppError as R};
 
         let mut state = State::default();
@@ -904,11 +932,8 @@ mod tests {
         state.apply(&Event::Apps(vec![model::OwnedApp {
             app_id: 42, kind: "game".into(), ..Default::default()
         }]));
-        state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
-            owner: 7, epoch: 9, turn: 1,
-            apps: Some(std::sync::Arc::new([42].into_iter().collect())),
-        }));
         let live = scope(7, 9, 42, 1);
+        publish_license(&mut state, live, &[42]);
         assert!(live.current(&state));
 
         assert_eq!(error_status(PrivateAppActorError::Read(R::Timeout)), Status::TimedOut);
