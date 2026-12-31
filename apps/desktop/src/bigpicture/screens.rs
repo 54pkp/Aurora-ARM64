@@ -18702,12 +18702,22 @@ mod m30zp_screens_anchor_tests {
                             render(app, &mut bp, 123.0, None, false, false,
                                 vec![egui::Event::PointerMoved(center), contact(egui::TouchPhase::Start), pointer(true)]);
                             assert!(queued().is_none(), "finger down must not send");
+                            // The one-second contact is a long press, not a tap.
+                            // Preserve it as a negative before the separate fresh tap.
+                            render(app, &mut bp, 123.9, None, false, false, vec![]);
                             render(app, &mut bp, 124.0, None, false, false,
+                                vec![contact(egui::TouchPhase::End), pointer(false)]);
+                            assert!(queued().is_none(), "release after a long press must not send");
+                            render(app, &mut bp, 124.1, None, false, false,
+                                vec![egui::Event::PointerMoved(center), contact(egui::TouchPhase::Start), pointer(true)]);
+                            assert!(queued().is_none(), "a new touch down is still not a tap");
+                            render(app, &mut bp, 124.16, None, false, false,
                                 vec![contact(egui::TouchPhase::End), pointer(false)]);
                         } else {
                             render(app, &mut bp, 124.0, Some(id), true, true, vec![]);
                         }
-                        let fourth = queued().expect("fresh explicit Retry enqueues the real fourth ranked attempt");
+                        let fourth = queued().unwrap_or_else(|| panic!(
+                            "fresh explicit Retry enqueues the real fourth ranked attempt (touch={touch})"));
                         assert!(fourth.attempt > third.attempt);
                         assert_eq!((fourth.owner, fourth.launch_epoch, fourth.language.as_str()),
                             (third.owner, third.launch_epoch, third.language.as_str()));
@@ -19060,6 +19070,11 @@ mod m30zp_screens_anchor_tests {
                                 (activated.then_some(*action), pos)
                             })
                     };
+                    // Entering Downloads retires the previous page geometry. The
+                    // arrival press can reveal the logical row, but cannot move it.
+                    let (arrival, _) = row_frame(&mut bp, true, 9_u64, vec![], true);
+                    assert!(arrival.is_none(), "a stale arrival press must not promote");
+                    assert!(bp.focus.exists(key), "the arrival actually registered the row");
                     let (quiet, pos) = row_frame(&mut bp, true, 9_u64, vec![], false);
                     assert!(quiet.is_none());
                     assert_eq!(row_frame(&mut bp, true, 9, vec![], true).0, Some(Re5DownloadAction::Move(1,0)));
@@ -19142,6 +19157,11 @@ mod m30zp_screens_anchor_tests {
                             textures.finish(&mut out);
                             result.unwrap()
                         };
+                        // On page arrival the logical focus exists without a
+                        // prior paint. A footer action must not borrow the old page.
+                        let (_, arrival_footer, _, active, empty) =
+                            row_frame(&mut bp, client::Link::Online, false, true, true, vec![]);
+                        assert!(arrival_footer.is_none() && !active && empty);
                         let (online, online_footer, online_lease, active, empty) =
                             row_frame(&mut bp, client::Link::Online, false, true, false, vec![]);
                         let original = i18n::steam_loc_or("#Downloads_MoveToTop_Tooltip", "Download now");
@@ -31336,8 +31356,25 @@ mod re5_download_tests {
                     let layout = layout.unwrap();
                     assert!(layout.net_bar.is_none() && layout.disk_bar.is_none());
                     assert_eq!(percent, Some(50));
-                    assert!(!shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r)
-                        if r.fill == ssv::STEAM_DOWNLOAD_DISK_GREEN || r.fill == ssv::STEAM_DOWNLOAD_NET_BLUE)));
+                    // The disk legend's tiny green key remains visible while
+                    // paused. It is not evidence that the disk is still writing.
+                    // Reject every active fill except that single clipped marker.
+                    let legend = layout.stat_cells[0].union(layout.stat_cells[2]);
+                    let mut disk_keys = 0;
+                    for c in &shapes {
+                        if let egui::Shape::Rect(r) = &c.shape {
+                            assert_ne!(r.fill, ssv::STEAM_DOWNLOAD_NET_BLUE, "paused network fill");
+                            if r.fill == ssv::STEAM_DOWNLOAD_DISK_GREEN {
+                                disk_keys += 1;
+                                assert!(legend.expand(0.01).contains_rect(c.clip_rect)
+                                    && c.clip_rect.expand(0.01).contains_rect(r.rect)
+                                    && r.rect.width() <= 14.0 * scale + 0.01
+                                    && r.rect.height() <= 2.0 * scale + 0.01,
+                                    "active disk progress leaked outside the legend marker");
+                            }
+                        }
+                    }
+                    assert!(disk_keys <= 1, "a paused legend cannot carry a second disk fill");
                     let band = layout.fallback_status_rect;
                     let track = Rect::from_min_size(pos2((band.right() - 217.0*scale).max(band.left()), band.center().y + 6.0*scale),
                         vec2(band.width().min(217.0*scale), (4.0*scale).max(2.0)));
