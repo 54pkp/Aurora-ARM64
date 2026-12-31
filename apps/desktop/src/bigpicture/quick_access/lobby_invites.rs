@@ -190,6 +190,8 @@ pub(super) struct Picker {
     lost_room: Option<RoomReadback>, // display-only, never a review or authority
     choice_focus: Option<ChoiceFocus>,
     returned_submission: Option<(SteamId, ReturnedSubmission)>,
+    #[cfg(test)]
+    prepare_rejection: Option<test_support::PrepareRejection>,
 }
 impl Picker {
     pub(super) fn is_open(&self) -> bool { !matches!(self.stage, Stage::Closed) }
@@ -367,7 +369,15 @@ impl Picker {
                 self.list_scroll=safe_scroll(scroll);
                 let wake=ctx.clone();
                 // Read-only actor proof, never send.
-                self.stage=match client.try_prepare_lobby_invite(state,id,move||wake.request_repaint()){
+                let prepare = || client.try_prepare_lobby_invite(state, id, move || wake.request_repaint());
+                #[cfg(not(test))]
+                let prepared = prepare();
+                #[cfg(test)]
+                let prepared = match &mut self.prepare_rejection {
+                    Some(rejection) => Err(rejection.reject(id)),
+                    None => prepare(),
+                };
+                self.stage=match prepared{
                     Ok(pending)=>Stage::Preparing(id,PendingInvite::Live(pending)),Err(result)=>Stage::Result(id,prepare_failure(result)),
                 };
                 Navigation{focus:back,scroll:0.0}
@@ -776,11 +786,7 @@ mod tests{
         assert_eq!(safe_scroll(f32::NAN),0.0);
     }
 
-    #[test]
-    fn w53_lobby_invite_awaiting_disables_choose_and_submitting_cancel_is_truthful() {
-        use crate::test_textures::FrameTextures;
-        use super::super::{DrawerRows, Focus, Place, Theme};
-
+    fn invite_picker_fixture() -> (Visit, State, Scope, Vec<Candidate>) {
         let visit = Visit {
             drawer: 1, visit: 2, page: 3, login: 4,
             game_instance: 5, wake: 6, viewport: ViewportId::ROOT,
@@ -809,6 +815,54 @@ mod tests{
             Candidate { id: 20, name: "Alice".into(), presence: "Online".into(), online: true, favorite: true },
             Candidate { id: 21, name: "Bob".into(), presence: "Online".into(), online: true, favorite: false },
         ];
+        (visit, state, scope, candidates)
+    }
+
+    #[test]
+    fn w53_lobby_invite_prepare_rejections_are_distinct_and_scope_bound() {
+        let (_, mut state, scope, candidates) = invite_picker_fixture();
+        let ctx = egui::Context::default();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(cmd_tx);
+        let mut picker = Picker {
+            scope: Some(scope),
+            stage: Stage::Choose,
+            ..Default::default()
+        };
+
+        // The Picker fixture's synthetic presentation proof is not opaque
+        // actor launch evidence. The actual client denies before enqueueing.
+        assert!(state.stop_review_ticket(42).is_none());
+        let denied = picker.apply(&state, &client, &ctx, &candidates, Action::Choose(20), 0.0);
+        assert_eq!(
+            denied.map(|nav| (nav.focus, nav.scroll)),
+            Some((activity::lobby_action_id(Action::Back), 0.0))
+        );
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::Denied)));
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Stale generation and absent recipient never reach the explicit
+        // queue-refusal fixture. A new valid choice observes that result once.
+        picker.stage = Stage::Choose;
+        picker.prepare_rejection = Some(test_support::PrepareRejection::new(20));
+        state.playing_revision += 1;
+        assert!(picker.apply(&state, &client, &ctx, &candidates, Action::Choose(20), 0.0).is_none());
+        state.playing_revision -= 1;
+        assert!(picker.apply(&state, &client, &ctx, &candidates, Action::Choose(22), 0.0).is_none());
+        assert_eq!(picker.prepare_rejection.as_ref().unwrap().calls(), 0);
+        assert!(picker.apply(&state, &client, &ctx, &candidates, Action::Choose(20), 0.0).is_some());
+        assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
+        assert!(picker.apply(&state, &client, &ctx, &candidates, Action::Choose(20), 0.0).is_none());
+        assert_eq!(picker.prepare_rejection.take().unwrap().calls(), 1);
+        assert!(cmd_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_lobby_invite_awaiting_disables_choose_and_submitting_cancel_is_truthful() {
+        use crate::test_textures::FrameTextures;
+        use super::super::{DrawerRows, Focus, Place, Theme};
+
+        let (visit, mut state, scope, candidates) = invite_picker_fixture();
         let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(cmd_tx);
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
@@ -873,6 +927,9 @@ mod tests{
         picker.scope = Some(scope);
         picker.filter = Filter::Online;
         picker.list_scroll = 96.0;
+        // Exercise a synchronous queue refusal, without minting a transport
+        // ticket or letting a synthetic fixture queue even a read request.
+        picker.prepare_rejection = Some(test_support::PrepareRejection::new(20));
         picker.stage = Stage::Submitting(20, PendingInvite::Test(pre_pending));
         let pre_nav = picker.back().unwrap();
         assert!(pre_handle.was_retired_before_handoff());
@@ -964,6 +1021,7 @@ mod tests{
         assert_eq!(nav_chosen, Some((back_id, 0.0)));
         assert!(matches!(picker.stage, Stage::Result(20, LobbyInviteStatus::QueueRejected)));
         assert!(picker.returned_submission.is_none());
+        assert_eq!(picker.prepare_rejection.take().unwrap().calls(), 1);
         assert!(cmd_rx.try_recv().is_err());
 
         // Stage::Submitting eligibility loss:
@@ -1037,6 +1095,29 @@ mod test_support {
         Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     };
+
+    // Failure-only test seam. The production launch proof stays opaque and
+    // this mechanism cannot create a pending request, offer or send.
+    pub(super) struct PrepareRejection {
+        recipient: SteamId,
+        calls: usize,
+    }
+
+    impl PrepareRejection {
+        pub(super) fn new(recipient: SteamId) -> Self {
+            Self { recipient, calls: 0 }
+        }
+
+        pub(super) fn reject(&mut self, recipient: SteamId) -> LobbyInviteStatus {
+            assert_eq!(recipient, self.recipient);
+            self.calls += 1;
+            LobbyInviteStatus::QueueRejected
+        }
+
+        pub(super) fn calls(&self) -> usize {
+            self.calls
+        }
+    }
 
     const QUEUED: u8 = 0;
     const RETIRED: u8 = 1;
