@@ -5193,6 +5193,9 @@ pub(super) struct W21BodyInput {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum W21BodyActivation { None, Pointer, Confirm }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum W21StorageTabStep { Blocked, Reveal, Select }
+
 #[derive(Clone, Copy)]
 struct W21BodyPointer {
     id: Id,
@@ -5336,6 +5339,40 @@ impl W21BodyInput {
         (self.active && visible && !self.scrolling
             && !ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released()))
             .then_some(delta)
+    }
+
+    // Storage pills always require the entire target, not a partial
+    // control or stale scrolled rectangle. Return the actual consumed
+    // reveal edge so the host can reserve that exact logical destination.
+    pub(super) fn storage_tab_step(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, clip: Rect)
+        -> W21StorageTabStep
+    {
+        use W21StorageTabStep as Step;
+        if !self.native { return Step::Select; }
+        if !self.active || !hit.focused || !ui.is_enabled() || !ui.is_visible()
+            || ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released())
+            || !self.first_edge(ui.ctx()) {
+            return Step::Blocked;
+        }
+        let clip = clip.intersect(self.clip).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
+        let Some(target) = w21_body_target(row, None, clip) else { return Step::Blocked; };
+        if !clip.contains_rect(target) {
+            if target.left() >= clip.left() && target.right() <= clip.right() {
+                self.reveal.set(Some((id,target)));
+                return Step::Reveal;
+            }
+            return Step::Blocked;
+        }
+        if self.scrolling { Step::Blocked } else { Step::Select }
+    }
+
+    pub(super) fn retire_storage_tab_pointer(ctx: &egui::Context, ids: &[Id]) {
+        let key = Id::unique(("w21-settings-body-pointer", ctx.viewport_id()));
+        ctx.data_mut(|d| {
+            if d.get_temp::<W21BodyPointer>(key).is_some_and(|lease| ids.contains(&lease.id)) {
+                d.remove::<W21BodyPointer>(key);
+            }
+        });
     }
 
     #[allow(clippy::too_many_arguments)]

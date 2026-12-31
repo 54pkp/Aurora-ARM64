@@ -321,6 +321,71 @@ fn storage_tab_neighbor(i:usize,len:usize,forward:bool)->Option<usize>{
     if forward{i.checked_add(1).filter(|&next|next<len)}else{i.checked_sub(1)}
 }
 
+// A revealed volume tab is not the selected volume. The marker is only
+// a one-step navigation reservation for the exact already-presented roster.
+// Its geometry is in unscrolled coordinates so an intentional scroll may
+// uncover the target without giving a stale receipt a new destination.
+#[derive(Clone)]
+struct StorageTabStepScope {
+    session: egui::Id,
+    viewport: egui::ViewportId,
+    selected: host::storage_details::VolumeKey,
+    roster: Vec<host::storage_details::VolumeKey>,
+    geometry: egui::Rect,
+    clip: egui::Rect,
+    per_row: usize,
+    gap: f32,
+    paint: egui::Id,
+}
+fn storage_tab_exact_volume(a: &host::storage_details::VolumeKey,
+    b: &host::storage_details::VolumeKey) -> bool {
+    a.root == b.root && a.mount.canonical == b.mount.canonical
+        && a.mount.dev == b.mount.dev && a.mount.inode == b.mount.inode
+        && a.mount.mount == b.mount.mount && a.receipt == b.receipt
+}
+impl StorageTabStepScope {
+    fn matches(&self, next: &Self) -> bool {
+        self.session == next.session && self.viewport == next.viewport
+            && self.geometry == next.geometry && self.clip == next.clip
+            && self.per_row == next.per_row && self.gap == next.gap && self.paint == next.paint
+            && storage_tab_exact_volume(&self.selected, &next.selected)
+            && self.roster.len() == next.roster.len()
+            && self.roster.iter().zip(&next.roster).all(|(a,b)| storage_tab_exact_volume(a,b))
+    }
+    fn pointer_scope(&self, target: &host::storage_details::VolumeKey) -> egui::Id {
+        // Existing W21 lease additionally requires the identical actual hit
+        // rect, visibility, and continuous press/release. Include receipts,
+        // not only mount-derived tab IDs, in the identity of this contact.
+        let rect_bits = |r: egui::Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+        egui::Id::unique((self.session, self.viewport, self.paint,
+            self.selected.tab_id(), self.selected.receipt, target.tab_id(), target.receipt,
+            rect_bits(self.geometry), rect_bits(self.clip), self.per_row, self.gap.to_bits()))
+    }
+}
+#[derive(Clone)]
+struct StorageTabReveal {
+    scope: StorageTabStepScope,
+    target: host::storage_details::VolumeKey,
+    forward: bool,
+    frame: u64,
+}
+fn storage_tab_reveal_key() -> egui::Id { egui::Id::unique("w53-storage-tab-reveal-step") }
+impl StorageTabReveal {
+    fn matching_target(&self, next: &StorageTabStepScope, frame: u64, origin: Option<egui::Id>) -> Option<usize> {
+        if self.frame.checked_add(1) != Some(frame) || !self.scope.matches(next)
+            || origin != Some(self.target.tab_id()) { return None; }
+        let mut hits = next.roster.iter().enumerate()
+            .filter(|(_, key)| storage_tab_exact_volume(&self.target, key));
+        let (index, _) = hits.next()?;
+        hits.next().is_none().then_some(index)
+    }
+}
+fn storage_tab_step_destination(pending: Option<(usize,bool)>, direction: Option<bool>,
+    horizontal: Option<usize>, shoulder: Option<usize>) -> Option<usize> {
+    pending.filter(|(_, forward)| Some(*forward) == direction)
+        .map(|(index, _)| index).or(horizontal).or(shoulder)
+}
+
 fn current_storage_stamp(ctx: &egui::Context, bp: &crate::bigpicture::BigPicture) -> Option<StorageFooterStamp> {
     let (key, _, _) = storage_footer_keys(ctx);
     let stamp = ctx.data(|data| data.get_temp::<StorageFooterStamp>(key))?;
@@ -440,6 +505,152 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
             });
             crate::test_textures::finish_frame(&ctx, &mut output);
         }
+    }
+
+    // The same distinct, long-name mount identities exercise the production
+    // pending-step reducer and actual W21 control admission. No volume backend
+    // operations, preferences, account or filesystem reads in the fixture.
+    use host::dropdowns::{W21BodyInput, W21StorageTabStep as Step, W21BodyActivation};
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for scale in [1.0f32, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let view = egui::Rect::from_min_size(egui::pos2(0.,0.),egui::vec2(440.,380.));
+                let clip = egui::Rect::from_min_size(egui::pos2(20.,20.),egui::vec2(230.,180.));
+                let h = (50.0 * scale).max(steam_skin_settings::MIN_TOUCH_TARGET_PX);
+                let fully_shown = egui::Rect::from_min_size(egui::pos2(clip.left(),clip.top()+10.),
+                    egui::vec2(200.,h));
+                let clipped = fully_shown.translate(egui::vec2(0.,clip.bottom()-fully_shown.bottom()+1.));
+                let scope = StorageTabStepScope {
+                    session: egui::Id::new(("synthetic-visit-owner",7u64,8u64,9u64)),
+                    viewport: egui::ViewportId::ROOT, selected: tabs[0].key.clone(),
+                    roster: tabs.iter().map(|tab| tab.key.clone()).collect(),
+                    geometry: fully_shown, clip, per_row: 1, gap: 5.0*scale,
+                    paint: egui::Id::new((scale.to_bits(), lang.steam_name())),
+                };
+                let mut focus = Focus::default();
+                let mut pending: Option<StorageTabReveal> = None;
+                let mut selected = None;
+                for (phase, (shown, scrolling)) in [(clipped,false),(fully_shown,false),
+                    (fully_shown,true),(fully_shown,false)].into_iter().enumerate() {
+                    let mut evidence = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), focused: true, ..Default::default()
+                    }, |ui| {
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let origin = if phase == 0 { ids[0] } else { ids[1] };
+                        let candidate = pending.as_ref().and_then(|p|
+                            p.matching_target(&scope, frame, Some(origin)).map(|idx| (idx,p.forward)));
+                        let direction = (phase != 1).then_some(true);
+                        let naive = direction.and_then(|_| storage_tab_neighbor(if phase==0 {0}else{1},3,true));
+                        let step = storage_tab_step_destination(candidate, direction, naive, None);
+                        focus.begin(ui, None, false);
+                        focus.current = Some(ids[1]);
+                        let body = W21BodyInput { native:true, active:true, scrolling,
+                            direction: direction.map(|_| crate::bigpicture::focus::Dir::Right),
+                            clip, reveal: std::cell::Cell::new(None) };
+                        let hit = body.focus_item(&mut focus, ui, ids[1], shown, clip);
+                        // Render the actual target; the step gate shares its
+                        // precise painted geometry and focus response.
+                        ui.painter().with_clip_rect(shown.intersect(clip)).rect_filled(
+                            shown, 0.0, egui::Color32::from_gray(60));
+                        let result = step.map(|index| {
+                            let result = body.storage_tab_step(ui, ids[index], &hit, shown, clip);
+                            if result == Step::Reveal {
+                                pending = Some(StorageTabReveal { scope:scope.clone(),
+                                    target:tabs[index].key.clone(), forward:true, frame });
+                            } else if result == Step::Select {
+                                selected = Some(index);
+                                pending = None;
+                            }
+                            result
+                        });
+                        if result != Some(Step::Select) && result != Some(Step::Reveal)
+                            && let Some(p) = pending.as_mut() { p.frame = frame; }
+                        let neutral = if phase == 1 {
+                            body.activate_scoped(ui, ids[1], &hit, shown, None, clip,
+                                Some(scope.pointer_scope(&tabs[1].key)))
+                        } else { W21BodyActivation::None };
+                        evidence = Some((step,result,body.reveal.get(),neutral,selected));
+                        focus.end(&[ids[1]], ids[1]);
+                    });
+                    crate::test_textures::finish_frame(&ctx,&mut out);
+                    let (step,result,reveal,neutral,selected) = evidence.unwrap();
+                    match phase {
+                        0 => {
+                            assert_eq!(step,Some(1));
+                            assert_eq!(result,Some(Step::Reveal));
+                            assert_eq!(reveal,Some((ids[1],clipped)));
+                            assert_eq!(selected,None);
+                        }
+                        1 => {
+                            assert_eq!(step,None);
+                            assert_eq!(result,None);
+                            assert_eq!(neutral,W21BodyActivation::None);
+                            assert_eq!(selected,None);
+                        }
+                        2 => {
+                            assert_eq!(step,Some(1));
+                            assert_eq!(result,Some(Step::Blocked));
+                            assert_eq!(selected,None);
+                        }
+                        _ => {
+                            assert_eq!(step,Some(1),"second fresh right cannot skip B for C");
+                            assert_eq!(result,Some(Step::Select));
+                            assert_eq!(selected,Some(1));
+                        }
+                    }
+                }
+                assert!(pending.is_none());
+
+                // Independent, genuinely focused A admits the same now-whole
+                // painted B via the unchanged W21 confirmation path rather than
+                // minting a directional step or selecting a neighbor.
+                let mut admitted = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(view), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.current = Some(ids[1]);
+                    focus.begin(ui, None, true);
+                    let body = W21BodyInput { native:true, active:true, scrolling:false,
+                        direction:None, clip, reveal:std::cell::Cell::new(None) };
+                    let hit = body.focus_item(&mut focus, ui, ids[1], fully_shown, clip);
+                    admitted = Some(body.activate_scoped(ui, ids[1], &hit, fully_shown, None, clip,
+                        Some(scope.pointer_scope(&tabs[1].key))));
+                    focus.end(&[ids[1]], ids[1]);
+                });
+                crate::test_textures::finish_frame(&ctx,&mut out);
+                assert_eq!(admitted,Some(W21BodyActivation::Confirm));
+
+                // Stale receipt, mount, roster, viewport, visit and aperture
+                // must not confer continuation even if the logical ID matches.
+                let old = StorageTabReveal { scope:scope.clone(), target:tabs[1].key.clone(),
+                    forward:true, frame:20 };
+                assert_eq!(old.matching_target(&scope,21,Some(ids[1])),Some(1));
+                let mut wrong = scope.clone(); wrong.roster[1].receipt += std::time::Duration::from_millis(1);
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.roster[1].mount.inode += 1;
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.roster.swap(1,2);
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.selected = tabs[2].key.clone();
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.clip = wrong.clip.translate(egui::vec2(0.,1.));
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.viewport = egui::ViewportId::from_hash_of("new-viewport");
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                let mut wrong = scope.clone(); wrong.session = egui::Id::new("next-visit");
+                assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
+                assert!(old.matching_target(&scope,22,Some(ids[1])).is_none());
+                assert!(old.matching_target(&scope,21,Some(ids[0])).is_none());
+                assert_eq!(storage_tab_step_destination(Some((1,true)),Some(false),Some(0),None),Some(0));
+                assert_eq!(storage_tab_step_destination(Some((1,true)),Some(true),None,Some(1)),Some(1));
+                assert_eq!(storage_tab_step_destination(None,Some(true),Some(1),None),Some(1));
+                assert_eq!(storage_tab_step_destination(None,Some(false),None,None),None);
+            }
+        });
     }
 }
 
@@ -6328,6 +6539,11 @@ mod row_renderer {
             let column = RowColumn { x, width };
             let mut picked: Option<Act> = None;
             let mut volume_pick = None;
+            // Consume the preceding-frame reservation once. If this pass no
+            // longer paints StorageTabs, nothing can republish it.
+            let mut storage_tab_prior = if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                ui.ctx().data_mut(|d| d.remove_temp::<super::StorageTabReveal>(super::storage_tab_reveal_key()))
+            } else { None };
             let mut storage_volume_in_pass = None;
             let mut storage_other_info_scope = None;
             let mut storage_other_hover = None;
@@ -7544,26 +7760,88 @@ mod row_renderer {
                         let per_row = (((wide + gap) / (w + gap)).floor() as usize).max(1);
                         let ids: Vec<Id> = tabs.iter().map(|tab| tab.key.tab_id()).collect();
                         let source = bp.focus.direction_source().map(|(id, _)| id);
-                        let horizontal = match (source.and_then(|id| ids.iter().position(|x| *x == id)), dir) {
-                            (Some(i), Some(Dir::Left)) => storage_tab_neighbor(i,ids.len(),false),
-                            (Some(i), Some(Dir::Right)) => storage_tab_neighbor(i,ids.len(),true),
+                        let horizontal_origin = source.and_then(|id| ids.iter().position(|x| *x == id));
+                        let horizontal_dir = match (horizontal_origin, dir) {
+                            (Some(_), Some(Dir::Left)) => Some(false),
+                            (Some(_), Some(Dir::Right)) => Some(true),
                             _ => None,
                         };
+                        let horizontal = horizontal_origin.zip(horizontal_dir)
+                            .and_then(|(i, forward)| storage_tab_neighbor(i, ids.len(), forward));
                         let current = tabs.iter().position(|tab| tab.key == selected);
-                        let shoulder = match (current, f.lb, f.rb) {
-                            (Some(i), true, false) => storage_tab_neighbor(i,tabs.len(),false),
-                            (Some(i), false, true) => storage_tab_neighbor(i,tabs.len(),true),
+                        let shoulder_dir = match (current, f.lb, f.rb) {
+                            (Some(_), true, false) => Some(false),
+                            (Some(_), false, true) => Some(true),
                             _ => None,
                         };
+                        let shoulder = current.zip(shoulder_dir)
+                            .and_then(|(i, forward)| storage_tab_neighbor(i, tabs.len(), forward));
+                        let direction = horizontal_dir.or(shoulder_dir);
                         let enabled = !skin_overlay && child.is_enabled() && !settings_dropdown_open(bp)
                             && body_input.active && w>=steam_skin_settings::MIN_TOUCH_TARGET_PX
                             && h>=steam_skin_settings::MIN_TOUCH_TARGET_PX;
-                        let step = if enabled { horizontal.or(shoulder) } else { None };
-                        let mixed_confirm = if let Some(i) = step {
-                            bp.focus.redirect_direction(ids[i]);
-                            // A combined with an explicit volume change cannot launch an old card.
-                            bp.focus.take_press()
-                        } else { false };
+                        let ctx = child.ctx();
+                        let frame = ctx.cumulative_frame_nr();
+                        let clip = row_clip.intersect(child.clip_rect()).intersect(ctx.content_rect());
+                        let native_reservation = body_input.native && steam_skin && steam_launcher && section == STORAGE
+                            && bp.page() == Page::Settings && bp.settings.storage_detail_parent.is_none()
+                            && !skin_overlay && !settings_dropdown_open(bp) && child.is_enabled() && child.is_visible()
+                            && ctx.viewport_id() == egui::ViewportId::ROOT && ctx.current_pass_index() == 0
+                            && !ctx.will_discard() && crate::bigpicture::handoff::focused(ctx);
+                        let state = &f.app.state;
+                        let scope = super::StorageTabStepScope {
+                            session: Id::unique((crate::offline_ui::session_owner(state), state.steam_id,
+                                state.launch_epoch, state.connection_attempt, bp.page_focus_epoch, bp.page_since.to_bits())),
+                            viewport: ctx.viewport_id(), selected: selected.clone(),
+                            roster: tabs.iter().map(|t| t.key.clone()).collect(),
+                            // Subpixel normalization removes floating cancellation
+                            // of y = unscrolled_y - pos; actual whole-target checks
+                            // still use the exact present rect and clip.
+                            geometry: Rect::from_min_size(pos2(x, ((y + pos) * 64.0).round() / 64.0), vec2(w,h)),
+                            clip, per_row, gap,
+                            paint: Id::unique((scale.to_bits(), text.to_bits(), ctx.pixels_per_point().to_bits(),
+                                i18n::language().steam_name())),
+                        };
+                        let prior = storage_tab_prior.take();
+                        let origin = if dir.is_some() { source.or(bp.focus.current) } else { bp.focus.current };
+                        let pending = prior.as_ref().filter(|_| native_reservation)
+                            .and_then(|p| p.matching_target(&scope, frame, origin).map(|index| (index,p.forward)));
+                        let pointer = child.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down()
+                            || i.pointer.primary_released());
+                        let manual = f.stick_scroll != 0.0 || f.lt || f.rt
+                            || child.input(|i| i.smooth_scroll_delta != egui::Vec2::ZERO);
+                        let conflicting = body_input.native && ((horizontal_dir.is_some() && (f.lb || f.rb))
+                            || (f.lb && f.rb) || (dir.is_some() && horizontal_dir.is_none() && shoulder_dir.is_some()));
+                        let invalid_pending_edge = native_reservation && pending.is_none() && direction.is_some()
+                            && prior.as_ref().is_some_and(|p| origin == Some(p.target.tab_id()));
+                        let candidate = if enabled {
+                            super::storage_tab_step_destination(pending, direction, horizontal, shoulder)
+                        } else { None };
+                        // A combined with a volume step must not launch the
+                        // old selected card or become the fresh completion.
+                        let mixed_confirm = (candidate.is_some()
+                            || (body_input.native && (conflicting || invalid_pending_edge))) && bp.focus.take_press();
+                        let suppress = body_input.native && (conflicting || invalid_pending_edge
+                            || (direction.is_some() && pointer) || mixed_confirm);
+                        let step = if suppress { None } else { candidate };
+                        let keep_pending = native_reservation && !pointer && !manual && !suppress
+                            && !matches!(dir, Some(Dir::Up | Dir::Down))
+                            && pending.is_some_and(|(_, forward)| direction.is_none_or(|d| d == forward));
+                        let mut next_pending = if keep_pending {
+                            prior.clone().map(|mut p| { p.frame = frame; p })
+                        } else { None };
+                        if suppress || (prior.is_some() && !keep_pending) {
+                            dropdowns::W21BodyInput::retire_storage_tab_pointer(ctx, &ids);
+                        }
+                        let reversed_at_boundary = pending.is_some_and(|(_, forward)|
+                            direction.is_some_and(|d| d != forward)) && step.is_none();
+                        if (suppress || reversed_at_boundary) && prior.is_some()
+                            && origin.is_some_and(|o| ids.contains(&o)) {
+                            // Retire the stale/mixed edge and return to the real
+                            // selected origin, never let a stale B source jump C.
+                            if let Some(i) = current { bp.focus.redirect_direction(ids[i]); }
+                        }
+                        if let Some(i) = step { bp.focus.redirect_direction(ids[i]); }
                         bp.settings.storage_volume_tab_ids = ids.clone();
                         let mut qa_volumes = (enabled && section == STORAGE
                             && crate::bigpicture::qa_state::native_visit_enabled())
@@ -7624,14 +7902,41 @@ mod row_renderer {
                                     && row_clip.contains_rect(r) && child.clip_rect().contains_rect(r)
                                     && child.is_rect_visible(r));
                             }
-                            let activation = body_input.activate(&child, id, &hit, r, None);
-                            let step_visible = step == Some(i) && (!body_input.native || !mixed_confirm)
-                                && body_input.step(&child, id, &hit, r, None, Some(1)).is_some();
-                            if enabled && storage_row_whole(r,row_clip.intersect(child.clip_rect()))
+                            let activation = if suppress { Activation::None } else {
+                                body_input.activate_scoped(&child, id, &hit, r, None, clip,
+                                    body_input.native.then(|| scope.pointer_scope(&tab.key)))
+                            };
+                            let step_visible = if step == Some(i) && (!body_input.native || !mixed_confirm) {
+                                use dropdowns::W21StorageTabStep as Step;
+                                match body_input.storage_tab_step(&child, id, &hit, r, clip) {
+                                    Step::Select => true,
+                                    Step::Reveal => {
+                                        // The existing body edge really asked to reveal
+                                        // this exact clipped target. Never select it
+                                        // from a scroll settling or neutral repaint.
+                                        if native_reservation && !manual
+                                            && let Some(forward) = direction {
+                                            next_pending = Some(super::StorageTabReveal {
+                                                scope: scope.clone(), target: tab.key.clone(), forward, frame,
+                                            });
+                                        }
+                                        false
+                                    }
+                                    Step::Blocked => false,
+                                }
+                            } else { false };
+                            if enabled && storage_row_whole(r,clip)
                                 && (step_visible || (step.is_none() && activation != Activation::None)) {
                                 volume_pick = Some(Act::SelectStorageVolume { before: selected.clone(), after: tab.key.clone() });
                                 body_input.confirm(child.ctx(), activation);
+                                next_pending = None;
                             }
+                        }
+                        if volume_pick.is_none() && native_reservation
+                            && let Some(pending) = next_pending
+                            && bp.focus.current == Some(pending.target.tab_id())
+                        {
+                            ctx.data_mut(|d| d.insert_temp(super::storage_tab_reveal_key(), pending));
                         }
                         if volume_pick.is_none()
                             && let Some((focus, receipt)) = qa_volumes.and_then(|qa| qa.finish()) {
@@ -11613,6 +11918,12 @@ mod columns {
             let screen = ctx.content_rect();
             let ppp = ctx.pixels_per_point();
             let section = bp.settings.section;
+            if !steam_skin || !steam_launcher || section != STORAGE || bp.page() != Page::Settings
+                || ctx.viewport_id() != egui::ViewportId::ROOT || bp.settings.storage_detail_parent.is_some() {
+                // A different page or input owner never carries a revealed
+                // target into a later Storage visit.
+                ctx.data_mut(|d| d.remove::<super::StorageTabReveal>(super::storage_tab_reveal_key()));
+            }
             let text_scale_section = matches!(section, DISPLAY | ACCESSIBILITY);
             let scale_section = text_scale_section || section == INTERFACE;
             // The existing Back action gives focus to the rail. That retires a
