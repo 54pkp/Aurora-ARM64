@@ -4377,6 +4377,84 @@ mod row_renderer {
 
     #[cfg(test)]
     #[test]
+    fn m33g_movie_inline_preview_controller_touch_and_clipped_reveal_stay_separate() {
+        use dropdowns::{W21BodyActivation as A, W21BodyInput};
+        use egui::{Event, Modifiers, PointerButton};
+        for scale in [1.0f32, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let select = Id::unique(("bp-set-row", APPEARANCE, "startup-movie-0123456789abcdef-select-7"));
+            let preview = Id::unique(("bp-set-row", APPEARANCE, "startup-movie-1234567890abcdef-preview-7"));
+            let next = Id::unique(("bp-set-row", APPEARANCE, "startup-movie-0123456789abcdef-select-8"));
+            let mut geometry = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let layout = super::startup_movie_cards::Layout::new(ui.painter(), 600.0, scale,
+                    "Synthetic movie", t!("Download status not confirmed").to_owned(),
+                    w::font(16.0*scale), w::font(12.0*scale));
+                if let Some(inline) = layout.inline_preview(ui.painter(), 600.0, w::font(16.0*scale)) {
+                    let row = Rect::from_min_size(pos2(80.0, 80.0), vec2(600.0, inline.height));
+                    geometry = Some((inline.primary(row), inline.button(row),
+                        Rect::from_min_size(pos2(row.left(),row.bottom()+6.0),vec2(row.width(),92.0*scale))));
+                }
+            });
+            textures.finish(&mut out);
+            let (primary, button, adjacent) = geometry.expect("paired geometry at supported scales");
+            let mut focus = Focus::default();
+            focus.current = Some(select);
+            let mut now = 1.0;
+            let mut frame = |dir, pressed, events: Vec<Event>, clip| {
+                now += 0.05;
+                let mut acts = [A::None; 3];
+                let mut reveal = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                    time: Some(now), ..Default::default() }, |ui| {
+                    focus.begin(ui, dir, pressed);
+                    let input = W21BodyInput { native:true, active:true, scrolling:false, direction:dir,
+                        clip, reveal:std::cell::Cell::new(None) };
+                    for (i,(id, rect, core)) in [(select, primary, None),(preview, button, Some(button)),
+                        (next, adjacent, None)].into_iter().enumerate() {
+                        let hit = input.focus_item(&mut focus, ui, id, rect, clip);
+                        acts[i] = input.activate(ui,id,&hit,rect,core);
+                    }
+                    focus.end(&[select], next);
+                    reveal = input.reveal.get();
+                });
+                textures.finish(&mut out);
+                (focus.current, acts, reveal)
+            };
+            let _ = frame(None, false, Vec::new(), screen);
+            let _ = frame(None, false, Vec::new(), screen);
+            assert_eq!(frame(Some(Dir::Down), false, Vec::new(), screen).0, Some(preview));
+            assert!(frame(None, true, Vec::new(), screen).1 == [A::None,A::Confirm,A::None]);
+            assert_eq!(frame(Some(Dir::Down), false, Vec::new(), screen).0, Some(next));
+            assert_eq!(frame(Some(Dir::Up), false, Vec::new(), screen).0, Some(preview));
+            let cropped = Rect::from_min_max(screen.min, pos2(screen.right(),button.bottom()-1.0));
+            let clipped = frame(None,true,Vec::new(),cropped);
+            assert!(clipped.1 == [A::None;3]);
+            assert_eq!(clipped.2,Some((preview,button)));
+            assert!(frame(None,false,Vec::new(),screen).1 == [A::None;3]);
+
+            let click = |pos,pressed| Event::PointerButton { pos, button:PointerButton::Primary,
+                pressed, modifiers:Modifiers::NONE };
+            for (rect, expected) in [(primary,[A::Pointer,A::None,A::None]),
+                (button,[A::None,A::Pointer,A::None])] {
+                let at = rect.center();
+                assert!(frame(None,false,vec![Event::PointerMoved(at)],screen).1 == [A::None;3]);
+                assert!(frame(None,false,vec![click(at,true)],screen).1 == [A::None;3]);
+                assert!(frame(None,false,vec![click(at,false)],screen).1 == expected);
+            }
+            // A press on select and release over Preview cannot call either action.
+            let start=primary.center(); let end=button.center();
+            let _=frame(None,false,vec![Event::PointerMoved(start)],screen);
+            let _=frame(None,false,vec![click(start,true)],screen);
+            assert!(frame(None,false,vec![Event::PointerMoved(end),click(end,false)],screen).1 == [A::None;3]);
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
     fn w52_display_color_single_card_uses_original_full_row_focus_and_touch() {
         use dropdowns::{W21BodyActivation as A, W21BodyInput};
         use egui::{Event, Modifiers, PointerButton, Sense};
@@ -5301,6 +5379,17 @@ mod row_renderer {
                 }
             };
             let mut matrix_complete = matrix_paired;
+            // Pair only the exact adjacent ordinary movie action. Retain the
+            // original logical rows for scope and return-focus validation.
+            let movie_preview_pairs: Vec<Option<String>> = if steam_skin && section == APPEARANCE {
+                list_rows.windows(2).map(|pair| match (&pair[0], &pair[1]) {
+                    (NoticeLayout::Ordinary(Row::Button { key: select, .. }),
+                     NoticeLayout::Ordinary(Row::Button { key: preview, .. }))
+                        if super::startup_movie_cards::paired_preview_key(select, preview) => Some(preview.clone()),
+                    _ => None,
+                }).collect()
+            } else { Vec::new() };
+            let mut inline_movie_preview: Option<(usize, String, Rect)> = None;
             for (index, layout_row) in list_rows.into_iter().enumerate() {
                 let row = match layout_row {
                     NoticeLayout::Ordinary(row) => row,
@@ -5857,6 +5946,13 @@ mod row_renderer {
                             layout.paint(&q, r, steam_skin_settings::COLOR_SETTING_LABEL,
                                 steam_skin_settings::COLOR_SETTING_SECONDARY);
                             continue; // passive measured heading; no new focus/Act
+                        }
+                        if steam_skin && section == APPEARANCE
+                            && super::startup_movie_cards::not_downloaded_heading(&label, &value)
+                        {
+                            let band = settings_paint::section_subheader_rect(pos2(x, y), width, control_scale, false);
+                            y = paint_accessible_body_heading(&q, band, control_scale, text, &label).bottom();
+                            continue; // passive group from explicit cache readback
                         }
                         if steam_skin && steam_launcher && section == STORAGE
                             && let Some(card) = storage_first_cards.get(&value).filter(|card|
@@ -7456,8 +7552,29 @@ mod row_renderer {
                             }
                             continue;
                         }
-                        // Repaint only the C06 semantic choice row: no second
-                        // hit target, no duplicate action, no separate scroll.
+                        // The preview row keeps its genuine Act and focus ID
+                        // but uses the compact target allocated by its own card.
+                        if section == APPEARANCE && steam_skin
+                            && inline_movie_preview.as_ref().is_some_and(|(i, k, _)| *i == index && k == &key)
+                        {
+                            let (_, _, button) = inline_movie_preview.take().unwrap();
+                            let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
+                                &mut reveal, &key, button, &label);
+                            if let Some(response) = &hit.response {
+                                response.widget_info(|| egui::WidgetInfo::labeled(
+                                    egui::Role::Button, child.is_enabled(), &label));
+                            }
+                            let p = q.with_clip_rect(button.intersect(row_clip));
+                            let ink = settings_paint::paint_action_button_face(&p, button, hit.focused, control_scale);
+                            let caption = layout_wrapped(&p, t!("Preview"), field_label_font.clone(), ink,
+                                (button.width()-12.0*control_scale).max(1.0), 2);
+                            p.galley(button.center()-caption.size()*0.5, caption, ink);
+                            dispatch_body(&child, &mut picked, f.actions, id, &hit, button, Some(button),
+                                !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),
+                                None, act);
+                            continue; // no second scroll extent
+                        }
+                        // Keep the C06 radio identity, select action and poster.
                         if section == APPEARANCE
                             && let Some(card) = super::startup_movie_cards::MovieCard::from_key(&key)
                             && (steam_skin || !card.enabled())
@@ -7477,15 +7594,22 @@ mod row_renderer {
                             let layout = super::startup_movie_cards::Layout::new(
                                 &q, width, control_scale, &label, card.note(status),
                                 field_label_font.clone(), field_note_font.clone());
-                            let r = column.next(&mut y, layout.height, row_gap);
+                            let paired = movie_preview_pairs.get(index).and_then(|key| key.as_ref());
+                            let inline = paired.and_then(|_| layout.inline_preview(&q, width, field_label_font.clone()));
+                            let r = column.next(&mut y, inline.map_or(layout.height, |g| g.height), row_gap);
+                            let primary = inline.map_or(r, |g| g.primary(r));
+                            if let (Some(geometry), Some(preview_key)) = (inline, paired) {
+                                steam_skin_settings::paint_settings_field_card(&q, r, false, row_scale);
+                                inline_movie_preview = Some((index + 1, preview_key.to_owned(), geometry.button(r)));
+                            }
                             let focused = if card.enabled() {
                                 let (id, hit, _) = register_row(bp, &child, &mut rendered_rows,
-                                    &mut first_row, &mut reveal, &key, r, &label);
+                                    &mut first_row, &mut reveal, &key, primary, &label);
                                 if let Some(response) = &hit.response {
                                     response.widget_info(|| egui::WidgetInfo::selected(
                                         egui::Role::RadioButton, child.is_enabled(), checked, &label));
                                 }
-                                dispatch_body(&child, &mut picked, f.actions, id, &hit, r, None,
+                                dispatch_body(&child, &mut picked, f.actions, id, &hit, primary, None,
                                     !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),
                                     None, act);
                                 hit.focused
@@ -7496,7 +7620,7 @@ mod row_renderer {
                                     Color32::from_rgb(35,38,46));
                                 false
                             };
-                            layout.paint(&child, &q, r, card, checked, focused, current);
+                            layout.paint_with_primary(&child, &q, r, primary, card, checked, focused, current);
                             continue;
                         }
                         if steam_skin && section == CONTROLLER && key == controller::ALIAS_FIELD
