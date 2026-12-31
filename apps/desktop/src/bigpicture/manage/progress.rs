@@ -409,6 +409,11 @@ fn post_wire_disk(metrics: TransferReadback) -> Option<(&'static str, Option<Byt
     }
     let label = match metrics.phase {
         TransferActivity::DiskWrite => transfer_activity(metrics.phase),
+        TransferActivity::Paused(_) | TransferActivity::Offline
+            if metrics.disk.remaining().is_some_and(|left| left > 0) =>
+        {
+            transfer_activity(metrics.phase)
+        }
         TransferActivity::Waiting if metrics.disk.remaining().is_some_and(|left| left > 0) => {
             transfer_activity(TransferActivity::Finishing)
         }
@@ -438,7 +443,7 @@ fn managed_download_sample(status: &DownloadStatus, observed: TransferReadback) 
     let (stage, meter, received) = match status.phase {
         Preparing => (1, None, None),
         // An already admitted, local checking meter has its own denominator.
-        Checking => (2, Some((MeterAxis::Disk, (observed.disk.done, status.disk_total))), None),
+        Checking => (2, disk, None),
         Downloading if payload.is_some() => (3, payload, None),
         Downloading if reuse_only => (3, disk, None),
         Downloading => (3, None, Some(observed.network.done)),
@@ -486,6 +491,13 @@ pub(super) fn move_stop_current(ctx: &egui::Context, snapshot: &client::odin_sto
     let prior = ctx.data(|data| data.get_temp::<MoveReceiptWatermark>(key))
         .filter(|old| old.ticket == *ticket).map(|old| old.receipt.stage);
     move_stop_phase_current(snapshot.phase, in_flight, prior)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+pub(super) fn move_stop_pending(ctx: &egui::Context, snapshot: &client::odin_storage::MoveSnapshot,
+    in_flight: bool) -> bool {
+    move_stop_current(ctx, snapshot, in_flight)
+        && super::move_ui::stop_already_sent(ctx, &snapshot.ticket)
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -618,7 +630,9 @@ impl Summary {
             let label = transfer_activity(metrics.phase);
             return Some(match metrics.phase {
                 TransferActivity::Failed => Self::Incomplete,
-                TransferActivity::LocalVerify => Self::Transfer(label, (metrics.disk.done, metrics.disk.total.unwrap_or(0))),
+                TransferActivity::LocalVerify | TransferActivity::Checking | TransferActivity::DiskReuse => {
+                    Self::Transfer(label, (metrics.disk.done, metrics.disk.total.unwrap_or(0)))
+                }
                 _ => match metrics.network.total {
                     Some(total) => Self::Transfer(label, (metrics.network.done, total)),
                     None => Self::TransferReceived(label, metrics.network.done),
@@ -1405,7 +1419,18 @@ pub(super) fn show(
         Summary::BackingUp(_) => t!("Backing up game files…").to_owned(),
         Summary::Restoring(_) => t!("Restoring game files…").to_owned(),
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        Summary::Moving(_) => receipt.map_or_else(|| t!("Moving game…"), |r| r.label).to_owned(),
+        Summary::Moving(_) => {
+            let pending = same_copy
+                && receipt.is_some_and(|r| !r.stale_stage)
+                && scoped_move.is_some_and(|snapshot| {
+                    move_stop_pending(ui.ctx(), snapshot, state.moving.contains_key(&id))
+                });
+            if pending {
+                super::move_ui::stop_pending_label(i18n::language()).to_owned()
+            } else {
+                receipt.map_or_else(|| t!("Moving game…"), |r| r.label).to_owned()
+            }
+        }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         Summary::Moving(_) => t!("Moving game…").to_owned(),
         #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2594,7 +2619,10 @@ mod w52_receipt_tests {
             phase: Checking, downloaded: 8, download_total: 10, disk_done: 1, disk_total: 99,
             ..Default::default()
         };
-        assert_eq!(floor.observe(5, target, sample(&d).unwrap()).bytes, Some((1, 99)));
+        let mut checking = client::download::transfer_readback(&d, true, None);
+        assert_eq!(sample(&d).unwrap().meter, None, "an unknown admitted total must not use the raw total");
+        checking.disk.total = Some(99);
+        assert_eq!(floor.observe(5, target, managed_download_sample(&d, checking).unwrap()).bytes, Some((1, 99)));
         d.phase = Downloading;
         d.downloaded = u64::MAX - 1;
         d.download_total = u64::MAX;
@@ -2625,6 +2653,79 @@ mod w52_receipt_tests {
         assert!(sample(&d).is_none());
     }
     #[test]
+    fn m31w_post_wire_paused_and_offline_keep_disk_axis_not_full_wire() {
+        let mut d = DownloadStatus {
+            phase: DownloadPhase::Downloading,
+            downloaded: 100, download_total: 100,
+            disk_done: 200, disk_total: 400, disk_speed: 5,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut layouts = Vec::new();
+        for (online, pause, phase) in [
+            (true, None, TransferActivity::Paused(TransferPause::Unspecified)),
+            (true, Some(TransferPause::Gameplay), TransferActivity::Paused(TransferPause::Gameplay)),
+            (true, Some(TransferPause::Storage), TransferActivity::Paused(TransferPause::Storage)),
+            (false, None, TransferActivity::Offline),
+        ] {
+            // The native projection encodes manual user pause as a raw paused
+            // worker with no separate reason (Unspecified).
+            d.paused = phase == TransferActivity::Paused(TransferPause::Unspecified);
+            let observed = client::download::transfer_readback(&d, online, pause);
+            assert_eq!(observed.phase, phase);
+            let sample = managed_download_sample(&d, observed).unwrap();
+            assert_eq!(sample.label, transfer_activity(phase));
+            assert_eq!(sample.meter, Some((MeterAxis::PostWireDisk, (200, 400))));
+            let summary = Summary::read(None, Some(&d), None, None,
+                Some(TransferPresentation::Observed(observed))).unwrap();
+            assert_eq!(summary, Summary::Transfer(transfer_activity(phase), (200, 400)));
+            assert_eq!(summary.progress_fraction(), Some(0.5));
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                    for scale in [1.0, 1.42, 1.5] {
+                        let label = format!("{}  ·  200 / 400", i18n::tr_for_language(lang, sample.label));
+                        let galley = transfer_status_galley(ui.painter(), &label,
+                            egui::FontId::proportional(21.0 * scale), 220.0);
+                        layouts.push(!galley.elided && galley.size().x <= 221.0);
+                    }
+                }
+            });
+            textures.finish(&mut out);
+        }
+        assert_eq!(layouts.len(), 24);
+        assert!(layouts.into_iter().all(|fits| fits));
+
+        let mut observed = client::download::transfer_readback(&d, false, None);
+        observed.disk.total = None;
+        assert_eq!(post_wire_disk(observed), None);
+        observed.disk.total = Some(observed.disk.done);
+        assert_eq!(post_wire_disk(observed), None);
+
+        d.phase = DownloadPhase::Checking;
+        d.disk_total = 999;
+        let mut checking = client::download::transfer_readback(&d, true, None);
+        assert_eq!(managed_download_sample(&d, checking).unwrap().meter, None);
+        checking.disk.total = Some(400);
+        assert_eq!(managed_download_sample(&d, checking).unwrap().meter,
+            Some((MeterAxis::Disk, (200, 400))));
+        assert_eq!(Summary::read(None, Some(&d), None, None,
+            Some(TransferPresentation::Observed(checking))).unwrap().bytes(), Some((200, 400)));
+
+        d.phase = DownloadPhase::Downloading;
+        d.downloaded = 0;
+        d.download_total = 0;
+        d.reused = 128;
+        d.disk_total = 400;
+        let reuse = client::download::transfer_readback(&d, true, None);
+        assert_eq!(reuse.phase, TransferActivity::DiskReuse);
+        assert_eq!(managed_download_sample(&d, reuse).unwrap().meter,
+            Some((MeterAxis::Disk, (200, 400))));
+        assert_eq!(Summary::read(None, Some(&d), None, None,
+            Some(TransferPresentation::Observed(reuse))).unwrap().bytes(), Some((200, 400)));
+    }
+
+    #[test]
     fn w52_m28j_finished_wire_does_not_hide_unfinished_disk() {
         use std::path::Path;
         let target = Some(Path::new("/fixture/game"));
@@ -2652,7 +2753,8 @@ mod w52_receipt_tests {
         let stalled = floor.observe(17, target, sample(&d));
         assert_eq!(stalled.label, transfer_activity(TransferActivity::Finishing));
         assert_eq!(stalled.bytes, Some((250, 400)));
-        assert!(post_wire_disk(read(&d, false)).is_none());
+        assert_eq!(post_wire_disk(read(&d, false)),
+            Some((transfer_activity(TransferActivity::Offline), Some((250, 400)))));
 
         d.disk_total = 0;
         d.disk_speed = 5;
@@ -2794,6 +2896,11 @@ fn w53_m30w_noncancellable_move_phase_releases_focused_stop_row() {
         MovePhase::Completed,
     ] {
         let in_flight = phase != MovePhase::Completed;
+        let mut observation = client::odin_storage::MoveSnapshot::read(
+            ticket.clone(), &local::manage::Progress::default());
+        observation.phase = phase;
+        assert!(!move_stop_current(&ctx, &observation, in_flight));
+        assert!(!move_stop_pending(&ctx, &observation, in_flight));
         assert!(!phase.can_cancel(), "{phase:?} must be non-cancellable");
         assert!(
             !move_inspection_needed(phase, in_flight, true, true),
