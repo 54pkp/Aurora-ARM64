@@ -1,10 +1,10 @@
 //! Native Properties artwork previews and source-scoped button gestures.
 use super::super::*;
 use super::{Binding, binding};
-use crate::builtin::library::{ArtworkPicker, clear_custom_art, custom_art};
+use crate::builtin::library::{ArtworkPicker, clear_custom_art};
 use crate::local_art::{
     ChangeError, ChangeFeedback, ChangeOperation, ChangeReceipt, ChangeStatus, is_registered_uri,
-    preview_registration_matches,
+    LookupState, lookup_state, preview_registration_matches,
 };
 
 type Receipt = Option<(ChangeOperation, ChangeStatus)>;
@@ -17,6 +17,7 @@ struct PreviewVersion {
     kind: &'static str,
     active: bool,
     custom: Option<String>,
+    probing: bool,
     receipt: Receipt,
 }
 
@@ -31,13 +32,17 @@ impl PreviewVersion {
         // Read status before the source, and only probe the admitted app/type.
         let binding = binding.filter(|scope| active && app != 0 && scope.2 == app);
         let receipt = binding.and_then(|_| feedback.and_then(|view| view.status(kind)));
-        let custom = binding.and_then(|_| custom_art(app, kind));
-        Self { binding, app, kind, active, custom, receipt }
+        let (custom, probing) = match binding.map(|_| lookup_state(app, kind)) {
+            Some(LookupState::Probing) => (None, true),
+            Some(LookupState::Ready(uri)) => (uri, false),
+            None => (None, false),
+        };
+        Self { binding, app, kind, active, custom, probing, receipt }
     }
 
     fn source(&self) -> Option<std::borrow::Cow<'_, str>> {
         use std::borrow::Cow;
-        if !self.has_current_binding() || is_pending(self.receipt) {
+        if !self.has_current_binding() || self.probing || is_pending(self.receipt) {
             return None;
         }
         if let Some(custom) = self.custom.as_deref() {
@@ -62,6 +67,7 @@ impl PreviewVersion {
             && self.kind == other.kind
             && self.active == other.active
             && self.custom == other.custom
+            && self.probing == other.probing
     }
 
     fn still_current(
@@ -123,9 +129,11 @@ impl PaintedPreviews {
     }
 
     fn passive_image(&mut self, ctx: &egui::Context, index: usize, kind: &str,
-        receipt: Receipt, bounds: Rect, visible: Rect) -> Option<PreviewImage>
+        receipt: Receipt, bounds: Rect, visible: Rect) -> PreviewResolve
     {
-        let cached = self.rows[index].as_ref()?;
+        let Some(cached) = self.rows[index].as_ref() else {
+            return PreviewResolve::Unavailable;
+        };
         let texture = cached.texture;
         let resident = matches!(texture.id, egui::TextureId::Managed(_))
             && ctx.tex_manager().read().meta(texture.id).is_some_and(|meta|
@@ -136,11 +144,9 @@ impl PaintedPreviews {
                 !crate::image_cache::retain_linear_still_for_pass(ctx, uri, texture.id))
         {
             self.rows[index] = None;
-            return None;
+            return PreviewResolve::Unavailable;
         }
-        contain(bounds, texture.size)
-            .filter(|target| target.intersect(visible).is_positive())
-            .map(|target| (texture, target))
+        resolve_contained_texture(texture, bounds, visible)
     }
 }
 
@@ -355,6 +361,7 @@ fn receipt_label(
 enum PreviewResolve {
     Ready(PreviewImage),
     Loading,
+    Clipped(PreviewImage),
     Unavailable,
 }
 
@@ -362,12 +369,23 @@ impl PreviewResolve {
     fn into_image(self) -> Option<PreviewImage> {
         match self {
             Self::Ready(image) => Some(image),
-            Self::Loading | Self::Unavailable => None,
+            Self::Loading | Self::Clipped(_) | Self::Unavailable => None,
         }
     }
 
     fn is_ready(&self) -> bool {
         matches!(self, Self::Ready(_))
+    }
+
+    fn is_clipped(&self) -> bool {
+        matches!(self, Self::Clipped(_))
+    }
+
+    fn candidate(&self) -> Option<PreviewImage> {
+        match self {
+            Self::Ready(image) | Self::Clipped(image) => Some(*image),
+            Self::Loading | Self::Unavailable => None,
+        }
     }
 
     fn is_loading(&self) -> bool {
@@ -385,6 +403,14 @@ fn preview_placeholder(paint_pending: bool, loading: bool) -> &'static str {
     }
 }
 
+fn resolve_contained_texture(texture: egui::load::SizedTexture, bounds: Rect, visible: Rect) -> PreviewResolve {
+    match contain(bounds, texture.size) {
+        Some(target) if target.intersect(visible).is_positive() => PreviewResolve::Ready((texture, target)),
+        Some(target) => PreviewResolve::Clipped((texture, target)),
+        None => PreviewResolve::Unavailable,
+    }
+}
+
 fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> PreviewResolve {
     if !visible.is_positive() {
         return PreviewResolve::Unavailable;
@@ -393,12 +419,7 @@ fn resolve_preview(ui: &Ui, bounds: Rect, visible: Rect, uri: Option<&str>) -> P
         return PreviewResolve::Unavailable;
     };
     if let Some(texture) = w::load_contained_texture(ui, uri, bounds.size()) {
-        return match contain(bounds, texture.size)
-            .filter(|target| target.intersect(visible).is_positive())
-        {
-            Some(target) => PreviewResolve::Ready((texture, target)),
-            None => PreviewResolve::Unavailable,
-        };
+        return resolve_contained_texture(texture, bounds, visible);
     }
     if w::image_state(ui, uri) == w::ImageState::Loading {
         PreviewResolve::Loading
@@ -433,6 +454,9 @@ fn draw_preview(
             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
             Color32::WHITE,
         );
+        return;
+    }
+    if placeholder.is_empty() {
         return;
     }
     paint::line(
@@ -557,13 +581,17 @@ fn draw_bound(
     {
         match outcome {
             Ok(Some(receipt)) => view.record(kind, ChangeOperation::Import, Ok(receipt)),
-            Err(error) => view.record(kind, ChangeOperation::Import, Err(error)),
-            Ok(None) => {
+            terminal => {
+                if let Err(error) = &terminal {
+                    view.record(kind, ChangeOperation::Import, Err(*error));
+                }
                 let id = Id::unique(("bp-game-change-art", app, kind));
                 if let Some(scope) = admitted
                     && let Some(row) = cancel_focus(admitted, binding.filter(|_| route_open && page_active), id)
                 {
-                    view.retire_picker_feedback(scope, kind);
+                    if terminal.is_ok() {
+                        view.retire_picker_feedback(scope, kind);
+                    }
                     restored_change_focus = true;
                     bp.focus.retire_drawer_pointer_for_repaint();
                     bp.focus.take_press();
@@ -643,11 +671,13 @@ fn draw_bound(
         let visible = preview.intersect(clip).intersect(ui.clip_rect());
         let source = version.source();
         let resolved = resolve_preview(ui, preview, visible, source.as_deref());
-        let preview_loading = resolved.is_loading();
+        let preview_loading = version.probing || resolved.is_loading();
+        let clipped = resolved.is_clipped();
         let preview_ready = resolved.is_ready()
             && source.as_deref().is_some_and(is_registered_uri)
             && visible.contains(preview.min)
             && visible.contains(preview.max);
+        let candidate = resolved.candidate();
         let image = resolved.into_image();
         y += if odin_body {
             90.0 * s + card_gap
@@ -657,7 +687,7 @@ fn draw_bound(
 
         let change_id = Id::unique(("bp-game-change-art", app, kind));
         let reset_id = Id::unique(("bp-game-reset-art", app, kind));
-        let scope = binding.filter(|_| available && !pending && picker.kind().is_none()).map(|binding| {
+        let scope = binding.filter(|_| available && !pending && !version.probing && picker.kind().is_none()).map(|binding| {
             Id::unique((
                 "w52-properties-art-activation",
                 binding,
@@ -678,10 +708,11 @@ fn draw_bound(
         } else {
             receipt_label(receipt, applied_to_current, preview_ready)
                 .or_else(|| (!available && !passive).then(|| t!("Unavailable")))
+                .or_else(|| version.probing.then(|| preview_placeholder(false, true)))
                 .or_else(|| (preview_ready && custom.is_none()).then(|| t!("Default")))
         };
 
-        if first {
+        if first && !version.probing {
             bp.preferred = Some(change_id);
             first = false;
         }
@@ -690,7 +721,7 @@ fn draw_bound(
             feedback.as_mut(),
             kind,
             available,
-            pending,
+            pending || version.probing,
             reset_enabled,
             change_id,
             reset_id,
@@ -707,7 +738,7 @@ fn draw_bound(
             clip,
             scope,
             available,
-            pending,
+            pending || version.probing,
             odin_body,
             s,
             label,
@@ -715,7 +746,7 @@ fn draw_bound(
             t!("Change"),
             icons::IMAGE,
             t!("Change"),
-        ) && custom_art(app, kind).as_deref() == custom.as_deref()
+        ) && matches!(lookup_state(app, kind), LookupState::Ready(current) if &current == custom)
             && let Some(view) = feedback.as_mut()
         {
             if let Some(scope) = admitted
@@ -740,7 +771,7 @@ fn draw_bound(
             clip,
             reset_scope,
             available,
-            pending,
+            pending || version.probing,
             odin_body,
             s,
             t!("Reset to defaults"),
@@ -748,7 +779,7 @@ fn draw_bound(
             t!("Reset"),
             icons::RESTORE,
             label,
-        ) && custom_art(app, kind).as_deref() == custom.as_deref()
+        ) && matches!(lookup_state(app, kind), LookupState::Ready(current) if &current == custom)
             && let Some(view) = feedback.as_mut()
             && !is_pending(view.status(kind))
         {
@@ -760,10 +791,11 @@ fn draw_bound(
         }
 
         if passive {
-            let image = painted.as_mut().and_then(|painted|
+            let resolved = painted.as_mut().map_or(PreviewResolve::Unavailable, |painted|
                 painted.passive_image(ui.ctx(), index, kind, receipt, preview, visible));
-            draw_preview(ui, preview, visible, image,
-                preview_placeholder(is_pending(receipt), false), odin_body, s);
+            let placeholder = if resolved.is_clipped() { "" }
+                else { preview_placeholder(is_pending(receipt), false) };
+            draw_preview(ui, preview, visible, resolved.into_image(), placeholder, odin_body, s);
             continue;
         }
 
@@ -777,22 +809,24 @@ fn draw_bound(
                 && !bp.pin_modal_open() && !bp.is_lock_screen_active());
         let latest = PreviewVersion::read(app, kind, current_page, current_scope, feedback.as_ref());
         let bound = latest.has_current_binding();
-        let (image, loading) = if let Some(uri) = source.as_deref().filter(|_| image.is_some()) {
+        let (image, loading, clipped) = if let Some(uri) = source.as_deref().filter(|_| image.is_some() || clipped) {
             let current = version.still_current(&latest, uri, is_registered_uri);
             if !current { ui.ctx().request_repaint(); }
-            (image.filter(|_| current), !current && bound)
+            (image.filter(|_| current), !current && bound, clipped && current)
         } else {
             let source_changed = !version.same_source_slot(&latest);
             if source_changed { ui.ctx().request_repaint(); }
-            (None, (source_changed || preview_loading) && bound)
+            (None, (source_changed || preview_loading) && bound, false)
         };
         let placeholder = if !bound {
             t!("Unavailable")
+        } else if clipped {
+            ""
         } else {
             preview_placeholder(is_pending(latest.receipt) || picker.kind() == Some(kind), loading)
         };
         if let (Some(painted), Some((texture, _)), Some(source)) =
-            (painted.as_mut(), image.as_ref(), source.as_deref())
+            (painted.as_mut(), candidate.as_ref().filter(|_| image.is_some() || clipped), source.as_deref())
         {
             let still_owner = ui.ctx().tex_manager().read().meta(texture.id).and_then(|meta| {
                 let name = meta.name.as_str();
@@ -860,16 +894,16 @@ mod tests {
     fn m28z_preview_rejects_wrong_uri_and_old_owner_login_visit_even_if_registered() {
         let scope=(11,2,410,4,5);
         let selected=PreviewVersion{binding:Some(scope),app:410,kind:"capsule",active:true,
-            custom:Some("synthetic:portrait".into()),receipt:None};
+            custom:Some("synthetic:portrait".into()),probing:false,receipt:None};
         assert!(selected.still_current(&selected,"synthetic:portrait",|_|true));
         assert!(!selected.still_current(&selected,"synthetic:landscape",|_|true));
         for binding in [None,Some((12,2,410,4,5)),Some((11,3,410,4,5)),Some((11,2,410,7,5)),
             Some((11,2,410,4,6)),Some((11,2,411,4,5))] {
             let latest=PreviewVersion{binding,app:410,kind:"capsule",active:true,
-                custom:Some("synthetic:portrait".into()),receipt:None};
+                custom:Some("synthetic:portrait".into()),probing:false,receipt:None};
             assert!(!selected.still_current(&latest,"synthetic:portrait",|_|true));
         }
-        let revoked=PreviewVersion{binding:None,app:410,kind:"capsule",active:true,custom:None,receipt:None};
+        let revoked=PreviewVersion{binding:None,app:410,kind:"capsule",active:true,custom:None,probing:false,receipt:None};
         assert!(revoked.source().is_none(), "covered/unknown owner cannot probe default or custom");
     }
 
@@ -926,6 +960,7 @@ mod tests {
                 kind,
                 active: true,
                 custom: custom.map(str::to_owned),
+                probing: false,
                 receipt,
             };
             let default = version(None, None);
@@ -1113,6 +1148,7 @@ mod tests {
                 kind,
                 active: true,
                 custom: Some("synthetic:a".into()),
+                probing: false,
                 receipt: None,
             };
             let inactive_a = PreviewVersion {
@@ -1123,6 +1159,7 @@ mod tests {
                     kind,
                     active: true,
                     custom: Some("synthetic:a".into()),
+                    probing: false,
                     receipt: None,
                 }
             };
@@ -1132,6 +1169,7 @@ mod tests {
                 kind,
                 active: true,
                 custom: None,
+                probing: false,
                 receipt: None,
             };
             let active_b = PreviewVersion {
@@ -1140,6 +1178,7 @@ mod tests {
                 kind,
                 active: true,
                 custom: None,
+                probing: false,
                 receipt: None,
             };
             assert!(inactive_a.source().is_none());
@@ -1239,6 +1278,102 @@ mod tests {
     }
 
     #[test]
+    fn w53_properties_art_cold_probe_narrow_clip_and_picker_error_focus() {
+        use crate::local_art::preview_test_art::PendingProbe;
+        for (case, lang, scale) in [
+            (0, i18n::Lang::SimplifiedChinese, 1.0_f32),
+            (1, i18n::Lang::Russian, 1.5_f32),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let a = 4_210_201_210 + case * 2;
+                let b = a + 1;
+                let cold = [a, b].map(|app| ["capsule", "hero", "logo"].map(|kind| PendingProbe::new(app, kind)));
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                crate::local_art::install(&ctx);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1450.0, 1250.0));
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.active = true;
+                let start = |_: &mut ArtworkPicker, _: &egui::Context, _: Binding, _: &'static str,
+                    _: Option<String>| -> Result<(), ChangeError> { panic!("cold or stale confirm opened picker") };
+                let render = |app, bp: &mut BigPicture| {
+                    ctx.run_ui(egui::RawInput {screen_rect: Some(screen), focused: true, ..Default::default()}, |ui| {
+                        bp.focus.begin(ui, None, true);
+                        draw_bound(bp, ui, DrawAuthority {
+                            owner: 7, launch_epoch: 3, allowed: true, start_picker: &start,
+                            reset_art: |_, _, _| panic!("cold read must not reset art"),
+                        }, app, Some(7), false, 22.0, 25.0, 1060.0, screen, scale, true,
+                            6.0, 44.0 * scale, 48.0 * scale, false, false);
+                    })
+                };
+                for app in [a, b] {
+                    bp.open(Page::GameManage(app), 1.0);
+                    bp.manage.property_tab = GamePropertiesTab::Customization;
+                    let scope = binding(&bp, Some(7), 3).unwrap();
+                    let version = PreviewVersion::read(app, "capsule", true, Some(scope), None);
+                    bp.focus.current = Some(Id::unique(("bp-game-change-art", app, "capsule")));
+                    let mut out = render(app, &mut bp);
+                    textures.with_frame(&mut out, |_, output| {
+                        assert!(version.probing);
+                        assert!(version.source().is_none());
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == preview_placeholder(false, true))));
+                        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(text) if text.galley.text() == t!("Default"))));
+                    });
+                    if app == a {
+                        cold[0][0].publish_empty();
+                        let ready = PreviewVersion::read(a, "capsule", true, Some(scope), None);
+                        assert!(ready.source().is_some() && !ready.probing);
+                    }
+                }
+
+                cold[1][1].publish_empty();
+                let scope = binding(&bp, Some(7), 3).unwrap();
+                let hero_row = Id::unique(("bp-game-change-art", b, "hero"));
+                let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+                let cell = picker_cell(&ctx);
+                cell.lock().unwrap().start_buffered_test_pick(
+                    &ctx, &rt, scope, "hero", None, Err(ChangeError::Source),
+                );
+                bp.focus.current = None;
+                let mut out = render(b, &mut bp);
+                textures.finish(&mut out);
+                assert_eq!(bp.focus.current, Some(hero_row));
+                assert_eq!(bp.preferred, Some(hero_row));
+                assert_eq!(cell.lock().unwrap().kind(), None);
+                assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
+                    Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
+
+                for dims in [[4096, 16], [16, 4096]] {
+                    let handle = ctx.load_texture("synthetic narrow clip",
+                        egui::ColorImage::filled(dims, Color32::GREEN), egui::TextureOptions::LINEAR);
+                    let texture = egui::load::SizedTexture::new(handle.id(), vec2(dims[0] as f32, dims[1] as f32));
+                    let bounds = Rect::from_min_size(pos2(20.0, 20.0), vec2(210.0, 90.0) * scale);
+                    let visible = Rect::from_min_size(bounds.min, vec2(20.0, 20.0) * scale);
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), ..Default::default()}, |ui| {
+                        let resolved = resolve_contained_texture(texture, bounds, visible);
+                        draw_preview(ui, bounds, visible, resolved.candidate().filter(|_| resolved.is_ready()),
+                            if resolved.is_clipped() { "" } else { preview_placeholder(false, false) }, true, scale);
+                        result = Some(resolved);
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        assert!(matches!(result, Some(PreviewResolve::Clipped(_))));
+                        assert!(frame.image(handle.id()).is_some());
+                        assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(rect)
+                            if rect.rect == bounds && shape.clip_rect == visible)));
+                        assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(_))));
+                    });
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w53_properties_art_chooser_blur_is_passive_and_cancel_retires_prior_feedback() {
         use crate::local_art::preview_test_art::Registration;
         const KINDS: [&str; 3] = ["capsule", "hero", "logo"];
@@ -1326,7 +1461,6 @@ mod tests {
                         &ctx, &rt, scope, kind, Some(previous.uri.clone()), reply,
                     );
                 };
-                let rows = || ctx.data(|data| data.get_temp::<ChangeFeedback>(ChangeFeedback::key(&ctx)));
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Ok(None));
                 let (blur, waiting) = render(&mut bp, false, false, true);
                 assert_eq!(blur, warm);
@@ -1348,7 +1482,12 @@ mod tests {
                 start_buffered(sources[1].as_ref().unwrap(), "hero", Err(ChangeError::Source));
                 assert_eq!(render(&mut bp, false, false, false), (warm.clone(), true));
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"), None);
-                assert_eq!(render(&mut bp, true, false, false), (warm.clone(), false));
+                bp.focus.current = None;
+                bp.preferred = None;
+                assert_eq!(render(&mut bp, true, false, true), (warm.clone(), false));
+                assert_eq!(bp.focus.current, Some(hero_row));
+                assert_eq!(bp.preferred, Some(hero_row));
+                assert_eq!(cell.lock().unwrap().kind(), None, "old confirm cannot reopen the failed chooser");
                 assert_eq!(ChangeFeedback::begin(&ctx, Some(scope)).unwrap().status("hero"),
                     Some((ChangeOperation::Import, ChangeStatus::Failed(ChangeError::Source))));
 

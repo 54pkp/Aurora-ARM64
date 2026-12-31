@@ -94,6 +94,7 @@ struct Slot {
     capacity_hint: Option<(usize, Instant)>,
     prefer_mutation: bool,
     ready: Option<Source>,
+    probed: bool,
     waiters: Vec<Wake>,
 }
 impl Slot {
@@ -101,7 +102,16 @@ impl Slot {
         Self {
             revision: ticket(), request: None, mutation: None, mutation_dirty: false,
             next_probe: now, touched: now, painted: None, capacity_hint: None,
-            prefer_mutation: false, ready: None, waiters: Vec::new(),
+            prefer_mutation: false, ready: None, probed: false, waiters: Vec::new(),
+        }
+    }
+    fn lookup_state(&self) -> LookupState {
+        if let Some(source) = &self.ready {
+            LookupState::Ready(Some(source.uri.clone()))
+        } else if self.probed && self.capacity_hint.is_none() {
+            LookupState::Ready(None)
+        } else {
+            LookupState::Probing
         }
     }
     fn note_lookup(&mut self, now: Instant, in_paint: bool) {
@@ -260,6 +270,8 @@ impl Registry {
                 result = None;
             }
         }
+        let was_probed = self.slots[&job.key].probed;
+        let was_available = was_probed && self.slots[&job.key].capacity_hint.is_none();
         let changed = self.slots[&job.key].ready.as_ref().map(|s| s.uri.as_str())
             != result.as_ref().map(|s| s.uri.as_str());
         let _ = self.pull_source(job.key);
@@ -270,14 +282,22 @@ impl Registry {
         }
         let slot = self.slots.get_mut(&job.key).unwrap();
         slot.request = None;
+        slot.probed = was_probed || blocked.is_none();
         slot.prefer_mutation = false;
         slot.capacity_hint = None;
         slot.next_probe = now + REVALIDATE;
         if let Some(len) = blocked {
             slot.defer_capacity(len, now);
         }
+        // Cold absence is a publication even without bytes. Neither a cold
+        // overflow nor a still-blocked retry changes the observable state.
+        let available = slot.probed && slot.capacity_hint.is_none();
         let waiters = std::mem::take(&mut slot.waiters);
-        if changed { waiters } else { Vec::new() }
+        if changed || was_available != available {
+            waiters
+        } else {
+            Vec::new()
+        }
     }
 
     fn apply_mutation(&mut self, key: ArtKey, id: u64) {
@@ -1062,28 +1082,46 @@ pub(crate) fn change(
     Ok(receipt)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LookupState {
+    Probing,
+    Ready(Option<String>),
+}
+
 pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
-    let kind = approved_kind(kind)?;
-    if app == 0 {
-        return None;
+    match lookup_state(app, kind) {
+        LookupState::Ready(uri) => uri,
+        LookupState::Probing => None,
     }
+}
+
+pub(crate) fn lookup_state(app: model::AppId, kind: &str) -> LookupState {
+    let (Some(kind), true) = (approved_kind(kind), app != 0) else {
+        return LookupState::Ready(None);
+    };
     let wake = PAINT.with(|stack| stack.borrow().last().cloned());
     let key = (app, kind);
     let now = Instant::now();
-    let mut known = KNOWN.lock().ok()?;
-    let slot = known.slot(key, now)?;
+    let Ok(mut known) = KNOWN.lock() else { return LookupState::Probing };
+    let Some(slot) = known.slot(key, now) else {
+        drop(known);
+        if let Some(w) = wake {
+            w.ctx.request_repaint_after_for(QUEUE_BACKOFF, w.view);
+        }
+        return LookupState::Probing;
+    };
     slot.note_lookup(now, wake.is_some());
-    let uri = slot.ready.as_ref().map(|s| s.uri.clone());
+    let state = slot.lookup_state();
     if slot.mutation.is_some() || slot.request.is_some() {
         if let Some(w) = &wake {
             slot.wait_for(w);
         }
-        return uri;
+        return state;
     }
     if !known.retry_due(key, now) {
-        return uri;
+        return state;
     }
-    let slot = known.slots.get_mut(&key)?;
+    let slot = known.slots.get_mut(&key).expect("slot was allocated above");
     let id = ticket();
     let probe = Probe { key, revision: slot.revision, id };
     let retry = match PROBES.try_send(probe) {
@@ -1104,7 +1142,7 @@ pub(crate) fn lookup(app: model::AppId, kind: &str) -> Option<String> {
             w.ctx.request_repaint_after_for(retry, w.view);
         }
     }
-    uri
+    state
 }
 
 pub(crate) fn is_local_art_uri(uri: &str) -> bool {
@@ -1127,7 +1165,8 @@ pub(crate) fn preview_registration_matches(app: model::AppId, kind: &str, uri: O
         match uri {
             Some(uri) => known.source_for(uri).is_some_and(|source|
                 (source.identity.app, source.identity.kind) == (app, kind)),
-            None => slot.and_then(|slot| slot.ready.as_ref()).is_none(),
+            None => slot.is_some_and(|slot| slot.probed
+                && slot.ready.is_none() && slot.capacity_hint.is_none()),
         }
     })
 }
@@ -1179,6 +1218,39 @@ impl BytesLoader for LocalArt {
 #[cfg(test)]
 pub(crate) mod preview_test_art {
     use super::*;
+
+    pub(crate) struct PendingProbe(Probe);
+
+    impl PendingProbe {
+        pub(crate) fn new(app: model::AppId, kind: &'static str) -> Self {
+            let key = (app, kind);
+            let mut registry = KNOWN.lock().unwrap();
+            assert!(!registry.slots.contains_key(&key));
+            let slot = registry.slot(key, Instant::now()).unwrap();
+            let id = ticket();
+            slot.request = Some(id);
+            Self(Probe { key, id, revision: slot.revision })
+        }
+
+        pub(crate) fn publish_empty(&self) {
+            let wakes = KNOWN.lock().unwrap().publish(
+                &self.0, Path::new("w53-in-memory-art"), None, Instant::now(),
+            );
+            for wake in wakes {
+                wake.repaint();
+            }
+        }
+    }
+
+    impl Drop for PendingProbe {
+        fn drop(&mut self) {
+            let mut registry = KNOWN.lock().unwrap();
+            if registry.slots.get(&self.0.key).is_some_and(|slot| slot.revision == self.0.revision) {
+                registry.pull_source(self.0.key);
+                registry.slots.remove(&self.0.key);
+            }
+        }
+    }
 
     pub(crate) struct Registration {
         key: ArtKey,
@@ -1302,6 +1374,32 @@ mod tests {
         let source = synthetic(root, &job, len);
         let uri = source.uri.clone();
         (uri, reg.publish(&job, root, Some(source), now).len())
+    }
+
+    #[test]
+    fn w53_local_art_cold_probe_reports_probing_and_wakes_on_empty_completion() {
+        let root = Path::new("custom-art");
+        let mut registry = Registry::default();
+        let now = Instant::now();
+        let key = (8_101, "capsule");
+        let other = (8_102, "capsule");
+        let wake = Wake::from_context(&egui::Context::default());
+        let job = pending(&mut registry, key, now);
+        let foreign = pending(&mut registry, other, now);
+        registry.slots.get_mut(&key).unwrap().wait_for(&wake);
+        assert_eq!(registry.slots[&key].lookup_state(), LookupState::Probing);
+        assert!(registry.publish(&foreign, root, None, now).is_empty());
+        assert_eq!(registry.slots[&key].lookup_state(), LookupState::Probing);
+        let wakes = registry.publish(&job, root, None, now);
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].view, wake.view);
+        assert!(wakes[0].ctx == wake.ctx);
+        assert_eq!(registry.slots[&key].lookup_state(), LookupState::Ready(None));
+
+        let again = pending(&mut registry, key, now + REVALIDATE);
+        registry.slots.get_mut(&key).unwrap().wait_for(&wake);
+        assert_eq!(registry.slots[&key].lookup_state(), LookupState::Ready(None));
+        assert!(registry.publish(&again, root, None, now + REVALIDATE).is_empty());
     }
 
     #[test]
