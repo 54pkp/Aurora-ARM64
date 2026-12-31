@@ -3028,6 +3028,7 @@ mod screenshot_scope_tests {
             gallery.viewer_decoded = Some(fresh_lease);
         };
 
+        // run_ui can repeat its callback; each retained review is an owned, one-shot input.
         // 1. Closing lightbox clears crop_ui, bumps crop_ticket, and revokes a live CropReview.
         start_live_editing(&mut gallery, &state, &mut registry);
         let ticket_before = gallery.crop_ticket;
@@ -3037,15 +3038,22 @@ mod screenshot_scope_tests {
         assert_ne!(gallery.crop_ticket, ticket_before);
 
         restore_viewer(&mut gallery, &state);
-        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        let mut held_review = Some(make_live_review(&mut gallery, &state, &mut registry));
+        let mut stale_review_result = None;
         gallery.close_viewer();
         let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
             let mut actions = Vec::new();
             let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            assert!(!held_review.is_current(&gallery, &ext_ctx));
-            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+            if let Some(held_review) = held_review.take() {
+                let current = held_review.is_current(&gallery, &ext_ctx);
+                let result = gallery.confirm_crop_copy(&ext_ctx, held_review, true);
+                stale_review_result = Some((current, result));
+            }
         });
         textures.finish(&mut out);
+        let (current, result) = stale_review_result.expect("stale review must be exercised in this frame");
+        assert!(!current);
+        assert_eq!(result, Err(crop::CropError::Stale));
 
         // 2. Switching filter_kind invalidates active crop_ui & live review on next frame.
         restore_viewer(&mut gallery, &state);
@@ -3068,15 +3076,22 @@ mod screenshot_scope_tests {
         assert_ne!(gallery.crop_ticket, ticket_before);
 
         restore_viewer(&mut gallery, &state);
-        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        let mut held_review = Some(make_live_review(&mut gallery, &state, &mut registry));
+        let mut stale_review_result = None;
         gallery.filter_app = Some(42);
         let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
             let mut actions = Vec::new();
             let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            assert!(!held_review.is_current(&gallery, &ext_ctx));
-            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+            if let Some(held_review) = held_review.take() {
+                let current = held_review.is_current(&gallery, &ext_ctx);
+                let result = gallery.confirm_crop_copy(&ext_ctx, held_review, true);
+                stale_review_result = Some((current, result));
+            }
         });
         textures.finish(&mut out);
+        let (current, result) = stale_review_result.expect("stale review must be exercised in this frame");
+        assert!(!current);
+        assert_eq!(result, Err(crop::CropError::Stale));
 
         // 3. Layout/scale change closes viewer, clears crop_ui, bumps crop_ticket, and revokes review.
         restore_viewer(&mut gallery, &state);
@@ -3105,15 +3120,22 @@ mod screenshot_scope_tests {
             gallery.page("screenshots", ui, &mut ext_ctx);
         });
         textures.finish(&mut out);
-        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        let mut held_review = Some(make_live_review(&mut gallery, &state, &mut registry));
+        let mut stale_review_result = None;
         let mut out = ctx.run_ui(test_focused_input(vec2(680.0, 500.0), 1.25, vec![]), |ui| {
             let mut actions = Vec::new();
             let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
             gallery.page("screenshots", ui, &mut ext_ctx);
-            assert!(!held_review.is_current(&gallery, &ext_ctx));
-            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+            if let Some(held_review) = held_review.take() {
+                let current = held_review.is_current(&gallery, &ext_ctx);
+                let result = gallery.confirm_crop_copy(&ext_ctx, held_review, true);
+                stale_review_result = Some((current, result));
+            }
         });
         textures.finish(&mut out);
+        let (current, result) = stale_review_result.expect("stale review must be exercised in this frame");
+        assert!(!current);
+        assert_eq!(result, Err(crop::CropError::Stale));
 
         // 4. Account switch / LoggedOut event resets and invalidates active draft & live review.
         restore_viewer(&mut gallery, &state);
@@ -3129,7 +3151,8 @@ mod screenshot_scope_tests {
         assert_ne!(gallery.crop_ticket, ticket_before);
 
         restore_viewer(&mut gallery, &state);
-        let held_review = make_live_review(&mut gallery, &state, &mut registry);
+        let mut held_review = Some(make_live_review(&mut gallery, &state, &mut registry));
+        let mut stale_review_result = None;
         {
             let mut actions = Vec::new();
             let mut ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -3138,10 +3161,16 @@ mod screenshot_scope_tests {
         let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
             let mut actions = Vec::new();
             let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            assert!(!held_review.is_current(&gallery, &ext_ctx));
-            assert_eq!(gallery.confirm_crop_copy(&ext_ctx, held_review, true), Err(crop::CropError::Stale));
+            if let Some(held_review) = held_review.take() {
+                let current = held_review.is_current(&gallery, &ext_ctx);
+                let result = gallery.confirm_crop_copy(&ext_ctx, held_review, true);
+                stale_review_result = Some((current, result));
+            }
         });
         textures.finish(&mut out);
+        let (current, result) = stale_review_result.expect("stale review must be exercised in this frame");
+        assert!(!current);
+        assert_eq!(result, Err(crop::CropError::Stale));
     }
 
     #[cfg(target_os = "linux")]
@@ -3191,15 +3220,16 @@ mod screenshot_scope_tests {
         textures.finish(&mut out);
 
         // Frame 2 (independent focused frame): confirm_crop_copy saves verified PNG copy.
-        let review = review_slot.take().unwrap();
         let mut saved_copy = None;
         let mut out = ctx.run_ui(test_focused_input(screen, 1.0, vec![]), |_ui| {
-            let mut actions = Vec::new();
-            let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            saved_copy = Some(gallery.confirm_crop_copy(&ext_ctx, review, true).unwrap());
+            if let Some(review) = review_slot.take() {
+                let mut actions = Vec::new();
+                let ext_ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                saved_copy = Some(gallery.confirm_crop_copy(&ext_ctx, review, true));
+            }
         });
         textures.finish(&mut out);
-        let copy = saved_copy.unwrap();
+        let copy = saved_copy.expect("confirmed review must be exercised in this frame").unwrap();
         assert_eq!(copy.dimensions, (4, 4));
         assert_ne!(copy.path, shot_path);
         assert_eq!(copy.path.parent(), shot_path.parent());
