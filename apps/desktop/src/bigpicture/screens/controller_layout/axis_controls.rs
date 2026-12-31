@@ -999,6 +999,7 @@ mod tests {
                 kind,origin,scope:visit,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
                 devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
                 axis_ticket:None,native_epochs:(4,6,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+                gyro_activation: Default::default(),
             }),..Default::default()};
             check_w52_trigger_return(picker, visit, origin, side == 0);
         }}
@@ -1039,6 +1040,7 @@ mod tests {
                     kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                     expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
                     axis_ticket:None,native_epochs:(4,6,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+                    gyro_activation: Default::default(),
                 }),..Default::default()};
                 check_w52_trigger_return(picker, visit, origin, idx == rt.full || idx == rt.soft);
             }
@@ -1055,6 +1057,7 @@ mod tests {
             kind:ReviewKind::Deadzone,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
             expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
             axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Inherited,trigger_committed:false,
+            gyro_activation: Default::default(),
         }),..Default::default()};
         assert!(picker.back()); assert!(picker.config_review.is_none());
         assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
