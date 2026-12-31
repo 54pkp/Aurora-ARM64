@@ -1570,7 +1570,7 @@ impl NativeReviewCopy {
                     text(info.left() + 12.0 * s, &mut iy, line, 6.0 * s);
                 }
             })
-            .state.offset.y
+            .state.offset().y
     }
 }
 

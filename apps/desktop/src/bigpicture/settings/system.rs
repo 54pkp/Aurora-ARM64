@@ -14384,7 +14384,7 @@ mod w41_network_settings_tests {
             bp.focus.begin(ui, None, true);
             if network_details_open(&bp) {
                 assert_eq!(bp.focus.current, Some(network_details::back_id()));
-                draw_projected_network_details(&mut bp, ui, screen, 12.0, 1.0, &projected, None, None);
+                draw_projected_network_details(&mut bp, ui, screen, 12.0, 1.0, &projected, None, None, 0.0);
                 if !network_details_open(&bp) { closes += 1; }
             }
         });

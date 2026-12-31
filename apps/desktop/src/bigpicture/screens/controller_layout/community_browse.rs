@@ -821,7 +821,10 @@ mod tests {
             vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
         let mut picker = Picker { view: View::CachedCommunity, choose_tab: 3,
             pads: Some(1), input_roster: Some(Some(vec![(device.clone(), Some(7))])),
-            live_community: Some(LiveBrowse { scope, token, query: query.clone(), failed_request: None }),
+            live_community: Some(LiveBrowse {
+                scope, token, query: query.clone(), failed_request: None,
+                tail_paint: None, tail_seen: None,
+            }),
             catalog_search: super::super::CatalogSearch { query: SEARCH.into(), community_sort: sort, ..Default::default() },
             catalog_opener: Some(CatalogOpener { item: item.clone(), visit, login: (3, 4), tab: 3, scroll: 120.0 }),
             ..Default::default() };

@@ -5191,6 +5191,7 @@ pub(super) struct W21BodyInput {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) enum W21BodyActivation { None, Pointer, Confirm }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

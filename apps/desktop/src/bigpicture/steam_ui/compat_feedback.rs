@@ -117,6 +117,7 @@ enum Stage { Offer, Reasons(u8), Confirm(Choice), Rechecking, Result, InitialUna
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DetailDiscovery { First, Interrupted, Retrying, Exhausted, Finished }
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Debug))]
 enum Intent {
     Agree, Disagree, Ignore, Later, Toggle(usize), ReviewReasons, ReviewDraft,
     Confirm, EditReasons, Retry, Close,

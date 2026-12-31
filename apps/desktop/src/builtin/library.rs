@@ -22141,7 +22141,7 @@ mod w14_dlc_transaction_tests {
         let mut game = InstalledGame { app_id: 100, name: "Fixture".into(),
             library: PathBuf::from("/fixture/library"), install_dir: PathBuf::from("/fixture/game"),
             size_on_disk: 456, last_updated: Some(1), last_update_bytes: None, last_played: None,
-            playtime_minutes: None, state: InstallState::Installed };
+            playtime_minutes: None, state: model::InstallState::Installed };
         let depots = [local::manage::InstalledDepot { depot: 1, manifest: 11, size: 1024, dlc_app: None }];
         let build = (51, "beta".to_owned());
         let read = |lib: &Library, state: &client::State, game: &InstalledGame|

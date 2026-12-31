@@ -369,7 +369,13 @@ struct StorageTabReveal {
     forward: bool,
     frame: u64,
 }
+// egui takes the stored value via Default. An empty reservation is valid,
+// but a fabricated default volume or mount receipt never is.
+type StorageTabReservation = Option<StorageTabReveal>;
 fn storage_tab_reveal_key() -> egui::Id { egui::Id::unique("w53-storage-tab-reveal-step") }
+fn take_storage_tab_reveal(ctx: &egui::Context) -> StorageTabReservation {
+    ctx.data_mut(|d| d.remove_temp::<StorageTabReservation>(storage_tab_reveal_key()).flatten())
+}
 impl StorageTabReveal {
     fn matching_target(&self, next: &StorageTabStepScope, frame: u64, origin: Option<egui::Id>) -> Option<usize> {
         if self.frame.checked_add(1) != Some(frame) || !self.scope.matches(next)
@@ -628,6 +634,9 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
                 // must not confer continuation even if the logical ID matches.
                 let old = StorageTabReveal { scope:scope.clone(), target:tabs[1].key.clone(),
                     forward:true, frame:20 };
+                ctx.data_mut(|d| d.insert_temp::<StorageTabReservation>(storage_tab_reveal_key(), Some(old)));
+                let old = take_storage_tab_reveal(&ctx).expect("one pending reveal");
+                assert!(take_storage_tab_reveal(&ctx).is_none(), "no second reveal from the same input");
                 assert_eq!(old.matching_target(&scope,21,Some(ids[1])),Some(1));
                 let mut wrong = scope.clone(); wrong.roster[1].receipt += std::time::Duration::from_millis(1);
                 assert!(old.matching_target(&wrong,21,Some(ids[1])).is_none());
@@ -6623,7 +6632,7 @@ mod row_renderer {
             // Consume the preceding-frame reservation once. If this pass no
             // longer paints StorageTabs, nothing can republish it.
             let mut storage_tab_prior = if ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
-                ui.ctx().data_mut(|d| d.remove_temp::<super::StorageTabReveal>(super::storage_tab_reveal_key()))
+                super::take_storage_tab_reveal(ui.ctx())
             } else { None };
             let mut storage_volume_in_pass = None;
             let mut storage_other_info_scope = None;
@@ -8009,7 +8018,7 @@ mod row_renderer {
                             && let Some(pending) = next_pending
                             && bp.focus.current == Some(pending.target.tab_id())
                         {
-                            ctx.data_mut(|d| d.insert_temp(super::storage_tab_reveal_key(), pending));
+                            ctx.data_mut(|d| d.insert_temp::<super::StorageTabReservation>(super::storage_tab_reveal_key(), Some(pending)));
                         }
                         if volume_pick.is_none()
                             && let Some((focus, receipt)) = qa_volumes.and_then(|qa| qa.finish()) {
@@ -11998,7 +12007,7 @@ mod columns {
                 || ctx.viewport_id() != egui::ViewportId::ROOT || bp.settings.storage_detail_parent.is_some() {
                 // A different page or input owner never carries a revealed
                 // target into a later Storage visit.
-                ctx.data_mut(|d| d.remove::<super::StorageTabReveal>(super::storage_tab_reveal_key()));
+                ctx.data_mut(|d| d.remove::<super::StorageTabReservation>(super::storage_tab_reveal_key()));
             }
             let text_scale_section = matches!(section, DISPLAY | ACCESSIBILITY);
             let scale_section = text_scale_section || section == INTERFACE;

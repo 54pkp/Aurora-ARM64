@@ -173,7 +173,7 @@ pub(in crate::bigpicture::settings) fn fixed_email_fallback(key: &str) -> bool {
     (0..CATEGORIES.len()).any(|row|fixed_email_fallback_key(row).as_deref()==Some(key))
 }
 
-pub(super) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> {
+pub(in crate::bigpicture::settings) fn matrix_labels(row: usize) -> Option<(&'static str, &'static str)> {
     let c = CATEGORIES.get(row)?;
     Some(((c.label)(), c.group.label()))
 }

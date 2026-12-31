@@ -681,6 +681,8 @@ mod native {
                 d.insert_temp(observation_key,LibraryGridFocusObservation{
                 scope:Some(scope),tab:model.active_tab,collection:Some(collection.clone()),
                 focused:focus.zip(index.map(|i|tile(i).top()-top)),geometry:index.map(|i|(tile(i),body)),
+                // Mixed rows restore their own FocusOrder, not the ordinary grid's reflow witness.
+                reflow:None,
                 anchor:index.and_then(|i|crate::bigpicture::screens::library_search::GridAnchor::at(i,plan.rows.len(),|n|plan.rows[n].focus)),
                 revealing:recovering.filter(|id|Some(*id)==focus),manual_owner:manual_owner.filter(|id|Some(*id)==focus),
                 opened_detail:action.is_some(),empty:false,
