@@ -8687,7 +8687,7 @@ mod categories {
             }
         }
 
-        pub(in crate::bigpicture::settings) fn adapt_category_rows(bp: &mut BigPicture, f: &mut Frame, ui: &Ui, mut list_rows: Vec<Row>, gap7_screen: bool, gap2: bool, reference: Option<gap1a::Reference>) -> Vec<Row> {
+        pub(in crate::bigpicture::settings) fn adapt_category_rows(bp: &mut BigPicture, f: &mut Frame, ui: &Ui, mut list_rows: Vec<Row>, gap7_screen: bool, gap2: bool, steam_skin: bool, reference: Option<gap1a::Reference>) -> Vec<Row> {
             if gap7_screen && bp.settings.section == LIBRARY {
                 if let Some(i) = list_rows.iter().position(|r| matches!(r, Row::Button { key, .. } if key == "library-activate")) {
                     let product = list_rows.remove(i);
@@ -8712,12 +8712,10 @@ mod categories {
                     list_rows = primary;
                 }
             }
-            if gap2 {
-                if bp.settings.section == SYSTEM {
-                    insert_gap2_clock(&mut list_rows, bp.settings.gap2_clock_zone);
-                } else if bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
-                    list_rows.push(gap2_hub_help_row());
-                }
+            if bp.settings.section == SYSTEM && (gap2 || (steam_skin && bp.in_game())) {
+                bp.settings.insert_gap2_launcher_timezone(&mut list_rows);
+            } else if gap2 && bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
+                list_rows.push(gap2_hub_help_row());
             }
             if reference.is_some() && bp.settings.section == CONTROLLER
                 && bp.settings.controller_hub.as_ref().is_some_and(|h| h.pane == HubPane::Overview) {
@@ -9245,7 +9243,7 @@ mod columns {
                         };
                         let grouped = gap19 && security::project(&mut rows, security_more_open, w201_security_role);
                         if gap19 { assert!(grouped); }
-                        let rows = SettingsPageLayout::adapt_category_rows(&mut bp, &mut f, ui, rows, gap7, false, reference);
+                        let rows = SettingsPageLayout::adapt_category_rows(&mut bp, &mut f, ui, rows, gap7, false, true, reference);
                         let pass = SettingsRowPass { area, rows_top: layout.rows_top, x: layout.content_x,
                             width: layout.content_w, header_scrolls: false, reduced_motion: true,
                             steam_skin: true, steam_launcher: true, launcher_page_scale: calibrated.then_some(s),
@@ -9824,7 +9822,7 @@ mod columns {
             let security_more_id = Id::unique("bp-w201-security-local-options");
             let security_more_open = gap19_security && ui.ctx().data(|d| d.get_temp::<bool>(security_more_id).unwrap_or(false));
             let security_grouped = gap19_security && security::project(&mut list_rows, security_more_open, w201_security_role);
-            let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, gap7_screen, gap2, reference);
+            let list_rows = SettingsPageLayout::adapt_category_rows(bp, f, ui, list_rows, gap7_screen, gap2, steam_skin, reference);
             let mut list_rows = if color_readout { list_rows }
                 else { Self::settings_rows_for_skin(bp, list_rows, steam_skin) };
             if order_downloads {
