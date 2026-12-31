@@ -645,16 +645,28 @@ impl HiddenPointerPaint {
             && card.is_positive() && card.intersect(clip) == card
     }
 }
+#[derive(Clone, Copy, Debug)]
+struct HiddenBackPaint { frame:u64, rect:Rect, clip:Rect, focused:bool }
+impl HiddenBackPaint {
+    fn matches(self,frame:u64,rect:Rect,clip:Rect)->bool {
+        self.frame.checked_add(1)==Some(frame) && self.rect==rect && self.clip==clip
+            && rect.is_positive() && clip.contains_rect(rect)
+    }
+}
 #[derive(Clone, Debug)]
 struct HiddenView {
     scope: HiddenVisit, filter: HiddenFilter, sort: HiddenSort, menu: Option<(AppId,String)>,
     paint: Option<HiddenCardPaint>, pointer: Option<HiddenPointerPaint>,
     last_frame: Option<u64>, menu_neutral: bool,
+    // Only a positive managed restore receipt can start this return.
+    unhidden: Option<AppId>, empty_return: bool, back_selected:bool, list_rearm:bool,
+    back_paint:Option<HiddenBackPaint>, back_pointer:Option<HiddenBackPaint>,
 }
 impl HiddenView {
     fn fresh(scope:HiddenVisit)->Self {
         Self { scope, filter:HiddenFilter::All, sort:HiddenSort::Recent, menu:None,
-            paint:None, pointer:None, last_frame:None, menu_neutral:false }
+            paint:None, pointer:None, last_frame:None, menu_neutral:false,
+            unhidden:None,empty_return:false,back_selected:false,list_rearm:false,back_paint:None,back_pointer:None }
     }
 }
 fn hidden_visit(bp: &BigPicture, app: &SteamApp, owner: model::SteamId) -> HiddenVisit {
@@ -728,7 +740,8 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         let view_key = hidden_view_key(bp, ui.ctx());
         let scope = hidden_visit(bp, f.app, owner);
         let mut view = ui.ctx().data(|d|d.get_temp::<HiddenView>(view_key))
-            .filter(|old| old.scope==scope && rows.is_some()).unwrap_or_else(||HiddenView::fresh(scope));
+            .filter(|old| owner!=0&&owner==f.app.state.steam_id&&old.scope==scope && (rows.is_some()||old.unhidden.is_some()||old.empty_return||old.back_selected||old.list_rearm))
+            .unwrap_or_else(||HiddenView::fresh(scope));
         let mut menu_target = view.menu.take();
         if let Some((tid, _)) = &menu_target
             && !rows.as_ref().is_some_and(|list| list.iter().any(|(_, id)| id == tid))
@@ -748,6 +761,18 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             || bp.focus.moved || ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed()
                 || i.pointer.any_released() || i.smooth_scroll_delta != Vec2::ZERO
                 || i.key_down(egui::Key::F9) || i.key_down(egui::Key::Enter));
+        let returning=view.unhidden.is_some()||view.empty_return||view.back_selected||(view.list_rearm&&rows.is_none());
+        // Unavailable is not an empty roster; a still-present restored ID
+        // is not a new adjudicated projection. Preserve the visit marker.
+        let verified=rows.as_ref().filter(|list|view.unhidden.is_none_or(|id|!list.iter().any(|(_,app)|*app==id)));
+        let return_to_list=input_live&&returning&&verified.is_some_and(|list|!list.is_empty());
+        let show_back=returning&&!verified.is_some_and(|list|!list.is_empty());
+        let return_fence=input_live&&(return_to_list||(show_back&&!view.back_selected));
+        if return_fence {
+            bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.by_pointer=false;view.paint=None;view.pointer=None;
+            view.back_paint=None;view.back_pointer=None;had_edge=true;
+        }
         let mut opened_menu = false;
         let previous = if first_pass { view.paint.take() } else { None };
         let old_pointer = if first_pass { view.pointer.take() } else { None };
@@ -755,9 +780,13 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         if first_pass { view.last_frame = Some(frame); }
         let mut paint_receipt = None;
         let browse = ui.is_enabled() && menu_target.is_none();
+        if input_live&&view.list_rearm {had_edge|=bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();}
+        let list_input=input_live&&!return_to_list&&!show_back&&!view.list_rearm;
+        let mut return_card=None;
+        let mut return_filter=None;
 
         let visit = bp.page_focus_epoch;
-        let tab_bottom = draw_steam_library_collections_tab_bar(bp, ui, f, top, browse, vs);
+        let tab_bottom = draw_steam_library_collections_tab_bar(bp, ui, f, top, browse&&!returning&&!view.list_rearm, vs);
         if !bp.page_focus_frame_current(&Page::HiddenGames(owner), visit) {
             return 0.0; // The tab owns this frame: no old view, art or card focus.
         }
@@ -776,8 +805,8 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
         );
         y += 32.0 * vs;
 
-        if rows.as_ref().is_none_or(Vec::is_empty) {
-            let status = if rows.is_none() { t!("Unavailable") } else { t!("No hidden games") };
+        if show_back || rows.as_ref().is_none_or(Vec::is_empty) {
+            let status = if rows.is_none()||(show_back&&verified.is_none()) { t!("Unavailable") } else { t!("No hidden games") };
             let row_h = (52.0 * vs).max(paint::MIN_HIT_TARGET_PX);
             sp_row_info(
                 ui.painter(),
@@ -787,6 +816,41 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 vs,
             );
             y += row_h;
+            if show_back {
+                let key=Id::unique(("bp-hidden-return",owner));
+                let rect=Rect::from_min_size(pos2(left,y+8.*vs),vec2(width,row_h));
+                let visible_clip=clip.intersect(f.view);
+                let full=rect.is_positive()&&visible_clip.contains_rect(rect);
+                let prior=if first_pass {view.back_paint.take()}else{None};
+                let contact=if first_pass {view.back_pointer.take()}else{None};
+                if input_live&&!view.back_selected {
+                    bp.focus.current=Some(key);bp.focus.by_pointer=false;
+                    view.back_selected=true;view.list_rearm=false;
+                    if !full {bp.focus.moved=true;ui.ctx().request_repaint();}
+                }
+                if browse {bp.preferred=Some(key);}
+                let hit=if browse {sp_row_action(ui,&mut bp.focus,key,rect,visible_clip,t!("Back"),None,None,false,vs)}
+                    else {sp_row_info(ui.painter(),rect,t!("Back"),"",vs);shelf_hit(false,||unreachable!())};
+                let clicked=hit.response.as_ref().is_some_and(egui::Response::clicked);
+                let pressed=ui.input(|i|i.pointer.primary_pressed()&&i.pointer.interact_pos().is_some_and(|p|rect.contains(p)));
+                let down=ui.input(|i|i.pointer.primary_down()&&i.pointer.interact_pos().is_some_and(|p|rect.contains(p)));
+                let released=ui.input(|i|i.pointer.primary_released());
+                let same=|p:HiddenBackPaint|p.matches(frame,rect,visible_clip);
+                let eligible=input_live&&browse&&full&&!return_fence&&!bp.focus.moved
+                    && !f.start&&!f.x&&!f.y&&!f.lb&&!f.rb&&f.stick_scroll==0.;
+                if eligible&&hit.activated&&(if clicked {released&&contact.is_some_and(same)}
+                    else {prior.is_some_and(|p|p.focused&&same(p))&&!pressed&&!down&&!released}) {
+                    bp.focus.take_press();bp.back(f.now);ui.ctx().request_repaint();
+                    return (rect.bottom()-top+24.*vs).max(f.view.height());
+                }
+                if first_pass {
+                    let paint=HiddenBackPaint{frame,rect,clip:visible_clip,focused:hit.focused};
+                    view.back_pointer=(eligible&&down&&(if pressed {prior.is_some_and(same)}else{contact.is_some_and(same)})).then_some(paint);
+                    view.back_paint=(eligible&&!had_edge&&!hit.activated&&!pressed&&!down&&!released).then_some(paint);
+                    if input_live&&verified.is_some_and(|list|list.is_empty()) {view.unhidden=None;view.empty_return=true;}
+                }
+                y=rect.bottom();
+            }
         } else {
             let rows = rows.unwrap_or_default();
             let history_known = f.app.state.player_games.get(&owner).is_some_and(|r|r.is_ok());
@@ -811,13 +875,14 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 (Id::unique(("bp-hidden-filter",owner)),filter_rect,format!("{}: {}",t!("Filter"),view.filter.title())),
                 (Id::unique(("bp-hidden-sort",owner)),sort_rect,format!("{}: {}",t!("Sort"),view.sort.title())),
             ];
-            let mut filter_pressed=input_live && browse && f.x && !bp.focus.moved;
-            let mut sort_pressed=input_live && browse && f.y && !bp.focus.moved;
+            let mut filter_pressed=list_input && browse && f.x && !bp.focus.moved;
+            let mut sort_pressed=list_input && browse && f.y && !bp.focus.moved;
             for (i,(key,rect,label)) in controls.into_iter().enumerate() {
                 let hit=if browse {sp_row_action(ui,&mut bp.focus,key,rect,clip,&label,None,None,false,vs)}
                     else {sp_row_info(ui.painter(),rect,&label,"",vs);shelf_hit(false,||unreachable!())};
                 had_edge |= hit.activated;
-                if input_live && browse && hit.activated && !bp.focus.moved {
+                if i==0 && return_to_list {return_filter=Some((key,rect));}
+                if list_input && browse && hit.activated && !bp.focus.moved {
                     if i==0 {filter_pressed=true;} else {sort_pressed=true;}
                 }
             }
@@ -871,7 +936,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             let art_h = card_w / SpMetrics::CAPSULE_PORTRAIT_ASPECT;
             let date_bar_h = 24.0 * vs;
             let mut first_set = false;
-            let open_opts_key = input_live && browse && f.start && !bp.focus.moved;
+            let open_opts_key = list_input && browse && f.start && !bp.focus.moved;
             let visible_clip = clip.intersect(f.view);
             let order: Vec<AppId> = groups.iter().flat_map(|(_, items)| items.iter().map(|(_, id, _)| *id)).collect();
             let mut visible_cards = Vec::new();
@@ -927,9 +992,9 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                             .as_ref()
                             .is_some_and(egui::Response::secondary_clicked);
                     let fully_visible = card.is_positive() && card.intersect(visible_clip) == card;
-                    if fully_visible { visible_cards.push((id, card)); }
+                    if fully_visible { visible_cards.push((id, card)); if return_to_list&&return_card.is_none(){return_card=Some(focus_id);} }
                     let pointer_click = right_clicked || hit.response.as_ref().is_some_and(egui::Response::clicked);
-                    let pointer_allowed = input_live && browse && !controls_changed && !bp.focus.moved
+                    let pointer_allowed = list_input && browse && !controls_changed && !bp.focus.moved
                         && !f.start && !f.x && !f.y && !f.lb && !f.rb && f.stick_scroll == 0.0
                         && fully_visible && bp.page() == Page::HiddenGames(owner);
                     let mut pointer_admitted = false;
@@ -961,7 +1026,7 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                     }
                     let requested = hit.activated || right_clicked || (hit.focused && open_opts_key);
                     had_edge |= requested;
-                    if input_live && browse && !opened_menu && !controls_changed && requested
+                    if list_input && browse && !opened_menu && !controls_changed && requested
                         && (hit.focused || pointer_click) && bp.page() == Page::HiddenGames(owner) {
                         // Focus::item deliberately registers offscreen rows and consumes A.
                         // Reveal a clipped target, but never turn that edge or a stale
@@ -1023,10 +1088,19 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
                 }
                 y += count.div_ceil(cols) as f32 * (row_card_h + gap_y);
             }
-            if input_live && browse && !had_edge && !controls_changed && !opened_menu
+            if return_to_list {
+                if let Some(target)=return_card.or_else(||return_filter.map(|(key,_)|key)) {
+                    bp.focus.current=Some(target);bp.preferred=Some(target);bp.focus.by_pointer=false;
+                    if return_card.is_none()&&return_filter.is_some_and(|(_,rect)|!visible_clip.contains_rect(rect)) {bp.focus.moved=true;}
+                    view.unhidden=None;view.empty_return=false;view.back_selected=false;view.list_rearm=true;
+                    view.back_paint=None;view.back_pointer=None;ui.ctx().request_repaint();
+                }
+            }
+            if input_live && !return_to_list && browse && !had_edge && !controls_changed && !opened_menu
                 && bp.page() == Page::HiddenGames(owner) {
                 paint_receipt = Some(HiddenCardPaint { frame, clip:visible_clip, order,
                     focus:bp.focus.current, cards:visible_cards });
+                view.list_rearm=false;
             }
         }
 
@@ -1130,13 +1204,16 @@ fn hidden_games_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, 
             }
         }
         view.menu=menu_target;
-        ui.ctx().data_mut(|d| d.insert_temp(view_key,view));
-
         if let Some(id) = restore {
             if !f.app.demo && with_library(f.app, f.actions, |lib, cx| lib.restore_managed_hidden(cx, owner, id)) == Some(true) {
                 bp.library_cache_rev = bp.library_cache_rev.wrapping_add(1);
+                view.unhidden=Some(id);view.empty_return=false;view.back_selected=false;view.list_rearm=false;
+                view.paint=None;view.pointer=None;view.back_paint=None;view.back_pointer=None;
+                bp.focus.take_press();bp.focus.retire_drawer_pointer_for_repaint();
+                bp.focus.current=None;bp.preferred=None;ui.ctx().request_repaint();
             }
         }
+        ui.ctx().data_mut(|d| d.insert_temp(view_key,view));
         return (y - top + 24.0 * vs).max(f.view.height());
     }
 
@@ -18565,6 +18642,132 @@ mod m30zp_screens_anchor_tests {
         });
     }
 
+    #[test]
+    fn m35g_hidden_manager_success_recovers_fresh_scoped_visible_destination() {
+        isolated("m35g_hidden_manager_success_recovers_fresh_scoped_visible_destination", |ctx, app, commands| {
+            use extensions::Extension;
+                        use super::super::steam_ui::library::LibraryTab;
+            use super::super::system::display_ergonomics::ViewScalePreference;
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let event=login(&mut app.state,OWNER,9);
+            app.state.apps=Some([10,11].into_iter().map(|id|(id,model::OwnedApp{app_id:id,kind:"game".into(),
+                name:"Same synthetic hidden title".into(),..Default::default()})).collect());
+            let mut library=Library::default();let mut actions=Vec::new();let theme=ui::Theme::default();
+            library.on_event(&event,&mut extensions::Ctx::new(&app.state,&app.local,&theme,1.,&app.client,&mut app.registry,&mut actions));
+            app.registry.register(library);while commands.try_recv().is_ok(){}
+            publish_active_skin(ctx,ActiveSkin::SteamGameMode);
+            let seed=|app:&mut SteamApp,ids:&[AppId],cache_owner:u64| {
+                let mut actions=Vec::new();
+                with_library(app,&mut actions,|lib,_|lib.load(&serde_json::json!({
+                    "hidden":ids,"collections_base":[cache_owner,{}],"collection_owner":cache_owner,
+                }).to_string())).unwrap();
+            };
+            let read=|app:&mut SteamApp|{let mut actions=Vec::new();with_library(app,&mut actions,|lib,_|
+                lib.managed_hidden(OWNER,OWNER).cloned()).flatten()};
+            let source=Id::unique(("bp-restore-hidden",OWNER,10_u32));
+            let other=Id::unique(("bp-restore-hidden",OWNER,11_u32));
+            let back=Id::unique(("bp-hidden-return",OWNER));
+            for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang,||for (mode,scale) in [(ViewScalePreference::Manual(1.0),1.0),
+                    (ViewScalePreference::Auto{restore:1.0},1.42),(ViewScalePreference::Manual(1.5),1.5)] {
+                    for case in 0..7 {
+                        // remaining duplicate-name card, last, unavailable then
+                        // confirmed empty, and canceled Options without removal.
+                        seed(app,if case==0||case==4{&[10,11]}else{&[10]},OWNER);
+                        let mut bp=BigPicture::default();bp.skin.set_skin(ActiveSkin::SteamGameMode);bp.active=true;
+                        bp.open(Page::Settings,0.);bp.open(Page::HiddenGames(OWNER),0.1);bp.focus.current=Some(source);
+                        let original_rev=bp.library_cache_rev;
+                        let mut draw=|app:&mut SteamApp,bp:&mut BigPicture,press:bool,events:Vec<egui::Event>,covered:bool| {
+                            paint_fixture_frame(ctx,&mut textures,app,bp,scale,events,false,false,false,press,|ui,f,bp| {
+                                bp.settings.set_accessibility_for_test(super::super::system::accessibility::AccessibilityConfig {
+                                    ui_text_scale_pct:if scale==1.5{150}else{100},ui_view_scale:Some(mode),..Default::default()});
+                                let key=hidden_view_key(bp,ui.ctx());
+                                let pending=ui.data(|d|d.get_temp::<HiddenView>(key)).is_some_and(|v|v.unhidden.is_some());
+                                let top=f.view.top()-if case==4&&pending{1100.}else{0.};
+                                if covered {ui.disable();}
+                                let height=hidden_games_page(bp,ui,f,top,OWNER);
+                                let view=ui.data(|d|d.get_temp::<HiddenView>(key));
+                                (height,bp.page(),bp.focus.current,bp.preferred,view,bp.focus.exists(back),bp.focus.exists(source),bp.focus.exists(LibraryTab::GreatOnDeck.id()))
+                            })
+                        };
+                        for _ in 0..3 {let _=draw(app,&mut bp,false,vec![],false);}
+                        let opened=draw(app,&mut bp,true,vec![],false);
+                        assert_eq!(opened.4.unwrap().menu.as_ref().map(|(id,_)|*id),Some(10));
+                        let _=draw(app,&mut bp,false,vec![],false);
+                        let _=draw(app,&mut bp,false,vec![],false);
+                        if case==3 {
+                            bp.focus.current=Some(Id::unique(("bp-hidden-d01-opt",OWNER,10_u32,2usize)));
+                            let canceled=draw(app,&mut bp,true,vec![],false);
+                            let view=canceled.4.unwrap();assert!(view.menu.is_none()&&view.unhidden.is_none()&&!view.empty_return);
+                            assert_eq!(read(app).unwrap().into_iter().collect::<Vec<_>>(),vec![10]);
+                            assert_eq!(bp.library_cache_rev,original_rev);continue;
+                        }
+                        if case==6 {
+                            // An independently vanished source cannot fabricate a successful restore.
+                            seed(app,&[],OWNER);
+                            let missing=draw(app,&mut bp,true,vec![],false).4.unwrap();
+                            assert!(missing.unhidden.is_none()&&!missing.empty_return&&missing.menu.is_none());
+                            assert_eq!(bp.library_cache_rev,original_rev);continue;
+                        }
+                        let restored=draw(app,&mut bp,true,vec![],false);
+                        assert_eq!(restored.4.unwrap().unhidden,Some(10));
+                        assert_eq!(bp.library_cache_rev,original_rev.wrapping_add(1));
+                        assert!(!read(app).unwrap().contains(&10));
+                        if case==5 {
+                            // Different authenticated account cannot inherit a previous visit return.
+                            let other_owner=OWNER+1;
+                            let epoch=app.state.launch_epoch+1;let _=login(&mut app.state,other_owner,epoch);
+                            let foreign=draw(app,&mut bp,true,vec![],false);
+                            let view=foreign.4.unwrap();assert!(view.unhidden.is_none()&&!view.empty_return&&!foreign.5);
+                            assert_eq!(bp.library_cache_rev,original_rev.wrapping_add(1));
+                            let _=login(&mut app.state,OWNER,epoch+1);continue;
+                        }
+                        if case==2 {
+                            seed(app,&[],OWNER+1);
+                            assert!(read(app).is_none());
+                            let waiting=draw(app,&mut bp,true,vec![],false);
+                            let view=waiting.4.unwrap();assert_eq!(view.unhidden,Some(10));assert!(!view.empty_return);
+                            assert!(waiting.5&&!waiting.7);assert_eq!(waiting.2,Some(back));
+                            seed(app,&[],OWNER);
+                        }
+                        // A covered frame must not consume the return.
+                        let covered=draw(app,&mut bp,true,vec![],true);
+                        assert_eq!(covered.4.unwrap().unhidden,Some(10));
+                        let stale_release=egui::Event::PointerButton {pos:pos2(150.,245.),button:egui::PointerButton::Primary,
+                            pressed:false,modifiers:egui::Modifiers::NONE};
+                        let returned=draw(app,&mut bp,true,vec![stale_release],false);
+                        assert_eq!(returned.1,Page::HiddenGames(OWNER));assert!(!returned.6&&!returned.7);
+                        let view=returned.4.unwrap();assert!(view.menu.is_none()&&view.unhidden.is_none());
+                        let expected=if case==0{other}else if case==4{Id::unique(("bp-hidden-filter",OWNER))}else{back};
+                        assert_eq!(returned.2,Some(expected));assert_eq!(returned.3,Some(expected));
+                        assert_eq!(view.empty_return,case!=0&&case!=4);assert_eq!(returned.5,case!=0&&case!=4);
+                        assert_eq!(bp.library_cache_rev,original_rev.wrapping_add(1));
+                        let _=draw(app,&mut bp,false,vec![],false);
+                        let _=draw(app,&mut bp,false,vec![],false);
+                        if case==2 {
+                            assert!(!close_hidden_options_on_back(&mut bp,ctx,app));bp.back(3.0);
+                            assert_eq!(bp.page(),Page::Settings);
+                        } else {
+                            let fresh=draw(app,&mut bp,true,vec![],false);
+                            if case==0 {
+                                assert_eq!(fresh.4.unwrap().menu.as_ref().map(|(id,_)|*id),Some(11));
+                                assert_eq!(read(app).unwrap().into_iter().collect::<Vec<_>>(),vec![11]);
+                            } else if case==4 {
+                                assert!(fresh.4.unwrap().menu.is_none());
+                                assert_eq!(read(app).unwrap().into_iter().collect::<Vec<_>>(),vec![11]);
+                            } else {assert_eq!(fresh.1,Page::Settings);}
+                        }
+                        assert_eq!(bp.library_cache_rev,original_rev.wrapping_add(1));
+                        // A new visit has no persisted old successful return marker.
+                        bp.open(Page::Settings,98.0);bp.open(Page::HiddenGames(OWNER),99.0);
+                        let reopened=draw(app,&mut bp,false,vec![],false).4.unwrap();
+                        assert!(reopened.unhidden.is_none()&&!reopened.empty_return&&!reopened.back_selected);
+                    }
+                });
+            }
+            assert!(commands.try_recv().is_err());
+        });
+    }
     const HOME_ADMITTED: AppId = 79_310;
     const HOME_UNKNOWN: AppId = 79_311;
     const HOME_MATURE: AppId = 79_312;
