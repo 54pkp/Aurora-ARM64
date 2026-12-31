@@ -4327,17 +4327,25 @@ mod tests {
                 "retired Home cannot wake ROOT; a separate live ROOT consumer still can");
             assert_eq!(completed.len(), 1 + usize::from(ordinary_root));
 
-            if cold && ordinary_root {
-                assert!(poll_other_vp(&mut textures, uri, t + 0.04).0.is_none());
+            if cold {
+                // As in C1, byte completion schedules an immediate pass on
+                // the child. Deliver that tick before completing the resize:
+                // egui coalesces another ZERO while the first is outstanding.
+                let (pending, uploads, wake) = poll_other_vp(&mut textures, uri, t + 0.04);
+                assert!(pending.is_none() && !uploads.contains(uri));
+                assert_eq!(wake, Duration::ZERO);
                 assert_eq!(sized.test_queued_jobs(), 1);
+                let (pending, uploads, delay) = poll_other_vp(&mut textures, uri, t + 0.045);
+                assert!(pending.is_none() && !uploads.contains(uri));
+                assert!(delay > Duration::ZERO && delay <= Duration::from_millis(325));
+                assert_eq!(sized.test_pending_waiters(uri), Some(1));
+                assert_eq!(sized.test_queued_jobs(), 1);
+            }
+            if cold && ordinary_root {
                 let _ = take_wakes();
                 assert!(sized.test_run_next_job(&mut queue));
                 assert_eq!(take_wakes(), vec![(other_vp, Duration::ZERO)]);
             } else if cold {
-                // The child turns the completed bytes into one still-suspended resize.
-                let (pending, uploads, _) = poll_other_vp(&mut textures, uri, t + 0.04);
-                assert!(pending.is_none() && !uploads.contains(uri));
-                assert_eq!(sized.test_pending_waiters(uri), Some(1));
                 let before_attach = ctx.cumulative_pass_nr_for(other_vp);
                 // No synthetic warm-up pass: drive only a genuine preceding ZERO
                 // if egui carried an immediate tick. The first positive aggregate
