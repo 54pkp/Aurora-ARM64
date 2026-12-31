@@ -2117,12 +2117,21 @@ mod tests {
                 ..Default::default()
             }).collect();
             state.apply(&client::Event::Apps(apps));
-            state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense {
-                owner,
-                epoch,
-                turn: 1,
-                apps: Some(std::sync::Arc::new(licensed.iter().copied().collect())),
-            }));
+            let apps = std::sync::Arc::new(licensed.iter().copied().collect());
+            let license = |turn, apps| client::Event::CurrentCatalogLicense(
+                client::CurrentCatalogLicense { owner, epoch, turn, apps },
+            );
+            // A catalogue completion only proves ownership in the open request's turn.
+            state.apply(&license(1, Some(std::sync::Arc::clone(&apps))));
+            assert!(filtered_owned_games(&state, owner, "alpha").is_none());
+            state.apply(&license(1, None));
+            state.apply(&license(2, Some(std::sync::Arc::clone(&apps))));
+            assert!(filtered_owned_games(&state, owner, "alpha").is_none());
+            state.apply(&license(1, Some(apps)));
+            assert_eq!(
+                filtered_owned_games(&state, owner, "alpha").unwrap().0,
+                CatalogProof::Current(1),
+            );
             state
         };
 
