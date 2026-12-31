@@ -8948,6 +8948,7 @@ struct SteamLibrarySources {
     imported: Option<usize>,
     discovered: std::sync::Arc<Vec<super::shortcuts::DiscoveredImport>>,
     discovered_generation: u64,
+    discovery_read: super::steam_ui::library::ShortcutDiscoveryRead,
     shortcut_rows: Vec<crate::builtin::library::ShortcutRow>,
     shortcut_sort_names: std::collections::HashMap<Id, String>,
     shortcut_stops: Vec<(Id, super::steam_ui::library::ShortcutStop)>,
@@ -9204,6 +9205,14 @@ struct ShortcutDiscoveryCache {
 }
 
 impl ShortcutDiscoveryCache {
+    fn read_state(&self) -> super::steam_ui::library::ShortcutDiscoveryRead {
+        use super::steam_ui::library::ShortcutDiscoveryRead::*;
+        if self.scope.is_none() { NoCapability }
+        else if self.rows.is_some() { Confirmed }
+        else if self.failed { Unavailable }
+        else { Pending }
+    }
+
     fn select(&mut self, scope: Option<ShortcutDiscoveryScope>) {
         if self.scope != scope {
             self.scope = scope;
@@ -9289,18 +9298,18 @@ fn invalidate_import_discovery(ctx: &egui::Context) {
 }
 
 fn observe_shortcut_discovery(ui: &Ui, f: &mut Frame,
-    scope: Option<ShortcutDiscoveryScope>) -> (ShortcutDiscoveryRows, u64) {
+    scope: Option<ShortcutDiscoveryScope>) -> (ShortcutDiscoveryRows, u64, super::steam_ui::library::ShortcutDiscoveryRead) {
     static EMPTY: std::sync::OnceLock<ShortcutDiscoveryRows> = std::sync::OnceLock::new();
     let cache = shortcut_discovery_cache(ui.ctx());
     let now = std::time::Instant::now();
-    let (start, rows, rows_generation, notice, next_wake) = {
+    let (start, rows, rows_generation, read_state, notice, next_wake) = {
         let mut state = cache.lock().unwrap();
         state.select(scope);
         let start = state.begin(now);
         let rows = state.rows.clone().unwrap_or_else(|| EMPTY.get_or_init(Default::default).clone());
         let rows_generation = state.rows_generation;
         let notice = std::mem::take(&mut state.notice);
-        (start, rows, rows_generation, notice, state.next_wake(now))
+        (start, rows, rows_generation, state.read_state(), notice, state.next_wake(now))
     };
     if notice {
         f.actions.push(Action::Toast(t!("Could not refresh Steam shortcuts. Retrying.").into()));
@@ -9339,7 +9348,7 @@ fn observe_shortcut_discovery(ui: &Ui, f: &mut Frame,
             if accepted { ctx.request_repaint_of(viewport); }
         }
     }
-    (rows, rows_generation)
+    (rows, rows_generation, read_state)
 }
 
 #[cfg(test)]
@@ -9410,6 +9419,62 @@ mod w27_shortcut_discovery_tests {
     }
 
     #[test]
+    fn w53_m34q_discovery_read_state_tracks_only_current_scope_success() {
+        use crate::bigpicture::steam_ui::library::ShortcutDiscoveryRead::*;
+        let origin = Instant::now();
+        let mut cache = ShortcutDiscoveryCache::default();
+        assert_eq!(cache.read_state(), NoCapability);
+        let cold_scope = ShortcutDiscoveryScope { imported: 0, ..scope() };
+        cache.select(Some(cold_scope.clone()));
+        assert_eq!(cache.read_state(), Pending);
+        let (cold, _) = cache.begin(origin).unwrap();
+        assert_eq!(cache.read_state(), Pending);
+        let generation = cache.rows_generation;
+        assert!(cache.complete(cold, Err(()), origin));
+        assert_eq!(cache.read_state(), Unavailable);
+        assert_eq!(cache.rows_generation, generation, "failure changes paint state, not card generation");
+        assert!(cache.rows.is_none());
+        let _ = std::mem::take(&mut cache.notice);
+        assert_eq!(cache.read_state(), Unavailable, "toast consumption cannot promote empty");
+        assert!(cache.begin(origin + Duration::from_secs(9)).is_none());
+        let now = origin + SHORTCUT_DISCOVERY_TTL;
+        let (retry, _) = cache.begin(now).unwrap();
+        assert_eq!(cache.read_state(), Unavailable, "a scheduled retry has not proved success");
+        let populated = std::sync::Arc::new(crate::bigpicture::shortcuts::discover_library_imports(vec![
+            (local::shortcuts::Shortcut { app_id: 0x8100_0053, name: "Synthetic discovery".into(),
+                exe: "/synthetic/vdf/game".into(), ..Default::default() }, true)
+        ]));
+        assert_eq!(populated.len(), 1);
+        assert!(cache.complete(retry, Ok(populated.clone()), now));
+        assert_eq!(cache.read_state(), Confirmed);
+        let warm_generation = cache.rows_generation;
+        cache.invalidate();
+        let (warm, _) = cache.begin(now).unwrap();
+        assert_eq!(cache.read_state(), Confirmed);
+        assert!(cache.complete(warm, Err(()), now));
+        assert_eq!(cache.read_state(), Confirmed);
+        assert_eq!(cache.rows_generation, warm_generation);
+        assert!(std::sync::Arc::ptr_eq(cache.rows.as_ref().unwrap(), &populated));
+
+        cache.invalidate();
+        let (retired, _) = cache.begin(now).unwrap();
+        cache.select(Some(ShortcutDiscoveryScope { owner: 43, ..cold_scope.clone() }));
+        assert_eq!(cache.read_state(), Pending);
+        assert!(cache.rows.is_none());
+        assert!(cache.begin(now).is_none(), "retired worker still owns single slot");
+        assert!(!cache.complete(retired, Ok(populated), now));
+        assert_eq!(cache.read_state(), Pending);
+        assert!(cache.rows.is_none());
+        let (new, _) = cache.begin(now).unwrap();
+        assert!(cache.complete(new, Ok(rows()), now));
+        assert_eq!(cache.read_state(), Confirmed);
+        assert!(cache.rows.as_ref().unwrap().is_empty(), "only real success proves empty");
+        cache.select(None);
+        assert_eq!(cache.read_state(), NoCapability);
+        assert!(cache.rows.is_none());
+    }
+
+    #[test]
     fn w27_failure_preserves_only_same_scope_and_is_paced_not_empty_success() {
         let origin = Instant::now();
         let mut cache = ShortcutDiscoveryCache::default();
@@ -9467,7 +9532,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
         owner, login: f.app.state.launch_epoch, root: f.app.local.steam_root.clone(),
         root_revision: f.app.local_rev, imported, import_revision,
     });
-    let (discovered, discovered_generation) = observe_shortcut_discovery(ui, f, scope);
+    let (discovered, discovered_generation, discovery_read) = observe_shortcut_discovery(ui, f, scope);
     // Only a typed, current-owner LocalGroup drill needs the same raw/display
     // split as NonSteam. Other collection root/collage paths are unchanged.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9586,7 +9651,7 @@ fn steam_library_sources(bp: &BigPicture, ui: &Ui, f: &mut Frame, folders: &Fold
         super::shortcuts::nonsteam_launch_history(f,ui.ctx(),metadata_rows)
     };
     SteamLibrarySources {
-        collections_snapshot, imported, discovered, discovered_generation,
+        collections_snapshot, imported, discovered, discovered_generation, discovery_read,
         shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version,
@@ -9905,7 +9970,7 @@ fn steam_library_fingerprint(bp: &BigPicture, ui: &Ui, f: &Frame, inputs: &Steam
     // Key on shareable snapshot generations rather than deep-hashing sets,
     // collections, dynamic lists, or full catalogs on every warm scroll frame.
     (sources.collections_snapshot.generation, sources.collections_snapshot.collection_rev,
-        sources.imported, sources.discovered_generation).hash(&mut h);
+        sources.imported, sources.discovered_generation, sources.discovery_read).hash(&mut h);
     for row in &sources.shortcut_rows {
         (row.key, &row.name, sources.shortcut_sort_names.get(&row.key), &row.custom_cover, w35_history_stamp(sources.shortcut_history.get(&row.key))).hash(&mut h);
     }
@@ -10498,7 +10563,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let previous_sort_view=library_sort_prefs::steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),owner);
     let installed_map = folders.ready.get();
     let SteamLibrarySources {
-        collections_snapshot, imported, discovered, discovered_generation: _,
+        collections_snapshot, imported, discovered, discovered_generation: _, discovery_read,
         shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] collection_catalog_version: _,
@@ -10614,6 +10679,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         steamos_resume:if !f.app.demo&&!f.app.exiting {f.app.state.store_os_resume_offer()} else {None},
         collections: collections.len(),
         non_steam: non_steam_count,
+        non_steam_read: discovery_read,
         ..Default::default()
     };
     let mut genre_counts = HashMap::new();
@@ -18972,6 +19038,7 @@ mod m30zp_screens_anchor_tests {
                                                 collection_rev:1, favorites:Default::default(), hidden:Default::default(),
                                                 collections:Default::default(), dynamic:Default::default() }),
                                             imported:Some(1), discovered:Default::default(), discovered_generation:0,
+                                            discovery_read:crate::bigpicture::steam_ui::library::ShortcutDiscoveryRead::Confirmed,
                                             shortcut_rows:vec![ShortcutRow { key:shortcut_key, name:"Fixture Extra".into(),
                                                 running:false, custom_cover:None }],
                                             shortcut_sort_names: [(shortcut_key, "Fixture Extra".into())].into_iter().collect(),
@@ -40355,6 +40422,7 @@ mod m29l_library_facets_tests {
                         #[cfg(all(target_os="linux",target_arch="aarch64"))] dynamic:Arc::new(Vec::new()),
                     }),
                     imported:None,discovered:Arc::new(Vec::new()),discovered_generation:0,
+                    discovery_read:crate::bigpicture::steam_ui::library::ShortcutDiscoveryRead::NoCapability,
                     shortcut_rows:Vec::new(),shortcut_sort_names:HashMap::new(),shortcut_stops:Vec::new(),
                     shortcut_history:HashMap::new(),
                     #[cfg(all(target_os="linux",target_arch="aarch64"))] collection_catalog:None,
