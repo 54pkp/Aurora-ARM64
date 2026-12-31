@@ -1882,6 +1882,39 @@ struct ScanScope {
 type VolumeIdentities = std::collections::BTreeMap<PathBuf, storage_details::MountInstance>;
 use local::storage_breakdown::{VolumeAccountSnapshot, VolumeStorageUsage};
 
+#[cfg(target_os = "linux")]
+use crate::bigpicture::screens::media::StorageMediaContent;
+// Native probes exist only on Linux; keep the offline synthetic host able to
+// exercise the exact same versioned path-set comparison on other platforms.
+#[cfg(not(target_os = "linux"))]
+type StorageMediaContent = [Vec<(PathBuf, (u64, u64, u64, i64, i64, (i64, i64)))>; 2];
+
+type MediaContentByRoot = std::collections::BTreeMap<PathBuf, Arc<StorageMediaContent>>;
+
+struct MediaAgreement {
+    claimed: Arc<StorageMediaContent>,
+    // Compare complete key sets once per immutable browse readout, never once
+    // per paint. A weak handle keeps neither the retired browse snapshot nor
+    // file handles alive and cannot bless a recycled address.
+    last: Mutex<Option<(std::sync::Weak<StorageMediaContent>, bool)>>,
+}
+
+impl MediaAgreement {
+    fn new(claimed: Arc<StorageMediaContent>) -> Self {
+        Self { claimed, last: Mutex::new(None) }
+    }
+
+    fn agrees(&self, live: Option<&Arc<StorageMediaContent>>) -> bool {
+        let Some(live) = live else { return false; };
+        let mut last = self.last.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some((previous, same)) = last.as_ref()
+            && previous.ptr_eq(&Arc::downgrade(live)) { return *same; }
+        let same = *self.claimed == **live;
+        *last = Some((Arc::downgrade(live), same));
+        same
+    }
+}
+
 #[derive(Clone)]
 struct AccountedVolume {
     mount: storage_details::MountInstance,
@@ -1892,6 +1925,7 @@ struct AccountedVolume {
     // Owner/login tuple that authorized verified media reclassification in
     // `usage`. Any owner mismatch downgrades media_state to Unverified.
     media_owner: Option<(u64, u64)>,
+    media_agreement: Option<Arc<MediaAgreement>>,
     // Strictly verified read-only tool/runtime rows for THIS exact root only.
     // Never enters `cached_copies` or `CopyProjection`.
     runtimes: Arc<[local::StorageRuntimeEntry]>,
@@ -1900,18 +1934,31 @@ type VolumeReadouts = Arc<std::collections::BTreeMap<PathBuf, AccountedVolume>>;
 
 // The backend proves which roots share a sample. Bind each of those exact
 // paths to its own unchanged root identity, never to a size or row index.
+#[cfg(test)]
 fn bind_volume_readouts(
     volumes: Vec<VolumeAccountSnapshot>, before: &VolumeIdentities, after: &VolumeIdentities,
 ) -> VolumeReadouts {
     bind_volume_readouts_with_context(volumes, before, after, None, &std::collections::BTreeMap::new())
 }
 
+#[cfg(test)]
 fn bind_volume_readouts_with_context(
     volumes: Vec<VolumeAccountSnapshot>,
     before: &VolumeIdentities,
     after: &VolumeIdentities,
     media_owner: Option<(u64, u64)>,
     runtimes_by_root: &std::collections::BTreeMap<PathBuf, Vec<local::StorageRuntimeEntry>>,
+) -> VolumeReadouts {
+    bind_volume_readouts_with_media(volumes, before, after, media_owner, runtimes_by_root, &MediaContentByRoot::new())
+}
+
+fn bind_volume_readouts_with_media(
+    volumes: Vec<VolumeAccountSnapshot>,
+    before: &VolumeIdentities,
+    after: &VolumeIdentities,
+    media_owner: Option<(u64, u64)>,
+    runtimes_by_root: &std::collections::BTreeMap<PathBuf, Vec<local::StorageRuntimeEntry>>,
+    media_content: &MediaContentByRoot,
 ) -> VolumeReadouts {
     let mut claims = std::collections::BTreeMap::new();
     for volume in &volumes {
@@ -1931,6 +1978,11 @@ fn bind_volume_readouts_with_context(
             .is_some_and(|c| c.media_state == local::storage_breakdown::VolumeMediaState::Verified)
             .then_some(media_owner)
             .flatten();
+        // Only evidence from the single request in this backend-proven group.
+        // Equal totals, a nearby library or another mount are never a substitute.
+        let mut witnesses = volume.roots.iter().filter_map(|root| media_content.get(root));
+        let media_agreement = witnesses.next().filter(|_| bound_owner.is_some() && witnesses.next().is_none())
+            .map(|receipt| Arc::new(MediaAgreement::new(Arc::clone(receipt))));
         for root in &volume.roots {
             let Some(current) = after.get(root) else { continue; };
             let runtimes: Arc<[local::StorageRuntimeEntry]> = if complete {
@@ -1951,6 +2003,7 @@ fn bind_volume_readouts_with_context(
                 usage: volume.usage,
                 app_usage_complete: complete,
                 media_owner: bound_owner,
+                media_agreement: media_agreement.clone(),
                 runtimes,
             });
         }
@@ -1961,7 +2014,19 @@ fn bind_volume_readouts_with_context(
 fn sampled_volume_usage_for_owner(
     sample: &AccountedVolume,
     current_owner: Option<(u64, u64)>,
+    live: Option<&Arc<StorageMediaContent>>,
 ) -> VolumeStorageUsage {
+    let mut usage = sampled_volume_owner_baseline(sample, current_owner);
+    if let Some(ref mut categories) = usage.categories
+        && categories.media_state == local::storage_breakdown::VolumeMediaState::Verified
+        && !sample.media_agreement.as_ref().is_some_and(|evidence| evidence.agrees(live))
+    {
+        categories.media_state = local::storage_breakdown::VolumeMediaState::Unverified;
+    }
+    usage
+}
+
+fn sampled_volume_owner_baseline(sample: &AccountedVolume, current_owner: Option<(u64,u64)>) -> VolumeStorageUsage {
     let mut usage = sample.usage;
     if let Some(ref mut categories) = usage.categories
         && categories.media_state == local::storage_breakdown::VolumeMediaState::Verified
@@ -3313,18 +3378,18 @@ fn append_storage_volume(
     let media_owner = storage_media_owner(f);
     let sample = key.as_ref().or(compat_key.as_ref())
         .and_then(|key| sampled_volume_readout(&readouts, receipt, key));
+    // Media navigation keeps its independent owner and legacy action proof.
+    let (media, live_content) = if retained.is_none() && bp.is_steam_skin() {
+        storage_media_rows_with_content(bp, f, ctx, &selected)
+    } else { (Vec::new(), None) };
     let snapshot = sample.map_or(storage_details::VolumeSnapshot::Unavailable, |sample|
         storage_details::VolumeSnapshot::Accounted {
             receipt,
             entries,
-            usage: sampled_volume_usage_for_owner(sample, media_owner),
+            usage: sampled_volume_usage_for_owner(sample, media_owner, live_content.as_ref()),
             app_usage_complete: sample.app_usage_complete,
             runtimes: &sample.runtimes,
         });
-    // Media navigation keeps its independent owner and legacy action proof.
-    let media = if retained.is_none() && bp.is_steam_skin() {
-        storage_media_rows(bp, f, ctx, &selected)
-    } else { Vec::new() };
     let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
     let projection = storage_details::CopyProjection::new(entry);
     let played = storage_played_dates(bp, f, ctx, &projection, key.as_ref(),
@@ -3434,9 +3499,29 @@ fn storage_media_kind(action: StorageMediaAction) -> Option<crate::bigpicture::s
     })
 }
 
+// Passive on both root and selected-copy Details. The normal root row reader
+// determines browsing; asking whether two classifications align never starts
+// a scan, reads a directory, or grants permission.
+fn passive_storage_media_content(
+    f: &Frame, ctx: &egui::Context, selected: &storage_details::ReadOnlyLibrarySelection, now: Instant,
+) -> Option<Arc<StorageMediaContent>> {
+    #[cfg(target_os = "linux")]
+    { crate::bigpicture::screens::media::cached_storage_media_content(ctx, &storage_media_scope(f, selected)?, now) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (f, ctx, selected, now); None }
+}
+
 fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     selected: &storage_details::ReadOnlyLibrarySelection) -> Vec<StorageMediaRow>
 {
+    storage_media_rows_with_content(bp, f, ctx, selected).0
+}
+
+fn storage_media_rows_with_content(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    selected: &storage_details::ReadOnlyLibrarySelection) -> (Vec<StorageMediaRow>, Option<Arc<StorageMediaContent>>)
+{
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut live_content = None;
     let available = media_selection_observed(bp, f, ctx, selected, Instant::now());
     let unavailable = if available { t!("Unavailable") } else { t!("Storage changed") };
     let mut rows = StorageMediaAction::BROWSE.into_iter().map(|action|
@@ -3444,8 +3529,10 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     #[cfg(target_os = "linux")]
     if available && let Some(scope) = storage_media_scope(f, selected) {
         use crate::bigpicture::screens::media::{StorageMediaKind as K, StorageMediaState,
-            storage_media_snapshot, storage_media_state};
-        let quantities = storage_media_snapshot(ctx, &scope).unwrap_or_default().into_iter()
+            storage_media_snapshot};
+        let (quantities, states, content) = storage_media_snapshot(ctx, &scope);
+        live_content = content;
+        let quantities = quantities.into_iter()
             .map(|(kind, count, bytes)| {
                 let action = match kind {
                     K::Screenshots => StorageMediaAction::Screenshots,
@@ -3456,7 +3543,7 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
             }).collect::<Vec<_>>();
         for row in &mut rows {
             let Some(kind) = storage_media_kind(row.action) else { continue; };
-            let state = storage_media_state(ctx, &scope, kind);
+            let state = states[match kind { K::Screenshots => 0, K::Recordings => 1, K::Background => 2 }];
             let reason = match state {
                 StorageMediaState::Scanning => t!("Scanning…"),
                 StorageMediaState::Busy => t!("Recording or saving…"),
@@ -3474,7 +3561,7 @@ fn storage_media_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     }
     rows.push(storage_details::storage_media_row(StorageMediaAction::RecordingSettings, &[],
         available, if available { "" } else { unavailable }));
-    rows
+    (rows, live_content)
 }
 
 pub(super) fn storage_media_display_row(row: &StorageMediaRow,
@@ -4932,6 +5019,8 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
             }
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut media_requests = Vec::new();
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut media_content = MediaContentByRoot::new();
             #[cfg(target_os = "linux")]
             if let Some((owner, login)) = media_owner
                 && !steam_root.as_os_str().is_empty()
@@ -4953,7 +5042,10 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                         receipt: started,
                     };
                     let claim = match crate::bigpicture::screens::media::storage_media_accounting_files(&media_scope) {
-                        Some(files) => local::storage_breakdown::VolumeMediaClaim::Verified(files),
+                        Some((files, content)) => {
+                            media_content.insert(path.clone(), content);
+                            local::storage_breakdown::VolumeMediaClaim::Verified(files)
+                        }
                         None => local::storage_breakdown::VolumeMediaClaim::Unverified,
                     };
                     media_requests.push(local::storage_breakdown::RootMediaRequest {
@@ -4987,8 +5079,8 @@ fn start_storage_probe(f: &Frame, ctx: egui::Context, scope: ScanScope) -> Optio
                     identities.insert(root.clone(), witness.0.clone());
                 }
             }
-            let readouts = bind_volume_readouts_with_context(
-                accounted.volumes, &before, &identities, media_owner, &runtimes_by_lib,
+            let readouts = bind_volume_readouts_with_media(
+                accounted.volumes, &before, &identities, media_owner, &runtimes_by_lib, &media_content,
             );
             let mut installable = InstallDriveIdentities::new();
             let mut entries = Vec::with_capacity(scope.libraries.len());
@@ -7033,7 +7125,7 @@ mod volume_snapshot_tests {
         let readouts = Arc::new(keys.iter().map(|key| (key.root.clone(),
             AccountedVolume {
                 mount: key.mount.clone(), usage, app_usage_complete: true,
-                media_owner: None, runtimes: Arc::from([]),
+                media_owner: None, media_agreement: None, runtimes: Arc::from([]),
             })).collect());
         ctx.data_mut(|data| {
             data.insert_temp(Id::unique(STORAGE_MOUNTS), (at, Some(mounts)));
@@ -7210,7 +7302,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     if let Some(anchor) = anchor { bp.focus.redirect_direction(anchor); }
                     assert_eq!(draw_storage_details_body(bp, ui, screen, 18.0, 1.0,
-                        &roots, now, false, valid, None, &[], stick, storage_details::DetailPresentation::default()), (false, None));
+                        &roots, now, false, valid, None, None, &[], stick, storage_details::DetailPresentation::default()), (false, None));
                     let geometry = storage_details::test_detail_geometry(&ctx);
                     let work = storage_details::take_detail_work();
                     if check_extent {
@@ -7621,6 +7713,64 @@ mod volume_snapshot_tests {
     }
 
     #[test]
+    fn m34d_storage_media_receipts_bind_per_kind_content_to_the_accounted_mount() {
+        use local::storage_breakdown::{VolumeCapacity, VolumeCategoryTotals, VolumeMediaState as State};
+        let a = PathBuf::from("/synthetic/shared/A");
+        let b = PathBuf::from("/synthetic/shared/B");
+        let card = PathBuf::from("/synthetic/card");
+        let owner = Some((41, 9));
+        let mounts = VolumeIdentities::from([
+            (a.clone(), sample_mount_fixture(&a, 10, "shared")),
+            (b.clone(), sample_mount_fixture(&b, 11, "shared")),
+            (card.clone(), sample_mount_fixture(&card, 12, "card")),
+        ]);
+        let volume = |roots, bytes| VolumeAccountSnapshot { roots, app_usage_complete: true,
+            usage: VolumeStorageUsage { capacity: VolumeCapacity::measured(100_000, 50_000),
+                categories: Some(VolumeCategoryTotals { games: 20_000, music: bytes,
+                    media_state: State::Verified, ..Default::default() }) } };
+        let key = |path: &str, ino| (PathBuf::from(path), (7u64, ino, 4096u64, 3i64, 4i64, (5i64, 6i64)));
+        let first = key("/synthetic/one.png", 18);
+        let second = key("/synthetic/two.png", 19);
+        let captured: Arc<StorageMediaContent> = Arc::new([vec![first.clone()], vec![]]);
+        let empty: Arc<StorageMediaContent> = Default::default();
+        let changed = Arc::new([vec![first.clone(), second.clone()], vec![]]);
+        let equal_size_replaced = Arc::new([vec![second.clone()], vec![]]);
+        let same_path_new_version = Arc::new([vec![(first.0.clone(), (7,18,4096,3,4,(5,7)))], vec![]]);
+        let moved_kind = Arc::new([vec![], vec![first.clone()]]);
+        // Two category claims reference the same file, but the ledger counts it only once.
+        let overlap = Arc::new([vec![first.clone()], vec![first]]);
+        let bind = |witnesses: MediaContentByRoot, card_bytes| bind_volume_readouts_with_media(
+            vec![volume(vec![a.clone(), b.clone()], 4096), volume(vec![card.clone()], card_bytes)],
+            &mounts, &mounts, owner, &Default::default(), &witnesses);
+        let readouts = bind(MediaContentByRoot::from([(a.clone(), captured.clone()), (card.clone(), empty.clone())]), 0);
+        let sample = &readouts[&a];
+        let state = |s: &AccountedVolume, who, live: Option<&Arc<StorageMediaContent>>|
+            sampled_volume_usage_for_owner(s, who, live).categories.unwrap().media_state;
+        let same_snapshot = Arc::new((*captured).clone()); // independent immutable enumeration
+        assert_eq!(state(sample, owner, Some(&same_snapshot)), State::Verified);
+        for live in [Some(&changed), Some(&equal_size_replaced), Some(&same_path_new_version), Some(&moved_kind), None] {
+            assert_eq!(state(sample, owner, live), State::Unverified);
+        }
+        assert_eq!(state(sample, owner, Some(&same_snapshot)), State::Verified);
+        assert!(Arc::ptr_eq(sample.media_agreement.as_ref().unwrap(), readouts[&b].media_agreement.as_ref().unwrap()));
+        assert_eq!(state(&readouts[&b], owner, Some(&captured)), State::Verified);
+        assert_eq!(state(&readouts[&card], owner, Some(&captured)), State::Unverified);
+        assert_eq!(state(&readouts[&card], owner, Some(&empty)), State::Verified);
+        assert_eq!(sampled_volume_usage_for_owner(&readouts[&card], owner, Some(&empty)).categories.unwrap().music, 0);
+        for who in [None, Some((42,9)), Some((41,10))] {
+            assert_eq!(state(sample, who, Some(&captured)), State::Unverified);
+        }
+        let overlap_samples = bind(MediaContentByRoot::from([(a.clone(), overlap.clone())]), 4096);
+        let bytes = sampled_volume_usage_for_owner(&overlap_samples[&a], owner, Some(&overlap));
+        assert_eq!(bytes.categories.unwrap().media_state, State::Verified);
+        assert_eq!(bytes.categories.unwrap().music, 4096, "use the ledger, not 8192 browse bytes");
+        assert_eq!(state(&overlap_samples[&card], owner, Some(&overlap)), State::Unverified,
+            "no claim on this mount even with the same byte count and identical live content");
+        let duplicates = bind(MediaContentByRoot::from([(a.clone(), captured.clone()), (b.clone(), captured.clone())]), 0);
+        assert_eq!(state(&duplicates[&a], owner, Some(&captured)), State::Unverified);
+    }
+
+    #[test]
     fn w52_two_roots_one_accounted_volume_are_selectable_without_copy_authority() {
         let a = PathBuf::from("/fixture/volume/a");
         let b = PathBuf::from("/fixture/volume/b");
@@ -7887,7 +8037,7 @@ mod volume_snapshot_tests {
                 readouts: Arc::new(identities.iter().map(|(root, mount)| (root.clone(),
                     AccountedVolume {
                         mount: mount.clone(), usage: VolumeStorageUsage::default(),
-                        app_usage_complete: false, media_owner: None, runtimes: Arc::from([]),
+                        app_usage_complete: false, media_owner: None, media_agreement: None, runtimes: Arc::from([]),
                     })).collect()),
                 identities, installable: Default::default() } };
         let refresh = now + STORAGE_REFRESH_AGE;
@@ -8239,11 +8389,11 @@ mod volume_snapshot_tests {
             let readouts: VolumeReadouts = Arc::new(std::collections::BTreeMap::from([
                 (key_a.root.clone(), AccountedVolume {
                     mount: key_a.mount.clone(), usage: usage_sample, app_usage_complete: true,
-                    media_owner: None, runtimes: Arc::from([]),
+                    media_owner: None, media_agreement: None, runtimes: Arc::from([]),
                 }),
                 (key_b.root.clone(), AccountedVolume {
                     mount: key_b.mount.clone(), usage: usage_sample, app_usage_complete: true,
-                    media_owner: None, runtimes: Arc::from([]),
+                    media_owner: None, media_agreement: None, runtimes: Arc::from([]),
                 }),
             ]));
             let scope = ScanScope {
@@ -8612,7 +8762,16 @@ mod volume_snapshot_tests {
             }),
         };
         let owner_a = Some((77_u64, 5_u64));
-        let readouts = bind_volume_readouts_with_context(
+        let vol1_content: Arc<StorageMediaContent> = Arc::new([
+            vec![("/fixture/shot-a".into(), (11, 1, 9_000, 1, 0, (1, 0))),
+                 ("/fixture/shot-b".into(), (11, 2, 999, 1, 0, (1, 0)))],
+            vec![("/fixture/clip".into(), (11, 3, 8_888, 1, 0, (1, 0)))],
+        ]);
+        let empty: Arc<StorageMediaContent> = Default::default();
+        let receipt_inputs = MediaContentByRoot::from([
+            (a.clone(), vol1_content.clone()), (other_vol.clone(), empty.clone()),
+        ]);
+        let readouts = bind_volume_readouts_with_media(
             vec![
                 VolumeAccountSnapshot {
                     roots: vec![a.clone(), b.clone()],
@@ -8628,7 +8787,7 @@ mod volume_snapshot_tests {
             &identities,
             &identities,
             owner_a,
-            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeMap::new(), &receipt_inputs,
         );
 
         let mut entry_a = entry(&a);
@@ -8679,7 +8838,8 @@ mod volume_snapshot_tests {
         let mut render_snapshot = |key: &storage_details::VolumeKey,
                                    snap_receipt: Instant,
                                    current_owner: Option<(u64, u64)>,
-                                   media_rows: &[storage_details::StorageMediaRow]| {
+                                   media_rows: &[storage_details::StorageMediaRow],
+                                   live: Option<&Arc<StorageMediaContent>>| {
             let mut rows = Vec::new();
             let mut valid = false;
             let mut cap_values = None;
@@ -8691,7 +8851,7 @@ mod volume_snapshot_tests {
                 let snapshot = sample.map_or(VolumeSnapshot::Unavailable, |sample| VolumeSnapshot::Accounted {
                     receipt: snap_receipt,
                     entries: &entries,
-                    usage: sampled_volume_usage_for_owner(sample, current_owner),
+                    usage: sampled_volume_usage_for_owner(sample, current_owner, live),
                     app_usage_complete: sample.app_usage_complete,
                     runtimes: &sample.runtimes,
                 });
@@ -8719,8 +8879,8 @@ mod volume_snapshot_tests {
 
         // Primary root A & secondary root B on same volume: identical capacity (100_000) & categories,
         // exact Media (4_000) and Non-Steam (26_000) stripes, per-root permissions unchanged.
-        let (ok_a, rows_a, vals_a, tot_a) = render_snapshot(&key_a, receipt, owner_a, &ready_media);
-        let (ok_b, rows_b, vals_b, tot_b) = render_snapshot(&key_b, receipt, owner_a, &ready_media);
+        let (ok_a, rows_a, vals_a, tot_a) = render_snapshot(&key_a, receipt, owner_a, &ready_media, Some(&vol1_content));
+        let (ok_b, rows_b, vals_b, tot_b) = render_snapshot(&key_b, receipt, owner_a, &ready_media, Some(&vol1_content));
         assert!(ok_a && ok_b);
         let expected_vals = [Some(40_000), Some(5_000), Some(5_000), Some(4_000), Some(26_000), Some(20_000)];
         assert_eq!(vals_a, Some(expected_vals));
@@ -8742,14 +8902,34 @@ mod volume_snapshot_tests {
         // Disabled Background row stays passive Info (never granted navigation button).
         assert!(rows_a.iter().any(|r| matches!(r, Row::Info { label, .. } if label == StorageMediaAction::Background.label())));
 
+        // A ready browse action is not evidence for an older classification.
+        let mut changed_files = (*vol1_content).clone();
+        changed_files[0].push(("/fixture/shot-after-scan".into(), (11, 8, 4096, 2, 0, (2, 0))));
+        let changed_files = Arc::new(changed_files);
+        let mut changed_rows = ready_media.clone();
+        changed_rows[0] = storage_media_row(StorageMediaAction::Screenshots,
+            &[(StorageMediaAction::Screenshots, 3, 14_095)], true, "");
+        let (valid, painted, changed_cap, _) = render_snapshot(&key_a, receipt, owner_a, &changed_rows, Some(&changed_files));
+        assert!(valid);
+        let cap = changed_cap.unwrap();
+        assert_eq!(&cap[..3], &expected_vals[..3]);
+        assert_eq!(&cap[3..5], &[None, None]);
+        assert_eq!(cap[5], expected_vals[5]);
+        assert!(painted.iter().any(|row| matches!(row, Row::Button { key, .. }
+            if *key == StorageMediaAction::Screenshots.row_key(&ReadOnlyLibrarySelection::from_volume(&key_a)))));
+        let Some(Row::StorageBar { segments, .. }) = painted.first() else { panic!("bar"); };
+        assert!(!segments.iter().any(|&(_, c)| c == media_color || c == other_color));
+        let (_, _, restored, _) = render_snapshot(&key_a, receipt, owner_a, &ready_media, Some(&vol1_content));
+        assert_eq!(restored, Some(expected_vals));
+
         // Another volume (Vol 2) has confirmed real zero Media (0) and never inherits Vol 1's media.
-        let (ok_other, _, vals_other, tot_other) = render_snapshot(&key_other, receipt, owner_a, &[]);
+        let (ok_other, _, vals_other, tot_other) = render_snapshot(&key_other, receipt, owner_a, &[], Some(&empty));
         assert!(ok_other);
         assert_eq!(tot_other, Some(50_000));
         assert_eq!(vals_other, Some([Some(10_000), Some(0), Some(0), Some(0), Some(30_000), Some(10_000)]));
 
         // Old receipt -> rejected.
-        let (ok_old, _, vals_old, _) = render_snapshot(&key_a, receipt + Duration::from_nanos(1), owner_a, &ready_media);
+        let (ok_old, _, vals_old, _) = render_snapshot(&key_a, receipt + Duration::from_nanos(1), owner_a, &ready_media, Some(&vol1_content));
         assert!(!ok_old && vals_old.is_none());
 
         // Remounted drive (changed inode) -> rejected.
@@ -8757,12 +8937,12 @@ mod volume_snapshot_tests {
             mount: storage_details::MountInstance { inode: 999, ..key_a.mount.clone() },
             ..key_a.clone()
         };
-        let (ok_remount, _, vals_remount, _) = render_snapshot(&remounted, receipt, owner_a, &ready_media);
+        let (ok_remount, _, vals_remount, _) = render_snapshot(&remounted, receipt, owner_a, &ready_media, Some(&vol1_content));
         assert!(!ok_remount && vals_remount.is_none());
 
         // Account switch / relogin / signed-out -> Media & Non-Steam become Unknown (never leaks owner A).
         for wrong_owner in [Some((88, 5)), Some((77, 6)), None] {
-            let (ok_acct, rows_acct, vals_acct, _) = render_snapshot(&key_a, receipt, wrong_owner, &[]);
+            let (ok_acct, rows_acct, vals_acct, _) = render_snapshot(&key_a, receipt, wrong_owner, &[], Some(&vol1_content));
             assert!(ok_acct);
             let vals = vals_acct.unwrap();
             assert_eq!(vals[3], None, "media must stay Unknown for another account");
@@ -8773,7 +8953,7 @@ mod volume_snapshot_tests {
         }
 
         // Ready -> invalidated (live media transitions to Scanning/Unavailable) -> Media & Non-Steam Unknown.
-        let (ok_inv, rows_inv, vals_inv, _) = render_snapshot(&key_a, receipt, owner_a, &invalidated_media);
+        let (ok_inv, rows_inv, vals_inv, _) = render_snapshot(&key_a, receipt, owner_a, &invalidated_media, None);
         assert!(ok_inv);
         let vals = vals_inv.unwrap();
         assert_eq!(vals[0], Some(40_000));
@@ -9073,7 +9253,7 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, None, &[], 0.0,
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, None, None, &[], 0.0,
         storage_details::DetailPresentation::default());
 }
 
@@ -9092,24 +9272,22 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
             && scan.scope.inventory_rev == f.app.local_rev
     });
     let selected = bp.settings.storage_detail_parent.as_ref().map(|parent| parent.selected.clone());
-    let media = selected.as_ref().filter(|_| bp.is_steam_skin() && requested.is_none() && valid_scope)
-        .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
+    let (media, row_content) = selected.as_ref().filter(|_| bp.is_steam_skin() && requested.is_none() && valid_scope)
+        .map(|selection| storage_media_rows_with_content(bp, f, ui.ctx(), selection)).unwrap_or_default();
     let media_owner = storage_media_owner(f);
     // Do not call storage_media_rows or start any probe for a selected copy.
     // Only this exact scope's already valid read-only evidence may preserve an
     // accounting classification. The body still checks receipt/mount/scope.
-    #[cfg(target_os = "linux")]
-    let copy_media_verified = selected.as_ref()
-        .filter(|_| requested.is_some() && bp.is_steam_skin() && valid_scope)
-        .and_then(|selection| storage_media_scope(f, selection))
-        .is_some_and(|scope| crate::bigpicture::screens::media::cached_storage_media_verified(ui.ctx(), &scope, now));
-    #[cfg(not(target_os = "linux"))]
-    let copy_media_verified = false;
+    let live_content = if requested.is_some() {
+        selected.as_ref().filter(|_| bp.is_steam_skin() && valid_scope)
+            .and_then(|selection| passive_storage_media_content(f, ui.ctx(), selection, now))
+    } else { row_content };
+    let copy_media_verified = requested.is_some() && live_content.is_some();
     let presentation = storage_details::DetailPresentation::current(
         &f.app.state, f.app.apps_rev, bp.is_steam_skin() && !f.app.demo, copy_media_verified,
     );
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
-        &f.app.local.libraries, now, can_manage, valid_scope, media_owner, &media, f.stick_scroll, presentation);
+        &f.app.local.libraries, now, can_manage, valid_scope, media_owner, live_content.as_ref(), &media, f.stick_scroll, presentation);
     if bp.is_steam_skin() && let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
@@ -9228,8 +9406,8 @@ fn w52_storage_detail_touch_drag_does_not_activate_a_row() {
 fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool,
-    media_owner: Option<(u64, u64)>, media: &[StorageMediaRow],
-    stick_scroll: f32, presentation: storage_details::DetailPresentation<'_>,
+    media_owner: Option<(u64, u64)>, live_content: Option<&Arc<StorageMediaContent>>, media: &[StorageMediaRow],
+    stick_scroll: f32, mut presentation: storage_details::DetailPresentation<'_>,
 ) -> (bool, Option<StorageMediaAction>) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
     let selection = parent.selected.clone();
@@ -9282,10 +9460,12 @@ fn draw_storage_details_body(
                 };
                 snapshot = if let Some(sample) = sample {
                     accounted_runtimes = Arc::clone(&sample.runtimes);
+                    presentation = presentation.with_media_agreement(
+                        sample.media_agreement.as_ref().is_some_and(|evidence| evidence.agrees(live_content)));
                     storage_details::VolumeSnapshot::Accounted {
                         receipt,
                         entries,
-                        usage: sampled_volume_usage_for_owner(sample, media_owner),
+                        usage: sampled_volume_owner_baseline(sample, media_owner),
                         app_usage_complete: sample.app_usage_complete,
                         runtimes: &accounted_runtimes,
                     }

@@ -236,13 +236,35 @@ fn storage_media_entries(
     Ok(Some(out))
 }
 
+// Metadata only: no file handle, thumbnail or payload survives in the
+// accounting receipt. Same counts / bytes alone cannot distinguish a changed
+// input to the volume's inode de-duplication (including overlap with games).
+pub(in crate::bigpicture) type StorageMediaContent =
+    [Vec<(PathBuf, (u64, u64, u64, i64, i64, (i64, i64)))>; 2];
+
 #[derive(Clone)]
 struct StorageMediaReadout {
     screenshots: StorageMediaRead,
     recordings: StorageMediaRead,
     recording_volume: Option<bool>,
+    content: Option<Arc<StorageMediaContent>>,
 }
 impl StorageMediaReadout {
+    fn new(screenshots: StorageMediaRead, recordings: StorageMediaRead, recording_volume: Option<bool>) -> Self {
+        fn keys(read: &StorageMediaRead) -> Option<Vec<(PathBuf, (u64, u64, u64, i64, i64, (i64, i64)))>> {
+            match read {
+                StorageMediaRead::Ready(entries, _) => Some(entries.iter().map(|entry| {
+                    let FileStamp(dev, ino, size, sec, nsec, change) = entry.key.stamp;
+                    (entry.key.path.clone(), (dev, ino, size, sec, nsec, change))
+                }).collect()), // storage_media_entries already orders every validated kind.
+                StorageMediaRead::NoAuthorizedContent => Some(Vec::new()),
+                StorageMediaRead::Unavailable => None,
+            }
+        }
+        let content = keys(&screenshots).zip(keys(&recordings)).map(|(shots, clips)| Arc::new([shots, clips]));
+        Self { screenshots, recordings, recording_volume, content }
+    }
+
     fn get(&self,kind:StorageMediaKind)->Option<&StorageMediaRead> {
         match kind { StorageMediaKind::Screenshots=>Some(&self.screenshots),
             StorageMediaKind::Recordings=>Some(&self.recordings),StorageMediaKind::Background=>None }
@@ -263,7 +285,7 @@ fn storage_media_read(scope:&StorageMediaScope,cancel:&AtomicBool)->Option<Stora
         Some(root)=>storage_media_directory(scope,&table,&root).ok().map(|dir|dir.is_some()),
         None=>Some(false),
     };
-    let result=StorageMediaReadout { screenshots:read(StorageMediaKind::Screenshots), recordings:read(StorageMediaKind::Recordings), recording_volume };
+    let result=StorageMediaReadout::new(read(StorageMediaKind::Screenshots), read(StorageMediaKind::Recordings), recording_volume);
     (!cancel.load(Ordering::Acquire) && storage_media_mount_table(scope).as_deref()==Some(table.as_str())).then_some(result)
 }
 
@@ -367,29 +389,43 @@ fn storage_media_readout(ctx:&egui::Context,scope:&StorageMediaScope)->(StorageM
 /// Passive validity only: no worker, refresh, readout cloning, file access,
 /// or consumption of the active probe's pending completion. A pending mount
 /// check (including an unseen negative result) is not a positive witness.
-pub(in crate::bigpicture) fn cached_storage_media_verified(
+pub(in crate::bigpicture) fn cached_storage_media_content(
     ctx: &egui::Context, scope: &StorageMediaScope, now: Instant,
-) -> bool {
-    if !scope.valid() { return false; }
+) -> Option<Arc<StorageMediaContent>> {
+    if !scope.valid() { return None; }
     let key = storage_media_cache_key(ctx);
     let cache = ctx.data(|data| data.get_temp::<StorageMediaCache>(key));
-    let Some(cache) = cache else { return false; };
-    let Ok(probe) = cache.try_lock() else { return false; };
+    let Some(cache) = cache else { return None; };
+    let Ok(probe) = cache.try_lock() else { return None; };
     if probe.scope != *scope || probe.cancel.load(Ordering::Acquire) || probe.mount_check.is_some()
         || !probe.verified.and_then(|at| now.checked_duration_since(at))
             .is_some_and(|age| age <= Duration::from_secs(2))
-    { return false; }
-    let StorageMediaProbePhase::Ready(at, Some(readout)) = &probe.phase else { return false; };
-    now.checked_duration_since(*at).is_some_and(|age| age < STORAGE_MEDIA_RECHECK)
+    { return None; }
+    let StorageMediaProbePhase::Ready(at, Some(readout)) = &probe.phase else { return None; };
+    let complete = now.checked_duration_since(*at).is_some_and(|age| age < STORAGE_MEDIA_RECHECK)
         && [StorageMediaKind::Screenshots, StorageMediaKind::Recordings].into_iter()
-            .all(|kind| matches!(readout.get(kind), Some(StorageMediaRead::Ready(..) | StorageMediaRead::NoAuthorizedContent)))
+            .all(|kind| matches!(readout.get(kind), Some(StorageMediaRead::Ready(..) | StorageMediaRead::NoAuthorizedContent)));
+    complete.then(|| readout.content.clone()).flatten()
 }
 
+#[cfg(test)]
+fn cached_storage_media_verified(ctx: &egui::Context, scope: &StorageMediaScope, now: Instant) -> bool {
+    cached_storage_media_content(ctx, scope, now).is_some()
+}
+
+/// Capture quantities and states from ONE immutable enumeration. A later
+/// refresh cannot provide positive content proof for rows from an earlier poll.
 pub(in crate::bigpicture) fn storage_media_snapshot(ctx:&egui::Context,scope:&StorageMediaScope)
-    ->Option<Vec<(StorageMediaKind,u64,u64)>> {
-    let (_,readout)=storage_media_readout(ctx,scope);
-    let readout=readout?;
-    Some(storage_media_counts(&readout))
+    -> (Vec<(StorageMediaKind,u64,u64)>, [StorageMediaState; 3], Option<Arc<StorageMediaContent>>) {
+    let (phase, readout) = storage_media_readout(ctx, scope);
+    let states = [StorageMediaKind::Screenshots, StorageMediaKind::Recordings, StorageMediaKind::Background]
+        .map(|kind| storage_media_state_from_readout(scope, kind, phase, readout.as_ref()));
+    let quantities = readout.as_ref().map(storage_media_counts).unwrap_or_default();
+    // The active readout has already applied the scope, mount and freshness
+    // gates. Do not poll again or make the rail flicker during a fresh mount
+    // recheck. Selected-copy details use the stricter passive accessor.
+    let content = readout.and_then(|r| r.content);
+    (quantities, states, content)
 }
 
 fn storage_media_counts(readout:&StorageMediaReadout)->Vec<(StorageMediaKind,u64,u64)> {
@@ -405,7 +441,7 @@ fn storage_media_counts(readout:&StorageMediaReadout)->Vec<(StorageMediaKind,u64
 /// or reserved recording space and never widens read permissions.
 pub(in crate::bigpicture) fn storage_media_accounting_files(
     scope: &StorageMediaScope,
-) -> Option<Vec<local::storage_breakdown::AccountedMediaFile>> {
+) -> Option<(Vec<local::storage_breakdown::AccountedMediaFile>, Arc<StorageMediaContent>)> {
     let cancel = AtomicBool::new(false);
     let readout = storage_media_read(scope, &cancel)?;
     let mut files = Vec::new();
@@ -427,16 +463,21 @@ pub(in crate::bigpicture) fn storage_media_accounting_files(
             StorageMediaRead::Unavailable => return None,
         }
     }
-    Some(files)
+    Some((files, readout.content?))
 }
 
 pub(in crate::bigpicture) fn storage_media_state(ctx:&egui::Context,scope:&StorageMediaScope,kind:StorageMediaKind)->StorageMediaState {
     let (state,readout)=storage_media_readout(ctx,scope);
+    storage_media_state_from_readout(scope, kind, state, readout.as_ref())
+}
+
+fn storage_media_state_from_readout(scope: &StorageMediaScope, kind: StorageMediaKind,
+    state: StorageMediaState, readout: Option<&StorageMediaReadout>) -> StorageMediaState {
     if kind==StorageMediaKind::Background {
         // Only report another original same-owner background capture's actual
         // busy state when its storage root belongs to this exact mount. There
         // is no idle retained sealed review in the current capture lifecycle.
-        return match readout.as_ref().map(|r|r.recording_volume) {
+        return match readout.map(|r|r.recording_volume) {
             Some(Some(false))=>StorageMediaState::NoAuthorizedContent,
             Some(None)=>StorageMediaState::Unavailable,
             Some(Some(true))=>match recording::storage_background_review_state(scope.owner) {
@@ -447,7 +488,7 @@ pub(in crate::bigpicture) fn storage_media_state(ctx:&egui::Context,scope:&Stora
             None=>state,
         };
     }
-    readout.as_ref().and_then(|r|r.get(kind)).map_or(state,StorageMediaRead::state)
+    readout.and_then(|r|r.get(kind)).map_or(state,StorageMediaRead::state)
 }
 
 #[derive(Clone)]
@@ -13345,14 +13386,28 @@ mod tests {
     #[test]
     fn w34_storage_media_counts_do_not_turn_unknown_into_zero() {
         use super::*;
-        let readout=StorageMediaReadout{screenshots:StorageMediaRead::Ready(Arc::new(Vec::new()),0),
-            recordings:StorageMediaRead::Unavailable,recording_volume:Some(true)};
+        let readout=StorageMediaReadout::new(StorageMediaRead::Ready(Arc::new(Vec::new()),0),
+            StorageMediaRead::Unavailable,Some(true));
         assert_eq!(storage_media_counts(&readout),vec![(StorageMediaKind::Screenshots,0,0)]);
         assert_eq!(readout.recordings.state(),StorageMediaState::Unavailable);
         assert!(readout.get(StorageMediaKind::Background).is_none());
-        let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable,recording_volume:Some(false)};
+        let absent=StorageMediaReadout::new(StorageMediaRead::NoAuthorizedContent,StorageMediaRead::Unavailable,Some(false));
         assert!(storage_media_counts(&absent).is_empty());
         assert_eq!(absent.screenshots.state(),StorageMediaState::NoAuthorizedContent);
+    }
+
+    #[test]
+    fn m34d_readout_witness_keeps_confirmed_zero_distinct_from_partial() {
+        use super::*;
+        let ready_zero = || StorageMediaRead::Ready(Arc::new(Vec::new()), 0);
+        let empty = StorageMediaReadout::new(ready_zero(), StorageMediaRead::NoAuthorizedContent, Some(false));
+        assert_eq!(empty.content.as_deref().unwrap(), &[vec![], vec![]]);
+        assert_eq!(storage_media_counts(&empty), vec![(StorageMediaKind::Screenshots, 0, 0)]);
+        assert_eq!(empty.recordings.state(), StorageMediaState::NoAuthorizedContent);
+        let partial = StorageMediaReadout::new(ready_zero(), StorageMediaRead::Unavailable, Some(true));
+        assert!(partial.content.is_none());
+        assert_eq!(storage_media_counts(&partial), vec![(StorageMediaKind::Screenshots, 0, 0)]);
+        assert!(StorageMediaReadout::new(StorageMediaRead::Unavailable, ready_zero(), None).content.is_none());
     }
 
     #[test]
@@ -13367,10 +13422,8 @@ mod tests {
         let key = storage_media_cache_key(&ctx);
         assert!(!cached_storage_media_verified(&ctx, &scope, now));
         assert!(ctx.data(|data| data.get_temp::<StorageMediaCache>(key)).is_none());
-        let readout = StorageMediaReadout {
-            screenshots: StorageMediaRead::Ready(Arc::new(Vec::new()), 0),
-            recordings: StorageMediaRead::NoAuthorizedContent, recording_volume: Some(false),
-        };
+        let readout = StorageMediaReadout::new(StorageMediaRead::Ready(Arc::new(Vec::new()), 0),
+            StorageMediaRead::NoAuthorizedContent, Some(false));
         let cache = Arc::new(std::sync::Mutex::new(StorageMediaProbe {
             scope: scope.clone(), cancel: Arc::new(AtomicBool::new(false)), started: now,
             phase: StorageMediaProbePhase::Ready(now, Some(readout.clone())),
