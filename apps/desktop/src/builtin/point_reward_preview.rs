@@ -305,6 +305,42 @@ fn w49_reward_preview_retires_on_missing_definition_or_changed_quote() {
     assert!(Preview::new(&RewardItem::default(),1).is_none());
 }
 
+#[cfg(test)]
+fn assert_points_art_mesh(
+    ctx: &egui::Context,
+    ppp: f32,
+    shape: &egui::epaint::RectShape,
+    mesh: &egui::epaint::Mesh,
+) {
+    let brush = shape.brush.as_ref().expect("artwork has a real texture brush");
+    assert_eq!(mesh.texture_id, brush.fill_texture_id);
+    assert!(shape.stroke.is_empty());
+    assert_eq!(shape.angle, 0.0);
+    assert!(mesh.is_valid() && !mesh.indices.is_empty());
+    let snap = shape
+        .round_to_pixels
+        .unwrap_or_else(|| ctx.tessellation_options(|o| o.round_rects_to_pixels));
+    let rect = if snap { egui::emath::GuiRounding::round_to_pixels(shape.rect, ppp) } else { shape.rect };
+    let uv = brush.uv;
+    let mut bounds = Rect::NOTHING;
+    let mut has_ink = false;
+    for &index in &mesh.indices {
+        let v = &mesh.vertices[index as usize];
+        // egui's AA feather creates inset/outset vertices. UV must match
+        // the affine mapping even on those vertices, not be clamped or
+        // require a vertex to land exactly on the logical brush corners.
+        let u = uv.left() + uv.width() * ((v.pos.x - rect.left()) / rect.width());
+        let w = uv.top() + uv.height() * ((v.pos.y - rect.top()) / rect.height());
+        assert!((v.uv.x - u).abs() + (v.uv.y - w).abs() < 0.0001);
+        bounds.extend_with(v.pos);
+        has_ink |= v.color == shape.fill;
+    }
+    assert!(has_ink, "a fringe-only mesh does not draw the artwork");
+    let pixel = 1.0 / ppp;
+    assert!(rect.expand(pixel).contains_rect(bounds));
+    assert!(bounds.contains_rect(rect.shrink(pixel)), "the artwork spans its aperture");
+}
+
 #[test]
 fn w53_points_full_art_contains_marked_pixels_and_grid_still_crops() {
     use egui::{Color32,ColorImage,Pos2,TextureOptions,load::{SizedTexture,TexturePoll,LoadError}};
@@ -363,21 +399,32 @@ fn w53_points_full_art_contains_marked_pixels_and_grid_still_crops() {
             }).collect::<Vec<_>>();
             assert_eq!(!images.is_empty(),expected.is_some(),"pending/missing must not reuse old texture");
             if let Some(id)=expected {
-                assert!(images.iter().all(|m|m.texture_id==id));
-                let vertices=images.iter().flat_map(|m|m.vertices.iter()).collect::<Vec<_>>();
-                let min_x=vertices.iter().map(|v|v.uv.x).fold(f32::INFINITY,f32::min);
-                let max_x=vertices.iter().map(|v|v.uv.x).fold(f32::NEG_INFINITY,f32::max);
-                let min_y=vertices.iter().map(|v|v.uv.y).fold(f32::INFINITY,f32::min);
-                let max_y=vertices.iter().map(|v|v.uv.y).fold(f32::NEG_INFINITY,f32::max);
-                let image=resident.image(id).expect("actual managed texture");
+                assert_eq!(images.len(), 1);
+                let mut brushes = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| {
+                        b.fill_texture_id == wide_tex.id() || b.fill_texture_id == frame_tex.id()
+                    }) => Some(r),
+                    _ => None,
+                });
+                let shape = brushes.next().expect("actual artwork brush");
+                assert!(brushes.next().is_none());
+                assert_eq!(shape.brush.as_ref().unwrap().fill_texture_id, id);
+                assert_points_art_mesh(&ctx, output.pixels_per_point, shape, images[0]);
+                let uv = shape.brush.as_ref().unwrap().uv;
+                let image = resident.image(id).expect("actual managed texture");
                 if detail {
-                    assert!((min_x.abs()+min_y.abs()+(max_x-1.0).abs()+(max_y-1.0).abs())<0.001);
-                    let bounds=vertices.iter().fold(Rect::NOTHING,|r,v|r.union(Rect::from_min_max(v.pos,v.pos)));
-                    let ratio=if id==wide_tex.id(){16.0/9.0}else{1.0};
-                    assert!((bounds.width()/bounds.height()-ratio).abs()<0.025);
-                    assert_eq!(image.pixels,if id==wide_tex.id(){wide.pixels.clone()}else{border.pixels.clone()});
-                }else {
-                    assert!(min_x>0.1&&max_x<0.9&&min_y.abs()<0.01&&(max_y-1.0).abs()<0.01);
+                    assert_eq!(uv, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)));
+                    let bounds = shape.rect;
+                    let ratio = if id == wide_tex.id() { 16.0 / 9.0 } else { 1.0 };
+                    assert!((bounds.width() / bounds.height() - ratio).abs() < 0.025);
+                    assert!(box_rect.expand(0.5 / output.pixels_per_point).contains_rect(bounds));
+                    assert!(bounds.center().distance(box_rect.center()) <= 1.0 / output.pixels_per_point);
+                    assert_eq!(image.pixels, if id == wide_tex.id() { wide.pixels.clone() } else { border.pixels.clone() });
+                } else {
+                    assert!(uv.left() > 0.1 && uv.right() < 0.9);
+                    assert_eq!(uv.top(), 0.0);
+                    assert_eq!(uv.bottom(), 1.0);
+                    assert_eq!(shape.rect, egui::emath::GuiRounding::round_to_pixels(box_rect, output.pixels_per_point));
                 }
             }
         });
@@ -589,7 +636,15 @@ fn w53_points_contained_animation_reentry_uses_current_decoded_frames(){
                         let c=img.pixels[0];
                         assert!(c==Color32::RED||c==Color32::BLUE);
                         assert_eq!(img.pixels[143],Color32::GREEN);
-                        assert!(m.vertices.iter().any(|v|v.uv==Pos2::ZERO)&&m.vertices.iter().any(|v|v.uv==egui::pos2(1.0,1.0)));
+                        let mut brushes = output.shapes.iter().filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == m.texture_id) => Some(r),
+                            _ => None,
+                        });
+                        let shape = brushes.next().expect("the current decoded frame has a real artwork brush");
+                        assert!(brushes.next().is_none());
+                        assert_eq!(shape.brush.as_ref().unwrap().uv, Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0)));
+                        assert!((shape.rect.width() / shape.rect.height() - 16.0 / 9.0).abs() < 0.025);
+                        assert_points_art_mesh(&ctx, output.pixels_per_point, shape, &m);
                         if colors.last()!=Some(&c) { colors.push(c); }
                         if !ids.contains(&m.texture_id) { ids.push(m.texture_id); }
                     }

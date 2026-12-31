@@ -807,14 +807,28 @@ mod tests {
                         if let Some((offset, alpha)) = watch {
                             let (rect, painted_clip) = rects.next().expect("real retained cover brush");
                             let expected_color = egui::Color32::WHITE.gamma_multiply(alpha);
-                            assert!((rect.rect.left() - (card.left() + view.width() * offset)).abs() < 0.02);
+                            // Image::paint_at first snaps the live source. BodyPaint
+                            // then translates that captured rectangle, not the layout rect.
+                            let live_rect = egui::emath::GuiRounding::round_to_pixels(card, out.pixels_per_point);
+                            let expected = live_rect.translate(vec2(view.width() * offset, 0.0));
+                            assert!(rect.rect.min.distance(expected.min) < 0.02);
+                            assert!(rect.rect.max.distance(expected.max) < 0.02);
                             assert_eq!(rect.fill, expected_color);
                             assert_eq!(rect.brush.as_ref().unwrap().uv, uv);
                             assert!(clip.contains_rect(painted_clip));
                             let (mesh, mesh_clip) = meshes.next().expect("cover reached tessellated output");
                             assert_eq!(mesh_clip, painted_clip);
                             assert!(mesh.vertices.iter().any(|v| v.color == expected_color));
-                            assert!(mesh.vertices.iter().all(|v| v.uv.is_finite()));
+                            assert!(mesh.is_valid() && !mesh.indices.is_empty());
+                            let ppp = out.pixels_per_point;
+                            let snap = rect.round_to_pixels
+                                .unwrap_or_else(|| ctx.tessellation_options(|o| o.round_rects_to_pixels));
+                            let mapped = if snap { egui::emath::GuiRounding::round_to_pixels(expected, ppp) } else { expected };
+                            assert!(mesh.vertices.iter().all(|v| {
+                                let x = uv.left() + uv.width() * ((v.pos.x - mapped.left()) / mapped.width());
+                                let y = uv.top() + uv.height() * ((v.pos.y - mapped.top()) / mapped.height());
+                                (v.uv.x - x).abs() + (v.uv.y - y).abs() < 0.0002
+                            }));
                             assert_eq!(frame.image(id), Some(&image));
                             assert_eq!(frame.options(id), Some(options));
                         } else {
