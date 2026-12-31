@@ -13122,42 +13122,6 @@ impl<'a> DesktopFamilyCopies<'a> {
 mod tests {
     use super::*;
 
-    // This base predates crate::test_textures. A real, context-local CPU atlas
-    // consumes each upload (including partials) and release in renderer order.
-    #[derive(Default)]
-    pub(super) struct FamilyFrameTextures {
-        images: std::collections::HashMap<egui::TextureId, (std::sync::Arc<egui::ColorImage>, egui::TextureOptions)>,
-    }
-
-    impl FamilyFrameTextures {
-        pub(super) fn finish(&mut self, frame: &mut egui::FullOutput) {
-            let set = std::mem::take(&mut frame.textures_delta.set);
-            let free = std::mem::take(&mut frame.textures_delta.free);
-            for (id, changes) in set {
-                for change in changes {
-                    let egui::ImageData::Color(image) = change.image;
-                    let [w, h] = image.size;
-                    assert_eq!(w.checked_mul(h), Some(image.pixels.len()));
-                    if let Some([x, y]) = change.pos {
-                        let (dst, options) = self.images.get_mut(&id).expect("patch needs a resident image");
-                        let dst = std::sync::Arc::make_mut(dst);
-                        let [stride, height] = dst.size;
-                        assert!(x.checked_add(w).is_some_and(|end| end <= stride));
-                        assert!(y.checked_add(h).is_some_and(|end| end <= height));
-                        for row in 0..h {
-                            let begin = (y + row) * stride + x;
-                            dst.pixels[begin..begin + w].copy_from_slice(&image.pixels[row*w..(row+1)*w]);
-                        }
-                        *options = change.options;
-                    } else {
-                        self.images.insert(id, (image, change.options));
-                    }
-                }
-            }
-            for id in free { self.images.remove(&id).expect("free needs a resident image"); }
-        }
-    }
-
     fn context<R>(state: &client::State, client: &client::Client, actions: &mut Vec<extensions::Action>,
         draw: impl FnOnce(&mut Ctx) -> R) -> R {
         let local = local::LocalState::default();
@@ -13184,7 +13148,7 @@ mod tests {
         let mut library = Library::default();
         let mut state = w24_family_test_state_at_epoch(Some(1));
         let gui = egui::Context::default();
-        let mut textures = FamilyFrameTextures::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut paint = |lib: &mut Library, state: &client::State, app, width, actions: &mut Vec<extensions::Action>| {
             let theme = Theme::default();
             let view = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.0));
