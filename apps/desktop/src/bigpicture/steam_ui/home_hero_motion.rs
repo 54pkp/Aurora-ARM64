@@ -4402,6 +4402,14 @@ mod tests {
                 assert_eq!(same.drawn[0].0, id);
                 assert!(w53_pixel_matches(same.drawn[0].3, B_RGB));
                 assert!(!same.uploaded_uris.contains(uri), "ROOT reuses the child's single upload");
+            } else if ordinary_root && !cold {
+                // C6 delivered the resize to both viewports. The child has
+                // painted, but the other ROOT screen still owns its ZERO.
+                // Account for that tick before measuring the localized load.
+                let mut delivery = ctx.run_ui(make_raw(root, t + 0.08), retain_secondary);
+                textures.finish(&mut delivery);
+                assert_eq!(delivery.viewport_output[&root].repaint_delay, Duration::ZERO);
+                assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
             }
         }
         secondary.set(None);
