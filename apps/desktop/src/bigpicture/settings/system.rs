@@ -4595,7 +4595,7 @@ mod w28_bluetooth_list_tests {
 
     #[test]
     fn w53_bt_scan_start_failure_survives_empty_probe_and_retires_exact_visit() {
-        use bluez_manager::{BluetoothScanSession, DiscoveryOutcome::*};
+        use bluez_manager::{BluetoothScanSession, DiscoveryOutcome::{Cancelled, Ended, StartRejected, StartTimedOut}};
         let ctx = egui::Context::default();
         let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
             owner: Some(7), login_epoch: 2, online: true };
