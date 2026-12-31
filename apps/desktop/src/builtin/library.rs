@@ -2128,6 +2128,7 @@ pub(crate) struct CollectionShortcutRow {
     pub(crate) title: String,
 }
 
+#[derive(Clone)]
 pub(crate) struct ShortcutRow {
     pub(crate) key: egui::Id,
     pub(crate) name: String,
