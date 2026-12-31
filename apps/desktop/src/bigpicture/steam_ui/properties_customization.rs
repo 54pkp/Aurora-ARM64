@@ -512,7 +512,7 @@ impl Editor {
     #[allow(clippy::too_many_arguments)]
     fn step_overlay(
         &mut self,
-        ui: &Ui,
+        ui: &mut Ui,
         theme: &ui::Theme,
         s: f32,
         bounds: Rect,
