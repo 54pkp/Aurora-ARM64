@@ -8,6 +8,18 @@ use std::sync::{
 };
 use std::time::Instant;
 
+// A private error payload, not a general EINTR. Only the manual live fence
+// can produce it. Owner, wake, route, clock and I/O errors are never retagged.
+#[derive(Debug)]
+struct ManualLiveReadFenced;
+
+impl std::fmt::Display for ManualLiveReadFenced {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("manual stop fenced live game audio")
+    }
+}
+impl std::error::Error for ManualLiveReadFenced {}
+
 /// One original recording's raw read/explicit-stop fence. Tail state can
 /// never authorize a read or renew a lease. Only already buffered bytes
 /// may be drained, until the *original* deadline, with the existing route,
@@ -33,9 +45,16 @@ impl ManualPcmFence {
         let _slot=self.deadline.lock().unwrap_or_else(|e|e.into_inner());
         self.phase.store(2,Ordering::Release);
     }
+    fn closed_read_error(&self) -> io::Error {
+        if self.phase.load(Ordering::Acquire) == 1 {
+            io::Error::new(io::ErrorKind::Interrupted, ManualLiveReadFenced)
+        } else {
+            io::ErrorKind::Interrupted.into()
+        }
+    }
     fn read_live<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
         let _slot=self.deadline.lock().map_err(|_|io::ErrorKind::Interrupted)?;
-        if !self.live(){return Err(io::ErrorKind::Interrupted.into());}
+        if !self.live(){return Err(self.closed_read_error());}
         action()
     }
     pub(super) fn write_tail<T>(&self, action:impl FnOnce()->io::Result<T>)->io::Result<T>{
@@ -196,13 +215,22 @@ mod evidence {
         sample: Sample,
         clock: impl FnOnce() -> io::Result<u64>,
     ) -> io::Result<()> {
-        if !grant.current(grant.epoch) {
-            return Err(grant.error());
+        grant.require_live_probe()?;
+        let now = clock()?;
+        grant.require_live_probe()?;
+        let publish = || {
+            if grant.route_evidence.publish(sample, now) {
+                Ok(())
+            } else {
+                Err(denied("game audio graph observation expired or retired"))
+            }
+        };
+        // Linearize publication against begin_tail: no new proof stamps
+        // after Stop. The gate spans only the atomic publish, not a probe.
+        match &grant.manual_pcm {
+            Some(gate) => gate.read_live(publish),
+            None => publish(),
         }
-        if !grant.route_evidence.publish(sample, clock()?) {
-            return Err(denied("game audio graph observation expired or retired"));
-        }
-        Ok(())
     }
 
     pub(super) fn refresh(
@@ -210,17 +238,12 @@ mod evidence {
         check: impl FnOnce() -> io::Result<Sample>,
         clock: impl FnOnce() -> io::Result<u64>,
     ) -> bool {
-        if check()
-            .and_then(|sample| publish(grant, sample, clock))
-            .is_ok()
-        {
-            true
-        } else {
-            if grant.current(grant.epoch) {
-                grant.source_fence.retire(true);
+        match check().and_then(|sample| publish(grant, sample, clock)) {
+            Ok(()) => true,
+            Err(error) => {
+                grant.handle_monitor_error(&error);
+                false
             }
-            grant.stop("isolated game audio route changed, expired or went offline");
-            false
         }
     }
 }
@@ -952,6 +975,38 @@ impl Admission {
             && !self.stopped.load(Ordering::Acquire)
             && (self.still_current)()
             && !self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn require_live_probe(&self) -> io::Result<()> {
+        if !self.authority_current(self.epoch) {
+            return Err(self.error());
+        }
+        if let Some(gate) = &self.manual_pcm && !gate.live() {
+            return Err(gate.closed_read_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn monitor_tail_current(&self) -> bool {
+        self.stop_tail_current()
+            && !self.route_evidence.is_retired()
+            // Paused, stopped, lost or poisoned are not eligible either.
+            && self.source_fence.active_stamp().is_ok_and(|stamp| stamp.is_some())
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+    fn handle_monitor_error(&self, error: &io::Error) {
+        if error.get_ref().is_some_and(|cause| cause.is::<ManualLiveReadFenced>())
+            && self.monitor_tail_current()
+        {
+            return; // Original evidence; finish_stop_tail still revalidates it.
+        }
+        if self.current(self.epoch) || self.stop_tail_current() {
+            self.source_fence.retire(true);
+        }
+        self.stop("isolated game audio route changed, expired or went offline");
     }
 
     fn stop(&self, reason: &'static str) {
@@ -2021,6 +2076,23 @@ fn verify_pinned_graph_observation<T>(
     })
 }
 
+// A completed process result (including a failed exit) is evidence to
+// inspect; a pending poll is the only operation canceled by the live fence.
+// An elapsed deadline remains a timeout even if Stop also arrived.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64", target_endian = "little")))]
+fn poll_route_probe<T>(
+    grant: &Admission, now: Instant, deadline: Instant, completed: io::Result<Option<T>>,
+) -> io::Result<Option<T>> {
+    let completed = completed?;
+    if now >= deadline {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "game audio graph probe timed out"));
+    }
+    if completed.is_none() {
+        grant.require_live_probe()?;
+    }
+    Ok(completed)
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
 mod linux {
     use super::graph::{Graph, MAX_DUMP, MonoFormat, Ports};
@@ -2062,15 +2134,25 @@ mod linux {
         // identities are freshly re-proved active. Count already buffered
         // partial bytes in the alignment witness; never re-label those bytes.
         fn drain_setup(&mut self,until:Instant,gate:Option<&ManualPcmFence>)->io::Result<()> {
-            let mut discarded=self.paused_partial+self.chunks.0.len();
-            self.paused_partial=0;
+            if Instant::now() >= until { return Err(io::ErrorKind::TimedOut.into()); }
             let frame_bytes=self.chunks.1.frame_bytes();
-            self.chunks.clear();
+            let mut clear_setup = || {
+                let discarded = self.paused_partial + self.chunks.0.len();
+                self.paused_partial = 0;
+                self.chunks.clear();
+                Ok(discarded)
+            };
+            // If Stop already won, do not discard even the in-memory prefix.
+            // This gate never spans a process probe, read loop, or join.
+            let mut discarded = match gate {
+                Some(gate) => gate.read_live(clear_setup),
+                None => clear_setup(),
+            }?;
             let pipe=self.pipe.as_mut().ok_or_else(||denied("receiver closed during setup"))?;
             let mut discard=[0u8;CHUNK_BYTES];
             loop {
                 if Instant::now()>=until{return Err(io::ErrorKind::TimedOut.into());}
-                if gate.is_some_and(|gate|!gate.live()){return Err(io::ErrorKind::Interrupted.into());}
+                if let Some(gate) = gate && !gate.live() { return Err(gate.closed_read_error()); }
                 let mut read=||pipe.read(&mut discard);
                 let result=if let Some(gate)=gate{gate.read_live(read)}else{read()};
                 match result {
@@ -2080,7 +2162,7 @@ mod linux {
                         discarded=discarded.checked_add(n).ok_or_else(||invalid("receiver setup backlog exceeded limit"))?;
                         if discarded>512*1024{return Err(invalid("receiver setup backlog exceeded limit"));}
                     }
-                    Err(e) if e.kind()==io::ErrorKind::Interrupted=>continue,
+                    Err(e) if e.kind()==io::ErrorKind::Interrupted && gate.is_none_or(|g| g.live()) => continue,
                     Err(e) if e.kind()==io::ErrorKind::WouldBlock=>break,
                     Err(e)=>return Err(e),
                 }
@@ -2146,17 +2228,12 @@ mod linux {
     }
 
     fn verify_owner(grant: &Admission) -> io::Result<()> {
-        verify_owner_if(grant,||grant.current(grant.epoch))
+        verify_owner_if(grant, || grant.require_live_probe())
     }
-    fn verify_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
-        if !current() {
-            return Err(grant.error());
-        }
+    fn verify_owner_if(grant: &Admission, authorize: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        authorize()?;
         grant.owner.verify_live().inspect_err(|_| grant.source_fence.retire(true))?;
-        if !current() {
-            return Err(grant.error());
-        }
-        Ok(())
+        authorize()
     }
 
     fn authorized(grant: &Admission) -> io::Result<()> {
@@ -2180,9 +2257,7 @@ mod linux {
         uid: u32,
         limit: usize,
     ) -> io::Result<Vec<u8>> {
-        if !grant.current(grant.epoch) {
-            return Err(grant.error());
-        }
+        grant.require_live_probe()?;
         let mut child = ChildGuard::new(
             command(program, uid)
                 .args(args)
@@ -2205,13 +2280,8 @@ mod linux {
             })?;
         let until = Instant::now() + COMMAND_LIMIT;
         let status = loop {
-            if !grant.current(grant.epoch) || Instant::now() >= until {
-                break Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "game audio graph probe cancelled or timed out",
-                ));
-            }
-            match child.child().try_wait() {
+            let completed = child.child().try_wait();
+            match poll_route_probe(grant, Instant::now(), until, completed) {
                 Ok(Some(status)) => break Ok(status),
                 Ok(None) => thread::sleep(IO_TICK),
                 Err(error) => break Err(error),
@@ -2223,7 +2293,7 @@ mod linux {
         let bytes = reader
             .join()
             .map_err(|_| invalid("isolated probe reader failed"))??;
-        if !status?.success() || bytes.len() > limit {
+        if bytes.len() > limit || !status?.success() {
             return Err(invalid("local audio graph tool failed"));
         }
         Ok(bytes)
@@ -2435,7 +2505,7 @@ mod linux {
         verify_receiver_owner_if(grant,||grant.current(grant.epoch))
     }
     fn verify_receiver_owner_if(grant:&Admission,current:impl Fn()->bool)->io::Result<()>{
-        verify_owner_if(grant,current)?;
+        verify_owner_if(grant, || if current() { Ok(()) } else { Err(grant.error()) })?;
         let mut slot = grant
             .child
             .lock()
@@ -2568,17 +2638,17 @@ mod linux {
                         if !monitor_grant.current(monitor_grant.epoch) {
                             break;
                         }
-                        if route.check(&monitor_grant,true).and_then(|observed|
-                            monitor_observation(&monitor_grant,observed)).is_err() {
-                            if monitor_grant.current(monitor_grant.epoch){monitor_grant.source_fence.retire(true);}
-                            monitor_grant.stop("isolated game audio route changed, expired or went offline");
+                        if let Err(error) = route.check(&monitor_grant, true)
+                            .and_then(|observed| monitor_observation(&monitor_grant, observed))
+                        {
+                            monitor_grant.handle_monitor_error(&error);
                             return;
                         }
                     }
                     // An explicit stop owns only pre-fence buffered bytes and
                     // old route evidence. Do not probe/publish new proof, and
                     // do not purge them merely because live reads were fenced.
-                    if !monitor_grant.stop_tail_current() {
+                    if !monitor_grant.monitor_tail_current() {
                         monitor_grant.stop("game audio no longer authorized");
                     }
                 })?;
@@ -4018,6 +4088,122 @@ mod tests {
         assert!(unique_game_playback_hint(&[stream.clone(), contender], 7).is_none());
         stream.pulse_receipt.as_mut().unwrap().game = None;
         assert!(unique_game_playback_hint(&[stream], 7).is_none());
+    }
+
+    // Pure admission and PCM fixtures; no helper, receiver, device or capture is opened.
+    const M30Q_ORIGIN: u64 = 5_000_000_000;
+
+    fn m30q_buffered_audio(scope: Arc<AtomicBool>)
+        -> (RecordingAudioReceipt, Arc<ManualPcmFence>, SampleClock, PcmChunks)
+    {
+        let gate = Arc::new(ManualPcmFence::default());
+        let receipt = RecordingAudioReceipt::confirm_with_manual_fence(
+            &Scope(1, 7, 8, "synthetic-output"), 2, owner(), true,
+            Arc::new(move || scope.load(Ordering::Acquire)), Some(gate.clone()),
+        ).unwrap();
+        let grant = &receipt.0;
+        let sample = evidence::sample_route(|| Ok(M30Q_ORIGIN), || Ok(()), || Ok(())).unwrap();
+        evidence::publish(grant, sample, || Ok(M30Q_ORIGIN)).unwrap();
+        let mut clock = SampleClock::after_drain(grant.epoch, M30Q_ORIGIN).unwrap();
+        let mut chunks = PcmChunks::for_layout(InputLayout::Stereo);
+        let bytes = [0x53; FRAME_BYTES * 24];
+        let mut src = bytes.as_slice();
+        let read = gate.read_live(|| delivery::read_if_admitted(grant, || {
+            clock.observe_read(grant.epoch, M30Q_ORIGIN + 1_000_000, || chunks.read_from(&mut src))
+        })).unwrap();
+        assert!(matches!(read, PcmRead::Partial));
+        (receipt, gate, clock, chunks)
+    }
+
+    #[test]
+    fn w53_m30q_monitor_stop_tail_cancellation_preserves_pre_fence_pcm() {
+        let (receipt, gate, mut clock, mut chunks) = m30q_buffered_audio(Arc::new(AtomicBool::new(true)));
+        let grant = &receipt.0;
+        let now = Instant::now();
+        let until = now + std::time::Duration::from_secs(2);
+        assert!(poll_route_probe(grant, now, until, Ok(None::<()>)).unwrap().is_none());
+        let result = evidence::sample_route(
+            || Ok(M30Q_ORIGIN + 2_000_000),
+            || {
+                assert!(gate.begin_tail(now, until));
+                poll_route_probe(grant, now, until, Ok(None::<()>)).map(|_| ())
+            },
+            || panic!("must not start the next probe after live cancellation"),
+        );
+        let error = result.err().expect("in-flight probe must yield to explicit Stop");
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<ManualLiveReadFenced>()));
+        grant.handle_monitor_error(&error);
+        assert!(!grant.current(grant.epoch) && grant.stop_tail_current());
+        assert!(!grant.source_fence.lost());
+        assert_eq!(grant.route_evidence.load(), M30Q_ORIGIN);
+        assert!(gate.read_live::<()>(|| panic!("no post-fence PCM")).is_err());
+
+        // Even a result completed immediately before Stop cannot renew evidence afterward.
+        let late = evidence::sample_route(|| Ok(M30Q_ORIGIN + 1), || Ok(()), || Ok(())).unwrap();
+        assert!(evidence::publish(grant, late, || Ok(M30Q_ORIGIN + 1)).is_err());
+        assert_eq!(grant.route_evidence.load(), M30Q_ORIGIN);
+        let mut finish = || delivery::finish_stop_tail(
+            grant, 0, &mut clock, || Ok(()), || Ok(M30Q_ORIGIN + 2_000_000),
+            |admit| if admit { Ok(chunks.take_stop_tail()) } else { chunks.clear(); Ok(None) },
+        );
+        assert_eq!(finish().unwrap().unwrap().pcm, [0x53; FRAME_BYTES * 24]);
+        assert!(finish().is_err(), "no second tail");
+        assert!(chunks.0.is_empty());
+    }
+
+    #[test]
+    fn w53_m30q_monitor_real_route_or_timeout_fault_still_aborts_stop_tail() {
+        for fault in ["deadline", "source", "owner", "wake", "scope", "expired", "io", "exit"] {
+            let scope = Arc::new(AtomicBool::new(true));
+            let (receipt, gate, mut clock, mut chunks) = m30q_buffered_audio(scope.clone());
+            let grant = &receipt.0;
+            let now = Instant::now();
+            let until = now + std::time::Duration::from_secs(2);
+            // An already expired logical clock interval, without wall-clock sleeps.
+            let (start, end) = if fault == "expired" {
+                (now - std::time::Duration::from_millis(1), now)
+            } else { (now, until) };
+            assert!(gate.begin_tail(start, end));
+            let cancelled = || poll_route_probe(grant, now, until, Ok(None::<()>)).unwrap_err();
+            let error = match fault {
+                "deadline" => {
+                    let e = poll_route_probe(grant, until, until, Ok(None::<()>)).unwrap_err();
+                    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                    e
+                }
+                "source" => {
+                    let e = cancelled();
+                    grant.source_fence.retire_observed_source_loss("synthetic pinned route changed");
+                    e
+                }
+                "scope" => {
+                    let e = cancelled();
+                    scope.store(false, Ordering::Release);
+                    e
+                }
+                "expired" => cancelled(),
+                "owner" => denied("managed game process generation changed"),
+                "wake" => denied("game audio crossed suspend or wake generation"),
+                "exit" => {
+                    assert_eq!(poll_route_probe(grant, now, until, Ok(Some(false))).unwrap(), Some(false));
+                    invalid("local audio graph tool failed")
+                }
+                _ => poll_route_probe::<()>(grant, now, until, Err(io::ErrorKind::Interrupted.into()))
+                    .unwrap_err(), // A real EINTR is not proof of a manual fence.
+            };
+            grant.handle_monitor_error(&error);
+            assert!(grant.stopped.load(Ordering::Acquire), "{fault}");
+            assert!(grant.route_evidence.is_retired() && !grant.stop_tail_current(), "{fault}");
+            let result = delivery::finish_stop_tail(
+                grant, 0, &mut clock, || Ok(()), || Ok(M30Q_ORIGIN + 2_000_000),
+                |admit| {
+                    assert!(!admit, "{fault}: a hard fault must never drain PCM");
+                    chunks.clear();
+                    Ok(None)
+                },
+            );
+            assert!(result.is_err() && chunks.0.is_empty(), "{fault}");
+        }
     }
 
     #[test]
