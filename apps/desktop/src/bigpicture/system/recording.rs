@@ -6990,8 +6990,10 @@ impl RecordingManager {
         let _ = preserve_capture_dir(private);
         self.stop_ring_capture();
         #[cfg(target_os = "linux")]
-        if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            child.finish();
+        {
+            // Do not hold the child slot while joining the retired recorder.
+            let child = self.child.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(mut child) = child { child.finish(); }
         }
         let _=preserve_capture_dir(self.capture_dir.take());
     }
