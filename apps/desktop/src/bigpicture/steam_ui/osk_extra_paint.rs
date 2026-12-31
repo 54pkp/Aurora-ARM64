@@ -2505,48 +2505,23 @@ mod tests {
 
     #[test]
     fn tb1d3_osk_6state_lane_c_verify() {
-        use egui::epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV};
-        use egui::{Align2, FontData, FontDefinitions, FontFamily, FontId, Pos2, TexturesDelta};
+        use egui::epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV};
+        use egui::{Align2, FontData, FontDefinitions, FontFamily, FontId, Pos2, TextureId};
 
         const W: usize = 1920;
         const H: usize = 1080;
         const DPR: f32 = 1.42;
 
-        struct Atlas { w: usize, h: usize, rgba: Vec<u8> }
-        impl Atlas {
-            fn from_delta(delta: &mut TexturesDelta) -> Self {
-                let mut a = Self { w: 0, h: 0, rgba: Vec::new() };
-                for (id, imgs) in std::mem::take(&mut delta.set) {
-                    if id != egui::TextureId::Managed(0) { continue; }
-                    for img in imgs {
-                        let ImageData::Color(c) = img.image;
-                        let [iw, ih] = c.size;
-                        if let Some([ox, oy]) = img.pos {
-                            for y in 0..ih {
-                                for x in 0..iw {
-                                    let dst = ((oy + y) * a.w + (ox + x)) * 4;
-                                    a.rgba[dst..dst + 4].copy_from_slice(&c.pixels[y * iw + x].to_array());
-                                }
-                            }
-                        } else {
-                            a.w = iw; a.h = ih;
-                            a.rgba = c.pixels.iter().flat_map(|p| p.to_array()).collect();
-                        }
-                    }
-                }
-                a
-            }
+        struct Atlas<'a>(&'a egui::ColorImage);
+        impl Atlas<'_> {
             fn sample(&self, uv: Pos2) -> [f64; 4] {
-                if self.w == 0 || self.h == 0 { return [255.0; 4]; }
-                let fx = (f64::from(uv.x) * self.w as f64 - 0.5).clamp(0.0, (self.w - 1) as f64);
-                let fy = (f64::from(uv.y) * self.h as f64 - 0.5).clamp(0.0, (self.h - 1) as f64);
+                let [w, h] = self.0.size;
+                let fx = (f64::from(uv.x) * w as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+                let fy = (f64::from(uv.y) * h as f64 - 0.5).clamp(0.0, (h - 1) as f64);
                 let x0 = fx.floor() as usize; let y0 = fy.floor() as usize;
-                let x1 = (x0 + 1).min(self.w - 1); let y1 = (y0 + 1).min(self.h - 1);
+                let x1 = (x0 + 1).min(w - 1); let y1 = (y0 + 1).min(h - 1);
                 let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
-                let px = |x, y| {
-                    let i = (y * self.w + x) * 4;
-                    [f64::from(self.rgba[i]), f64::from(self.rgba[i + 1]), f64::from(self.rgba[i + 2]), f64::from(self.rgba[i + 3])]
-                };
+                let px = |x: usize, y: usize| self.0.pixels[y * w + x].to_array().map(f64::from);
                 let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
                 let mut out = [0.0; 4];
                 for ch in 0..4 {
@@ -2563,7 +2538,7 @@ mod tests {
         fn inside(w: f64, a: Pos2, b: Pos2) -> bool {
             w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
         }
-        fn rasterize(rgba: &mut [u8], primitives: &[ClippedPrimitive], atlas: &Atlas, dpr: f32) {
+        fn rasterize(rgba: &mut [u8], primitives: &[ClippedPrimitive], atlas: &Atlas<'_>, dpr: f32) {
             let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
             for ClippedPrimitive { clip_rect, primitive } in primitives {
                 let Primitive::Mesh(mesh) = primitive else { continue };
@@ -2652,14 +2627,17 @@ mod tests {
         let mut q_inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         q_inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
         let el = layout_emoji_panel(emoji_shell, 16, 1.0);
+        let mut q_rgba = vec![0u8; W * H * 4];
+        for px in q_rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
+        let mut quick_textures = crate::test_textures::FrameTextures::default();
         let mut q_out = quick_ctx.run_ui(q_inp, |ui| {
             paint_emoji_panel_chrome(ui.painter(), &el, 0, None, 1.0);
         });
-        let q_atlas = Atlas::from_delta(&mut q_out.textures_delta);
-        let q_prims = quick_ctx.tessellate(q_out.shapes, q_out.pixels_per_point);
-        let mut q_rgba = vec![0u8; W * H * 4];
-        for px in q_rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
-        rasterize(&mut q_rgba, &q_prims, &q_atlas, DPR);
+        quick_textures.with_frame(&mut q_out, |frame, output| {
+            let atlas = Atlas(frame.image(TextureId::Managed(0)).expect("Emoji font atlas"));
+            let prims = quick_ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+            rasterize(&mut q_rgba, &prims, &atlas, DPR);
+        });
         let qpx = |x: usize, y: usize| [q_rgba[(y * W + x) * 4], q_rgba[(y * W + x) * 4 + 1], q_rgba[(y * W + x) * 4 + 2]];
         assert_eq!(qpx((el.category_tabs[0].left() + 6.0) as usize * 142 / 100, (el.category_tabs[0].top() + 6.0) as usize * 142 / 100), [61, 68, 80]);
 
@@ -2696,6 +2674,10 @@ mod tests {
                 let y = rows_top + i as f32 * 47.0 + 1.75;
                 Rect::from_min_size(pos2(inner.left() + 3.0, y), vec2(1276.5, 44.0))
             });
+            let mut rgba = vec![0u8; W * H * 4];
+            for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
+            // Each dump has its own Context, hence its own renderer cache.
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut out = ctx.run_ui(raw, |ui| {
                 let p = ui.painter();
                 // Flanking gutters
@@ -2704,11 +2686,11 @@ mod tests {
                 p.rect_filled(shell, CornerRadius::ZERO, STEAM_OSK_SHELL_BG);
                 draw(&p.with_clip_rect(shell), shell, cand, rows);
             });
-            let atlas = Atlas::from_delta(&mut out.textures_delta);
-            let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
-            let mut rgba = vec![0u8; W * H * 4];
-            for px in rgba.chunks_exact_mut(4) { px.copy_from_slice(&[14, 20, 27, 255]); }
-            rasterize(&mut rgba, &prims, &atlas, DPR);
+            textures.with_frame(&mut out, |frame, output| {
+                let atlas = Atlas(frame.image(TextureId::Managed(0)).expect("OSK font atlas"));
+                let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                rasterize(&mut rgba, &prims, &atlas, DPR);
+            });
             write_ppm(&out_dir.join(format!("{name}.ppm")), &rgba);
         };
 

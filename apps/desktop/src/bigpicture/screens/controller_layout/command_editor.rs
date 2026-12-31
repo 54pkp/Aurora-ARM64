@@ -1197,52 +1197,6 @@ mod tests {
         assert!(draft.awaiting_paint());
     }
 
-    // Temporary local FrameTextures consumer for M29R headless tests on base
-    // 1a3c3db9f (pre-M28LM). Replace with `crate::test_textures::FrameTextures`
-    // once M28LM merges into this branch.
-    #[derive(Default)]
-    struct LocalFrameTextures {
-        images: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
-    }
-
-    impl LocalFrameTextures {
-        fn image(&self, id: egui::TextureId) -> Option<&egui::ColorImage> {
-            self.images.get(&id)
-        }
-
-        fn with_frame<R>(
-            &mut self,
-            out: &mut egui::FullOutput,
-            inspect: impl FnOnce(&Self, &egui::FullOutput) -> R,
-        ) -> R {
-            let sets = std::mem::take(&mut out.textures_delta.set);
-            let frees = std::mem::take(&mut out.textures_delta.free);
-            for (id, deltas) in sets {
-                for delta in deltas {
-                    let egui::ImageData::Color(image) = delta.image;
-                    if let Some([ox, oy]) = delta.pos {
-                        let dst = self.images.get_mut(&id).expect("partial update target texture");
-                        let [dw, dh] = dst.size;
-                        let [sw, sh] = image.size;
-                        assert!(ox + sw <= dw && oy + sh <= dh, "partial texture delta within bounds");
-                        for y in 0..sh {
-                            for x in 0..sw {
-                                dst.pixels[(oy + y) * dw + (ox + x)] = image.pixels[y * sw + x];
-                            }
-                        }
-                    } else {
-                        self.images.insert(id, image.as_ref().clone());
-                    }
-                }
-            }
-            let result = inspect(self, out);
-            for id in frees {
-                self.images.remove(&id);
-            }
-            result
-        }
-    }
-
     #[test]
     fn m29r_command_draft_banner_sits_above_scrim_and_disjoint_from_dropdown_card() {
         use crate::bigpicture::{
@@ -1271,7 +1225,7 @@ mod tests {
         let ctx = Context::default();
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
-        let mut textures = LocalFrameTextures::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut now = 1.0;
 
         for (view_w, view_h) in [(1280.0_f32, 720.0_f32), (900.0_f32, 500.0_f32)] {
@@ -1317,7 +1271,12 @@ mod tests {
                             paint_status_banner(ui, &banner, Color32::WHITE);
                         });
                         textures.with_frame(&mut out, |frame, output| {
-                            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+                            let font_atlas = egui::TextureId::Managed(0);
+                            assert!(frame.image(font_atlas).is_some());
+                            assert!(frame.options(font_atlas).is_some());
+                            if let Some(upload) = output.textures_delta.set.get(&font_atlas).and_then(|deltas| deltas.last()) {
+                                assert_eq!(frame.options(font_atlas), Some(upload.options));
+                            }
                             assert_eq!(outcome, SpDropdownOutcome::Open, "{view_w}x{view_h} @{scale} {lang:?}");
                             assert!(banner_band.is_positive() && overlay_screen.is_positive());
                             assert!(banner_band.bottom() <= overlay_screen.top());
@@ -1399,7 +1358,9 @@ mod tests {
             paint_status_banner(ui, &banner, Color32::WHITE);
         });
         textures.with_frame(&mut out, |frame, _| {
-            assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+            let font_atlas = egui::TextureId::Managed(0);
+            assert!(frame.image(font_atlas).is_some());
+            assert!(frame.options(font_atlas).is_some());
             assert_eq!(outcome, SpDropdownOutcome::Open);
             assert!(tiny_band.bottom() <= tiny_overlay.top());
         });
