@@ -845,8 +845,10 @@ mod tests {
                     fonts.families.get_mut(&egui::FontFamily::Proportional).unwrap().push("w53_zh".into());
                     ctx.set_fonts(fonts);
                 }
+                let mut prefs = crate::app::Prefs::default();
+                prefs.bigpicture_scale = view_scale;
                 crate::bigpicture::publish_decky_live_accessibility_keys(
-                    &ctx, &crate::app::Prefs { bigpicture_scale: view_scale, ..Default::default() },
+                    &ctx, &prefs,
                     &crate::bigpicture::system::accessibility::AccessibilityConfig {
                         ui_text_scale_pct: text_pct, high_contrast: contrast, ..Default::default()
                     },
