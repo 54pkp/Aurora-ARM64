@@ -24,19 +24,25 @@ use crate::bigpicture::steam_ui::game_menus::{
     steam_compat_clean_label, steam_compat_discovered_label, steam_compat_tool_display_summary,
 };
 
+#[cfg(any(target_os = "linux", test))]
+use super::{BigPicture, paint};
 #[cfg(target_os = "linux")]
-use super::{BigPicture, Frame, Page, compact_row, heading, paint};
+use super::{Frame, Page, compact_row, heading};
 #[cfg(target_os = "linux")]
 use client::runtime_config::{self, CompatToolRegistration};
+#[cfg(any(target_os = "linux", test))]
+use egui::{Id, Rect, Ui, pos2, vec2};
 #[cfg(target_os = "linux")]
-use egui::{Align2, Id, Rect, Ui, pos2, vec2};
+use egui::Align2;
+#[cfg(any(target_os = "linux", test))]
+use model::AppId;
 #[cfg(target_os = "linux")]
-use model::{AppId, InstalledGame, OwnedApp};
+use model::{InstalledGame, OwnedApp};
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 use ui::{icons, widgets as w};
 
 // A failed save normally leaves the cached launch setting untouched. Only say
@@ -90,10 +96,12 @@ pub(super) struct Panel {
     snapshot: Option<GameRuntimeSnapshot>,
     #[cfg(target_os = "linux")]
     metadata_probe: Option<MetadataProbe>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     tools_open: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     show_all_tools: bool,
+    #[cfg(any(target_os = "linux", test))]
+    known_choice_ids: Option<(AppId, Vec<Id>)>,
     #[cfg(target_os = "linux")]
     tweaks: Option<(AppId, Instant, bool)>,
     #[cfg(target_os = "linux")]
@@ -101,8 +109,9 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn dismiss_tools(&mut self) -> bool {
+        self.known_choice_ids = None;
         std::mem::take(&mut self.tools_open)
     }
 
@@ -114,10 +123,14 @@ impl Panel {
             self.probed_at = None;
             self.snapshot = None;
             self.metadata_probe = None;
-            self.tools_open = false;
-            self.show_all_tools = false;
             self.tweaks = None;
             self.emulation_open = false;
+        }
+        #[cfg(any(target_os = "linux", test))]
+        {
+            self.tools_open = false;
+            self.show_all_tools = false;
+            self.known_choice_ids = None;
         }
     }
 
@@ -755,25 +768,303 @@ fn confirm_tool_choice(
     runtime_config::set_compat_tool_if_current(id, opened.config.compat_tool.as_deref(), chosen).map(|_| ())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn tool_opener_id(app_id: AppId) -> Id {
+    Id::unique(("bp-manage-compat-tool", app_id))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn tool_choice_id(app_id: AppId, value: Option<&str>) -> Id {
+    Id::unique(("bp-manage-compat-choice", app_id, value))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn picker_row_metrics(scale: f32) -> (f32, f32) {
+    let sub_h = paint::row_height(52.0, scale);
+    let sub_gap = (6.0 * scale).max(4.0);
+    (sub_h, sub_h + sub_gap)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn toggle_tools_open(
+    panel: &mut Panel,
+    focus: &mut crate::bigpicture::focus::Focus,
+    ctx: &egui::Context,
+    id: AppId,
+) -> bool {
+    focus.take_press();
+    panel.tools_open = !panel.tools_open;
+    if !panel.tools_open {
+        panel.known_choice_ids = None;
+        focus.redirect_direction(tool_opener_id(id));
+    }
+    ctx.request_repaint();
+    panel.tools_open
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn reconcile_picker_focus(
+    panel: &mut Panel,
+    focus: &mut crate::bigpicture::focus::Focus,
+    ctx: &egui::Context,
+    id: AppId,
+    choices: &[ToolOption],
+    saved: Option<&str>,
+    valid: bool,
+    just_opened: bool,
+) {
+    let current_ids: Vec<Id> = choices
+        .iter()
+        .map(|opt| tool_choice_id(id, opt.value.as_deref()))
+        .collect();
+    let prev_focused_vanished = !just_opened
+        && focus.current.is_some_and(|cur| {
+            !current_ids.contains(&cur)
+                && panel
+                    .known_choice_ids
+                    .as_ref()
+                    .is_some_and(|(prev_app, prev_ids)| *prev_app == id && prev_ids.contains(&cur))
+        });
+    if just_opened || prev_focused_vanished {
+        // Focus only: opening or reloading a shrunk list must never rewrite the saved pin.
+        let target = tool_entry_index(choices, saved, valid)
+            .map_or_else(|| tool_opener_id(id), |index| current_ids[index]);
+        if prev_focused_vanished {
+            focus.take_press();
+        }
+        focus.redirect_direction(target);
+        ctx.request_repaint();
+    }
+    panel.known_choice_ids = Some((id, current_ids));
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct UnavailableRowLayout {
+    rect: Rect,
+    text_rect: Rect,
+    line_count: usize,
+    next_y: f32,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
 fn paint_unavailable_tool_rows(
     ui: &Ui,
     x: f32,
     y: &mut f32,
     width: f32,
-    height: f32,
+    min_height: f32,
     step: f32,
     scale: f32,
     rows: Vec<UnavailableToolRow>,
-) {
+) -> Vec<UnavailableRowLayout> {
+    let mut layouts = Vec::with_capacity(rows.len());
+    let pad_x = 14.0 * scale;
+    let pad_y = 10.0 * scale;
+    let text_w = (width - 2.0 * pad_x).max(1.0);
+    let font = w::font(17.5 * scale);
+    let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
+    let row_gap = (step - min_height).max(0.0);
     for row in rows {
-        let rect = Rect::from_min_size(pos2(x, *y), vec2(width, height));
-        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
         let text = format!("{} - {}", row.label, row.reason);
-        let fg = ui.visuals().widgets.noninteractive.fg_stroke.color;
-        paint::wrapped(&p, pos2(x + 14.0 * scale, *y + 10.0 * scale),
-            &text, w::font(17.5 * scale), fg, (width - 28.0 * scale).max(1.0), 2);
-        *y += step;
+        let galley = paint::wrapped_galley(ui.painter(), &text, font.clone(), fg, text_w, 2);
+        let text_size = galley.size();
+        let line_count = galley.rows.len();
+        let row_h = min_height.max(text_size.y + 2.0 * pad_y);
+        let rect = Rect::from_min_size(pos2(x, *y), vec2(width, row_h));
+        let text_y = *y + ((row_h - text_size.y) * 0.5).max(pad_y);
+        let text_pos = pos2(x + pad_x, text_y);
+        let text_rect = Rect::from_min_size(text_pos, text_size);
+        let p = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
+        p.galley(text_pos, galley, fg);
+        *y += row_h + row_gap;
+        layouts.push(UnavailableRowLayout {
+            rect,
+            text_rect,
+            line_count,
+            next_y: *y,
+        });
+    }
+    layouts
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct PickerRenderReport {
+    #[cfg(test)]
+    opener_rect: Rect,
+    #[cfg(test)]
+    choice_rects: Vec<(Option<String>, Rect)>,
+    #[cfg(test)]
+    unavailable_layouts: Vec<UnavailableRowLayout>,
+    confirmed_choice: Option<Option<String>>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn show_tool_picker_for_arch(
+    bp: &mut BigPicture,
+    ui: &Ui,
+    id: AppId,
+    snap: &GameRuntimeSnapshot,
+    label: &str,
+    value: &str,
+    busy: bool,
+    steam_skin: bool,
+    show_no_proton_notice: bool,
+    notice_color: egui::Color32,
+    needs_arm64: bool,
+    y: &mut f32,
+    left: f32,
+    width: f32,
+    s: f32,
+    row_h: f32,
+    row_step: f32,
+    mut render_row: impl FnMut(&mut BigPicture, &Ui, Id, Rect, &str, &str, &str) -> crate::bigpicture::focus::Hit,
+) -> PickerRenderReport {
+    let tool_icon = if snap
+        .config
+        .compat_tool
+        .as_deref()
+        .is_some_and(|tool| tool.trim().eq_ignore_ascii_case(client::NATIVE))
+    {
+        icons::LINUX
+    } else {
+        icons::WINDOWS
+    };
+    let opener_rect = Rect::from_min_size(pos2(left, *y), vec2(width, row_h));
+    let mut just_opened = false;
+    if render_row(bp, ui, tool_opener_id(id), opener_rect, tool_icon, label, value).activated {
+        just_opened = toggle_tools_open(&mut bp.manage.runtime, &mut bp.focus, ui.ctx(), id);
+    }
+    *y += row_step;
+
+    #[cfg(test)]
+    let mut choice_rects = Vec::new();
+    #[cfg(test)]
+    let mut unavailable_layouts = Vec::new();
+    let mut confirmed_choice = None;
+
+    if bp.manage.runtime.tools_open {
+        let indent = 20.0 * s;
+        let sub_w = (width - indent).max(1.0);
+        let (sub_h, sub_step) = picker_row_metrics(s);
+        let show_all = !steam_skin || bp.manage.runtime.show_all_tools;
+        let choices: Vec<_> = tool_choices_for_arch(
+            snap.has_native_build,
+            snap.has_windows_build,
+            snap.default_tool_display.as_deref(),
+            &snap.tools,
+            needs_arm64,
+        )
+        .into_iter()
+        .filter(|opt| {
+            !steam_skin
+                || show_all
+                || opt.badge.is_empty()
+                || choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref())
+        })
+        .collect();
+        if show_no_proton_notice {
+            // A native title can still offer Windows as an alternative: inform the
+            // expanded picker without flagging a healthy automatic native runtime.
+            *y = paint::wrapped(
+                ui.painter(),
+                pos2(left + indent, *y),
+                t!("No installed Proton versions found."),
+                w::font(17.5 * s),
+                notice_color,
+                sub_w,
+                usize::MAX,
+            )
+            .bottom()
+                + 10.0 * s;
+        }
+        reconcile_picker_focus(
+            &mut bp.manage.runtime,
+            &mut bp.focus,
+            ui.ctx(),
+            id,
+            &choices,
+            snap.config.compat_tool.as_deref(),
+            snap.resolution.selected_tool_valid,
+            just_opened,
+        );
+        for opt in choices {
+            let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
+            let status = if steam_skin {
+                if selected {
+                    t!("Selected").to_owned()
+                } else {
+                    String::new()
+                }
+            } else if selected {
+                if opt.badge.is_empty() {
+                    t!("Selected").to_owned()
+                } else {
+                    format!("{} · {}", opt.badge, t!("Selected"))
+                }
+            } else {
+                opt.badge.to_owned()
+            };
+            let icon = if selected {
+                if steam_skin || snap.resolution.selected_tool_valid {
+                    icons::CHECK
+                } else {
+                    icons::WARNING
+                }
+            } else {
+                icons::GEAR
+            };
+            let rect = Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h));
+            if render_row(
+                bp,
+                ui,
+                tool_choice_id(id, opt.value.as_deref()),
+                rect,
+                icon,
+                &opt.label,
+                &status,
+            )
+            .activated
+                && !just_opened
+                && !busy
+                && !selected
+            {
+                confirmed_choice = Some(opt.value.clone());
+            }
+            #[cfg(test)]
+            choice_rects.push((opt.value, rect));
+            *y += sub_step;
+        }
+        let rows = unavailable_tool_rows(
+            snap.has_native_build,
+            snap.has_windows_build,
+            snap.default_tool_display.as_deref(),
+            &snap.tools,
+            snap.config.compat_tool.as_deref(),
+            show_all,
+            needs_arm64,
+        );
+        let painted = paint_unavailable_tool_rows(ui, left + indent, y, sub_w, sub_h, sub_step, s, rows);
+        #[cfg(test)]
+        {
+            unavailable_layouts = painted;
+        }
+        #[cfg(not(test))]
+        let _ = painted;
+    }
+
+    PickerRenderReport {
+        #[cfg(test)]
+        opener_rect,
+        #[cfg(test)]
+        choice_rects,
+        #[cfg(test)]
+        unavailable_layouts,
+        confirmed_choice,
     }
 }
 
@@ -869,8 +1160,8 @@ pub(super) fn show(
     external_tool_picker: bool,
 ) {
     let s = f.s;
-    let row_h = 58.0 * s;
-    let row_step = 66.0 * s;
+    let row_h = paint::row_height(58.0, s);
+    let row_step = row_h + 8.0 * s;
     let snap = bp.manage.runtime.ensure_snapshot(id, installed, owned).clone();
     let steam_skin = bp.is_steam_skin();
     let plan = compat_display_plan(steam_skin, &snap);
@@ -893,104 +1184,43 @@ pub(super) fn show(
             false,
             s,
         );
-        let tool_icon = if snap
-            .config
-            .compat_tool
-            .as_deref()
-            .is_some_and(|tool| tool.trim().eq_ignore_ascii_case(client::NATIVE))
-        {
-            icons::LINUX
-        } else {
-            icons::WINDOWS
-        };
-        let mut just_opened = false;
-        if runtime_row(
+        let picker = show_tool_picker_for_arch(
             bp,
             ui,
-            f,
-            Id::unique(("bp-manage-compat-tool", id)),
-            Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-            tool_icon,
+            id,
+            &snap,
             &plan.select_tool_label,
             &plan.selected_tool_display,
-        )
-        .activated
-        {
-            bp.manage.runtime.tools_open = !bp.manage.runtime.tools_open;
-            just_opened = bp.manage.runtime.tools_open;
-        }
-        *y += row_step;
-
-        if bp.manage.runtime.tools_open {
-            let indent = 20.0 * s;
-            let sub_w = (width - indent).max(1.0);
-            let sub_h = 52.0 * s;
-            let sub_step = 58.0 * s;
-            let show_all = bp.manage.runtime.show_all_tools;
-            let choices: Vec<_> = tool_choices(
-                snap.has_native_build,
-                snap.has_windows_build,
-                snap.default_tool_display.as_deref(),
-                &snap.tools,
-            )
-            .into_iter()
-            .filter(|opt| {
-                show_all
-                    || opt.badge.is_empty()
-                    || choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref())
-            })
-            .collect();
-            if just_opened
-                && let Some(index) = tool_entry_index(
-                    &choices,
-                    snap.config.compat_tool.as_deref(),
-                    snap.resolution.selected_tool_valid,
-                )
-            {
-                bp.focus.redirect_direction(Id::unique((
-                    "bp-manage-compat-choice",
-                    id,
-                    choices[index].value.as_deref(),
+            busy,
+            true,
+            false,
+            f.t.text_dim,
+            HOST_NEEDS_ARM64,
+            y,
+            left,
+            width,
+            s,
+            row_h,
+            row_step,
+            |bp, ui, row_id, rect, icon, label, value| {
+                runtime_row(bp, ui, f, row_id, rect, icon, label, value)
+            },
+        );
+        if let Some(chosen) = picker.confirmed_choice {
+            if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, chosen.as_deref()) {
+                f.actions.push(extensions::Action::Toast(t!(
+                    "Compatibility tool could not be saved: {err}",
+                    err = err.to_string()
                 )));
-                ui.ctx().request_repaint();
             }
-            for opt in choices {
-                let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
-                let status = if selected { t!("Selected") } else { "" };
-                let icon = if selected { icons::CHECK } else { icons::GEAR };
-                if runtime_row(
-                    bp,
-                    ui,
-                    f,
-                    Id::unique(("bp-manage-compat-choice", id, opt.value.as_deref())),
-                    Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
-                    icon,
-                    &opt.label,
-                    status,
-                )
-                .activated
-                    && !just_opened
-                    && !busy
-                    && !selected
-                {
-                    if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, opt.value.as_deref()) {
-                        f.actions.push(extensions::Action::Toast(t!(
-                            "Compatibility tool could not be saved: {err}",
-                            err = err.to_string()
-                        )));
-                    }
-                    bp.compat_cache = None;
-                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                    {
-                        bp.odin_display_cache = None;
-                        client::odin_display::forget_launch_preview(id, &installed.install_dir);
-                    }
-                    bp.manage.runtime.invalidate();
-                }
-                *y += sub_step;
+            bp.compat_cache = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                bp.odin_display_cache = None;
+                client::odin_display::forget_launch_preview(id, &installed.install_dir);
             }
-            paint_unavailable_tool_rows(ui, left + indent, y, sub_w, sub_h, sub_step, s,
-                snapshot_unavailable_tool_rows(&snap, show_all));
+            bp.manage.runtime.invalidate();
+            ui.ctx().request_repaint();
         }
 
         if let Some(reason) = tool_remedy(&snap) {
@@ -1120,114 +1350,51 @@ pub(super) fn show(
         *y += row_step;
     }
     if !external_tool_picker {
-    let tool_icon = if snap
-        .config
-        .compat_tool
-        .as_deref()
-        .is_some_and(|tool| tool.trim().eq_ignore_ascii_case(client::NATIVE))
-    {
-        icons::LINUX
-    } else {
-        icons::WINDOWS
-    };
-    let tool_value = current_tool_summary(&snap);
-    let mut just_opened = false;
-    if runtime_row(
-        bp,
-        ui,
-        f,
-        Id::unique(("bp-manage-compat-tool", id)),
-        Rect::from_min_size(pos2(left, *y), vec2(width, row_h)),
-        tool_icon,
-        t!("Compatibility tool"),
-        &tool_value,
-    )
-    .activated
-    {
-        bp.manage.runtime.tools_open = !bp.manage.runtime.tools_open;
-        just_opened = bp.manage.runtime.tools_open;
-    }
-    *y += row_step;
-
-    if bp.manage.runtime.tools_open {
-        let indent = 20.0 * s;
-        let sub_w = (width - indent).max(1.0);
-        let sub_h = 52.0 * s;
-        let sub_step = 58.0 * s;
-        let choices = tool_choices(
-            snap.has_native_build,
-            snap.has_windows_build,
-            snap.default_tool_display.as_deref(),
-            &snap.tools,
+        let tool_value = current_tool_summary(&snap);
+        let picker = show_tool_picker_for_arch(
+            bp,
+            ui,
+            id,
+            &snap,
+            t!("Compatibility tool"),
+            &tool_value,
+            busy,
+            false,
+            remedy.is_none() && snap.has_windows_build && snap.tools.is_empty(),
+            text_dim,
+            HOST_NEEDS_ARM64,
+            y,
+            left,
+            width,
+            s,
+            row_h,
+            row_step,
+            |bp, ui, row_id, rect, icon, label, value| {
+                runtime_row(bp, ui, f, row_id, rect, icon, label, value)
+            },
         );
-        if remedy.is_none() && snap.has_windows_build && snap.tools.is_empty() {
-            // A native title can still offer Windows as an alternative: inform the
-            // expanded picker without flagging a healthy automatic native runtime.
-            *y = paint::wrapped(ui.painter(), pos2(left + indent, *y),
-                t!("No installed Proton versions found."), w::font(17.5 * s), text_dim,
-                sub_w, usize::MAX).bottom() + 10.0 * s;
-        }
-        if just_opened && let Some(index) = tool_entry_index(&choices, snap.config.compat_tool.as_deref(), snap.resolution.selected_tool_valid) {
-            // Focus only: opening or dismissing cannot rewrite the saved tool.
-            bp.focus.redirect_direction(Id::unique(("bp-manage-compat-choice", id, choices[index].value.as_deref())));
+        if let Some(chosen) = picker.confirmed_choice {
+            if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, chosen.as_deref()) {
+                f.actions.push(extensions::Action::Toast(t!(
+                    "Compatibility tool could not be saved: {err}",
+                    err = err.to_string()
+                )));
+            }
+            bp.compat_cache = None;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                bp.odin_display_cache = None;
+                client::odin_display::forget_launch_preview(id, &installed.install_dir);
+            }
+            bp.manage.runtime.invalidate();
             ui.ctx().request_repaint();
         }
-        for opt in choices {
-            let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
-            let status = if selected {
-                if opt.badge.is_empty() {
-                    t!("Selected").to_owned()
-                } else {
-                    format!("{} · {}", opt.badge, t!("Selected"))
-                }
-            } else {
-                opt.badge.to_owned()
-            };
-            let icon = if selected {
-                if snap.resolution.selected_tool_valid {
-                    icons::CHECK
-                } else {
-                    icons::WARNING
-                }
-            } else {
-                icons::GEAR
-            };
-            if runtime_row(
-                bp,
-                ui,
-                f,
-                Id::unique(("bp-manage-compat-choice", id, opt.value.as_deref())),
-                Rect::from_min_size(pos2(left + indent, *y), vec2(sub_w, sub_h)),
-                icon,
-                &opt.label,
-                &status,
-            )
-            .activated
-                && !just_opened
-                && !busy
-                && !selected
-            {
-                if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, opt.value.as_deref()) {
-                    f.actions.push(extensions::Action::Toast(t!("Compatibility tool could not be saved: {err}", err = err.to_string())));
-                }
-                bp.compat_cache = None;
-                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                {
-                    bp.odin_display_cache = None;
-                    client::odin_display::forget_launch_preview(id, &installed.install_dir);
-                }
-                bp.manage.runtime.invalidate();
-            }
-            *y += sub_step;
-        }
-        paint_unavailable_tool_rows(ui, left + indent, y, sub_w, sub_h, sub_step, s,
-            snapshot_unavailable_tool_rows(&snap, true));
-    }
     }
     let inline_refresh = !external_tool_picker && bp.manage.runtime.tools_open;
     if remedy.is_some() || inline_refresh {
         let (x, w, h, step) = if inline_refresh {
-            (left + 20.0 * s, (width - 20.0 * s).max(1.0), 52.0 * s, 64.0 * s)
+            let (sub_h, _) = picker_row_metrics(s);
+            (left + 20.0 * s, (width - 20.0 * s).max(1.0), sub_h, sub_h + 12.0 * s)
         } else {
             (left, width, row_h, row_step)
         };
@@ -1237,6 +1404,7 @@ pub(super) fn show(
         {
             bp.compat_cache = None;
             bp.manage.runtime.invalidate();
+            ui.ctx().request_repaint();
         }
         *y += step;
     }
@@ -1411,8 +1579,8 @@ pub(super) fn show(
 pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame,
     id: AppId, busy: bool, y: &mut f32, left: f32, width: f32) {
     let s = f.s;
-    let row_h = if bp.is_steam_skin() { (58.0*s).max(paint::MIN_HIT_TARGET_PX) } else { 58.0*s };
-    let row_step = row_h + 8.0*s;
+    let row_h = paint::row_height(58.0, s);
+    let row_step = row_h + 8.0 * s;
     // 5. Per-game handheld Device Emulation Preset selector (Aurora JSON only, preserves face_layout & custom_env).
     let policy = device_emulation::effective_policy(id);
     let current_preset = policy.preset;
@@ -1436,8 +1604,7 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
     if bp.manage.runtime.emulation_open {
         let indent = 20.0 * s;
         let sub_w = (width - indent).max(1.0);
-        let sub_h = 52.0 * s;
-        let sub_step = 58.0 * s;
+        let (sub_h, sub_step) = picker_row_metrics(s);
         for preset in SELECTABLE_DEVICE_PRESETS {
             let selected = current_preset == preset;
             let icon = if selected { icons::CHECK } else { icons::GEAR };
@@ -2324,5 +2491,427 @@ mod tests {
             BinaryKind::WindowsX64ViaProtonFex,
         );
         assert_eq!(compat_display_plan(true, &ge_snap).selected_tool_display, "GE-Proton11-7-aarch64");
+    }
+
+    fn headless_render_row(
+        bp: &mut BigPicture,
+        ui: &Ui,
+        view: Rect,
+        s: f32,
+        row_id: Id,
+        rect: Rect,
+        icon: &str,
+        label: &str,
+        value: &str,
+    ) -> crate::bigpicture::focus::Hit {
+        if bp.is_steam_skin() {
+            let selected = value == t!("Selected") || value.ends_with(t!("Selected"));
+            crate::bigpicture::steam_ui::modals::zoo::zoo_action_row(
+                ui,
+                &mut bp.focus,
+                row_id,
+                rect,
+                ui.clip_rect().intersect(view),
+                Some(icon),
+                label,
+                value,
+                selected,
+                false,
+                s,
+            )
+        } else {
+            bp.focus.item(
+                ui,
+                row_id,
+                rect,
+                ui.clip_rect().intersect(view),
+                crate::bigpicture::focus::Place::Page,
+            )
+        }
+    }
+
+    #[test]
+    fn w53_picker_reload_vanished_choice_restores_focus_without_mutating_pin() {
+        use crate::bigpicture::focus::Place;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let app: AppId = 553420;
+        let top_id = Id::unique(("bp-manage-fav", app));
+        let tab_id = Id::unique("tab-library");
+        let opener_id = tool_opener_id(app);
+        let auto_id = tool_choice_id(app, None);
+        let wc_id = tool_choice_id(app, Some("WC-Proton-10"));
+        let show_all_id = Id::unique(("bp-manage-compat-show-all", app));
+
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let steam_skin = skin == ActiveSkin::SteamGameMode;
+            for lang in i18n::Lang::ALL {
+                crate::builtin::with_language(lang, || {
+                    for s in [1.0_f32, 1.25, 1.42, 1.5] {
+                        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 900.0));
+                        let view = Rect::from_min_size(pos2(24.0, 48.0), vec2(960.0, 820.0));
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(skin);
+                        bp.sync_skin_with_ctx(&ctx);
+                        bp.focus.current = Some(opener_id);
+
+                        let row_h = paint::row_height(58.0, s);
+                        let row_step = row_h + 8.0 * s;
+                        let mut snap = snapshot_with(
+                            config_with_tool(Some("WC-Proton-10")),
+                            sample_tools(),
+                            Some("Proton 11.0 (ARM64)"),
+                            EffectiveRuntime::WindowsViaProton {
+                                tool_name: "WC-Proton-10".into(),
+                                tool_display: "Wine Cellar Proton 10".into(),
+                                is_64bit: Some(true),
+                            },
+                            BinaryKind::WindowsX64ViaProtonFex,
+                        );
+                        let plan = compat_display_plan(steam_skin, &snap);
+
+                        // Frame 1: open picker via press on opener; focus moves to saved valid choice without activating it.
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, true);
+                                bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                                let mut y = 120.0;
+                                let report = show_tool_picker_for_arch(
+                                    &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                    false, steam_skin, false, ui.visuals().weak_text_color(), true,
+                                    &mut y, 24.0, 600.0, s, row_h, row_step,
+                                    |bp, ui, row_id, rect, icon, label, value| {
+                                        headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                    },
+                                );
+                                assert!(bp.manage.runtime.tools_open);
+                                assert!(report.confirmed_choice.is_none());
+                                bp.focus.end(&[top_id], tab_id);
+                                assert_eq!(bp.focus.current, Some(wc_id));
+                            },
+                        );
+                        let requested = out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO);
+                        assert!(requested, "opening picker must request repaint");
+                        textures.finish(&mut out);
+
+                        // Frame 2: reload removes WC-Proton-10 while focus is on it (even with a same-frame press).
+                        // Focus must fall back to Automatic, never top_id, without mutating saved pin or activating Automatic.
+                        bp.manage.runtime.invalidate();
+                        snap.tools.retain(|t| t.name != "WC-Proton-10");
+                        snap.resolution.selected_tool_valid = false;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, true);
+                                bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                                let mut y = 120.0;
+                                let report = show_tool_picker_for_arch(
+                                    &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                    false, steam_skin, false, ui.visuals().weak_text_color(), true,
+                                    &mut y, 24.0, 600.0, s, row_h, row_step,
+                                    |bp, ui, row_id, rect, icon, label, value| {
+                                        headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                    },
+                                );
+                                assert!(report.confirmed_choice.is_none(), "vanished-choice redirect must not activate Automatic");
+                                bp.focus.end(&[top_id], tab_id);
+                                assert_eq!(bp.focus.current, Some(auto_id));
+                                assert_eq!(snap.config.compat_tool.as_deref(), Some("WC-Proton-10"));
+                            },
+                        );
+                        let requested = out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO);
+                        assert!(requested, "vanished choice focus restore must request repaint");
+                        textures.finish(&mut out);
+
+                        // Frame 3: SteamGameMode turning Show all OFF hides focused Wine Cellar choice -> falls back to Automatic.
+                        if steam_skin {
+                            snap.tools = sample_tools();
+                            snap.config.compat_tool = None;
+                            snap.resolution.selected_tool_valid = true;
+                            bp.manage.runtime.show_all_tools = true;
+                            bp.focus.current = Some(wc_id);
+                            let mut out = ctx.run_ui(
+                                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                                |ui| {
+                                    bp.focus.begin(ui, None, false);
+                                    bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                                    let mut y = 120.0;
+                                    let _ = show_tool_picker_for_arch(
+                                        &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                        false, true, false, ui.visuals().weak_text_color(), true,
+                                        &mut y, 24.0, 600.0, s, row_h, row_step,
+                                        |bp, ui, row_id, rect, icon, label, value| {
+                                            headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                        },
+                                    );
+                                    bp.focus.end(&[top_id], tab_id);
+                                    assert_eq!(bp.focus.current, Some(wc_id));
+                                },
+                            );
+                            textures.finish(&mut out);
+
+                            bp.manage.runtime.show_all_tools = false;
+                            let mut out = ctx.run_ui(
+                                egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                                |ui| {
+                                    bp.focus.begin(ui, None, false);
+                                    bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                                    let mut y = 120.0;
+                                    let _ = show_tool_picker_for_arch(
+                                        &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                        false, true, false, ui.visuals().weak_text_color(), true,
+                                        &mut y, 24.0, 600.0, s, row_h, row_step,
+                                        |bp, ui, row_id, rect, icon, label, value| {
+                                            headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                        },
+                                    );
+                                    bp.focus.end(&[top_id], tab_id);
+                                    assert_eq!(bp.focus.current, Some(auto_id));
+                                },
+                            );
+                            textures.finish(&mut out);
+                        }
+
+                        // Frame 4: non-choice focus (e.g. Show all) is never stolen when choices shrink,
+                        // and empty choice list falls back to bp-manage-compat-tool.
+                        bp.focus.current = Some(show_all_id);
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, false);
+                                reconcile_picker_focus(
+                                    &mut bp.manage.runtime, &mut bp.focus, ui.ctx(), app,
+                                    &[], None, false, false,
+                                );
+                                assert_eq!(bp.focus.current, Some(show_all_id));
+                                bp.manage.runtime.known_choice_ids = Some((app, vec![wc_id]));
+                                bp.focus.current = Some(wc_id);
+                                reconcile_picker_focus(
+                                    &mut bp.manage.runtime, &mut bp.focus, ui.ctx(), app,
+                                    &[], None, false, false,
+                                );
+                                assert_eq!(bp.focus.current, Some(opener_id));
+                            },
+                        );
+                        textures.finish(&mut out);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn w53_picker_toggle_open_close_reanchors_focus_and_requests_repaint() {
+        use crate::bigpicture::focus::Place;
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let app: AppId = 730;
+        let top_id = Id::unique(("bp-manage-fav", app));
+        let tab_id = Id::unique("tab-library");
+        let opener_id = tool_opener_id(app);
+        let proton_id = tool_choice_id(app, Some("proton_11-arm64"));
+
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let steam_skin = skin == ActiveSkin::SteamGameMode;
+            for s in [0.75_f32, 1.0, 1.25, 1.42, 1.5] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 900.0));
+                let view = Rect::from_min_size(pos2(24.0, 48.0), vec2(960.0, 820.0));
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(skin);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.focus.current = Some(opener_id);
+
+                let row_h = paint::row_height(58.0, s);
+                let row_step = row_h + 8.0 * s;
+                let snap = snapshot_with(
+                    config_with_tool(Some("proton_11-arm64")),
+                    sample_tools(),
+                    Some("Proton 11.0 (ARM64)"),
+                    EffectiveRuntime::WindowsViaProton {
+                        tool_name: "proton_11-arm64".into(),
+                        tool_display: "Proton 11.0 (ARM64)".into(),
+                        is_64bit: Some(true),
+                    },
+                    BinaryKind::WindowsX64ViaProtonFex,
+                );
+                let plan = compat_display_plan(steam_skin, &snap);
+
+                for _cycle in 0..2 {
+                    // Open cycle
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            bp.focus.begin(ui, None, true);
+                            bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                            let mut y = 120.0;
+                            let report = show_tool_picker_for_arch(
+                                &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                false, steam_skin, false, ui.visuals().weak_text_color(), true,
+                                &mut y, 24.0, 600.0, s, row_h, row_step,
+                                |bp, ui, row_id, rect, icon, label, value| {
+                                    headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                },
+                            );
+                            assert!(bp.manage.runtime.tools_open);
+                            assert!(report.confirmed_choice.is_none());
+                            assert!(report.opener_rect.height() >= paint::MIN_HIT_TARGET_PX);
+                            for (_, rect) in &report.choice_rects {
+                                assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
+                            }
+                            bp.focus.end(&[top_id], tab_id);
+                            assert_eq!(bp.focus.current, Some(proton_id));
+                        },
+                    );
+                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
+                    textures.finish(&mut out);
+
+                    // Close cycle: activate opener again -> closes, anchors focus to opener_id, requests repaint.
+                    bp.focus.current = Some(opener_id);
+                    let mut out = ctx.run_ui(
+                        egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                        |ui| {
+                            bp.focus.begin(ui, None, true);
+                            bp.focus.item(ui, top_id, Rect::from_min_size(pos2(24.0, 48.0), vec2(600.0, row_h)), view, Place::Page);
+                            let mut y = 120.0;
+                            let report = show_tool_picker_for_arch(
+                                &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                false, steam_skin, false, ui.visuals().weak_text_color(), true,
+                                &mut y, 24.0, 600.0, s, row_h, row_step,
+                                |bp, ui, row_id, rect, icon, label, value| {
+                                    headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                },
+                            );
+                            assert!(!bp.manage.runtime.tools_open);
+                            assert!(bp.manage.runtime.known_choice_ids.is_none());
+                            assert!(report.choice_rects.is_empty());
+                            bp.focus.end(&[top_id], tab_id);
+                            assert_eq!(bp.focus.current, Some(opener_id));
+                        },
+                    );
+                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
+                    textures.finish(&mut out);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_unavailable_tool_rows_two_line_no_clip_across_locales_and_scales() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let app: AppId = 400;
+
+        let tools = vec![
+            DiscoveredTool {
+                name: "proton_11-arm64".into(),
+                display: "Proton 11.0 (ARM64)".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: "proton_legacy_x86".into(),
+                display: "Proton Legacy Experimental Build x86-64".into(),
+                origin: CompatToolOrigin::CustomCompatTool,
+                arm64: false,
+            },
+            DiscoveredTool {
+                name: "ambiguous-tool".into(),
+                display: "Custom Compatibility Layer Registration Alpha".into(),
+                origin: CompatToolOrigin::CustomCompatTool,
+                arm64: true,
+            },
+            DiscoveredTool {
+                name: "ambiguous-tool".into(),
+                display: "Custom Compatibility Layer Registration Beta".into(),
+                origin: CompatToolOrigin::ValveProton,
+                arm64: true,
+            },
+        ];
+
+        for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
+            let steam_skin = skin == ActiveSkin::SteamGameMode;
+            for lang in i18n::Lang::ALL {
+                crate::builtin::with_language(lang, || {
+                    for s in [0.75_f32, 1.0, 1.25, 1.42, 1.5] {
+                        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 1200.0));
+                        let view = Rect::from_min_size(pos2(24.0, 48.0), vec2(720.0, 1100.0));
+                        let mut bp = BigPicture::default();
+                        bp.skin.set_skin(skin);
+                        bp.sync_skin_with_ctx(&ctx);
+                        bp.manage.runtime.tools_open = true;
+                        bp.manage.runtime.show_all_tools = true;
+
+                        let snap = snapshot_with(
+                            config_with_tool(None),
+                            tools.clone(),
+                            Some("Proton 11.0 (ARM64)"),
+                            EffectiveRuntime::WindowsViaProton {
+                                tool_name: "proton_11-arm64".into(),
+                                tool_display: "Proton 11.0 (ARM64)".into(),
+                                is_64bit: Some(true),
+                            },
+                            BinaryKind::WindowsX64ViaProtonFex,
+                        );
+                        let plan = compat_display_plan(steam_skin, &snap);
+                        let row_h = paint::row_height(58.0, s);
+                        let row_step = row_h + 8.0 * s;
+                        let col_w = 340.0 * s.max(1.0);
+
+                        let mut out = ctx.run_ui(
+                            egui::RawInput { screen_rect: Some(screen), ..Default::default() },
+                            |ui| {
+                                bp.focus.begin(ui, None, false);
+                                let mut y = 80.0;
+                                let report = show_tool_picker_for_arch(
+                                    &mut bp, ui, app, &snap, &plan.select_tool_label, &plan.selected_tool_display,
+                                    false, steam_skin, false, ui.visuals().weak_text_color(), true,
+                                    &mut y, 24.0, col_w, s, row_h, row_step,
+                                    |bp, ui, row_id, rect, icon, label, value| {
+                                        headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
+                                    },
+                                );
+                                assert_eq!(report.unavailable_layouts.len(), 2);
+                                assert!(
+                                    report.unavailable_layouts.iter().any(|r| r.line_count == 2),
+                                    "expected at least one 2-line unavailable row for lang={lang:?} scale={s}"
+                                );
+                                let pad_y = 10.0 * s;
+                                for (idx, layout) in report.unavailable_layouts.iter().enumerate() {
+                                    assert!(layout.line_count <= 2);
+                                    assert!(layout.rect.height() >= paint::MIN_HIT_TARGET_PX);
+                                    assert!(
+                                        layout.text_rect.top() >= layout.rect.top() + pad_y - 0.5,
+                                        "top clipped for lang={lang:?} scale={s}: {:?} vs {:?}",
+                                        layout.text_rect, layout.rect
+                                    );
+                                    assert!(
+                                        layout.text_rect.bottom() <= layout.rect.bottom() - pad_y + 0.5,
+                                        "bottom clipped for lang={lang:?} scale={s}: {:?} vs {:?}",
+                                        layout.text_rect, layout.rect
+                                    );
+                                    if idx > 0 {
+                                        let prev = report.unavailable_layouts[idx - 1];
+                                        assert!(
+                                            prev.rect.bottom() < layout.rect.top(),
+                                            "overlapping rows for lang={lang:?} scale={s}"
+                                        );
+                                        assert!(prev.next_y <= layout.rect.top() + 0.01);
+                                    }
+                                }
+                                assert!(y >= report.unavailable_layouts.last().unwrap().rect.bottom());
+                            },
+                        );
+                        textures.finish(&mut out);
+                    }
+                });
+            }
+        }
     }
 }
