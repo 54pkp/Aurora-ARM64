@@ -4577,6 +4577,15 @@ fn bt_identity_marker(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::Blueto
     // number. Ambiguous or nameless rows without a real witness are inert.
     (!bt_needs_identity_marker(snap, dev)).then_some(None)
 }
+// Keep the terminal fallback and the actual interactive device row on
+// the same identity gate. A raw Device1 or a status-only row is not enough.
+fn bt_interactive_row(snap: &BluetoothProbeSnapshot, dev: &bluez_manager::BluetoothDeviceInfo,
+    sampled: Instant) -> Option<(BtRowTicket, Option<String>)> {
+    let ticket = BtRowTicket::capture(snap, &dev.mac, sampled)?;
+    let marker = bt_identity_marker(snap, dev, &ticket)?;
+    Some((ticket, marker))
+}
+
 fn bt_labelled_name(name: &str, marker: Option<&str>) -> String {
     marker.map_or_else(|| name.to_owned(), |marker| format!("{marker} · {name}"))
 }
@@ -4784,7 +4793,8 @@ mod w34_bt_row_ticket_tests {
         let initial = w52_focus_snapshot(at, false, false);
         let mac = &initial.devices[0].mac;
         let ticket = BtRowTicket::capture(&initial, mac, at).unwrap();
-        let fresh = w52_focus_snapshot(later, false, false);
+        let mut fresh = w52_focus_snapshot(later, false, false);
+        fresh.presented_identities = BtIdentityRoster::new(scope, 9).reconcile(&fresh, later);
         let curr = BtRowTicket::capture(&fresh, mac, later).unwrap();
         let mut labels = std::collections::BTreeSet::new();
         for (reason, display) in [
@@ -4801,16 +4811,91 @@ mod w34_bt_row_ticket_tests {
             assert_eq!(attempt.matching_display(scope, 9, later, BT_FORGET_TTL, &curr), Some(display));
             assert!(labels.insert(display.label()));
             assert!(attempt.matching_display(scope, 10, later, BT_FORGET_TTL, &curr).is_none());
-            assert!(attempt.detached_display(scope, Some(9), &fresh, later, BT_FORGET_TTL).is_none());
+            assert!(attempt.detached_display(scope, Some(9), &fresh, true, later, BT_FORGET_TTL).is_none());
             let mut gone = fresh.clone();
             gone.devices.remove(0); gone.witnesses.remove(0);
-            assert_eq!(attempt.detached_display(scope, Some(9), &gone, later, BT_FORGET_TTL), Some(display));
-            assert!(attempt.detached_display(scope, Some(10), &gone, later, BT_FORGET_TTL).is_none());
-            assert!(attempt.detached_display(scope, None, &gone, later, BT_FORGET_TTL).is_none());
-            assert!(attempt.detached_display(scope, Some(9), &initial, later, BT_FORGET_TTL).is_none());
+            assert_eq!(attempt.detached_display(scope, Some(9), &gone, true, later, BT_FORGET_TTL), Some(display));
+            assert!(attempt.detached_display(scope, Some(10), &gone, true, later, BT_FORGET_TTL).is_none());
+            assert!(attempt.detached_display(scope, None, &gone, true, later, BT_FORGET_TTL).is_none());
+            assert!(attempt.detached_display(scope, Some(9), &initial, true, later, BT_FORGET_TTL).is_none());
         }
     }
 
+
+    #[test]
+    fn w53_bluetooth_pair_loss_feedback_follows_actual_renderable_row() {
+        use bluez_manager::BtNativeFailure as F;
+        let at = Instant::now();
+        let done = at + Duration::from_millis(1);
+        let sampled = done + Duration::from_millis(1);
+        let expires = done + BT_DEVICE_FEEDBACK_TTL;
+        let scope = RadioSettingsVisit { page_epoch: 3, viewport: egui::ViewportId::ROOT,
+            owner: Some(5), login_epoch: 2, online: true };
+        let mut roster = BtIdentityRoster::new(scope, 9);
+        let mut initial = w52_focus_snapshot(at, true, false);
+        initial.presented_identities = roster.reconcile(&initial, at);
+        let mac = initial.devices[0].mac.clone();
+        let (origin, _) = bt_interactive_row(&initial, &initial.devices[0], at).unwrap();
+        assert_eq!(origin.mode, BtRowAction::Connect);
+
+        // Same Device1 object and displayed name, but no longer paired:
+        // the effective default filter hides it without removing it from the probe.
+        let mut lost = w52_focus_snapshot(sampled, false, false);
+        lost.presented_identities = roster.reconcile(&lost, sampled);
+        let (current, marker) = bt_interactive_row(&lost, &lost.devices[0], sampled).unwrap();
+        assert!(origin.target.same_object(&current.target));
+        assert!(!current.target.paired && !current.target.connected);
+        assert!(marker.is_some()); // Identical names need the current real roster.
+        assert_eq!(bluetooth_list_state(Some(&lost), false, None), BluetoothListState::Filtered);
+        assert_eq!(bluetooth_list_state(Some(&lost), true, None), BluetoothListState::Visible);
+        assert!(bt_grouped_devices(&lost.devices, false).into_iter().flatten().all(|d| d.mac != mac));
+        assert!(bt_grouped_devices(&lost.devices, true).into_iter().flatten().any(|d| d.mac == mac));
+
+        for (reason, expected) in [(F::TargetChanged, BtDeviceDisplay::TargetChanged),
+            (F::Failed, BtDeviceDisplay::Failed)] {
+            let attempt = BtDeviceAttempt::new(scope, 9, origin.clone()).unwrap();
+            attempt.finish(attempt.operation, done, BtDeviceOutcome::from_failure(reason));
+            let row = |snap, filter, now| {
+                bt_detached_feedback_row(Some(attempt.as_ref()), scope, Some(9), snap, filter, now, BT_FORGET_TTL)
+            };
+            let assert_reason = |rendered| {
+                assert!(matches!(rendered, Some(Row::Info { label, value })
+                    if label == t!("Bluetooth devices") && value == expected.label()));
+            };
+
+            assert_reason(row(&lost, false, sampled));
+            assert!(row(&lost, true, sampled).is_none()); // Inline owns the reason, no duplicate.
+            assert_eq!(attempt.readout(scope, 9, sampled, BT_FORGET_TTL, &current).map(|r| r.display), Some(expected));
+
+            // Visible but identity-inert is status-only, not an interactive
+            // row that can carry the attempt's terminal reason.
+            let mut no_identity = lost.clone();
+            no_identity.presented_identities.clear();
+            assert!(bt_interactive_row(&no_identity, &no_identity.devices[0], sampled).is_none());
+            assert_reason(row(&no_identity, true, sampled));
+
+            let mut other_visible = lost.clone();
+            other_visible.devices[1].paired = true;
+            other_visible.witnesses[1].paired = true;
+            assert_eq!(bluetooth_list_state(Some(&other_visible), false, None), BluetoothListState::Visible);
+            assert_reason(row(&other_visible, false, sampled));
+
+            assert!(bt_detached_feedback_row(Some(attempt.as_ref()), scope, Some(10),
+                &lost, false, sampled, BT_FORGET_TTL).is_none());
+            assert!(row(&initial, false, sampled).is_none()); // Pre-terminal stale observation.
+            let state = bluetooth_list_state(Some(&lost), false, None);
+            let mut during = Vec::new();
+            push_bt_list_feedback(&mut during, state, row(&lost, false, expires - Duration::from_millis(1)));
+            assert_eq!(during.len(), 1);
+            assert_reason(during.pop());
+            assert!(row(&lost, false, expires).is_none());
+            let mut normal = Vec::new();
+            push_bt_list_feedback(&mut normal, state, row(&lost, false, expires));
+            assert!(matches!(&normal[..], [Row::Info { label, value }]
+                if label == bluetooth_status_label()
+                    && Some(value.as_str()) == bluetooth_empty_text(BluetoothListState::Filtered)));
+        }
+    }
 
     #[test]
     fn w52_bluetooth_discovery_dropout_returns_only_original_device_and_no_old_press() {
@@ -4925,9 +5010,9 @@ mod w34_bt_row_ticket_tests {
         let mut missing = same;
         missing.devices.remove(0);
         missing.witnesses.remove(0);
-        assert_eq!(attempt.detached_display(scope, Some(9), &missing, sampled, BT_FORGET_TTL),
+        assert_eq!(attempt.detached_display(scope, Some(9), &missing, true, sampled, BT_FORGET_TTL),
             Some(BtDeviceDisplay::PromptExpired));
-        assert!(attempt.detached_display(scope, Some(9), &missing, expires, BT_FORGET_TTL).is_none());
+        assert!(attempt.detached_display(scope, Some(9), &missing, true, expires, BT_FORGET_TTL).is_none());
         assert!(attempt.matching_display(scope, 9, expires, BT_FORGET_TTL, &row).is_none());
         assert!(attempt.terminal_notice(scope, 9, expires, BT_FORGET_TTL, &row).is_none());
     }
@@ -6077,19 +6162,40 @@ impl BtDeviceAttempt {
         })
     }
 
-    // If the exact device disappeared or could no longer be read, the old
-    // row cannot carry its terminal reason. Show an anonymous result only
-    // after a fresh inventory and exclusively to its original ROOT visit.
+    // If the exact device disappeared, was filtered, or lost its presentation
+    // identity, its interactive row cannot carry the terminal reason. Show an
+    // anonymous result only after a fresh inventory in the original ROOT visit.
     fn detached_display(&self, scope: RadioSettingsVisit, visit: Option<u64>, snap: &BluetoothProbeSnapshot,
-        now: Instant, ttl: Duration) -> Option<BtDeviceDisplay> {
+        show_all: bool, now: Instant, ttl: Duration) -> Option<BtDeviceDisplay> {
         let BtDevicePhase::Terminal { at, outcome } = self.phase() else { return None; };
         let sampled = snap.sampled_at?;
         if self.scope != scope || Some(self.visit) != visit || sampled <= at
             || bt_device_feedback_remaining(at, now).is_none()
             || !now.checked_duration_since(sampled).is_some_and(|age| age <= ttl) { return None; }
-        if snap.devices.iter().filter_map(|dev| BtRowTicket::capture(snap, &dev.mac, sampled))
-            .any(|ticket| self.matches_observation(scope, self.visit, now, ttl, &ticket)) { return None; }
+        if snap.devices.iter().filter(|dev| bt_device_visible(dev, show_all))
+            .filter_map(|dev| bt_interactive_row(snap, dev, sampled))
+            .any(|(ticket, _)| self.matches_observation(scope, self.visit, now, ttl, &ticket)) { return None; }
         Some(outcome.failure_display().unwrap_or(BtDeviceDisplay::Unconfirmed))
+    }
+}
+
+fn bt_detached_feedback_row(attempt: Option<&BtDeviceAttempt>, scope: RadioSettingsVisit,
+    visit: Option<u64>, snap: &BluetoothProbeSnapshot, show_all: bool, now: Instant,
+    ttl: Duration) -> Option<Row> {
+    let display = attempt?.detached_display(scope, visit, snap, show_all, now, ttl)?;
+    Some(Row::Info { label: bluetooth_status_label().into(), value: display.label().into() })
+}
+
+fn push_bt_list_feedback(out: &mut Vec<Row>, state: BluetoothListState, detached: Option<Row>) {
+    // The failed action is the useful status until its TTL expires. Do not
+    // show a second "Bluetooth devices" row just to repeat the idle filter.
+    // The only other ordinary states here describe active scan or visible rows.
+    let has_detached = detached.is_some();
+    out.extend(detached);
+    if !has_detached || !matches!(state,
+        BluetoothListState::Filtered | BluetoothListState::EmptyPaired | BluetoothListState::EmptyAll)
+    {
+        push_bluetooth_empty(out, state);
     }
 }
 
@@ -7581,9 +7687,12 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         } },
         bluetooth_refresh_row(),
     ];
-    if let Some(display) = attempt.as_ref().and_then(|a| a.detached_display(scope, body_visit, &snap, now, poll_ttl)) {
-        out.push(Row::Info { label: t!("Bluetooth devices").into(), value: display.label().into() });
-    }
+    // Both placements use the same paint-time clock, after consuming any
+    // newly published inventory. A fresh probe may postdate the frame start.
+    let feedback_now = Instant::now().max(now);
+    let detached = bt_detached_feedback_row(
+        attempt.as_deref(), scope, body_visit, &snap, actual_show_all, feedback_now, poll_ttl,
+    );
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
             snap.available && adapter.powered && !bt_radio_blocked(&snap), act(move |_, _, ctx| {
@@ -7594,6 +7703,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 }
             })));
         if project_bluetooth_recovery_rows(&mut out, list_state, scan, quiet_off) {
+            out.extend(detached);
             if bluetooth_quiet_off_rows(&out) {
                 retire_hidden_bluetooth_overview_focus(bp);
             }
@@ -7605,9 +7715,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         }
     }
     if scan_handle_is_rendered(&out, scan_key) { visit.rows.push(BtPresentedRow::Scan(scan_key)); }
-    if list_state != BluetoothListState::Visible {
-        push_bluetooth_empty(&mut out, list_state);
-    } else {
+    push_bt_list_feedback(&mut out, list_state, detached);
+    if list_state == BluetoothListState::Visible {
         let mut previous_group = None;
         for dev in bt_grouped_devices(&snap.devices, actual_show_all).into_iter().flatten() {
             let group = bt_device_group(dev);
@@ -7620,12 +7729,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             let name = bt_display_name(dev);
             let connected = dev.connected;
             let mode = BtRowAction::for_device(dev.paired, connected);
-            let Some(ticket) = sample_at.and_then(|at| BtRowTicket::capture(&snap, &mac, at)) else {
-                out.push(Row::Info { label: name.clone(),
-                    value: bt_typed_status(t!("Bluetooth unavailable").into(), dev.kind) });
-                continue;
-            };
-            let Some(marker) = bt_identity_marker(&snap, dev, &ticket) else {
+            let Some((ticket, marker)) = sample_at.and_then(|at| bt_interactive_row(&snap, dev, at)) else {
                 out.push(Row::Info { label: name.clone(),
                     value: bt_typed_status(t!("Bluetooth unavailable").into(), dev.kind) });
                 continue;
@@ -7633,18 +7737,17 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             let pair_name = bt_labelled_name(&name, marker.as_deref());
             let key = ticket.key();
             visit.rows.push(BtPresentedRow::Device(ticket.clone()));
-            let observed_now = Instant::now();
             let own_readout = attempt.as_ref().and_then(|attempt| {
                 let body_visit = body_visit?;
                 // Failures already have a bounded inline readout owned by the
                 // observed device. Do not also cover the list with a stale toast.
                 if matches!(attempt.phase(), BtDevicePhase::Terminal { outcome: BtDeviceOutcome::Succeeded, .. })
                     && attempt.expected_state(&ticket)
-                    && let Some(notice) = attempt.terminal_notice(scope, body_visit, observed_now, poll_ttl, &ticket)
+                    && let Some(notice) = attempt.terminal_notice(scope, body_visit, feedback_now, poll_ttl, &ticket)
                 {
                     f.actions.push(Action::Toast(notice.into()));
                 }
-                attempt.readout(scope, body_visit, observed_now, poll_ttl, &ticket)
+                attempt.readout(scope, body_visit, feedback_now, poll_ttl, &ticket)
             });
             let pending = own_readout.as_ref().is_some_and(|readout| readout.display.pending());
             let status = own_readout.as_ref().map_or_else(|| mode.label(dev.battery_pct), |readout| {
