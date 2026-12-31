@@ -1451,9 +1451,11 @@ pub(crate) fn draw(
     top: f32,
     model: &GameDetailModel,
 ) -> (f32, Option<GameDetailAction>) {
-    ui.ctx().data_mut(|d|{
-        d.remove::<PresentedDetailTab>(detail_tab_presented_key());
-        d.remove::<TabReadGeometry>(resume_geometry_slot(ui.ctx()));
+    let presented_key = detail_tab_presented_key();
+    let geometry_key = resume_geometry_slot(ui.ctx());
+    ui.ctx().data_mut(|d| {
+        d.remove::<PresentedDetailTab>(presented_key);
+        d.remove::<TabReadGeometry>(geometry_key);
     });
     // A real scoped comments visit owns the whole detail body, not a fake
     // Home post or a drawer over actionable underlying rows.
@@ -14701,6 +14703,147 @@ mod tests {
             assert_ne!(withdrawn.0, current.0, "withdrawn A entitlement retires the held receipt");
             assert_eq!(withdrawn.3, 0);
         }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_m30zg_detail_draw_clears_resume_geometry_without_context_reentry() {
+        const CHILD: &str = "AURORA_W53_M30ZG_DETAIL_DRAW_CHILD";
+        const DONE: &str = "W53_M30ZG_DETAIL_DRAW_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_m30zg_detail_draw_clears_resume_geometry_without_context_reentry");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        use super::super::super::{Frame, PictureSurface, steam_skin_switch::ActiveSkin};
+        const APP: AppId = 4_000_021;
+        const EPOCH: u64 = 41;
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo);
+        app.demo = false;
+        app.state = client::State::default();
+        w16_owned_detail_login(&mut app.state, APP, EPOCH);
+
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.surface = PictureSurface::Launcher;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.open(Page::Game(APP), 1.0);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let view = Rect::from_min_max(pos2(0.0, 40.0), pos2(1280.0, 680.0));
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.app_id = APP;
+        model.primary_cta = PrimaryCtaKind::Launching { label: "Launching".into(), cancelable: true };
+        let play = detail_play_id(APP);
+        bp.focus.current = Some(play);
+
+        let presented_key = detail_tab_presented_key();
+        let geometry_key = resume_geometry_slot(&ctx);
+        let stale_geometry = TabReadGeometry {
+            app: APP + 1,
+            tab: DetailTab::Community,
+            epoch: bp.page_focus_epoch.wrapping_add(1),
+            frame: 0,
+            pass: 0,
+            scroll: 123.0,
+            title: 45.0,
+            body: view,
+        };
+        let stale_presented = PresentedDetailTab {
+            viewport: ctx.viewport_id(),
+            frame: 0,
+            pass: 0,
+            visit: Id::new("stale-detail-visit"),
+            selected: DetailTab::Community,
+            switching_to: None,
+        };
+        ctx.data_mut(|d| {
+            d.insert_temp(presented_key, stale_presented);
+            d.insert_temp(geometry_key, stale_geometry);
+        });
+
+        let mut run_draw = |bp: &mut BigPicture, app: &mut crate::app::SteamApp, expect_launcher: bool| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut result = (0.0, None);
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    focused: true,
+                    time: Some(now),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let mut actions = Vec::new();
+                    let mut f = Frame {
+                        app,
+                        actions: &mut actions,
+                        t: ui::Theme::default(),
+                        s: 1.0,
+                        view,
+                        pad: 24.0,
+                        now,
+                        x: false,
+                        y: false,
+                        lb: false,
+                        rb: false,
+                        lt: false,
+                        rt: false,
+                        start: false,
+                        stick_scroll: 0.0,
+                    };
+                    result = draw(bp, ui, &mut f, view.top(), &model);
+                    assert!(f.actions.is_empty(), "synthetic sink emits no real command");
+                    if expect_launcher {
+                        let live = resume_geometry(bp, ui.ctx(), APP, DetailTab::Activity)
+                            .expect("launcher draw must publish fresh resume geometry");
+                        assert_eq!((live.app, live.tab, live.epoch), (APP, DetailTab::Activity, bp.page_focus_epoch));
+                        assert!(live.body.is_positive());
+                        assert_eq!(
+                            current_presented_tab(bp, f.app, ui.ctx()).map(|p| p.selected),
+                            Some(DetailTab::Activity),
+                        );
+                    } else {
+                        assert!(ui.ctx().data(|d| d.get_temp::<TabReadGeometry>(geometry_key)).is_none());
+                        assert!(ui.ctx().data(|d| d.get_temp::<PresentedDetailTab>(presented_key)).is_none());
+                    }
+                },
+            );
+            textures.finish(&mut out);
+            result
+        };
+
+        let (height, action) = run_draw(&mut bp, &mut app, true);
+        assert!(height > 0.0 && action.is_none());
+        assert_eq!(bp.focus.current, Some(play));
+
+        bp.surface = PictureSurface::Pages;
+        let (overlay_height, overlay_action) = run_draw(&mut bp, &mut app, false);
+        assert!(overlay_height > 0.0 && overlay_action.is_none());
+        assert_eq!(bp.focus.current, Some(play));
         println!("{DONE}");
     }
 
