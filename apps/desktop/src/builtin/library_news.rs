@@ -18,6 +18,7 @@ const NEWS_TIMEOUT: Duration = Duration::from_secs(15);
 
 // Bounded application freshness, including authoritative empty results.
 const NEWS_TTL: Duration = Duration::from_secs(300);
+static NEWS_SLOT_SERIAL: AtomicU64 = AtomicU64::new(1);
 static NEWS_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn news_unix_now() -> u64 {
@@ -42,12 +43,21 @@ enum EventPhase {
 struct NewsSnapshot {
     generation: u64,
     events: Arc<Vec<GameEvent>>,
+    tail_gids: Option<Arc<[String]>>,
     visibility_ends: Vec<(String, u64)>,
     boundary: Option<u64>,
     expires_at: Instant,
 }
 
 impl NewsSnapshot {
+    // Share only identity evidence with the UI, never the retained article bodies.
+    // Compute once per publication/prune rather than clone every GID every frame.
+    fn tail_gids(events: &[GameEvent]) -> Option<Arc<[String]>> {
+        events.iter().map(|e| (!e.gid.is_empty() && e.gid.len() <= 128
+            && e.gid.trim() == e.gid && !e.gid.chars().any(char::is_control))
+            .then(|| e.gid.clone())).collect::<Option<Vec<_>>>().map(Arc::from)
+    }
+
     fn new(mut read: EventRead, generation: u64, now: Instant, unix: u64) -> Self {
         // The upstream rtime32_start_time is decoded into u64. A malformed
         // value outside its uint32 contract must not rank as a future post
@@ -59,7 +69,8 @@ impl NewsSnapshot {
         let ttl = read.next_boundary.map_or(NEWS_TTL,
             |edge| NEWS_TTL.min(Duration::from_secs(edge.saturating_sub(unix))));
         Self {
-            generation, events: Arc::new(read.events), visibility_ends: read.visibility_ends,
+            generation, tail_gids: Self::tail_gids(&read.events),
+            events: Arc::new(read.events), visibility_ends: read.visibility_ends,
             boundary: read.next_boundary, expires_at: now + ttl,
         }
     }
@@ -69,18 +80,21 @@ impl NewsSnapshot {
             Arc::make_mut(&mut self.events).retain(|event|
                 !self.visibility_ends.iter().any(|(gid, end)| gid == &event.gid && *end <= unix));
             self.visibility_ends.retain(|(_, end)| *end > unix);
+            self.tail_gids = Self::tail_gids(&self.events);
         }
     }
 }
 
 #[derive(Clone)]
 pub struct EventState {
+    // Stable across reads of this slot, never across eviction/replacement.
+    serial: u64,
     phase: EventPhase,
     last: Option<NewsSnapshot>,
 }
 
 impl Default for EventState {
-    fn default() -> Self { Self { phase: EventPhase::Queued(1), last: None } }
+    fn default() -> Self { Self { serial: NEWS_SLOT_SERIAL.fetch_add(1, Ordering::Relaxed), phase: EventPhase::Queued(1), last: None } }
 }
 
 impl EventState {
@@ -171,7 +185,7 @@ impl EventState {
     #[cfg(test)]
     fn exhausted() -> Self {
         Self { phase: EventPhase::Failed { attempt: MAX_NEWS_ATTEMPTS,
-            generation: NEWS_GENERATION.fetch_add(1, Ordering::Relaxed), retry_at: None }, last: None }
+            generation: NEWS_GENERATION.fetch_add(1, Ordering::Relaxed), retry_at: None }, ..Self::default() }
     }
 }
 
@@ -279,6 +293,11 @@ impl Drop for NewsPermit {
 }
 
 pub type EventsSlot = Arc<Mutex<EventState>>;
+
+// Presentation evidence only. Ok is a verified publication generation;
+// Err identifies an in-flight request (None: still queued). No fetch cursor.
+type HomeTailSource = (AppId, u64, Result<u64, Option<u64>>, Option<Arc<[String]>>);
+type HomeNewsObservation = (bool, bool, bool, bool, Vec<(AppId, usize, String)>, bool);
 
 #[derive(Clone, Default)]
 struct NewsFrameReads {
@@ -617,23 +636,32 @@ impl Library {
     // assigning a false empty feed or leaking a previous account's projection.
     // Return (scope_valid, pending, failed, exhausted, verified cards, origin_absent).
     // The last bit answers only the optional return bookmark's exact AppID/GID.
-    pub(crate) fn home_news_observation(&self, state: &client::State, return_origin: Option<(AppId, &str)>)
-        -> (bool, bool, bool, bool, Vec<(AppId, usize, String)>, bool)
+    #[cfg(test)]
+    fn home_news_observation(&self, state: &client::State, return_origin: Option<(AppId, &str)>)
+        -> HomeNewsObservation
     {
-        if !self.live_news_scope(state) { return (false, false, false, false, Vec::new(), false); }
-        let Some(ctx) = &self.egui else { return (false, false, false, false, Vec::new(), false); };
+        self.home_news_readback(state, return_origin).0
+    }
+
+    pub(crate) fn home_news_readback(&self, state: &client::State, return_origin: Option<(AppId, &str)>)
+        -> (HomeNewsObservation, Vec<HomeTailSource>)
+    {
+        if !self.live_news_scope(state) { return ((false, false, false, false, Vec::new(), false), Vec::new()); }
+        let Some(ctx) = &self.egui else { return ((false, false, false, false, Vec::new(), false), Vec::new()); };
         let reads = ctx.data(|d| d.get_temp::<NewsFrameReads>(news_reads_id()));
         let Some(reads) = reads.filter(|reads| reads.frame == ctx.cumulative_frame_nr()
             && reads.language == self.news_language
             && reads.scope.as_ref().is_some_and(|(owner, cc)|
                 *owner == state.steam_id && cc.eq_ignore_ascii_case(news_country(&state.country)))) else {
-            return (true, false, false, false, Vec::new(), false);
+            return ((true, false, false, false, Vec::new(), false), Vec::new());
         };
         let mut pending = false;
         let mut failed = false;
         let mut exhausted = false;
         let mut articles = Vec::new();
         let mut origin_absent = false;
+        let selected_count = reads.rows.len();
+        let mut sources = Vec::with_capacity(selected_count);
         for (app, read) in reads.rows {
             // If a replacement or hard expiry crossed the model/input gap,
             // the existing card cannot authorize a click at its old ordinal.
@@ -642,6 +670,21 @@ impl Library {
             };
             if reads.conflicted.contains(&app) || !same_news_snapshot(&read, &live) {
                 pending = true; ctx.request_repaint(); continue;
+            }
+            // The caller renders current selected Home reads. Contention and a
+            // slot replacement are not the pending half of a later success.
+            if read.serial == live.serial {
+                let phase = match (&read.phase, &live.phase) {
+                    (EventPhase::Ready, EventPhase::Ready) => live.current_snapshot().and_then(|snap|
+                        snap.tail_gids.as_ref().map(|gids| (Ok(snap.generation), Some(gids.clone())))),
+                    (EventPhase::Queued(a), EventPhase::Queued(b)) if a == b => Some((Err(None), None)),
+                    (EventPhase::Queued(a), EventPhase::InFlight(b)) if *a == b.attempt =>
+                        Some((Err(Some(b.generation)), None)),
+                    (EventPhase::InFlight(a), EventPhase::InFlight(b)) if a == b =>
+                        Some((Err(Some(b.generation)), None)),
+                    _ => None,
+                };
+                if let Some((publication, gids)) = phase { sources.push((app, live.serial, publication, gids)); }
             }
             if let Some(events) = live.current() {
                 let origin_gid = return_origin.filter(|(source, _)| *source == app)
@@ -674,7 +717,9 @@ impl Library {
                 pending = true;
             }
         }
-        (true, pending, failed, exhausted, articles, origin_absent)
+        // A missing/failed/ambiguous selected source cannot prove the end.
+        if sources.len() != selected_count { sources.clear(); }
+        ((true, pending, failed, exhausted, articles, origin_absent), sources)
     }
 
     /// Detail uses its existing single-app scheduler only while online.
@@ -1421,6 +1466,44 @@ fn news_limit_is_shared_and_releases_on_drop() {
     drop(permit);
     drop(permits);
     assert_eq!(limit.0.load(Ordering::Acquire), 0);
+}
+
+// Real in-memory producer for the Home rail's multi-frame regression: use
+// exactly the same selected feed / generation / finish path as native Home.
+#[cfg(test)]
+impl Library {
+    pub(crate) fn m35s_news_tail_fixture(ctx: &egui::Context)
+        -> (Self, client::State, impl FnOnce(Option<&str>) + 'static)
+    {
+        let mut lib = Self { egui: Some(ctx.clone()), ..Default::default() };
+        lib.bind_news_language(i18n::language().steam_name());
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.account = "fixture".into();
+        state.steam_id = 76561198000000001;
+        state.country = "US".into();
+        state.link = client::Link::Online;
+        ctx.data_mut(|d| d.insert_temp(news_scope_id(), (state.steam_id, "us".to_owned())));
+        let now = news_unix_now();
+        let title = if i18n::language() == i18n::Lang::SimplifiedChinese {
+            "仅用于合成回归的新闻标题：重复来源不应挤走末端卡片"
+        } else { "A deliberately long synthetic headline about a cross-posted update in the narrow What's New rail" };
+        lib.events.insert(10, Arc::new(Mutex::new(EventState::ready(vec![
+            sample_news_event("first", "First", now), sample_news_event("tail", title, now - 1),
+        ]))));
+        let peer = Arc::new(Mutex::new(EventState::default()));
+        let request = peer.lock().unwrap().begin().unwrap();
+        lib.events.insert(20, peer.clone());
+        (lib, state, move |gid: Option<&str>| {
+            let result = gid.map(|g| EventRead {
+                events: if g.is_empty() { Vec::new() }
+                    else if g == "reorder-fixture" { vec![sample_news_event("tail", "Promoted duplicate", now + 3)] }
+                    else { vec![sample_news_event(g, "Peer response", if g == "filtered" { 1 } else { now - 2 })] },
+                verified: true, ..Default::default()
+            });
+            peer.lock().unwrap().finish(request, result, Instant::now(), now);
+        })
+    }
 }
 
 #[test]

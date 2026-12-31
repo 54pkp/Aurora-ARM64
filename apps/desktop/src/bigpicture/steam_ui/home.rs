@@ -541,6 +541,7 @@ enum HomeNewsPhase {
     Loading,
     Empty,
     Ready,
+    NoNewFromSources,
     Offline,
     OfflineCache,
     Failed,
@@ -575,10 +576,118 @@ impl HomeNewsPhase {
             Self::Ready => None,
             Self::Offline => Some(t!("Offline")),
             Self::OfflineCache => Some(t!("Offline. Showing cached news only.")),
+            Self::NoNewFromSources => {
+                let label = t!("No more news from the current sources");
+                Some(if i18n::language() == i18n::Lang::SimplifiedChinese
+                    && label == "No more news from the current sources" { "当前来源没有更多新闻" } else { label })
+            },
             Self::Failed => Some(t!("Couldn't load news")),
             Self::Unavailable => Some(t!("Unavailable")),
         }
     }
+}
+
+// These receipts do not drive the scheduler or confer Retry/article rights.
+#[derive(Clone)]
+struct NewsTailSource {
+    app: AppId,
+    slot: u64,
+    publication: Result<u64, Option<u64>>,
+    gids: Option<std::sync::Arc<[String]>>,
+}
+#[derive(Clone)]
+struct NewsTailRead {
+    frame: u64,
+    scope: Id,
+    sources: Vec<NewsTailSource>,
+}
+#[derive(Clone)]
+struct NewsTailWitness {
+    frame: u64,
+    scope: Id,
+    visit: u64,
+    cards: Vec<String>,
+    sources: Vec<NewsTailSource>,
+    exhausted: bool,
+}
+
+fn tail_read_key(ctx: &egui::Context) -> Id { Id::unique(("bp-news-tail-read", ctx.viewport_id())) }
+
+fn publish_news_tail(ctx: &egui::Context, scope: Id,
+    sources: Vec<(AppId, u64, Result<u64, Option<u64>>, Option<std::sync::Arc<[String]>>)>,
+) {
+    let frame = ctx.cumulative_frame_nr();
+    let key = tail_read_key(ctx);
+    let sources = sources.into_iter().map(|(app, slot, publication, gids)|
+        NewsTailSource { app, slot, publication, gids }).collect();
+    ctx.data_mut(|d| d.insert_temp(key, NewsTailRead { frame, scope, sources }));
+}
+
+fn home_news_tail_phase(
+    bp: &BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
+    phase: HomeNewsPhase, tail: Rect, input: &HomeRailInput, content_w: f32, scale: f32,
+) -> HomeNewsPhase {
+    let ctx = ui.ctx();
+    let key = Id::unique(("bp-news-tail-visit", ctx.viewport_id()));
+    let source_key = tail_read_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let tolerance = 0.5 / ctx.pixels_per_point().max(0.5);
+    let exposed = tail.intersect(input.clip);
+    let presented = model.active_tab == HomeTab::WhatsNew && home_art_interaction_allowed(bp, ui)
+        && ui.is_visible() && !news_menu::blocking(ctx) && !input.moving
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && tail.is_finite() && input.clip.is_finite() && tail.is_positive()
+        && input.clip.right() + tolerance >= tail.right()
+        && exposed.width() >= tail.width().min(32.0 * scale)
+        && exposed.height() >= tail.height().min(32.0 * scale)
+        && (input.scroll - (content_w - input.row.width()).max(0.0)).abs() <= tolerance;
+    let Some(live) = live.filter(|v| presented && phase == HomeNewsPhase::Ready
+        && v.scope_valid && v.online && !v.failed) else {
+        ctx.data_mut(|d| d.remove::<NewsTailWitness>(key));
+        return phase;
+    };
+    let read = ctx.data(|d| d.get_temp::<NewsTailRead>(source_key));
+    let Some(read) = read.filter(|r| r.frame == frame && !r.sources.is_empty()) else {
+        ctx.data_mut(|d| d.remove::<NewsTailWitness>(key));
+        return phase;
+    };
+    let cards: Option<Vec<_>> = model.news.iter().map(|card| verified_news_gid(live, card).map(str::to_owned)).collect();
+    let Some(cards) = cards.filter(|c| !c.is_empty()) else {
+        ctx.data_mut(|d| d.remove::<NewsTailWitness>(key));
+        return phase;
+    };
+    let pending = read.sources.iter().any(|s| s.publication.is_err());
+    if pending != live.pending {
+        ctx.data_mut(|d| d.remove::<NewsTailWitness>(key));
+        return phase;
+    }
+    let exhausted = ctx.data_mut(|d| {
+        let old = take_home_temp::<NewsTailWitness>(d, key);
+        let exhausted = !pending && old.as_ref().is_some_and(|o|
+            o.scope == read.scope && o.visit == bp.page_focus_epoch
+            && matches!(frame.checked_sub(o.frame), Some(0 | 1))
+            // A newer duplicate may rank an existing GID differently. That
+            // changes neither the set of published cards nor article rights.
+            && o.cards.len() == cards.len() && cards.iter().all(|gid| o.cards.contains(gid))
+            && (o.exhausted || o.sources.iter().any(|s| s.publication.is_err()))
+            && o.sources.len() == read.sources.len()
+            && o.sources.iter().zip(&read.sources).all(|(a,b)| {
+                if (a.app, a.slot) != (b.app, b.slot) { return false; }
+                match (a.publication, b.publication) {
+                    (Ok(was), Ok(now)) => was == now && a.gids.as_ref().zip(b.gids.as_ref())
+                        .is_some_and(|(x,y)| std::sync::Arc::ptr_eq(x,y)),
+                    (Err(request), Ok(now)) => request.is_none_or(|id| id == now)
+                        && b.gids.as_ref().is_some_and(|gids| gids.iter().all(|gid| cards.contains(gid))),
+                    _ => false,
+                }
+            }));
+        d.insert_temp(key, NewsTailWitness { frame, scope: read.scope, visit: bp.page_focus_epoch,
+            cards, sources: read.sources, exhausted });
+        exhausted
+    });
+    if pending { HomeNewsPhase::Loading }
+    else if exhausted { HomeNewsPhase::NoNewFromSources }
+    else { phase }
 }
 
 fn home_news_retry_request_id() -> Id { Id::unique("bp-home-news-retry-request") }
@@ -2499,10 +2608,13 @@ pub(crate) fn draw(
         let origin = (model.active_tab == HomeTab::WhatsNew).then(||
             news_menu::article_return_origin(bp, ui.ctx(), (owner, f.app.state.launch_epoch))).flatten();
         let observation = super::super::screens::with_library(f.app, f.actions, |lib, ctx|
-            lib.home_news_observation(ctx.state, origin.as_ref().map(|(app, gid)| (*app, gid.as_str()))));
+            lib.home_news_readback(ctx.state, origin.as_ref().map(|(app, gid)| (*app, gid.as_str()))));
         let available = observation.is_some();
-        let (scope_valid, pending, failed, exhausted, articles, origin_absent) =
-            observation.unwrap_or((false, false, false, false, Vec::new(), false));
+        let ((scope_valid, pending, failed, exhausted, articles, origin_absent), sources) =
+            observation.unwrap_or_default();
+        let scope = Id::unique((owner, login_epoch, f.app.state.launch_epoch, &country, language,
+            f.app.prefs.bp_home_updates_only && !bp.in_game()));
+        publish_news_tail(ui.ctx(), scope, sources);
         Some(HomeNewsLive { scope_valid, online, pending: pending || (!scope_valid && online && allowed && available),
             failed, exhausted, owner, login_epoch, country, language, articles,
             missing_return_origin: origin.filter(|_| origin_absent) })
@@ -2525,6 +2637,7 @@ pub(crate) fn draw(
     ui.ctx().data_mut(|d| {
         d.remove::<bool>(home_news_retry_request_id());
         if let Some(live) = &live { d.insert_temp(home_news_live_id(), live.clone()); }
+        else { d.remove::<HomeNewsLive>(home_news_live_id()); }
     });
     sync_news_focus(bp, ui.ctx(), model, live.as_ref());
     let start = ui.is_enabled() && f.start;
@@ -5850,9 +5963,11 @@ fn draw_whats_new_cards(
         }
     }
 
+    let tail = Rect::from_min_size(pos2(left + content_w - card_w - input.scroll, top), vec2(card_w, card_h));
+    let phase = home_news_tail_phase(bp, ui, model, live.as_ref(), phase, tail, &input, content_w, s);
     input.finish(bp, ui, content_w);
     let notice_h = match phase {
-        HomeNewsPhase::Failed | HomeNewsPhase::OfflineCache => 8.0 * s
+        HomeNewsPhase::Failed | HomeNewsPhase::OfflineCache | HomeNewsPhase::Loading | HomeNewsPhase::NoNewFromSources => 8.0 * s
             + paint_news_status(bp, ui, left, top + card_h + 8.0 * s, width, clip, phase, live.as_ref(), s),
         _ => 0.0,
     };
@@ -8456,6 +8571,121 @@ mod tests {
                     "return is a single immediate Home visit, never a deferred replay");
             });
             textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn m35s_news_tail_uses_current_verified_read_only_at_the_presented_end() {
+        use crate::builtin::library::Library;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for scale in [1.0_f32, 1.42, 1.5] {
+                for case in ["duplicate", "reordered", "empty", "new", "filtered", "failed", "unread", "offline", "visit", "selector", "scope", "covered", "clipped"] {
+                    crate::builtin::with_language(lang, || {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let (mut lib, mut state, finish) = Library::m35s_news_tail_fixture(&ctx);
+                        let mut finish = Some(finish);
+                        let mut model = sample_home_model(HomeTab::WhatsNew);
+                        let prototype = model.news[0].clone();
+                        let mut bp = BigPicture::default();
+                        bp.tab = crate::bigpicture::Tab::Home;
+                        bp.steam_home_tab = HomeTab::WhatsNew;
+                        bp.page_focus_epoch = 70;
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(340.0, 850.0));
+                        let rail = NewsRail::calibrated(20.0, 298.0, scale);
+                        let end = 2.0 * rail.card_w + rail.gap - rail.width;
+                        let mut saved_focus = None;
+                        let mut peer_publication = None;
+                        for step in 0..6 {
+                            if step == 1 {
+                                let sc = bp.scroller("steam-home-news");
+                                sc.pos = end; sc.target = end;
+                            }
+                            if step == 3 {
+                                finish.take().unwrap()(match case {
+                                    "failed" => None, "new" => Some("other"), "filtered" => Some("filtered"),
+                                    "reordered" => Some("reorder-fixture"),
+                                    "empty" => Some(""), _ => Some("tail"),
+                                });
+                                if case == "visit" { bp.page_focus_epoch += 1; }
+                                if case == "offline" { state.link = client::Link::Offline; }
+                            }
+                            bp.menu = (case == "covered" && step == 2).then(|| crate::bigpicture::menu::Menu::new(1.0));
+                            let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true,
+                                time: Some(1.0 + step as f64 / 30.0), ..Default::default() };
+                            if step >= 4 {
+                                raw.events.push(egui::Event::PointerMoved(pos2(200.0, 140.0)));
+                                raw.events.push(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
+                                    delta: vec2(-48.0, 0.0), modifiers: egui::Modifiers::default() });
+                            }
+                            let mut action = None;
+                            let mut retry = false;
+                            let mut source_count = 0;
+                            let mut peer_read = None;
+                            let mut out = ctx.run_ui(raw, |ui| {
+                                let ids: &[AppId] = if step >= 3 && case == "unread" { &[] }
+                                    else if step >= 3 && case == "selector" { &[10] } else { &[10,20] };
+                                let (posts, loading) = lib.selected_home_news_posts(ids, false);
+                                model.news_loading = loading;
+                                model.news = posts.into_iter().map(|(app_id, post_index, event)| HomeNewsCard {
+                                    app_id, post_index, gid: event.gid, title: event.title, ..prototype.clone()
+                                }).collect();
+                                let ((scope_valid, pending, failed, exhausted, articles, _), sources) =
+                                    lib.home_news_readback(&state, None);
+                                source_count = sources.len();
+                                peer_read = sources.iter().find(|s| s.0 == 20).map(|s| (s.1, s.2));
+                                let scope = Id::unique((state.steam_id, lang.steam_name(), case == "scope" && step >= 3));
+                                publish_news_tail(ui.ctx(), scope, sources);
+                                let live = HomeNewsLive { scope_valid, online: state.online(), pending, failed, exhausted,
+                                    owner: state.steam_id, login_epoch: 1, country: "us".into(),
+                                    language: lang.steam_name(), articles, missing_return_origin: None };
+                                model.news.retain(|card| verified_news_gid(&live, card).is_some());
+                                if step == 1 {
+                                    saved_focus = model.news.last().map(|card| news_card_id(Some(&live), card));
+                                    bp.focus.current = saved_focus;
+                                }
+                                ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live));
+                                bp.focus.begin(ui, None, false);
+                                begin_home_open_frame(&bp, ui, screen, HomeTab::WhatsNew,
+                                    Some((state.steam_id,1)), scale, false, false);
+                                let clip = if case == "clipped" && step == 2 {
+                                    Rect::from_min_max(screen.min, pos2(rail.left + rail.width - 45.0, screen.bottom()))
+                                } else { screen };
+                                (_, action) = draw_whats_new_panel(rail, &mut bp, ui, 50.0, clip, &model, true, scale);
+                                retry = ui.ctx().data(|d| d.get_temp::<bool>(home_news_retry_request_id()).unwrap_or(false));
+                            });
+                            textures.finish(&mut out);
+                            let painted = flatten_clipped_shapes(&out.shapes);
+                            let has = |label: &str| painted.iter().any(|s|
+                                matches!(s, Shape::Text(txt) if txt.galley.job.text == label));
+                            let loading = matches!(step, 1 | 2) && !(step == 2 && matches!(case,"covered"|"clipped"));
+                            assert_eq!(has(t!("Loading…")), loading, "{case}/{step}/{scale}");
+                            let no_new = step >= 3 && matches!(case,"duplicate"|"reordered"|"empty");
+                            assert_eq!(has(HomeNewsPhase::NoNewFromSources.label().unwrap()), no_new,
+                                "only the completed, witnessed same source may produce this feedback: {case}/{step}");
+                            assert_eq!(has(t!("Couldn't load news")), case == "failed" && step >= 3);
+                            if case == "failed" && step >= 3 { assert!(!has(t!("Retry")), "first failure has only automatic retry"); }
+                            if case == "offline" && step >= 3 { assert!(has(t!("Offline"))); }
+                            assert!(action.is_none() && !retry);
+                            if case == "reordered" && step >= 3 {
+                                assert_eq!(model.news.iter().map(|x| x.gid.as_str()).collect::<Vec<_>>(), ["tail","first"]);
+                            }
+                            if matches!(case,"duplicate"|"empty") && step >= 1 {
+                                assert_eq!(model.news.len(), 2);
+                                assert_eq!(source_count, 2);
+                                if step == 3 {
+                                    assert!(peer_read.is_some_and(|(_,p)| p.is_ok()));
+                                    peer_publication = peer_read;
+                                } else if step > 3 {
+                                    assert_eq!(peer_read, peer_publication, "scroll cannot schedule another request");
+                                }
+                                assert!(saved_focus.is_some() && bp.focus.current == saved_focus);
+                                assert!((bp.scroller("steam-home-news").pos - end).abs() < 0.01);
+                            }
+                        }
+                    });
+                }
+            }
         }
     }
 
