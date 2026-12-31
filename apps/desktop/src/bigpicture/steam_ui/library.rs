@@ -4128,6 +4128,7 @@ fn installed_card_copies(ui: &Ui, model: &LibraryModel) -> Option<std::sync::Arc
 // Library action. Never queue an intent to replay when the card is revealed.
 #[derive(Clone, Default)]
 struct CardPaintFrame {
+    native_contacts: Option<InstalledContactWitness>,
     epoch: Option<(u64, Id)>,
     complete: std::collections::HashMap<Id, Rect>,
     installed_complete: std::collections::HashMap<Id, InstalledCardCopy>,
@@ -4179,11 +4180,20 @@ type CardTouchId = (egui::TouchDeviceId, egui::TouchId);
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CardPointerSource { Mouse, Touch(CardTouchId) }
 
+// A bounded witness, not a second input system. Only a projected Start
+// identifies the primary finger. An untracked third contact loses this proof.
+#[derive(Clone, Copy)]
+struct InstalledContactWitness {
+    primary: CardTouchId,
+    second: Option<CardTouchId>,
+}
+
 // Only populated for the ordinary Installed grid. The native and projected
 // edges are evidence for *one* egui click, never independent activations.
 // Native End can differ from the last pointer position without any Move.
 #[derive(Default)]
 struct InstalledTouchFrame {
+    old_position_only: bool,
     contact: Option<CardTouchId>,
     bounds: Option<Rect>,
     start: bool,
@@ -4206,6 +4216,44 @@ impl InstalledTouchFrame {
         self.end |= *phase == egui::TouchPhase::End;
     }
 
+    fn next_witness(&mut self, old: Option<InstalledContactWitness>, events: &[egui::Event],
+        pressed: bool, ambiguous: bool) -> Option<InstalledContactWitness>
+    {
+        use egui::{Event as E, TouchPhase as T};
+        if ambiguous || self.invalid || (!self.end && events.iter().any(|e| matches!(e, E::PointerGone))) {
+            return None;
+        }
+        let Some(id) = self.contact else { return old };
+        if self.end {
+            return old.filter(|w| !self.start && w.second == Some(id))
+                .map(|w| InstalledContactWitness { second: None, ..w });
+        }
+        if self.start {
+            // In egui-winit the projected native Start emits its own move
+            // then down. A bare secondary Start cannot claim that identity.
+            let projected = events.windows(3).any(|w| matches!(w, [
+                E::Touch { phase: T::Start, pos, .. }, E::PointerMoved(m),
+                E::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, .. }
+            ] if m == pos && p == pos));
+            return match old {
+                None if projected => Some(InstalledContactWitness { primary: id, second: None }),
+                Some(w) if !pressed && w.primary != id && w.second.is_none() =>
+                    Some(InstalledContactWitness { second: Some(id), ..w }),
+                _ => None,
+            };
+        }
+        // The adapter projects that still-held finger's Move only to a
+        // position, never a button. Any primary up in this batch is therefore
+        // independent. This may *retain* a mouse capture, never create one.
+        self.old_position_only = !pressed && old.is_some_and(|w| w.primary == id && w.second.is_none())
+            && events.iter().enumerate().all(|(i, e)| match e {
+                E::Touch { phase: T::Move, pos, .. } =>
+                    matches!(events.get(i + 1), Some(E::PointerMoved(p)) if pos == p),
+                _ => true,
+            });
+        old
+    }
+
     fn source_on_press(&self, rect: Rect) -> Option<CardPointerSource> {
         if self.invalid { return None; }
         match self.contact {
@@ -4217,8 +4265,13 @@ impl InstalledTouchFrame {
     }
 
     fn still_on(&self, source: CardPointerSource, rect: Rect) -> bool {
-        !self.invalid && self.contact.is_none_or(|id| source == CardPointerSource::Touch(id)
-            && self.bounds.is_some_and(|r| rect.contains_rect(r)))
+        !self.invalid && self.contact.is_none_or(|id| {
+            let same_source = match source {
+                CardPointerSource::Touch(owner) => owner == id,
+                CardPointerSource::Mouse => self.old_position_only,
+            };
+            same_source && self.bounds.is_some_and(|r| rect.contains_rect(r))
+        })
     }
 
     fn released_on(&self, source: CardPointerSource, rect: Rect) -> bool {
@@ -4345,6 +4398,10 @@ impl LibraryCardActivation {
                     }
                 }
             }
+            if installed_capsules {
+                history.current.native_contacts = native.next_witness(history.previous.native_contacts,
+                    &i.raw.events, press.is_some(), ambiguous);
+            }
             let down = i.pointer.primary_down();
             let busy = down || i.pointer.primary_pressed() || i.pointer.primary_released()
                 || press.is_some() || release.is_some() || native.contact.is_some();
@@ -4364,6 +4421,7 @@ impl LibraryCardActivation {
             && super::super::handoff::focused(ui.ctx()) && bp.library_filter_drawer.is_none()
             && input.returned_collection.is_none();
         let resting = scrolling < 0.5 && !manual && !paging;
+        if !active { history.current.native_contacts = None; }
         // A second down cannot re-label a held native touch as a mouse click.
         // Reprocessing the same physical frame on a retained layout pass
         // is not a second down; Focus still owns once-per-frame arbitration.
@@ -16048,8 +16106,86 @@ mod tests {
         }
     }
 
+    const M37K_MOUSE_CASES: &[&str] = &[
+        "old move + mouse up", "position-only intervening frame", "plain mouse control",
+        "old end + later stale up", "old end + mouse up", "cancel + gone",
+        "second start", "still-held second", "other device", "unwitnessed move",
+        "move on mouse down", "duplicate up", "changed copy", "clipped card",
+        "primary move while second held", "unprojected old move", "gone during move",
+        "unproved projected start",
+    ];
+
+    // egui-winit::on_touch emits Touch first. Only its projected finger also
+    // emits PointerMoved/down, PointerMoved, up/Gone, or Gone respectively.
+    fn m37k_mouse_trace(case: &str, p: Pos2, outside: Pos2) -> Vec<(&'static str, Vec<egui::Event>, bool)> {
+        use egui::{Event as E, TouchPhase as T};
+        let t = |device, id, phase, pos| E::Touch {
+            device_id: egui::TouchDeviceId(device), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let button = |pos, pressed| E::PointerButton {
+            pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+        };
+        let near = p + vec2(0.25, 0.0);
+        let old_move = || vec![t(1, 7, T::Move, near), E::PointerMoved(near)];
+        let mut frames = Vec::new();
+        if case != "unwitnessed move" {
+            let first = if case == "unproved projected start" {
+                vec![E::PointerMoved(p), button(p, true), t(1, 7, T::Start, p)]
+            } else { vec![t(1, 7, T::Start, p), E::PointerMoved(p), button(p, true)] };
+            frames.push(("first down", first, false));
+            frames.push(("second down", vec![t(1, 8, T::Start, p)], false));
+            if !matches!(case, "still-held second" | "primary move while second held") {
+                frames.push(("second end", vec![t(1, 8, T::End, p)], false));
+            }
+        }
+        frames.push(("settle", vec![], false));
+        let mut down = vec![E::PointerMoved(p)];
+        if case == "move on mouse down" { down.extend(old_move()); }
+        down.push(button(p, true));
+        frames.push(("mouse down", down, false));
+        if case == "position-only intervening frame" { frames.push(("move without edges", old_move(), false)); }
+        if case == "clipped card" { frames.push(("clipped", vec![], false)); }
+        let mut up = match case {
+            "old end + later stale up" => {
+                frames.push(("outside native end", vec![t(1, 7, T::End, outside), button(p, false), E::PointerGone], false));
+                vec![E::PointerMoved(p)]
+            }
+            "old end + mouse up" => vec![t(1, 7, T::End, p), button(p, false), E::PointerGone, E::PointerMoved(p)],
+            "cancel + gone" => vec![t(1, 7, T::Cancel, p), E::PointerGone, E::PointerMoved(p)],
+            "second start" => vec![t(1, 9, T::Start, p)],
+            "still-held second" => vec![t(1, 8, T::Move, near)],
+            "other device" => vec![t(2, 7, T::Move, near), E::PointerMoved(near)],
+            "unprojected old move" => vec![t(1, 7, T::Move, near)],
+            "gone during move" => { let mut x = old_move(); x.extend([E::PointerGone, E::PointerMoved(near)]); x }
+            "plain mouse control" => vec![],
+            "duplicate up" => { let mut x = old_move(); x.push(button(near, false)); x }
+            _ => old_move(),
+        };
+        let up_pos = if matches!(case, "old end + later stale up" | "old end + mouse up" | "cancel + gone"
+            | "plain mouse control" | "second start" | "still-held second") { p } else { near };
+        up.push(button(up_pos, false));
+        let opens = matches!(case, "old move + mouse up" | "position-only intervening frame" | "plain mouse control");
+        frames.push((if case == "changed copy" { "replacement" } else { "mouse up" }, up, opens));
+        frames.push(("no replay", vec![], false));
+        if !matches!(case, "old end + later stale up" | "old end + mouse up" | "cancel + gone" | "unwitnessed move") {
+            frames.push(("late first end", vec![t(1, 7, T::End, near), button(near, false), E::PointerGone], false));
+        }
+        frames
+    }
+
     #[test]
     fn m36v_installed_surviving_verified_copy_retains_only_adjacent_actual_card_contact() {
+        installed_verified_card_contact_replay(None);
+    }
+
+    #[test]
+    fn m37k_installed_independent_mouse_release_during_old_native_move() {
+        for case in M37K_MOUSE_CASES {
+            installed_verified_card_contact_replay(Some(*case));
+        }
+    }
+
+    fn installed_verified_card_contact_replay(mixed_mouse: Option<&str>) {
         use super::super::super::screens::library_search::{LibraryInstallObservation as O, LibrarySizeFact as F};
         use egui::{Event, Modifiers, PointerButton};
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
@@ -16116,6 +16252,18 @@ mod tests {
             let stable=frame(&mut bp,&model,&all,false,vec![],view).1.expect("fully presented B");
             assert!(stable.is_positive() && view.contains_rect(stable));
             let point=stable.center();
+            if let Some(case) = mixed_mouse {
+                let partial = Rect::from_min_max(view.min, pos2(view.right(), point.y));
+                let outside = stable.right_center() + vec2(1.0, 0.0);
+                for (step, events, opens) in m37k_mouse_trace(case, point, outside) {
+                    let copies = if step == "replacement" { &replaced } else { &all };
+                    let clip = if step == "clipped" { partial } else { view };
+                    let actual = frame(&mut bp, &model, copies, false, events, clip).0;
+                    assert_eq!(actual, opens.then_some(LibraryAction::OpenGame(b.app_id)),
+                        "scale={scale} auto={auto} case={case} step={step}");
+                }
+                continue;
+            }
             assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
 
             // B remains currently verified and physically in the same cell
