@@ -1170,23 +1170,32 @@ fn stop_sent_key(ctx: &egui::Context, ticket: &MoveTicket) -> Id {
     Id::unique(("bp-manage-stop-sent", ctx.viewport_id(), ticket.owner(), ticket.app()))
 }
 
-fn stop_already_sent(ctx: &egui::Context, ticket: &MoveTicket, phase: MovePhase) -> bool {
+pub(super) fn stop_already_sent(ctx: &egui::Context, ticket: &MoveTicket) -> bool {
+    // The accepted request belongs to this exact ticket, not the phase in
+    // which the user reviewed it. A later cancellable phase is still pending.
     // viewport_id also locks Context. Resolve it before every data access.
     let key = stop_sent_key(ctx, ticket);
-    ctx.data(|d| {
-        d.get_temp::<(MoveTicket, MovePhase)>(key)
-            .is_some_and(|(sent_ticket, sent_phase)| &sent_ticket == ticket && sent_phase == phase)
-    })
+    ctx.data(|d| d.get_temp::<MoveTicket>(key).is_some_and(|sent| &sent == ticket))
+}
+
+pub(super) fn stop_pending_label(lang: i18n::Lang) -> &'static str {
+    match lang {
+        i18n::Lang::English => "Stop requested",
+        i18n::Lang::SimplifiedChinese => "已请求停止",
+        i18n::Lang::Russian => "Остановка запрошена",
+        i18n::Lang::French => "Arrêt demandé",
+        i18n::Lang::Spanish => "Detención solicitada",
+    }
 }
 
 /// Called only after the current authorization, review and input gates pass.
 /// Keep the external send outside egui's memory lock, and record only success.
-fn send_stop_once(ctx: &egui::Context, ticket: &MoveTicket, phase: MovePhase, send: impl FnOnce() -> bool) -> bool {
+fn send_stop_once(ctx: &egui::Context, ticket: &MoveTicket, send: impl FnOnce() -> bool) -> bool {
     let key = stop_sent_key(ctx, ticket);
-    if stop_already_sent(ctx, ticket, phase) || !send() {
+    if stop_already_sent(ctx, ticket) || !send() {
         return false;
     }
-    let receipt = (ticket.clone(), phase);
+    let receipt = ticket.clone();
     ctx.data_mut(|d| d.insert_temp(key, receipt));
     true
 }
@@ -1221,6 +1230,11 @@ pub(super) fn move_mounts_observed(f: &Frame, ticket: &MoveTicket) -> bool {
     ) && ticket.mounts_current()
 }
 
+fn stop_can_offer(ctx: &egui::Context, snapshot: &MoveSnapshot, in_flight: bool) -> bool {
+    super::progress::move_stop_current(ctx, snapshot, in_flight)
+        && !stop_already_sent(ctx, &snapshot.ticket)
+}
+
 fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSnapshot) -> bool {
     let ticket = &snapshot.ticket;
     ui.is_enabled()
@@ -1234,13 +1248,12 @@ fn stop_scope(bp: &BigPicture, ui: &Ui, f: &Frame, id: AppId, snapshot: &MoveSna
         && bp.game_gear_menu.is_none()
         && !bp.osk_open()
         && super::super::handoff::focused(ui.ctx())
-        && super::progress::move_stop_current(ui.ctx(), snapshot, f.app.state.moving.contains_key(&id))
+        && stop_can_offer(ui.ctx(), snapshot, f.app.state.moving.contains_key(&id))
         && ticket.app() == id
         && ticket.matches_session(f.app.state.steam_id, f.app.state.launch_epoch)
         && move_mounts_observed(f, ticket)
         && bp.installation(f.app, id).is_some_and(|game| ticket.matches_source(game))
         && f.app.local.installations.iter().filter(|game| game.install_dir.as_path() == ticket.source_path()).count() == 1
-        && !stop_already_sent(ui.ctx(), ticket, snapshot.phase)
 }
 
 pub(super) fn stoppable_move<'a>(
@@ -1470,7 +1483,7 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
             stop_confirmed(hit.activated, bp.focus.moved, visit.frame, review.opened_frame, review.phase, phase)))
     {
         let mut transport_failed = false;
-        send_stop_once(&ctx, &review.ticket, review.phase, || {
+        send_stop_once(&ctx, &review.ticket, || {
             let mut send = || {
                 let admitted = f.app.client.try_enqueue_cancel_move_scoped(review.ticket.clone());
                 transport_failed = !admitted;
@@ -1488,7 +1501,7 @@ fn show_stop_modal(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, m
             f.app.toast(f.now, t!("Unavailable"), t!("The request could not be sent. Review the changes and try again."));
         }
         close_stop_review(bp, &review.ticket,
-            !stop_already_sent(&ctx, &review.ticket, review.phase));
+            !stop_already_sent(&ctx, &review.ticket));
         ctx.request_repaint();
     } else {
         review.visit = visit;
@@ -1582,10 +1595,7 @@ fn m25j_stop_footer_retires_pre_reflow_contact_and_rearms_only_a_fresh_one() {
 }
 
 #[cfg(test)]
-#[test]
-fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_phase() {
-    use MovePhase::{CopiedSourceRetained, Copying};
-
+fn synthetic_stop_tickets() -> [MoveTicket; 4] {
     // Only synthetic in-memory identities; no capture/discovery/mount probes.
     fn volume(root: &str, mount: u64) -> LibraryId {
         serde_json::from_value(serde_json::json!({
@@ -1607,6 +1617,15 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     let relogin = MoveTicket::new(10, 4, 42, 9, selection, &source);
     let remount = Selection::selected(volume("/fixture/source", 10), volume("/fixture/target", 21)).unwrap();
     let same_path_remount = MoveTicket::new(10, 3, 42, 9, remount, &source);
+    [ticket, replacement, relogin, same_path_remount]
+}
+
+#[cfg(test)]
+#[test]
+fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_phase() {
+    use MovePhase::Copying;
+
+    let [ticket, replacement, relogin, same_path_remount] = synthetic_stop_tickets();
     assert_eq!(stop_return_focus(&ticket, true), Some(stop_row_id(&ticket)));
     assert_eq!(stop_return_focus(&ticket, false), None);
     assert_ne!(stop_return_focus(&ticket, true), stop_return_focus(&replacement, true));
@@ -1662,30 +1681,154 @@ fn stop_receipt_does_not_reenter_context_and_is_scoped_to_viewport_ticket_and_ph
     let other = egui::ViewportId::from_hash_of("stop-receipt-second-viewport");
     let mut requests = Vec::new();
     frame(&ctx, &mut textures, root, |ctx| {
-        assert!(!stop_already_sent(ctx, &ticket, Copying));
-        assert!(!send_stop_once(ctx, &ticket, Copying, || false));
-        assert!(!stop_already_sent(ctx, &ticket, Copying), "rejected input is not a sent receipt");
-        assert!(send_stop_once(ctx, &ticket, Copying, || {
+        assert!(!stop_already_sent(ctx, &ticket));
+        assert!(!send_stop_once(ctx, &ticket, || false));
+        assert!(!stop_already_sent(ctx, &ticket), "rejected input is not a sent receipt");
+        assert!(send_stop_once(ctx, &ticket, || {
             requests.push(Command::CancelMoveScoped { ticket: ticket.clone() });
             true
         }));
-        assert!(stop_already_sent(ctx, &ticket, Copying));
-        assert!(!send_stop_once(ctx, &ticket, Copying, || panic!("duplicate cancel")));
-        assert!(!stop_already_sent(ctx, &replacement, Copying));
-        assert!(!stop_already_sent(ctx, &relogin, Copying));
-        assert!(!stop_already_sent(ctx, &ticket, CopiedSourceRetained));
+        assert!(stop_already_sent(ctx, &ticket));
+        assert!(!send_stop_once(ctx, &ticket, || panic!("duplicate cancel")));
+        assert!(!stop_already_sent(ctx, &replacement));
+        assert!(!stop_already_sent(ctx, &relogin));
+        assert!(!stop_already_sent(ctx, &same_path_remount));
+        let snapshot = |phase| {
+            let mut snapshot = MoveSnapshot::read(ticket.clone(), &local::manage::Progress::default());
+            snapshot.phase = phase;
+            snapshot
+        };
+        for phase in [Copying, MovePhase::CopiedSourceRetained] {
+            assert!(super::progress::move_stop_pending(ctx, &snapshot(phase), true));
+            assert!(!super::progress::move_stop_pending(ctx, &snapshot(phase), false));
+        }
+        for phase in [MovePhase::Publishing, MovePhase::StopRequested, MovePhase::Cancelled] {
+            assert!(!super::progress::move_stop_pending(ctx, &snapshot(phase), true));
+        }
     });
     // A different real egui viewport in the same Context has its own key.
     frame(&ctx, &mut textures, other, |ctx| {
-        assert!(!stop_already_sent(ctx, &ticket, Copying));
+        assert!(!stop_already_sent(ctx, &ticket));
     });
     // A subsequent frame in the original viewport still suppresses that ticket.
     frame(&ctx, &mut textures, root, |ctx| {
-        assert!(stop_already_sent(ctx, &ticket, Copying));
-        assert!(!send_stop_once(ctx, &ticket, Copying, || panic!("replayed cancel")));
+        assert!(stop_already_sent(ctx, &ticket));
+        assert!(!send_stop_once(ctx, &ticket, || panic!("replayed cancel")));
     });
     assert_eq!(requests.len(), 1);
     assert!(matches!(&requests[0], Command::CancelMoveScoped { ticket: sent } if sent == &ticket));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_move_stop_queued_stays_single_across_cancellable_phase() {
+    use super::super::{focus::Place, steam_ui::modals::zoo};
+    use egui::{Event, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+    use MovePhase::*;
+
+    let [ticket, replacement, _, _] = synthetic_stop_tickets();
+    let snapshot = |ticket: &MoveTicket, phase| {
+        let mut snapshot = MoveSnapshot::read(ticket.clone(), &local::manage::Progress::default());
+        snapshot.phase = phase;
+        snapshot
+    };
+    let copying = snapshot(&ticket, Copying);
+    let retained = snapshot(&ticket, CopiedSourceRetained);
+    let replacement_copy = snapshot(&replacement, Copying);
+    let root = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    for (lang, pending_label, stop_label) in [
+        (i18n::Lang::English, "Stop requested", "Stop move"),
+        (i18n::Lang::SimplifiedChinese, "已请求停止", "停止移动"),
+    ] {
+        assert_eq!(stop_pending_label(lang), pending_label);
+        for scale in [1.0, 1.5] {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let row_id = stop_row_id(&ticket);
+            let row = Rect::from_min_size(pos2(24.0, 120.0), vec2(320.0, 58.0 * scale));
+            bp.focus.current = Some(row_id);
+            let mut opened_frame = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root), focused: true,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                if stop_can_offer(ui.ctx(), &copying, true)
+                    && bp.focus.item(ui, row_id, row, root, Place::Page).activated
+                {
+                    opened_frame = Some(ui.ctx().cumulative_frame_nr());
+                }
+                bp.focus.end(&[row_id], row_id);
+            });
+            textures.finish(&mut out);
+            let opened_frame = opened_frame.expect("live Stop row opens an independent review");
+            assert!(!stop_confirmed(true, false, opened_frame + 1, opened_frame, Copying, CopiedSourceRetained));
+            assert!(stop_can_offer(&ctx, &retained, true), "without a sent receipt a fresh review is possible");
+
+            let visit = Visit { account: ticket.owner(), login_epoch: ticket.login_epoch(),
+                page: 1.0, epoch: 3, frame: opened_frame, wake: None };
+            let stop_id = stop_review_button(&ticket, visit, opened_frame, "confirm-stop");
+            let footer = Rect::from_min_size(pos2(600.0, 400.0), vec2(220.0 * scale, 56.0 * scale));
+            let touch_events = |pressed| vec![
+                Event::PointerMoved(footer.center()),
+                Event::PointerButton { pos: footer.center(), button: PointerButton::Primary, pressed,
+                    modifiers: Modifiers::NONE },
+                Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1),
+                    phase: if pressed { TouchPhase::Start } else { TouchPhase::End },
+                    pos: footer.center(), force: None },
+            ];
+            let mut previous = None;
+            let mut commands = Vec::new();
+            for events in [Vec::new(), touch_events(true), touch_events(false)] {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(root), focused: true, events,
+                    ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    let clip = root.intersect(ui.clip_rect());
+                    let paint = StopFooterPaint { frame, layout: MoveReviewLayout::new(root, scale),
+                        dpr: ui.ctx().pixels_per_point().to_bits(), rect: footer, clip, down: None };
+                    let eligible = stop_can_offer(ui.ctx(), &copying, true);
+                    let (continuous, down, released) = ui.input(|input| {
+                        stop_footer_contact(paint, previous, eligible, &input.events)
+                    });
+                    let hit = zoo::zoo_focus_button(ui, &mut bp.focus, stop_id, footer, clip,
+                        Some(icons::DRIVES), stop_label, zoo::ZooButtonState::Idle, false, true, scale);
+                    let clicked = hit.response.as_ref().filter(|r|
+                        r.enabled() && r.rect == footer && r.interact_rect == footer).map(egui::Response::clicked);
+                    previous = Some(StopFooterPaint { down, ..paint });
+                    if stop_footer_activation(continuous, clicked, false, released)
+                        && stop_confirmed(hit.activated, bp.focus.moved, frame, opened_frame, Copying, Copying)
+                    {
+                        send_stop_once(ui.ctx(), &ticket, || {
+                            commands.push(Command::CancelMoveScoped { ticket: ticket.clone() });
+                            true
+                        });
+                    }
+                    bp.focus.end(&[stop_id], stop_id);
+                });
+                textures.finish(&mut out);
+            }
+
+            assert_eq!(commands.len(), 1, "only the real footer touch release may enqueue");
+            assert!(super::progress::move_stop_pending(&ctx, &retained, true));
+            assert!(!stop_can_offer(&ctx, &retained, true), "same ticket cannot reopen after the worker advances");
+            assert!(!send_stop_once(&ctx, &ticket, || panic!("same ticket emitted a duplicate")));
+            for phase in [Publishing, StopRequested, Cancelled] {
+                let actual = snapshot(&ticket, phase);
+                assert!(!super::progress::move_stop_pending(&ctx, &actual, !phase.is_terminal()));
+                assert!(!stop_can_offer(&ctx, &actual, !phase.is_terminal()));
+            }
+            assert!(stop_can_offer(&ctx, &replacement_copy, true));
+            assert!(!super::progress::move_stop_pending(&ctx, &replacement_copy, true));
+            assert!(send_stop_once(&ctx, &replacement, || {
+                commands.push(Command::CancelMoveScoped { ticket: replacement.clone() });
+                true
+            }));
+            assert!(matches!(&commands[..], [
+                Command::CancelMoveScoped { ticket: first }, Command::CancelMoveScoped { ticket: second }
+            ] if first == &ticket && second == &replacement));
+        }
+    }
 }
 
 // An accepted Storage Y opens the real Properties Installed Files picker,
