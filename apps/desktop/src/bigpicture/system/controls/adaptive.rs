@@ -1218,6 +1218,80 @@ mod tests {
     }
 
     #[test]
+    fn w53_adaptive_external_raw_override_revokes_session_across_full_readback() {
+        for (case, expected_raw, writes, revoked) in [
+            ("external-before", 80, 0, true),
+            ("external-after", 80, 1, true),
+            ("unchanged-failure", 50, 1, false),
+            ("confirmed", 12, 1, false),
+        ] {
+            let (shared, t, p, fast, (slow, ag, lg)) = split_jobs();
+            let raw = std::rc::Rc::new(std::cell::Cell::new(p.raw));
+            let mut sensor = SplitHost::new(p.clone(), raw.clone());
+            let mut host = SplitHost::new(p.clone(), raw.clone());
+
+            // Deliver the genuinely permitted slow sample while the fast
+            // ticket is in flight. This must not outlive an external override.
+            let report = execute(&mut sensor, &slow, || true);
+            shared.0.lock().unwrap().complete_slow(report, ag, lg);
+            assert!(shared.0.lock().unwrap().held_ambient.is_some());
+
+            match case {
+                "external-before" => raw.set(80),
+                "external-after" | "unchanged-failure" => {
+                    let external = raw.clone();
+                    host.after_write = Some(Box::new(move || external.set(expected_raw)));
+                }
+                _ => {}
+            }
+            let report = execute_with_proofs(&mut host, &fast, || true, adjust_audio,
+                |ticket| ticket.live_with(Instant::now(), || Some(OUTPUT)));
+            assert_eq!((host.auto, host.manual, host.volume_writes), (writes, 0, 1));
+            assert_eq!(report.light.as_ref().unwrap().raw, expected_raw);
+            assert_eq!(report.light_error, case != "confirmed");
+
+            let mut s = shared.0.lock().unwrap();
+            s.complete_fast(report);
+            let now = Instant::now();
+            let view = s.adaptive.view(&s, OWNER, Some(OUTPUT), now);
+            assert_eq!(view.on, !revoked, "{case}");
+            assert_eq!(view.unconfirmed, case == "unchanged-failure", "{case}");
+            assert!(s.held_ambient.is_none());
+            assert!(s.queued.adaptive_light.is_none());
+            assert!(!s.report.audio_error && s.report.audio.as_ref().unwrap().volume == 30);
+            assert_eq!(s.report.light.as_ref().unwrap().raw, expected_raw);
+            if !revoked { continue; }
+            assert!(!t.still_owned(&s, now));
+            assert!(s.adaptive.probe.is_none());
+
+            // The original held read was invalidated; request an actual next
+            // slow sample at its natural immediate due time on the same panel,
+            // now with the externally observed brightness.
+            let id = s.ambient.request(now).expect("retired held sample cannot hold scheduler");
+            s.queued.read_ambient = Some(id);
+            s.queued.ambient_permit = Some(ReadPermit { owner: OWNER, ticket: id, shared: Arc::downgrade(&shared) });
+            let (slow, ag, lg) = s.next_slow();
+            drop(s);
+            let latest = execute(&mut sensor, &slow, || true);
+            assert!(latest.ambient.as_ref().unwrap().2.is_ok());
+            assert_eq!(latest.adaptive_panel.as_ref().unwrap().raw, 80);
+            let mut s = shared.0.lock().unwrap();
+            s.complete_slow(latest, ag, lg);
+            let now = Instant::now();
+            assert!(!s.adaptive.has_session());
+            assert!(ticket(&mut s, &shared, now, Some(OUTPUT)).is_none());
+            // Even newly stable low light cannot silently opt-in again.
+            let mut physical = p.clone(); physical.raw = 80;
+            let later = now + Duration::from_secs(2) + Duration::from_millis(20);
+            renew(&mut s, now, later);
+            sample(&mut s, later, SOURCE, 0.0, &physical);
+            assert!(ticket(&mut s, &shared, later + Duration::from_millis(2), Some(OUTPUT)).is_none());
+            assert_eq!(s.report.light.as_ref().unwrap().raw, 80);
+            assert_eq!(raw.get(), 80);
+        }
+    }
+
+    #[test]
     fn m30m_lux_active_write_orders_healthy_slow_and_fast_receipts() {
         for edge in [Edge::BeforeWrite, Edge::BeforeReadback, Edge::FastFirst] {
             split_case(edge, Evidence::Healthy);

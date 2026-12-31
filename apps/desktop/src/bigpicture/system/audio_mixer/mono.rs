@@ -16,10 +16,25 @@ const NODE_PREFIX: &str = "aurora.accessibility.mono.";
 pub(super) fn auxiliary_outlet(name: Option<&str>, group: Option<&str>) -> bool {
     let Some(group) = group else { return false };
     if name.and_then(|s| s.strip_suffix(".out")) != Some(group) { return false; }
+    canonical_group(group)
+}
+
+// Recognition of the creator's reserved playback-inlet name is a one-way
+// exclusion from physical hotplug policy, never a positive route/owner proof.
+// In particular the user-facing label cannot identify this graph.
+#[cfg(any(target_os = "linux", test))]
+fn canonical_group(group: &str) -> bool {
     let Some((pid, generation)) = group.strip_prefix(NODE_PREFIX)
         .and_then(|suffix| suffix.split_once('-')) else { return false };
     let decimal = |s: &str| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit());
     decimal(pid) && decimal(generation) && pid.parse::<u32>().is_ok() && generation.parse::<u64>().is_ok()
+}
+
+pub(in crate::bigpicture::system) fn playback_inlet_name(name: &str) -> bool {
+    #[cfg(any(target_os = "linux", test))]
+    { name.strip_suffix(".in").is_some_and(canonical_group) }
+    #[cfg(not(any(target_os = "linux", test)))]
+    { let _ = name; false }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -388,6 +403,18 @@ fn worker(shared: Arc<Shared>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn w53_mono_inlet_namespace_only_blocks_the_created_shape() {
+        for name in ["aurora.accessibility.mono.7-1.in", "aurora.accessibility.mono.4294967295-18446744073709551615.in"] {
+            assert!(playback_inlet_name(name));
+        }
+        for name in ["Aurora Mono Audio", "alsa_output.headset.mono",
+            "aurora.accessibility.mono.7-1.out", "aurora.accessibility.mono.07-1.in",
+            "aurora.accessibility.mono.7-18446744073709551616.in", "other.7-1.in"] {
+            assert!(!playback_inlet_name(name), "{name}");
+        }
+    }
+
     #[test]
     fn w52_m24f_mono_route_sample_fence_requires_post_settlement_evidence() {
         let start = Instant::now();
