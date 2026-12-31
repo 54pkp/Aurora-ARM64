@@ -315,14 +315,17 @@ class Fixtures(unittest.TestCase):
 
     def test_only_selected_synthetic_media_receive_the_opt_in_flag(self):
         trim = "bigpicture::screens::media::tests::w09_trim_real_seek_red_then_blue_fixture"
+        cut = ("bigpicture::system::recording::w35_frame_trim::"
+               "non_keyframe_export_proves_actual_decoded_frames_and_retains_source")
         sibling = trim + "_private"
-        cases = {replay.HANG_TEST: "ok", trim: "ignored", sibling: "ignored", "after": "ok"}
-        suites = {"aurora": self.suite("aurora", cases, synthetic_media=[trim]),
-                  "client": self.suite("client", {trim: "ignored"})}
-        result = self.execute(suites, {"aurora": list(cases), "client": [trim]})
+        cases = {replay.HANG_TEST: "ok", trim: "ignored", sibling: "ignored",
+                 cut: "ignored", cut + "_private": "ignored", "after": "ok"}
+        suites = {"aurora": self.suite("aurora", cases, synthetic_media=[trim, cut]),
+                  "client": self.suite("client", {trim: "ignored", cut: "ignored"})}
+        result = self.execute(suites, {"aurora": list(cases), "client": [trim, cut]})
         self.assertFalse(result["success"])
         self.assertEqual((result["selected"], result["passed"], result["ignored"], result["not_run"]),
-                         (5, 3, 2, 0))
+                         (8, 4, 4, 0))
 
     def test_synthetic_media_failure_counts_even_when_ordinary_cases_pass(self):
         ring = ("bigpicture::system::recording::screencopy::tests::"

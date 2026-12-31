@@ -53,6 +53,8 @@ ISOLATE_DESKTOP = frozenset({
 _CAPTURE = "bigpicture::system::recording::screencopy::tests::"
 SYNTHETIC_MEDIA = frozenset({
     "bigpicture::screens::media::tests::w09_trim_real_seek_red_then_blue_fixture",
+    "bigpicture::system::recording::w35_frame_trim::"
+    "non_keyframe_export_proves_actual_decoded_frames_and_retains_source",
     _CAPTURE + "ui_w22_iris_synthetic_ts_bridge_and_failed_peers",
     _CAPTURE + "ui_w22_iris_ring_synthetic_transport_closes_while_input_is_open",
     _CAPTURE + "ui_w22_iris_audio_ring_preserves_source_csv_origin",
