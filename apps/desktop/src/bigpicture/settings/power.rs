@@ -2969,10 +2969,32 @@ mod a04_idle_preference_tests {
                     // known factory Off established by a successful missing-file read.
                     assert!(paint_power_control(&ctx, &mut app, &mut bp, BATTERY_ROW, s, 0., vec![], false).unknown);
                 } else { std::fs::remove_file(&file).unwrap(); }
+                // A battery-cache publication and the page's single-flight
+                // preference read are separate. Drive a real passive read
+                // through the paint path and finish its exact ticket, as the
+                // worker would, before expecting a newly known row to edit.
+                let previous_read = pending();
+                if previous_read.is_none() {
+                    ctx.data_mut(|d| {
+                        let mut io = d.get_temp::<PowerPreferenceIo>(power_io_key()).unwrap();
+                        io.last_read = None;
+                        d.insert_temp(power_io_key(), io);
+                    });
+                }
                 assert!(native_power::refresh_battery_percentage());
                 let mut battery = |bp: &mut BigPicture, events, a| paint_power_control(
                     &ctx, &mut app, bp, BATTERY_ROW, s, 0., events, a);
+                let waiting = battery(&mut bp, vec![], false);
+                assert_eq!((waiting.on, waiting.editable, waiting.picked), (Some(false), false, false));
+                let read = pending().expect("painted visit's pending passive read");
+                assert!(matches!(read.work, PowerPreferenceWork::Read));
+                if let Some(previous) = previous_read { assert_eq!(read.id, previous.id); }
+                complete_power_preference(&ctx, read.id, PowerPreferenceResult::Read {
+                    charge: Some(armada_power::ChargeLimitPolicy { enabled: true, threshold_pct: 80 }),
+                    sleep: Some(Default::default()), battery_known: true,
+                });
                 let known = battery(&mut bp, vec![], false);
+                assert!(pending().is_none(), "current finished read never becomes a second request");
                 assert_eq!((known.on, known.editable), (Some(false), true));
                 assert!(!publish(b"corrupt"));
                 let unknown = battery(&mut bp, vec![], true);

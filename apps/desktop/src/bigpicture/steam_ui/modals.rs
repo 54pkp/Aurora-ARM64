@@ -101,13 +101,17 @@ impl FlatContextList {
     }
 
     pub(super) fn centered(self, bounds: Rect, height: f32) -> Rect {
+        self.centered_with_height(bounds, height).0
+    }
+
+    fn centered_with_height(self, bounds: Rect, height: f32) -> (Rect, f32) {
         let bottom = (bounds.bottom() - self.margin).max(bounds.top() + 1.0);
         // The external caption already reserves 42pt. Use the observed 10pt
         // clearance above it rather than stacking the 16pt card margin here.
         let top = (bounds.top() + self.caption + self.margin.min(self.caption * 10.0 / 42.0)).min(bottom - 1.0);
         let height = height.min(bottom - top).max(1.0);
         let y = (bounds.center().y + self.center_bias - 0.5 * height).clamp(top, (bottom - height).max(top));
-        Rect::from_min_size(pos2(bounds.center().x - 0.5 * self.width, y), vec2(self.width, height))
+        (Rect::from_min_size(pos2(bounds.center().x - 0.5 * self.width, y), vec2(self.width, height)), height)
     }
 }
 
@@ -558,7 +562,12 @@ fn draw_context_menu_modal(
     let list_h = flat.map_or(row_h * rows.len() as f32, |list| list.body_height(rows.len(), group_gaps));
     let total_content_h = pad_y * 2.0 + notes_h + list_h;
     let card_h = header_h + total_content_h;
-    let card = flat.map_or_else(|| centered_card(layout_bounds, card_w, card_h, s), |list| list.centered(flat_bounds, card_h));
+    let (card, flat_height) = if let Some(list) = flat {
+        let (card, height) = list.centered_with_height(flat_bounds, card_h);
+        (card, Some(height))
+    } else {
+        (centered_card(layout_bounds, card_w, card_h, s), None)
+    };
     // Back is first in the system model. On overflow, keep it before
     // the scrolling status/action body and keep the same D-pad order.
     let pin_back = system_review && card_h > card.height() && rows[0].action == PowerModalItemAction::Back;
@@ -636,16 +645,21 @@ fn draw_context_menu_modal(
     let body_top = if pin_back { (pinned_top + row_h).min(card.bottom()) } else { pinned_top };
     let viewport = Rect::from_min_max(pos2(card.left(), body_top), card.max);
     let clip = viewport.intersect(layout_bounds);
-    scroll.clamp(content_h, viewport.height());
+    // A translated f32 rectangle can round on y + height and lose a
+    // fraction again on max - min. Decide overflow in local coordinates,
+    // but keep the actual rectangle for painting and full-row hit clipping.
+    let viewport_h = flat_height.unwrap_or_else(|| viewport.height());
+    let max_offset = (content_h - viewport_h).max(0.0);
+    scroll.clamp(content_h, viewport_h);
     let drag_blocked = scroll.drawer_gesture(ui, focus, clip, active);
     let stick_scrolling = stick_delta.is_finite() && stick_delta != 0.0;
     // The flat launcher has the same logical off-clip D-pad rows as the
     // SystemPower page. Manual reading is not an activation gesture.
-    let reading = drag_blocked || (content_h > viewport.height() && stick_scrolling);
+    let reading = drag_blocked || (max_offset > 0.0 && stick_scrolling);
     if reading {
         focus.take_press();
     }
-    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport.height());
+    let offset = scroll_offset(scroll, if active { stick_delta } else { 0.0 }, content_h, viewport_h);
     let mut action = None;
     if pin_back {
         let back = &rows[0];
@@ -666,7 +680,7 @@ fn draw_context_menu_modal(
         y += note_gap;
     }
     let first_row_y = viewport.top() + (notes_h - offset);
-    let end = (offset == (content_h - viewport.height()).max(0.0)).then_some(viewport.bottom());
+    let end = (offset == max_offset).then_some(viewport.bottom());
     let mut gaps_before = 0;
     for (i, row) in rows.iter().enumerate().skip(usize::from(pin_back)) {
         let (top, bottom) = if let Some(list) = flat {
@@ -702,10 +716,10 @@ fn draw_context_menu_modal(
     // The in-game card can overflow just like the launcher card at high zoom.
     // Let D-pad focus reveal its row; a manual stick gesture still takes precedence.
     let pinned_focused = pin_back && focus.current == Some(rows[0].id);
-    if active && !pinned_focused && content_h > viewport.height() {
+    if active && !pinned_focused && max_offset > 0.0 {
         let before = scroll.target;
         scroll.follow_drawer(focus, viewport, drag_blocked || stick_scrolling);
-        scroll.clamp(content_h, viewport.height());
+        scroll.clamp(content_h, viewport_h);
         if (before - scroll.target).abs() > 0.01 {
             ui.ctx().request_repaint();
         }
@@ -6136,6 +6150,8 @@ mod tests {
                         let (last, first) = observed.expect("live complete safe row");
                         assert!(screen.contains_rect(last));
                         assert_eq!(*old_rows.get_or_insert((last, first)), (last, first));
+                        assert_eq!((scroll.pos, scroll.target), (0.0, 0.0),
+                            "fitting Power rows must not scroll during footer contact: {size:?}, {s}");
                         if let Some(first) = first {
                             assert!(screen.contains_rect(first));
                             assert!((first.center().x - screen.center().x).abs() < 0.01);
