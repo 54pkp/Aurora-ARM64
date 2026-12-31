@@ -1403,6 +1403,14 @@ impl SteamosRadioTap {
 
     fn primary_release(&mut self, body: &Ui, contains: impl Fn(Pos2) -> bool) -> bool {
         body.input(|input| {
+            // A cancelled touch can carry a synthetic primary up in either order.
+            // It is never an authorized release, even on the modal scrim.
+            if input.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }))
+            {
+                self.armed = false;
+                return false;
+            }
             let mut released_inside = false;
             for event in &input.raw.events {
                 match event {
@@ -1841,12 +1849,12 @@ fn draw_centered_live_for_language(state: &mut LibraryFilterDrawerState, ui: &mu
     // The true body excludes the caller's persistent footer. A touch that
     // starts on the frame/scrim isn't a scroll for this sheet.
     let touch = if state.w08_controls && first_pass && active && !opening && !suppress_input {
-        state.w08_touch.read(ui, viewport)
+        state.w08_touch.read_gesture(ui, viewport, true)
     } else {
         if first_pass { state.w08_touch = W08Touch::default(); }
         W08TouchSample::default()
     };
-    if touch.blocks_tap {
+    if touch.scrolled {
         state.gap16.manual_scroll = true;
         let old_pos = state.scroll.pos;
         // A held drag owns position before paint and cannot overshoot the
@@ -3191,6 +3199,137 @@ mod w40_library_filter_tests {
         assert!(!drawer.draft_dirty());
         assert_eq!(m.sort_mode, LibrarySortMode::Title);
     }
+
+    struct W53FilterFrames {
+        ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        screen: Rect,
+        now: f64,
+    }
+
+    impl W53FilterFrames {
+        fn new(size: egui::Vec2) -> Self {
+            Self { ctx: egui::Context::default(), textures: Default::default(),
+                screen: Rect::from_min_size(Pos2::ZERO, size), now: 1.0 }
+        }
+
+        fn draw(&mut self, drawer: &mut LibraryFilterDrawerState, m: &LibraryModel,
+            scale: f32, events: Vec<egui::Event>) -> (Option<LibraryAction>, bool) {
+            self.now += 1.0 / 60.0;
+            let mut step = (None, false);
+            let mut out = self.ctx.run_ui(egui::RawInput {screen_rect: Some(self.screen),
+                time: Some(self.now), events, focused: true, ..Default::default()}, |ui| {
+                let result = draw_centered_live(drawer, ui, self.screen, scale, m);
+                if ui.ctx().current_pass_index() == 0 { step = result; }
+            });
+            self.textures.finish(&mut out);
+            step
+        }
+    }
+
+    fn w53_touch(phase: egui::TouchPhase, pos: Pos2) -> egui::Event {
+        egui::Event::Touch {device_id: egui::TouchDeviceId(11), id: egui::TouchId(7), phase, pos, force: None}
+    }
+    fn w53_primary(pos: Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE}
+    }
+    fn w53_down(pos: Pos2) -> Vec<egui::Event> {
+        vec![w53_touch(egui::TouchPhase::Start, pos), egui::Event::PointerMoved(pos), w53_primary(pos, true)]
+    }
+    fn w53_up(raw_end: Pos2, last_pointer: Pos2) -> Vec<egui::Event> {
+        // egui-winit posts the actual Touch End, releases at the last pointer
+        // position (not necessarily the End position), then projects PointerGone.
+        vec![w53_touch(egui::TouchPhase::End, raw_end), w53_primary(last_pointer, false), egui::Event::PointerGone]
+    }
+
+    #[test]
+    fn w53_filter_unmoved_cancel_keeps_pad_target_but_vertical_cancel_keeps_owned_tail() {
+        for tab in [LibraryTab::AllGames, LibraryTab::Installed] {
+            for scale in [1.0, 1.5] {
+                let mut frames = W53FilterFrames::new(vec2(960.0, 400.0));
+                let m = model(tab, "");
+                let mut d = LibraryFilterDrawerState::new(1.0);
+                d.bind_scope(m.filter_scope.unwrap());
+                d.w08_controls = true;
+                for _ in 0..4 { assert_eq!(frames.draw(&mut d, &m, scale, vec![]), (None, false)); }
+                let (clip, content) = d.gap16.scroll_extent.unwrap();
+                let body = clip.center();
+                // Use a real directional move, not an injected scroll target.
+                for _ in 0..32 {
+                    assert!(!d.handle_press(Press::Move(Dir::Down), frames.now));
+                    assert_eq!(frames.draw(&mut d, &m, scale, vec![]), (None, false));
+                    if d.scroll.target > d.scroll.pos + 3.0 { break; }
+                }
+                assert_eq!(frames.draw(&mut d, &m, scale, vec![w53_touch(egui::TouchPhase::Start, body)]), (None,false));
+                assert!(d.scroll.target > d.scroll.pos + 0.5, "pad chase must actually be in flight");
+                let (pos, target, focus) = (d.scroll.pos, d.scroll.target, d.focus.current);
+                assert!(!d.handle_press(Press::A, frames.now));
+                assert_eq!(frames.draw(&mut d, &m, scale, vec![w53_touch(egui::TouchPhase::Cancel, body)]), (None,false));
+                assert!(!d.gap16.manual_scroll && !d.draft_dirty());
+                assert_eq!(d.focus.current, focus);
+                assert!((d.scroll.target - target).abs() < 0.5 && d.scroll.pos > pos,
+                    "an unscrolled Cancel blocks A but must not cut off the old pad chase");
+
+                assert_eq!(frames.draw(&mut d, &m, scale, vec![w53_touch(egui::TouchPhase::Start, body)]), (None,false));
+                let far = body - vec2(0.0, content + clip.height());
+                assert_eq!(frames.draw(&mut d, &m, scale, vec![w53_touch(egui::TouchPhase::Move, far)]), (None,false));
+                assert!(!d.handle_press(Press::A, frames.now));
+                assert_eq!(frames.draw(&mut d, &m, scale, vec![w53_touch(egui::TouchPhase::Cancel, far)]), (None,false));
+                for _ in 0..3 { assert_eq!(frames.draw(&mut d, &m, scale, vec![]), (None,false)); }
+                assert!(d.gap16.manual_scroll && !d.draft_dirty());
+                assert!((d.scroll.pos - (content - clip.height())).abs() < 0.5);
+                assert_eq!(d.scroll.target, d.scroll.pos);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_filter_projected_horizontal_release_and_scrim_cancel_never_consume_draft() {
+        for tab in [LibraryTab::AllGames, LibraryTab::Installed] {
+            for scale in [1.0, 1.5] {
+                let mut f = W53FilterFrames::new(vec2(1920.0, 1800.0));
+                let m = model(tab, "");
+                let mut d = LibraryFilterDrawerState::new(1.0);
+                d.bind_scope(m.filter_scope.unwrap());
+                d.w08_controls = true;
+                for _ in 0..4 { assert_eq!(f.draw(&mut d,&m,scale,vec![]), (None,false)); }
+                let row = d.gap16.live_input.painted.get(&Id::unique(("gap16-category",2_u32))).unwrap().0;
+                let p = row.rect.center();
+                let q = p + vec2(60.0,4.0);
+                assert!(row.rect.intersect(row.clip).contains(q));
+                for moved in [true,false] {
+                    assert_eq!(f.draw(&mut d,&m,scale,vec![egui::Event::PointerMoved(p)]), (None,false));
+                    assert_eq!(f.draw(&mut d,&m,scale,w53_down(p)), (None,false));
+                    if moved {
+                        assert_eq!(f.draw(&mut d,&m,scale,vec![w53_touch(egui::TouchPhase::Move,q),egui::Event::PointerMoved(q)]), (None,false));
+                    }
+                    assert_eq!(f.draw(&mut d,&m,scale,w53_up(q,if moved {q} else {p})), (None,false));
+                    assert!(!d.draft_dirty() && d.gap16.edit.is_none() && !d.gap16.manual_scroll);
+                }
+                // The next independent tap on the same row still stages exactly one change.
+                assert_eq!(f.draw(&mut d,&m,scale,vec![egui::Event::PointerMoved(p)]), (None,false));
+                assert_eq!(f.draw(&mut d,&m,scale,w53_down(p)), (None,false));
+                assert_eq!(f.draw(&mut d,&m,scale,w53_up(p,p)), (None,false));
+                let staged = d.draft_for_live(&m,None).unwrap();
+                assert!(staged.gap16_facets.categories.contains(&2));
+                assert_eq!(d.gap16.edit, Some(Group::Mode));
+                assert_eq!(f.draw(&mut d,&m,scale,vec![]), (None,false));
+                let outside = pos2(12.0, f.screen.center().y);
+                for cancel_first in [true,false] {
+                    assert_eq!(f.draw(&mut d,&m,scale,w53_down(outside)), (None,false));
+                    let cancel = w53_touch(egui::TouchPhase::Cancel,outside);
+                    let up = w53_primary(outside,false);
+                    let events = if cancel_first {vec![cancel,up,egui::Event::PointerGone]} else {vec![up,cancel,egui::Event::PointerGone]};
+                    assert_eq!(f.draw(&mut d,&m,scale,events), (None,false));
+                    assert_eq!(d.draft_for_live(&m,None).as_ref(), Some(&staged));
+                }
+                assert_eq!(f.draw(&mut d,&m,scale,w53_down(outside)), (None,false));
+                assert_eq!(f.draw(&mut d,&m,scale,w53_up(outside,outside)), (None,true));
+                assert!(!d.draft_dirty() && m.gap16_facets.categories.is_empty());
+            }
+        }
+    }
+
 
     #[test]
     fn w52_filter_touch_tail_stays_put_and_does_not_admit_release_or_footer() {
