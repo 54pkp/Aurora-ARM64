@@ -1787,6 +1787,8 @@ fn launcher_display_group(row: &Row, scope: host::display::LauncherOutputScope) 
         return Some(BuiltInScaling);
     }
     match row_key(row)? {
+        // External Automatic is a toggle only with confirmed evidence; the
+        // same-key locked Unknown choice belongs at exactly the same place.
         "disp-auto-resolution" | "disp-resolution" | "disp-auto-image-scale" if scope == Scope::External => Some(External),
         // The real game cap and launcher-wide view/text settings form the
         // built-in scaling group only when the active DSI-only topology is
@@ -2104,6 +2106,18 @@ mod tests {
             rows.retain(|r| row_key(r) != Some("gen-scale"));
             assert_eq!(keys(&rows), ["disp-auto-ui-scale", "disp-acc-text-scale", "disp-scale-save", "disp-scale-cancel"]);
         }
+    }
+
+    #[test]
+    fn m35g_external_unknown_choice_keeps_auto_focus_key_and_group() {
+        use host::display::LauncherOutputScope as Scope;
+        let row = host::choice("disp-auto-resolution", "Auto", "Fixture", t!("Unknown").into(),
+            true, true, host::step_act(|_,_,_,_| {}));
+        assert_eq!(row_key(&row), Some("disp-auto-resolution"));
+        assert_eq!(launcher_display_group(&row, Scope::External), Some(LauncherDisplayGroup::External));
+        assert_eq!(launcher_display_group(&row, Scope::InternalOnly), None);
+        assert_eq!(launcher_display_group(&row, Scope::Unknown), None);
+        assert!(matches!(row, Row::Choice { at_start: true, at_end: true, step, .. } if step.menu.is_none()));
     }
 
     #[test]
