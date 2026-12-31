@@ -6027,11 +6027,21 @@ pub(super) fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crat
         let out = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", exact, "--nocapture", "--skip", "--demo", "--skip", "--no-local",
                 "--skip", "--no-auto-login"])
+            // The child holds SteamApp, a separate BigPicture and the full
+            // painter closure. Keep the extra stack local to this fixture.
+            .env("RUST_MIN_STACK", "16777216")
             .env(CHILD, "1").output().expect("launch offline Settings fixture");
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
         return;
     }
+    run_slim_settings_host(run);
+    println!("{DONE}");
+}
+
+// Never reserve the child-only SteamApp in the parent test's stack frame.
+#[inline(never)]
+fn run_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
     let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
     store::disable_for_preview().unwrap();
     let ctx = egui::Context::default();
@@ -6040,7 +6050,6 @@ pub(super) fn with_slim_settings_host(run: impl FnOnce(&egui::Context, &mut crat
     assert!(app.demo);
     app.prefs.bigpicture_instant_menus = true;
     run(&ctx, &mut app);
-    println!("{DONE}");
 }
 
 fn slim_row_pass(area: Rect, steam_skin: bool) -> SettingsRowPass {

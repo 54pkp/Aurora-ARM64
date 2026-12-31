@@ -563,8 +563,11 @@ mod w27_outer_controller_return_tests {
 
     fn origin_id() -> Id { Id::unique(("bp-manage-controller", APP)) }
 
-    fn opened() -> BigPicture {
-        let mut bp = BigPicture::default();
+    // Several independent return scenarios share one libtest frame. Keep
+    // only their handles there, rather than one full UI per scenario.
+    #[inline(never)]
+    fn opened() -> Box<BigPicture> {
+        let mut bp = Box::<BigPicture>::default();
         bp.open(Page::GameManage(APP), 1.0);
         bp.manage.app_id = Some(APP);
         bp.manage.property_tab = GamePropertiesTab::Controller;
@@ -17315,7 +17318,11 @@ fn m34p_mt01_library_detail_back_keeps_scroll_of_the_displayed_owner() {
         }
         draw(&mut bp, next, latest, vec![], scroll(latest, -1.0));
         assert!(bp.scroll.get(&key).is_some_and(|s| s.target > saved.1),
-            "first fresh wheel on a presented parent remains effective, including no-animation controls");
+            "first fresh wheel on a presented parent remains effective, including no-animation controls; \
+             reduced={reduce} source_lost={lose_source} resized={resize} motion={motion} at={next} \
+             saved={saved:?} current={:?} delta={:?} moved={}",
+            bp.scroll.get(&key).map(|s| (s.pos, s.target)),
+            ctx.input(|i| i.smooth_scroll_delta), bp.focus.moved);
         draw(&mut bp, next + 0.02, latest, vec![Press::B], vec![]);
         assert_eq!(bp.page(), Page::Tab(Tab::Home), "a genuinely independent B retains its normal route");
     }
