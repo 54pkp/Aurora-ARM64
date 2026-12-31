@@ -1982,8 +1982,37 @@ pub(super) fn library_steamos_rating(category: u8) -> Option<u8> {
 }
 
 /// The SteamOS tab and its count use the same rating as the SteamOS facet.
+fn steamos_catalog_eligible(app: &model::OwnedApp) -> bool {
+    app.app_id != 0 && matches!(app.kind.as_str(), "game" | "demo")
+}
+
+fn steamos_library_coverage(state:&client::State)->client::StoreOsCoverage {
+    use client::StoreOsCoverage as C;
+    let status=state.store_os_coverage();
+    // Even an empty tab needs an accepted current catalog, not merely
+    // an in-progress license turn accompanied by a Complete publication.
+    if status==C::Complete && (state.apps.is_none() ||
+        state.current_catalog_license.as_ref().is_none_or(|p|p.apps.is_none())) {
+        C::Incomplete
+    } else {status}
+}
+
+fn observe_steamos_visible_catalog_row(counts:&mut super::steam_ui::library::LibraryTabCounts,
+    state:&client::State,id:AppId,app:Option<&model::OwnedApp>,hidden:bool)
+{
+    if !hidden && counts.steamos_coverage==client::StoreOsCoverage::Complete
+        && let Some(app)=app.filter(|app|steamos_catalog_eligible(app)) {
+        // A Complete receipt cannot certify a visible eligible demo
+        // with no verdict, or an AppID outside the current licensed turn.
+        // This only downgrades displayed certainty; never issues a read.
+        counts.observe_steamos_catalog_witness(
+            app.app_id==id && state.has_current_catalog_license(app.app_id),
+            matches!(library_steamos_rating(app.steamos_compat),Some(1|2)));
+    }
+}
+
 fn visible_steamos_compatible(app:Option<&model::OwnedApp>,hidden:bool)->bool{
-    !hidden && app.is_some_and(is_steamos_compatible_app)
+    !hidden && app.is_some_and(|app|steamos_catalog_eligible(app) && is_steamos_compatible_app(app))
 }
 
 fn is_steamos_compatible_app(app: &model::OwnedApp) -> bool {
@@ -10561,7 +10590,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
 
     // Counts, top genre tags, and active tab items.
     let mut counts = LibraryTabCounts {
-        steamos_coverage:f.app.state.store_os_coverage(),
+        steamos_coverage:steamos_library_coverage(&f.app.state),
         steamos_resume:if !f.app.demo&&!f.app.exiting {f.app.state.store_os_resume_offer()} else {None},
         collections: collections.len(),
         non_steam: non_steam_count,
@@ -10587,6 +10616,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     for e in &entries {
         let is_hidden=hidden.contains(&e.app_id);
         if is_hidden {continue;}
+        observe_steamos_visible_catalog_row(&mut counts,&f.app.state,e.app_id,e.owned,is_hidden);
         let compatible=visible_steamos_compatible(e.owned,is_hidden);
         let kind = e.owned.map(|o| o.kind.as_str()).filter(|k| !k.is_empty());
         let soundtrack = kind.map_or_else(|| local_music.contains(&e.app_id), local::is_music_kind);
@@ -38808,6 +38838,72 @@ mod steam_skin_screens_tests {
             }
         }
     }
+    #[test]
+    fn w53_steamos_demo_tab_uses_licensed_catalog_and_never_deck_or_local_guess() {
+        use client::{CurrentCatalogLicense,Event,StoreOsCoverage as C,StoreOsCoveragePublication};
+        use crate::bigpicture::steam_ui::library::LibraryTabCounts;
+        use std::collections::BTreeSet;
+        let mut state=client::State::default();
+        state.apply(&Event::LoggedIn{steam_id:7,account:"fixture".into()});
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::LaunchEpoch{owner:7,epoch:1});
+        let app=|id,kind:&str,category,deck|model::OwnedApp{app_id:id,name:"Fixture".into(),
+            kind:kind.into(),steamos_compat:category,deck,..Default::default()};
+        let license=|turn,apps|Event::CurrentCatalogLicense(CurrentCatalogLicense{owner:7,epoch:1,turn,apps});
+        let report=|turn|Event::StoreOsCoverage(StoreOsCoveragePublication{owner:7,epoch:1,generation:0,turn,
+            status:C::Complete,resume:None});
+        // Even an apparently complete zero before the license set is proven
+        // cannot certify an empty catalog.
+        state.apply(&Event::Apps(vec![]));
+        state.apply(&license(1,None));
+        state.apply(&report(1));
+        assert_eq!(steamos_library_coverage(&state),C::Incomplete);
+        state.apply(&license(1,Some(std::sync::Arc::new(BTreeSet::new()))));
+        assert_eq!(steamos_library_coverage(&state),C::Complete);
+
+        let rows=vec![app(1,"game",1,3),app(2,"demo",0,3),app(3,"demo",2,0),
+            app(4,"tool",2,3),app(5,"dlc",2,3),app(6,"music",2,3),app(7,"",2,3)];
+        state.apply(&license(2,None));
+        state.apply(&Event::Apps(rows.clone()));
+        state.apply(&license(2,Some(std::sync::Arc::new((1..=7).collect()))));
+        state.apply(&report(2)); // injected legacy optimistic publication
+        assert_eq!(steamos_library_coverage(&state),C::Complete);
+        let mut counts=LibraryTabCounts{steamos_coverage:steamos_library_coverage(&state),..Default::default()};
+        for a in &rows {
+            observe_steamos_visible_catalog_row(&mut counts,&state,a.app_id,Some(a),false);
+            if visible_steamos_compatible(Some(a),false){counts.great_on_deck+=1;}
+        }
+        assert_eq!(counts.steamos_coverage,C::Incomplete);
+        assert_eq!(counts.great_on_deck,1);
+        assert!(counts.steamos_resume.is_none());
+        assert!(!visible_steamos_compatible(None,false));
+        assert!(!visible_steamos_compatible(Some(&rows[2]),true));
+        assert!(!visible_steamos_compatible(Some(&rows[1]),false)); // Deck Verified is not SteamOS
+        let mut witness=LibraryTabCounts{steamos_coverage:C::Complete,..Default::default()};
+        observe_steamos_visible_catalog_row(&mut witness,&state,2,Some(&rows[1]),true);
+        assert_eq!(witness.steamos_coverage,C::Complete); // hidden row contributes no UI witness
+        let out_of_turn=app(99,"demo",2,3);
+        observe_steamos_visible_catalog_row(&mut witness,&state,99,Some(&out_of_turn),false);
+        assert_eq!(witness.steamos_coverage,C::Incomplete);
+
+        // A fresh explicit demo PICS verdict makes the same eligible catalog
+        // confirmable; old turn and offline receipts cannot restore certainty.
+        let mut rated=rows;
+        rated[1].steamos_compat=1;
+        state.apply(&license(3,None));
+        state.apply(&Event::Apps(rated.clone()));
+        state.apply(&license(3,Some(std::sync::Arc::new((1..=7).collect()))));
+        state.apply(&report(2));
+        assert_eq!(steamos_library_coverage(&state),C::Loading);
+        state.apply(&report(3));
+        let mut confirmed=LibraryTabCounts{steamos_coverage:steamos_library_coverage(&state),..Default::default()};
+        for a in &rated {observe_steamos_visible_catalog_row(&mut confirmed,&state,a.app_id,Some(a),false);}
+        assert_eq!(confirmed.steamos_coverage,C::Complete);
+        state.apply(&Event::Link(client::Link::Offline));
+        state.apply(&report(3));
+        assert_eq!(steamos_library_coverage(&state),C::Stale);
+    }
+
     #[test]
     fn w52_library_compat_same_app_updates_and_same_title_collection_counts() {
         use library_search::{LibraryFilterState, SteamOsFilter};
