@@ -1122,9 +1122,9 @@ mod tests {
                 let rows = super::super::native_friends_chat_rows(bp, &mut f, ui.ctx(), AppFlags::default(), true);
                 if run_cancel {
                     for row in rows {
-                        if let Row::Button { key, act, .. } = row {
+                        if let Row::Button { key, act: Act::Effect(run), .. } = row {
                             if key == CANCEL {
-                                act(bp, &mut f, ui.ctx());
+                                run(bp, &mut f, ui.ctx());
                                 return;
                             }
                         }
