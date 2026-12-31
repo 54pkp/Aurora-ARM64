@@ -9010,47 +9010,6 @@ mod tests {
     fn w53_m29s_headless_unconfirmed_button_and_changelog_scaling_frames() {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
 
-        #[derive(Default)]
-        struct LocalFrameTextures {
-            images: BTreeMap<egui::TextureId, std::sync::Arc<egui::ColorImage>>,
-        }
-        impl LocalFrameTextures {
-            fn with_frame<R>(
-                &mut self,
-                output: &mut egui::FullOutput,
-                inspect: impl FnOnce(&BTreeMap<egui::TextureId, std::sync::Arc<egui::ColorImage>>, &egui::FullOutput) -> R,
-            ) -> R {
-                for (id, deltas) in std::mem::take(&mut output.textures_delta.set) {
-                    for delta in deltas {
-                        let egui::ImageData::Color(patch) = delta.image;
-                        match delta.pos {
-                            None => {
-                                self.images.insert(id, patch);
-                            }
-                            Some([x, y]) => {
-                                let base = self.images.get_mut(&id).expect("partial update requires resident texture");
-                                let base_img = std::sync::Arc::make_mut(base);
-                                let [bw, bh] = base_img.size;
-                                let [pw, ph] = patch.size;
-                                assert!(x.checked_add(pw).is_some_and(|r| r <= bw));
-                                assert!(y.checked_add(ph).is_some_and(|b| b <= bh));
-                                for row in 0..ph {
-                                    let dst = (y + row) * bw + x;
-                                    let src = row * pw;
-                                    base_img.pixels[dst..dst + pw].copy_from_slice(&patch.pixels[src..src + pw]);
-                                }
-                            }
-                        }
-                    }
-                }
-                let result = inspect(&self.images, output);
-                for id in std::mem::take(&mut output.textures_delta.free) {
-                    self.images.remove(&id);
-                }
-                result
-            }
-        }
-
         let theme = ui::Theme::default();
         let target = UnsubscribeTarget { owner: 41, app: 11, item: 7 };
         let row_entry = WorkshopEntry { id: 7, title: "Lighting Overhaul".into(), size: 8192, updated: 1_700_000_000, ..Default::default() };
@@ -9058,7 +9017,7 @@ mod tests {
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
             let ctx = egui::Context::default();
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
-            let mut textures = LocalFrameTextures::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut time = 1.0;
 
             for (scale, width) in [(1.0_f32, 920.0_f32), (1.5_f32, 340.0_f32)] {
@@ -9094,6 +9053,9 @@ mod tests {
                     }
                     bp.workshop.qa_frame(true);
                     bp.workshop.qa_page(41, 11, Some(7), true);
+                    let mut paint_facts = None;
+                    let mut detail_rect = None;
+                    let mut wrapped_widths = Vec::new();
                     let mut out = ctx.run_ui(egui::RawInput {
                         screen_rect: Some(screen), time: Some(time), ..Default::default()
                     }, |ui| {
@@ -9102,44 +9064,59 @@ mod tests {
                         let sub_state = bp.workshop.is_subscribed_in_view(11, 7);
                         let hint = bp.workshop.catalog_row_hint(11, &row_entry, Some(DependencyEvidence::Unknown));
                         let list_layout = workshop_item_layout(ui.painter(), width, scale, "#7  Lighting Overhaul", &hint, steam);
-                        assert!(list_layout.height.is_finite() && list_layout.height >= (64.0 * scale).max(44.0));
 
                         let status = bp.workshop.detail_status_label(11, 7);
                         let header = format_detail_header(7, status, "Lighting Overhaul");
                         let header_galley = workshop_detail_header_layout(ui.painter(), width, scale, &header, egui::Color32::WHITE);
-                        assert!(header_galley.size().x <= width + 1.0 && header_galley.size().y.is_finite());
 
                         let (is_unsub, btn_label) = subscription_action_display(sub_state, None, unconfirmed);
-                        assert!(is_unsub, "unconfirmed and verified-subscribed states both stay in Unsubscribe direction");
                         let btn_kind = if unconfirmed.is_none() { paint::Kind::Danger } else { paint::Kind::Muted };
                         let (slot, hit) = workshop_pill(
                             &mut bp, ui, &theme, scale, sub_btn_id, pos2(20.0, 20.0), width,
                             Some(icons::MINUS), btn_label, btn_kind, QaAction::Unsubscribe,
                         );
-                        assert!(slot.width() <= width + 0.01 && slot.height().is_finite());
-                        assert_eq!(bp.focus.exists(sub_btn_id), verified_recovery);
-                        assert_eq!(hit.response.is_some(), verified_recovery);
+                        paint_facts = Some((list_layout.height, header_galley.size(), is_unsub, slot,
+                            bp.focus.exists(sub_btn_id), hit.response.is_some()));
 
                         let mut y = slot.bottom() + 12.0 * scale;
-                        let item = bp.workshop.detail(11, 7).unwrap();
-                        let updated_line = format_updated_summary(item.updated).unwrap();
+                        let Some(item) = bp.workshop.detail(11, 7) else { return; };
+                        let Some(updated_line) = format_updated_summary(item.updated) else { return; };
                         let updated_rect = paint::wrapped(ui.painter(), pos2(20.0, y), &updated_line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
-                        assert!(updated_rect.width() <= width + 1.0 && updated_rect.height().is_finite());
+                        detail_rect = Some(updated_rect);
                         y += updated_rect.height() + 8.0 * scale;
                         let missing_lines = missing_dependency_summary_lines(&BTreeSet::from([8]), &bp.workshop.related_rows(11, 7));
                         for line in &missing_lines {
                             let r = paint::wrapped(ui.painter(), pos2(20.0, y), line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
-                            assert!(r.width() <= width + 1.0);
+                            wrapped_widths.push(r.width());
                             y += r.height() + 8.0 * scale;
                         }
                         for line in format_change_history_lines(item.change_total, &item.change_notes) {
                             let r = paint::wrapped(ui.painter(), pos2(20.0, y), &line, w::font(19.0 * scale), egui::Color32::WHITE, width, 3);
-                            assert!(r.width() <= width + 1.0);
+                            wrapped_widths.push(r.width());
                             y += r.height() + 8.0 * scale;
                         }
                     });
-                    textures.with_frame(&mut out, |images, output| {
-                        assert!(!images.is_empty(), "egui font atlas must be uploaded via real texture consumer");
+                    textures.with_frame(&mut out, |frame, output| {
+                        // Check the resident atlas while this frame's frees are still pending.
+                        let font_atlas = egui::TextureId::Managed(0);
+                        assert!(frame.image(font_atlas).is_some(), "egui font atlas must be uploaded via real texture consumer");
+                        assert!(frame.options(font_atlas).is_some());
+                        if let Some(upload) = output.textures_delta.set.get(&font_atlas).and_then(|deltas| deltas.last()) {
+                            assert_eq!(frame.options(font_atlas), Some(upload.options));
+                        }
+                        let (list_height, header_size, is_unsub, slot, focus_exists, response_exists) =
+                            paint_facts.expect("workshop layout and button facts");
+                        assert!(list_height.is_finite() && list_height >= (64.0 * scale).max(44.0));
+                        assert!(header_size.x <= width + 1.0 && header_size.y.is_finite());
+                        assert!(is_unsub, "unconfirmed and verified-subscribed states both stay in Unsubscribe direction");
+                        assert!(slot.width() <= width + 0.01 && slot.height().is_finite());
+                        assert_eq!(focus_exists, verified_recovery);
+                        assert_eq!(response_exists, verified_recovery);
+                        let updated_rect = detail_rect.expect("subscribed detail and formatted update date");
+                        assert!(updated_rect.width() <= width + 1.0 && updated_rect.height().is_finite());
+                        for wrapped_width in wrapped_widths {
+                            assert!(wrapped_width <= width + 1.0);
+                        }
                         fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
                             match shape {
                                 egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
