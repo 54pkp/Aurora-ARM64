@@ -2684,6 +2684,28 @@ fn detail_retry_input(bp: &BigPicture, ui: &Ui, f: &Frame<'_>) -> bool {
         && bp.game_gear_menu.is_none() && !f.lb && !f.rb && !f.start
 }
 
+fn detail_achievement_cache(
+    state: &client::State, app: AppId,
+) -> (AchievementCache, usize, Option<usize>) {
+    let refresh_failed = state.achievement_refresh_failed.contains(&app);
+    match state.achievement_list.get(&app) {
+        None => (AchievementCache::Missing, 0, None),
+        Some(Err(_)) => (AchievementCache::Failed, 0, None),
+        Some(Ok(rows)) => {
+            let hidden_locked = rows.iter().filter(|a| a.hidden && !a.unlocked).count();
+            let disclosed = rows.len().saturating_sub(hidden_locked);
+            (
+                AchievementCache::Ready {
+                    empty: rows.is_empty(),
+                    refresh_failed,
+                },
+                hidden_locked,
+                Some(disclosed),
+            )
+        }
+    }
+}
+
 fn detail_achievement_view(
     bp: &BigPicture, ui: &Ui, f: &Frame<'_>, model: &GameDetailModel, primary: Id,
 ) -> Option<AchievementView> {
@@ -2712,22 +2734,8 @@ fn detail_achievement_view(
     };
     let state = &f.app.state;
     let refresh_failed = state.achievement_refresh_failed.contains(&model.app_id);
-    let (cache, hidden_locked_count, disclosed_total) = match state.achievement_list.get(&model.app_id) {
-        None => (AchievementCache::Missing, 0, None),
-        Some(Err(_)) => (AchievementCache::Failed, 0, None),
-        Some(Ok(rows)) => {
-            let hidden_locked = rows.iter().filter(|a| a.hidden && !a.unlocked).count();
-            let disclosed = rows.len().saturating_sub(hidden_locked);
-            (
-                AchievementCache::Ready {
-                    empty: rows.is_empty(),
-                    refresh_failed,
-                },
-                hidden_locked,
-                Some(disclosed),
-            )
-        }
-    };
+    let (cache, hidden_locked_count, disclosed_total) =
+        detail_achievement_cache(state, model.app_id);
     let online = state.online();
     if let Some(left) = remaining.filter(|left| online && left.is_finite() && *left > 0.0) {
         ui.ctx().request_repaint_after(Duration::from_secs_f64(left));
@@ -17421,6 +17429,140 @@ mod tests {
             }
         });
         textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m35s_detail_cached_unknown_unlock_then_complete_paints_real_rows() {
+        // Exercise the actual Your Stuff painter and production cache/view
+        // projection on successive frames, retaining one texture consumer.
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (scale_pref, scale, width) in [
+                    (ViewScalePreference::Auto { restore: 1.3 }, 1.42, 640.0),
+                    (ViewScalePreference::Manual(1.5), 1.5, 1024.0),
+                ] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut bp = Box::new(BigPicture::default());
+                    let mut model = sample_game_model(DetailTab::YourStuff);
+                    model.dlc_count = 0;
+                    model.has_media_page = false;
+                    let app = model.app_id;
+                    let mut state = client::State::default();
+                    state.link = client::Link::Online;
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.0));
+                    let view = Rect::from_min_max(pos2(0.0, 48.0), pos2(width, 1352.0));
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let saved_a = model::Achievement {
+                        name: "Public A".into(), description: "Synthetic A".into(),
+                        unlocked: true, ..Default::default()
+                    };
+                    let locked_b = model::Achievement {
+                        name: "Public B".into(), description: "Synthetic B".into(),
+                        ..Default::default()
+                    };
+                    let mut dated_a = saved_a.clone();
+                    dated_a.unlock_time = 1_735_603_200;
+                    dated_a.global_percent = 42.5;
+                    let mut locked_a = saved_a.clone();
+                    locked_a.unlocked = false;
+                    let other = app.checked_add(1).unwrap();
+                    state.apply(&client::Event::Achievements {
+                        app_id: other, language: lang.steam_name().to_string(),
+                        result: Err("Achievement unlock status is incomplete.".into()),
+                    });
+                    assert_eq!(detail_achievement_cache(&state, app).0, AchievementCache::Missing);
+                    assert_eq!(detail_achievement_cache(&state, other).0, AchievementCache::Failed);
+                    assert!(!state.achievements.contains_key(&other));
+                    let stages = [
+                        (saved_a.clone(), false, AchievementRead::Ready),
+                        (saved_a.clone(), true, AchievementRead::CachedFailure),
+                        (saved_a.clone(), false, AchievementRead::Ready),
+                        (dated_a, false, AchievementRead::Ready),
+                        (saved_a.clone(), false, AchievementRead::Ready),
+                        (locked_a, false, AchievementRead::Ready),
+                    ];
+                    for (row_a, failed, expected_read) in stages {
+                        // Drive the real State receipt reducer used by the
+                        // scoped session worker. A partial read enters the
+                        // existing Err path and must preserve the last success.
+                        let result = if failed {
+                            Err("Achievement unlock status is incomplete.".into())
+                        } else {
+                            Ok(vec![row_a.clone(), locked_b.clone()])
+                        };
+                        state.apply(&client::Event::Achievements {
+                            app_id: app, language: lang.steam_name().to_string(), result,
+                        });
+                        let expected_unlocked = if row_a.unlocked { 1 } else { 0 };
+                        assert_eq!(state.achievements.get(&app), Some(&(expected_unlocked, 2)));
+                        assert_eq!(state.achievement_refresh_failed.contains(&app), failed);
+                        let (cache, hidden, total) = detail_achievement_cache(&state, app);
+                        let read = AchievementRead::of(cache, true, None);
+                        assert_eq!(read, expected_read);
+                        let rows = state.achievement_list[&app].as_ref().unwrap();
+                        assert_eq!(rows.len(), 2);
+                        assert_eq!(rows[0].unlocked, row_a.unlocked);
+                        assert_eq!(rows[0].unlock_time, row_a.unlock_time);
+                        assert_eq!(rows[0].global_percent, row_a.global_percent);
+                        model.achievements_total = rows.len();
+                        model.achievements_unlocked = rows.iter().filter(|a| a.unlocked).count();
+                        model.achievements = ordered_disclosed_achievements(rows).into_iter()
+                            .map(|a| DetailAchievementItem::from_cached(app, a, true)).collect();
+                        let row_a = model.achievements.iter().find(|row| row.name == "Public A").unwrap();
+                        assert_eq!(row_a.unlock_time.is_some(), row_a.unlocked && rows[0].unlock_time != 0);
+                        assert_eq!(row_a.global_percent.is_some(), rows[0].global_percent > 0.0);
+                        let read_view = AchievementView {
+                            read, keep_summary: cache.keep_summary(), retry: None,
+                            show_rarity: !failed, hidden_locked_count: hidden, disclosed_total: total,
+                        };
+                        assert_eq!(read_view.has_destination(), !failed);
+                        let mut observed = None;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            ui.set_clip_rect(view);
+                            // The scope is unchanged across all adjacent receipt
+                            // frames. The passive body must not emit navigation.
+                            bp.focus.begin(ui, None, false);
+                            observed = Some(draw_inner_observed(
+                                &mut bp, ui, DetailDrawInput {
+                                    view, top: view.top(), scale, lb: false, rb: false, start: false,
+                                    glyph_family: GlyphFamily::SteamDeck, logo_anchor: None,
+                                    interface_high_contrast: Some(false), steam_launcher: true,
+                                    standard_text_scale: false, steam_art: None, store_shots: vec![],
+                                    social: None, share: None, family: None,
+                                    primary_scope: None, secondary_scope: None,
+                                }, &model, None, None, Some(read_view), None,
+                                DetailNavView { interactive: true, ..Default::default() },
+                                Some(scale_pref),
+                            ));
+                        });
+                        textures.finish(&mut out);
+                        let (_, action, auxiliary, _) = observed.unwrap();
+                        assert!(action.is_none() && auxiliary.is_none());
+                        let shapes = flatten_clipped_shapes(&out.shapes);
+                        let texts: Vec<&str> = shapes.iter().filter_map(|shape| match shape {
+                            Shape::Text(text) => Some(text.galley.text()),
+                            _ => None
+                        }).collect();
+                        let expected_count = detail_achievement_card_progress(model.achievements_unlocked, 2).unwrap().0;
+                        assert!(texts.contains(&expected_count.as_str()), "scale {scale}: {texts:?}");
+                        assert_eq!(texts.iter().any(|text| text.contains(t!("Could not refresh achievements. Showing saved results."))), failed);
+                        assert!(texts.iter().any(|text| text.contains("Public A")));
+                        assert!(texts.iter().any(|text| text.contains("Public B")));
+                        let expected_meta = achievement_item_status_text(row_a, !failed);
+                        assert!(texts.contains(&expected_meta.as_str()), "{expected_meta:?} not in {texts:?}");
+                        if rows[0].unlock_time == 0 {
+                            assert!(!texts.iter().any(|text| text.contains(&ui::date(1_735_603_200))));
+                            assert!(!texts.iter().any(|text| text.contains("42.5%")));
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
