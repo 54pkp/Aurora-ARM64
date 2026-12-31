@@ -5194,6 +5194,8 @@ fn w53_root_shot_terminal_copy_survives_private_and_title_only_presentation() {
                         let painted=skin::paint_steam_toast_at(&painter,screen,&spec,Align2::RIGHT_BOTTOM,true,card).unwrap();
                         assert!(screen.contains_rect(painted));
                     });
+                    // Same real Context/cache in each scale/language series.
+                    crate::test_textures::finish_frame(&ctx,&mut out);
                     let mut glyphs=None;
                     for shape in &out.shapes { title_glyphs(&shape.shape,&title,&mut glyphs); }
                     let glyphs=glyphs.expect("real title text painted");
@@ -5202,8 +5204,6 @@ fn w53_root_shot_terminal_copy_survives_private_and_title_only_presentation() {
                         assert!(glyphs.starts_with(if full_warning {warning} else {short_warning}),"retry protection lost at {width}/{zoom}: {glyphs}");
                     }
                     if private { assert!(visible.insert(glyphs)); }
-                    // Same real Context/cache in each scale/language series.
-                    crate::test_textures::finish_frame(&ctx,&mut out);
                 }
             }
             assert_eq!(titles.len(),4);
