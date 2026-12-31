@@ -76,6 +76,30 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
 // expose paths, stderr, or turn an arbitrary encoder exit into a storage fault.
 type CaptureEnd = std::result::Result<std::num::NonZeroU64, Option<&'static str>>;
 
+// Only the failed, admission-local PcmFeed constructs this error. In
+// particular, matching encoder/OS error text is never proof of a route change.
+#[derive(Debug)]
+struct ManualPcmFault(&'static str);
+
+impl std::fmt::Display for ManualPcmFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(self.0) }
+}
+impl std::error::Error for ManualPcmFault {}
+
+fn pcm_live_error(manual: bool, observed: &'static str) -> io::Error {
+    if !manual { return io::Error::other(observed); } // original replay ledger/classification
+    let reason = match observed {
+        "game playback changed audio output" => super::MANUAL_PCM_OUTPUT_CHANGED,
+        "game playback is muted" => super::MANUAL_PCM_MUTED,
+        _ => super::MANUAL_PCM_FAILED,
+    };
+    io::Error::other(ManualPcmFault(reason))
+}
+
+fn manual_pcm_reason(error: &io::Error) -> Option<&'static str> {
+    error.get_ref()?.downcast_ref::<ManualPcmFault>().map(|fault| fault.0)
+}
+
 fn capture_end_receipt(result: Result<u64>) -> CaptureEnd {
     match result {
         Ok(frames) => std::num::NonZeroU64::new(frames).ok_or(None),
@@ -84,7 +108,8 @@ fn capture_end_receipt(result: Result<u64>) -> CaptureEnd {
                 .filter(|why| super::recording_volume_exhausted(why))
                 .or_else(|| matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
                     | io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut)
-                    .then_some("Recording process exited unexpectedly"));
+                    .then_some("Recording process exited unexpectedly"))
+                .or_else(|| manual_pcm_reason(&error));
             Err(reason)
         }
     }
@@ -185,7 +210,7 @@ impl Capture {
     }
     #[cfg(test)]
     pub(super) fn synthetic_started_worker(
-        work: impl FnOnce(Arc<AtomicBool>) -> Result<u64> + Send + 'static,
+        expects_audio: bool, work: impl FnOnce(Arc<AtomicBool>) -> Result<u64> + Send + 'static,
     ) -> Self {
         // No capture, encoder, display or game is opened. Only the worker's
         // source is synthetic; report, join, manager and Stop paths are real.
@@ -201,7 +226,7 @@ impl Capture {
             report_worker_end(result, true, Some(&observed))
         });
         Self { stop, ready, worker: Some(worker), joined: None, manual_fault: Some(fault),
-            expects_audio: false, wake: WakeFence::current().expect("read local monotonic clocks"),
+            expects_audio, wake: WakeFence::current().expect("read local monotonic clocks"),
             actual_encoder: Arc::new(AtomicU8::new(2)) }
     }
     pub(super) fn manual_terminal_fault(&self) -> Option<&'static str> {
@@ -1816,6 +1841,56 @@ fn pcm_feed_failure(
     failed.then(|| observed_reason().unwrap_or("Game audio recording failed"))
 }
 
+#[cfg(test)]
+pub(super) fn synthetic_manual_pcm_end(live: bool, observed: Option<&'static str>) -> Result<u64> {
+    // Inject only the feed's failed/observed inputs. Exercise the same live or
+    // join conversion, frame finalization, then actual worker receipt/manager.
+    let reason = pcm_feed_failure(true, || observed);
+    let result = if live { Err(pcm_live_error(true, reason.unwrap())) }
+        else { joined_manual_pcm_result(Err(cancelled()), true, true, || reason) };
+    capture_end(result, true, true, false).map(|()| 37)
+}
+
+#[test]
+fn w53_manual_pcm_live_and_join_keep_only_observed_causes() {
+    for live in [false, true] {
+        for (observed, expected) in [
+            (Some("game playback changed audio output"), super::MANUAL_PCM_OUTPUT_CHANGED),
+            (Some("game playback is muted"), super::MANUAL_PCM_MUTED),
+            (Some("game playback mute could not be verified"), super::MANUAL_PCM_FAILED),
+            (Some("game playback identity is ambiguous or changed"), super::MANUAL_PCM_FAILED),
+            (None, super::MANUAL_PCM_FAILED),
+        ] {
+            let slot = OnceLock::new();
+            assert_eq!(report_worker_end(synthetic_manual_pcm_end(live, observed), true, Some(&slot)),
+                Err(Some(expected)));
+            assert_eq!(slot.get().copied(), Some(expected));
+        }
+    }
+    let text = "game playback changed audio output";
+    assert_eq!(capture_end_receipt(Err(io::Error::other(text))), Err(None)); // spoofed OS text
+    assert_eq!(capture_end_receipt(Err(pcm_live_error(false, text))), Err(None)); // non-manual
+    let early = OnceLock::new();
+    assert_eq!(report_worker_end(synthetic_manual_pcm_end(true, Some(text)), false, Some(&early)), Err(None));
+    assert!(early.get().is_none());
+    assert!(joined_manual_pcm_result(Ok(()), true, true, || None).is_ok()); // healthy/no audio
+    let cancelled_only = joined_manual_pcm_result(Err(cancelled()), true, true, || None);
+    assert!(capture_end(cancelled_only, true, true, true).is_ok());
+    assert!(joined_manual_pcm_result(Ok(()), false, true, || panic!("no manual close fence")).is_ok());
+    assert!(joined_manual_pcm_result(Ok(()), true, false, || panic!("not a requested close")).is_ok());
+    // A first affirmative audio observation racing a real lost video source
+    // cannot relabel video loss as a route change.
+    let lost = capture_stream_result(Err(pcm_live_error(true, text)), true, true, StreamStatus::Lost);
+    let lost = lost.unwrap_err();
+    assert_eq!(lost.kind(), io::ErrorKind::UnexpectedEof);
+    assert!(manual_pcm_reason(&lost).is_none());
+    for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::StorageFull, io::ErrorKind::BrokenPipe] {
+        let err = joined_manual_pcm_result(Err(kind.into()), true, true, || panic!("independent fault first")).unwrap_err();
+        assert_eq!(err.kind(), kind);
+        assert!(manual_pcm_reason(&err).is_none());
+    }
+}
+
 #[test]
 fn w52_pcm_failure_reads_observed_reason_only_when_feed_has_failed() {
     assert!(pcm_feed_failure(false, || panic!("live/ordinary stop must not report a failure")).is_none());
@@ -2128,12 +2203,28 @@ fn capture_stream_result(result: Result<()>, requested: bool,
     allow_occluded_end: bool, status: StreamStatus) -> Result<()> {
     // Preserve concrete faults. Generic cancellation/normal EOF can be
     // reported by a later Stop after the source had already failed.
-    if result.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted) { return result; }
+    if result.as_ref().is_err_and(|e| e.kind() != io::ErrorKind::Interrupted && manual_pcm_reason(e).is_none()) {
+        return result;
+    }
+    // A typed PCM observation cannot overwrite an independent video-source fault.
     stream_end(requested, allow_occluded_end, status).and(result)
 }
 
 fn frame_wait_expired(now:Instant,ready:bool,startup:Instant,last_frame:Instant)->bool{
     if ready {now.saturating_duration_since(last_frame)>=TIMEOUT} else {now>=startup}
+}
+
+// Only an otherwise clean, explicit manual close after the first A/V may
+// acquire a new cause at PCM join. Do not reinterpret an independent fault,
+// an unproved tail, or an ordinary cancellation as a specific route change.
+fn joined_manual_pcm_result(result: Result<()>, eligible: bool, expected: bool,
+    joined_reason: impl FnOnce() -> Option<&'static str>) -> Result<()> {
+    if eligible && expected && clean_capture_stop(&result, expected)
+        && let Some(reason) = joined_reason()
+    {
+        return Err(pcm_live_error(true, reason));
+    }
+    result
 }
 
 fn clean_capture_stop(result: &Result<()>, requested: bool) -> bool {
@@ -2226,7 +2317,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             wake.ensure_current()?;
             if target.replay().is_some_and(|l|!l.healthy()){return Err(io::Error::other("replay close receipt timeline invalid"));}
             if let Some(reason)=audio.as_ref().and_then(PcmFeed::failure_reason) {
-                return ring_stage(Err(io::Error::other(reason)), &target, grant, &stop, wake, reason);
+                return ring_stage(Err(pcm_live_error(ledger.is_none(), reason)), &target, grant, &stop, wake, reason);
             }
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
@@ -2479,7 +2570,14 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
     });
     let after_flush = wake.ensure_current();
     let crossed_wake = wake_failed || after_flush.is_err();
-    let end=capture_end(after_flush.and(result),expected,first_frame,flushed&&audio_ok);
+    // Hard revocation also makes close_intent.expected true, but unlike an
+    // admitted Stop it never sets the original cover/stop fence. Do not use
+    // that revocation itself to report a PCM cause. Avoid rereading replay.
+    let pcm_close = ledger.is_none() && first_frame && !partial && !audio_ok
+        && grant.ordinary_cover.load(Ordering::Acquire);
+    let result = joined_manual_pcm_result(after_flush.and(result), pcm_close, expected,
+        || audio.as_ref().and_then(PcmFeed::failure_reason));
+    let end=capture_end(result,expected,first_frame,flushed&&audio_ok);
     latch_capture_fault(ledger, ready, end.is_err(), if crossed_wake {
         "Replay source crossed suspend or wake generation"
     } else { "Replay capture ended unsuccessfully" });

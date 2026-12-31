@@ -16,6 +16,11 @@ pub(crate) use job_control::SaveJobPhase;
 use job_control::{SaveJobControl, USER_CANCELLED};
 /// Exact trusted worker terminal category shared with the UI receipt reducer.
 pub(crate) const SAVE_JOB_CANCELLED: &str = USER_CANCELLED;
+// Private-to-the-application receipt tags; unlike replay or raw IO text they
+// only originate in a started manual capture's failed, scoped PCM feed.
+pub(crate) const MANUAL_PCM_OUTPUT_CHANGED: &str = "Manual capture: verified game audio output changed";
+pub(crate) const MANUAL_PCM_MUTED: &str = "Manual capture: verified game audio muted";
+pub(crate) const MANUAL_PCM_FAILED: &str = "Manual capture: game audio recording failed";
 
 #[cfg(any(target_os = "linux", test))]
 mod recovery;
@@ -910,8 +915,9 @@ fn capture_reason_key(reason: &str, kind: CaptureStatusKind) -> &'static str {
         "Recording authorization expired" => return "Recording authorization cancelled or expired",
         "Waiting for the approved game stream" => return "No first approved recording frame",
         "Replay is rebuilding continuous game audio" => return "Rebuilding game audio. Saving needs a new complete 30-second window.",
-        "game playback changed audio output" => return "Game audio output changed. Restore it and review recording again, or choose video only.",
-        "game playback is muted" => return "Game audio is muted. Unmute it and review recording again, or choose video only.",
+        "game playback changed audio output" | MANUAL_PCM_OUTPUT_CHANGED => return "Game audio output changed. Restore it and review recording again, or choose video only.",
+        "game playback is muted" | MANUAL_PCM_MUTED => return "Game audio is muted. Unmute it and review recording again, or choose video only.",
+        MANUAL_PCM_FAILED => return "Game audio recording failed",
         "Recording requires the approved Sway game stream" => return "Approved game recording backend is unavailable",
         "Replay start cancelled" => return "Recording state changed",
         "Replay start timed out" => return "Replay capture ended unsuccessfully",
@@ -15685,66 +15691,102 @@ mod w33_qam_readback_tests {
             (Some(libc::EPIPE), "Recording process exited unexpectedly"),
             (None, "Recording process exited unexpectedly"), // child observed exited by live_ready
         ] {
-            // 0: worker ended, exit poll first. 1: worker ended, Stop first.
-            // 2: Stop admitted while healthy; real failure arrives during close.
-            // 3: the keyed Stop must reject an old attempt before consuming this one.
-            for order in 0..4 {
-                let (mut manager, scope) = fixture();
-                let mut grant = CaptureGrant::new(scope.clone(), Instant::now());
-                grant.mode = Some(RecordingMode::Manual);
-                manager.consent = Some(grant);
-                manager.capture_scope = Some(scope.clone());
-                manager.manual_attempt_serial = 9;
-                manager.state = RecordingState::Recording { started_unix_secs: 12, app_id: Some(scope.app_id) };
-                manager.active_output = Some(PathBuf::from("synthetic-not-created.mp4"));
-                let (release, gate) = std::sync::mpsc::channel();
-                let worker = screencopy::Capture::synthetic_started_worker(move |_| {
-                    gate.recv_timeout(Duration::from_secs(3)).expect("bounded synthetic release");
-                    Err(errno.map_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "synthetic early exit"),
-                        io::Error::from_raw_os_error))
-                });
-                *manager.child.lock().unwrap() = Some(Capture::Native(worker));
-                assert_eq!(manager.active_scope(), Some(scope.clone()));
-                let other = RecordingScope { session: scope.session + 1, ..scope.clone() };
-                if order == 2 {
-                    assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).unwrap().is_some());
-                    release.send(()).unwrap();
-                } else {
-                    release.send(()).unwrap();
-                    let until = Instant::now() + Duration::from_secs(2);
-                    loop {
-                        let fault = manager.child.lock().unwrap().as_ref().and_then(Capture::manual_terminal_fault);
-                        if fault == Some(reason) { break; }
-                        assert!(Instant::now() < until, "missing worker fault");
-                        std::thread::yield_now();
-                    }
-                    assert_eq!(manager.reconcile_current_capture_exit(Some(&other)), None);
-                    assert!(manager.stop_and_save_scoped(&other).is_err());
-                    assert_eq!(manager.try_state_for_scope(&scope), Some(RecordingState::Unavailable { reason }));
-                    if order == 0 {
-                        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(reason));
-                        assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).is_err());
-                    } else if order == 1 {
-                        assert_eq!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).err(), Some(reason));
-                    } else {
-                        assert!(matches!(manager.stop_manual_key(&scope, 8, 1),
-                            Err(ManualKeyStopError::Failed("Recording scope changed or expired"))));
-                        assert!(matches!(manager.stop_manual_key(&scope, 9, 1),
-                            Err(ManualKeyStopError::Failed(actual)) if actual == reason));
-                    }
+            assert_native_manual_fault_orders(move || Err(errno.map_or_else(
+                || io::Error::new(io::ErrorKind::UnexpectedEof, "synthetic early exit"),
+                io::Error::from_raw_os_error)), false, reason, &[0, 1, 2, 3]);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_native_observed_pcm_failure_survives_scoped_manual_close() {
+        use crate::app::client_lifecycle::RecordingSaveFailure as Failure;
+        for (observed, expected, class, key) in [
+            (Some("game playback changed audio output"), MANUAL_PCM_OUTPUT_CHANGED, Failure::GameOutputChanged,
+             "Game audio output changed. Restore it and review recording again, or choose video only."),
+            (Some("game playback is muted"), MANUAL_PCM_MUTED, Failure::GameMuted,
+             "Game audio is muted. Unmute it and review recording again, or choose video only."),
+            (None, MANUAL_PCM_FAILED, Failure::GameAudio, "Game audio recording failed"),
+        ] {
+            // In the live case exit polling, Stop or a keyed Stop consumes the one
+            // worker terminal. In the late case explicit Stop is admitted first.
+            assert_native_manual_fault_orders(move || screencopy::synthetic_manual_pcm_end(true, observed),
+                true, expected, &[0, 1, 3]);
+            assert_native_manual_fault_orders(move || screencopy::synthetic_manual_pcm_end(false, observed),
+                true, expected, &[2]);
+            assert_eq!(capture_reason_key(expected, CaptureStatusKind::Unavailable), key);
+            assert_eq!(Failure::from_receipt_error(expected), class);
+            assert_eq!(class.message(), i18n::tr_for_language(i18n::language(), key));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn assert_native_manual_fault_orders(
+        failure: impl Fn() -> io::Result<u64> + Send + Copy + 'static,
+        expects_audio: bool, reason: &'static str, orders: &[usize],
+    ) {
+        // 0: worker ended, exit poll first. 1: worker ended, Stop first.
+        // 2: Stop admitted while healthy; real failure arrives during close.
+        // 3: the keyed Stop must reject an old attempt before consuming this one.
+        for &order in orders {
+            let (mut manager, scope) = fixture();
+            let mut grant = CaptureGrant::new(scope.clone(), Instant::now());
+            grant.mode = Some(RecordingMode::Manual);
+            manager.consent = Some(grant);
+            manager.capture_scope = Some(scope.clone());
+            manager.manual_attempt_serial = 9;
+            manager.state = RecordingState::Recording { started_unix_secs: 12, app_id: Some(scope.app_id) };
+            manager.active_output = Some(PathBuf::from("synthetic-not-created.mp4"));
+            let (release, gate) = std::sync::mpsc::channel();
+            let worker = screencopy::Capture::synthetic_started_worker(expects_audio, move |_| {
+                gate.recv_timeout(Duration::from_secs(3)).expect("bounded synthetic release");
+                failure()
+            });
+            assert_eq!(worker.audio_expected(), expects_audio);
+            *manager.child.lock().unwrap() = Some(Capture::Native(worker));
+            assert_eq!(manager.active_scope(), Some(scope.clone()));
+            let other = RecordingScope { session: scope.session + 1, ..scope.clone() };
+            if order == 2 {
+                assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).unwrap().is_some());
+                release.send(()).unwrap();
+            } else {
+                release.send(()).unwrap();
+                let until = Instant::now() + Duration::from_secs(2);
+                loop {
+                    let fault = manager.child.lock().unwrap().as_ref().and_then(Capture::manual_terminal_fault);
+                    if fault == Some(reason) { break; }
+                    assert!(Instant::now() < until, "missing worker fault");
+                    std::thread::yield_now();
                 }
-                manager.wait_for_save_for_test(Duration::from_secs(2));
-                assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
-                let receipt = manager.take_completed_save_receipt().expect("one original terminal receipt");
-                assert_eq!(receipt.scope.as_ref(), Some(&scope));
-                assert_eq!(receipt.result.err(), Some(reason));
-                assert!(receipt.duration_ms.is_none() && receipt.recovery_path.is_none());
-                assert!(manager.take_completed_save_receipt().is_none());
-                assert!(manager.take_manual_closed(Some(&scope), 1).is_none());
-                assert!(manager.take_manual_closed(Some(&other), 1).is_none());
-                assert!(manager.last_completed_clip().is_none());
-                assert!(manager.async_save.lock().unwrap().save_permits.is_empty());
+                let other_owner = RecordingScope { account: scope.account + 1, ..scope.clone() };
+                assert_eq!(manager.reconcile_current_capture_exit(Some(&other_owner)), None);
+                assert!(manager.stop_and_save_scoped(&other_owner).is_err());
+                assert_eq!(manager.reconcile_current_capture_exit(Some(&other)), None);
+                assert!(manager.stop_and_save_scoped(&other).is_err());
+                assert_eq!(manager.try_state_for_scope(&scope), Some(RecordingState::Unavailable { reason }));
+                if order == 0 {
+                    assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(reason));
+                    assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).is_err());
+                } else if order == 1 {
+                    assert_eq!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).err(), Some(reason));
+                } else {
+                    assert!(matches!(manager.stop_manual_key(&scope, 8, 1),
+                        Err(ManualKeyStopError::Failed("Recording scope changed or expired"))));
+                    assert!(matches!(manager.stop_manual_key(&scope, 9, 1),
+                        Err(ManualKeyStopError::Failed(actual)) if actual == reason));
+                }
             }
+            manager.wait_for_save_for_test(Duration::from_secs(2));
+            assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+            let receipt = manager.take_completed_save_receipt().expect("one original terminal receipt");
+            assert_eq!(receipt.scope.as_ref(), Some(&scope));
+            assert_eq!(receipt.result.err(), Some(reason));
+            assert!(receipt.duration_ms.is_none() && receipt.recovery_path.is_none());
+            assert!(manager.take_completed_save_receipt().is_none());
+            assert!(manager.take_manual_closed(Some(&scope), 1).is_none());
+            assert!(manager.take_manual_closed(Some(&other), 1).is_none());
+            assert!(manager.last_completed_clip().is_none());
+            assert!(manager.async_save.lock().unwrap().save_permits.is_empty());
         }
     }
 
@@ -15752,7 +15794,7 @@ mod w33_qam_readback_tests {
     #[test]
     fn native_manual_clean_stop_keeps_exact_frame_receipt() {
         let (_, scope) = fixture();
-        let mut capture = Capture::Native(screencopy::Capture::synthetic_started_worker(|stop| {
+        let mut capture = Capture::Native(screencopy::Capture::synthetic_started_worker(false, |stop| {
             let until = Instant::now() + Duration::from_secs(2);
             while !stop.load(Ordering::Acquire) {
                 assert!(Instant::now() < until);
