@@ -357,6 +357,8 @@ fn policy_warm_surface_id(viewport:egui::ViewportId)->Id {
 }
 struct PolicyWarmPending {
     key:RecordingPolicyWarmKey,
+    serial:u64,
+    retry_error:Option<&'static str>,
     surface:std::sync::Arc<()>,
     deadline:Instant,
     receiver:mpsc::Receiver<PolicyWarmResult>,
@@ -365,14 +367,12 @@ struct PolicyWarmPending {
     retired:bool,
 }
 impl PolicyWarmPending {
+    #[cfg(test)]
     fn observe(&mut self, current:Option<RecordingPolicyWarmKey>, frame:u64,
         direct_return:bool, now:Instant)
     {
-        let continuous=self.returned_frame.map_or(direct_return,|last|
-            frame>=last && frame-last<=1);
-        if current!=Some(self.key) || now>=self.deadline || !continuous {
-            self.retired=true;
-        }
+        self.retired |= !policy_warm_return_current(self.key,self.deadline,self.returned_frame,
+            current,frame,direct_return,now);
         self.returned_frame=Some(frame);
     }
     // Each viewport has its own frame clock. A paint from another viewport
@@ -380,6 +380,7 @@ impl PolicyWarmPending {
     fn owns_surface(&self, viewport:egui::ViewportId, surface:Option<&std::sync::Arc<()>>)->bool {
         viewport==self.key.viewport && surface.is_some_and(|local|std::sync::Arc::ptr_eq(local,&self.surface))
     }
+    #[cfg(test)]
     fn poll_from_viewport(&mut self, viewport:egui::ViewportId, surface:Option<&std::sync::Arc<()>>,
         current:Option<RecordingPolicyWarmKey>, frame:u64, direct_return:bool, now:Instant)->bool
     {
@@ -398,65 +399,162 @@ impl PolicyWarmPending {
         true
     }
 }
-static POLICY_WARM:OnceLock<Mutex<Option<PolicyWarmPending>>>=OnceLock::new();
+// A successful navigation leaves one context-local, time-bounded receipt even
+// if the global slot or cache is momentarily busy. Only the newest serial is
+// eligible globally; older contexts cannot queue a second successor or replay.
+#[derive(Clone)]
+struct PolicyWarmRequest {
+    key:RecordingPolicyWarmKey,
+    serial:u64,
+    surface:std::sync::Arc<()>,
+    deadline:Instant,
+    returned_frame:Option<u64>,
+    retired:bool,
+}
+impl PolicyWarmRequest {
+    fn new(key:RecordingPolicyWarmKey,serial:u64,now:Instant)->Self {
+        Self {key,serial,surface:std::sync::Arc::new(()),deadline:now+Duration::from_secs(15),
+            returned_frame:None,retired:false}
+    }
+    fn observe(&mut self,current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool,now:Instant) {
+        self.retired |= !policy_warm_return_current(self.key,self.deadline,self.returned_frame,
+            current,frame,direct_return,now);
+        self.returned_frame=Some(frame);
+    }
+}
+fn policy_warm_return_current(key:RecordingPolicyWarmKey,deadline:Instant,last:Option<u64>,
+    current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool,now:Instant)->bool
+{
+    current==Some(key) && now<deadline && last.map_or(direct_return,|last|frame>=last && frame-last<=1)
+}
 
-pub(in crate::bigpicture) fn start_recording_policy_warm(key:RecordingPolicyWarmKey,ctx:&egui::Context) {
-    if key.owner==0 || key.login==0 || key.app==0 {return;}
+#[derive(Default)]
+struct PolicyWarmSlot {
+    active:Option<PolicyWarmPending>,
+    claimed:u64,
+}
+impl PolicyWarmSlot {
+    // Called only from the explicit navigation or its exact observed return.
+    // Reap even a retired worker only after its channel resolves. A contended
+    // cache retains the receipt (or completed result), not another thread.
+    fn advance(&mut self,request:&PolicyWarmRequest,now:Instant,
+        newest:impl Fn()->u64,
+        cache:&Mutex<std::collections::BTreeMap<u64,PolicyWarmResult>>,
+        spawn:impl FnOnce(RecordingPolicyWarmKey)->Option<mpsc::Receiver<PolicyWarmResult>>)
     {
-        // Explicit user navigation may initialize only the in-memory policy
-        // registry. Passive poll never calls get_or_init.
-        let Ok(cache)=game_recording_policy_cache().try_lock() else{return;};
-        if cache.contains_key(&key.owner){return;}
+        if let Some(active)=self.active.as_mut() {
+            let same=active.serial==request.serial && active.key==request.key
+                && active.owns_surface(request.key.viewport,Some(&request.surface));
+            active.retired |= active.serial!=newest() || now>=active.deadline;
+            if same {
+                active.retired |= request.retired;
+                active.returned_frame=request.returned_frame;
+            }
+            if active.collect() {
+                if active.retired || active.serial!=newest() {
+                    self.active=None;
+                } else if same && request.returned_frame.is_some() {
+                    let serial=active.serial;
+                    if publish_policy_warm_if(cache,active,||serial==newest()) {self.active=None;}
+                }
+            }
+            if self.active.is_some(){return;}
+        }
+        if request.retired || now>=request.deadline || request.serial!=newest()
+            || request.serial<=self.claimed {return;}
+        let retry_error= {
+            let Ok(policies)=cache.try_lock() else{return;};
+            match policies.get(&request.key.owner) {
+                Some(Ok(_))=>{self.claimed=request.serial;return;}
+                Some(Err(reason))=>Some(*reason),
+                None=>None,
+            }
+        };
+        // Never retry a failed/disconnected worker automatically. Another
+        // successful Manage produces a new serial, even for the same owner/app.
+        if request.serial!=newest(){return;}
+        self.claimed=request.serial;
+        if let Some(receiver)=spawn(request.key) {
+            self.active=Some(PolicyWarmPending{key:request.key,serial:request.serial,retry_error,
+                surface:request.surface.clone(),deadline:request.deadline,receiver,result:None,
+                returned_frame:request.returned_frame,retired:false});
+        }
     }
-    let Ok(mut slot)=POLICY_WARM.get_or_init(Default::default).try_lock() else{return;};
-    if let Some(old)=slot.as_mut() {
-        // Even a departed or timed-out read still owns the one worker slot
-        // until it naturally completes; never pile up background disk reads.
-        let local=ctx.data(|d|d.get_temp::<std::sync::Arc<()>>(policy_warm_surface_id(key.viewport)));
-        let same=old.key==key && old.owns_surface(key.viewport,local.as_ref());
-        if !old.collect(){old.retired|=!same;return;}
-        if same && !old.retired{return;}
-        *slot=None;
-    }
+}
+static POLICY_WARM:OnceLock<Mutex<PolicyWarmSlot>>=OnceLock::new();
+static POLICY_WARM_SERIAL:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+fn newest_policy_warm()->u64 {
+    POLICY_WARM_SERIAL.load(std::sync::atomic::Ordering::SeqCst)
+}
+fn spawn_policy_warm(key:RecordingPolicyWarmKey,ctx:&egui::Context)->Option<mpsc::Receiver<PolicyWarmResult>> {
     let (tx,receiver)=mpsc::sync_channel(1);
     let repaint=ctx.clone();
-    if std::thread::Builder::new().name("recording-policy-readback".into()).spawn(move||{
-        // Real existing read-only policy parser, performed without any
-        // registry or recording lock. No manager init or stored value write.
+    std::thread::Builder::new().name("recording-policy-readback".into()).spawn(move||{
+        // Existing read-only parser, without a registry/recording lock. No
+        // manager init, capture grant, or stored-value write.
         let result=read_game_recording_policy(key.owner);
         let _=tx.try_send(result);
         repaint.request_repaint_of(key.viewport);
-    }).is_err(){return;}
-    let surface=std::sync::Arc::new(());
-    ctx.data_mut(|d|d.insert_temp(policy_warm_surface_id(key.viewport),surface.clone()));
-    *slot=Some(PolicyWarmPending{key,surface,deadline:Instant::now()+Duration::from_secs(15),
-        receiver,result:None,returned_frame:None,retired:false});
+    }).ok()?;
+    Some(receiver)
 }
 
+pub(in crate::bigpicture) fn start_recording_policy_warm(key:RecordingPolicyWarmKey,ctx:&egui::Context) {
+    if key.owner==0 || key.login==0 || key.app==0 || key.viewport!=ctx.viewport_id(){return;}
+    let serial=POLICY_WARM_SERIAL.fetch_add(1,std::sync::atomic::Ordering::SeqCst).wrapping_add(1);
+    let now=Instant::now();
+    let request=PolicyWarmRequest::new(key,serial,now);
+    // Store authority before any try_lock; no ctx calls under data_mut.
+    let id=policy_warm_surface_id(key.viewport);
+    ctx.data_mut(|d|d.insert_temp(id,request.clone()));
+    let cache=game_recording_policy_cache();
+    let Ok(mut slot)=POLICY_WARM.get_or_init(Default::default).try_lock() else{return;};
+    slot.advance(&request,now,newest_policy_warm,cache,|key|spawn_policy_warm(key,ctx));
+}
+
+#[cfg(test)]
 fn publish_policy_warm(cache:&Mutex<std::collections::BTreeMap<u64,PolicyWarmResult>>,
     pending:&mut PolicyWarmPending)->bool
 {
+    publish_policy_warm_if(cache,pending,||true)
+}
+fn publish_policy_warm_if(cache:&Mutex<std::collections::BTreeMap<u64,PolicyWarmResult>>,
+    pending:&mut PolicyWarmPending,current:impl FnOnce()->bool)->bool
+{
     if pending.retired{return true;}
     let Ok(mut policies)=cache.try_lock() else{return false;};
-    if policies.contains_key(&pending.key.owner){return true;}
+    if !current(){return true;}
+    // Only the exact cached error observed on a fresh explicit retry may be
+    // replaced. A newer successful snapshot or CAS always wins over disk.
+    let admissible=match (policies.get(&pending.key.owner),pending.retry_error) {
+        (None,None)=>true,
+        (Some(Err(current)),Some(expected))=>*current==expected,
+        _=>false,
+    };
+    if !admissible{return true;}
     if let Some(result)=pending.result.take(){
-        // A newer owner CAS/cache load wins. Never replace it with old disk.
-        policies.entry(pending.key.owner).or_insert(result);
+        policies.insert(pending.key.owner,result);
         true
     } else {false}
 }
 
 /// Only called by the real recording Properties body, never by the worker.
-/// If navigation/account changed, the worker result cannot become cache data.
+/// A passive paint cannot synthesize another request, including after an Err.
 pub(in crate::bigpicture) fn poll_recording_policy_warm(ctx:&egui::Context,
     current:Option<RecordingPolicyWarmKey>,frame:u64,direct_return:bool) {
+    let viewport=ctx.viewport_id();
+    let id=policy_warm_surface_id(viewport);
+    let now=Instant::now();
+    let Some(request)=ctx.data_mut(|d| {
+        let mut request=d.get_temp::<PolicyWarmRequest>(id)?;
+        request.observe(current,frame,direct_return,now);
+        d.insert_temp(id,request.clone());
+        Some(request)
+    }) else{return;};
+    let Some(cache)=GAME_RECORDING_POLICIES.get() else{return;};
     let Some(slot)=POLICY_WARM.get() else{return;};
     let Ok(mut slot)=slot.try_lock() else{return;};
-    let Some(pending)=slot.as_mut() else{return;};
-    let viewport=ctx.viewport_id();
-    let surface=ctx.data(|d|d.get_temp::<std::sync::Arc<()>>(policy_warm_surface_id(viewport)));
-    if !pending.poll_from_viewport(viewport,surface.as_ref(),current,frame,direct_return,Instant::now()){return;}
-    if pending.retired || GAME_RECORDING_POLICIES.get().is_some_and(|cache|publish_policy_warm(cache,pending)){*slot=None;}
+    slot.advance(&request,now,newest_policy_warm,cache,|key|spawn_policy_warm(key,ctx));
 }
 
 /// Per-game equivalent of the manager's non-Off mode-change preflight.
@@ -1464,7 +1562,7 @@ mod tests {
         let make=|| {
             let (tx,receiver)=mpsc::sync_channel(1);
             tx.try_send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).ok().unwrap();
-            PolicyWarmPending{key,surface:std::sync::Arc::new(()),deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
+            PolicyWarmPending{key,serial:0,retry_error:None,surface:std::sync::Arc::new(()),deadline:now+Duration::from_secs(15),receiver,result:None,returned_frame:None,retired:false}
         };
         let cache=Mutex::new(BTreeMap::new());
         let mut pending=make();
@@ -1520,7 +1618,7 @@ mod tests {
             return_visit: 11, viewport: origin };
         let make = || {
             let (tx, receiver) = mpsc::sync_channel(1);
-            (tx, PolicyWarmPending { key, surface: surface.clone(), deadline: now + Duration::from_secs(15),
+            (tx, PolicyWarmPending { key, serial:0, retry_error:None, surface: surface.clone(), deadline: now + Duration::from_secs(15),
                 receiver, result: None, returned_frame: None, retired: false })
         };
         let (tx, mut pending) = make();
@@ -1561,6 +1659,167 @@ mod tests {
             let empty = Mutex::new(BTreeMap::new());
             assert!(publish_policy_warm(&empty, &mut denied));
             assert!(empty.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn w53_recording_policy_manage_handoff_keeps_new_exact_return_when_worker_busy() {
+        use super::{PolicyWarmRequest as Request, PolicyWarmSlot as Slot, RecordingPolicyWarmKey as Key,
+            GameRecordingPolicy as P, RecordingPropertyPresentation as Pres, RecordingMode as M,
+            recording_property_presentation as present};
+        use std::{collections::BTreeMap,sync::{Mutex,mpsc},time::{Duration,Instant}};
+        let now=Instant::now();
+        let a=Key{owner:7,login:8,account_epoch:9,app:42,depth:2,return_visit:11,viewport:egui::ViewportId::ROOT};
+        let b=Key{app:43,return_visit:15,..a};
+        let cache=Mutex::new(BTreeMap::new());
+        let mut slot=Slot::default();
+        let ar=Request::new(a,1,now);
+        let (atx,arx)=mpsc::sync_channel(1);
+        slot.advance(&ar,now,||1,&cache,|key|{assert_eq!(key,a);Some(arx)});
+        let mut br=Request::new(b,2,now);
+        // B successful Manage while A still reads must not spawn concurrently.
+        slot.advance(&br,now,||2,&cache,|_|panic!("second worker while A runs"));
+        br.observe(Some(b),10,true,now);
+        slot.advance(&br,now,||2,&cache,|_|panic!("second worker on B return"));
+        assert_eq!(present(Some(M::Manual),true,None),Pres::Unavailable);
+        assert!(slot.active.as_ref().unwrap().retired);
+        atx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
+        // A cannot spend B's newer receipt even if painted in its other context.
+        slot.advance(&ar,now,||2,&cache,|_|panic!("old context cannot start"));
+        assert!(slot.active.is_none() && cache.lock().unwrap().is_empty());
+        br.observe(Some(b),11,false,now);
+        let (btx,brx)=mpsc::sync_channel(1);
+        slot.advance(&br,now,||2,&cache,|key|{assert_eq!(key,b);Some(brx)});
+        assert_eq!(slot.active.as_ref().unwrap().key,b);
+        btx.send(Ok(BTreeMap::from([(43,P::RequestManual)]))).unwrap();
+        // Same viewport number from another Context is not the receipt.
+        let mut foreign=Request::new(b,2,now);
+        foreign.observe(Some(b),11,true,now);
+        slot.advance(&foreign,now,||2,&cache,|_|panic!("foreign Context cannot start"));
+        assert!(cache.lock().unwrap().is_empty());
+        br.observe(Some(b),12,false,now);
+        slot.advance(&br,now,||2,&cache,|_|panic!("no duplicate B read"));
+        assert_eq!(cache.lock().unwrap()[&b.owner].as_ref().unwrap()[&b.app],P::RequestManual);
+        assert!(!cache.lock().unwrap()[&b.owner].as_ref().unwrap().contains_key(&a.app));
+        assert_eq!(present(Some(M::Manual),true,Some(Ok(P::RequestManual))),Pres::GamePolicy);
+        assert_eq!(present(Some(M::Off),true,Some(Ok(P::RequestManual))),Pres::MasterOff);
+        assert!(slot.active.is_none());
+
+        // On loss of exact identity, cover, unproven return, expiry or a paint
+        // gap, the queued successor must not launch once the old worker exits.
+        for (current,direct,elapsed, gap) in [
+            (None,true,0,false),(Some(Key{owner:99,..b}),true,0,false),
+            (Some(Key{login:99,..b}),true,0,false),(Some(Key{account_epoch:99,..b}),true,0,false),
+            (Some(Key{app:44,..b}),true,0,false),(Some(Key{return_visit:16,..b}),true,0,false),
+            (Some(Key{depth:3,..b}),true,0,false),
+            (Some(Key{viewport:egui::ViewportId::from_hash_of("other"),..b}),true,0,false),
+            (Some(b),false,0,false),(Some(b),true,15,false),(Some(b),true,0,true),
+        ] {
+            let cache=Mutex::new(BTreeMap::new());
+            let mut slot=Slot::default();
+            let (tx,rx)=mpsc::sync_channel(1);
+            slot.advance(&ar,now,||1,&cache,|_|Some(rx));
+            let mut request=Request::new(b,2,now);
+            slot.advance(&request,now,||2,&cache,|_|panic!("busy worker"));
+            let later=now+Duration::from_secs(elapsed);
+            if gap {request.observe(Some(b),1,true,now);}
+            request.observe(current,3,direct,later);
+            tx.send(Ok(BTreeMap::new())).unwrap();
+            slot.advance(&request,later,||2,&cache,|_|panic!("lost return cannot launch"));
+            assert!(request.retired && slot.active.is_none());
+            assert!(cache.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn w53_recording_policy_manage_retries_transient_error_without_reusing_stale_scope() {
+        use super::{PolicyWarmRequest as Request, PolicyWarmSlot as Slot, RecordingPolicyWarmKey as Key,
+            GameRecordingPolicy as P, RecordingPropertyPresentation as Pres, RecordingMode as M,
+            recording_property_presentation as present,recording_property_policy_detail as detail,
+            recording_property_card_cue as cue};
+        use std::{collections::BTreeMap,sync::{Mutex,mpsc},time::Instant};
+        let now=Instant::now();
+        let key=Key{owner:7,login:8,account_epoch:9,app:42,depth:2,return_visit:11,viewport:egui::ViewportId::ROOT};
+        let cache=Mutex::new(BTreeMap::new());
+        let mut slot=Slot::default();
+        let mut first=Request::new(key,1,now);
+        let held=cache.lock().unwrap();
+        slot.advance(&first,now,||1,&cache,|_|panic!("busy cache cannot start"));
+        assert!(slot.active.is_none());
+        drop(held);
+        first.observe(Some(key),1,true,now);
+        let (tx,rx)=mpsc::sync_channel(1);
+        slot.advance(&first,now,||1,&cache,|_|Some(rx));
+        tx.send(Err("fixture transient read error")).unwrap();
+        first.observe(Some(key),2,false,now);
+        slot.advance(&first,now,||1,&cache,|_|panic!("no repeat"));
+        assert_eq!(cache.lock().unwrap()[&key.owner],Err("fixture transient read error"));
+        assert!(slot.active.is_none());
+        first.observe(Some(key),3,false,now);
+        slot.advance(&first,now,||1,&cache,|_|panic!("passive paint cannot retry"));
+        let read_error=Some(Err("fixture transient read error"));
+        assert_eq!(present(Some(M::Manual),true,read_error),Pres::Unavailable);
+        // New successful Manage, but this read also fails; no automatic retry.
+        let second_key=Key{return_visit:13,..key};
+        let mut second=Request::new(second_key,2,now);
+        let (tx,rx)=mpsc::sync_channel(1);
+        slot.advance(&second,now,||2,&cache,|_|Some(rx));
+        tx.send(Err("fixture second read error")).unwrap();
+        second.observe(Some(second_key),4,true,now);
+        slot.advance(&second,now,||2,&cache,|_|panic!("no passive retry"));
+        assert_eq!(cache.lock().unwrap()[&key.owner],Err("fixture second read error"));
+        slot.advance(&second,now,||2,&cache,|_|panic!("no repeated error retry"));
+        // Third explicit Manage recovers from the error. Stale context cannot
+        // publish or reissue; a successful cache from another path wins.
+        let third_key=Key{return_visit:15,..key};
+        let mut third=Request::new(third_key,3,now);
+        let (tx,rx)=mpsc::sync_channel(1);
+        slot.advance(&third,now,||3,&cache,|_|Some(rx));
+        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
+        slot.advance(&second,now,||3,&cache,|_|panic!("stale scope"));
+        assert_eq!(cache.lock().unwrap()[&key.owner],Err("fixture second read error"));
+        third.observe(Some(third_key),5,true,now);
+        slot.advance(&third,now,||3,&cache,|_|panic!("no fourth read"));
+        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app],P::RequestBackground);
+        let recovered=Some(Ok(P::RequestBackground));
+
+        let cache=Mutex::new(BTreeMap::from([(key.owner,Err("fixture retry"))]));
+        let mut slot=Slot::default();
+        let (tx,rx)=mpsc::sync_channel(1);
+        slot.advance(&third,now,||3,&cache,|_|Some(rx));
+        tx.send(Ok(BTreeMap::from([(42,P::RequestBackground)]))).unwrap();
+        cache.lock().unwrap().insert(key.owner,Ok(BTreeMap::from([(42,P::Disabled)])));
+        third.observe(Some(third_key),6,false,now);
+        slot.advance(&third,now,||3,&cache,|_|panic!("new successful value wins"));
+        assert_eq!(cache.lock().unwrap()[&key.owner].as_ref().unwrap()[&key.app],P::Disabled);
+
+        // Production preference projection, cue and text layout at all target
+        // scales/locales, using only local synthetic policy readbacks.
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,|| {
+                let ctx=egui::Context::default();
+                let mut textures=crate::test_textures::FrameTextures::default();
+                for scale in [1.0_f32,1.42,1.5] {
+                    for (mode,observed) in [(M::Off,read_error),(M::Off,recovered),(M::Manual,read_error),(M::Manual,recovered)] {
+                        let projection=present(Some(mode),true,observed);
+                        let pref=super::super::property_input::recording_preference_readout(mode,
+                            observed.unwrap_or(Err("Capture settings unavailable")));
+                        let enabled=projection==Pres::GamePolicy && pref.editable;
+                        assert_eq!(enabled,mode!=M::Off && observed.is_some_and(|v|v.is_ok()));
+                        let labels=detail(projection,mode,observed);
+                        let text=cue(i18n::t!("Capture settings"),labels.as_ref().map(|(label,value)|(*label,value.as_str())));
+                        let mut measured=None;
+                        let mut out=ctx.run_ui(egui::RawInput::default(),|ui| {
+                            measured=Some(super::super::property_input::recording_wrapped_galley(ui.painter(),&text,
+                                egui::FontId::proportional(14.0*scale),200.0));
+                        });
+                        textures.finish(&mut out);
+                        let galley=measured.unwrap();
+                        assert_eq!(galley.job.text,text);
+                        assert!(!galley.elided && galley.size().x<=201.0 && galley.size().y>0.0);
+                    }
+                }
+            });
         }
     }
 
