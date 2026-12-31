@@ -1281,6 +1281,7 @@ mod tests {
                 card::paint(&p, &row, hit.focused, known, 1.0);
             }
         });
+        crate::test_textures::finish_frame(&ctx, &mut output);
         let lines: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
             _ => None,
@@ -1288,7 +1289,6 @@ mod tests {
         assert!(lines.iter().any(|text| text.contains("24.99 USD")));
         assert!(lines.iter().any(|text| text.contains("0.00 USD")));
         assert!(!lines.iter().any(|text| text.contains("15.00 EUR") || text.contains("99.99 USD")));
-        crate::test_textures::finish_frame(&ctx, &mut output);
 
         // No row restoration on B/new visit or against a changed currency
         // even if the package number still exists.

@@ -652,6 +652,7 @@ mod tests {
                 assert!((geom.pixels_per_point - ppp).abs() < 0.01);
                 assert_eq!(focus.current, Some(key.with(0usize)));
             });
+            textures.finish(&mut output);
             let gid = ctx.data(|d| d.get_temp::<PickerState>(key.with("picker-state"))).unwrap().geometry.unwrap();
             let focus_rect = Rect::from_min_size(pos2(gid.body.left(), gid.body.top()+15.0*s),
                 vec2(gid.body.width(), 48.0*s));
@@ -667,7 +668,6 @@ mod tests {
             }
             assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
-            textures.finish(&mut output);
         }
     }
 
