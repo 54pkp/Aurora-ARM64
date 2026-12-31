@@ -21025,6 +21025,7 @@ fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discuss
                             );
                         }
                     });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     {
                         let has_select = out.shapes.iter().any(|sh| matches!(
@@ -21032,7 +21033,6 @@ fn w53_qam_help_subpages_retire_clipped_footer_select_and_reveal_resized_discuss
                         ));
                         assert_eq!(has_select, out_allow, "native footer Select ink must match allow");
                     }
-                    crate::test_textures::finish_frame(&ctx, &mut out);
                     (out_row.unwrap(), out_target, out_allow)
                 };
 
