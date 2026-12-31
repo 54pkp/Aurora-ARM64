@@ -353,7 +353,13 @@ fn paint_power_row(
     // pointer activation or turn a stale controller press into an intent.
     let hit_visible = !require_full_hit || (rect.is_positive() && clip.intersect(ui.clip_rect()).contains_rect(rect));
     let hit_clip = if hit_visible { clip } else { Rect::NOTHING };
-    let hit = (active && row.enabled).then(|| focus.item(ui, row.id, rect, hit_clip, Place::Page));
+    let hit = (active && row.enabled).then(|| {
+        if flat_labels && row.id == menu_id("power-cancel") && row.action == PowerModalItemAction::Back {
+            focus.item_with_terminal_up(ui, row.id, rect, hit_clip, Place::Page)
+        } else {
+            focus.item(ui, row.id, rect, hit_clip, Place::Page)
+        }
+    });
     let focused = hit.as_ref().is_some_and(|hit| hit.focused) || (!active && row.enabled && focus.current == Some(row.id));
     let strong = contrast_buttons(ui);
     let glow = hit.as_ref().map_or(0.0, |hit| hit.glow);
@@ -6504,6 +6510,120 @@ mod tests {
         assert_eq!(frame(None, true, false).0, (None, false));
         assert_eq!(frame(None, true, true).0, (Some(PowerModalItemAction::Back), false));
     }
+
+    #[test]
+    fn w53_power_cancel_short_release_must_end_in_current_full_row() {
+        // The real flat painter and Focus/Scroller consume projected input;
+        // the fake sink observes intents only, never calls any power service.
+        for (scale, high_contrast, chinese) in [(1.42, false, false), (1.25, false, true), (1.42, true, true)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let model = PowerModalModel {
+                in_game: false, power_supported: true, sleep_available: false,
+                shutdown_available: false, restart_available: true,
+                show_exit_big_picture: false, show_unavailable_client_lifecycle: false,
+                desktop_switch_available: true, status_notes: Vec::new(),
+            };
+            let mut rows = build_power_modal_rows(&model);
+            let cancel = menu_id("power-cancel");
+            if chinese {
+                for row in &mut rows {
+                    if row.id == cancel { row.label = "取消".to_owned(); }
+                    else if row.id == menu_id("leave") { row.label = "切换至桌面".to_owned(); }
+                    else if row.id == menu_id("signout") { row.label = "更换帐户".to_owned(); }
+                    else if row.id == power_row_id(PowerAction::Restart) { row.label = "重新启动".to_owned(); }
+                }
+            }
+            let title = if chinese { "电源" } else { "Power" };
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0));
+            let narrower = Rect::from_min_size(Pos2::ZERO, vec2(1180.0, 900.0));
+            let mut focus = Focus::default();
+            let mut scroll = Scroller::default();
+            let mut tick = 0_u32;
+            let mut frame = |screen, events: Vec<egui::Event>, accept, reopen| {
+                if reopen {
+                    focus = Focus::default();
+                    scroll = Scroller::default();
+                }
+                tick += 1;
+                let mut got = ((None, false), false, Rect::NOTHING, Rect::NOTHING);
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true,
+                    time: Some(f64::from(tick) * 0.016), events, ..Default::default()
+                }, |ui| {
+                    ui.ctx().data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+                    let underlying = ui.interact(screen, Id::new("m35k-fake-host"), Sense::click()).clicked();
+                    focus.begin_drawer(ui, None, accept, |_| false, false);
+                    let intent = draw_context_menu_modal(ui, &mut focus, &mut scroll, screen,
+                        scale, 1.0, 0.0, true, title, &[], &rows, cancel,
+                        Some(scale), None, false);
+                    let hit = ui.ctx().read_response(cancel);
+                    let (rect, clipped) = hit.map_or((Rect::NOTHING, Rect::NOTHING), |r| (r.rect, r.interact_rect));
+                    got = (intent, underlying, rect, clipped);
+                });
+                textures.finish(&mut output);
+                assert!(!got.1, "fake host received a modal contact");
+                got
+            };
+            let mut row = Rect::NOTHING;
+            for _ in 0..3 {
+                let settled = frame(screen, vec![], false, false);
+                assert_eq!(settled.0, (None, false));
+                row = settled.2;
+                assert!(row.is_positive() && settled.3.contains_rect(row));
+            }
+            let down = pos2(row.left() + 2.0, row.center().y);
+            let outside = pos2(row.left() - 2.0, row.center().y);
+            let inside = pos2(row.left() + 6.0, row.center().y);
+            let pointer = |pressed, pos| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let press = |pos| vec![egui::Event::PointerMoved(pos), pointer(true, pos)];
+            let lift = |pos| vec![egui::Event::PointerMoved(pos), pointer(false, pos)];
+            let back = (Some(PowerModalItemAction::Back), false);
+            assert_eq!(frame(screen, press(down), false, false).0, (None, false));
+            assert_eq!(frame(screen, lift(outside), false, false).0, (None, false),
+                "4pt outside up must not activate Cancel, scrim or another row");
+            // The next independent contact with the same 4pt displacement stays valid.
+            assert_eq!(frame(screen, press(down), false, false).0, (None, false));
+            assert_eq!(frame(screen, lift(inside), false, false).0, back);
+            // Reflow while held: old ID at a new geometry must not receive a release.
+            let center = row.center();
+            assert_eq!(frame(screen, press(center), false, false).0, (None, false));
+            let reflow = frame(narrower, vec![], false, false);
+            assert_ne!(row, reflow.2);
+            assert!(reflow.2.contains(center));
+            assert_eq!(frame(narrower, lift(center), false, false).0, (None, false));
+            // A fresh independent background down/up still dismisses only the scrim.
+            let bg = pos2(reflow.2.left() - 20.0, reflow.2.center().y);
+            assert_eq!(frame(narrower, press(bg), false, false).0, (None, false));
+            assert_eq!(frame(narrower, lift(bg), false, false).0, (None, true));
+            // An old terminal up on the reopened same ID must be drained.
+            let p = reflow.2.center();
+            assert_eq!(frame(narrower, press(p), false, false).0, (None, false));
+            assert_eq!(frame(narrower, vec![], false, true).0, (None, false));
+            assert_eq!(frame(narrower, lift(p), false, false).0, (None, false));
+            assert_eq!(frame(narrower, press(p), false, false).0, (None, false));
+            assert_eq!(frame(narrower, lift(p), false, false).0, back);
+            assert_eq!(frame(narrower, vec![], false, false).0, (None, false));
+            assert_eq!(frame(narrower, vec![], true, false).0, back);
+            // Native touch and primary projection share one actual contact;
+            // End supplies the projected up, not a second independent click.
+            let edge = pos2(reflow.2.left() + 2.0, p.y);
+            let out = pos2(reflow.2.left() - 2.0, p.y);
+            let within = pos2(reflow.2.left() + 6.0, p.y);
+            assert_eq!(frame(narrower, vec![w18_touch(70, egui::TouchPhase::Start, edge),
+                pointer(true, edge)], false, false).0, (None, false));
+            assert_eq!(frame(narrower, vec![w18_touch(70, egui::TouchPhase::End, out),
+                pointer(false, out)], false, false).0, (None, false));
+            assert_eq!(frame(narrower, vec![w18_touch(71, egui::TouchPhase::Start, edge),
+                pointer(true, edge)], false, false).0, (None, false));
+            assert_eq!(frame(narrower, vec![w18_touch(71, egui::TouchPhase::End, within),
+                pointer(false, within)], false, false).0, back);
+        }
+    }
+
 
     #[test]
     fn steam_ui_chrome_and_modals_keep_40px_bars_and_cancel_first_focus_at_150pct() {
