@@ -5483,6 +5483,62 @@ impl W21BodyInput {
         }
     }
 
+    /// Hotkeys parent card only. Its backend access check remains in the
+    /// existing launcher row/effect. Couple the contact lease to a presented
+    /// eligible card, not merely to the same ID/geometry on the release frame.
+    pub(super) fn activate_hotkey_card(
+        &self, ui: &Ui, id: Id, hit: &Hit, row: Rect, button: Rect,
+        paint_clip: Rect, source: Option<Id>,
+    ) -> W21BodyActivation {
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let frame = ctx.cumulative_frame_nr();
+        let painted = id.with(("hotkey-card-presentation", viewport));
+        let pointer_key = Id::unique(("w21-settings-body-pointer", viewport));
+        let clip = self.clip.intersect(paint_clip).intersect(ui.clip_rect()).intersect(ctx.content_rect());
+        let rect_bits = |r: Rect| [r.min.x.to_bits(), r.min.y.to_bits(), r.max.x.to_bits(), r.max.y.to_bits()];
+        let current = source.filter(|_| self.active && !self.scrolling && self.direction.is_none()
+            && ui.is_enabled() && ui.is_visible() && crate::bigpicture::handoff::focused(ctx)
+            && ctx.current_pass_index() == 0 && !ctx.will_discard()
+            && button.is_finite() && button.is_positive() && clip.contains_rect(button))
+            .map(|source| source.with((rect_bits(row), rect_bits(button), rect_bits(clip),
+                ctx.pixels_per_point().to_bits(), i18n::language().steam_name())));
+        let prior = ctx.data(|d| d.get_temp::<(u64, Id, bool, bool)>(painted));
+        let lost_logical_focus = prior.is_some_and(|(_, _, focused, _)| focused && !hit.focused);
+        let stable = !lost_logical_focus && current.is_some_and(|now| prior.is_some_and(|(seen, old, _, _)|
+            seen.checked_add(1) == Some(frame) && old == now));
+        // A newly eligible presentation must actually see a neutral frame
+        // before arming either a contact or Enter/A, even if the old edge
+        // repeats while the readback becomes available.
+        let neutral = !hit.activated && ui.input(|i| !i.pointer.primary_pressed() && !i.pointer.primary_down()
+            && !i.pointer.primary_released() && !i.key_down(egui::Key::Enter) && !i.key_down(egui::Key::Space));
+        let ready = stable && prior.is_some_and(|(_, _, _, armed)| armed);
+        ctx.data_mut(|d| {
+            if let Some(scope) = current { d.insert_temp(painted, (frame, scope, hit.focused, ready || neutral)); }
+            else { d.remove::<(u64, Id, bool, bool)>(painted); }
+            // A disabled/hidden/replaced presentation may have no pointer
+            // event at all. Retire its exact old contact regardless, without
+            // touching another control's lease.
+            if !ready && d.get_temp::<W21BodyPointer>(pointer_key).is_some_and(|old| old.id == id) {
+                d.remove::<W21BodyPointer>(pointer_key);
+            }
+        });
+        if !ready {
+            if current.is_some() { ctx.request_repaint(); }
+            if hit.activated { let _ = self.first_edge(ctx); }
+            return W21BodyActivation::None;
+        }
+        let scoped = W21BodyInput { native: true, active: true,
+            scrolling: self.scrolling, direction: self.direction, clip,
+            reveal: std::cell::Cell::new(None) };
+        let picked = scoped.activate_scoped(ui, id, hit, row, Some(button), clip, current);
+        if let Some(target) = scoped.reveal.get() { self.reveal.set(Some(target)); }
+        match picked {
+            W21BodyActivation::Confirm if !prior.is_some_and(|(_, _, focused, _)| focused) => W21BodyActivation::None,
+            other => other,
+        }
+    }
+
     pub(super) fn activate(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>) -> W21BodyActivation {
         self.activate_scoped(ui, id, hit, row, control, self.clip, None)
     }
@@ -6307,6 +6363,106 @@ mod w21_settings_body_tests {
                 assert!(ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(cue)).is_none());
             });
             textures.finish(&mut out);
+        }
+    }
+
+    #[test]
+    fn m35g_hotkey_card_disabled_release_requires_a_new_eligible_contact() {
+        let clip = r(0., 0., 340., 240.);
+        let row = r(20., 30., 300., 72.);
+        let button = r(170., 45., 130., 42.);
+        let id = Id::new(("bp-set-row", OVERLAY, "synthetic-hotkey"));
+        let other = Id::new("same-label-other-hotkey");
+        let source = id.with("first-owner-visit");
+        let replacement = id.with("replacement-owner-visit");
+        let point = button.center();
+        let press = |pressed| egui::Event::PointerButton { pos: point,
+            button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        // 0 stable click; 1 unavailable on down; 2 disabled while held;
+        // 3 covered/unfocused; 4 same-key replacement; 5 scrolling;
+        // 6 clipped target; 7 lost logical focus; 8 unpainted frame.
+        for scenario in 0..=8 {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut focus = Focus::default();
+            let mut hits = Vec::new();
+            let mut tick = |events: Vec<egui::Event>, available: Option<Id>, active: bool,
+                scrolling: bool, visible: Rect, focused: bool, paint: bool| {
+                let mut accepted = W21BodyActivation::None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), focused: active,
+                    events, ..Default::default() }, |ui| {
+                    if !paint { return; }
+                    let mut body = input(clip, scrolling, None);
+                    body.active = active;
+                    focus.begin(ui, None, false);
+                    focus.current = Some(if focused { id } else { other });
+                    let hit = body.focus_item(&mut focus, ui, id, row, visible);
+                    accepted = body.activate_hotkey_card(ui, id, &hit, row, button, visible, available);
+                    focus.end(&[id, other], id);
+                });
+                textures.finish(&mut out);
+                hits.push(accepted == W21BodyActivation::Pointer);
+            };
+            tick(vec![egui::Event::PointerMoved(point)], Some(source), true, false, clip, true, true);
+            tick(vec![press(true)], if scenario == 1 { None } else { Some(source) },
+                true, false, clip, true, true);
+            tick(Vec::new(), if matches!(scenario, 1 | 2) { None } else if scenario == 4 { Some(replacement) } else { Some(source) },
+                scenario != 3, scenario == 5, if scenario == 6 { r(0., 0., 240., 240.) } else { clip },
+                scenario != 7, scenario != 8);
+            let restored = if scenario == 4 { replacement } else { source };
+            tick(vec![press(false)], Some(restored), true, false, clip, true, true);
+            // Warm current eligible presentation and use a completely fresh
+            // contact. It opens once, never twice from the old release.
+            tick(Vec::new(), Some(restored), true, false, clip, true, true);
+            tick(vec![press(true)], Some(restored), true, false, clip, true, true);
+            tick(vec![press(false)], Some(restored), true, false, clip, true, true);
+            tick(Vec::new(), Some(restored), true, false, clip, true, true);
+            assert_eq!(hits, [false, false, false, scenario == 0, false, false, true, false],
+                "hotkey contact scenario {scenario}");
+        }
+    }
+
+    #[test]
+    fn m35g_hotkey_card_confirm_requires_current_focused_presentation() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let clip = r(0., 0., 340., 240.);
+        let row = r(20., 30., 300., 72.);
+        let button = r(170., 45., 130., 42.);
+        let id = Id::new(("bp-set-row", OVERLAY, "synthetic-hotkey-confirm"));
+        let source = id.with("same-owner-visit");
+        // A/Enter are already normalized to Hit::activated in Settings.
+        // A denied edge or held old presentation must not activate a new card.
+        for (available, focused, confirm, expected) in [
+            (false, true, true, false),
+            (true, true, true, false),
+            (true, true, true, false), // old held/repeated A/Enter must not rearm
+            (true, true, false, false),
+            (true, true, true, true),
+            (true, false, true, false),
+            (true, true, true, false),
+            (true, true, false, false),
+            (true, true, true, true),
+        ] {
+            let mut accepted = false;
+            let mut repeated = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), focused: true,
+                ..Default::default() }, |ui| {
+                let body = input(clip, false, None);
+                let hit = Hit { focused, activated: confirm, glow: 0.0, response: None };
+                let scope = available.then_some(source);
+                accepted = body.activate_hotkey_card(ui, id, &hit, row, button, clip, scope) == W21BodyActivation::Confirm;
+                if accepted {
+                    // A repeated pass/contact in the same frame is not a
+                    // second route to an editor. No real effect is invoked.
+                    repeated = body.activate_hotkey_card(ui, id, &hit, row, button, clip, scope) != W21BodyActivation::None;
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(accepted, expected);
+            assert!(!repeated);
         }
     }
 

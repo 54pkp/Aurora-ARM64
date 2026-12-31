@@ -9557,9 +9557,20 @@ mod row_renderer {
                                 paint::line(&p.with_clip_rect(button.intersect(row_clip)),button.center(),
                                     Align2::CENTER_CENTER,&caption,field_label_font.clone(),button_ink,
                                     (button.width()-12.0*u).max(1.0));
-                                dispatch_body(&child,&mut picked,f.actions,id,&hit,shown,Some(button),
-                                    available && !skin_overlay && child.is_enabled()
-                                        && !child.ctx().will_discard() && row_clip.contains_rect(button),None,act);
+                                // Do not let the same-ID disabled card arm the
+                                // ordinary contact before the availability check.
+                                // Keep original access/effect; only present and
+                                // activate a fresh eligible parent-card gesture.
+                                let source = (available && !skin_overlay).then(|| id.with((
+                                    "hotkey-card", bp.page_focus_epoch, bp.page_since.to_bits(),
+                                    f.app.state.steam_id, f.app.state.launch_epoch, &caption,
+                                )));
+                                let activation = body_input.activate_hotkey_card(&child, id, &hit,
+                                    shown, button, row_clip.intersect(p.clip_rect()), source);
+                                if activation != Activation::None {
+                                    route_settings_action(&mut picked, f.actions, true, None, act);
+                                    body_input.confirm(child.ctx(), activation);
+                                }
                             }
                             continue;
                         }
