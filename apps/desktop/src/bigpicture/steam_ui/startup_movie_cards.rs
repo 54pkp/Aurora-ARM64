@@ -81,13 +81,27 @@ impl MovieCard {
         }
     }
 
+    // The current exact cache row owns Cancel/Retry. A recent playback
+    // failure is a separate runtime cooldown, not the status of a new
+    // download attempt. Normalize only the presentation conflict; the
+    // caller retains the original source and its expiry/repaint behavior.
+    pub(super) fn presentation_source(self, source: crate::bigpicture::startup_movie::CardSourceStatus)
+        -> crate::bigpicture::startup_movie::CardSourceStatus {
+        use crate::bigpicture::startup_movie::CardSourceStatus;
+        match (self, source) {
+            (Self::OwnedCached(_, CacheStatus::Downloading | CacheStatus::Failed, _),
+                CardSourceStatus::RecentFailure(_)) => CardSourceStatus::Unknown,
+            (_, source) => source,
+        }
+    }
+
     pub(super) fn note(self, status: crate::bigpicture::startup_movie::CardSourceStatus) -> String {
         use crate::bigpicture::startup_movie::CardSourceStatus;
         if self == Self::Default {
             return t!("Default").into();
         }
         let cached_only = t!("Cached; this format isn't supported offline.");
-        let status: String = match (self, status) {
+        let status: String = match (self, self.presentation_source(status)) {
             (_, CardSourceStatus::RecentFailure(_)) => t!("Could not play startup movie.").into(),
             (Self::UnavailableCached(..), _)
             | (Self::OwnedCached(_, CacheStatus::CachedOnly, _), CardSourceStatus::Missing) => {
@@ -506,8 +520,19 @@ mod tests {
             );
             let card = MovieCard::from_key(key).unwrap();
             assert!(card.enabled());
-            assert!(card.note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown).contains(expected_fragment.as_str()));
-            assert_eq!(MovieCard::from_key(other_key), Some(MovieCard::Owned(7)));
+            use crate::bigpicture::startup_movie::CardSourceStatus as Source;
+            assert!(card.note(Source::Unknown).contains(expected_fragment.as_str()));
+            let recent=Source::RecentFailure(std::time::Duration::from_secs(2));
+            if matches!(status,CacheStatus::Downloading|CacheStatus::Failed) {
+                assert_eq!(card.note(recent),card.note(Source::Unknown));
+                assert!(card.note(recent).contains(expected_fragment.as_str()));
+            } else {
+                assert!(card.note(recent).contains(t!("Could not play startup movie.")));
+            }
+            let other=MovieCard::from_key(other_key).unwrap();
+            assert_eq!(other, MovieCard::Owned(7));
+            assert!(other.note(Source::Unknown).contains(t!("Download status not confirmed")));
+            assert!(other.note(recent).contains(t!("Could not play startup movie.")));
             if status == CacheStatus::Downloaded {
                 let offline_art = card.art(None).expect("cached offline poster");
                 assert!(offline_art.starts_with(crate::image_cache::CACHED_ART_PREFIX));
@@ -904,9 +929,32 @@ mod tests {
                             layout.paint(ui, &painter, row, card, checked, focused, Some(&inventory));
                             y = row.bottom() + 6.0;
                         }
+                        // No actual media/source lookup: these synthetic current
+                        // cache attempts have only an ordinary placeholder.
+                        let prior=crate::bigpicture::startup_movie::CardSourceStatus::RecentFailure(
+                            std::time::Duration::from_secs(2));
+                        for (id,cache) in [(71,CacheStatus::Downloading),(72,CacheStatus::Failed)] {
+                            let card=MovieCard::OwnedCached(id,cache,91);
+                            let layout=Layout::new(&painter,width,scale,&long_name,card.note(prior),
+                                tf.clone(),hf.clone());
+                            let row=Rect::from_min_size(pos2(origin.x,y),vec2(width,layout.height));
+                            let art=layout.geo.art(row);
+                            assert!(row.contains_rect(art));
+                            assert!(layout.geo.text_left+layout.geo.text_width <=
+                                art.left()-row.left()-layout.geo.inset+0.01);
+                            layout.paint(ui,&painter,row,card,false,false,None);
+                            y=row.bottom()+6.0;
+                        }
                     },
                 );
                 textures.finish(&mut out);
+
+                for (id,cache) in [(71,CacheStatus::Downloading),(72,CacheStatus::Failed)] {
+                    let expected=MovieCard::OwnedCached(id,cache,91)
+                        .note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown);
+                    assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,
+                        egui::Shape::Text(text) if text.galley.job.text==expected)));
+                }
 
                 // Ready intro aligns flush-left with the column origin.
                 let intro_title = out.shapes.iter().find_map(|s| match &s.shape {
