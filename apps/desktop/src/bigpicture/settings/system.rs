@@ -1879,7 +1879,11 @@ fn decode_steam_clock(text: &str) -> Option<SteamClockPreference> {
 }
 
 fn load_steam_clock(path: &std::path::Path) -> std::io::Result<SteamClockPreference> {
-    match steam_read_small_regular(path, 4096) {
+    decode_steam_clock_readback(steam_read_small_regular(path, 4096))
+}
+
+fn decode_steam_clock_readback(read: std::io::Result<String>) -> std::io::Result<SteamClockPreference> {
+    match read {
         Ok(text) => decode_steam_clock(&text).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid launcher clock preference")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(SteamClockPreference::default()),
         Err(e) => Err(e),
@@ -1901,26 +1905,68 @@ fn steam_clock_storage_writable(path: &std::path::Path) -> bool {
     file_ok && parent_ok
 }
 
-fn steam_clock_cache() -> &'static std::sync::Mutex<(SteamClockPreference, bool)> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<(SteamClockPreference, bool)>> = std::sync::OnceLock::new();
+// The runtime fallback is not evidence that the preference is readable.
+// A corrupt/denied/unknown path may keep the clock running, but it cannot
+// produce a selected zone or a displayed ON/OFF value in Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SteamClockReadback {
+    preference: SteamClockPreference,
+    known: bool,
+    writable: bool,
+}
+
+impl SteamClockReadback {
+    fn confirmed(preference: SteamClockPreference, writable: bool) -> Self {
+        Self { preference, known:true, writable }
+    }
+
+    fn refresh(&mut self, loaded: Option<(SteamClockPreference,bool)>) {
+        if let Some((preference,writable))=loaded {
+            *self=Self::confirmed(preference,writable);
+        } else {
+            // Keep the last runtime fallback, but withdraw its settings
+            // authority until a successful readback confirms a value.
+            self.known=false;
+            self.writable=false;
+        }
+    }
+
+    fn can_edit(self, shown: SteamClockPreference) -> bool {
+        self.known && self.writable && self.preference==shown
+    }
+}
+
+#[cfg(not(test))]
+fn read_steam_clock_state() -> Option<(SteamClockPreference,bool)> {
+    let path=steam_clock_path()?;
+    let preference=load_steam_clock(&path).ok()?;
+    Some((preference,steam_clock_storage_writable(&path)))
+}
+
+fn steam_clock_cache() -> &'static std::sync::Mutex<SteamClockReadback> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SteamClockReadback>> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| {
         // Unit/headless fixtures must not load a real user's clock data.
         #[cfg(test)]
-        let loaded = (SteamClockPreference::default(), true);
+        let loaded = SteamClockReadback::confirmed(SteamClockPreference::default(),true);
         #[cfg(not(test))]
-        let loaded = steam_clock_path().and_then(|p| load_steam_clock(&p).ok().map(|pref| (pref, steam_clock_storage_writable(&p)))).unwrap_or_default();
+        let loaded = {
+            let mut state=SteamClockReadback::default();
+            state.refresh(read_steam_clock_state());
+            state
+        };
         std::sync::Mutex::new(loaded)
     })
 }
 
-fn steam_clock_preference() -> (SteamClockPreference, bool) {
+fn steam_clock_preference() -> SteamClockReadback {
     *steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl BigPicture {
     /// Read the launcher hour cycle without changing the host clock or time zone.
     pub(crate) fn launcher_clock_uses_24h() -> bool {
-        steam_clock_preference().0.use_24h
+        steam_clock_preference().preference.use_24h
     }
 }
 
@@ -1936,35 +1982,36 @@ fn save_steam_clock_at(path: &std::path::Path, previous: SteamClockPreference, n
 }
 
 #[cfg(not(test))]
-fn persist_steam_clock(next: SteamClockPreference) -> bool {
+fn persist_steam_clock(shown: SteamClockPreference, next: SteamClockPreference) -> bool {
     let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(path) = steam_clock_path() else { return false; };
-    if !state.1 || !steam_clock_storage_writable(&path) { state.1 = false; return false; }
+    let Some(path) = steam_clock_path() else { state.refresh(None); return false; };
+    if !state.can_edit(shown) { return false; }
+    if !steam_clock_storage_writable(&path) { state.refresh(None); return false; }
     // Ensure the app's own private config directory only on explicit mutation.
-    if path.parent() != Some(client::store::config_dir().as_path()) { return false; }
-    if !save_steam_clock_at(&path, state.0, next) {
-        state.1 = false;
+    if path.parent() != Some(client::store::config_dir().as_path()) { state.refresh(None); return false; }
+    if !save_steam_clock_at(&path, state.preference, next) {
+        state.refresh(None);
         return false;
     }
-    *state = (next, true);
+    *state = SteamClockReadback::confirmed(next,true);
     true
 }
 
 // Generic UI unit tests must not write a production profile; persistence itself
 // is exercised through save_steam_clock_at with an isolated temporary path.
 #[cfg(test)]
-fn persist_steam_clock(_: SteamClockPreference) -> bool { false }
+fn persist_steam_clock(_: SteamClockPreference, _: SteamClockPreference) -> bool { false }
 
-fn steam_clock_for_settings() -> (SteamClockPreference, bool) {
+fn steam_clock_for_settings() -> SteamClockReadback {
     #[cfg(not(test))]
     {
         static LAST_RETRY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
         let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if !state.1 {
+        if !state.writable {
             let mut retry = LAST_RETRY.lock().unwrap_or_else(|e| e.into_inner());
             if retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
                 *retry = Some(Instant::now());
-                if let Some(loaded) = steam_clock_path().and_then(|p| load_steam_clock(&p).ok().map(|pref| (pref, steam_clock_storage_writable(&p)))) { *state = loaded; }
+                state.refresh(read_steam_clock_state());
             }
         }
         *state
@@ -1973,15 +2020,30 @@ fn steam_clock_for_settings() -> (SteamClockPreference, bool) {
     { steam_clock_preference() }
 }
 
-fn steam_clock_note(available: bool) -> &'static str {
-    if !available {
-        return steam_system_text("Launcher preference unavailable; system time is unchanged.", "Préférence Aurora indisponible ; l’heure système ne change pas.", "Preferencia Aurora no disponible; la hora del sistema no cambia.", "Настройка Aurora недоступна; системное время не меняется.", "启动器偏好不可用；系统时间不变。");
-    }
-    steam_system_text("Saved in Aurora only; system time is unchanged.", "Enregistré dans Aurora uniquement ; l’heure système ne change pas.", "Guardado solo en Aurora; la hora del sistema no cambia.", "Сохраняется только в Aurora; системное время не меняется.", "仅保存在 Aurora，不更改系统时间。")
+fn steam_clock_unknown_note() -> &'static str {
+    steam_system_text("Launcher preference unavailable; system time is unchanged.",
+        "Préférence Aurora indisponible ; l’heure système ne change pas.",
+        "Preferencia Aurora no disponible; la hora del sistema no cambia.",
+        "Настройка Aurora недоступна; системное время не меняется.",
+        "启动器偏好不可用；系统时间不变。")
 }
 
-fn apply_steam_clock(f: &mut Frame, ctx: &egui::Context, next: SteamClockPreference) {
-    if f.app.demo || !persist_steam_clock(next) {
+fn steam_clock_note(available: bool) -> &'static str {
+    if !available {
+        return steam_system_text("Launcher preference read-only; system time is unchanged.",
+            "Préférence Aurora en lecture seule ; l’heure système ne change pas.",
+            "Preferencia Aurora de solo lectura; la hora del sistema no cambia.",
+            "Настройка Aurora доступна только для чтения; системное время не меняется.",
+            "启动器偏好只读；系统时间不变。");
+    }
+    steam_system_text("Saved in Aurora only; system time is unchanged.",
+        "Enregistré dans Aurora uniquement ; l’heure système ne change pas.",
+        "Guardado solo en Aurora; la hora del sistema no cambia.",
+        "Сохраняется только в Aurora; системное время не меняется.",
+        "仅保存在 Aurora，不更改系统时间。")
+}
+fn apply_steam_clock(f: &mut Frame, ctx: &egui::Context, shown: SteamClockPreference, next: SteamClockPreference) {
+    if f.app.demo || !persist_steam_clock(shown,next) {
         f.actions.push(Action::Toast(t!("Action failed").into()));
     }
     ctx.request_repaint();
@@ -2013,12 +2075,12 @@ fn steam_launcher_clock_text(
 
 impl SettingsState {
     pub(super) fn insert_gap2_launcher_timezone(&self, rows: &mut Vec<Row>) {
-        let (pref, _) = steam_clock_preference();
-        insert_gap2_clock_row(rows, || steam_launcher_only_timezone_row(pref));
+        let state = steam_clock_preference();
+        insert_gap2_clock_row(rows, || steam_launcher_timezone_readback(state));
     }
 
     pub(in crate::bigpicture) fn gap2_session_clock(&self, system_hm: &str) -> Option<String> {
-        let (pref, _) = steam_clock_preference();
+        let pref = steam_clock_preference().preference;
         steam_launcher_clock_text(pref, system_hm, || {
             Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
         })
@@ -2055,6 +2117,15 @@ pub(super) fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
 
 pub(super) fn gap2_timezone_row(current: usize) -> Row {
     steam_persisted_timezone_row(SteamClockPreference { zone: current, ..SteamClockPreference::default() }, true)
+}
+
+fn steam_clock_unknown_row(label: &str) -> Row {
+    Row::Info { label:label.into(),value:format!("{} · {}",t!("Unknown"),steam_clock_unknown_note()) }
+}
+
+fn steam_launcher_timezone_readback(state: SteamClockReadback) -> Row {
+    if state.known { steam_launcher_only_timezone_row(state.preference) }
+    else { steam_clock_unknown_row(t!("Launcher clock time zone")) }
 }
 
 fn steam_launcher_only_timezone_row(pref: SteamClockPreference) -> Row {
@@ -2120,11 +2191,13 @@ fn steam_persisted_timezone_row(pref: SteamClockPreference, available: bool) -> 
     }
     choice("sys-launcher-clock-zone", t!("Launcher clock time zone"), steam_clock_note(true),
         labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
-            |bp, f, ctx, change| {
+            move |bp, f, ctx, change| {
                 if bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
-                let (mut next, _) = steam_clock_preference();
+                let state = steam_clock_preference();
+                if !state.can_edit(pref) { return; }
+                let mut next=state.preference;
                 next.zone = change.index(GAP2_CLOCK_ZONES.len(), next.zone);
-                apply_steam_clock(f, ctx, next);
+                apply_steam_clock(f, ctx, pref,next);
             }))
 }
 
@@ -2193,8 +2266,15 @@ fn steam_system_identity_rows(
 }
 
 // Show observed device facts. Package/build diagnostics remain available in the other skin.
+#[cfg(test)]
 fn steam_system_controls(
     pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: update_channels::UpdateRows,
+) -> Vec<Row> {
+    steam_system_controls_readback(SteamClockReadback::confirmed(pref,clock_available),hw,updates)
+}
+
+fn steam_system_controls_readback(
+    clock: SteamClockReadback, hw: Option<&HardwareProbeSnapshot>, updates: update_channels::UpdateRows,
 ) -> Vec<Row> {
     let info = |label: &str, value: &str| Row::Info { label: label.into(), value: value.into() };
     let mut rows = vec![interface_language_row(true)];
@@ -2206,14 +2286,22 @@ fn steam_system_controls(
     rows.extend(updates.beta);
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     rows.push(Row::SystemGroupHeading { group: SystemGroup::Clock });
-    rows.push(toggle_enabled("sys-clock-24h", t!("24-hour clock"), steam_clock_note(clock_available),
-        pref.use_24h, clock_available, act(|bp, f, ctx| {
-            if bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
-            let (mut next, _) = steam_clock_preference();
-            next.use_24h = !next.use_24h;
-            apply_steam_clock(f, ctx, next);
-        })));
-    rows.push(steam_persisted_timezone_row(pref, clock_available));
+    if clock.known {
+        let pref=clock.preference;
+        rows.push(toggle_enabled("sys-clock-24h", t!("24-hour clock"), steam_clock_note(clock.writable),
+            pref.use_24h, clock.writable, act(move |bp, f, ctx| {
+                if bp.in_game() || bp.page() != Page::Settings || bp.settings.section != SYSTEM { return; }
+                let state=steam_clock_preference();
+                if !state.can_edit(pref) { return; }
+                let mut next=state.preference;
+                next.use_24h = !next.use_24h;
+                apply_steam_clock(f, ctx, pref,next);
+            })));
+        rows.push(steam_persisted_timezone_row(pref,clock.writable));
+    } else {
+        rows.push(steam_clock_unknown_row(t!("24-hour clock")));
+        rows.push(steam_clock_unknown_row(t!("Launcher clock time zone")));
+    }
     // Managed Aurora extras retain their stable IDs and actions, but never
     // displace the official controls ahead of the time-zone field.
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -2387,8 +2475,9 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let screen = ctx.content_rect().size();
     let (wake, now) = poll_hardware_probe(&mut bp.settings, f, ctx);
     if steam_skin && !bp.in_game() {
-        let (pref, available) = steam_clock_for_settings();
-        return steam_system_controls(pref, available && !f.app.demo,
+        let mut clock = steam_clock_for_settings();
+        clock.writable &= !f.app.demo;
+        return steam_system_controls_readback(clock,
             bp.settings.hw_probe.as_ref().and_then(|(_, h)| h.system_snapshot_at(wake)),
             update_channels::rows(ctx, bp.page_focus_epoch));
     }
@@ -16494,6 +16583,94 @@ mod uiw06_system_controls {
             r#"{"version":1,"use_24h":false,"zone":0,"unknown":true}"#,
         ] { assert_eq!(decode_steam_clock(raw), None); }
         assert_eq!(gap2_clock_at(4, 16 * 3600).as_deref(), Some("00:00"));
+    }
+
+    #[test]
+    fn w53_m35g_clock_unknown_is_not_runtime_fallback_or_known_readonly() {
+        use std::io::ErrorKind;
+        for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::English] {
+            crate::builtin::with_language(lang,|| {
+                let initial=SteamClockPreference::default();
+                let beijing=SteamClockPreference { zone:4, ..initial };
+                let singapore=SteamClockPreference { use_24h:false,zone:5,..initial };
+                let rows=|state| steam_system_controls_readback(state,None,update_channels::UpdateRows::default());
+                let assert_unknown=|state:SteamClockReadback| {
+                    assert!(!state.known && !state.writable);
+                    assert!(!state.can_edit(initial) && !state.can_edit(beijing));
+                    let mut projected=rows(state);
+                    for name in [t!("24-hour clock"),t!("Launcher clock time zone")] {
+                        assert!(projected.iter().any(|row| matches!(row,Row::Info{label,value}
+                            if label==name && value.starts_with(t!("Unknown")) && value.contains(steam_clock_unknown_note()))));
+                    }
+                    assert!(!projected.iter().any(|row| match row {
+                        Row::Toggle{key,..}|Row::Choice{key,..}=>matches!(key.as_str(),"sys-clock-24h"|"sys-launcher-clock-zone"),
+                        _=>false,
+                    }));
+                    let len=projected.len();
+                    insert_gap2_clock_row(&mut projected,||panic!("unknown row must not gain an action"));
+                    assert_eq!(projected.len(),len);
+                    assert!(matches!(steam_launcher_timezone_readback(state),Row::Info{value,..}
+                        if value.starts_with(t!("Unknown")) && !value.contains(i18n::tr(GAP2_CLOCK_ZONES[0].0))));
+                };
+                let mut state=SteamClockReadback::default();
+                assert_eq!(state.preference,initial);
+                assert_unknown(state); // unavailable config path, not a verified first run
+                for read in [Ok("broken json".to_owned()),Err(ErrorKind::PermissionDenied.into()),
+                    Err(ErrorKind::InvalidData.into())] {
+                    let observed=decode_steam_clock_readback(read);
+                    assert!(observed.is_err());
+                    state.refresh(observed.ok().map(|pref|(pref,true)));
+                    assert_eq!(state.preference,initial);
+                    assert_unknown(state);
+                }
+
+                // A genuine missing file has the established first-run
+                // default, unlike missing path information or read errors.
+                let missing=decode_steam_clock_readback(Err(ErrorKind::NotFound.into())).unwrap();
+                assert_eq!(missing,initial);
+                state.refresh(Some((missing,true)));
+                assert!(state.can_edit(initial));
+                let known=rows(state);
+                assert!(known.iter().any(|row|matches!(row,Row::Toggle{key,on:true,enabled:true,..}
+                    if key=="sys-clock-24h")));
+                assert!(known.iter().any(|row|matches!(row,Row::Choice{key,step,..}
+                    if key=="sys-launcher-clock-zone" && step.menu.as_ref().is_some_and(|m|m.selected==Some(0)))));
+
+                // Confirmed but read-only Beijing exposes the real value, with
+                // the original disabled toggle and no zone picker.
+                state.refresh(Some((beijing,false)));
+                assert!(!state.can_edit(beijing));
+                let readonly=rows(state);
+                assert!(readonly.iter().any(|row|matches!(row,Row::Toggle{key,on:true,enabled:false,..}
+                    if key=="sys-clock-24h")));
+                assert!(readonly.iter().any(|row|matches!(row,Row::Info{label,value}
+                    if label==t!("Launcher clock time zone") && value.contains(i18n::tr(GAP2_CLOCK_ZONES[4].0))
+                        && value.contains(steam_clock_note(false)))));
+                assert!(!readonly.iter().any(|row|matches!(row,Row::Choice{key,..} if key=="sys-launcher-clock-zone")));
+                assert!(matches!(steam_launcher_timezone_readback(state),Row::Info{value,..}
+                    if value.contains(i18n::tr(GAP2_CLOCK_ZONES[4].0))));
+
+                // Loss of readback retires old input but leaves the runtime
+                // clock's last fallback intact. A repaired 12h+Singapore
+                // readback is a distinct choice (same UTC offset as Beijing).
+                state.refresh(None);
+                assert_eq!(state.preference,beijing);
+                assert_unknown(state);
+                let repaired=decode_steam_clock_readback(Ok(serde_json::to_string(&singapore).unwrap())).unwrap();
+                state.refresh(Some((repaired,true)));
+                assert!(state.can_edit(singapore));
+                assert!(!state.can_edit(beijing) && !state.can_edit(initial));
+                let repaired_rows=rows(state);
+                assert!(repaired_rows.iter().any(|row|matches!(row,Row::Toggle{key,on:false,enabled:true,..}
+                    if key=="sys-clock-24h")));
+                assert!(repaired_rows.iter().any(|row|matches!(row,Row::Choice{key,value,step,..}
+                    if key=="sys-launcher-clock-zone" && value==i18n::tr(GAP2_CLOCK_ZONES[5].0)
+                        && step.menu.as_ref().is_some_and(|m|m.selected==Some(5)))));
+                assert!(matches!(steam_launcher_timezone_readback(state),Row::Info{value,..}
+                    if value.contains(i18n::tr(GAP2_CLOCK_ZONES[5].0))));
+                assert_eq!(gap2_clock_at(4,0),gap2_clock_at(5,0));
+            });
+        }
     }
 
     #[test]
