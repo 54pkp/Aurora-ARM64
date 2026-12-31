@@ -3048,6 +3048,31 @@ impl SettingsState {
     }
 }
 
+fn publish_native_keyboard_choice(
+    settings: &mut SettingsState, ctx: &egui::Context, before: &OskPreferences,
+    choice: NativeKeyboardChoice, save: impl FnOnce(&OskPreferences) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if !settings.osk_prefs_loaded { return Ok(()); }
+    let changed = match commit_native_keyboard_choice(&mut settings.osk_prefs, before, choice, save) {
+        Ok(changed) => changed,
+        Err(error) => {
+            // Retain the displayed/context snapshots on rejection, but do not
+            // leave Settings permanently stuck comparing against a stale row.
+            if matches!(choice, NativeKeyboardChoice::Current(_)) { settings.osk_prefs_loaded = false; }
+            return Err(error);
+        }
+    };
+    if changed {
+        // Do not replay a queued pulse after confirming a new level.
+        #[cfg(not(test))]
+        if matches!(choice, NativeKeyboardChoice::HapticStrength(_)) {
+            client::pads::retire_osk_haptics();
+        }
+        publish_osk_prefs(ctx, &settings.osk_prefs);
+    }
+    Ok(())
+}
+
 fn apply_native_keyboard_choice(
     bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context,
     visit: osk_position_dropdown::KeyboardPrefsVisit, before: &OskPreferences,
@@ -3057,17 +3082,12 @@ fn apply_native_keyboard_choice(
         || ctx.current_pass_index() != 0 || f.app.demo || f.app.exiting
         || osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx) != visit
     { return; }
-    match commit_native_keyboard_choice(&mut bp.settings.osk_prefs, before, choice, OskPreferences::save_confirmed) {
-        Ok(true) => {
-            // Do not replay a queued pulse after confirming a new level.
-            #[cfg(not(test))]
-            if matches!(choice, NativeKeyboardChoice::HapticStrength(_)) {
-                client::pads::retire_osk_haptics();
-            }
-            publish_osk_prefs(ctx, &bp.settings.osk_prefs);
-        }
-        Ok(false) => {}
-        Err(_) => f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into())),
+    let result = publish_native_keyboard_choice(&mut bp.settings, ctx, before, choice, |next| match choice {
+        NativeKeyboardChoice::Current(_) => OskPreferences::save_current_layout_confirmed(before, next),
+        _ => next.save_confirmed(),
+    });
+    if result.is_err() {
+        f.actions.push(Action::Toast(t!("Keyboard setting save could not be confirmed.").into()));
     }
 }
 
@@ -3661,15 +3681,45 @@ fn osk_trigger_clicks_row(
     )
 }
 
+fn ensure_keyboard_prefs(
+    settings: &mut SettingsState, ctx: &egui::Context,
+    visit: osk_position_dropdown::KeyboardPrefsVisit, now: f64,
+    load: impl FnOnce() -> std::io::Result<OskPreferences>,
+) -> bool {
+    if settings.osk_prefs_loaded { return true; }
+    type FailedRead = (osk_position_dropdown::KeyboardPrefsVisit, f64);
+    let key = Id::unique("osk-settings-failed-read");
+    if ctx.data(|d| d.get_temp::<FailedRead>(key))
+        .is_some_and(|(previous, at)| previous == visit && (0.0..1.0).contains(&(now - at)))
+    { return false; }
+    let Ok(prefs) = load() else {
+        // Don't reread a damaged file every paint pass. A new visit retries
+        // immediately; the current visit may recover when the file is repaired.
+        ctx.data_mut(|d| d.insert_temp(key, (visit, now)));
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        return false;
+    };
+    ctx.data_mut(|d| d.remove::<FailedRead>(key));
+    settings.osk_prefs = prefs;
+    settings.osk_prefs_loaded = true;
+    publish_osk_prefs(ctx, &settings.osk_prefs);
+    true
+}
+
 pub(super) fn keyboard_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context) -> Vec<Row> {
-    if !bp.settings.osk_prefs_loaded {
-        bp.settings.osk_prefs_loaded = true;
-        bp.settings.osk_prefs = OskPreferences::load_or_default();
-        publish_osk_prefs(ctx, &bp.settings.osk_prefs);
+    let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
+    if !ensure_keyboard_prefs(&mut bp.settings, ctx, visit, f.now, OskPreferences::load_for_settings) {
+        // Keep unrelated destinations available, but never render actionable
+        // preferences from the runtime's unverified default. Retry on refresh.
+        let mut rows = vec![Row::Info { label: t!("Keyboard").into(), value: t!("Unavailable").into() }];
+        if bp.is_steam_skin() && !bp.in_game() {
+            append_theme_points_rows(&mut rows, ThemePointsKind::Keyboard, bp, f, ctx);
+        }
+        quick_chat::append_rows(bp, ctx, &mut rows);
+        return rows;
     }
     let lang = i18n::language();
     let prefs = bp.settings.osk_prefs.clone().sanitized();
-    let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(bp, ctx);
     visit.publish(ctx);
 
     let native = bp.is_steam_skin() && !bp.in_game();
@@ -5011,6 +5061,51 @@ mod w52_osk_position_settings_tests {
             &mut prefs, &before, NativeKeyboardChoice::Current(OskInputLanguage::EnUsQwerty),
             |_| panic!("stale picker cannot write"),
         ).unwrap());
+    }
+
+    #[test]
+    fn w53_m33z_current_choice_rejection_keeps_root_and_overlay_and_bad_load_is_not_authority() {
+        use OskInputLanguage::{EnUsQwerty as En, RuRu as Ru, FrFrAzerty as Fr};
+        let ctx = egui::Context::default();
+        let overlay = egui::Context::default();
+        let mut bp = BigPicture::default();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic-keyboard.json");
+        let visit = osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp, &ctx);
+        let before = OskPreferences { enabled_languages: vec![En, Ru, Fr], current_layout: Some(En),
+            overlay_position: Some(OskPositionMode::DockTop), ..Default::default() };
+        publish_osk_prefs(&overlay, &before);
+        std::fs::write(&path, "{malformed").unwrap();
+        assert!(!ensure_keyboard_prefs(&mut bp.settings, &ctx, visit, 1.0, || OskPreferences::load_for_settings_at(&path)));
+        assert!(!ensure_keyboard_prefs(&mut bp.settings, &ctx, visit, 1.1,
+            || panic!("a failed read must not be retried on every paint")));
+        assert!(!bp.settings.osk_prefs_loaded);
+        assert!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))).is_none());
+        let choice = NativeKeyboardChoice::Current(Ru);
+        publish_native_keyboard_choice(&mut bp.settings, &ctx, &before, choice,
+            |_| panic!("an unconfirmed Settings state must not write")).unwrap();
+
+        std::fs::write(&path, before.to_json().unwrap()).unwrap();
+        assert!(ensure_keyboard_prefs(&mut bp.settings, &ctx, visit, 2.1, || OskPreferences::load_for_settings_at(&path)));
+        let mut latest = before.clone();
+        assert!(latest.disable_language(Ru));
+        std::fs::write(&path, latest.to_json().unwrap()).unwrap();
+        assert!(publish_native_keyboard_choice(&mut bp.settings, &ctx, &before, choice,
+            |next| OskPreferences::save_current_layout_confirmed_at(&path, &before, next)).is_err());
+        assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), latest);
+        assert!(!bp.settings.osk_prefs_loaded);
+        assert_eq!(bp.settings.osk_prefs, before);
+        for surface in [&ctx, &overlay] {
+            assert_eq!(surface.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))),
+                       Some(before.clone()));
+        }
+        assert!(ensure_keyboard_prefs(&mut bp.settings, &ctx, visit, 2.2, || OskPreferences::load_for_settings_at(&path)));
+        assert_eq!(bp.settings.osk_prefs, latest, "next frame can review the new membership");
+        assert!(publish_native_keyboard_choice(&mut bp.settings, &ctx, &latest, NativeKeyboardChoice::Current(Fr),
+            |_| Err(std::io::ErrorKind::InvalidData.into())).is_err());
+        assert_eq!(bp.settings.osk_prefs, latest);
+        assert_eq!(ctx.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(latest));
+        assert_eq!(overlay.data(|d| d.get_temp::<OskPreferences>(Id::unique(OSK_PREFS_CTX_KEY))), Some(before));
     }
 
     #[test]
