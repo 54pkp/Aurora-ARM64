@@ -104,7 +104,21 @@ pub(in super::super) fn repair_presented_projection(
 }
 
 
-#[derive(Clone, Copy)]
+/// Only visible, collapsed custom headers before the selected partition can
+/// witness the same-index placement change. An empty/offline group is absent
+/// from the projected sections, but its collapse state survives publication.
+fn preceding_collapsed_headers(roster: &FriendRoster, custom: &Collapse, partition: Partition) -> Vec<i32> {
+    if !roster.category_prefs.hide_offline_in_categories || custom.scope != roster.revision {
+        return Vec::new();
+    }
+    roster.sections.iter().take_while(|section| section.partition() != partition)
+        .filter_map(|section| match section.partition() {
+            Partition::Category(id) if section.revision == roster.revision && custom.ids.contains(&id) => Some(id),
+            _ => None,
+        }).collect()
+}
+
+#[derive(Clone)]
 struct PresentedCategoryRow {
     scope: Id,
     owner_login: (u64, u64),
@@ -114,6 +128,7 @@ struct PresentedCategoryRow {
     partition: Partition,
     member: u64,
     index: usize,
+    preceding_collapsed: Vec<i32>,
     rect: egui::Rect,
     clip: egui::Rect,
     scroll: (f32, f32),
@@ -121,7 +136,7 @@ struct PresentedCategoryRow {
 }
 
 impl PresentedCategoryRow {
-    fn id(self) -> Id { row_id(self.revision, self.partition, self.member) }
+    fn id(&self) -> Id { row_id(self.revision, self.partition, self.member) }
 }
 
 pub(in super::super) fn manual_reorder_scroll(ui:&Ui,stick:f32,other:bool) -> bool {
@@ -194,7 +209,8 @@ impl ReorderFrame {
                 && !section.collapsed(&bp.friends_collapsed,custom)
                 && member_live(section,old.member)
                 && section.row_by_focus.get(&old.id()).is_some_and(|&index|
-                    index!=old.index && section.members.get(index)==Some(&old.member))
+                    section.members.get(index)==Some(&old.member)
+                        && (index!=old.index || preceding_collapsed_headers(roster,custom,old.partition)!=old.preceding_collapsed))
                 && section.members.iter().filter(|&&sid|sid==old.member).count()==1));
         let retired=changed.is_some();
         if retired {
@@ -215,7 +231,7 @@ impl ReorderFrame {
     pub(in super::super) fn reveal_row(
         &mut self,bp:&mut BigPicture,ui:&Ui,id:Id,rect:egui::Rect,clip:egui::Rect,
     ) {
-        if !self.reveal.is_some_and(|old|old.id()==id) { return; }
+        if !self.reveal.as_ref().is_some_and(|old|old.id()==id) { return; }
         let Some(old)=self.reveal.take() else { return; };
         // Only vertical reveal can solve the actual paint geometry. Reject
         // resize/reflow, a still visible row, or an impossible full clip.
@@ -236,7 +252,8 @@ impl ReorderFrame {
     }
 
     pub(in super::super) fn observe_row(
-        &mut self,bp:&BigPicture,section:&super::super::FriendSectionOrder,member:u64,index:usize,
+        &mut self,bp:&BigPicture,roster:&FriendRoster,custom:&Collapse,
+        section:&super::super::FriendSectionOrder,member:u64,index:usize,
         rect:egui::Rect,clip:egui::Rect,live:bool,
     ) {
         if !self.presentable || !live || !matches!(section.partition(),Partition::Category(_))
@@ -245,7 +262,8 @@ impl ReorderFrame {
             || !positive_finite_rect(rect) || !positive_finite_rect(clip) {return;}
         let Some(revision)=self.revision else{return;};
         self.observed=Some(PresentedCategoryRow{scope:self.scope,owner_login:self.owner_login,revision,
-            stamp:self.stamp,frame:self.frame,partition:section.partition(),member,index,rect,clip,
+            stamp:self.stamp,frame:self.frame,partition:section.partition(),member,index,
+            preceding_collapsed:preceding_collapsed_headers(roster,custom,section.partition()),rect,clip,
             scroll:self.scroll,manual:self.manual||bp.focus.by_pointer||bp.focus.moved});
     }
 
@@ -350,7 +368,7 @@ fn w53_friend_category_reorder_live_rect_once_and_manual_scroll_wins() {
                         recovery.reveal_row(bp,ui,id,rect,clip);
                         let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
                         if gate.allow(id,rect,clip,&hit){permitted=Some(id);}
-                        if hit.focused {recovery.observe_row(bp,section,sid,k,rect,clip,live);}
+                        if hit.focused {recovery.observe_row(bp,roster,&collapse,section,sid,k,rect,clip,live);}
                     }
                     gate.finish(ui);
                     recovery.finish(bp,ui);
@@ -399,6 +417,128 @@ fn w53_friend_category_reorder_live_rect_once_and_manual_scroll_wins() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
+    use super::{Group, Member, project, InputGate};
+    use super::super::{FriendSectionOrder, Page, Tab};
+    use crate::{app::FriendCategoryPrefs, bigpicture::focus::Place};
+    use egui::{pos2, vec2, Rect, RawInput, Event, PointerButton, Modifiers};
+    let revision=(1,2,3,10);
+    let target=23;
+    let groups=[Group{id:2,name:"Same".into(),members:vec![11]},
+        Group{id:514,name:"Same".into(),members:vec![12]},
+        Group{id:258,name:"Same".into(),members:(17..35).collect()}];
+    let prefs=FriendCategoryPrefs{hide_offline_in_categories:true,hide_categorized_in_main:true};
+    let build=|stamp,revision,a:bool,c:bool| {
+        let members:Vec<_>=std::iter::once(Member{sid:11,offline:Some(!a),game_block:false})
+            .chain(std::iter::once(Member{sid:12,offline:Some(!c),game_block:false}))
+            .chain((17..35).map(|sid|Member{sid,offline:Some(false),game_block:false})).collect();
+        let projection=project(Some(revision),&groups,&members,prefs,true,false);
+        let sections=projection.groups.into_iter().map(|group| {
+            let mut s=FriendSectionOrder::from_members(None,group.members,Vec::new(),Vec::new());
+            s.category=Some((group.id,group.name));s.bind_revision(revision);s
+        }).collect();
+        FriendRoster{stamp,owner_login:(revision.0,revision.1),revision:Some(revision),category_prefs:prefs,
+            sections,online:18+usize::from(a)+usize::from(c),total:20,first:None}
+    };
+    let mut collapse=Collapse::default();collapse.observe(Some(revision),&groups);
+    assert!(collapse.toggle(2));assert!(collapse.toggle(514));
+    let screen=Rect::from_min_size(pos2(0.,0.),vec2(680.,300.));
+    let ctx=egui::Context::default();ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+    let mut textures=crate::test_textures::FrameTextures::default();let mut now=1.0;
+    // Case 0 shows a previously absent header; 1 hides one; 2 still fully
+    // visible; 3 changes which same-name header occupies identical space;
+    // 4 manual; 5 old pointer; 6 scope revision; 7 occluded; 8 changed clip;
+    // 9 unchanged projection; 10 prior row was not fully visible.
+    for case in 0..11 {
+        for scale in [1.0_f32,1.42,1.5] {
+            let old=build(10,revision,case==1||case==3,false);
+            let live_revision=if case==6{(1,3,4,10)}else{revision};
+            let next=build(11,live_revision,!(case==1||case==3||case==9),case==3);
+            let selected=old.sections.last().unwrap().row_id(target);
+            let destination=next.sections.last().unwrap().row_id(target);
+            let idx=*old.sections.last().unwrap().row_by_focus.get(&selected).unwrap();
+            assert_eq!(next.sections.last().unwrap().members[idx],target);
+            assert_eq!(idx,6);
+            let row_h=super::super::super::steam_skin_views::native_friend_row_height(scale,false);
+            let pitch=row_h+2.*scale;
+            let header_h=(44.*scale).max(super::super::super::paint::MIN_HIT_TARGET_PX);
+            let prefix_extent=header_h+10.*scale;
+            let unscrolled=8.+header_h+4.*scale+idx as f32*pitch
+                +(old.sections.len()-1) as f32*prefix_extent;
+            let desired_top=if case==1{2.}else if case==2||case==3{80.}
+                else if case==10{screen.bottom()-row_h/2.}else{screen.bottom()-row_h-2.};
+            let before=unscrolled-desired_top;
+            assert!(before>0.);
+            let mut bp=BigPicture::game_drawer();bp.switch_tab(Tab::Friends,0.1,true);
+            bp.focus.current=Some(selected);bp.scroller("page").pos=before;bp.scroller("page").target=before;
+            let scope=Id::new(("preceding-visibility",case,scale.to_bits(),revision));
+            let live_scope=if case==6{Id::new(("preceding-visibility",case,scale.to_bits(),live_revision))}else{scope};
+            let mut draw=|bp:&mut BigPicture,roster:&FriendRoster,scope:Id,presentable:bool,
+                stick:f32,confirm:bool,clip_change:bool,events:Vec<Event>| {
+                now+=0.1;let mut result=None;
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),time:Some(now),focused:true,events,..Default::default()},|ui| {
+                    bp.focus.begin(ui,None,confirm);
+                    let clip=screen.intersect(ui.clip_rect());let clip=if clip_change{clip.shrink(4.)}else{clip};
+                    let manual=manual_reorder_scroll(ui,stick,false);
+                    let mut recovery=ReorderFrame::begin_with(bp,ui,roster,&collapse,scope,presentable,manual,|_,_|true);
+                    let retired=recovery.retired();
+                    let mut gate=InputGate::begin(ui,scope,presentable,!retired);
+                    let pos=bp.scroller("page").pos;let mut sy=clip.top()+8.-pos;
+                    let mut permitted=None;let mut needed=pos;let mut fully_visible=false;
+                    for section in &roster.sections {
+                        let header=Rect::from_min_size(pos2(clip.left()+10.,sy),vec2(220.,header_h));
+                        if let Some(id)=section.header_id(){
+                            let hit=bp.focus.item(ui,id,header,clip,Place::Page);
+                            if gate.allow(id,header,clip,&hit){permitted=Some(id);}
+                            sy+=header_h+4.*scale;
+                        }
+                        if section.collapsed(&bp.friends_collapsed,&collapse){sy+=6.*scale;continue;}
+                        let focus_idx=bp.focus.current.and_then(|id|section.row_by_focus.get(&id).copied());
+                        for k in section.window(sy,row_h,pitch,30.*scale,clip,true,focus_idx){
+                            let sid=section.members[k];let id=section.row_id(sid);
+                            let rect=Rect::from_min_size(pos2(clip.left()+10.,section.row_y(k,sy,pitch,30.*scale)),vec2(220.,row_h));
+                            recovery.reveal_row(bp,ui,id,rect,clip);
+                            let hit=bp.focus.item(ui,id,rect,clip,Place::Page);
+                            if gate.allow(id,rect,clip,&hit){permitted=Some(id);}
+                            if hit.focused {recovery.observe_row(bp,roster,&collapse,section,sid,k,rect,clip,true);}
+                            if sid==target {
+                                fully_visible=clip.contains_rect(rect);
+                                needed=if rect.top()<clip.top(){rect.top()-clip.top()+pos}
+                                    else if rect.bottom()>clip.bottom(){rect.bottom()-clip.bottom()+pos}else{pos};
+                            }
+                        }
+                        sy+=section.members.len() as f32*pitch+12.*scale;
+                    }
+                    gate.finish(ui);recovery.finish(bp,ui);bp.focus.end(&[],Id::NULL);
+                    result=Some((retired,permitted,bp.scroller("page").target,needed,fully_visible));
+                });
+                textures.finish(&mut out);result.unwrap()
+            };
+            for _ in 0..3{let _=draw(&mut bp,&old,scope,true,0.,false,false,vec![]);}
+            let point=pos2(90.,desired_top+row_h/2.);
+            if case==5{let _=draw(&mut bp,&old,scope,true,0.,false,false,vec![Event::PointerMoved(point),
+                Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE}]);}
+            let events=if case==5{vec![Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE}]}else{vec![]};
+            let (retired,action,scroll,needed,visible)=draw(&mut bp,&next,live_scope,case!=7,if case==4{45.}else{0.},case!=9,case==8,events);
+            assert_eq!(retired,!(case==6||case==7||case==9),"case={case} scale={scale}");
+            assert!(action.is_none(),"old A/release never opens");
+            if case==0||case==1 {
+                assert!(!visible);assert!((scroll-needed).abs()<0.5);
+                assert!((scroll-before).abs()>0.5);
+                assert_eq!(bp.focus.current,Some(destination));assert!(!bp.focus.moved);
+                bp.scroller("page").pos=scroll;
+                let (again,old_action,second,_,shown)=draw(&mut bp,&next,live_scope,true,0.,true,false,vec![]);
+                assert!(!again&&old_action.is_none()&&shown);assert!((second-scroll).abs()<0.5);
+                let _=draw(&mut bp,&next,live_scope,true,0.,false,false,vec![]);
+                let (_,fresh,_,_,_)=draw(&mut bp,&next,live_scope,true,0.,true,false,vec![]);
+                assert_eq!(fresh,Some(destination));
+            } else {assert!((scroll-before).abs()<0.5,"no scroll steal case={case} scale={scale}");}
+            assert_eq!(bp.page(),Page::Tab(Tab::Friends));
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(in super::super) struct Origin {
     revision: Revision,

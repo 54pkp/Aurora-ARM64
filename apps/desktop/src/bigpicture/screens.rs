@@ -34146,7 +34146,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                             open_friend_category(bp, ui.ctx(), f.now, section, sid);
                         }
                         if hit.focused {
-                            reorder.observe_row(bp,section,sid,k,container,clip,section.still_live(&f.app.state,sid));
+                            reorder.observe_row(bp,&roster,&custom,section,sid,k,container,clip,section.still_live(&f.app.state,sid));
                             bp.focus.hide_ring();
                             if let Some(g) = f.app.state.personas.get(&sid).and_then(native_friend_app) {
                                 bp.bg_want = Some(g);
