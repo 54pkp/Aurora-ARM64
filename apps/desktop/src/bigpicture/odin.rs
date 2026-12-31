@@ -4746,6 +4746,7 @@ struct ToastOverlay {
     game_series: game_scaling::HudSeriesCursor,
     last_ppp: Option<u32>,
     last_hud_text_factor: Option<u32>,
+    last_managed_steam_hud_corner: Option<super::perf_hud_layout::HudCorner>,
     last_signature: NativeToastSignature,
     last_critical: Option<u8>,
     managed_output: Option<u64>,
@@ -5166,6 +5167,7 @@ impl ToastOverlay {
             game_series: Default::default(),
             last_ppp: None,
             last_hud_text_factor: None,
+            last_managed_steam_hud_corner: None,
             last_signature: Vec::new(),
             last_critical: None,
             managed_output: None,
@@ -5419,14 +5421,23 @@ impl ToastOverlay {
         };
         let target_ppp = layer_pixels_per_point(main);
         let text_factor = if steam && (hud_active || managed.is_some()) { hud_text_factor } else { 1.0 };
+        let managed_corner = match managed {
+            Some((ManagedHudTarget::Steam(_), level)) => {
+                Some(crate::overlay::managed_hud_corner(level, app.prefs.fps_counter))
+            }
+            _ => None,
+        };
+        // A presentation change needs a new frame, not a new lease or sample epoch.
         self.dirty |= self.last_ppp != Some(target_ppp.to_bits())
-            || self.last_hud_text_factor != Some(text_factor.to_bits());
+            || self.last_hud_text_factor != Some(text_factor.to_bits())
+            || self.last_managed_steam_hud_corner != managed_corner;
         if !self.slot || !self.dirty {
             return true;
         }
         self.dirty = false;
         self.last_ppp = Some(target_ppp.to_bits());
         self.last_hud_text_factor = Some(text_factor.to_bits());
+        self.last_managed_steam_hud_corner = managed_corner;
         self.ctx.set_pixels_per_point(target_ppp);
         let screen = Rect::from_min_size(
             Pos2::ZERO,
@@ -5449,7 +5460,7 @@ impl ToastOverlay {
         let mut managed_painted = false;
         let paint_started = self.managed_sample.paint_sample_armed(sample_epoch).then(Instant::now);
         let mut out = self.ctx.run_ui(raw, |ui| {
-            super::level_hud::publish_native_passive_text_factor(ui.ctx(), text_factor);
+            super::publish_passive_hud_text_factor(ui.ctx(), text_factor);
             let critical_rect = critical.and_then(|secs| SteamApp::paint_critical_battery_banner(ui.ctx(), t, secs, false).1);
             let occupied = hud.publish_exclusion(ui.ctx(), hud_now, !hud_active, steam);
             managed_draw = None;
@@ -5469,7 +5480,7 @@ impl ToastOverlay {
                                 scaler.hud_series_for_paint(&mut self.game_series, scope, layer, wake)
                             });
                             app.overlay.paint_managed_game_hud_layer(key, ui.ctx(), &app._rt,
-                                battery, temperatures, history.as_ref())
+                                battery, temperatures, history.as_ref(), managed_corner.unwrap_or_default())
                         },
                         ManagedHudTarget::Shortcut(key) => app.overlay.paint_managed_shortcut_hud_layer(
                             key, ui.ctx(), battery, temperatures),
@@ -6745,11 +6756,9 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
             tl.close();
         }
         let closing = tl.closing;
+        let hud_text_factor = bp.committed_perf_hud_text_factor();
         let accessibility = bp.settings.ensure_accessibility_loaded();
         let reduced = super::merged_decky_live_accessibility(&app.prefs, accessibility).0;
-        // The committed text setting is separate from the automatic view/DPR
-        // scale. Never pass its staged Settings preview or Auto restore value.
-        let hud_text_factor = accessibility.ui_text_scale_factor();
         // Mapping may have taken time; a retired or expired worker may not
         // paint the managed HUD or acknowledge its first presentation.
         let paint_foreground = managed_foreground && (foreground_live() || shortcut_live())

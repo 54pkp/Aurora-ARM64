@@ -2058,6 +2058,170 @@ mod w15_managed_game_hud_tests {
         assert!(overlay.managed_game_hud_receipt(key).is_none());
     }
 
+    fn managed_readback_test_frame<R>(
+        ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures,
+        ppp: f32,
+        mut paint: impl FnMut(&egui::Context, Rect) -> R,
+    ) -> (R, egui::FullOutput) {
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        let mut raw = egui::RawInput { screen_rect: Some(viewport), ..Default::default() };
+        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut value = None;
+        let mut out = ctx.run_ui(raw, |ui| {
+            value = Some(paint(ui.ctx(), ui.ctx().content_rect()));
+        });
+        textures.finish(&mut out);
+        (value.expect("HUD test pass executed"), out)
+    }
+
+    #[test]
+    fn w53_m34f_managed_hud_saved_corners_survive_hook_native_route_return() {
+        use crate::bigpicture::perf_hud_layout::{HudCorner, PerfHudSnapshot};
+        use crate::builtin::settings::FpsCorner;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut picture = crate::bigpicture::BigPicture::default();
+        picture.seed_perf_hud_accessibility(100, true);
+        let snap = PerfHudSnapshot { native_fps: Some(60.0), ..Default::default() };
+        let original = key();
+        let resumed = ManagedGameHudKey { output_generation: original.output_generation + 1, ..original };
+        let mut overlay = Overlay::native_hud_fixture();
+        overlay.game = Some((original.app_id, Instant::now()));
+        for (level, saved, anchor) in [
+            (PerfOverlayLevel::FpsOnly, FpsCorner::BottomRight, HudCorner::BottomRight),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::TopRight, HudCorner::TopRight),
+            (PerfOverlayLevel::FpsOnly, FpsCorner::Off, HudCorner::TopLeft),
+            (PerfOverlayLevel::HorizontalBar, FpsCorner::BottomRight, HudCorner::TopLeft),
+        ] {
+            let mut previous = None;
+            for (path, key) in [
+                (ManagedGameHudPath::NativeLayer, original),
+                (ManagedGameHudPath::Hook, original),
+                (ManagedGameHudPath::NativeLayer, resumed),
+            ] {
+                let bound = path == ManagedGameHudPath::Hook;
+                overlay.set_managed_game_hud_path(&ctx, Some(path));
+                overlay.sync_managed_game_hud(&ctx, Some(key), Some(level), true);
+                let launch = (key.app_id, key.launch_revision);
+                let ((draw, viewport), out) = managed_readback_test_frame(&ctx, &mut textures, 1.0,
+                    |ctx, viewport| {
+                        let draw = if bound {
+                            overlay.managed_game_hud.selection(key, true).and_then(|(level, _)| {
+                                paint_hook_perf_panel(ctx, &mut picture, level, &snap, saved, launch, [None; 2])
+                            })
+                        } else {
+                            crate::bigpicture::publish_passive_hud_text_factor(ctx,
+                                picture.committed_perf_hud_text_factor());
+                            overlay.paint_managed_game_hud_layer_with_snapshot(key, ctx,
+                                managed_hud_corner(level, saved), |_, _| snap.clone())
+                        };
+                        (draw, viewport)
+                    });
+                let panel = draw.expect("authorized managed route must paint").panel_rect;
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
+                assert!(viewport.contains_rect(panel));
+                assert_eq!(managed_hud_corner(level, saved), anchor);
+                if level == PerfOverlayLevel::HorizontalBar {
+                    assert!(panel.top() < viewport.center().y() && panel.width() > viewport.width() * 0.9);
+                } else {
+                    assert_eq!(panel.center().x() > viewport.center().x(), anchor != HudCorner::TopLeft);
+                    assert_eq!(panel.center().y() > viewport.center().y(), anchor == HudCorner::BottomRight);
+                }
+                if let Some(previous) = previous { assert_eq!(panel, previous); }
+                previous = Some(panel);
+            }
+            assert!(overlay.managed_game_hud_layer(original).is_none(), "old output may not repaint");
+        }
+        for (key, level, permitted) in [
+            (None, Some(PerfOverlayLevel::FpsOnly), true),
+            (Some(resumed), Some(PerfOverlayLevel::FpsOnly), false),
+            (Some(resumed), Some(PerfOverlayLevel::Off), true),
+        ] {
+            overlay.set_managed_game_hud_path(&ctx, Some(ManagedGameHudPath::NativeLayer));
+            overlay.sync_managed_game_hud(&ctx, key, level, permitted);
+            let mut sampled = false;
+            let (draw, out) = managed_readback_test_frame(&ctx, &mut textures, 1.0, |ctx, _| {
+                overlay.paint_managed_game_hud_layer_with_snapshot(resumed, ctx, HudCorner::BottomRight,
+                    |_, _| { sampled = true; snap.clone() })
+            });
+            assert!(draw.is_none() && !sampled);
+            assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
+        }
+    }
+
+    #[test]
+    fn w53_m34f_hook_perf_reads_committed_text_in_its_pass_with_and_without_menu() {
+        use crate::bigpicture::perf_hud_layout::PerfHudSnapshot;
+        use crate::builtin::settings::FpsCorner;
+        let hook = egui::Context::default();
+        let native = egui::Context::default();
+        ui::install_fonts(&hook);
+        ui::install_fonts(&native);
+        let mut hook_textures = crate::test_textures::FrameTextures::default();
+        let mut native_textures = crate::test_textures::FrameTextures::default();
+        let mut picture = crate::bigpicture::BigPicture::default();
+        let snap = PerfHudSnapshot { native_fps: Some(64.0), ..Default::default() };
+        let launch = (7, 19);
+        let corner = FpsCorner::TopRight;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (automatic, ppp) in [(true, 1.42), (false, 1.2)] {
+                    for level in [PerfOverlayLevel::DetailVertical, PerfOverlayLevel::FullVertical] {
+                        let mut normal = None;
+                        for text_pct in [100, 150] {
+                            picture.seed_perf_hud_accessibility(text_pct, automatic);
+                            let (n, _) = managed_readback_test_frame(&native, &mut native_textures, ppp, |ctx, _| {
+                                crate::bigpicture::publish_passive_hud_text_factor(ctx,
+                                    picture.committed_perf_hud_text_factor());
+                                paint_native_managed_perf_panel(ctx, level, &snap, managed_hud_corner(level, corner), launch)
+                            });
+                            let n = n.expect("native render");
+                            let preview_pct = if text_pct == 100 { 150 } else { 100 };
+                            let ((h, footer, preview), out) = managed_readback_test_frame(&hook, &mut hook_textures, ppp,
+                                |ctx, _| {
+                                    use crate::bigpicture::steam_ui::settings_paint;
+                                    settings_paint::publish_settings_text_preview(ctx, Some(preview_pct));
+                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap, corner, launch, [None; 2]),
+                                        crate::shell::steam_footer_safe_rect(ctx), settings_paint::settings_text_scale_pct(ctx))
+                                });
+                            let h = h.expect("passive Hook render");
+                            assert_eq!(preview, preview_pct, "fixture supplied the opposite live Settings preview");
+                            assert!(footer.is_none(), "a text readback is not a ROOT footer");
+                            assert_eq!(h.font_size, n.font_size);
+                            assert_eq!(h.panel_rect, n.panel_rect);
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
+                            if let Some(normal) = normal { assert!(h.font_size > normal && h.panel_rect.height() > 0.0); }
+                            normal = Some(h.font_size);
+
+                            // Occupy the actual right/top anchor with this pass's menu bounds.
+                            let menu = h.panel_rect.expand(8.0);
+                            let ((m, footer), out) = managed_readback_test_frame(&hook, &mut hook_textures, ppp,
+                                |ctx, viewport| {
+                                    let menu = menu.intersect(viewport);
+                                    ctx.layer_painter(egui::LayerId::background()).rect_filled(menu, 0.0, Color32::BLACK);
+                                    (paint_hook_perf_panel(ctx, &mut picture, level, &snap, corner, launch,
+                                        [Some(menu), None]), crate::shell::steam_footer_safe_rect(ctx))
+                                });
+                            let m = m.expect("obstructed Hook keeps HUD in available space");
+                            assert!(footer.is_none());
+                            assert!(!m.panel_rect.intersect(menu).is_positive());
+                            assert_eq!(m.font_size, h.font_size);
+                            assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
+                        }
+
+                        // An output boundary with no fresh committed stamp must
+                        // not inherit 150% from the prior pass of this context.
+                        let (without_stamp, _) = managed_readback_test_frame(&hook, &mut hook_textures, ppp,
+                            |ctx, _| paint_native_managed_perf_panel(ctx, level, &snap,
+                                managed_hud_corner(level, corner), launch));
+                        assert!(without_stamp.expect("unstamped paint").font_size < normal.unwrap());
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn w52_m24i_retired_native_resource_clears_only_exact_presented_witness() {
         let ctx=egui::Context::default();
@@ -2653,7 +2817,7 @@ impl Overlay {
         }
     }
 
-    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(test)]
     pub(crate) fn native_hud_fixture() -> Self {
         // Real selection and presentation state, no profile or global hotkeys.
         let mut overlay = Self::from_components(
@@ -3433,25 +3597,31 @@ impl Overlay {
         rt: &tokio::runtime::Runtime, battery_percent: Option<f32>,
         cached_temperatures: impl FnOnce(Instant, bool) -> (Option<f32>, Option<f32>),
         native_history: Option<&crate::bigpicture::perf_hud_layout::FrametimeRing>,
+        corner: crate::bigpicture::perf_hud_layout::HudCorner,
     ) -> bool {
-        use crate::bigpicture::{perf_hud_layout, quick_access::framegen_status};
-        let Some(level) = self.managed_game_hud_layer(key) else { return false };
-        let title = self.game.map(|(id, _)| id);
-        let launch = (key.app_id, key.launch_revision);
-        let measured = if let Some(report) = basic_standalone_report_scope(level, true, key, title) {
-            self.standalone_sample.sample_report_for_output(report, key.output_generation, rt, ctx)
-        } else {
-            let scope = standalone_scope(level, true, Some(launch), title);
-            self.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
-        };
-        let snapshot = native_layer_hud_snapshot(level, native_history, battery_percent, measured);
-        let snapshot = with_visible_host_temperatures(snapshot,
-            level.is_visible() && title == Some(key.app_id), cached_temperatures);
-        framegen_status::with_standalone_snapshot(ctx, || {
-            perf_hud_layout::paint_perf_hud_for_managed_game(
-                ctx, level, &snapshot, perf_hud_layout::HudCorner::TopLeft, launch,
-            ).is_some()
-        })
+        self.paint_managed_game_hud_layer_with_snapshot(key, ctx, corner, |overlay, level| {
+            let title = overlay.game.map(|(id, _)| id);
+            let launch = (key.app_id, key.launch_revision);
+            let measured = if let Some(report) = basic_standalone_report_scope(level, true, key, title) {
+                overlay.standalone_sample.sample_report_for_output(report, key.output_generation, rt, ctx)
+            } else {
+                let scope = standalone_scope(level, true, Some(launch), title);
+                overlay.standalone_sample.sample_for_output(scope, key.output_generation, rt, ctx)
+            };
+            let snapshot = native_layer_hud_snapshot(level, native_history, battery_percent, measured);
+            with_visible_host_temperatures(snapshot,
+                level.is_visible() && title == Some(key.app_id), cached_temperatures)
+        }).is_some()
+    }
+
+    fn paint_managed_game_hud_layer_with_snapshot(
+        &mut self, key: ManagedGameHudKey, ctx: &egui::Context,
+        corner: crate::bigpicture::perf_hud_layout::HudCorner,
+        snapshot: impl FnOnce(&mut Self, PerfOverlayLevel) -> crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
+    ) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
+        let level = self.managed_game_hud_layer(key)?;
+        let snapshot = snapshot(self, level);
+        paint_native_managed_perf_panel(ctx, level, &snapshot, corner, (key.app_id, key.launch_revision))
     }
 
     /// An actual compositor-presented callback, never the egui build/commit.
@@ -9555,11 +9725,23 @@ fn basic_standalone_report_scope(
         .then_some((key.app_id, key.launch_revision))
 }
 
+/// "Off" here disables the independent legacy counter; it is not a
+/// second level selector for the managed HUD. L2 always uses the top band.
+pub(crate) fn managed_hud_corner(
+    level: PerfOverlayLevel, saved: crate::builtin::settings::FpsCorner,
+) -> crate::bigpicture::perf_hud_layout::HudCorner {
+    use crate::bigpicture::perf_hud_layout::HudCorner;
+    if level == PerfOverlayLevel::HorizontalBar {
+        HudCorner::TopLeft
+    } else {
+        HudCorner::from_fps_corner(saved).unwrap_or_default()
+    }
+}
+
 fn fps_hud(
     app: &mut SteamApp, ctx: &egui::Context, t: &Theme, capture: Option<AppId>,
     menu_bounds: [Option<Rect>; 2],
 ) -> Option<Rect> {
-    use crate::bigpicture::perf_hud_layout::HudCorner;
     use crate::builtin::settings::FpsCorner;
     let corner = app.prefs.fps_counter;
     if is_steam_skin(app, ctx) {
@@ -9595,9 +9777,8 @@ fn fps_hud(
         let snapshot = with_visible_host_temperatures(
             snapshot, level.is_visible(), crate::bigpicture::system::SystemStatus::cached_host_temperatures,
         );
-        return paint_hook_perf_panel(ctx, level, &snapshot,
-            HudCorner::from_fps_corner(corner).unwrap_or(HudCorner::TopLeft),
-            (key.app_id, key.launch_revision), menu_bounds);
+        return paint_hook_perf_panel(ctx, &mut app.bigpicture, level, &snapshot, corner,
+            (key.app_id, key.launch_revision), menu_bounds).map(|draw| draw.panel_rect);
     }
     let fps = app.overlay.fps?;
     let (align, offset) = match corner {
@@ -9634,18 +9815,34 @@ fn fps_hud(
     None // The legacy skin does not publish managed-game geometry.
 }
 
-// Only a painter which submitted ink can reserve space. The rectangle travels
-// on the stack of this hook pass; nothing is published to a viewport cache.
-fn paint_hook_perf_panel(
+fn paint_native_managed_perf_panel(
     ctx: &egui::Context, level: PerfOverlayLevel,
     snapshot: &crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
     corner: crate::bigpicture::perf_hud_layout::HudCorner, launch: (AppId, u64),
-    menu: [Option<Rect>; 2],
-) -> Option<Rect> {
+) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
+    crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
+        crate::bigpicture::perf_hud_layout::paint_perf_hud_for_managed_game(
+            ctx, level, snapshot, corner, launch,
+        )
+    })
+}
+
+// Only a painter which submitted ink can reserve space. The rectangle travels
+// on the stack of this Hook pass, never as a retained viewport exclusion.
+fn paint_hook_perf_panel(
+    ctx: &egui::Context, picture: &mut crate::bigpicture::BigPicture,
+    level: PerfOverlayLevel, snapshot: &crate::bigpicture::perf_hud_layout::PerfHudSnapshot,
+    saved_corner: crate::builtin::settings::FpsCorner,
+    launch: (AppId, u64), menu: [Option<Rect>; 2],
+) -> Option<crate::bigpicture::perf_hud_layout::PerfHudLayout> {
+    // The Hook context has no ROOT footer, and frame dimensions say nothing
+    // about Accessibility text size. Publish the committed factor only here,
+    // after the caller's same-title/output Hook selection succeeded.
+    crate::bigpicture::publish_passive_hud_text_factor(ctx, picture.committed_perf_hud_text_factor());
     crate::bigpicture::quick_access::framegen_status::with_standalone_snapshot(ctx, || {
         crate::bigpicture::perf_hud_layout::paint_perf_hud_for_managed_game_avoiding_menu(
-            ctx, level, snapshot, corner, launch, menu,
-        ).map(|draw| draw.panel_rect)
+            ctx, level, snapshot, managed_hud_corner(level, saved_corner), launch, menu,
+        )
     })
 }
 
