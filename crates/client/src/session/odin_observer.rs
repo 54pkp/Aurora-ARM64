@@ -593,6 +593,7 @@ impl Probe {
         let mut accepted_alive = false;
         let mut exit_reason = None;
         let app_id = self.app_id;
+        let _emulation = crate::device_emulation::EmulationExit::for_child(app_id, &child);
         let send = |edge| tx.send((app_id, LaunchUpdate::Scoped(RunUpdate { run: Arc::downgrade(stop), edge })));
         let mut owned = None;
         let mut last_clear = None;
@@ -751,6 +752,50 @@ impl Probe {
 mod receipts {
     use super::{ExitEvidence, format_unverified_exit_reason, report_clean_unverified, report_unverified};
     use crate::{Event, State};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn m33c_owned_native_waiter_retires_emulation_on_exit_and_cancellation() {
+        use crate::device_emulation::{active_state_snapshot, apply_for_scoped_launch,
+            DeviceEmulationPolicy, EMULATION_TEST_LOCK};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, atomic::AtomicBool};
+        let _serial = EMULATION_TEST_LOCK.lock().unwrap();
+        const APP: u32 = 4_000_000_125;
+
+        for cancelled in [false, true] {
+            let fixture = tempfile::tempdir().unwrap();
+            let dir = fixture.path().to_path_buf();
+            std::fs::write(dir.join("cgroup.events"), "populated 0\n").unwrap();
+            let meta = std::fs::symlink_metadata(&dir).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let probe = super::Probe {
+                app_id: APP, unit: "m33c-synthetic.scope".into(), dir,
+                identity: Some((meta.dev(), meta.ino())), socket: fixture.path().join("no-sway"),
+                sway: 0, uid: 0, views: super::Views::default(),
+            };
+            let mut cmd = Command::new("/bin/sh");
+            cmd.env_clear().args(["-c", "exit 0"])
+                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+            let guard = apply_for_scoped_launch(APP, &DeviceEmulationPolicy::native_odin3(), "", &mut cmd);
+            let child = cmd.spawn().unwrap();
+            guard.spawned(&child);
+            assert_eq!(active_state_snapshot().active_game(), Some("app:4000000125"));
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let stop = Arc::new(AtomicBool::new(cancelled));
+            let worker = tokio::task::spawn_blocking(move || probe.wait_with(child, &stop, &tx, |_, _, _| None));
+            tokio::time::timeout(std::time::Duration::from_secs(8), worker).await.unwrap().unwrap();
+            let mut terminal = false;
+            while let Ok((app, update)) = rx.try_recv() {
+                assert_eq!(app, APP);
+                if let super::LaunchUpdate::Scoped(receipt) = update {
+                    terminal |= matches!(receipt.edge, super::Edge::Stopped(_) | super::Edge::Clean | super::Edge::Failed(_));
+                }
+            }
+            assert!(terminal, "the real synthetic native waiter must emit an exit receipt");
+            assert!(!active_state_snapshot().is_active());
+        }
+    }
 
     #[test]
     fn cancellation_wins_over_exit_code_or_signal() {
