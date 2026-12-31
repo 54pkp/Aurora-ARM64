@@ -6539,9 +6539,33 @@ mod tests {
         let visible = grid.visible_slots(cards.len(), clip);
         assert!(!visible.contains(&60), "deep friend starts outside visible window");
 
-        // Frame 1: steady inertial/wheel scroll or Back smooth scroll where
-        // reconcile_friend_grid is Unchanged, bp.focus.moved is false, and
-        // grid_focus is None (Friend never writes painted_grid_focus).
+        // Opening the page has not painted its logical opener yet. The
+        // recovery frame requests a reveal, not a direction or activation.
+        let target_rect = grid.card(60).container;
+        let mut cold = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, Some(crate::bigpicture::focus::Dir::Right), true);
+            let update = reconcile_friend_grid(&mut bp, &visit, &cards);
+            let hit = bp.focus.item(ui, target_id, target_rect, clip, Place::Page);
+            cold = Some((update, bp.focus.moved, hit.focused, hit.activated, bp.focus.current));
+        });
+        textures.finish(&mut out);
+        assert_eq!(cold, Some((FriendGridUpdate::Unchanged, true, true, false, Some(target_id))));
+
+        // Model the host revealing the opener. A logical registration while
+        // clipped does not satisfy the live visible registration fence.
+        let reveal_clip = clip.translate(vec2(0.0, target_rect.top() - clip.top() - 8.0));
+        let mut revealed = None;
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(reveal_clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            let hit = bp.focus.item(ui, target_id, target_rect, reveal_clip, Place::Page);
+            revealed = Some((hit.focused, hit.activated, bp.focus.current));
+        });
+        textures.finish(&mut out);
+        assert_eq!(revealed, Some((true, false, Some(target_id))));
+
+        // Frame 1: scroll away from the now-registered opener without input.
+        // The friend has no painted_grid_focus, so use retained identity.
         let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
             bp.focus.begin(ui, None, false);
             assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Unchanged);
@@ -6623,6 +6647,7 @@ mod tests {
                 Some(68),
             );
             assert_eq!(reconcile_friend_grid(&mut bp, &visit, &shifted_cards), FriendGridUpdate::Reveal);
+            assert!(bp.focus.moved, "a real live slot change requests exactly this reveal");
             let slots = search_grid_slots(shifted_cards.len(), shifted_visible.clone(), true, Some(68));
             assert!(slots.contains(&68) && slots.len() <= 70, "sparse upper bound: {}", slots.len());
             let mut actual = None;
@@ -6700,6 +6725,8 @@ mod tests {
                 None,
             );
             assert!(visit.reconcile_focus(None, true).is_some());
+            assert_eq!(visit.focus_anchor(), None);
+            assert_eq!(visit.reconcile_focus(None, true), None, "retirement is not replayed");
         });
         textures.finish(&mut out);
     }
