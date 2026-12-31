@@ -3461,7 +3461,7 @@ fn show_qam_soundtrack_unready(
     resume: &mut Option<QamSoundtrackResume>,
     return_seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
     scope: QamSoundtrackScope, wait: Option<super::soundtrack::QamWait>,
-    frame: u64, admit_input: bool, speculative: bool,
+    frame: u64, admit_input: bool, passive_body_paint: bool, speculative: bool,
 ) {
     use super::soundtrack::{QamPending, QamWait};
     let (ticket, label) = match wait {
@@ -3469,18 +3469,26 @@ fn show_qam_soundtrack_unready(
         Some(QamWait::OutputUnknown(ticket)) => (ticket, Some(t!("Player output not confirmed"))),
         None => (None, None),
     };
-    let visible = admit_input && rows.active && rows.ui.is_enabled() && rows.ui.is_visible()
-        && !rows.ui.is_sizing_pass() && !rows.ui.ctx().will_discard();
+    let clip = rows.clip.intersect(rows.ui.clip_rect()).intersect(rows.ui.painter().clip_rect());
+    let paint_visible = rows.ui.is_visible() && !rows.ui.is_sizing_pass()
+        && !rows.ui.ctx().will_discard() && clip.is_finite() && clip.is_positive();
+    let visible = paint_visible && admit_input && rows.active && rows.ui.is_enabled();
+    // The body gate disables the child Ui while intentionally retaining paint
+    // opacity. Fresh passive evidence still takes its measured space, but the
+    // old wait/resume and presentation gates must retire just as before.
+    let status_visible = paint_visible && (visible || passive_body_paint);
     let Some(QamPending { token, app_id, generation, may_switch }) = ticket else {
         settle_qam_soundtrack_return(rows, return_seed, Some(scope), None);
         retire_qam_soundtrack_resume(rows, resume, admit_input);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, speculative);
-        if visible && let Some(label) = label { paint_qam_soundtrack_status(rows, label); }
+        if status_visible && let Some(label) = label { paint_qam_soundtrack_status(rows, label); }
         return;
     };
     if !visible {
         retire_qam_soundtrack_resume(rows, resume, admit_input);
         retire_qam_soundtrack_source(rows, gate, frame, admit_input, speculative);
+        // Paint only; never register the held focus item on a gated frame.
+        if status_visible && let Some(label) = label { paint_qam_soundtrack_status(rows, label); }
         return;
     }
     if resume.is_some_and(|old| !old.matches(scope, token, app_id, generation)) {
@@ -3656,6 +3664,7 @@ fn draw_qam_soundtrack(
     return_seed: &mut Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
     scope: Option<QamSoundtrackScope>,
     admit_input: bool,
+    passive_body_paint: bool,
     detail_admit: bool,
     input_neutral: bool,
     step: Step,
@@ -3678,7 +3687,7 @@ fn draw_qam_soundtrack(
         Some(QamReadback::Ready { token, snapshot }) => (token, snapshot),
         unready => {
             let wait = match unready { Some(QamReadback::Waiting(wait)) => Some(wait), _ => None };
-            show_qam_soundtrack_unready(rows, gate, resume, return_seed, scope, wait, frame, admit_input, false);
+            show_qam_soundtrack_unready(rows, gate, resume, return_seed, scope, wait, frame, admit_input, passive_body_paint, false);
             return None;
         }
     };
@@ -3727,7 +3736,7 @@ fn draw_qam_soundtrack(
         // Discard speculative geometry and metadata. Render that very readback,
         // not a later sample from a different grant, token or generation.
         rows.y = card.top();
-        show_qam_soundtrack_unready(rows, gate, resume, return_seed, scope, wait, frame, admit_input, true);
+        show_qam_soundtrack_unready(rows, gate, resume, return_seed, scope, wait, frame, admit_input, passive_body_paint, true);
         ctx.request_repaint();
         return None;
     };
@@ -4553,7 +4562,7 @@ fn m34p_qam_status_rows_are_localized_visible_and_inert() {
                         let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
                             clip: screen, span, y: 12.0, s, active: true, place: Place::Page, open_style: true };
                         show_qam_soundtrack_unready(&mut rows, &mut gate, &mut resume, &mut seed,
-                            scope, wait, frame, visible, false);
+                            scope, wait, frame, visible, false, false);
                     });
                     crate::test_textures::finish_frame(&ctx, &mut out);
                     let rows: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -4566,6 +4575,103 @@ fn m34p_qam_status_rows_are_localized_visible_and_inert() {
                                 "{lang:?} {width}/{rail} s={s}: {}", t.galley.text());
                         assert!(t.pos.x >= span.min && t.pos.x + t.galley.size().x <= span.max + 0.5);
                     }
+                    assert!(gate.scope.is_none() && gate.ready_frame.is_none() && resume.is_none());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn m35g_qam_fresh_wait_layout_survives_body_input_gate() {
+    use super::soundtrack::{QamPending, QamWait};
+    struct RestoreLanguage(i18n::Lang);
+    impl Drop for RestoreLanguage { fn drop(&mut self) { i18n::set_language(self.0); } }
+    let _restore = RestoreLanguage(i18n::language());
+    let theme = ui::Theme::daylight();
+    let scope = QamSoundtrackScope { owner: 9, login: 1, drawer: 2, visit: 3, page: 4,
+        wake: 5, viewport: egui::ViewportId::ROOT };
+    let ticket = QamPending { token: 11, app_id: 8, generation: 6, may_switch: false };
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        i18n::set_language(lang);
+        for (ppi, user_scale) in [(Some(210.0), 1.0), (None, 1.5)] {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+            let s = super::scale(screen, 1.0, ppi, user_scale, false);
+            let span = Rangef::new(8.0, 8.0 + 211.0 * s);
+            for (case, expected) in [
+                (0, t!("Pending")),
+                (1, t!("Player output not confirmed")),
+                (2, t!("Player output not confirmed")),
+            ] {
+                let wait = || match case {
+                    0 => QamWait::Pending(ticket),
+                    1 => QamWait::OutputUnknown(Some(ticket)),
+                    _ => QamWait::OutputUnknown(None),
+                };
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                let (mut gate, mut resume, mut seed) = (QamPresentedGate::default(), None, None);
+                let mut body = QamBodyInputGate::default();
+                body.selected(SteamRailTab::Media);
+                let mut focus = Focus::default();
+                let mut boundaries = Vec::new();
+                // A visible blocked frame, held/release window, neutral paint,
+                // then live. Only a subsequent frame may admit ordinary input.
+                for (aligned, busy) in [(false, true), (true, true), (true, false), (true, false)] {
+                    let blocked = body.blocked();
+                    let mut result = (0.0, 0.0, false);
+                    let pointer = pos2(span.min + span.span() * 0.5, 12.0 + 70.0 * s);
+                    let events = if busy { vec![
+                        egui::Event::PointerMoved(pointer),
+                        egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                            phase: if aligned { egui::TouchPhase::End } else { egui::TouchPhase::Start },
+                            pos: pointer, force: None },
+                        egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary,
+                            pressed: !aligned, modifiers: egui::Modifiers::NONE },
+                    ] } else { Vec::new() };
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        focus.begin(ui, None, busy);
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let active = qam_body_input_active(ui, true, blocked);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                            clip: screen, span, y: 12.0, s, active, place: Place::Page, open_style: true };
+                        show_qam_soundtrack_unready(&mut rows, &mut gate, &mut resume, &mut seed,
+                            scope, Some(wait()), frame, !blocked, blocked, false);
+                        result.0 = rows.y;
+                        result.2 = help_action(&mut rows, qa_id("browse-soundtracks"), t!("Browse soundtracks"), true, None).0;
+                        result.1 = rows.y;
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    let labels: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+                    }).collect();
+                    assert_eq!(labels.iter().filter(|text| **text == expected).count(), 1);
+                    assert!(!result.2 && gate.scope.is_none() && gate.ready_frame.is_none() && resume.is_none());
+                    assert!(result.0 > 12.0 && result.1 > result.0);
+                    boundaries.push((result.0, result.1));
+                    body.presented(SteamRailTab::Media, aligned, true, busy);
+                }
+                assert!(!body.blocked());
+                assert!(boundaries.iter().all(|b| *b == boundaries[0]), "status/Browse geometry changed with input gate");
+                // No current witness, actual cover, or empty clipping does
+                // not paint a stale status even after the earlier visible wait.
+                for (readback, passive, clip) in [
+                    (None, true, screen), (Some(wait()), false, screen), (Some(wait()), true, Rect::NOTHING),
+                ] {
+                    let mut y = 0.0;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin(ui, None, false);
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let active = qam_body_input_active(ui, true, true);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus,
+                            clip, span, y: 12.0, s, active, place: Place::Page, open_style: true };
+                        show_qam_soundtrack_unready(&mut rows, &mut gate, &mut resume, &mut seed,
+                            scope, readback, frame, false, passive, false);
+                        y = rows.y;
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert_eq!(y, 12.0);
+                    assert!(out.shapes.iter().all(|shape| !matches!(&shape.shape, egui::Shape::Text(_))));
                     assert!(gate.scope.is_none() && gate.ready_frame.is_none() && resume.is_none());
                 }
             }
@@ -4603,7 +4709,7 @@ fn m34p_qam_unknown_retires_same_title_old_focus_and_release() {
         let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: screen,
             span: Rangef::new(10.0, 300.0), y: 10.0, s: 1.0, active: true, place: Place::Page, open_style: true };
         show_qam_soundtrack_unready(&mut rows, &mut gate, &mut resume, &mut None, scope,
-            Some(QamWait::OutputUnknown(Some(ticket_b))), frame, true, true);
+            Some(QamWait::OutputUnknown(Some(ticket_b))), frame, true, false, true);
         retained_press = rows.focus.take_press();
     });
     crate::test_textures::finish_frame(&ctx, &mut out);
@@ -4680,7 +4786,7 @@ fn m29j_qam_soundtrack_wait_requires_new_neutral_and_visible_press() {
                 let ticket = super::soundtrack::QamPending { token: key.token, app_id: key.shown.app_id,
                     generation: key.shown.generation, may_switch: true };
                 show_qam_soundtrack_unready(&mut rows, &mut gate, &mut resume, &mut None, scope,
-                    Some(super::soundtrack::QamWait::Pending(ticket)), frame, true, false);
+                    Some(super::soundtrack::QamWait::Pending(ticket)), frame, true, false, false);
                 assert!(rows.focus.exists(from));
             }
             result.1 = rows.focus.current;
@@ -10609,13 +10715,19 @@ fn show_with_geometry(
                     });
                 let admit = !close && !animating && !body_input_blocked
                     && !input.block_activate && native_qam_uncovered(bp, rows.ui.ctx());
+                // Only this visible tab handoff may keep a passive status
+                // row while the body is disabled. Other ownership/cover
+                // fences still retire the source, and no input gate changes.
+                let passive_body_paint = body_input_blocked && source_active && !close && !animating
+                    && !native_recalling && !settings_recalling
+                    && native_qam_uncovered(bp, rows.ui.ctx());
                 let detail_admit = source_active && !native_recalling && !editing
                     && input.dir.is_none() && input.stick == 0.0;
                 let neutral = !input.press && input.dir.is_none() && input.stick == 0.0;
                 let detail = draw_qam_soundtrack(
                     &mut rows, f.app, &mut section.soundtrack_presented, &mut section.soundtrack_resume,
                     &mut section.soundtrack_return_seed,
-                    scope, admit, detail_admit, neutral, step,
+                    scope, admit, passive_body_paint, detail_admit, neutral, step,
                 );
                 if let Some(detail) = detail
                     && open_qam_soundtrack_detail(bp, f.app, rows.ui.ctx(), detail, section.scroll.pos, f.now)
