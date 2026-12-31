@@ -202,9 +202,41 @@ fn maybe_schedule_trim(rt: &tokio::runtime::Handle, dir: &PathBuf) {
     }
 }
 
+const MAX_BYTES_WAITERS: usize = 4;
+
+#[derive(Clone)]
+struct BytesWake {
+    ctx: egui::Context,
+    view: egui::ViewportId,
+}
+
+impl BytesWake {
+    fn new(ctx: &egui::Context) -> Self {
+        Self { ctx: ctx.clone(), view: ctx.viewport_id() }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        self.ctx == other.ctx && self.view == other.view
+    }
+
+    fn repaint(&self) {
+        self.ctx.request_repaint_of(self.view);
+    }
+}
+
+fn push_unique_bytes_waiter(waiters: &mut Vec<BytesWake>, ctx: &egui::Context) {
+    if waiters.len() >= MAX_BYTES_WAITERS {
+        return;
+    }
+    let wake = BytesWake::new(ctx);
+    if !waiters.iter().any(|previous| previous.same(&wake)) {
+        waiters.push(wake);
+    }
+}
+
 #[derive(Clone)]
 enum Entry {
-    Pending,
+    Pending(Vec<BytesWake>),
     Ready(Bytes, Option<String>, std::time::Instant, ArtworkHeader),
     /// `disk_cached`: true for persistent 403/404/410 `.missing` markers; false
     /// for transient failures that should auto-retry after `FAILED_TTL`.
@@ -442,6 +474,461 @@ impl ImageCache {
         // SAFETY: LUT contains only ASCII hex bytes.
         unsafe { String::from_utf8_unchecked(hex.to_vec()) }
     }
+
+    fn load_with_mode(&self, ctx: &egui::Context, uri: &str, visible: bool) -> BytesLoadResult {
+        if let Some((slot, sources)) = localized_art_sources(uri) {
+            // Cache successful bytes and failures under the actual URL, never
+            // under the locale alias (fallback must not poison the primary).
+            return load_first_art_checked(&sources, |source| self.load_with_mode(ctx, source, visible), |source, bytes| {
+                let header = ready_art_header(&lock_unpoisoned(&self.entries), source, bytes);
+                if header.is_none() && visible { ctx.request_repaint_after(LOAD_RETRY); }
+                header.map(|header| header.accepts(slot))
+            });
+        }
+        let cached = uri.strip_prefix(CACHED_ART_PREFIX);
+        let source = cached.unwrap_or(uri);
+        let cache_only = cached.is_some();
+        if !(source.starts_with("https://") || source.starts_with("http://")) {
+            return Err(LoadError::NotSupported);
+        }
+        let (trusted_cdn, load_epoch, ticket, path, admission, suppress_remote) = {
+            let now = std::time::Instant::now();
+            let mut map = lock_unpoisoned(&self.entries);
+            let mut oversize = lock_unpoisoned(&self.oversize);
+            let mut expired_failed = false;
+            if let Some(e) = map.get_mut(uri) {
+                match e {
+                    Entry::Pending(waiters) => {
+                        if lock_unpoisoned(&self.live_loads).get(uri).and_then(Weak::upgrade).is_some() {
+                            if visible {
+                                push_unique_bytes_waiter(waiters, ctx);
+                            }
+                            return Ok(BytesPoll::Pending { size: None });
+                        }
+                        // A retired/aborted task cannot leave a permanent Pending.
+                        expired_failed = true;
+                    }
+                    Entry::Ready(bytes, mime, at, _) => {
+                        *at = now;
+                        return Ok(BytesPoll::Ready { size: None, bytes: bytes.clone(), mime: mime.clone() });
+                    }
+                    Entry::Failed { err, at, disk_cached } => {
+                        let ttl = if *disk_cached { FRESH_FOR } else { FAILED_TTL };
+                        let elapsed = now.saturating_duration_since(*at);
+                        if elapsed < ttl {
+                            if !*disk_cached && visible {
+                                ctx.request_repaint_after(ttl.saturating_sub(elapsed).max(Duration::from_millis(100)));
+                            }
+                            return Err(LoadError::Loading(err.clone()));
+                        }
+                        expired_failed = true;
+                    }
+                }
+            }
+            if expired_failed {
+                map.remove(uri);
+            }
+            // A previous oversized body is not a transient failure. No timer,
+            // repaint, new request or admission on repeated visible misses.
+            let suppress_remote = match oversize.lookup(uri, now) {
+                Some(false) => return Err(LoadError::Loading(OVERSIZE_ERROR.into())),
+                Some(true) => true, // still allow the last valid disk copy
+                None => false,
+            };
+            let Ok(admission) = Arc::clone(&self.admitted).try_acquire_owned() else {
+                // No Pending entry or task for an unadmitted URI. Visible
+                // demand can retry; already Ready/Pending is still a cache hit.
+                if visible {
+                    ctx.request_repaint_after(LOAD_RETRY);
+                }
+                return Ok(BytesPoll::Pending { size: None });
+            };
+            let parsed = match validate_image_url(source) {
+                Ok(u) => u,
+                Err(err) => {
+                    tracing::warn!("image_cache: blocked image URL: {err}");
+                    insert_cache_entry(
+                        &mut map,
+                        &mut oversize,
+                        uri.to_string(),
+                        Entry::Failed { err: err.clone(), at: now, disk_cached: false },
+                        now,
+                    );
+                    return Err(LoadError::Loading(err));
+                }
+            };
+            let epoch = self.generation.load(Ordering::Acquire);
+            let path = self.dir.join(Self::key(source));
+            let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only && !suppress_remote).then(|| path.clone()));
+            let waiters = if visible { vec![BytesWake::new(ctx)] } else { Vec::new() };
+            map.insert(uri.to_string(), Entry::Pending(waiters));
+            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission, suppress_remote)
+        };
+        let uri = uri.to_string();
+        let cache_dir = self.dir.clone();
+        let (http, trusted_proxy) = if trusted_cdn {
+            (self.trusted_http.client.clone(), self.trusted_http.proxy.clone())
+        } else {
+            (self.http.clone(), None)
+        };
+        let (slots, disk_slots, entries, oversize, generation, rt_handle) = (
+            self.slots.clone(),
+            self.disk_slots.clone(),
+            self.entries.clone(),
+            self.oversize.clone(),
+            self.generation.clone(),
+            self.rt.clone(),
+        );
+        self.rt.spawn(async move {
+            let _admission = admission; // survives forget until this task actually stops
+            let mut revalidate_waiters: Vec<BytesWake> = Vec::new();
+            let finish = |e: Entry, extra: &[BytesWake]| -> Vec<BytesWake> {
+                let mut map = lock_unpoisoned(&entries);
+                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                    return Vec::new();
+                }
+                let mut waiters = match map.get_mut(&uri) {
+                    Some(Entry::Pending(waiters)) => std::mem::take(waiters),
+                    _ => Vec::new(),
+                };
+                for wake in extra {
+                    if !waiters.iter().any(|existing| existing.same(wake)) {
+                        waiters.push(wake.clone());
+                    }
+                }
+                insert_cache_entry(&mut map, &mut lock_unpoisoned(&oversize), uri.clone(), e, std::time::Instant::now());
+                drop(map);
+                for wake in &waiters {
+                    wake.repaint();
+                }
+                waiters
+            };
+            let too_large = |saved: bool, extra: &[BytesWake]| {
+                let mut map = lock_unpoisoned(&entries);
+                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                    return;
+                }
+                let mut waiters = match map.get_mut(&uri) {
+                    Some(Entry::Pending(waiters)) => std::mem::take(waiters),
+                    _ => Vec::new(),
+                };
+                for wake in extra {
+                    if !waiters.iter().any(|existing| existing.same(wake)) {
+                        waiters.push(wake.clone());
+                    }
+                }
+                remember_oversize(&mut map, &mut lock_unpoisoned(&oversize), &uri, saved, std::time::Instant::now());
+                drop(map);
+                for wake in &waiters {
+                    wake.repaint();
+                }
+            };
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                return;
+            }
+            // 1. Check disk cache off the async worker threads so bursts of cached
+            // pictures never stall network / Steam CM tasks.
+            let probe_path = path.clone();
+            enum DiskHit {
+                Fresh(Vec<u8>, Option<String>, ArtworkHeader),
+                Stale(Vec<u8>, Meta, ArtworkHeader),
+                KnownMissing(String),
+                Oversize,
+                Miss,
+                Retired,
+            }
+            let Ok(disk_slot) = disk_slots.acquire_owned().await else { return };
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() { return; }
+            let disk_ticket = Arc::downgrade(&ticket);
+            let disk_generation = generation.clone();
+            let disk = tokio::task::spawn_blocking(move || {
+                let _disk_slot = disk_slot;
+                // The blocking pool can queue even after admission. A retired
+                // card's probe need not wait for clearing or reopen the disk.
+                let active = || disk_generation.load(Ordering::Acquire) == load_epoch
+                    && disk_ticket.upgrade().is_some_and(|ticket| ticket.active());
+                if !active() { return DiskHit::Retired; }
+                // A cold registration never waits on the UI thread. Any
+                // same-directory clear delays the actual blocking read here.
+                wait_for_disk_read(&probe_path);
+                if !active() { return DiskHit::Retired; }
+                use std::io::Read as _;
+                if let Ok(mut file) = std::fs::File::open(&probe_path) {
+                    // Check freshness on the open image, not a second lookup
+                    // of a name that a different context may have replaced.
+                    let fresh = cache_only || file.metadata()
+                        .and_then(|meta| meta.modified())
+                        .ok().and_then(|at| SystemTime::now().duration_since(at).ok())
+                        .is_some_and(|elapsed| elapsed < FRESH_FOR);
+                    if file.metadata().ok().is_some_and(|meta| meta.len() > MAX_READY_BYTES as u64) {
+                        return DiskHit::Oversize;
+                    }
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 64 * 1024];
+                    loop {
+                        match file.read(&mut chunk) {
+                            Ok(0) => break,
+                            Ok(count) => match append_image_chunk(&mut bytes, &chunk[..count]) {
+                                Ok(()) => {},
+                                Err(ImageBodyError::Oversize) => return DiskHit::Oversize,
+                                Err(ImageBodyError::Transport(_) | ImageBodyError::Retired) => return DiskHit::Miss,
+                            },
+                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(_) => return DiskHit::Miss,
+                        }
+                    }
+                    let meta = read_meta(&probe_path);
+                    let header = ArtworkHeader::inspect(&bytes);
+                    if fresh {
+                        DiskHit::Fresh(bytes, meta.mime, header)
+                    } else {
+                        DiskHit::Stale(bytes, meta, header)
+                    }
+                } else {
+                    let missing = probe_path.with_extension("missing");
+                    if age(&missing).is_some_and(|a| a < FRESH_FOR) {
+                        let status = std::fs::read_to_string(&missing).unwrap_or_default();
+                        DiskHit::KnownMissing(status)
+                    } else {
+                        DiskHit::Miss
+                    }
+                }
+            })
+            .await
+            .unwrap_or(DiskHit::Miss);
+
+            let (has_saved, meta) = match disk {
+                DiskHit::Retired => return,
+                DiskHit::Fresh(bytes, mime, header) => {
+                    finish(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header), &[]);
+                    return;
+                }
+                DiskHit::KnownMissing(_) if suppress_remote => {
+                    too_large(false, &[]);
+                    return;
+                }
+                DiskHit::KnownMissing(status) => {
+                    finish(Entry::Failed { err: format!("HTTP {}", status.trim()), at: std::time::Instant::now(), disk_cached: true }, &[]);
+                    return;
+                }
+                DiskHit::Stale(bytes, meta, header) => {
+                    let mime = meta.mime.clone();
+                    revalidate_waiters = finish(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header), &[]);
+                    if suppress_remote { return; }
+                    (true, meta)
+                }
+                DiskHit::Oversize if cache_only || suppress_remote => {
+                    too_large(false, &[]);
+                    return;
+                }
+                DiskHit::Miss if suppress_remote => {
+                    too_large(false, &[]);
+                    return;
+                }
+                DiskHit::Miss if cache_only => {
+                    finish(Entry::Failed { err: "Artwork not in local cache".into(), at: std::time::Instant::now(), disk_cached: false }, &[]);
+                    return;
+                }
+                DiskHit::Miss | DiskHit::Oversize => (false, Meta::default()),
+            };
+            // 2. Download, or revalidate an old copy.
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                return;
+            }
+            let _slot = slots.acquire().await;
+            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
+                return;
+            }
+            let Some(http) = http else {
+                let error = if trusted_cdn {
+                    "trusted image client unavailable"
+                } else {
+                    "restricted image client unavailable"
+                };
+                // Preserve already-served disk artwork but never issue a request
+                // through a client whose DNS/redirect restrictions failed to build.
+                if !has_saved {
+                    finish(Entry::Failed { err: error.into(), at: std::time::Instant::now(), disk_cached: false }, &revalidate_waiters);
+                }
+                return;
+            };
+            let mut req = http.get(&uri);
+            if has_saved {
+                if let Some(etag) = &meta.etag {
+                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
+                if let Some(lm) = &meta.last_modified {
+                    req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
+                }
+            }
+            match req.send().await {
+                Ok(resp) if !image_response_peer_allowed(
+                    trusted_cdn, resp.url(), resp.remote_addr(), trusted_proxy.as_deref(),
+                ) => {
+                    // Do not include destination/proxy URLs or credentials in diagnostics.
+                    tracing::warn!("image_cache: blocked response from unexpected image peer");
+                    if !has_saved {
+                        finish(Entry::Failed { err: "blocked non-public image host".into(), at: std::time::Instant::now(), disk_cached: false }, &revalidate_waiters);
+                    }
+                }
+                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
+                    // Still current: mark it fresh again.
+                    let touch_path = path.clone();
+                    let permit = Arc::clone(&ticket);
+                    let _ = tokio::task::spawn_blocking(move || permit.commit_disk(&touch_path, || {
+                        if let Ok(f) = std::fs::File::options().append(true).open(&touch_path) {
+                            let _ = f.set_modified(SystemTime::now());
+                        }
+                    }))
+                    .await;
+                }
+                Ok(resp) if resp.status().is_success() => {
+                    if generation.load(Ordering::Acquire) != load_epoch {
+                        return;
+                    }
+                    let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
+                    let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
+                    match read_image_bytes_while(resp, || generation.load(Ordering::Acquire) == load_epoch && ticket.active()).await {
+                        Ok(bytes) => {
+                            let shared = Bytes::from(bytes);
+                            let mime = meta.mime.clone();
+                            let write_path = path.clone();
+                            let permit = Arc::clone(&ticket);
+                            let disk_bytes = shared.clone();
+                            let publication = tokio::task::spawn_blocking(move || {
+                                if !permit.active() { return None; }
+                                let header = ArtworkHeader::inspect(&disk_bytes);
+                                // Staging must not happen inside a clear that
+                                // the new owner registered during. A retired
+                                // disk owner still may serve its own live RAM.
+                                if !permit.wait_for_disk_write(&write_path) {
+                                    return Some((false, header));
+                                }
+                                if !permit.active() { return None; }
+                                if let Some(parent) = write_path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                // A stale result never writes the replacement's staging name.
+                                let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+                                let tmp = write_path.with_extension(format!("part-{}-{seq}", std::process::id()));
+                                let staged = std::fs::write(&tmp, &disk_bytes[..]).is_ok();
+                                let committed = staged && permit.commit_disk(&write_path, || {
+                                    if std::fs::rename(&tmp, &write_path).is_err() { return false; }
+                                    if let Ok(meta) = serde_json::to_string(&meta) {
+                                        let _ = std::fs::write(write_path.with_extension("json"), meta);
+                                    }
+                                    true
+                                }) == Some(true);
+                                if !committed { let _ = std::fs::remove_file(tmp); }
+                                Some((committed, header))
+                            }).await.ok().flatten();
+                            if let Some((stored, header)) = publication {
+                                if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
+                                finish(Entry::Ready(shared, mime, std::time::Instant::now(), header), &revalidate_waiters);
+                            } else if !has_saved {
+                                finish(Entry::Failed { err: "image preparation retired".into(), at: std::time::Instant::now(), disk_cached: false }, &revalidate_waiters);
+                            }
+                        }
+                        Err(ImageBodyError::Oversize) => too_large(has_saved, &revalidate_waiters),
+                        Err(ImageBodyError::Retired) => {},
+                        Err(ImageBodyError::Transport(e)) if !has_saved => {
+                            finish(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }, &revalidate_waiters);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok(resp) if !has_saved => {
+                    let status = resp.status();
+                    // Remember pictures that don't exist (not server hiccups).
+                    let disk_cached = matches!(status.as_u16(), 403 | 404 | 410);
+                    if disk_cached {
+                        let marker_path = path.clone();
+                        let missing = path.with_extension("missing");
+                        let text = status.to_string();
+                        let permit = Arc::clone(&ticket);
+                        let stored = tokio::task::spawn_blocking(move || permit.commit_disk(&marker_path, || {
+                            if let Some(parent) = missing.parent() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                            std::fs::write(&missing, text).is_ok()
+                        })).await.ok().flatten() == Some(true);
+                        if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
+                    }
+                    finish(Entry::Failed { err: format!("HTTP {status}"), at: std::time::Instant::now(), disk_cached }, &revalidate_waiters);
+                }
+                Err(e) if !has_saved => {
+                    finish(Entry::Failed { err: e.to_string(), at: std::time::Instant::now(), disk_cached: false }, &revalidate_waiters);
+                }
+                // Offline or the server hiccuped: keep showing the saved copy.
+                _ => {}
+            }
+        });
+        Ok(BytesPoll::Pending { size: None })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_offline(dir: PathBuf, rt: tokio::runtime::Handle) -> Arc<Self> {
+        Arc::new(Self {
+            dir,
+            rt,
+            http: None,
+            trusted_http: TrustedHttpsClient { client: None, proxy: None },
+            slots: Arc::new(tokio::sync::Semaphore::new(PARALLEL)),
+            disk_slots: Arc::new(tokio::sync::Semaphore::new(DISK_PARALLEL)),
+            admitted: Arc::new(tokio::sync::Semaphore::new(MAX_LOAD_JOBS)),
+            entries: Default::default(),
+            oversize: Default::default(),
+            generation: Arc::new(AtomicU64::new(0)),
+            live_loads: Default::default(),
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_source_key(uri: &str) -> String {
+        localized_art_sources(uri)
+            .and_then(|(_, mut sources)| (!sources.is_empty()).then(|| sources.remove(0)))
+            .unwrap_or_else(|| uri.to_owned())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_seed_disk(&self, uri: &str, bytes: &[u8]) -> String {
+        let target = Self::test_source_key(uri);
+        let source = target.strip_prefix(CACHED_ART_PREFIX).unwrap_or(&target);
+        std::fs::write(self.dir.join(Self::key(source)), bytes).unwrap();
+        target
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_pending(&self, uri: &str) -> bool {
+        let key = Self::test_source_key(uri);
+        matches!(lock_unpoisoned(&self.entries).get(&key), Some(Entry::Pending(_)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_ready(&self, uri: &str) -> bool {
+        let key = Self::test_source_key(uri);
+        matches!(lock_unpoisoned(&self.entries).get(&key), Some(Entry::Ready(..)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_failed(&self, uri: &str) -> bool {
+        let key = Self::test_source_key(uri);
+        matches!(lock_unpoisoned(&self.entries).get(&key), Some(Entry::Failed { .. }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_waiter_count(&self, uri: &str) -> usize {
+        let key = Self::test_source_key(uri);
+        match lock_unpoisoned(&self.entries).get(&key) {
+            Some(Entry::Pending(waiters)) => waiters.len(),
+            _ => 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_admitted_in_flight(&self) -> usize {
+        MAX_LOAD_JOBS - self.admitted.available_permits()
+    }
 }
 
 fn read_meta(path: &PathBuf) -> Meta {
@@ -630,360 +1117,8 @@ impl BytesLoader for ImageCache {
     }
 
     fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
-        if let Some((slot, sources)) = localized_art_sources(uri) {
-            // Cache successful bytes and failures under the actual URL, never
-            // under the locale alias (fallback must not poison the primary).
-            return load_first_art_checked(&sources, |source| self.load(ctx, source), |source, bytes| {
-                let header = ready_art_header(&lock_unpoisoned(&self.entries), source, bytes);
-                if header.is_none() { ctx.request_repaint_after(LOAD_RETRY); }
-                header.map(|header| header.accepts(slot))
-            });
-        }
-        let cached = uri.strip_prefix(CACHED_ART_PREFIX);
-        let source = cached.unwrap_or(uri);
-        let cache_only = cached.is_some();
-        if !(source.starts_with("https://") || source.starts_with("http://")) {
-            return Err(LoadError::NotSupported);
-        }
-        let (trusted_cdn, load_epoch, ticket, path, admission, suppress_remote) = {
-            let now = std::time::Instant::now();
-            let mut map = lock_unpoisoned(&self.entries);
-            let mut oversize = lock_unpoisoned(&self.oversize);
-            let mut expired_failed = false;
-            if let Some(e) = map.get_mut(uri) {
-                match e {
-                    Entry::Pending => {
-                        if lock_unpoisoned(&self.live_loads).get(uri).and_then(Weak::upgrade).is_some() {
-                            return Ok(BytesPoll::Pending { size: None });
-                        }
-                        // A retired/aborted task cannot leave a permanent Pending.
-                        expired_failed = true;
-                    },
-                    Entry::Ready(bytes, mime, at, _) => {
-                        *at = now;
-                        return Ok(BytesPoll::Ready { size: None, bytes: bytes.clone(), mime: mime.clone() });
-                    }
-                    Entry::Failed { err, at, disk_cached } => {
-                        let ttl = if *disk_cached { FRESH_FOR } else { FAILED_TTL };
-                        let elapsed = now.saturating_duration_since(*at);
-                        if elapsed < ttl {
-                            if !*disk_cached {
-                                ctx.request_repaint_after(ttl.saturating_sub(elapsed).max(Duration::from_millis(100)));
-                            }
-                            return Err(LoadError::Loading(err.clone()));
-                        }
-                        expired_failed = true;
-                    }
-                }
-            }
-            if expired_failed {
-                map.remove(uri);
-            }
-            // A previous oversized body is not a transient failure. No timer,
-            // repaint, new request or admission on repeated visible misses.
-            let suppress_remote = match oversize.lookup(uri, now) {
-                Some(false) => return Err(LoadError::Loading(OVERSIZE_ERROR.into())),
-                Some(true) => true, // still allow the last valid disk copy
-                None => false,
-            };
-            let Ok(admission) = Arc::clone(&self.admitted).try_acquire_owned() else {
-                // No Pending entry or task for an unadmitted URI. Visible
-                // demand can retry; already Ready/Pending is still a cache hit.
-                ctx.request_repaint_after(LOAD_RETRY);
-                return Ok(BytesPoll::Pending { size: None });
-            };
-            let parsed = match validate_image_url(source) {
-                Ok(u) => u,
-                Err(err) => {
-                    tracing::warn!("image_cache: blocked image URL: {err}");
-                    insert_cache_entry(
-                        &mut map,
-                        &mut oversize,
-                        uri.to_string(),
-                        Entry::Failed { err: err.clone(), at: now, disk_cached: false },
-                        now,
-                    );
-                    return Err(LoadError::Loading(err));
-                }
-            };
-            let epoch = self.generation.load(Ordering::Acquire);
-            let path = self.dir.join(Self::key(source));
-            let ticket = FetchTicket::register(&self.live_loads, uri, (!cache_only && !suppress_remote).then(|| path.clone()));
-            map.insert(uri.to_string(), Entry::Pending);
-            (is_trusted_https_steam_cdn_url(&parsed), epoch, ticket, path, admission, suppress_remote)
-        };
-        let (uri, ctx) = (uri.to_string(), ctx.clone());
-        let cache_dir = self.dir.clone();
-        let (http, trusted_proxy) = if trusted_cdn {
-            (self.trusted_http.client.clone(), self.trusted_http.proxy.clone())
-        } else {
-            (self.http.clone(), None)
-        };
-        let (slots, disk_slots, entries, oversize, generation, rt_handle) = (
-            self.slots.clone(),
-            self.disk_slots.clone(),
-            self.entries.clone(),
-            self.oversize.clone(),
-            self.generation.clone(),
-            self.rt.clone(),
-        );
-        self.rt.spawn(async move {
-            let _admission = admission; // survives forget until this task actually stops
-            let done = |e: Entry| {
-                let mut map = lock_unpoisoned(&entries);
-                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
-                    return;
-                }
-                insert_cache_entry(&mut map, &mut lock_unpoisoned(&oversize), uri.clone(), e, std::time::Instant::now());
-                drop(map);
-                ctx.request_repaint();
-            };
-            let too_large = |saved: bool| {
-                let mut map = lock_unpoisoned(&entries);
-                if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
-                    return;
-                }
-                remember_oversize(&mut map, &mut lock_unpoisoned(&oversize), &uri, saved, std::time::Instant::now());
-                drop(map);
-                ctx.request_repaint();
-            };
-            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
-                return;
-            }
-            // 1. Check disk cache off the async worker threads so bursts of cached
-            // pictures never stall network / Steam CM tasks.
-            let probe_path = path.clone();
-            enum DiskHit {
-                Fresh(Vec<u8>, Option<String>, ArtworkHeader),
-                Stale(Vec<u8>, Meta, ArtworkHeader),
-                KnownMissing(String),
-                Oversize,
-                Miss,
-                Retired,
-            }
-            let Ok(disk_slot) = disk_slots.acquire_owned().await else { return };
-            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() { return; }
-            let disk_ticket = Arc::downgrade(&ticket);
-            let disk_generation = generation.clone();
-            let disk = tokio::task::spawn_blocking(move || {
-                let _disk_slot = disk_slot;
-                // The blocking pool can queue even after admission. A retired
-                // card's probe need not wait for clearing or reopen the disk.
-                let active = || disk_generation.load(Ordering::Acquire) == load_epoch
-                    && disk_ticket.upgrade().is_some_and(|ticket| ticket.active());
-                if !active() { return DiskHit::Retired; }
-                // A cold registration never waits on the UI thread. Any
-                // same-directory clear delays the actual blocking read here.
-                wait_for_disk_read(&probe_path);
-                if !active() { return DiskHit::Retired; }
-                use std::io::Read as _;
-                if let Ok(mut file) = std::fs::File::open(&probe_path) {
-                    // Check freshness on the open image, not a second lookup
-                    // of a name that a different context may have replaced.
-                    let fresh = cache_only || file.metadata()
-                        .and_then(|meta| meta.modified())
-                        .ok().and_then(|at| SystemTime::now().duration_since(at).ok())
-                        .is_some_and(|elapsed| elapsed < FRESH_FOR);
-                    if file.metadata().ok().is_some_and(|meta| meta.len() > MAX_READY_BYTES as u64) {
-                        return DiskHit::Oversize;
-                    }
-                    let mut bytes = Vec::new();
-                    let mut chunk = [0u8; 64 * 1024];
-                    loop {
-                        match file.read(&mut chunk) {
-                            Ok(0) => break,
-                            Ok(count) => match append_image_chunk(&mut bytes, &chunk[..count]) {
-                                Ok(()) => {},
-                                Err(ImageBodyError::Oversize) => return DiskHit::Oversize,
-                                Err(ImageBodyError::Transport(_) | ImageBodyError::Retired) => return DiskHit::Miss,
-                            },
-                            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => return DiskHit::Miss,
-                        }
-                    }
-                    let meta = read_meta(&probe_path);
-                    let header = ArtworkHeader::inspect(&bytes);
-                    if fresh {
-                        DiskHit::Fresh(bytes, meta.mime, header)
-                    } else {
-                        DiskHit::Stale(bytes, meta, header)
-                    }
-                } else {
-                    let missing = probe_path.with_extension("missing");
-                    if age(&missing).is_some_and(|a| a < FRESH_FOR) {
-                        let status = std::fs::read_to_string(&missing).unwrap_or_default();
-                        DiskHit::KnownMissing(status)
-                    } else {
-                        DiskHit::Miss
-                    }
-                }
-            })
-            .await
-            .unwrap_or(DiskHit::Miss);
-
-            let (has_saved, meta) = match disk {
-                DiskHit::Retired => return,
-                DiskHit::Fresh(bytes, mime, header) => {
-                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
-                    return;
-                }
-                DiskHit::KnownMissing(_) if suppress_remote => {
-                    too_large(false);
-                    return;
-                }
-                DiskHit::KnownMissing(status) => {
-                    done(Entry::Failed { err: format!("HTTP {}", status.trim()), at: std::time::Instant::now(), disk_cached: true });
-                    return;
-                }
-                DiskHit::Stale(bytes, meta, header) => {
-                    let mime = meta.mime.clone();
-                    done(Entry::Ready(Bytes::from(bytes), mime, std::time::Instant::now(), header));
-                    if suppress_remote { return; }
-                    (true, meta)
-                }
-                DiskHit::Oversize if cache_only || suppress_remote => {
-                    too_large(false);
-                    return;
-                }
-                DiskHit::Miss if suppress_remote => {
-                    too_large(false);
-                    return;
-                }
-                DiskHit::Miss if cache_only => {
-                    done(Entry::Failed { err: "Artwork not in local cache".into(), at: std::time::Instant::now(), disk_cached: false });
-                    return;
-                }
-                DiskHit::Miss | DiskHit::Oversize => (false, Meta::default()),
-            };
-            // 2. Download, or revalidate an old copy.
-            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
-                return;
-            }
-            let _slot = slots.acquire().await;
-            if generation.load(Ordering::Acquire) != load_epoch || !ticket.active() {
-                return;
-            }
-            let Some(http) = http else {
-                let error = if trusted_cdn {
-                    "trusted image client unavailable"
-                } else {
-                    "restricted image client unavailable"
-                };
-                // Preserve already-served disk artwork but never issue a request
-                // through a client whose DNS/redirect restrictions failed to build.
-                if !has_saved {
-                    done(Entry::Failed { err: error.into(), at: std::time::Instant::now(), disk_cached: false });
-                }
-                return;
-            };
-            let mut req = http.get(&uri);
-            if has_saved {
-                if let Some(etag) = &meta.etag {
-                    req = req.header(reqwest::header::IF_NONE_MATCH, etag);
-                }
-                if let Some(lm) = &meta.last_modified {
-                    req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
-                }
-            }
-            match req.send().await {
-                Ok(resp) if !image_response_peer_allowed(
-                    trusted_cdn, resp.url(), resp.remote_addr(), trusted_proxy.as_deref(),
-                ) => {
-                    // Do not include destination/proxy URLs or credentials in diagnostics.
-                    tracing::warn!("image_cache: blocked response from unexpected image peer");
-                    if !has_saved {
-                        done(Entry::Failed { err: "blocked non-public image host".into(), at: std::time::Instant::now(), disk_cached: false });
-                    }
-                }
-                Ok(resp) if resp.status() == reqwest::StatusCode::NOT_MODIFIED => {
-                    // Still current: mark it fresh again.
-                    let touch_path = path.clone();
-                    let permit = Arc::clone(&ticket);
-                    let _ = tokio::task::spawn_blocking(move || permit.commit_disk(&touch_path, || {
-                        if let Ok(f) = std::fs::File::options().append(true).open(&touch_path) {
-                            let _ = f.set_modified(SystemTime::now());
-                        }
-                    }))
-                    .await;
-                }
-                Ok(resp) if resp.status().is_success() => {
-                    if generation.load(Ordering::Acquire) != load_epoch {
-                        return;
-                    }
-                    let header = |name| resp.headers().get(name).and_then(|v: &reqwest::header::HeaderValue| v.to_str().ok()).map(String::from);
-                    let meta = Meta { mime: header(reqwest::header::CONTENT_TYPE), etag: header(reqwest::header::ETAG), last_modified: header(reqwest::header::LAST_MODIFIED) };
-                    match read_image_bytes_while(resp, || generation.load(Ordering::Acquire) == load_epoch && ticket.active()).await {
-                        Ok(bytes) => {
-                            let shared = Bytes::from(bytes);
-                            let mime = meta.mime.clone();
-                            let write_path = path.clone();
-                            let permit = Arc::clone(&ticket);
-                            let disk_bytes = shared.clone();
-                            let publication = tokio::task::spawn_blocking(move || {
-                                if !permit.active() { return None; }
-                                let header = ArtworkHeader::inspect(&disk_bytes);
-                                // Staging must not happen inside a clear that
-                                // the new owner registered during. A retired
-                                // disk owner still may serve its own live RAM.
-                                if !permit.wait_for_disk_write(&write_path) {
-                                    return Some((false, header));
-                                }
-                                if !permit.active() { return None; }
-                                if let Some(parent) = write_path.parent() {
-                                    let _ = std::fs::create_dir_all(parent);
-                                }
-                                // A stale result never writes the replacement's staging name.
-                                let seq = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
-                                let tmp = write_path.with_extension(format!("part-{}-{seq}", std::process::id()));
-                                let staged = std::fs::write(&tmp, &disk_bytes[..]).is_ok();
-                                let committed = staged && permit.commit_disk(&write_path, || {
-                                    if std::fs::rename(&tmp, &write_path).is_err() { return false; }
-                                    if let Ok(meta) = serde_json::to_string(&meta) {
-                                        let _ = std::fs::write(write_path.with_extension("json"), meta);
-                                    }
-                                    true
-                                }) == Some(true);
-                                if !committed { let _ = std::fs::remove_file(tmp); }
-                                Some((committed, header))
-                            }).await.ok().flatten();
-                            if let Some((stored, header)) = publication {
-                                if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
-                                done(Entry::Ready(shared, mime, std::time::Instant::now(), header));
-                            } else if !has_saved {
-                                done(Entry::Failed { err: "image preparation retired".into(), at: std::time::Instant::now(), disk_cached: false });
-                            }
-                        }
-                        Err(ImageBodyError::Oversize) => too_large(has_saved),
-                        Err(ImageBodyError::Retired) => {},
-                        Err(ImageBodyError::Transport(e)) if !has_saved => done(Entry::Failed { err: e, at: std::time::Instant::now(), disk_cached: false }),
-                        Err(_) => {}
-                    }
-                }
-                Ok(resp) if !has_saved => {
-                    let status = resp.status();
-                    // Remember pictures that don't exist (not server hiccups).
-                    let disk_cached = matches!(status.as_u16(), 403 | 404 | 410);
-                    if disk_cached {
-                        let marker_path = path.clone();
-                        let missing = path.with_extension("missing");
-                        let text = status.to_string();
-                        let permit = Arc::clone(&ticket);
-                        let stored = tokio::task::spawn_blocking(move || permit.commit_disk(&marker_path, || {
-                            if let Some(parent) = missing.parent() {
-                                let _ = std::fs::create_dir_all(parent);
-                            }
-                            std::fs::write(&missing, text).is_ok()
-                        })).await.ok().flatten() == Some(true);
-                        if stored { maybe_schedule_trim(&rt_handle, &cache_dir); }
-                    }
-                    done(Entry::Failed { err: format!("HTTP {status}"), at: std::time::Instant::now(), disk_cached });
-                }
-                Err(e) if !has_saved => done(Entry::Failed { err: e.to_string(), at: std::time::Instant::now(), disk_cached: false }),
-                // Offline or the server hiccuped: keep showing the saved copy.
-                _ => {}
-            }
-        });
-        Ok(BytesPoll::Pending { size: None })
+        let visible = !crate::sized_images::is_warm_bytes_demand(ctx, uri);
+        self.load_with_mode(ctx, uri, visible)
     }
 
     fn forget(&self, uri: &str) {
@@ -2201,7 +2336,7 @@ mod tests {
         assert!(matches!(map.get(uri), Some(Entry::Ready(bytes, _, _, _)) if std::ptr::eq(bytes.as_ref(), old.as_ref())));
         assert_eq!(memo.lookup(uri, now + FAILED_TTL * 100), Some(true));
         let cache_only = format!("{CACHED_ART_PREFIX}{uri}");
-        map.insert(cache_only.clone(), Entry::Pending);
+        map.insert(cache_only.clone(), Entry::Pending(Vec::new()));
         remember_oversize(&mut map, &mut memo, &cache_only, false, now);
         assert!(!map.contains_key(&cache_only));
         assert_eq!(memo.lookup(&cache_only, now + FAILED_TTL * 101), Some(false));
@@ -2246,7 +2381,7 @@ mod tests {
         {
             let mut map = lock_unpoisoned(&cache.entries);
             let mut memo = lock_unpoisoned(&cache.oversize);
-            map.insert(miss.into(), Entry::Pending);
+            map.insert(miss.into(), Entry::Pending(Vec::new()));
             remember_oversize(&mut map, &mut memo, miss, false, now);
             map.insert(saved.into(), Entry::Ready(old.clone(), None, now, ArtworkHeader::default()));
             remember_oversize(&mut map, &mut memo, saved, true, now);
@@ -2314,8 +2449,8 @@ mod tests {
             loop {
                 {
                     let map = lock_unpoisoned(&cache.entries);
-                    if !matches!(map.get(missing), Some(Entry::Pending)) &&
-                       !matches!(map.get(saved), Some(Entry::Pending)) {
+                    if !matches!(map.get(missing), Some(Entry::Pending(_))) &&
+                       !matches!(map.get(saved), Some(Entry::Pending(_))) {
                         assert!(matches!(map.get(missing), Some(Entry::Failed { err, disk_cached: false, .. })
                             if err == "restricted image client unavailable"));
                         assert!(matches!(map.get(saved), Some(Entry::Ready(bytes, _, _, _))
@@ -2613,7 +2748,7 @@ mod tests {
                     generation: Arc::new(AtomicU64::new(0)), live_loads: Default::default(),
                 };
                 let returned = matches!(cache.load(&ctx, uri), Ok(BytesPoll::Pending { .. }))
-                    && matches!(lock_unpoisoned(&cache.entries).get(uri), Some(Entry::Pending))
+                    && matches!(lock_unpoisoned(&cache.entries).get(uri), Some(Entry::Pending(_)))
                     && lock_unpoisoned(&DISK_LOADS).owners.contains_key(&cache.dir.join(ImageCache::key(uri)));
                 unrelated_tx.send(returned).unwrap();
                 cache.forget_all();
