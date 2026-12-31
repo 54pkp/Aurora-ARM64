@@ -4137,7 +4137,41 @@ impl<M> SteamModelCache<M> {
 }
 
 type HomeModelCache = SteamModelCache<super::steam_ui::home::HomeModel>;
-type LibraryModelCache = SteamModelCache<super::steam_ui::library::LibraryModel>;
+#[derive(Clone)]
+struct LibraryModelCache {
+    fingerprint: u64,
+    model: std::sync::Arc<super::steam_ui::library::LibraryModel>,
+    installed: InstalledCardProjection,
+}
+
+#[derive(Clone)]
+struct InstalledCardProjection {
+    stamp: FolderProbeStamp,
+    ready: std::sync::Arc<std::sync::OnceLock<InstalledRows>>,
+    copies: std::sync::Arc<std::collections::BTreeMap<AppId, super::steam_ui::library::InstalledCardCopy>>,
+}
+
+impl InstalledCardProjection {
+    /// Publish only the *same* currently selected ready cell and complete
+    /// probe stamp used when this exact cached model was built. This uses
+    /// in-memory evidence only, not a second directory/manifest/volume read.
+    fn for_current(&self, folders: &FolderCheck, current: FolderProbeStamp,
+        model: &super::steam_ui::library::LibraryModel,
+        scope: Option<super::steam_ui::library::FilterScope>)
+        -> std::sync::Arc<std::collections::BTreeMap<AppId, super::steam_ui::library::InstalledCardCopy>>
+    {
+        let receipt = (folders.fingerprint, std::sync::Arc::as_ptr(&folders.ready) as usize, folders.ready.get().is_some());
+        if !current.demo && self.stamp == current && folders.probe_stamp == current
+            && std::sync::Arc::ptr_eq(&self.ready, &folders.ready) && folders.ready.get().is_some()
+            && model.counts.installed_receipt == Some(receipt)
+            && model.filter_scope == scope && scope.is_some_and(|scope| scope.owner != 0 && scope.owner == current.steam_id)
+        {
+            self.copies.clone()
+        } else {
+            Default::default()
+        }
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -8453,6 +8487,46 @@ fn m35g_ordinary_install_copy_receipt_distinguishes_current_pending_failed_and_a
     assert_eq!(ordinary_install_observation(42,false,true,false,Some(&absent),None,&[]).0,O::Unavailable);
 }
 
+#[cfg(test)]
+#[test]
+fn m36v_installed_retained_copy_witness_is_current_exact_manifest_identity() {
+    use library_search::LibraryInstallObservation as O;
+    use super::steam_ui::library::InstalledCardCopy;
+    let root = std::path::Path::new(if cfg!(windows) { r"C:\synthetic" } else { "/synthetic" });
+    let row = |name: &str| model::InstalledGame {
+        app_id: 42, name: name.into(), install_dir: root.join(name), library: root.join(name),
+        size_on_disk: 420, last_updated: None, last_update_bytes: None,
+        last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+    };
+    let rows = [row("B"), row("A")]; // exact B stays chosen on all valid projections
+    let make = |other: O| {
+        let paths = rows.iter().enumerate().map(|(i, row)| (row.app_id,i,row.install_dir.clone())).collect();
+        let (verified, outcomes) = folder_path_observations(paths, Default::default(), |path|
+            if path.ends_with("B") { O::Verified } else { other });
+        let ready = reachable_rows(verified, |_| true);
+        let (verdict, exact) = ordinary_install_observation(42,true,true,false,Some(&ready),Some(&outcomes),&rows);
+        assert_eq!(verdict, O::Verified);
+        InstalledCardCopy::from_verified(42,exact.unwrap()).unwrap()
+    };
+    let b = make(O::Pending);
+    assert_eq!(b, make(O::Unavailable));
+    assert_eq!(b, make(O::Verified));
+    assert_ne!(b, InstalledCardCopy::from_verified(42,&rows[1]).unwrap(), "equal AppID and size do not identify an alternate library");
+    let mut same_library = rows[0].clone();
+    same_library.install_dir = root.join("changed-in-same-library");
+    assert_ne!(b, InstalledCardCopy::from_verified(42,&same_library).unwrap());
+    assert!(InstalledCardCopy::from_verified(77,&rows[0]).is_none());
+    let mut incomplete = rows[0].clone();
+    incomplete.state = model::InstallState::Downloading;
+    assert!(InstalledCardCopy::from_verified(42,&incomplete).is_none());
+    let stale = ordinary_install_observation(42,true,false,true,Some(&InstalledRows::from([(42,0)])),None,&rows);
+    assert_eq!(stale.0,O::Unavailable);
+    assert!(stale.1.is_none());
+    let pending = ordinary_install_observation(42,true,true,true,None,None,&rows);
+    assert_eq!(pending.0,O::Pending);
+    assert!(pending.1.is_none());
+}
+
 /// Resolve only the existing current folder receipt; no additional read.
 /// A known owned album without any local candidate is explicitly absent.
 /// A candidate without an admitted verdict is not evidence of absence.
@@ -10645,19 +10719,34 @@ pub(crate) fn cached_library_model(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, 
     let fp = steam_library_fingerprint(bp, ui, f, &inputs, collect_languages);
     let key = Id::unique(("steam-library-model", bp.in_game(), collect_languages));
     let sort_now = inputs.sort_now;
+    let current_folders = inputs.folders.clone();
+    let current_stamp = folder_probe_stamp(&f.app.state,f.app.demo,f.app.local_rev,f.app.apps_rev,folder_rows(f.app));
+    let current_scope = library_filter_scope(bp,f);
     let clock_key = key.with("sort-clock");
     let cached = ui.ctx().data(|d| {
         let clock = d.get_temp::<library_search::SortClockWindow>(clock_key)?;
         if !clock.matches(sort_now) { return None; }
-        d.get_temp::<LibraryModelCache>(key)?.matching(fp)
+        let cache = d.get_temp::<LibraryModelCache>(key)?;
+        (cache.fingerprint == fp).then_some(cache)
     });
-    if let Some(model) = cached {
-        return model;
+    if let Some(cache) = cached {
+        let copies = if f.app.exiting { Default::default() }
+            else { cache.installed.for_current(&current_folders, current_stamp, &cache.model, current_scope) };
+        if !current_stamp.demo {
+            super::steam_ui::library::publish_installed_card_copies(ui, &cache.model, copies);
+        }
+        return cache.model;
     }
-    let model = std::sync::Arc::new(build_steam_library_projection(bp, ui, f, collect_languages, inputs));
+    let (model, installed) = build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs);
+    let model = std::sync::Arc::new(model);
     let clock = library_projection_sort_clock(sort_now, &model.games, &model.shortcuts, library_raw_personal_dates(f.app));
+    let copies = if f.app.exiting { Default::default() }
+        else { installed.for_current(&current_folders, current_stamp, &model, current_scope) };
+    if !current_stamp.demo {
+        super::steam_ui::library::publish_installed_card_copies(ui, &model, copies);
+    }
     ui.ctx().data_mut(|d| {
-        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone() });
+        d.insert_temp(key, LibraryModelCache { fingerprint: fp, model: model.clone(), installed });
         d.insert_temp(clock_key, clock);
     });
     model
@@ -11130,6 +11219,11 @@ fn mixed_steam_sort_name<'a>(
 
 fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
     -> super::steam_ui::library::LibraryModel {
+    build_steam_library_projection_with_copies(bp, ui, f, collect_languages, inputs).0
+}
+
+fn build_steam_library_projection_with_copies(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, collect_languages: bool, inputs: SteamLibraryInputs)
+    -> (super::steam_ui::library::LibraryModel, InstalledCardProjection) {
     use super::steam_ui::library::{
         CollectionIndex, CollectionKey, DeckFilter, LibraryCapsuleItem, LibraryModel,
         LibraryTab, LibraryTabCounts,
@@ -11300,6 +11394,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         .then(|| f.app.state.library_friend_playing_counts()).flatten();
     let mut languages = BTreeSet::new();
     let mut raw_games = Vec::new();
+    let mut installed_copies = std::collections::BTreeMap::new();
     let collection_root = active_tab==LibraryTab::Collections && drilled.is_none();
     let root_facet_members: Option<BTreeSet<AppId>> = collection_root
         .then(|| collection_members.values().flat_map(|members| members.iter().copied()).collect());
@@ -11449,6 +11544,12 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         }
         if count_collection_match { eligible_collection_members.insert(e.app_id); }
         if !in_tab { continue; }
+        if active_tab == LibraryTab::Installed && game && ordinary_scope_current && !f.app.demo
+            && install_observation.verified()
+            && let Some(copy) = valid.and_then(|row| super::steam_ui::library::InstalledCardCopy::from_verified(e.app_id, row))
+        {
+            installed_copies.insert(e.app_id, copy);
+        }
         let minutes = played.minutes.unwrap_or(0).min(u64::from(u32::MAX)) as u32;
         let size_fact = library_search::LibrarySizeFact::from_install_observation(
             install_observation,valid.map(|g|g.size_on_disk));
@@ -11705,7 +11806,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let can_manage_local_collections = false;
 
-    LibraryModel {
+    let installed = InstalledCardProjection {
+        stamp: folders.probe_stamp, ready: folders.ready.clone(), copies: std::sync::Arc::new(installed_copies),
+    };
+    (LibraryModel {
         filter_scope:library_filter_scope(bp,f),
         ready_only:steam_filter.ready_only,shortcut_view,shortcut_revision,
         import_scope: library_import_scope(bp, ui, f),
@@ -11737,7 +11841,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         loading_library: (local_drill_pending && f.app.state.online()) || (f.app.state.online() && f.app.state.apps.is_none()
             && active_tab != LibraryTab::Installed
             && active_tab != LibraryTab::NonSteam),
-    }
+    }, installed)
 }
 
 #[derive(Clone)]

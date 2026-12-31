@@ -4066,6 +4066,63 @@ fn paint_remote_play_notice(
 }
 
 
+// Exact copy identity supplied by the current, positive local-inventory
+// projection. The library + AppID identifies its manifest copy; the
+// witnessed install directory must also match, not merely size or AppID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InstalledCardCopy {
+    app: AppId,
+    library: std::path::PathBuf,
+    install_dir: std::path::PathBuf,
+}
+
+impl InstalledCardCopy {
+    pub(crate) fn from_verified(app: AppId, row: &model::InstalledGame) -> Option<Self> {
+        (app != 0 && row.app_id == app && row.library.is_absolute() && row.install_dir.is_absolute()
+            && matches!(row.state, model::InstallState::Installed | model::InstallState::UpdateRequired))
+            .then(|| Self { app, library: row.library.clone(), install_dir: row.install_dir.clone() })
+    }
+}
+
+type InstalledCardCopies = std::collections::BTreeMap<AppId, InstalledCardCopy>;
+
+#[derive(Clone)]
+struct InstalledCardProjectionFrame {
+    model: std::sync::Weak<LibraryModel>,
+    frame: u64,
+    pass: u64,
+    copies: std::sync::Arc<InstalledCardCopies>,
+}
+
+// Do not attach a new public field to shared LibraryModel/CapsuleItem
+// literals. Bind the sidecar to the exact cached Arc returned to the real
+// renderer, native frame/pass and viewport. Nothing here is a launch ticket.
+pub(crate) fn publish_installed_card_copies(ui: &Ui, model: &std::sync::Arc<LibraryModel>,
+    copies: std::sync::Arc<InstalledCardCopies>)
+{
+    let key = Id::unique(("installed-card-copy-projection", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pass = ui.ctx().cumulative_pass_nr();
+    let projection = InstalledCardProjectionFrame { model: std::sync::Arc::downgrade(model), frame, pass, copies };
+    ui.data_mut(|data| {
+        if model.active_tab == LibraryTab::Installed {
+            data.insert_temp(key, projection);
+        } else {
+            data.remove::<InstalledCardProjectionFrame>(key);
+        }
+    });
+}
+
+fn installed_card_copies(ui: &Ui, model: &LibraryModel) -> Option<std::sync::Arc<InstalledCardCopies>> {
+    let key = Id::unique(("installed-card-copy-projection", ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let pass = ui.ctx().cumulative_pass_nr();
+    let projection = ui.data(|data| data.get_temp::<InstalledCardProjectionFrame>(key))?;
+    let source = projection.model.upgrade()?;
+    (projection.frame == frame && projection.pass == pass && std::ptr::eq(source.as_ref(), model))
+        .then_some(projection.copies)
+}
+
 // Focus deliberately registers virtual items for navigation. Only this local
 // presentation receipt can turn an A/Enter or a genuine pointer click into a
 // Library action. Never queue an intent to replay when the card is revealed.
@@ -4073,6 +4130,7 @@ fn paint_remote_play_notice(
 struct CardPaintFrame {
     epoch: Option<(u64, Id)>,
     complete: std::collections::HashMap<Id, Rect>,
+    installed_complete: std::collections::HashMap<Id, InstalledCardCopy>,
     empty_clear: Option<EmptyClearSelection>,
 }
 
@@ -4132,6 +4190,7 @@ impl CardPaintHistory {
         if self.current.epoch == epoch {
             // Multiple layout passes are still only one presentation frame.
             self.current.complete.clear();
+            self.current.installed_complete.clear();
             self.current.empty_clear = None;
             return;
         }
@@ -4172,6 +4231,7 @@ pub(super) struct LibraryCardActivation {
     down: bool,
     pointer_busy: bool,
     paint: CardPaintHistory,
+    installed_copies: Option<std::sync::Arc<InstalledCardCopies>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     root_edit:bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4195,11 +4255,17 @@ impl LibraryCardActivation {
         let local_revision = if model.active_tab==LibraryTab::Collections {bp.local_groups.revision()}else{0};
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let local_revision = 0u64;
+        // Only the positive card grid uses precise copy continuity. Other
+        // models and the existing empty/clear UI keep the prior whole receipt
+        // guard; a missing real cached sidecar never grants cross-receipt input.
+        let installed_capsules = source == "capsules" && model.active_tab == LibraryTab::Installed;
+        let installed_copies = (installed_capsules && !model.games.is_empty())
+            .then(|| installed_card_copies(ui, model)).flatten();
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
-            (source == "capsules" && model.active_tab == LibraryTab::Installed)
-                .then_some(model.counts.installed_receipt).flatten(),
+            (installed_copies.is_some(), (installed_capsules && installed_copies.is_none())
+                .then_some(model.counts.installed_receipt).flatten()),
             (&model.search_query, model.search_open),
             (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view), local_revision,
                 (source == "non-steam" && model.shortcuts.is_empty()).then_some(model.counts.non_steam_read)),
@@ -4248,7 +4314,7 @@ impl LibraryCardActivation {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if !active || !resting || ambiguous {history.root_contact=None;}
         Self { key, frame, owner: model.filter_scope.map(|scope| scope.owner), active, manual,
-            paging, resting, press, release, down, pointer_busy, paint: history,
+            paging, resting, press, release, down, pointer_busy, paint: history, installed_copies,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             root_edit:matches!(source,"collections"|"responsive-collections"),
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4260,9 +4326,29 @@ impl LibraryCardActivation {
         self.owner.unwrap_or(0) == owner
     }
 
+    fn allow_capsule(&mut self, bp: &mut BigPicture, ui: &Ui, item: &LibraryCapsuleItem,
+        rect: Rect, clip: Rect, hit: &Hit) -> bool
+    {
+        let id = item.focus_id.with(item.app_id);
+        let copy = self.installed_copies.as_ref().map(|copies|
+            copies.get(&item.app_id).filter(|copy| item.installed && !item.soundtrack && copy.app == item.app_id).cloned());
+        self.allow_with_copy(bp, ui, id, rect, clip, hit, copy)
+    }
+
     pub(super) fn allow(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
         rect: Rect, clip: Rect, hit: &Hit) -> bool
     {
+        self.allow_with_copy(bp, ui, id, rect, clip, hit, None)
+    }
+
+    fn allow_with_copy(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
+        rect: Rect, clip: Rect, hit: &Hit, copy: Option<Option<InstalledCardCopy>>) -> bool
+    {
+        if copy.is_some() && ui.ctx().will_discard() {
+            // An abandoned layout pass is not a presented card. Preserve the
+            // preceding frame for the retained pass, not this pass's contact.
+            return false;
+        }
         let visible = rect.intersect(clip);
         let full = primitives::rect_is_finite(rect)
             && rect.is_positive()
@@ -4282,7 +4368,30 @@ impl LibraryCardActivation {
                 };
                 x_ok && y_ok
             };
-        let ready = self.paint.visible(id, rect, self.active && self.resting && full);
+        let copy_eligible = match copy {
+            None => true,
+            Some(current) => {
+                let complete = self.active && self.resting && full && clip.contains_rect(rect);
+                let exact = current.as_ref().is_some_and(|current|
+                    complete && self.paint.previous.installed_complete.get(&id) == Some(current));
+                if !exact {
+                    // Equal AppID, focus ID, count and geometry do not prove
+                    // the same live manifest copy in both actual frames.
+                    self.paint.previous.complete.remove(&id);
+                    if self.paint.pointer.is_some_and(|(old, _)| old == id) {
+                        self.paint.pointer = None;
+                    }
+                }
+                if let Some(current) = current.filter(|_| complete) {
+                    self.paint.current.installed_complete.insert(id, current);
+                    true
+                } else {
+                    self.paint.current.installed_complete.remove(&id);
+                    false
+                }
+            }
+        };
+        let ready = self.paint.visible(id, rect, self.active && self.resting && full && copy_eligible);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if self.root_edit {
             let prior=self.paint.root_contact.filter(|(old,shown,_)|*old==id && *shown==rect);
@@ -4367,6 +4476,12 @@ impl LibraryCardActivation {
     }
 
     fn finish(mut self, ui: &Ui) {
+        if self.installed_copies.is_some() && ui.ctx().will_discard() {
+            self.paint.current.complete.clear();
+            self.paint.current.installed_complete.clear();
+            ui.data_mut(|d| d.insert_temp(self.key, self.paint));
+            return;
+        }
         if self.release.is_some() || !self.down
             || self.paint.pointer.is_some_and(|(id, rect)| self.paint.current.complete.get(&id) != Some(&rect))
         {
@@ -5422,7 +5537,7 @@ fn draw_capsule_grid(
             bp.focus.moved = false;
         }
         let key = item.focus_id.with(item.app_id);
-        let allowed = activation.allow(bp, ui, key, hit_rect, paint_clip, &hit);
+        let allowed = activation.allow_capsule(bp, ui, item, hit_rect, paint_clip, &hit);
         if from_clear && first_presented.is_none() && activation.paint.current.complete.contains_key(&key)
             && bp.focus.exists(item.focus_id)
         {
@@ -15865,6 +15980,149 @@ mod tests {
                     assert_eq!(frame(&mut bp,&model,false,vec![pointer(tap,false)]).0,Some(LibraryAction::SelectTab(other)));
                 }
             });
+        }
+    }
+
+    #[test]
+    fn m36v_installed_surviving_verified_copy_retains_only_adjacent_actual_card_contact() {
+        use super::super::super::screens::library_search::{LibraryInstallObservation as O, LibrarySizeFact as F};
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let view = Rect::from_min_max(pos2(0.0,56.0),pos2(1920.0,1020.0));
+        let theme = Theme::default();
+        let state = w41_fixture_identity();
+        let root = std::path::Path::new(if cfg!(windows) { r"C:\synthetic" } else { "/synthetic" });
+        let copy = |app, name: &str| InstalledCardCopy::from_verified(app, &model::InstalledGame {
+            app_id: app, name: name.into(), install_dir: root.join(name), library: root.join(name),
+            size_on_disk: 420, last_updated: None, last_update_bytes: None, last_played: None,
+            playtime_minutes: None, state: model::InstallState::Installed,
+        }).unwrap();
+        for (scale, auto) in [(1.38,true),(1.5,false)] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            let mut model = sample_model(LibraryTab::Installed);
+            model.sort_mode = LibrarySortMode::Title;
+            model.games.truncate(2);
+            assert_eq!(model.games.len(),2);
+            for item in &mut model.games {
+                item.installed = true; item.running = false; item.update_pending = false; item.size_fact = F::Known(420);
+            }
+            let b = model.games[0].clone();
+            let a = model.games[1].clone();
+            let id = b.focus_id;
+            let b_copy = copy(b.app_id, "B-current");
+            let a_copy = copy(a.app_id, "A-sibling");
+            let alternate = copy(b.app_id, "B-replaced-library");
+            let all = InstalledCardCopies::from([(b.app_id,b_copy.clone()),(a.app_id,a_copy.clone())]);
+            let only_b = InstalledCardCopies::from([(b.app_id,b_copy.clone())]);
+            let replaced = InstalledCardCopies::from([(b.app_id,alternate),(a.app_id,a_copy.clone())]);
+            model.counts.installed = 2;
+            model.counts.installed_receipt = Some((1,10,true));
+            bp.focus.current = Some(id);
+            // Publish the same native projection shape used by the actual
+            // cached model path; each draw receives that exact Arc instance.
+            let mut frame = |bp:&mut BigPicture, model:&LibraryModel, copies:&InstalledCardCopies,
+                confirm:bool, events:Vec<Event>, clip:Rect| {
+                let model = std::sync::Arc::new(model.clone());
+                let mut action = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect:Some(screen),focused:true,events,..Default::default() }, |ui| {
+                    let mut page=ui.new_child(egui::UiBuilder::new().max_rect(view));
+                    page.set_clip_rect(clip);
+                    publish_installed_card_copies(&page, &model, std::sync::Arc::new(copies.clone()));
+                    bp.preferred=None;
+                    bp.focus.begin(&page,None,confirm);
+                    let mut input=base_draw_input(view,&theme);
+                    input.scale=scale;
+                    input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,&model);
+                    input.model_source=Some(&model);
+                    input.family_state=Some(&state);
+                    input.gallery_contrast=Some(false);
+                    action=draw_inner(bp,&mut page,input,&model).1;
+                    let prefer:Vec<_>=bp.preferred.into_iter().collect();
+                    bp.focus.end(&prefer,model.active_tab.id());
+                });
+                textures.finish(&mut out);
+                let rect=ctx.read_response(id).map(|r|r.interact_rect);
+                (action,rect)
+            };
+            let pointer=|pos,pressed| Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            let stable=frame(&mut bp,&model,&all,false,vec![],view).1.expect("fully presented B");
+            assert!(stable.is_positive() && view.contains_rect(stable));
+            let point=stable.center();
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
+
+            // B remains currently verified and physically in the same cell
+            // while unrelated A is omitted pending, then unavailable.
+            model.games=vec![b.clone()];
+            model.counts.installed=1;
+            model.counts.installed_receipt=Some((2,20,true));
+            model.counts.note_installed_wait(O::Pending,true);
+            assert_eq!(frame(&mut bp,&model,&only_b,false,vec![],view),(None,Some(stable)));
+            model.counts.installed_receipt=Some((3,30,true));
+            model.counts.installed_count_wait=None;model.counts.installed_result_wait=None;
+            model.counts.note_installed_wait(O::Unavailable,true);
+            assert_eq!(frame(&mut bp,&model,&only_b,false,vec![],view),(None,Some(stable)));
+            model.games=vec![b.clone(),a.clone()];
+            model.counts.installed=2;
+            model.counts.installed_count_wait=None;model.counts.installed_result_wait=None;
+            model.counts.installed_receipt=Some((4,40,true));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(point,false)],view),
+                (Some(LibraryAction::OpenGame(b.app_id)),Some(stable)));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            // A *fresh* controller confirm now also opens that same actual
+            // card exactly once despite a fresh unrelated ready receipt.
+            model.counts.installed_receipt=Some((5,50,true));
+            bp.focus.current=Some(id);
+            assert_eq!(frame(&mut bp,&model,&all,true,vec![],view).0,Some(LibraryAction::OpenGame(b.app_id)));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+
+            // Same AppID, same size and same full rectangle, different
+            // exact library/manifest. The original held click must die.
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
+            model.counts.installed_receipt=Some((6,60,true));
+            assert_eq!(frame(&mut bp,&model,&replaced,false,vec![pointer(point,false)],view),
+                (None,Some(stable)));
+            assert_eq!(frame(&mut bp,&model,&replaced,false,vec![],view).0,None);
+            // A first-frame A on the swapped key must also be rejected
+            // with real source mismatch, without changing logical focus.
+            model.counts.installed_receipt=Some((7,70,true));
+            bp.focus.current=Some(id);
+            assert_eq!(frame(&mut bp,&model,&all,true,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
+
+            // One still-painted but unproved card is not continuity. No
+            // old contact may survive a missing exact-copy witness.
+            model.counts.installed_receipt=Some((8,80,true));
+            assert_eq!(frame(&mut bp,&model,&InstalledCardCopies::new(),false,vec![],view).0,None);
+            model.counts.installed_receipt=Some((9,90,true));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(point,false)],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
+            // Same copy but new login/visit scope. Never borrow the old press.
+            let mut scope = model.filter_scope.unwrap();
+            scope.epoch += 1;
+            model.filter_scope=Some(scope);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(point,false)],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+
+            // Same proof, different actual placement after reorder; an
+            // original release is not redirected to the new-neighbour card.
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(point),pointer(point,true)],view).0,None);
+            model.games.swap(0,1);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(point,false)],view).0,None);
+            model.games.swap(0,1);
+            bp.focus.current=Some(id);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],view).0,None);
+            let rect=frame(&mut bp,&model,&all,false,vec![],view).1.unwrap();
+            let tap=rect.center();
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![Event::PointerMoved(tap),pointer(tap,true)],view).0,None);
+            let partial=Rect::from_min_max(view.min,pos2(view.right(),rect.center().y));
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![],partial).0,None);
+            assert_eq!(frame(&mut bp,&model,&all,false,vec![pointer(tap,false)],view).0,None);
         }
     }
 
