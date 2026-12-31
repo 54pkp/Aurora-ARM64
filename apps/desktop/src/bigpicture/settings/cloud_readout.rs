@@ -544,36 +544,8 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     }
     let wall_now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
-    let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result, turn)| {
-        if let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied()) {
-            return format!("{reason} · {}", t!("App {id}", id = id));
-        }
-        let outcome = match result {
-            CloudRunResult::Checked => t!("Checked; no transfer"),
-            CloudRunResult::Transferred => t!("Files transferred"),
-            CloudRunResult::Conflicts => current_low_space_for_copy(
-                state, local, id, turn, current_check(id),
-            ).unwrap_or_else(|| t!("Conflicts found")),
-            CloudRunResult::Failed => receipts.last_issue.map(super::super::cloud_conflict::issue_reason)
-                .unwrap_or_else(|| t!("Check or sync failed")),
-            CloudRunResult::Changed => t!("Files changed; review again"),
-        };
-        if !known_time(stamp) {
-            format!("{outcome} · {}", t!("App {id}", id = id))
-        } else {
-            t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
-        }
-    }).unwrap_or_else(|| t!("No result in this session").into()) };
-    rows.push(info(t!("Last cloud operation"), last));
-    let transferred = if let Some(reason) = hold_reason { reason.to_owned() } else {
-        receipts.last_transfer.filter(|(id, _, turn)| {
-        history_hold_reason(active.contains(id), *turn, current_attempts.get(id).copied()).is_none()
-    }).map(|(id, stamp, _)| if !known_time(stamp) { t!("App {id}", id = id) }
-            else { t!("App {id} · {when}", id = id, when = ui::ago(stamp)) })
-            .unwrap_or_else(|| t!("No verified transfer in this session").into())
-    };
-    rows.push(info(t!("Last successful file transfer"), transferred));
+    rows.extend(history_rows(&receipts, hold_reason, &active, &current_attempts, wall_now,
+        |id, turn| current_low_space_for_copy(state, local, id, turn, current_check(id))));
     rows.push(info(t!("Account cloud quota"), t!("Steam reports usage and limits per game; no account total is available here.")));
     let inventory = match s.backups {
         BackupInventory::Unchecked => t!("Not yet verified").into(),
@@ -1042,6 +1014,51 @@ impl CheckProgress {
             _ => None,
         }
     }
+}
+
+/// Project only the two scalar history rows from the already-admitted
+/// current visit. No new receipt, action, cache or actor request.
+fn history_rows(receipts: &Receipts, hold_reason: Option<&'static str>,
+    active: &std::collections::BTreeSet<AppId>, current_attempts: &BTreeMap<AppId, (CheckProgress, u64)>,
+    wall_now: u64, low_space: impl Fn(AppId, u64) -> Option<&'static str>,
+) -> [Row; 2] {
+    let known_time = |stamp| crate::builtin::library::Library::cloud_time_is_known(stamp, wall_now);
+    let last = if let Some(reason) = hold_reason { reason.to_owned() } else { receipts.last.map(|(id, stamp, result, turn)| {
+        if let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied()) {
+            return format!("{reason} · {}", t!("App {id}", id = id));
+        }
+        let outcome = match result {
+            CloudRunResult::Checked => t!("Checked; no transfer"),
+            CloudRunResult::Transferred => t!("Files transferred"),
+            CloudRunResult::Conflicts => low_space(id, turn).unwrap_or_else(|| t!("Conflicts found")),
+            CloudRunResult::Failed => receipts.last_issue.map(super::super::cloud_conflict::issue_reason)
+                .unwrap_or_else(|| t!("Check or sync failed")),
+            CloudRunResult::Changed => t!("Files changed; review again"),
+        };
+        if !known_time(stamp) {
+            format!("{outcome} · {}", t!("App {id}", id = id))
+        } else {
+            t!("{result} · App {id} · {when}", result = outcome, id = id, when = ui::ago(stamp))
+        }
+    }).unwrap_or_else(|| t!("No result in this session").into()) };
+    let transferred = if let Some(reason) = hold_reason { reason.to_owned() } else {
+        // No receipt and an existing receipt temporarily withheld by the
+        // current app's activity are different readouts. Never expose the
+        // old success time while that exact receipt is held.
+        match receipts.last_transfer {
+            None => t!("No verified transfer in this session").into(),
+            Some((id, stamp, turn)) => {
+                if let Some(reason) = history_hold_reason(active.contains(&id), turn, current_attempts.get(&id).copied()) {
+                    format!("{reason} · {}", t!("App {id}", id = id))
+                } else if !known_time(stamp) {
+                    t!("App {id}", id = id)
+                } else {
+                    t!("App {id} · {when}", id = id, when = ui::ago(stamp))
+                }
+            }
+        }
+    };
+    [info(t!("Last cloud operation"), last), info(t!("Last successful file transfer"), transferred)]
 }
 
 fn history_hold_reason(busy: bool, receipt_turn: u64, attempt: Option<(CheckProgress, u64)>) -> Option<&'static str> {
@@ -1774,6 +1791,65 @@ mod tests {
                         "{mode}: stale/globally held/disabled actions cannot dispatch; one fresh tap dispatches once");
                     if let Some(original) = missing { app.registry = original; }
                 }
+                // Render the actual production history rows, independently of
+                // the action-gate fixture above. No actor or file transfer is
+                // started; the scalar paired receipt and current busy state
+                // are synthetic. Info rows must never register any action.
+                let mut history_state = online_state(7, 8);
+                let mut history = Receipts::default();
+                apply(&mut history, &mut history_state, Event::CloudSyncing { app_id: id });
+                apply(&mut history, &mut history_state, Event::CloudReport {
+                    held_launch: None,
+                    report: model::CloudReport { app_id: id, finished: 100, uploaded: 1, ..Default::default() },
+                });
+                let hold_turn = history.last_transfer.unwrap().2;
+                let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
+                let body_area = narrow.shrink(18.0);
+                for (index, reason) in [t!("Syncing…"), t!("Not confirmed")].into_iter().enumerate() {
+                    let active = if index == 0 { [id].into_iter().collect() } else { Default::default() };
+                    let attempts = if index == 1 {
+                        BTreeMap::from([(id, (CheckProgress::Retry { request: 1, label: reason }, hold_turn))])
+                    } else { BTreeMap::new() };
+                    let rows = history_rows(&history, None, &active, &attempts, 200, |_, _| None);
+                    let [Row::Info { .. }, Row::Info { value, .. }] = &rows else { panic!("history must be read-only") };
+                    assert_eq!(value, &format!("{reason} · {}", t!("App {id}", id = id)));
+                    let mut observed = None;
+                    // Reuse the same persistent Context and its texture consumer.
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(narrow), focused: true,
+                        time: Some(4.0 + index as f64 * 0.1), ..Default::default() }, |ui| {
+                        let mut effects = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut effects, t: ui::Theme::default(),
+                            s, view: narrow, pad: 12.0, now: 4.0 + index as f64 * 0.1,
+                            x: false, y: false, lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        bp.focus.begin(ui, None, true);
+                        let pass = SettingsRowPass { area: body_area, rows_top: body_area.top(), x: body_area.left(), width: body_area.width(),
+                            header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                            launcher_page_scale: Some(s), reference: None, gap_style: None, gap_group: None,
+                            gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                            gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                            visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                            security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                            skin_overlay: false, dir: None };
+                        let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                            clip: body_area.intersect(ui.clip_rect()), reveal: Cell::new(None) };
+                        let painted = pass.render(&mut bp, ui, &mut f,
+                            history_rows(&history, None, &active, &attempts, 200, |_, _| None).into(), &body);
+                        observed = Some((painted.rendered_rows.is_empty(), painted.picked.is_none(), effects.is_empty()));
+                    });
+                    textures.finish(&mut out);
+                    assert_eq!(observed, Some((true, true, true)));
+                    fn contains(shape: &egui::Shape, text: &str) -> bool {
+                        match shape {
+                            egui::Shape::Text(t) => t.galley.text().contains(text),
+                            egui::Shape::Vec(v) => v.iter().any(|s| contains(s, text)),
+                            _ => false,
+                        }
+                    }
+                    assert!(out.shapes.iter().any(|s| contains(&s.shape, reason)),
+                        "current hold reason is actually painted");
+                    assert!(!out.shapes.iter().any(|s| contains(&s.shape, t!("No verified transfer in this session"))),
+                        "withheld success is not painted as an empty history");
+                }
             }
         }
         println!("{DONE}");
@@ -2408,6 +2484,98 @@ mod tests {
         assert_eq!(current_low_space(&state, id, turn), None);
     }
 
+    #[test]
+    fn w53_cloud_history_held_success_is_not_empty_and_never_claims_new_transfer() {
+        use std::collections::BTreeSet;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let mut state = online_state(7, 8);
+                let mut page = Receipts::default();
+                let a = 41;
+                let b = 73;
+                let begin = |app_id| Event::CloudSyncing { app_id };
+                let finish = |app_id, finished, uploaded, failed| Event::CloudReport {
+                    held_launch: None,
+                    report: model::CloudReport { app_id, finished, uploaded,
+                        errors: if failed { vec![(String::new(), "synthetic".into())] } else { vec![] },
+                        ..Default::default() },
+                };
+                let values = |page: &Receipts, active: BTreeSet<AppId>,
+                    attempts: BTreeMap<AppId, (CheckProgress, u64)>, hold| {
+                    let [last, transfer] = history_rows(page, hold, &active, &attempts, 200, |_, _| None);
+                    let Row::Info { label, value: last } = last else { panic!("history gained an action") };
+                    assert_eq!(label, t!("Last cloud operation"));
+                    let Row::Info { label, value: transfer } = transfer else { panic!("history gained an action") };
+                    assert_eq!(label, t!("Last successful file transfer"));
+                    (last, transfer)
+                };
+                let shown = |reason: &str| format!("{reason} · {}", t!("App {id}", id = a));
+                let empty = t!("No verified transfer in this session");
+                assert_eq!(values(&page, BTreeSet::new(), BTreeMap::new(), None).1, empty);
+                // A Checked receipt is not a file transfer.
+                apply(&mut page, &mut state, begin(a));
+                apply(&mut page, &mut state, finish(a, 99, 0, false));
+                assert!(page.last_transfer.is_none());
+                assert_eq!(values(&page, BTreeSet::new(), BTreeMap::new(), None).1, empty);
+                apply(&mut page, &mut state, begin(a));
+                apply(&mut page, &mut state, finish(a, 100, 1, false));
+                let old = page.last_transfer.unwrap();
+                let original = values(&page, BTreeSet::new(), BTreeMap::new(), None).1;
+                assert_ne!(original, empty);
+                assert_ne!(original, t!("App {id}", id = a), "the valid timestamp is visible");
+                // B's unrelated activity never masks A's existing success.
+                apply(&mut page, &mut state, begin(b));
+                assert_eq!(values(&page, page.active_games(true, []), BTreeMap::new(), None).1, original);
+                apply(&mut page, &mut state, finish(b, 101, 0, false));
+                assert_eq!(page.last_transfer, Some(old));
+
+                let waiting = CheckProgress::Waiting { request: 1, label: t!("Waiting for confirmation") };
+                let retry = CheckProgress::Retry { request: 1, label: t!("Not confirmed") };
+                let attempts = |p| BTreeMap::from([(a, (p, old.2))]);
+                assert_eq!(values(&page, BTreeSet::new(), attempts(waiting), None).1,
+                    shown(t!("Waiting for confirmation")));
+                apply(&mut page, &mut state, begin(a));
+                assert_eq!(values(&page, page.active_games(true, []), attempts(waiting), None).1,
+                    shown(t!("Syncing…")));
+                apply(&mut page, &mut state, finish(a, 102, 0, true));
+                let (last, transfer) = values(&page, BTreeSet::new(), attempts(retry), None);
+                assert_eq!(page.last.map(|(_, _, result, _)| result), Some(CloudRunResult::Failed));
+                let failure = page.last_issue.map(crate::bigpicture::cloud_conflict::issue_reason)
+                    .unwrap_or_else(|| t!("Check or sync failed"));
+                assert!(last.contains(failure));
+                assert_eq!(transfer, shown(t!("Not confirmed")));
+                assert_eq!(page.last_transfer, Some(old), "failure must not become a success");
+                // The newer same-app paired transfer supersedes the old attempt.
+                apply(&mut page, &mut state, begin(a));
+                apply(&mut page, &mut state, finish(a, 103, 1, false));
+                assert!(page.last_transfer.unwrap().2 > old.2);
+                assert_eq!(values(&page, BTreeSet::new(), attempts(retry), None).1,
+                    values(&page, BTreeSet::new(), BTreeMap::new(), None).1);
+                // Unknown times never produce invented timestamps.
+                for stamp in [0, 201] {
+                    let no_time = Receipts { last_transfer: Some((a, stamp, old.2)), ..Receipts::default() };
+                    assert_eq!(values(&no_time, BTreeSet::new(), BTreeMap::new(), None).1,
+                        t!("App {id}", id = a));
+                    assert_eq!(values(&no_time, BTreeSet::from([a]), BTreeMap::new(), None).1,
+                        shown(t!("Syncing…")));
+                }
+                let (_, retired) = page.clone().for_display(Link::Offline, false);
+                assert!(retired.last_transfer.is_none());
+                assert_eq!(values(&retired, BTreeSet::new(), BTreeMap::new(), Some(t!("Reconnect to review"))).1,
+                    t!("Reconnect to review"));
+                let mut root = 1;
+                let mut connection = Arc::new(());
+                assert!(observe_root_generation(&mut root, 2, &mut connection, &mut page));
+                assert_eq!(values(&page, BTreeSet::new(), BTreeMap::new(), None).1, empty);
+                let owner = Owner::current(&state).unwrap();
+                assert!(!keeps_connection((owner, true), (Owner { epoch: 9, ..owner }, true), true, false));
+                assert!(!keeps_connection((owner, true), (Owner { id: 9, ..owner }, true), true, false));
+                let cold = rows_inner(&State::default(), false, false, false, None, None, |_| false);
+                assert!(!cold.iter().any(|r| matches!(r, Row::Info { label, .. }
+                    if label == t!("Last successful file transfer"))));
+            });
+        }
+    }
     #[test]
     fn m25n_new_same_app_receipt_beats_an_old_check_caption_without_releasing_retry() {
         let mut state = online_state(7, 8);
