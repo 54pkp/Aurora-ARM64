@@ -1072,6 +1072,7 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                         reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, detail);
                         actual_keyboard = osk::painted_keyboard_rect(&ctx);
                     });
+                    textures.finish(&mut out);
 
                     let expect_ime = matches!(step, 0 | 2 | 4 | 6);
                     if expect_ime {
@@ -1114,7 +1115,6 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                             _ => unreachable!(),
                         }
                     }
-                    textures.finish(&mut out);
                 }
             }
         }
