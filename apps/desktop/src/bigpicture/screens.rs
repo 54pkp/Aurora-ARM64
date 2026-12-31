@@ -25687,16 +25687,142 @@ mod m33j_install_entry_tests {
         }
         fn neutral(&mut self) { self.frame(false,None,vec![]); }
         fn select_visible(&mut self) {
-            for _ in 0..2 { self.neutral(); }
-            let target=self.app.local.libraries[0].clone();
-            let key=fixture_install_target_key(&self.ctx,OWNER,GAME,&target).expect("real current row key");
+            // Start from the actually published current visit/batch, not a
+            // remembered path ID or a row position from the previous layout.
+            self.neutral();
+            let owner=self.app.state.steam_id;
+            let login=self.app.state.launch_epoch;
+            let Page::Install(app)=self.bp.page() else { panic!("actual install visit required") };
+            let visit=self.bp.page_focus_epoch;
+            let target=self.app.local.libraries.first().expect("configured fixture target").clone();
+            let batch=self.picker().rows.clone();
+            let mut entries=batch.get().expect("current published probe").iter()
+                .filter(|(path,_)| path==&target);
+            let (_,probe)=entries.next().expect("target in current actual probe");
+            let (volume,_)=probe.as_ref().expect("valid current synthetic probe");
+            let volume=(*volume).clone();
+            assert!(entries.next().is_none(),"current target must have one unique probe");
+            let chosen_before=self.chosen();
+            assert_eq!(self.dispatched(),0);
+            assert!(!self.ready() && self.picker().checked(&target).is_err(),
+                "published capacity alone does not authorize this target");
+
+            let current_key=|h:&Self| {
+                assert_eq!(h.bp.page(),Page::Install(app));
+                assert_eq!((h.app.state.steam_id,h.app.state.launch_epoch,h.bp.page_focus_epoch),(owner,login,visit));
+                assert!(Arc::ptr_eq(&h.picker().rows,&batch),"same current probe, not late replacement");
+                fixture_install_target_key(&h.ctx,owner,app,&target).expect("real current row key")
+            };
+            let logical_rect=|h:&Self,key:Id| {
+                if h.bp.focus.current!=Some(key) { return None; }
+                let (logical,place)=h.bp.focus.focused()?;
+                (place==Place::Page && logical.is_positive()).then_some(logical)
+            };
+            let full_rect=|h:&Self,key:Id| {
+                let logical=logical_rect(h,key)?;
+                let response=h.ctx.read_response(key)?;
+                (h.view.contains_rect(logical) && response.enabled()
+                    && response.rect==logical && response.interact_rect==logical)
+                    .then_some(logical)
+            };
+
+            // Exercise the actual protection of an unexposed logical row.
+            // When this target is already visible, reduce only the test's
+            // viewport; never enlarge a clip or manufacture a pointer hit.
+            let original_view=self.view;
+            let key=current_key(self);
             self.frame(false,Some(key),vec![]);
-            assert!(self.bp.focus.exists(key), "registered real location row");
-            for _ in 0..6 {
-                if self.ready() { break; }
-                self.frame(true,Some(key),vec![]);
-                self.neutral();
+            let mut key=current_key(self);
+            if full_rect(self,key).is_some() || logical_rect(self,key).is_none() {
+                let mut clipped=false;
+                for height in [64.0_f32,96.0,128.0,160.0] {
+                    self.view=Rect::from_min_size(original_view.min,
+                        vec2(original_view.width(),original_view.height().min(height)));
+                    key=current_key(self);
+                    self.frame(false,Some(key),vec![]);
+                    key=current_key(self);
+                    if logical_rect(self,key).is_some() && full_rect(self,key).is_none() {
+                        clipped=true;
+                        break;
+                    }
+                }
+                assert!(clipped,"valid probe must exercise a genuinely unexposed logical row");
             }
+            assert!(self.bp.focus.exists(key) && logical_rect(self,key).is_some(),
+                "same current logical row registered by actual install drawing");
+            assert!(full_rect(self,key).is_none(),"negative target is not fully revealed");
+            self.frame(true,Some(key),vec![]);
+            let _=current_key(self);
+            assert_eq!(self.chosen(),chosen_before,"unrevealed target must not authorize selection");
+            assert!(!self.ready() && self.picker().checked(&target).is_err());
+            assert_eq!(self.dispatched(),0,"unrevealed selection cannot submit");
+            self.view=original_view;
+
+            // The real compact ScrollArea already owns focus reveal. If the
+            // registered logical row is still clipped, drive its actual scroll
+            // viewport with a wheel event, without a press/click. The next
+            // frames re-acquire the current key from the painted probe.
+            let restored_key=current_key(self);
+            self.frame(false,Some(restored_key),vec![]); // actual first normal-size layout
+            let mut previous=None::<(Id,Rect,u64,u64)>;
+            let mut previous_logical=None::<(Id,Rect)>;
+            let mut witnessed=None;
+            for _ in 0..10 {
+                let key=current_key(self);
+                let logical_now=logical_rect(self,key);
+                // Let an actual geometry change settle before sending another
+                // wheel delta; do not stack scroll requests while it moves.
+                let events=if full_rect(self,key).is_none()
+                    && let Some(logical)=logical_now
+                    && previous_logical==Some((key,logical))
+                {
+                    let center=self.view.center();
+                    let dy=(center.y-logical.center().y).clamp(-2000.0,2000.0);
+                    if dy.abs()>0.5 {
+                        vec![egui::Event::PointerMoved(pos2(logical.center().x.clamp(
+                            self.view.left()+1.0,self.view.right()-1.0),center.y)),
+                            egui::Event::MouseWheel {
+                                unit:egui::MouseWheelUnit::Point,
+                                delta:vec2(0.,dy),
+                                phase:egui::TouchPhase::Move,
+                                source:egui::MouseWheelSource::Wheel,
+                                modifiers:egui::Modifiers::NONE,
+                            }]
+                    } else { vec![] }
+                } else { vec![] };
+                previous_logical=logical_now.map(|rect|(key,rect));
+                self.frame(false,Some(key),events);
+                let now_key=current_key(self);
+                let stamp=full_rect(self,now_key)
+                    .filter(|_| now_key==key && !self.bp.focus.by_pointer && !self.bp.focus.moved)
+                    .map(|rect|(now_key,rect,self.tick,self.ctx.cumulative_frame_nr()));
+                if let (Some(old),Some(now))=(previous,stamp)
+                    && old.0==now.0 && old.1==now.1
+                    && old.2.checked_add(1)==Some(now.2)
+                    && old.3.checked_add(1)==Some(now.3)
+                {
+                    witnessed=Some(now);
+                    break;
+                }
+                previous=stamp;
+                assert!(!self.ready() && self.picker().checked(&target).is_err(),
+                    "focus and scroll are not storage consent");
+            }
+            let (key,rect,tick,frame)=witnessed.expect("two adjacent fully revealed identical current row responses");
+            assert_eq!(current_key(self),key);
+            assert_eq!(full_rect(self,key),Some(rect));
+            assert_eq!((self.tick,self.ctx.cumulative_frame_nr()),(tick,frame));
+            assert!(!self.ready());
+            // Exactly one fresh affirmative A after the two real visible
+            // observations; retain the accepted LibraryId, not just the path.
+            self.frame(true,Some(key),vec![]);
+            let _=current_key(self);
+            assert_eq!(self.chosen(),target);
+            assert_eq!(self.picker().checked(&target).expect("fresh real selected volume").0,&volume);
+            self.frame(false,Some(key),vec![]);
+            let _=current_key(self);
+            assert_eq!(self.picker().checked(&target).expect("same selected volume remains current").0,&volume);
+            assert_eq!(self.dispatched(),0,"location selection alone is not install dispatch");
             assert!(self.ready(), "only a fresh real storage selection authorizes the new batch");
         }
         fn footer(&mut self) -> Id {
