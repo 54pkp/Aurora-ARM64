@@ -634,27 +634,72 @@ impl OskPreferences {
         Ok(Some(raw))
     }
 
-    // Only a validated explicit ordinary Globe receipt enters this path.
-    // Preserve other JSON members, including unrecognized future members.
-    // Never turn a corrupt load fallback into evidence of a saved choice.
-    fn globe_layout_delta(raw: Option<&str>, before: &Self, to: OskInputLanguage)
-        -> io::Result<(serde_json::Value, Self)>
-    {
-        let stale = || io::Error::from(io::ErrorKind::WouldBlock);
+    // Loading for display in the runtime is deliberately forgiving. Settings
+    // must distinguish a confirmed first use from a fallback caused by damage.
+    fn current_layout_record(raw: &str) -> io::Result<(serde_json::Value, Self)> {
         let invalid = || io::Error::from(io::ErrorKind::InvalidData);
-        let mut value = match raw {
+        let record: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
+        let object = record.as_object().ok_or_else(invalid)?;
+        let prefs: Self = serde_json::from_str(raw).map_err(|_| invalid())?;
+        // An absent list inherits the legacy catalog. An explicit list that
+        // decodes to no enabled layouts must not invent selectable layouts.
+        // Keep future string entries in the raw list, even when not displayed.
+        if let Some(languages) = object.get("enabled_languages") {
+            if prefs.enabled_languages.is_empty()
+                || !languages.as_array().is_some_and(|entries| entries.iter().all(|v| v.is_string()))
+            { return Err(invalid()); }
+        }
+        if object.get("current_layout").is_some_and(|v| !v.is_null() && prefs.current_layout.is_none())
+            || prefs.current_layout.is_some_and(|v| !prefs.enabled_languages.contains(&v))
+        { return Err(invalid()); }
+        Ok((record, prefs.sanitized()))
+    }
+
+    pub(super) fn load_for_settings_at(path: &Path) -> io::Result<Self> {
+        match Self::read_layout_raw(path)? {
+            None => Ok(Self::default()), // explicitly absent, not an I/O or parse failure
+            Some(raw) => Self::current_layout_record(&raw).map(|(_, prefs)| prefs),
+        }
+    }
+
+    pub(super) fn load_for_settings() -> io::Result<Self> {
+        let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+        Self::load_for_settings_at(&path)
+    }
+
+    // The Settings list can select *any* reviewed enabled language. Only
+    // the Globe action (validated by its caller) requires the next in cycle.
+    fn current_layout_delta(raw: Option<&str>, before: &Self, next: &Self) -> io::Result<serde_json::Value> {
+        let mut expected = before.clone();
+        let to = next.current_layout.ok_or(io::ErrorKind::InvalidInput)?;
+        if !expected.select_layout(to) || &expected != next {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut record = match raw {
             Some(raw) => {
-                if Self::try_from_json(raw).map_err(|_| invalid())? != *before { return Err(stale()); }
-                serde_json::from_str::<serde_json::Value>(raw).map_err(|_| invalid())?
+                let (record, observed) = Self::current_layout_record(raw)?;
+                if &observed != before { return Err(io::ErrorKind::WouldBlock.into()); }
+                record
             }
-            None if *before == Self::default() => serde_json::json!({}),
-            None => return Err(stale()),
+            None if before == &Self::default() => serde_json::json!({}),
+            None => return Err(io::ErrorKind::WouldBlock.into()),
         };
-        let mut next = before.clone();
-        if !next.select_layout(to) { return Err(stale()); }
-        value.as_object_mut().ok_or_else(invalid)?.insert(
-            "current_layout".into(), serde_json::to_value(to).map_err(|_| invalid())?);
-        Ok((value, next))
+        record["current_layout"] = serde_json::to_value(to).map_err(|_| io::ErrorKind::InvalidData)?;
+        Ok(record)
+    }
+
+    pub(super) fn save_current_layout_confirmed(before: &Self, next: &Self) -> io::Result<()> {
+        #[cfg(test)]
+        { let _ = (before, next); Err(io::ErrorKind::PermissionDenied.into()) }
+        #[cfg(not(test))]
+        {
+            let path = Self::default_store_path().ok_or(io::ErrorKind::NotFound)?;
+            Self::save_current_layout_confirmed_at(&path, before, next)
+        }
+    }
+
+    pub(super) fn save_current_layout_confirmed_at(path: &Path, before: &Self, next: &Self) -> io::Result<()> {
+        Self::save_reviewed_delta_at(path, before, next, Self::current_layout_delta)
     }
 
     pub(super) fn save_globe_layout_confirmed(before: &Self, to: OskInputLanguage) -> io::Result<Self> {
@@ -670,23 +715,9 @@ impl OskPreferences {
     }
 
     fn save_globe_layout_confirmed_at(path: &Path, before: &Self, to: OskInputLanguage) -> io::Result<Self> {
-        let _write = OSK_PREF_WRITE.lock().map_err(|_| io::ErrorKind::Other)?;
-        let raw = Self::read_layout_raw(path)?;
-        let (value, next) = Self::globe_layout_delta(raw.as_deref(), before, to)?;
-        let json = serde_json::to_string_pretty(&value).map_err(|_| io::ErrorKind::InvalidData)?;
-        // All existing Aurora preference writers share this process lock.
-        // Compare the exact previous record again before the atomic replace.
-        if Self::read_layout_raw(path)? != raw { return Err(io::ErrorKind::WouldBlock.into()); }
-        match std::fs::symlink_metadata(path.with_extension("json.tmp")) {
-            Ok(meta) if !meta.file_type().is_file() => return Err(io::ErrorKind::InvalidData.into()),
-            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
-            _ => {}
-        }
-        Self::write_json_unlocked(path, &json)?;
-        let saved = Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
-        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref() != Some(&value)
-            || Self::try_from_json(&saved).ok().as_ref() != Some(&next)
-        { return Err(io::ErrorKind::InvalidData.into()); }
+        let mut next = before.clone();
+        if !next.select_layout(to) { return Err(io::ErrorKind::WouldBlock.into()); }
+        Self::save_current_layout_confirmed_at(path, before, &next)?;
         Ok(next)
     }
 
@@ -841,6 +872,7 @@ impl OskPreferences {
         let raw=Self::read_layout_raw(path)?;
         let value=delta(raw.as_deref(),before,next)?;
         let json=serde_json::to_string_pretty(&value).map_err(|_|io::ErrorKind::InvalidData)?;
+        if json.len() as u64 > MAX_PREFS_FILE_BYTES { return Err(io::ErrorKind::InvalidData.into()); }
         if Self::read_layout_raw(path)?!=raw{return Err(io::ErrorKind::WouldBlock.into());}
         match std::fs::symlink_metadata(path.with_extension("json.tmp")){
             Ok(meta) if !meta.file_type().is_file()=>return Err(io::ErrorKind::InvalidData.into()),
@@ -849,10 +881,15 @@ impl OskPreferences {
         }
         Self::write_json_unlocked(path,&json)?;
         let saved=Self::read_layout_raw(path)?.ok_or(io::ErrorKind::NotFound)?;
-        if serde_json::from_str::<serde_json::Value>(&saved).ok().as_ref()!=Some(&value)
-            || Self::try_from_json(&saved).ok().as_ref()!=Some(next)
-        {return Err(io::ErrorKind::InvalidData.into());}
+        if !Self::confirms_reviewed_readback(&saved, &value, next) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         Ok(())
+    }
+
+    fn confirms_reviewed_readback(raw: &str, record: &serde_json::Value, next: &Self) -> bool {
+        serde_json::from_str::<serde_json::Value>(raw).ok().as_ref() == Some(record)
+            && Self::try_from_json(raw).ok().as_ref() == Some(next)
     }
 
     pub(super) fn save_confirmed(&self) -> io::Result<()> {
@@ -1172,6 +1209,107 @@ mod tests {
         assert_eq!(selected.current_layout, Some(En));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(missing).unwrap()).unwrap(),
             serde_json::json!({"current_layout":"EnUsQwerty"}));
+    }
+
+    #[test]
+    fn w53_m33z_current_choice_preserves_latest_unknowns_and_rejects_stale_snapshot() {
+        use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, RuRu as Ru};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        let mut record = serde_json::json!({
+            "enabled_languages":["EnUsQwerty","FutureEntry","RuRu","FrFrAzerty"],
+            "current_layout":"EnUsQwerty", "opacity_pct":87, "overlay_position":"DockTop",
+            "future":{"revision":1}
+        });
+        std::fs::write(&path, record.to_string()).unwrap();
+        let before = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(before.enabled_languages, [En, Ru, Fr]);
+        let mut next = before.clone();
+        assert!(next.select_layout(Fr)); // arbitrary listed choice, not the Globe's next
+        record["future"] = serde_json::json!({"revision":2,"nested":[true,null]});
+        std::fs::write(&path, record.to_string()).unwrap();
+        OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).unwrap();
+        record["current_layout"] = serde_json::json!("FrFrAzerty");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&saved).unwrap(), record);
+        assert_eq!(OskPreferences::load_for_settings_at(&path).unwrap(), next);
+        assert!(OskPreferences::confirms_reviewed_readback(&saved, &record, &next));
+        let mut wrong = record.clone(); wrong.as_object_mut().unwrap().remove("future");
+        assert!(!OskPreferences::confirms_reviewed_readback(&wrong.to_string(), &record, &next));
+        wrong = record.clone(); wrong.as_object_mut().unwrap().remove("current_layout");
+        assert!(!OskPreferences::confirms_reviewed_readback(&wrong.to_string(), &record, &next));
+
+        let mut pick = next.clone(); assert!(pick.select_layout(Ru));
+        for (key, update) in [
+            ("enabled_languages", serde_json::json!(["EnUsQwerty","FrFrAzerty"])),
+            ("enabled_languages", serde_json::json!(["RuRu","EnUsQwerty","FrFrAzerty"])),
+            ("current_layout", serde_json::json!("EnUsQwerty")),
+            ("opacity_pct", serde_json::json!(94)),
+        ] {
+            let mut external = record.clone();
+            external[key] = update;
+            let bytes = external.to_string();
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(OskPreferences::save_current_layout_confirmed_at(&path, &next, &pick)
+                .unwrap_err().kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+        }
+    }
+
+    #[test]
+    fn w53_m33z_settings_load_and_choice_distinguish_absent_from_invalid_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        let before = OskPreferences::load_for_settings_at(&path).unwrap();
+        assert_eq!(before, OskPreferences::default());
+        let mut next = before.clone();
+        assert!(next.select_layout(OskInputLanguage::EnUsQwerty));
+        let mut stale = before.clone(); stale.opacity_pct = 87;
+        let mut other = stale.clone(); other.current_layout = next.current_layout;
+        assert!(OskPreferences::save_current_layout_confirmed_at(&path, &stale, &other).is_err());
+        assert!(!path.exists(), "only the reviewed first-use defaults may create a file");
+        OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).unwrap();
+        let initial = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&initial).unwrap(),
+            serde_json::json!({"current_layout":"EnUsQwerty"}));
+        let mut forged = next.clone();
+        assert!(forged.select_layout(OskInputLanguage::ZhCnPinyin));
+        forged.opacity_pct = 90;
+        assert!(OskPreferences::save_current_layout_confirmed_at(&path, &next, &forged).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+        for bytes in [b"{invalid".as_slice(), &[0xff], b"[]", b"{\"enabled_languages\":[]}",
+            br#"{"enabled_languages":["future"]}"#,
+            br#"{"enabled_languages":["EnUsQwerty"],"current_layout":"RuRu"}"#] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(OskPreferences::load_for_settings_at(&path).is_err());
+            assert!(OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        assert!(OskPreferences::load_for_settings_at(dir.path()).is_err());
+        assert!(OskPreferences::save_current_layout_confirmed_at(dir.path(), &before, &next).is_err());
+        assert!(dir.path().is_dir());
+        let oversized = vec![b' '; MAX_PREFS_FILE_BYTES as usize + 1];
+        std::fs::write(&path, &oversized).unwrap();
+        assert!(OskPreferences::load_for_settings_at(&path).is_err());
+        assert!(OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), oversized);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn w53_m33z_current_choice_refuses_unreadable_regular_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OSK_PREFS_FILENAME);
+        std::fs::write(&path, "{}").unwrap();
+        let before = OskPreferences::load_for_settings_at(&path).unwrap();
+        let mut next = before.clone(); assert!(next.select_layout(OskInputLanguage::EnUsQwerty));
+        // Exclusive handle only on this synthetic, isolated fixture.
+        let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(OskPreferences::load_for_settings_at(&path).is_err());
+        assert!(OskPreferences::save_current_layout_confirmed_at(&path, &before, &next).is_err());
+        drop(locked);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}");
     }
 
     #[test]
