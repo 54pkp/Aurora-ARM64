@@ -594,7 +594,7 @@ pub(super) fn draw(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect,
         // independently of the surrounding page or color pass being painted.
         let text_pct = bp.settings.ensure_accessibility_loaded().ui_text_scale_pct;
         crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ctx, text_pct);
-        let close=draw_draft(&mut draft,ui,screen,f.s,input);
+        let close=draw_draft(&mut draft,ui,super::settings_picker_body(screen,f.view),f.s,input);
         if !close || published_prefs(bp,ctx).is_none() {
             bp.settings.listed_dropdown.keyboard_layout=Some(draft);
             return;
@@ -621,6 +621,64 @@ mod tests {
     use crate::test_textures::FrameTextures;
     use super::*;
 
+    #[test]
+    fn w53_keyboard_layout_picker_uses_live_settings_body_and_returns_focus() {
+        use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+        for language in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language,|| {
+                for size in [vec2(1353.5,761.5),vec2(640.,360.)] {
+                    for pct in [100,150] {
+                        let screen=Rect::from_min_size(egui::Pos2::ZERO,size);
+                        let body=Rect::from_min_max(pos2(0.,40.),pos2(size.x,size.y-42.));
+                        let ctx=egui::Context::default();
+                        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                        ui::install_fonts(&ctx);
+                        publish_native_text_scale(&ctx,pct);
+                        let mut textures=FrameTextures::default();
+                        let mut bp=BigPicture::default();
+                        bp.open_settings_at(KEYBOARD,0.);
+                        let scope=Scope{visit:osk_position_dropdown::KeyboardPrefsVisit::for_root(&bp,&ctx),
+                            owner:42,epoch:1};
+                        let mut actual=OskPreferences::default();
+                        let mut draft=LayoutDraft::new(scope,actual.clone(),ctx.cumulative_frame_nr());
+                        draft.root_scroll=(27.,53.);
+                        let mut back=false;
+                        for frame in 0..4 {
+                            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                                time:Some(f64::from(frame)*0.25),..Default::default()},|ui| {
+                                draft.refresh_snapshot(ctx.cumulative_frame_nr(),Some(&actual));
+                                let presses=if frame==3 {vec![(Press::B,false)]} else {vec![]};
+                                let input=capture(&mut draft,&ctx,&presses);
+                                back=draw_draft(&mut draft,ui,super::super::settings_picker_body(screen,body),1.,&input);
+                            });
+                            textures.finish(&mut out);
+                            if frame==2 {
+                                let card=out.shapes.iter().filter_map(|shape| {
+                                    let egui::Shape::Rect(r)=&shape.shape else {return None;};
+                                    (r.fill==Color32::from_rgb(35,38,46)).then_some(r.rect)
+                                }).max_by(|a,b|(a.width()*a.height()).total_cmp(&(b.width()*b.height()))).expect("painted checklist card");
+                                assert!(body.contains_rect(card));
+                                assert!(!draft.visible_rows.is_empty());
+                                for (_,hot) in &draft.visible_rows {assert!(body.contains_rect(*hot));}
+                                for shape in &out.shapes {
+                                    if let egui::Shape::Text(text)=&shape.shape {
+                                        let ink=Rect::from_min_size(text.pos,text.galley.size()).intersect(shape.clip_rect);
+                                        if ink.is_positive(){assert!(body.contains_rect(ink));}
+                                    }
+                                }
+                            }
+                        }
+                        assert!(back,"fresh Back closes the actual untouched checklist");
+                        assert_eq!(draft.finish_back(ctx.cumulative_frame_nr(),&mut actual,|_,_| panic!("unchanged checklist cannot save")),SaveDisposition::Close);
+                        return_to_root(&mut bp,draft.root_scroll);
+                        assert_eq!(bp.focus.current,Some(opener()));
+                        assert_eq!(bp.settings.last_focus,Some(opener()));
+                        assert_eq!(bp.scroller("rows").target,53.);
+                    }
+                }
+            });
+        }
+    }
     #[test]
     fn m29d_failed_checklist_retains_draft_focus_scroll_and_retries_only_fresh_back() {
         use OskInputLanguage::*;
