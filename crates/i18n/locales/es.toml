@@ -473,6 +473,8 @@
 "Add desktop shortcut" = "Añadir acceso directo al escritorio"
 "Shortcut added to your desktop" = "Acceso directo añadido al escritorio"
 "Download size" = "Tamaño de la descarga"
+"All library folders are read-only." = "Todas las carpetas de la biblioteca son de solo lectura."
+"No verified writable library folder." = "No se ha confirmado que se pueda escribir en ninguna carpeta de la biblioteca."
 "Workshop" = "Workshop"
 "Community hub" = "Centro de la comunidad"
 "Discussions" = "Debates"

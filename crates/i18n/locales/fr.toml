@@ -473,6 +473,8 @@
 "Add desktop shortcut" = "Ajouter un raccourci sur le bureau"
 "Shortcut added to your desktop" = "Raccourci ajouté à votre bureau"
 "Download size" = "Taille du téléchargement"
+"All library folders are read-only." = "Tous les dossiers de la bibliothèque sont en lecture seule."
+"No verified writable library folder." = "Aucun dossier de la bibliothèque n’a été confirmé comme accessible en écriture."
 "Workshop" = "Atelier"
 "Community hub" = "Hub de la communauté"
 "Discussions" = "Discussions"

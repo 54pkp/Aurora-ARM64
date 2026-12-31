@@ -476,6 +476,8 @@
 "Add desktop shortcut" = "添加桌面快捷方式"
 "Shortcut added to your desktop" = "已在桌面添加快捷方式"
 "Download size" = "下载大小"
+"All library folders are read-only." = "所有库文件夹均为只读。"
+"No verified writable library folder." = "尚未确认有可写入的库文件夹。"
 "Workshop" = "创意工坊"
 "Community hub" = "社区中心"
 "Discussions" = "讨论"

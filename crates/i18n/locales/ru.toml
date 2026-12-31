@@ -521,6 +521,8 @@
 "Add desktop shortcut" = "Создать ярлык на рабочем столе"
 "Shortcut added to your desktop" = "Ярлык создан на рабочем столе"
 "Download size" = "Размер загрузки"
+"All library folders are read-only." = "Все папки библиотеки доступны только для чтения."
+"No verified writable library folder." = "Нет папок библиотеки с подтверждённым доступом для записи."
 "Workshop" = "Мастерская"
 "Community hub" = "Центр сообщества"
 "Discussions" = "Обсуждения"
