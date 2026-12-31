@@ -1943,24 +1943,48 @@ fn read_steam_clock_state() -> Option<(SteamClockPreference,bool)> {
     Some((preference,steam_clock_storage_writable(&path)))
 }
 
-fn steam_clock_cache() -> &'static std::sync::Mutex<SteamClockReadback> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<SteamClockReadback>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(|| {
-        // Unit/headless fixtures must not load a real user's clock data.
-        #[cfg(test)]
-        let loaded = SteamClockReadback::confirmed(SteamClockPreference::default(),true);
-        #[cfg(not(test))]
-        let loaded = {
-            let mut state=SteamClockReadback::default();
-            state.refresh(read_steam_clock_state());
-            state
-        };
-        std::sync::Mutex::new(loaded)
-    })
+// Rendering the header only needs the process cache. Settings may obtain one
+// fresh receipt on entry, or retry a previously unconfirmed/read-only source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockAccess { Cached, Enter, Paint }
+
+#[derive(Default)]
+struct SteamClockCache {
+    state: SteamClockReadback,
+    last_read: Option<Instant>,
+}
+
+impl SteamClockCache {
+    fn sample(&mut self, access: ClockAccess, now: Instant,
+        read: impl FnOnce() -> Option<(SteamClockPreference, bool)>) -> SteamClockReadback {
+        let due = self.last_read.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(2));
+        if self.last_read.is_none() || access == ClockAccess::Enter
+            || (access == ClockAccess::Paint && !self.state.writable && due) {
+            self.last_read = Some(now);
+            self.state.refresh(read());
+        }
+        self.state
+    }
+}
+
+#[cfg(test)]
+fn read_steam_clock_state() -> Option<(SteamClockPreference, bool)> {
+    // Generic UI unit tests never load a real user's clock data.
+    Some((SteamClockPreference::default(), true))
+}
+
+fn steam_clock_cache() -> &'static std::sync::Mutex<SteamClockCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<SteamClockCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+fn sampled_steam_clock(access: ClockAccess) -> SteamClockReadback {
+    steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner())
+        .sample(access, Instant::now(), read_steam_clock_state)
 }
 
 fn steam_clock_preference() -> SteamClockReadback {
-    *steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner())
+    sampled_steam_clock(ClockAccess::Cached)
 }
 
 impl BigPicture {
@@ -1983,7 +2007,8 @@ fn save_steam_clock_at(path: &std::path::Path, previous: SteamClockPreference, n
 
 #[cfg(not(test))]
 fn persist_steam_clock(shown: SteamClockPreference, next: SteamClockPreference) -> bool {
-    let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let mut cache = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut cache.state;
     let Some(path) = steam_clock_path() else { state.refresh(None); return false; };
     if !state.can_edit(shown) { return false; }
     if !steam_clock_storage_writable(&path) { state.refresh(None); return false; }
@@ -2002,22 +2027,33 @@ fn persist_steam_clock(shown: SteamClockPreference, next: SteamClockPreference) 
 #[cfg(test)]
 fn persist_steam_clock(_: SteamClockPreference, _: SteamClockPreference) -> bool { false }
 
-fn steam_clock_for_settings() -> SteamClockReadback {
-    #[cfg(not(test))]
-    {
-        static LAST_RETRY: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-        let mut state = steam_clock_cache().lock().unwrap_or_else(|e| e.into_inner());
-        if !state.writable {
-            let mut retry = LAST_RETRY.lock().unwrap_or_else(|e| e.into_inner());
-            if retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                *retry = Some(Instant::now());
-                state.refresh(read_steam_clock_state());
-            }
-        }
-        *state
+// Rail navigation can leave System without changing the Settings page epoch.
+fn steam_clock_settings_access(bp: &mut BigPicture, ctx: &egui::Context) -> ClockAccess {
+    let viewport = ctx.viewport_id();
+    if viewport != egui::ViewportId::ROOT { return ClockAccess::Cached; }
+    let key = egui::Id::new(("native-system-clock-visit", viewport));
+    if !listed_dropdown_root(bp) || bp.in_game() || bp.settings.section != SYSTEM
+        || !crate::bigpicture::handoff::focused(ctx) {
+        ctx.data_mut(|data| data.remove::<(u64, u64, u64)>(key));
+        return ClockAccess::Cached;
     }
-    #[cfg(test)]
-    { steam_clock_preference() }
+    let now = (bp.page_focus_epoch, bp.page_since.to_bits(), ctx.cumulative_frame_nr());
+    let entered = ctx.data_mut(|data| {
+        let same = data.get_temp::<(u64, u64, u64)>(key).is_some_and(|(page, since, frame)|
+            (page, since) == (now.0, now.1) && (frame == now.2 || frame.checked_add(1) == Some(now.2)));
+        data.insert_temp(key, now);
+        !same
+    });
+    if !entered { return ClockAccess::Paint; }
+    // Do not let a queued choice from a prior visit act on the new receipt,
+    // even if the labels and selected zone happen to be identical.
+    let zone = Id::unique(("bp-set-row", SYSTEM, "sys-launcher-clock-zone"));
+    if bp.settings.listed_dropdown.opened.as_ref().is_some_and(|(origin, _)|
+        (origin.section, origin.row) == (SYSTEM, zone)) {
+        let _ = bp.settings.listed_dropdown.close(ctx);
+        restore_listed_choice(bp, SYSTEM, zone);
+    }
+    ClockAccess::Enter
 }
 
 fn steam_clock_unknown_note() -> &'static str {
@@ -2475,7 +2511,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     let screen = ctx.content_rect().size();
     let (wake, now) = poll_hardware_probe(&mut bp.settings, f, ctx);
     if steam_skin && !bp.in_game() {
-        let mut clock = steam_clock_for_settings();
+        let mut clock = sampled_steam_clock(steam_clock_settings_access(bp, ctx));
         clock.writable &= !f.app.demo;
         return steam_system_controls_readback(clock,
             bp.settings.hw_probe.as_ref().and_then(|(_, h)| h.system_snapshot_at(wake)),
@@ -16671,6 +16707,131 @@ mod uiw06_system_controls {
                 assert_eq!(gap2_clock_at(4,0),gap2_clock_at(5,0));
             });
         }
+    }
+
+    #[test]
+    fn w53_m35p_clock_visit_refreshes_both_rows_and_retires_old_select() {
+        use crate::bigpicture::Press;
+        use std::cell::Cell;
+        for (before, after) in [(i18n::Lang::English, i18n::Lang::SimplifiedChinese),
+            (i18n::Lang::SimplifiedChinese, i18n::Lang::English)] {
+            for (width, scale, pct) in [(900.0, 1.0, 100_u8), (490.0, 1.5, 150)] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("launcher_clock.json");
+                let beijing = SteamClockPreference { version: 1, use_24h: true, zone: 4 };
+                let singapore = SteamClockPreference { use_24h: false, zone: 5, ..beijing };
+                assert!(save_steam_clock_at(&path, SteamClockPreference::default(), beijing));
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 720.0));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(SYSTEM, 0.0);
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let owner = Id::unique(("bp-set-row", SYSTEM, "sys-launcher-clock-zone"));
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![owner];
+                let mut cache = SteamClockCache::default();
+                let reads = Cell::new(0);
+                let time = Instant::now();
+                let mut drive = |bp: &mut BigPicture, lang, system: bool, open: bool,
+                    press: Option<Press>, aim: bool| {
+                    bp.settings.section = if system { SYSTEM } else { AUDIO };
+                    let mut shown = None;
+                    let mut picked = None;
+                    let mut pressed: Vec<_> = press.map(|p| (p, false)).into_iter().collect();
+                    let raw = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                    let mut out = ctx.run_ui(raw, |ui| crate::builtin::with_language(lang, || {
+                        if !system { return; } // A rail visit to another section does not project System.
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
+                        let input = capture_settings_dropdown(bp, &ctx, &mut pressed, true, true);
+                        let mut read = || {
+                            reads.set(reads.get() + 1);
+                            Some((load_steam_clock(&path).ok()?, steam_clock_storage_writable(&path)))
+                        };
+                        let receipt = cache.sample(steam_clock_settings_access(bp, &ctx), time, &mut read);
+                        // A second projection in the same pass must not sample again.
+                        let _ = cache.sample(steam_clock_settings_access(bp, &ctx), time, &mut read);
+                        let rows = steam_system_controls_readback(receipt, None, update_channels::UpdateRows::default());
+                        let hours = rows.iter().find_map(|r| match r {
+                            Row::Toggle { key, on, enabled: true, .. } if key == "sys-clock-24h" => Some(*on),
+                            _ => None,
+                        });
+                        for row in rows {
+                            if let Row::Choice { key, label, value, step, .. } = row
+                                && key == "sys-launcher-clock-zone" {
+                                shown = Some((hours, value.clone(), step.menu.as_ref().and_then(|m| m.selected)));
+                                route_listed_setting_row(bp, &ctx, owner, &label, &value, true, open, step);
+                            }
+                        }
+                        if aim && let Some((origin, frame)) = &bp.settings.listed_dropdown.opened {
+                            bp.settings.listed_dropdown.focus.current = Some(origin.row
+                                .with(("listed-options", SYSTEM, *frame)).with(4_usize));
+                        }
+                        if let Some((section, row, choice)) = bp.settings.listed_dropdown.draw(ui, screen, scale, &input, None) {
+                            restore_listed_choice(bp, section, row);
+                            picked = choice.map(|(step, i)| (i, step.menu.unwrap().entries[i].0.clone()));
+                        }
+                    }));
+                    textures.finish(&mut out);
+                    (shown, picked)
+                };
+                let expected = |p: SteamClockPreference, lang| crate::builtin::with_language(lang, ||
+                    Some((Some(p.use_24h), i18n::tr(GAP2_CLOCK_ZONES[p.zone].0).to_owned(), Some(p.zone))));
+                assert_eq!(drive(&mut bp, before, true, true, None, false).0, expected(beijing, before));
+                assert!(bp.settings.listed_dropdown.is_open());
+                // An intervening redraw is not a new visit and has no persistence side effect.
+                assert_eq!(drive(&mut bp, before, true, false, None, false).0, expected(beijing, before));
+                assert_eq!(reads.get(), 1);
+                drive(&mut bp, before, false, false, None, false);
+                assert!(save_steam_clock_at(&path, beijing, singapore));
+                let changed = drive(&mut bp, after, true, false, Some(Press::A), true);
+                assert_eq!(changed, (expected(singapore, after), None));
+                assert_eq!(reads.get(), 2);
+                assert!(!bp.settings.listed_dropdown.is_open());
+                assert_eq!(bp.settings.last_focus, Some(owner));
+                assert!(!save_steam_clock_at(&path, beijing, beijing));
+                assert_eq!(load_steam_clock(&path).unwrap(), singapore);
+                drive(&mut bp, after, true, true, None, false);
+                drive(&mut bp, after, true, false, None, true);
+                assert!(drive(&mut bp, after, true, false, Some(Press::B), true).1.is_none());
+                assert_eq!(bp.settings.last_focus, Some(owner));
+                assert!(!bp.settings.listed_dropdown.is_open());
+                drive(&mut bp, after, true, true, None, false);
+                drive(&mut bp, after, true, false, None, true);
+                assert_eq!(load_steam_clock(&path).unwrap(), singapore, "Back made no change");
+                let (index, key) = drive(&mut bp, after, true, false, Some(Press::A), true).1.unwrap();
+                assert_eq!((index, key.as_str()), (4, "4"));
+                assert_eq!(bp.settings.last_focus, Some(owner));
+                assert_eq!(reads.get(), 2);
+                // Only an actual native Select reaches the synthetic file's production CAS.
+                let zone = ChoiceChange::Pick(index).index(GAP2_CLOCK_ZONES.len(), singapore.zone);
+                let picked = SteamClockPreference { zone, ..singapore };
+                assert!(save_steam_clock_at(&path, singapore, picked));
+                assert_eq!(load_steam_clock(&path).unwrap(), SteamClockPreference { zone: 4, ..singapore });
+            }
+        }
+    }
+
+    #[test]
+    fn w53_m35p_clock_visit_preserves_readonly_unknown_and_throttled_recovery() {
+        let mut cache = SteamClockCache::default();
+        let pref = SteamClockPreference { version: 1, use_24h: false, zone: 5 };
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let ro = cache.sample(ClockAccess::Enter, now, || Some((pref, false)));
+        assert!(ro.known && !ro.writable && !ro.can_edit(pref));
+        assert_eq!(cache.sample(ClockAccess::Paint, now, || panic!("too early")), ro);
+        let unknown = cache.sample(ClockAccess::Enter, now, || None);
+        assert!(!unknown.known && !unknown.writable && !unknown.can_edit(pref));
+        assert_eq!(unknown.preference, pref, "keep only the runtime fallback");
+        assert_eq!(cache.sample(ClockAccess::Cached, later, || panic!("header does not retry")), unknown);
+        let recovered = cache.sample(ClockAccess::Paint, later, || Some((pref, true)));
+        assert!(recovered.can_edit(pref));
+        assert_eq!(cache.sample(ClockAccess::Paint, later + Duration::from_secs(10),
+            || panic!("known/writable does not poll")), recovered);
+        assert_eq!(cache.sample(ClockAccess::Enter, later, || Some((pref, true))), recovered);
     }
 
     #[test]
