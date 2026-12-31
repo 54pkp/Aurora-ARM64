@@ -12958,6 +12958,95 @@ mod columns {
     }
 
     #[test]
+    fn w53_m36m_root_auto_rail_reflow_retires_only_the_old_primary_contact() {
+        use crate::bigpicture::{steam_ui::chrome, system::accessibility::AccessibilityConfig};
+        m29zi_isolated_settings_fixture("m36m-rail-release", || {
+            fn frame(fx: &mut ScaleFixture, size: egui::Vec2, events: Vec<egui::Event>,
+                dir: Option<Dir>, confirm: bool)
+                -> (Rect, f32, Option<f32>, bool) {
+                fx.now += 1.0 / 120.0; // genuine short click, not a timeout
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut raw = egui::RawInput { screen_rect: Some(screen), focused: true,
+                    time: Some(fx.now), events, ..Default::default() };
+                if let Some(vp) = raw.viewports.get_mut(&egui::ViewportId::ROOT) {
+                    vp.native_pixels_per_point = Some(1.0);
+                }
+                let mut evidence = None;
+                let mut out = fx.ctx.run_ui(raw, |ui| {
+                    let ctx = ui.ctx().clone();
+                    let bp = &mut fx.bp;
+                    let mut paint = bp.root_view_scale_paint(screen, 1.0, ctx.zoom_factor(), Some(110.0), 1.0);
+                    let (s, text) = bp.finalize_root_view_scale_paint(&mut paint);
+                    chrome::publish_root_launcher_geometry_with_text(&ctx, screen, paint.committed, paint.picture,
+                        f32::from(text) / 100.0);
+                    super::settings_paint::publish_native_text_scale(&ctx, text);
+                    let view = Rect::from_min_max(pos2(0.0, chrome::reserved_header_height(bp, ui, screen, s, false)),
+                        pos2(screen.right(), screen.bottom() - chrome::reserved_footer_height(bp, ui, screen, s)));
+                    let mut actions = Vec::new();
+                    let mut f = Frame { app: &mut fx.app, actions: &mut actions, t: ui::Theme::default(),
+                        s, view, pad: 24.0, now: fx.now, x: false, y: false, lt: false, rt: false,
+                        lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    bp.focus.begin(ui, dir, confirm);
+                    SettingsPageLayout::draw_columns(bp, ui, &mut f, true, s);
+                    let rail = ctx.read_response(nav_id(SYSTEM)).map(|r| (r.rect, r.interact_rect));
+                    let physical = super::settings_paint::settings_scale_readback(&ctx).map(|(_, _, r, _)| r);
+                    evidence = Some((rail, chrome::root_launcher_geometry_scale(&ctx), physical, actions.is_empty()));
+                    bp.focus.end(&[], nav_id(bp.settings.section));
+                });
+                crate::test_textures::finish_frame(&fx.ctx, &mut out);
+                let (row, ruler, physical, no_actions) = evidence.unwrap();
+                let (row, visible) = row.expect("real System pointer registration");
+                assert!(visible.contains_rect(row), "not a whole System row");
+                (row, ruler.expect("current ROOT Auto ruler"), physical, no_actions)
+            }
+
+            let btn = |pos, pressed| egui::Event::PointerButton { pos,
+                button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            let wide = vec2(1920.0, 1080.0);
+            let narrow = vec2(1280.0, 720.0);
+            for return_while_held in [false, true] {
+                let mut fx = ScaleFixture::new(APPEARANCE, i18n::Lang::English);
+                fx.bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                    ui_view_scale: Some(FixtureViewMode::Auto { restore: 1.5 }),
+                    ui_text_scale_pct: 100, ..Default::default()
+                });
+                fx.bp.focus.current = Some(nav_id(APPEARANCE));
+                let (large, ruler, physical, quiet) = frame(&mut fx, wide, vec![], None, false);
+                assert!(quiet && (large.width()-384.0).abs() < 0.1 && large.height() >= 56.8-0.01);
+                assert!((ruler-1.42).abs() < 0.001 && physical.is_some_and(|v| (v-ruler).abs() < 0.001));
+                let old = pos2(320.0, large.top()+52.0);
+                assert!(large.contains(old));
+                frame(&mut fx, wide, vec![egui::Event::PointerMoved(old)], None, false);
+                frame(&mut fx, wide, vec![btn(old, true)], None, false);
+                assert_eq!((fx.bp.settings.section, fx.bp.focus.current), (APPEARANCE, Some(nav_id(APPEARANCE))));
+                let (small, floor, _, quiet) = frame(&mut fx, narrow,
+                    if return_while_held { vec![] } else { vec![btn(old, false)] }, None, false);
+                assert!(quiet && (floor-1.0).abs() < 0.001 && (small.width()-256.0).abs() < 0.1);
+                assert!(old.x > small.right() && !small.contains(old));
+                assert_eq!((fx.bp.settings.section, fx.bp.focus.current), (APPEARANCE, Some(nav_id(APPEARANCE))));
+                let (restored, ruler, physical, quiet) = frame(&mut fx, wide,
+                    if return_while_held { vec![btn(old, false)] } else { vec![] }, None, false);
+                assert!(quiet && (ruler-1.42).abs() < 0.001 && physical.is_some_and(|v| (v-ruler).abs() < 0.001));
+                assert_eq!(restored, large);
+                assert_eq!((fx.bp.settings.section, fx.bp.focus.current), (APPEARANCE, Some(nav_id(APPEARANCE))));
+                frame(&mut fx, wide, vec![], None, false);
+                frame(&mut fx, wide, vec![btn(old, true)], None, false);
+                let (_, _, _, quiet) = frame(&mut fx, wide, vec![btn(old, false)], None, false);
+                assert!(quiet && fx.bp.settings.section == SYSTEM);
+                assert!(fx.bp.focus.current.is_some_and(|id| fx.bp.settings.root_row_ids.contains(&id)),
+                    "only the new whole tap enters a real rendered System body row");
+                for (dir, confirm) in [(None, true), (Some(Dir::Right), false)] {
+                    assert!(SettingsPageLayout::back_from_root_body(&mut fx.bp));
+                    assert_eq!((fx.bp.page(), fx.bp.focus.current), (Page::Settings, Some(nav_id(SYSTEM))));
+                    frame(&mut fx, wide, vec![], None, false);
+                    frame(&mut fx, wide, vec![], dir, confirm);
+                    assert!(fx.bp.focus.current.is_some_and(|id| fx.bp.settings.root_row_ids.contains(&id)));
+                }
+            }
+        });
+    }
+
+    #[test]
     fn m29zi_scale_preview_and_readback_share_effective_shell_policy() {
         m29zi_isolated_settings_fixture("shell", || {
             for (lang, mode) in [i18n::Lang::SimplifiedChinese, i18n::Lang::French].into_iter()
@@ -13163,8 +13252,7 @@ mod columns {
             // borrow this pass's ROOT ruler, never a requested view or its restore value.
             // An Auto ruler at its one-physical-pixel floor is not evidence to
             // enlarge a compact view. Covered/partial views and Manual retain their fallback.
-            let auto_root = current_root.filter(|&rail| {
-                rail > ppp.recip() && explicit_saved.is_some_and(|mode| mode.is_auto())
+            let ordinary_auto_rail = current_root.is_some() && explicit_saved.is_some_and(|mode| mode.is_auto())
                     && section <= STORE_SETTINGS
                     && reference.is_some() && listed_dropdown_root(bp)
                     && !bp.settings.steam_theme_nav.is_open() && bp.settings.controller_hub.is_none()
@@ -13172,8 +13260,8 @@ mod columns {
                     && !settings_dropdown_closed_this_frame(bp, ctx)
                     && ui.is_enabled() && ui.is_visible() && ui.clip_rect().contains_rect(f.view)
                     && screen.contains_rect(f.view) && f.view.x_range() == screen.x_range()
-                    && draft.is_none_or(|_| text_preview.is_some())
-            });
+                    && draft.is_none_or(|_| text_preview.is_some());
+            let auto_root = current_root.filter(|&rail| rail > ppp.recip() && ordinary_auto_rail);
             let shell = (standard && !manual_root).then(|| super::settings_paint::launcher_shell_metrics(
                 screen, f.view, auto_root.map_or(s, |rail| rail / rail_bias), ppp, user_view,
                 rail_bias)).flatten();
@@ -13398,7 +13486,7 @@ mod columns {
                 && column_move == SettingsColumnMove::EnterRows;
             let (x, width, enter_rows, right_admitted) =
                 gap1a::rail::draw(bp, ui, f, steam_layout, body_top, &list, semantic_rows, skin_overlay,
-                    root_owns_input && steam_launcher, if native_root_right { was } else { None });
+                    root_owns_input && steam_launcher, root_owns_input && ordinary_auto_rail, if native_root_right { was } else { None });
             let into_rows = into_rows && (!native_root_right || right_admitted);
 
             quick_chat::prepare(bp,f,ctx);
@@ -14285,7 +14373,17 @@ mod page_session {
         pub(in crate::bigpicture) fn hit_settings_category(&mut self, ui: &Ui,
             id: Id, row: Rect, clip: Rect, section: usize,
         ) -> (crate::bigpicture::focus::Hit, bool) {
-            let hit = self.focus.item(ui, id, row, clip, crate::bigpicture::focus::Place::Bar);
+            self.hit_settings_category_at(ui, id, row, clip, section, false)
+        }
+
+        pub(in crate::bigpicture::settings) fn hit_settings_category_at(&mut self, ui: &Ui,
+            id: Id, row: Rect, clip: Rect, section: usize, whole_primary_up: bool,
+        ) -> (crate::bigpicture::focus::Hit, bool) {
+            let hit = if whole_primary_up {
+                self.focus.item_with_terminal_up(ui, id, row, clip, crate::bigpicture::focus::Place::Bar)
+            } else {
+                self.focus.item(ui, id, row, clip, crate::bigpicture::focus::Place::Bar)
+            };
             let changed = hit.focused && self.settings.section != section;
             if changed {
                 crate::bigpicture::quick_access::steam_offline_switch::retire_settings_draft();
@@ -14745,7 +14843,7 @@ mod m29zm_reveal_tests {
                                 // The actual host restores the source before drawing on Right.
                                 if right { bp.focus.redirect_direction(id); }
                                 let (_,_,a,r) = gap1a::rail::draw(bp,ui,&f,Some(layout),layout.list.top(),
-                                    &list,true,false,true,right.then_some(id));
+                                    &list,true,false,true,false,right.then_some(id));
                                 accepted = (a,r);
                                 bp.focus.end(&[id],id);
                                 assert!(actions.is_empty());
