@@ -658,6 +658,7 @@
 "Current transfer size: {size}" = "Tamaño de la transferencia actual: {size}"
 "Subscribe" = "Suscribirse"
 "Inventory" = "Inventario"
+"Inventory unavailable" = "Inventario no disponible"
 "Sign in to see your inventory" = "Inicia sesión para ver tu inventario"
 "No items here" = "No hay objetos aquí"
 "This inventory is empty." = "Este inventario está vacío."

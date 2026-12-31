@@ -661,6 +661,7 @@
 "Current transfer size: {size}" = "当前传输大小：{size}"
 "Subscribe" = "订阅"
 "Inventory" = "库存"
+"Inventory unavailable" = "库存不可用"
 "Sign in to see your inventory" = "登录后查看库存"
 "No items here" = "暂无物品"
 "This inventory is empty." = "此库存为空。"

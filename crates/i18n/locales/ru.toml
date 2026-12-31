@@ -716,6 +716,7 @@
 
 # --- Inventory ---
 "Inventory" = "Инвентарь"
+"Inventory unavailable" = "Инвентарь недоступен"
 "Sign in to see your inventory" = "Войдите, чтобы увидеть инвентарь"
 "No items here" = "Здесь нет предметов"
 "This inventory is empty." = "Этот инвентарь пуст."
