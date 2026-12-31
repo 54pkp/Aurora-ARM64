@@ -2593,9 +2593,9 @@ mod tests {
                                 assert_eq!(bp.focus.current, Some(wc_id));
                             },
                         );
+                        textures.finish(&mut out);
                         let requested = out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO);
                         assert!(requested, "opening picker must request repaint");
-                        textures.finish(&mut out);
 
                         // Frame 2: reload removes WC-Proton-10 while focus is on it (even with a same-frame press).
                         // Focus must fall back to Automatic, never top_id, without mutating saved pin or activating Automatic.
@@ -2622,9 +2622,9 @@ mod tests {
                                 assert_eq!(snap.config.compat_tool.as_deref(), Some("WC-Proton-10"));
                             },
                         );
+                        textures.finish(&mut out);
                         let requested = out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO);
                         assert!(requested, "vanished choice focus restore must request repaint");
-                        textures.finish(&mut out);
 
                         // Frame 3: SteamGameMode turning Show all OFF hides focused Wine Cellar choice -> falls back to Automatic.
                         if steam_skin {
@@ -2767,8 +2767,8 @@ mod tests {
                             assert_eq!(bp.focus.current, Some(proton_id));
                         },
                     );
-                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
                     textures.finish(&mut out);
+                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
 
                     // Close cycle: activate opener again -> closes, anchors focus to opener_id, requests repaint.
                     bp.focus.current = Some(opener_id);
@@ -2793,8 +2793,8 @@ mod tests {
                             assert_eq!(bp.focus.current, Some(opener_id));
                         },
                     );
-                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
                     textures.finish(&mut out);
+                    assert!(out.viewport_output.values().any(|vp| vp.repaint_delay == std::time::Duration::ZERO));
                 }
             }
         }
