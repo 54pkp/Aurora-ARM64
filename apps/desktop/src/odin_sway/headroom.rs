@@ -185,7 +185,7 @@ impl<P: Panel> Lease<P> {
         let Ok(now) = self.panel.read(None) else { return false };
         if now.id != base.id || now.actual != now.raw { return false; }
         if &now == base {
-            return self.state == State::Ready;
+            return matches!(self.state, State::Ready | State::Disabled);
         }
         // Only a stable different value on the *same* panel proves a user
         // takeover. Never write it or rearm on it; unresolved dispatch is not proof.
@@ -668,6 +668,163 @@ mod tests {
         f.live.borrow_mut().as_mut().unwrap().id.connector.1 += 1;
         assert!(!l.pause_readback());
         *f.live.borrow_mut() = None;
+        assert!(!l.pause_readback());
+    }
+
+    #[test]
+    fn w53_pause_readback_accepts_disabled_baseline_after_retired_rollback_but_rejects_deferred() {
+        // Return::Retire from on() Fault::Unavailable: pause_readback rolls back to
+        // baseline, transitions to Disabled, returns true, and never rearms on().
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        l.on(&|| true);
+        let saved = f.live.borrow_mut().take();
+        l.on(&|| true);
+        assert!(l.state == State::Raised(Return::Retire));
+        *f.live.borrow_mut() = saved;
+        assert!(l.pause_readback());
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        assert_eq!(&*f.notices.borrow(), &["raised", "revoked"]);
+        l.on(&|| true);
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        assert!(l.pause_readback());
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+
+        // Return::Retire from on() actual!=target immediately rolls back to Disabled:
+        // subsequent pause_readback still accepts the fresh baseline without rearming.
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        l.on(&|| true);
+        f.live.borrow_mut().as_mut().unwrap().actual = 2900;
+        l.on(&|| true);
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        assert_eq!(&*f.notices.borrow(), &["raised", "revoked"]);
+        assert!(l.pause_readback());
+        l.on(&|| true);
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+
+        // Return::Last from first off() hitting Fault::Unavailable or Write::NotSent:
+        // pause_readback retries restore to baseline -> Disabled, returns true, no rearm.
+        for read_error in [true, false] {
+            let f = Fake::new();
+            let mut l = Lease::new(f.clone(), 3123);
+            l.on(&|| true);
+            let saved = f.live.borrow().clone();
+            if read_error {
+                *f.live.borrow_mut() = None;
+            } else {
+                f.mode.set(3);
+            }
+            l.off();
+            assert!(l.state == State::Raised(Return::Last));
+            assert_eq!(&*f.notices.borrow(), &["raised"]);
+            *f.live.borrow_mut() = saved;
+            f.mode.set(0);
+            assert!(l.pause_readback());
+            assert!(l.state == State::Disabled);
+            assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+            assert_eq!(&*f.notices.borrow(), &["raised", "revoked"]);
+            l.on(&|| true);
+            assert!(l.state == State::Disabled);
+            assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        }
+
+        // ReturnOnly rollback (e.g. failed raise notice) -> Disabled at baseline:
+        // pause_readback returns true while keeping the lease permanently disabled.
+        let f = Fake::new();
+        f.fail_notice.set(true);
+        let mut l = Lease::new(f.clone(), 3123);
+        l.on(&|| true);
+        assert!(l.state == State::Disabled);
+        f.fail_notice.set(false);
+        assert!(l.pause_readback());
+        l.on(&|| true);
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        assert_eq!(&*f.notices.borrow(), &["raised"]);
+
+        // Deferred rollback during pause_readback (Write::NotSent -> Return::Last)
+        // must still return false until the single retry restores baseline.
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        l.on(&|| true);
+        f.mode.set(3);
+        assert!(!l.pause_readback());
+        assert!(l.state == State::Raised(Return::Last));
+        assert_eq!(&*f.writes.borrow(), &[3123]);
+        assert_eq!(&*f.notices.borrow(), &["raised"]);
+        f.mode.set(0);
+        assert!(l.pause_readback());
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+        assert_eq!(&*f.notices.borrow(), &["raised", "revoked"]);
+        l.on(&|| true);
+        assert_eq!(&*f.writes.borrow(), &[3123, 1041]);
+
+        // Unresolved ReturnOnly(true): rejects when retry is unsent and panel stays at target;
+        // accepts once retry restores baseline and stays Disabled.
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        f.raw(3123);
+        l.state = State::ReturnOnly(true);
+        f.mode.set(3);
+        assert!(!l.pause_readback());
+        assert!(l.state == State::Disabled);
+        assert!(f.writes.borrow().is_empty());
+
+        let f = Fake::new();
+        let mut l = Lease::new(f.clone(), 3123);
+        f.raw(3123);
+        l.state = State::ReturnOnly(true);
+        assert!(l.pause_readback());
+        assert!(l.state == State::Disabled);
+        assert_eq!(&*f.writes.borrow(), &[1041]);
+        l.on(&|| true);
+        assert_eq!(&*f.writes.borrow(), &[1041]);
+
+        // Even if the follow-up panel.read(None) observes &now == base, pending
+        // State::Raised(Return::Last) and State::ReturnOnly(true) must return false.
+        struct DeferOnTargetRead {
+            base: Sample,
+        }
+        impl Panel for DeferOnTargetRead {
+            fn read(&self, expected: Option<(&PanelId, u32)>) -> Result<Sample, Fault> {
+                if expected.is_some() {
+                    Err(Fault::Unavailable)
+                } else {
+                    Ok(self.base.clone())
+                }
+            }
+            fn set_if(&mut self, _: &Sample, _: u32, _: &dyn Fn() -> bool) -> Write {
+                unreachable!("deferred target read must not dispatch")
+            }
+            fn raised(&self, _: &PanelId) -> bool {
+                true
+            }
+            fn revoked(&self) {}
+        }
+        let base = Fake::new().read(None).unwrap();
+        for (initial, deferred) in [
+            (State::Raised(Return::Normal), State::Raised(Return::Last)),
+            (State::Raised(Return::Retire), State::Raised(Return::Last)),
+            (State::ReturnOnly(false), State::ReturnOnly(true)),
+        ] {
+            let mut l = Lease::new(DeferOnTargetRead { base: base.clone() }, 3123);
+            l.state = initial;
+            assert!(!l.pause_readback());
+            assert!(l.state == deferred);
+        }
+
+        // Disabled lease without an admitted baseline must still reject pause_readback.
+        let f = Fake::new();
+        *f.live.borrow_mut() = None;
+        let mut l = Lease::new(f.clone(), 3123);
+        *f.live.borrow_mut() = Some(base);
+        assert!(l.state == State::Disabled);
         assert!(!l.pause_readback());
     }
 
