@@ -1474,6 +1474,11 @@ mod tests {
 
     fn virtual_host(ctx: &Context, skin: ActiveSkin) -> (BigPicture, ViewOrigin) {
         let mut bp = BigPicture::default();
+        let origin = prepare_virtual_host(&mut bp, ctx, skin);
+        (bp, origin)
+    }
+
+    fn prepare_virtual_host(bp: &mut BigPicture, ctx: &Context, skin: ActiveSkin) -> ViewOrigin {
         bp.stack.push(Page::Game(42));
         bp.open(Page::Controller(42), 1.0);
         bp.skin.set_skin(skin);
@@ -1482,9 +1487,9 @@ mod tests {
         let scroll = bp.scroller("page");
         scroll.pos = 28.0;
         scroll.target = 40.0;
-        (bp, ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
+        ViewOrigin { visit: ViewVisit { owner: 5, game: 42, opened },
             wake: None, preference_revision: 11, binding_revision: 2, actor_login: 9, ui_login: 3,
-            online: true, root: PathBuf::from("synthetic-no-files"), install: None })
+            online: true, root: PathBuf::from("synthetic-no-files"), install: None }
     }
 
     #[test]
@@ -2758,6 +2763,15 @@ mod tests {
 
     #[test]
     fn w53_view_layout_explicit_pad_survives_unrelated_roster_churn() {
+        // Four independent scenarios share this debug libtest frame. Only
+        // retain their handles here so each egui pass has stack space on ARM64.
+        #[inline(never)]
+        fn roster_host(ctx: &Context) -> (Box<BigPicture>, ViewOrigin) {
+            let mut bp = Box::<BigPicture>::default();
+            let origin = prepare_virtual_host(&mut bp, ctx, ActiveSkin::SteamGameMode);
+            (bp, origin)
+        }
+
         use client::pads::ConnectionKind::{Wired, Wireless};
         struct LangGuard(i18n::Lang);
         impl Drop for LangGuard {
@@ -2827,7 +2841,7 @@ mod tests {
             (i18n::Lang::SimplifiedChinese, 1.42_f32),
         ] {
             i18n::set_language(lang);
-            let (mut bp, origin) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            let (mut bp, origin) = roster_host(&ctx);
             let mut opened = ctx.run_ui(frame_input(), |ui| {
                 assert!(begin(&mut bp, ui.ctx(), origin.clone(), &choice, "Fixture", Some(&doc)));
                 let view = bp.settings.layout_view.active.as_mut().unwrap();
@@ -2887,7 +2901,7 @@ mod tests {
             finish_frame(&ctx, &mut back);
 
             // Empty-source (ReadState::Missing) with explicit A survives B churn, while A's own loss retires.
-            let (mut bp_empty, origin_empty) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            let (mut bp_empty, origin_empty) = roster_host(&ctx);
             let mut open_empty = ctx.run_ui(frame_input(), |ui| {
                 assert!(begin(&mut bp_empty, ui.ctx(), origin_empty.clone(), &choice, "Fixture", None));
                 let view = bp_empty.settings.layout_view.active.as_mut().unwrap();
@@ -2921,7 +2935,7 @@ mod tests {
             // Real A disconnect or generation replacement closes the view, clears pending Browse,
             // prevents input bleed, and resets parent scroll on return.
             for failing in [&only_b1, &a_replug_b1] {
-                let (mut bp_fail, origin_fail) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+                let (mut bp_fail, origin_fail) = roster_host(&ctx);
                 let mut open_fail = ctx.run_ui(frame_input(), |ui| {
                     assert!(begin(&mut bp_fail, ui.ctx(), origin_fail.clone(), &choice, "Fixture", Some(&doc)));
                     let view = bp_fail.settings.layout_view.active.as_mut().unwrap();
@@ -2957,7 +2971,7 @@ mod tests {
             }
 
             // Unselected view still retires on A+B roster churn.
-            let (mut bp_auto, origin_auto) = virtual_host(&ctx, ActiveSkin::SteamGameMode);
+            let (mut bp_auto, origin_auto) = roster_host(&ctx);
             let mut open_auto = ctx.run_ui(frame_input(), |ui| {
                 assert!(begin(&mut bp_auto, ui.ctx(), origin_auto.clone(), &choice, "Fixture", Some(&doc)));
                 let view = bp_auto.settings.layout_view.active.as_mut().unwrap();
