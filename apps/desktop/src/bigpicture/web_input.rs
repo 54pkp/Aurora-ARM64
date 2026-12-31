@@ -2570,8 +2570,11 @@ mod tests {
 
         let type_pinyin = |editor: &mut WebInput, scale: f32, letters: &str,
                            run: &mut dyn FnMut(&mut WebInput, f32, &[Press], Vec<egui::Event>) -> Option<Value>| {
+            let mut preedit = String::new();
             for letter in letters.chars() {
-                let (row, col) = ["qwertyuiop", "asdfghjkl'", "zxcvbnm"]
+                // The native Steam matrix places semicolon before apostrophe.
+                // Using the compact matrix here would commit the prior syllable.
+                let (row, col) = ["qwertyuiop", "asdfghjkl;'", "zxcvbnm"]
                     .iter()
                     .enumerate()
                     .find_map(|(r, keys)| keys.find(letter).map(|c| (r + 1, c + 1)))
@@ -2581,6 +2584,13 @@ mod tests {
                     Id::unique(("bp-osk-k", row, col)),
                     |e| &e.draft.as_ref().unwrap().osk,
                     |e, keys| assert_eq!(run(e, scale, keys, Vec::new()), None),
+                );
+                preedit.push(letter);
+                let draft = editor.draft.as_ref().unwrap();
+                assert_eq!(
+                    draft.osk.demo_composition().map(|(spelling, _)| spelling),
+                    Some(preedit.as_str()),
+                    "the rendered cap must append {letter:?} without committing the prefix",
                 );
             }
         };

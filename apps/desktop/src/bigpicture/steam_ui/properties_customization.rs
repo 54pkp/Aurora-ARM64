@@ -2053,14 +2053,17 @@ mod tests {
             result
         };
 
-        let key_press = |key: Key| Event::Key {
+        let key_edge = |key: Key, pressed: bool| Event::Key {
             key,
             physical_key: Some(key),
-            pressed: true,
+            pressed,
             repeat: false,
             modifiers: Modifiers::NONE,
         };
-        let pick_events = |key: Key, text: &str| vec![key_press(key), Event::Text(text.into())];
+        let key_tap = |key| vec![key_edge(key, true), key_edge(key, false)];
+        let pick_events = |key: Key, text: &str| {
+            vec![key_edge(key, true), Event::Text(text.into()), key_edge(key, false)]
+        };
         let nihao: [(usize, usize); 5] = [(3, 6), (1, 8), (2, 6), (2, 1), (1, 9)];
         let shijian: [(usize, usize); 7] = [(2, 2), (2, 6), (1, 8), (2, 7), (1, 8), (2, 1), (3, 6)];
         let cand0 = Id::unique(("bp-osk-pinyin", 2usize));
@@ -2105,8 +2108,9 @@ mod tests {
                 assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
             }
 
-            // Cancelling preedit via Delete clears invalid while keeping the 126/127 draft.
-            assert_eq!(step(&mut ed, scale, vec![key_press(Key::Delete)], false, false), (false, false));
+            // Delete clears the pending word but leave this physical key held
+            // so we can verify that its later repeat cannot edit the new word.
+            assert_eq!(step(&mut ed, scale, vec![key_edge(Key::Delete, true)], false, false), (false, false));
             assert!(!ed.keyboard.composing());
             assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, false));
 
@@ -2119,7 +2123,7 @@ mod tests {
                 assert_eq!(step(&mut ed, scale, vec![], false, false), (false, false));
             }
             assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 1)));
-            assert_eq!(step(&mut ed, scale, vec![key_press(Key::ArrowRight)], false, false), (false, false));
+            assert_eq!(step(&mut ed, scale, key_tap(Key::ArrowRight), false, false), (false, false));
             assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
 
             ed.keyboard.focus.current = Some(cand0);
@@ -2138,8 +2142,17 @@ mod tests {
                 assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
             }
 
-            // Cancel preedit, re-compose "nihao", reject slot 0, then pick fitting 1-char slot 1 ("你").
-            assert_eq!(step(&mut ed, scale, vec![key_press(Key::Delete)], false, false), (false, false));
+            // egui derives repeat from its held-key set, not the supplied flag.
+            // Until this Delete is released, it has no authority over the new word.
+            assert_eq!(step(&mut ed, scale, vec![key_edge(Key::Delete, true)], false, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+            assert_eq!((ed.draft.as_str(), ed.keyboard.caret, ed.invalid), (base_draft.as_str(), MAX_CHARS - 1, true));
+            assert_eq!(step(&mut ed, scale, vec![key_edge(Key::Delete, false)], false, false), (false, false));
+            assert_eq!(ed.keyboard.demo_composition(), Some(("shijian", 2)));
+            assert!(ed.invalid);
+
+            // A fresh Delete can cancel; re-compose "nihao" and pick a fitting word.
+            assert_eq!(step(&mut ed, scale, key_tap(Key::Delete), false, false), (false, false));
             assert!(!ed.keyboard.composing() && !ed.invalid);
 
             for &(row, col) in &nihao {
