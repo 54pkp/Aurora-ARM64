@@ -11350,18 +11350,40 @@ mod tests {
         menu.open_for(owner, 1);
         let labels = ["Eco", "Balanced", "Performance"];
         let input = |events| egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
-        let mut out = ctx.run_ui(input(vec![]), |ui| { menu.draw(ui, screen, 1.0, labels); });
+        let key = |key, pressed, repeat| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // The opening gesture has already been routed to the parent. Seed
+        // that real held key while the child paints, without forwarding an A
+        // to the child. egui derives repeat from keys_down, not the raw flag.
+        let mut out = ctx.run_ui(input(vec![key(egui::Key::Enter, true, false)]), |ui| {
+            menu.draw(ui, screen, 1.0, labels);
+        });
         textures.finish(&mut out);
         assert!(menu.confirm_paint.is_some());
         menu.input(Press::A);
-        let mut out = ctx.run_ui(input(vec![egui::Event::Key { key: egui::Key::Enter,
-            physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE }]),
-            |ui| { menu.draw(ui, screen, 1.0, labels); });
+        let mut normalized_repeat = false;
+        let mut out = ctx.run_ui(input(vec![key(egui::Key::Enter, true, true)]), |ui| {
+            normalized_repeat = ui.input(|i| i.raw.events.iter().any(|event| matches!(event,
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. })));
+            menu.draw(ui, screen, 1.0, labels);
+        });
         textures.finish(&mut out);
+        assert!(normalized_repeat, "fixture must dispatch an actual held-key repeat");
         assert!(menu.is_open() && menu.selection.is_none(), "a held key is not a new confirm");
 
+        let mut out = ctx.run_ui(input(vec![key(egui::Key::Enter, false, false)]), |ui| {
+            menu.draw(ui, screen, 1.0, labels);
+        });
+        textures.finish(&mut out);
+        assert!(menu.is_open() && menu.selection.is_none(), "release does not confirm");
+
         menu.input(Press::A);
-        let mut out = ctx.run_ui(input(vec![]), |ui| {
+        let mut out = ctx.run_ui(input(vec![key(egui::Key::Enter, true, false)]), |ui| {
             if ui.ctx().current_pass_index() == 0 {
                 menu.draw(ui, screen, 1.0, labels);
                 ui.ctx().request_discard("discard a provisionally accepted preset frame");
@@ -11374,6 +11396,39 @@ mod tests {
         textures.finish(&mut out);
         assert_eq!(actual, None, "late pass replay cannot authorize the in-memory profile intent");
         assert!(menu.selection.is_none());
+        for (cancel, origin, expected) in [
+            (true, owner, None),
+            (false, PresetOwner { revision: owner.revision + 1, ..owner }, None),
+            (false, owner, Some(ArmadaPowerProfile::Balanced)),
+        ] {
+            menu.open_for(owner, 1);
+            let mut out = ctx.run_ui(input(vec![key(egui::Key::Enter, false, false)]), |ui| {
+                menu.draw(ui, screen, 1.0, labels);
+            });
+            textures.finish(&mut out);
+            assert!(menu.confirm_paint.is_some(), "reopened picker needs fresh complete paint");
+
+            menu.input(Press::A);
+            let events = if cancel {
+                vec![key(egui::Key::Escape, true, false)]
+            } else {
+                vec![key(egui::Key::Enter, true, false)]
+            };
+            let mut out = ctx.run_ui(input(events), |ui| {
+                menu.draw(ui, screen, 1.0, labels);
+            });
+            textures.finish(&mut out);
+            assert!(!menu.is_open());
+            assert_eq!(menu.selection, (!cancel).then_some((owner, 1)));
+
+            let mut accepted = None;
+            let mut out = ctx.run_ui(input(vec![key(egui::Key::Escape, false, false)]), |ui| {
+                accepted = menu.take_selection_after_paint(origin, ui.ctx());
+            });
+            textures.finish(&mut out);
+            assert_eq!(accepted, expected, "only a fresh accepted frame from this scope may commit");
+            assert!(menu.selection.is_none(), "confirmation receipts are single-use");
+        }
     }
 
     #[test]
