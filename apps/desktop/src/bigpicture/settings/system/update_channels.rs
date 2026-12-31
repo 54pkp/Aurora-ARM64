@@ -318,6 +318,8 @@ struct UpdateState {
     resolution: Option<ResolutionNotice>,
     catalogs: [PresentedCatalog; 2],
     cache: Option<(Instant, CacheResult)>,
+    // A completed read error owns the current verdict without renewing the last success.
+    cache_previous: Option<(Instant, CachedComparison)>,
     pending: Option<CacheRequest>,
     cache_visit: Option<CacheVisit>,
     cache_failure: Option<(CacheVisit, u64, CacheFailure)>,
@@ -445,6 +447,7 @@ impl UpdateState {
         if self.cache_visit == visit { return; }
         self.cache_visit = visit;
         self.cache = None;
+        self.cache_previous = None;
         self.cache_failure = None;
         if let Some(request) = &mut self.pending {
             request.visible = false;
@@ -463,7 +466,13 @@ impl UpdateState {
             let request = self.pending.take().expect("finished cache reader");
             let result = request.reader.join().unwrap_or(Err(CheckFailure::Missing));
             if request.visible {
-                self.cache = Some((now, result));
+                let succeeded = result.is_ok();
+                let previous = self.cache.replace((now, result));
+                if succeeded {
+                    self.cache_previous = None;
+                } else if let Some((at, Ok(previous))) = previous {
+                    self.cache_previous = Some((at, previous));
+                }
                 self.cache_failure = None;
             }
         }
@@ -916,14 +925,11 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
                 "No se pudo iniciar la comprobación de la caché", "Не удалось начать проверку кэша", "无法启动缓存检查",
             ),
         };
-        if let Some((at, Ok(previous))) = &state.cache && fresh(now, *at, CACHE_MAX_AGE) {
-            let old = steam_system_text(
-                "Previous result (unverified)", "Résultat précédent (non vérifié)",
-                "Resultado anterior (sin verificar)", "Предыдущий результат (не проверен)", "此前结果（未验证）",
-            );
-            return format!("{latest}\n{old}: {}", cache_comparison(previous));
-        }
-        return latest.into();
+        let prior = match &state.cache {
+            Some((at, Ok(previous))) => Some((*at, previous)),
+            _ => state.cache_previous.as_ref().map(|(at, previous)| (*at, previous)),
+        };
+        return cache_value_with_previous(latest, prior, now);
     }
     let Some((at, result)) = &state.cache else {
         if state.pending.is_some() { return cache_draining_note().into(); }
@@ -937,12 +943,41 @@ fn cache_value(state: &UpdateState, now: Instant) -> String {
     }
     match result {
         Ok(comparison) => cache_comparison(comparison),
-        Err(CheckFailure::Invalid) => steam_system_text(
+        Err(error) => cache_value_with_previous(
+            cache_read_failure(*error),
+            state.cache_previous.as_ref().map(|(at, previous)| (*at, previous)),
+            now,
+        ),
+    }
+}
+
+fn cache_read_failure(error: CheckFailure) -> &'static str {
+    match error {
+        CheckFailure::Invalid => steam_system_text(
             "Invalid cached manifest", "Manifeste en cache non valide", "Manifiesto en caché no válido",
             "Некорректный манифест в кэше", "缓存清单无效",
-        ).into(),
-        Err(CheckFailure::Missing) => t!("Unavailable").into(),
+        ),
+        CheckFailure::Missing => t!("Unavailable"),
     }
+}
+
+fn cache_value_with_previous(latest: &str, prior: Option<(Instant, &CachedComparison)>, now: Instant) -> String {
+    let Some((_, previous)) = prior.filter(|(at, _)| fresh(now, *at, CACHE_MAX_AGE)) else {
+        return latest.into();
+    };
+    let old = steam_system_text(
+        "Previous result (unverified)", "Résultat précédent (non vérifié)",
+        "Resultado anterior (sin verificar)", "Предыдущий результат (не проверен)", "此前结果（未验证）",
+    );
+    format!("{latest}\n{old}: {}", cache_comparison(previous))
+}
+
+fn cache_expiry(state: &UpdateState, now: Instant) -> Option<Duration> {
+    state.cache.iter().map(|(at, _)| *at)
+        .chain(state.cache_previous.iter().map(|(at, _)| *at))
+        .filter_map(|at| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(at)?))
+        .filter(|left| !left.is_zero())
+        .min()
 }
 
 fn cache_comparison(result: &CachedComparison) -> String {
@@ -1174,12 +1209,8 @@ pub(super) fn rows(ctx: &egui::Context, page_epoch: u64) -> UpdateRows {
         ctx.request_repaint_after(Duration::from_millis(200));
     }
     {
-        let cache_expiry = {
-            let value = lock(&state);
-            value.cache.as_ref().and_then(|(at, _)| CACHE_MAX_AGE.checked_sub(now.checked_duration_since(*at)?))
-                .filter(|left| !left.is_zero())
-        };
-        if let Some(left) = cache_expiry.into_iter()
+        let expiry = cache_expiry(&lock(&state), now);
+        if let Some(left) = expiry.into_iter()
             .chain([os.as_ref(), client.as_ref()].into_iter().flatten().filter_map(|s| s.next_expiry(now)))
             .min()
         {
@@ -2696,6 +2727,45 @@ mod tests {
     fn w53_aurora_cache_latest_failure_keeps_prior_unverified_result() {
         let t = Instant::now();
         let visit = CacheVisit { page: 3, wake: 7 };
+        for prior in [None, Some(CachedComparison::NoNewer), Some(CachedComparison::Candidate("prior".into()))] {
+            for age in [Duration::from_secs(1), CACHE_MAX_AGE] {
+                let mut model = UpdateState::default();
+                model.observe_cache_visit(Some(visit));
+                let at = t - age;
+                if let Some(prior) = prior.clone() {
+                    model.use_cache_control(model.cache_control(), visit, at, || std::thread::Builder::new()
+                        .spawn(move || Ok(prior)));
+                    drain_cache_fixture(&mut model, at);
+                }
+                // Consecutive completed errors share only the original successful timestamp.
+                for error in [CheckFailure::Missing, CheckFailure::Invalid] {
+                    model.use_cache_control(model.cache_control(), visit, t, || std::thread::Builder::new()
+                        .spawn(move || Err(error)));
+                    drain_cache_fixture(&mut model, t);
+                    assert_eq!(model.cache, Some((t, Err(error))));
+                    assert!(model.cache_failure.is_none());
+                    assert_eq!(model.cache_previous, prior.clone().map(|prior| (at, prior)));
+                    let history = prior.is_some() && fresh(t, at, CACHE_MAX_AGE);
+                    let value = cache_value(&model, t);
+                    assert_eq!(value.lines().next(), Some(cache_read_failure(error)));
+                    assert_eq!(value.lines().count(), if history { 2 } else { 1 });
+                    if let Some(prior) = &prior {
+                        assert_eq!(value.contains(&cache_comparison(prior)), history);
+                    }
+                    assert_eq!(cache_expiry(&model, t), Some(if history { CACHE_MAX_AGE - age } else { CACHE_MAX_AGE }));
+                    if history {
+                        assert_eq!(cache_value(&model, at + CACHE_MAX_AGE), cache_read_failure(error));
+                    }
+                    assert!(!cache_value(&model, t + CACHE_MAX_AGE).contains("prior"));
+                    assert!(model.status(Target::Os).is_none() && model.status(Target::Client).is_none());
+                }
+                model.use_cache_control(model.cache_control(), visit, t, || std::thread::Builder::new()
+                    .spawn(|| Ok(CachedComparison::Candidate("replacement".into()))));
+                drain_cache_fixture(&mut model, t);
+                assert!(model.cache_previous.is_none());
+                assert_eq!(cache_value(&model, t), cache_comparison(&CachedComparison::Candidate("replacement".into())));
+            }
+        }
         for previous in [None, Some(CachedComparison::NoNewer), Some(CachedComparison::Candidate("prior".into()))] {
             for age in [Duration::from_secs(1), CACHE_MAX_AGE] {
                 for failure in [CacheFailure::Timeout, CacheFailure::Refused] {
@@ -2750,7 +2820,7 @@ mod tests {
                         model.use_cache_control(model.cache_control(), visit, when, || Err(std::io::Error::other("fixture")));
                         assert!(model.cache_failure.is_some());
                         model.observe_cache_visit(next);
-                        assert!(model.cache_failure.is_none() && model.cache.is_none());
+                        assert!(model.cache_failure.is_none() && model.cache.is_none() && model.cache_previous.is_none());
                     }
                 }
             }
@@ -2762,7 +2832,9 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let start = Instant::now();
         let visit = CacheVisit { page: 41, wake: 8 };
-        for mode in ["cancel", "timeout", "leave", "wake"] {
+        for (mode, completed_error) in ["cancel", "timeout", "leave", "wake"]
+            .into_iter().flat_map(|mode| [false, true].map(|error| (mode, error)))
+        {
             let mut model = UpdateState::default();
             let starts = Arc::new(AtomicUsize::new(0));
             let (began, begun) = mpsc::sync_channel(0);
@@ -2770,6 +2842,11 @@ mod tests {
             let old = start - Duration::from_secs(1);
             model.observe_cache_visit(Some(visit));
             model.cache = Some((old, Ok(CachedComparison::Candidate("previous-version".into()))));
+            if completed_error {
+                model.use_cache_control(model.cache_control(), visit, old, || std::thread::Builder::new()
+                    .spawn(|| Err(CheckFailure::Invalid)));
+                drain_cache_fixture(&mut model, old);
+            }
             let first = model.cache_control();
             let seen_starts = starts.clone();
             model.use_cache_control(first, visit, start, || std::thread::Builder::new().spawn(move || {
@@ -2822,8 +2899,14 @@ mod tests {
             assert!(!cache_value(&model, now).contains("stale-job"));
             assert_eq!(starts.load(Ordering::SeqCst), 1, "drain must not silently retry");
             assert_eq!(model.cache.as_ref().map(|(seen, _)| *seen), (current == visit).then_some(old));
+            assert_eq!(model.cache_previous.as_ref().map(|(seen, _)| *seen),
+                (completed_error && current == visit).then_some(old));
+            if completed_error && mode == "cancel" {
+                assert_eq!(cache_value(&model, now).lines().next(), Some(cache_read_failure(CheckFailure::Invalid)));
+            }
             let check = model.cache_control();
-            assert!(matches!(check, CacheControl::Check { visit, seen: 1 } if visit == current));
+            let expected_seen = if completed_error { 2 } else { 1 };
+            assert!(matches!(check, CacheControl::Check { visit, seen } if visit == current && seen == expected_seen));
             assert!(matches!(cache_action(Shared::default(), check, read_never), Row::Button { key, .. }
                 if key == "sys-update-cache-check"));
             model.use_cache_control(check, current, now, || std::thread::Builder::new().spawn(move || {
@@ -2833,6 +2916,7 @@ mod tests {
             drain_cache_fixture(&mut model, now);
             assert!(cache_value(&model, now).contains("current-job"));
             assert!(model.status(Target::Client).is_none(), "cache is never release authority");
+            assert!(model.cache_previous.is_none());
         }
     }
 
