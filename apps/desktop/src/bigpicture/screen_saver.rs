@@ -1163,7 +1163,7 @@ fn restore_preview_return(app: &mut crate::app::SteamApp, ctx: &Context, visible
         bp.focus.retire_drawer_pointer_for_repaint();
         bp.focus.redirect_direction(row);
         bp.preferred = Some(row);
-        bp.settings.last_focus = Some(row);
+        // Ordinary Settings draw projects focus.current into its private last_focus.
         ctx.request_repaint();
     } else if current.is_some() && visible_root && ctx.will_discard() {
         ctx.request_repaint();
