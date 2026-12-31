@@ -1721,6 +1721,23 @@ impl PcmVideoClock {
         }
         Ok(())
     }
+    // The old watchdog may have expired just before the first complete
+    // block of a separately proved rejoin. Require the last *written*
+    // generation, original gap/interval and freshness, and cap the existing
+    // per-call read tick to the absolute original first-block clock bound.
+    // No incomplete initial episode, unknown pause or generation jump.
+    fn proved_rejoin_read_budget(&self,proof:recording_audio::ProvedRejoinBlock,now:u64)->Option<Duration>{
+        if self.pcm_end.load(Ordering::Acquire)==0
+            || self.pcm_generation.load(Ordering::Acquire).checked_add(1)!=Some(proof.generation)
+            || proof.end_ns.checked_sub(proof.anchor_ns)!=Some(PCM_PRIME_NS)
+            || check_pcm_age(proof.anchor_ns,now).is_err()
+            || self.validate_pcm_episode(proof.anchor_ns,proof.end_ns,proof.generation).is_err() {
+            return None;
+        }
+        let remaining=proof.deadline_ns.checked_sub(now)?;
+        (remaining!=0).then_some(TICK.min(Duration::from_nanos(remaining)))
+    }
+
     #[cfg(test)]
     fn validate_pcm_interval(&self,pts:u64,end:u64)->Result<()> {self.validate_pcm_episode(pts,end,0)}
     // Only the PCM worker calls this after the complete private packet write.
@@ -2028,13 +2045,30 @@ impl PcmFeed {
             let mut proof_fault=false;
             let result=(||->Result<()>{
                 'feed: while current(&source){
-                    if clock.origin()!=0 && last_accepted.elapsed()>=TIMEOUT {
-                        return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);
-                    }
+                    let read_started=Instant::now();
+                    let mut rejoin=None;
+                    let read_deadline=if clock.origin()!=0 && last_accepted.elapsed()>=TIMEOUT {
+                        // Stop/cover can win the race with this observation.
+                        // A new read window cannot grant permission to a
+                        // closed live admission or claim the Stop tail.
+                        if !expected() || source.stop_tail_current(){break 'feed;}
+                        let now=pcm_proof(now_monotonic_ns(),&mut proof_fault)?;
+                        let previous_generation=clock.pcm_generation.load(Ordering::Acquire);
+                        let proved=source.proved_rejoin_block(epoch,previous_generation,now);
+                        if !expected() || source.stop_tail_current(){break 'feed;}
+                        let Some((proof,budget))=proved.and_then(|proof|
+                            clock.proved_rejoin_read_budget(proof,now).map(|budget|(proof,budget))) else {
+                            return pcm_proof(Err(io::ErrorKind::TimedOut.into()),&mut proof_fault);
+                        };
+                        rejoin=Some(proof);
+                        // The fixed source-anchor absolute deadline cannot
+                        // roll forward with repeated monitors or empty reads.
+                        read_started+budget
+                    } else {read_started+TICK};
                     // Receipt revocation itself can stop the private receiver
                     // during an ordinary cover. Do not classify that stop as a
                     // broken source, but latch an error observed while live.
-                    let Some(mut packet)=source.next_pcm(Instant::now()+TICK).inspect_err(|_| {
+                    let Some(mut packet)=source.next_pcm(read_deadline).inspect_err(|_| {
                         proof_fault |= expected();
                     })? else {continue;};
                     if !current(&source){packet.pcm.fill(0);return Err(cancelled());}
@@ -2044,6 +2078,10 @@ impl PcmFeed {
                     pcm_proof(now_monotonic_ns().and_then(|now|check_pcm_age(packet.pts_ns,now)),&mut proof_fault)?;
                     previous=packet.pts_ns;
                     let end=pcm_proof(packet.end_ns().ok_or_else(||io::Error::other("invalid PCM end timestamp")),&mut proof_fault)?;
+                    if rejoin.is_some_and(|proof|!proof.matches_first(packet.source_generation,packet.pts_ns,end)) {
+                        packet.pcm.fill(0);
+                        return pcm_proof(Err(io::Error::other("unproven first rejoined PCM block")),&mut proof_fault);
+                    }
                     let placement=loop {
                         if !current(&source){ return Err(cancelled()); }
                         if source.superseded_packet(packet.source_generation){packet.pcm.fill(0);continue 'feed;}
@@ -2942,6 +2980,64 @@ mod tests{
         assert!(clock.validate_pcm_episode(resume+40_000_000,resume+60_000_000,1).is_err());
         clock.note_pcm_episode(resume+20_000_000,resume+40_000_000,1).unwrap();
         assert!(clock.audio_tail_proven());
+    }
+
+    #[test]
+    fn w53_proved_pcm_rejoin_near_limit_waits_for_first_full_block() -> Result<()> {
+        // Pure timestamps only: previous real completed PCM at relative
+        // 1000ms, write at 1007ms. A valid same-pin pause then fresh drain at
+        // 3995ms means the first 20ms block completes at 4015ms.
+        let ms=1_000_000;
+        let origin=980*ms;
+        let pause=1100*ms;
+        let anchor=3995*ms;
+        let observed=4008*ms;
+        let end=4015*ms;
+        assert!(Duration::from_nanos(observed-1007*ms)>=TIMEOUT,
+            "old pipe completion watchdog would already terminate");
+        let clock=PcmVideoClock::default();
+        clock.publish(origin,origin,||{});
+        clock.complete(1000*ms);
+        clock.note_pcm_episode(origin,1000*ms,0)?;
+        let proof=recording_audio::proved_rejoin_block_fixture(pause,anchor,observed,0,true,true)
+            .expect("actual proved paused/resumed source fence");
+        assert_eq!(clock.proved_rejoin_read_budget(proof,observed),Some(TICK));
+        assert_eq!(clock.proved_rejoin_read_budget(proof,4015*ms),Some(TICK));
+        assert_eq!(clock.proved_rejoin_read_budget(proof,4050*ms),Some(Duration::from_millis(5)));
+        assert!(clock.proved_rejoin_read_budget(proof,4055*ms).is_none(),"absolute original first clock bound");
+        assert!(!proof.matches_first(0,anchor,end),"late old episode");
+        assert!(!proof.matches_first(1,anchor,end-1),"not a complete first block");
+        assert!(!proof.matches_first(1,anchor+ms,end+ms),"later shifted block is not the first");
+        assert!(proof.matches_first(1,anchor,end));
+        assert!(recording_audio::proved_rejoin_block_fixture(pause,anchor,observed,0,false,true).is_none(),
+            "unknown/idle pause cannot extend");
+        assert!(recording_audio::proved_rejoin_block_fixture(pause,anchor,observed,0,true,false).is_none(),
+            "current route absent, changed, or no live proof");
+        assert!(recording_audio::proved_rejoin_block_fixture(pause,pause+recording_audio::AUDIO_REJOIN_LIMIT_NS+1,
+            pause+recording_audio::AUDIO_REJOIN_LIMIT_NS+2,0,true,true).is_none(),"pause beyond original 3s");
+        let out_of_gap=4000*ms+1;
+        let too_late=recording_audio::proved_rejoin_block_fixture(pause,out_of_gap,out_of_gap+ms,0,true,true)
+            .expect("source pause age alone may still fit");
+        assert!(clock.proved_rejoin_read_budget(too_late,out_of_gap+ms).is_none(),
+            "original completed PCM source gap is separately enforced");
+        let no_pcm=PcmVideoClock::default();
+        no_pcm.publish(origin,origin,||{});
+        assert!(no_pcm.proved_rejoin_read_budget(proof,observed).is_none());
+
+        // A completed first new block still cannot skip the existing real
+        // video watermark; neither the old origin nor the gap is compressed.
+        clock.complete(anchor);
+        assert_eq!(clock.pcm_placement(anchor,end,Some(0),false)?,PcmPlacement::WaitForVideo);
+        clock.complete(end);
+        assert_eq!(clock.pcm_placement(anchor,end,Some(0),false)?,PcmPlacement::Packet(3015));
+        check_pcm_age(anchor,end)?;
+        clock.note_pcm_episode(anchor,end,proof.generation)?;
+        assert_eq!(clock.origin(),origin);
+        assert_eq!(clock.pcm_end.load(Ordering::Acquire),end);
+        assert_eq!(clock.pcm_generation.load(Ordering::Acquire),1);
+        assert!(clock.proved_rejoin_read_budget(proof,end).is_none(),"one first block only, then original watchdog");
+        assert!(clock.audio_tail_proven());
+        Ok(())
     }
 
     #[test]
