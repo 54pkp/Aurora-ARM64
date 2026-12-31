@@ -1584,6 +1584,145 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             with self.subTest(src=src):
                 self.assertEqual(codes(src), [])
 
+    def test_m32j_partial_if_checks_either_arm_at_its_original_line(self):
+        start = "fn sample(active: bool) {\n let c=egui::Context::default();\n let mut o=c.run_ui(raw,|ui|{});\n"
+        finish = "crate::test_textures::finish_frame(&c, &mut o);"
+        read = "let _ = &o.shapes;"
+        for arms, missing in [
+            ("if active {" + finish + "}", "false"),
+            ("if active {" + finish + "} else {" + read + "}", "false"),
+            ("if active {" + read + "} else {" + finish + "}", "true"),
+            ("if !active { textures.with_frame(&mut o, |frame, output| sample(frame, output)); }", "false"),
+            ("if active { textures.finish(&mut o); }", "false"),
+            ("if settings.enabled() { textures.finish(&mut o); }", "false"),
+        ]:
+            with self.subTest(arms=arms):
+                src = start + arms + "}"
+                fs = findings(src)
+                self.assertEqual([(f.path, f.line, f.code) for f in fs], [(FILE, 4, "unguarded-frame-path")])
+                self.assertIn(missing + " path", fs[0].detail)
+                shifted = findings("// shifted\n" + src)
+                self.assertEqual((shifted[0].line, shifted[0].key()), (5, fs[0].key()))
+
+    def test_m32j_full_branches_real_handoffs_and_fallbacks(self):
+        prefix = "fn sample(active: bool) { let c=egui::Context::default(); let mut o=c.end_pass();"
+        guard = "finish_frame(&c, &mut o);"
+        for tail in [
+            "if active {" + guard + "} else {" + guard + "}",
+            "if active {" + guard + "} else {renderer.submit(o);}",
+            "if active {return o;} else {" + guard + "}",
+            "if active {" + guard + " return; }" + guard,
+            "if active {inspect(&o.shapes);} " + guard,
+            "if true {" + guard + "}",
+            "if active == active {" + guard + "}",
+            "if active {" + guard + "} else {std::process::exit(0);}",
+            "if !o.textures_delta.is_empty() {" + guard + "}",
+            "let pending = !o.textures_delta.is_empty(); if pending {" + guard + "}",
+            "let _guard = FinalizeOnDrop::new(&mut o);",
+            "textures.with_frame(&mut o, |frame, output| { assert!(frame.image(id).is_some()); });",
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(codes(prefix + tail + "}"), [])
+        self.assertEqual(codes("fn many() { for input in cases { let c=egui::Context::default();"
+                               "let mut tex=FrameTextures::default(); let mut o=c.run_ui(input, paint);"
+                               "tex.with_frame(&mut o, |frame, _| sample(frame)); } }"), [])
+
+    def test_m32j_defined_closure_is_not_evidence_of_execution(self):
+        prefix = "fn sample() {\n let mut o=ctx.end_pass();\n"
+        for body in [
+            "let unused = || {finish_frame(&ctx,&mut o);};",
+            "let unused = move || finish_frame(&ctx,&mut o);",
+            "let mut unused = |x: i32| -> () {textures.finish(&mut o);};",
+            "let _ = || {textures.with_frame(&mut o, |frame, _| sample(frame));};",
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual([(f.line, f.code) for f in findings(prefix + body + "}")],
+                                 [(2, "unconsumed-output")])
+        for tail in [
+            "let mut consume=||{finish_frame(&ctx,&mut o);}; consume();",
+            "let consume=move || finish_frame(&ctx,&mut o); dispatch(consume);",
+            "catch_unwind(AssertUnwindSafe(|| {finish_frame(&ctx,&mut o);}));",
+            "let _guard=scopeguard::guard((), |_| {finish_frame(&ctx,&mut o);});",
+            "let unused=||{textures.finish(&mut o);}; finish_frame(&ctx,&mut o);",
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(codes(prefix + tail + "}"), [])
+
+    def test_m32j_pre_finish_index_and_nonpanicking_reads(self):
+        prefix = "fn sample() {\n let mut o=ctx.run_ui(raw, paint);\n"
+        guard = "finish_frame(&ctx,&mut o);"
+        for read in ["let first=o.shapes[0].clone();", "let first = &o.shapes[i];"]:
+            fs = findings(prefix + read + "\n" + guard + "}")
+            self.assertEqual([(f.line, f.code) for f in fs], [(3, "panic-before-finish")])
+            self.assertIn("index into o.shapes", fs[0].detail)
+        for tail in [
+            guard + "let first=o.shapes[0].clone();",
+            "let first=o.shapes.get(0); let other=o.shapes.first();" + guard,
+            "if !o.shapes.is_empty() {let first=o.shapes[0].clone();}" + guard,
+            "let safe=!o.shapes.is_empty() && predicate(&o.shapes[0]);" + guard,
+            "let later=||{let first=o.shapes[0].clone();};" + guard,
+            "let first=another.shapes[0].clone();" + guard,
+            "let all=&o.shapes[..]; let empty=&o.shapes[0..0];" + guard,
+            "textures.with_frame(&mut o, |_, output| {let first=output.shapes[0].clone();});",
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(codes(prefix + tail + "}"), [])
+
+    def test_m32j_pre_finish_viewport_index_in_repaint_samples(self):
+        prefix = "fn sample() {\n let mut out=ctx.run_ui(raw, paint);\n"
+        guard = "crate::test_textures::finish_frame(&ctx, &mut out);"
+        root = "out.viewport_output[&egui::ViewportId::ROOT].repaint_delay"
+        for stmt in [f"let delay = {root};", f"last_delay = {root};", "let borrowed = &out.viewport_output[&id];"]:
+            with self.subTest(stmt=stmt):
+                fs = findings(prefix + stmt + "\n" + guard + "}")
+                self.assertEqual([(f.line, f.code) for f in fs], [(3, "panic-before-finish")])
+                self.assertIn("index into out.viewport_output", fs[0].detail)
+        for tail in [
+            guard + "let delay = " + root + ";",
+            "let optional = out.viewport_output.get(&id);" + guard,
+            "if out.viewport_output.contains_key(&id) {let delay=out.viewport_output[&id].repaint_delay;}" + guard,
+            "let unrelated = other.viewport_output[&id].repaint_delay;" + guard,
+            "textures.with_frame(&mut out, |_, output| {let delay=output.viewport_output[&id].repaint_delay;});",
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(codes(prefix + tail + "}"), [])
+
+    def test_m32j_changed_file_cli_reports_and_clears_new_paths(self):
+        # Unlike a clean real checkout, this exercises a nonempty changed-only
+        # scan with the new diagnostics present, then fixed at the same base.
+        def rust(name, tail):
+            return "fn " + name + "() {\n let mut o = ctx.end_pass();\n " + tail + "\n}\n"
+
+        finish = "finish_frame(&ctx, &mut o);"
+        good = rust("baseline", finish)
+        with tempfile.TemporaryDirectory(prefix="m32j-path-cli-") as tmp:
+            root = Path(tmp)
+            src = root / FILE
+            src.parent.mkdir(parents=True)
+            src.write_text(good, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+
+            def git(*args):
+                return subprocess.check_output(["git", "-C", tmp, *args], env=env).decode().strip()
+
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+            args = ["--root", tmp, "--base", git("rev-parse", "HEAD"), "--changed-only"]
+            bad = (good + rust("branch", "if active {" + finish + "}")
+                   + rust("closure", "let deferred = || {" + finish + "};")
+                   + rust("index", "let x = o.shapes[0].clone(); " + finish))
+            src.write_text(bad, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(lint.main(args), 1)
+            for line, code in [(7, "unguarded-frame-path"), (10, "unconsumed-output"), (15, "panic-before-finish")]:
+                self.assertIn(f"{FILE}:{line}: {code}:", log.getvalue())
+            self.assertIn("1 changed scanned; 4 frame calls; 3 new violations", log.getvalue())
+            src.write_text(good + rust("repaired", finish + " let x = o.shapes[0].clone();"), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as log:
+                self.assertEqual(lint.main(args), 0)
+            self.assertIn("1 changed scanned; 2 frame calls; 0 new violations", log.getvalue())
+
     def test_m29ry_cli_base_delta_and_fingerprint_stability(self):
         old = (
             "fn base_case() {\n"

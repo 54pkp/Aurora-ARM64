@@ -1270,13 +1270,13 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw, |ui| show_lightbox(ui.ctx(), &theme));
+                crate::test_textures::finish_frame(&ctx, &mut out);
                 let texts = collect_shape_texts(&out.shapes);
                 close_center = texts
                     .iter()
                     .find(|(text, _)| text.contains(t!("Close")))
                     .map(|(_, rect)| rect.center());
                 let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-                crate::test_textures::finish_frame(&ctx, &mut out);
                 if delay == std::time::Duration::MAX {
                     settled = true;
                     break;
@@ -1327,8 +1327,8 @@ mod tests {
                 },
                 |ui| show_lightbox(ui.ctx(), &theme),
             );
-            let close_delay = release_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             crate::test_textures::finish_frame(&ctx, &mut release_out);
+            let close_delay = release_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
 
             assert!(!lightbox_open(&ctx));
             assert!(
@@ -1345,8 +1345,8 @@ mod tests {
                 },
                 |ui| show_lightbox(ui.ctx(), &theme),
             );
-            let texts_after = collect_shape_texts(&cleared_out.shapes);
             crate::test_textures::finish_frame(&ctx, &mut cleared_out);
+            let texts_after = collect_shape_texts(&cleared_out.shapes);
             assert!(texts_after.is_empty());
         }
     }
@@ -1381,9 +1381,9 @@ mod tests {
                 },
                 |ui| show_lightbox(ui.ctx(), &theme),
             );
+            crate::test_textures::finish_frame(&fail_ctx, &mut out);
             last_delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
             last_texts = collect_shape_texts(&out.shapes);
-            crate::test_textures::finish_frame(&fail_ctx, &mut out);
             if last_delay == std::time::Duration::MAX {
                 break;
             }
@@ -1412,9 +1412,9 @@ mod tests {
             },
             |ui| show_lightbox(ui.ctx(), &theme),
         );
+        crate::test_textures::finish_frame(&pending_ctx, &mut pending_out);
         let pending_delay = pending_out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
         let pending_texts = collect_shape_texts(&pending_out.shapes);
-        crate::test_textures::finish_frame(&pending_ctx, &mut pending_out);
         assert!(pending_delay.is_zero(), "pending lightbox image should animate Spinner");
         assert!(!pending_texts.iter().any(|(s, _)| s.contains(t!("Image unavailable"))));
     }

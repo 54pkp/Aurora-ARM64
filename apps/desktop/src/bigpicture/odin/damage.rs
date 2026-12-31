@@ -1044,6 +1044,7 @@ mod tests {
             let notices = [crate::app::Toast::feedback_for_test("Saved", "Local fixture", 10.0)];
             let mut damage = Damage::default();
             let idle_cutoff = Duration::from_millis(40); // Drawer's production idle gate.
+            let mut textures = crate::test_textures::FrameTextures::default();
             let mut frame = |now, row_active| {
                 let visible: Vec<_> = visible_notices(&notices, now, false).collect();
                 let host_wait = native_notice_wait(&visible, steam, false, true);
@@ -1061,12 +1062,22 @@ mod tests {
                     let _ = paint_ingame_toasts_scoped(ui, screen, &visible, &theme, true, 0.0,
                         ToastCorner::TopRight, None, None, steam, false);
                 });
-                let egui_wait = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-                let ppp = out.pixels_per_point;
-                let primitives = ctx.tessellate(std::mem::take(&mut out.shapes), ppp);
-                let prepared = damage.prepare_sized(primitives, ppp, [800, 480], &out.textures_delta,
-                    None, egui_wait >= idle_cutoff).is_some();
-                crate::test_textures::finish_frame(&ctx, &mut out);
+                let (prepared, egui_wait) = textures.with_frame(&mut out, |_, output| {
+                    let egui_wait = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+                    let ppp = output.pixels_per_point;
+                    let primitives = ctx.tessellate(output.shapes.clone(), ppp);
+                    let prepared = damage
+                        .prepare_sized(
+                            primitives,
+                            ppp,
+                            [800, 480],
+                            &output.textures_delta,
+                            None,
+                            egui_wait >= idle_cutoff,
+                        )
+                        .is_some();
+                    (prepared, egui_wait)
+                });
                 (prepared, host_wait, blocked_wait, egui_wait)
             };
 
