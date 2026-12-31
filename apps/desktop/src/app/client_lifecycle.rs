@@ -442,7 +442,8 @@ mod tests {
 
 mod recording_ui {
 //! Process-lifetime UI state for recording; independent of a page or layer.
-use crate::bigpicture::system::recording::{RecordingMode, RecordingScope, SAVE_JOB_CANCELLED};
+use crate::bigpicture::system::recording::{RecordingMode, RecordingScope, SAVE_JOB_CANCELLED,
+    MANUAL_PCM_OUTPUT_CHANGED, MANUAL_PCM_MUTED, MANUAL_PCM_FAILED};
 use std::{
     collections::{BTreeSet, VecDeque},
     time::{Duration, Instant},
@@ -518,6 +519,9 @@ pub(crate) enum RecordingSaveFailure {
     UnverifiedOutput,
     PublicationUnconfirmed,
     EncoderUnavailable,
+    GameOutputChanged,
+    GameMuted,
+    GameAudio,
     Export,
     Cancelled,
     Unknown,
@@ -527,6 +531,9 @@ impl RecordingSaveFailure {
     pub(crate) fn from_receipt_error(error: &str) -> Self {
         match error {
             SAVE_JOB_CANCELLED => Self::Cancelled,
+            MANUAL_PCM_OUTPUT_CHANGED => Self::GameOutputChanged,
+            MANUAL_PCM_MUTED => Self::GameMuted,
+            MANUAL_PCM_FAILED => Self::GameAudio,
             "Recording storage limit reached" | "No recording within the current quota" => Self::StorageLimit,
             "Recording destination volume is full" => Self::DestinationFull,
             "Recording destination filesystem quota exceeded" => Self::FilesystemQuota,
@@ -561,6 +568,9 @@ impl RecordingSaveFailure {
             Self::UnverifiedOutput => t!("Recorded clip could not be verified"),
             Self::PublicationUnconfirmed => t!("Clip save not confirmed"),
             Self::EncoderUnavailable => t!("Recording encoder unavailable"),
+            Self::GameOutputChanged => t!("Game audio output changed. Restore it and review recording again, or choose video only."),
+            Self::GameMuted => t!("Game audio is muted. Unmute it and review recording again, or choose video only."),
+            Self::GameAudio => t!("Game audio recording failed"),
             Self::Export => t!("Recording export failed"),
             Self::Cancelled => t!("Recording save cancelled"),
             Self::Unknown => t!("Unable to save clip"),
@@ -1359,6 +1369,22 @@ mod tests {
         busy.remember_seal(game.clone(), now);
         assert!(busy.sealed_for_save(launch, now).is_none());
         assert_eq!(busy.recent_state_at(launch, now), Some(RecentRecordingState::Saving));
+    }
+
+    #[test]
+    fn w53_manual_pcm_ui_only_accepts_fixed_worker_receipts() {
+        use RecordingSaveFailure as Failure;
+        for (tag, want) in [
+            (MANUAL_PCM_OUTPUT_CHANGED, Failure::GameOutputChanged),
+            (MANUAL_PCM_MUTED, Failure::GameMuted),
+            (MANUAL_PCM_FAILED, Failure::GameAudio),
+        ] {
+            assert_eq!(Failure::from_receipt_error(tag), want);
+        }
+        for other in ["game playback changed audio output", "game playback is muted", "Game audio recording failed", "encoder diagnostic"] {
+            assert_eq!(Failure::from_receipt_error(other), Failure::Unknown); // raw/replay is not a manual tag
+        }
+        assert_eq!(Failure::from_receipt_error(SAVE_JOB_CANCELLED), Failure::Cancelled);
     }
 
     #[test]
