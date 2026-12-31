@@ -2804,6 +2804,49 @@ fn native_right_sample_rechecks_exact_layer_before_wire_read_even_within_report_
     assert_eq!(read(&next,9,Some((3,4))),None,"lost witness supplies no sample");
 }
 
+#[cfg(test)]
+#[test]
+fn m30zu_native_right_sample_rechecks_exact_base_set_without_layers() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    use native_layer_test_wire as wire;
+    let at = Instant::now();
+    let expires = at + Duration::from_millis(100);
+    let time = |ms| at + Duration::from_millis(ms);
+    // Already admitted base observations: a different set or no set is
+    // None, not an empty-layer match. The gyro_layers receipt fixture
+    // exercises that production identity filter.
+    let observed = Arc::new(Mutex::new(Some((1, Vec::<String>::new()))));
+    let witness = |epoch| crate::input_config::NativeRoute::synthetic_native_gyro_layer_witness(
+        epoch, vec![], Arc::clone(&observed));
+    let sample = NativeRightSample {
+        epoch: 9, device: 7, settings: (3,4), physical: [0,0], axes: [900,-700], at,
+        layer_current: Some(witness(1)),
+    };
+    let read = |sample: &NativeRightSample, ms| {
+        wire::selected([("right_joystick","joystick_move",1)].into_iter(), || {
+            let response = wire::make_response(wire::READ,(9,7),||true,||
+                native_right_sample_frame(sample,||Some((3,4)),||time(ms),expires))?;
+            Some(wire::Axes::decode(&response,(9,7),Duration::ZERO)?.output)
+        })
+    };
+    assert_eq!(read(&sample,1),Some([900,-700]));
+    *observed.lock().unwrap() = Some((1, vec![])); // same A heartbeat
+    assert_eq!(read(&sample,2),Some([900,-700]));
+    *observed.lock().unwrap() = None; // B/None, still within old report TTL
+    assert_eq!(read(&sample,3),None);
+    *observed.lock().unwrap() = Some((3, vec![])); // new A interval
+    assert_eq!(read(&sample,4),None,"never replay the old A output");
+    let mut next = NativeRightSample {
+        layer_current: Some(witness(3)), at: time(5), ..sample
+    };
+    assert_eq!(read(&next,6),Some([900,-700]));
+    next.physical = [42,-17];
+    assert_eq!(read(&next,7),Some([42,-17]),"physical pair is not replaced by scoped gyro");
+    *observed.lock().unwrap() = None;
+    assert_eq!(read(&next,8),None,"missing exact set retires cached sample");
+}
+
 impl GyroForegroundLease {
     pub fn bind_native_right_reader(&self, owner:u64, login:u64, pid:u32, born:u64,
         current:std::sync::Arc<dyn Fn()->bool + Send + Sync>) {

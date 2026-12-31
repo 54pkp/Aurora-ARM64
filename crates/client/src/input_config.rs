@@ -201,6 +201,15 @@ struct RuntimeActionReceipt {
 }
 
 impl RuntimeActionReceipt {
+    fn next_layer_epoch(previous: Option<&Self>, launch: &Weak<StagedActionLaunch>, focus: &Weak<()>,
+        config_generation: Option<u64>, observation: &crate::ipc::protocol::InputActionObservation, now: Instant) -> u64 {
+        previous.filter(|old| old.launch.ptr_eq(launch) && old.focus.ptr_eq(focus)
+            && old.config_generation == config_generation && old.observation.revision == observation.revision
+            && old.observation.set == observation.set && old.observation.layers == observation.layers
+            && fresh(old.at, now, Duration::from_secs(2)))
+            .map_or(observation.sequence, |old| old.layer_epoch)
+    }
+
     fn current_for(&self, current: &CurrentAction, device: u32, now: Instant) -> bool {
         self.focus.upgrade().is_some()
             && self.launch.ptr_eq(&Arc::downgrade(&current.launch))
@@ -992,11 +1001,8 @@ impl LaunchLayout {
         receipts.retain(|_, old| old.launch.upgrade().is_some_and(|old| old.live.load(Acquire)));
         if receipts.len() >= 16 && !receipts.contains_key(&observation.device) { return false; }
         let now = Instant::now();
-        let layer_epoch = receipts.get(&observation.device).filter(|old|
-            old.launch.ptr_eq(&weak) && old.focus.ptr_eq(&focus) && old.config_generation == config_generation
-            && old.observation.revision == observation.revision && old.observation.set == observation.set
-            && old.observation.layers == observation.layers && fresh(old.at, now, Duration::from_secs(2)))
-            .map_or(observation.sequence, |old| old.layer_epoch);
+        let layer_epoch = RuntimeActionReceipt::next_layer_epoch(receipts.get(&observation.device),
+            &weak, &focus, config_generation, observation, now);
         receipts.insert(observation.device, RuntimeActionReceipt {
             layer_epoch, focus, config_generation, launch: weak, active_epoch: ACTIVE_ACTIVATION.load(Acquire), at: Instant::now(),
             pid, observation: observation.clone(),
@@ -3855,6 +3861,13 @@ pub(crate) fn scoped_gyro_route(app:AppId,device:&serde_json::Value)->Option<Nat
         return gyro_layers::route(current,&base,parent,groups,guard.readback_generation);
     }
     let tuning=gyro_route_tuning(groups,&base,selected.as_ref())?;
+    // An exact saved base-set programme can emit aim even without a configured
+    // gyro layer. Its positive destination or set-local gate is no more
+    // authoritative than a layer until that same device observes this set.
+    // Denial and intentionally independent device/legacy tuning stay separate.
+    if let Some(parent)=selected.as_ref().filter(|p| gyro_layers::base_requires_observation(groups,p,tuning)) {
+        return gyro_layers::base_route(current,&base,parent,tuning,guard.readback_generation);
+    }
     Some(NativeRoute::new(current,selected.unwrap_or(base),guard.readback_generation,BTreeMap::new(),Some(tuning),None))
 }
 /// If the authenticated foreground/endpoint is lost, a new set program must
