@@ -101,6 +101,17 @@ pub(super) fn required(groups: &[NativeAxisGroup], parent: &Value) -> bool {
     })
 }
 
+/// Only an exact persisted base programme may impose set-specific positive
+/// tuning. A pure Inherit/Off marker, or a device-only preference, intentionally
+/// preserves its independent route. A set-local gate can affect an inherited
+/// positive mode too; global selection alone does not authorize that override.
+pub(super) fn base_requires_observation(groups: &[NativeAxisGroup], parent: &Value, tuning: ScopedAxisTuning) -> bool {
+    tuning.gyro_mode != GyroBehaviorMode::Off && groups.iter().any(|g| g.scope == *parent
+        && (matches!(g.tuning.gyro_mode, GyroBehaviorMode::AsRightStick | GyroBehaviorMode::AsMouse)
+            || g.tuning.gyro_gate.is_some())
+    )
+}
+
 fn overlay(mut lower: ScopedAxisTuning, layer: ScopedAxisTuning) -> ScopedAxisTuning {
     if layer.gyro_mode != GyroBehaviorMode::Inherit {
         // A response belongs to exactly one output type. Do not carry the
@@ -168,8 +179,37 @@ impl Lease {
             ACTIVE_ACTIVATION.load(Acquire), &selection, now)?;
         if !same_publication(&fg, current) { return None; }
         let receipt = runtime.native.get(&device)?;
-        (receipt.at >= since && receipt.native_matches(current, device, generation, index, now))
+        Self::receipt_matches(receipt, current, device, since, generation, index, now)
             .then_some(receipt)
+    }
+
+    fn receipt_matches(receipt: &RuntimeActionReceipt, current: &CurrentAction, device: u32,
+        since: Instant, generation: u64, index: usize, now: Instant) -> bool {
+        receipt.at >= since && receipt.native_matches(current, device, generation, index, now)
+    }
+
+    fn from_receipt(source: Value, index: usize, receipt: &RuntimeActionReceipt) -> Self {
+        Self { source, index, stack: receipt.observation.layers.clone(), epoch: receipt.layer_epoch }
+    }
+
+    fn observe(base: &Value, parent: &Value, current: &CurrentAction, generation: u64) -> Option<Self> {
+        // A saved parent and exact native endpoint have already been verified
+        // by the route selector. The receipt, not that selection, grants aim.
+        let source = base.get("device")?.clone();
+        source.get("gyro_source")?.as_str()?;
+        let index = usize::try_from(parent["index"].as_u64()?).ok()?;
+        let runtime = action_runtime().try_lock().ok()?;
+        let receipt = Self::read(&source, index, &runtime, current, generation)?;
+        Some(Self::from_receipt(source, index, receipt))
+    }
+
+    fn bind(self, current: CurrentAction, parent: &Value, tuning: ScopedAxisTuning, generation: u64) -> NativeRoute {
+        let mut output_id = parent.clone();
+        output_id["gyro_live_stack"] = serde_json::json!(&self.stack);
+        output_id["gyro_live_epoch"] = self.epoch.into();
+        let mut result = NativeRoute::new(current, output_id, generation, BTreeMap::new(), Some(tuning), None);
+        result.gyro_layer_lease = Some(self);
+        result
     }
 
     pub(super) fn current(&self, runtime: &ActionRuntime, current: &CurrentAction, generation: u64) -> bool {
@@ -214,22 +254,20 @@ impl NativeRoute {
 
 pub(super) fn route(current: CurrentAction, base: &Value, parent: &Value, groups: &[NativeAxisGroup],
     generation: u64) -> Option<NativeRoute> {
-    let source = base.get("device")?.clone();
-    source.get("gyro_source")?.as_str()?;
-    let index = usize::try_from(parent["index"].as_u64()?).ok()?;
-    let (stack, epoch) = {
-        let runtime = action_runtime().try_lock().ok()?;
-        let observed = Lease::read(&source, index, &runtime, &current, generation)?;
-        (observed.observation.layers.clone(), observed.layer_epoch)
-    };
+    let lease = Lease::observe(base, parent, &current, generation)?;
     let catalog = current.proof.gyro_layers.get_or_init(|| Catalog::new(&current.proof.document, &current.proof.sets));
-    let tuning = resolve(catalog, base, parent, groups, &stack)?;
-    let mut output_id = parent.clone();
-    output_id["gyro_live_stack"] = serde_json::json!(&stack);
-    output_id["gyro_live_epoch"] = epoch.into();
-    let mut result = NativeRoute::new(current, output_id, generation, BTreeMap::new(), Some(tuning), None);
-    result.gyro_layer_lease = Some(Lease { source, index, stack, epoch });
-    Some(result)
+    let tuning = resolve(catalog, base, parent, groups, &lease.stack)?;
+    Some(lease.bind(current, parent, tuning, generation))
+}
+
+/// No saved gyro-layer rows: use the already resolved exact base tuning. An
+/// observed layer name with no configured gyro row adds no destination; its
+/// interval still changes the live identity, so the existing native sampler
+/// and cached-wire witness retire at precisely the same observation boundary.
+pub(super) fn base_route(current: CurrentAction, base: &Value, parent: &Value,
+    tuning: ScopedAxisTuning, generation: u64) -> Option<NativeRoute> {
+    let lease = Lease::observe(base, parent, &current, generation)?;
+    Some(lease.bind(current, parent, tuning, generation))
 }
 
 #[cfg(test)]
@@ -257,6 +295,132 @@ mod tests {
         let mut tuning = ScopedAxisTuning { gyro_mode: mode, ..Default::default() };
         assert!(tuning.set_gyro_response(mode,ScopedGyroResponse{sensitivity_pct:Some(gain),deadzone_deg_s:Some(dz)}));
         NativeAxisGroup{scope,tuning}
+    }
+
+    #[test]
+    fn m30zu_positive_base_set_and_layer_share_exact_live_observation_interval() {
+        use crate::ipc::protocol::{InputActionApi, InputActionObservation};
+        use crate::pads::gyro::GyroActivation::ButtonHold;
+        let doc = LayoutDocument::parse(DOC).unwrap();
+        let (_, sets) = parse_vdf_summary(&doc.write());
+        let catalog = Catalog::new(&doc, &sets);
+        let now = Instant::now();
+        let time = |ms| now + Duration::from_millis(ms);
+        let owner = 76561197960265729;
+        let proof = Arc::new(ActionProof { gyro_layers: OnceLock::new(), app: 42, account: model::account_id(owner),
+            revision: 5, choice: BindingChoice::Auto, digest: layout_sha256(&doc), document: doc,
+            sets, steam_root: PathBuf::from("fixture-steam"), install_dir: PathBuf::from("fixture-only") });
+        let launch = Arc::new(StagedActionLaunch {
+            key: ActionLaunchKey::new(owner, 1, 42, "fixture-gyro", 11).unwrap(),
+            proof: Arc::downgrade(&proof), live: AtomicBool::new(true), layout_ack: AtomicBool::new(true),
+            observation_floor: Mutex::new(now),
+        });
+        let focus = Arc::new(());
+        let current = CurrentAction { launch, proof, active_epoch: 9 };
+        let device = json!({"id":"fixture","backend":"SDL3","vendor":1,"product":2,
+            "generation":7,"epoch":"trial","gyro_source":"sdl3:7"});
+        let base = scoped_native_base(owner, 1, 42, &current.proof.choice, &current.proof.digest,
+            &current.proof.install_dir, &device).unwrap();
+        let parent = gyro_scope_for_preset(&base, &current.proof.document, &current.proof.sets, 0, "Play").unwrap();
+        let gate = ScopedGyroGate { activation: ButtonHold, button_mask: 0x0200 };
+        let mut a = row(parent.clone(), GyroBehaviorMode::AsRightStick, 135, 4);
+        a.tuning.gyro_gate = Some(gate);
+        let plain = vec![a.clone()];
+        let mut layered = plain.clone();
+        layered.push(row(catalog.scope(&parent, "Aim").unwrap(), GyroBehaviorMode::AsRightStick, 95, 6));
+        for groups in [&plain[..], &layered[..]] {
+            assert!(NativeAxisGroup::validate(42, groups));
+            assert!(base_requires_observation(groups, &parent, gyro_route_tuning(groups, &base, Some(&parent)).unwrap()));
+            assert_eq!(required(groups, &parent), groups.len() == 2);
+            let make = |old: Option<&RuntimeActionReceipt>, sequence, name: Option<&str>, stack: &[&str], ms| {
+                let observation = InputActionObservation { instance: 11, revision: 5, layout_sha256: current.proof.digest.clone(),
+                    device: 7, sequence, api: InputActionApi::Native, set: name.map(str::to_owned),
+                    layers: stack.iter().map(|s| s.to_string()).collect() };
+                assert!(observation.well_formed());
+                let launch = Arc::downgrade(&current.launch);
+                let focus = Arc::downgrade(&focus);
+                let at = time(ms);
+                let layer_epoch = RuntimeActionReceipt::next_layer_epoch(old, &launch, &focus, Some(3), &observation, at);
+                RuntimeActionReceipt { layer_epoch, focus, config_generation: Some(3), launch,
+                    active_epoch: current.active_epoch, at, pid: 42, observation }
+            };
+            let stack: &[&str] = if required(groups, &parent) { &["Aim"] } else { &[] };
+            // Exercise the production receipt matcher, selector and NativeRoute
+            // binder with a synthetic current authenticated launch. The live
+            // device/foreground preflight itself remains the real producer's job.
+            let acquire = |receipt: &RuntimeActionReceipt, ms| {
+                if !Lease::receipt_matches(receipt, &current, 7, now, 3, 0, time(ms)) { return None; }
+                let lease = Lease::from_receipt(device.clone(), 0, receipt);
+                let tuning = if required(groups, &parent) {
+                    resolve(&catalog, &base, &parent, groups, &lease.stack)?
+                } else {
+                    gyro_route_tuning(groups, &base, Some(&parent))?
+                };
+                Some(lease.bind(current.clone(), &parent, tuning, 3))
+            };
+            let first = make(None, 1, Some("Play"), stack, 0);
+            let heartbeat = make(Some(&first), 2, Some("Play"), stack, 1);
+            current.launch.layout_ack.store(false, Release);
+            assert!(acquire(&first, 0).is_none(), "missing layout ACK is not a set proof");
+            current.launch.layout_ack.store(true, Release);
+            let route = acquire(&first, 0).unwrap();
+            assert_eq!(route.generation, (9, 11, 5, 3));
+            assert_eq!(route.tuning.unwrap().gyro_gate, Some(gate));
+            assert_eq!(route.tuning.unwrap().gyro_mode, GyroBehaviorMode::AsRightStick);
+            assert_eq!(route.tuning.unwrap().gyro_stick_response.sensitivity_pct,
+                Some(if groups.len() == 2 { 95 } else { 135 }));
+            assert_eq!(route.gyro_scope_identity()["gyro_live_epoch"], json!(1));
+            assert!(route.native_gyro_layer_witness().is_some());
+            let lease = route.gyro_layer_lease.as_ref().unwrap();
+            assert!(lease.matches_observation(heartbeat.layer_epoch, &heartbeat.observation.layers));
+            assert_eq!(acquire(&heartbeat, 1).unwrap().gyro_scope_identity(), route.gyro_scope_identity());
+            assert!(!Lease::receipt_matches(&heartbeat, &current, 8, now, 3, 0, time(1)));
+            assert!(!Lease::receipt_matches(&heartbeat, &current, 7, now, 4, 0, time(1)));
+            assert!(!Lease::receipt_matches(&heartbeat, &current, 7, time(2), 3, 0, time(2)));
+            assert!(!Lease::receipt_matches(&heartbeat, &current, 7, now, 3, 0, time(2002)));
+            let mut legacy = make(Some(&heartbeat), 3, Some("Play"), stack, 2);
+            legacy.observation.api = InputActionApi::Legacy { slot: 0, connection: 9 };
+            assert!(acquire(&legacy, 2).is_none());
+
+            // Editor selection, configuration revision, device and foreground
+            // are unchanged. Game's observed set B/None retires the old A.
+            let b = make(Some(&heartbeat), 3, Some("Menu"), &[], 2);
+            assert!(acquire(&b, 2).is_none());
+            assert!(!lease.matches_observation(b.layer_epoch, &b.observation.layers));
+            assert!(scoped_gyro_set_requires_route(groups, &base, Some(&parent)),
+                "failed exact set may not fall back to global positive tuning");
+            let direct_return = make(Some(&b), 4, Some("Play"), stack, 3);
+            assert!(!lease.matches_observation(direct_return.layer_epoch, &direct_return.observation.layers));
+            assert_ne!(acquire(&direct_return, 3).unwrap().gyro_scope_identity(), route.gyro_scope_identity());
+            let none = make(Some(&b), 4, None, &[], 3);
+            assert!(acquire(&none, 3).is_none());
+            let returned = make(Some(&none), 5, Some("Play"), stack, 4);
+            assert!(!lease.matches_observation(returned.layer_epoch, &returned.observation.layers),
+                "A to B to A cannot resurrect the old output even with no layers");
+            let new = acquire(&returned, 4).unwrap();
+            assert_eq!(new.generation, route.generation);
+            assert_ne!(new.gyro_scope_identity(), route.gyro_scope_identity());
+            assert_eq!(new.gyro_scope_identity()["gyro_live_epoch"], json!(5));
+            assert_eq!(new.tuning, route.tuning);
+        }
+    }
+
+    #[test]
+    fn m30zu_base_lease_does_not_replace_device_only_or_intentional_compatibility() {
+        let (_, base, parent, _) = fixture();
+        let device = row(base.clone(), GyroBehaviorMode::AsMouse, 150, 4);
+        let compatibility = NativeAxisGroup { scope: parent.clone(), tuning: ScopedAxisTuning::default() };
+        let off = NativeAxisGroup { scope: parent.clone(), tuning: ScopedAxisTuning { gyro_mode: GyroBehaviorMode::Off,
+            ..Default::default() } };
+        for groups in [vec![device.clone()], vec![device.clone(), compatibility], vec![device.clone(), off]] {
+            let tuning = gyro_route_tuning(&groups, &base, Some(&parent)).unwrap();
+            assert!(!base_requires_observation(&groups, &parent, tuning));
+        }
+        let mut gate = NativeAxisGroup { scope: parent.clone(), tuning: ScopedAxisTuning::default() };
+        gate.tuning.gyro_gate = Some(ScopedGyroGate { activation: crate::pads::gyro::GyroActivation::ButtonHold,
+            button_mask: 0x0200 });
+        let groups = vec![device, gate];
+        assert!(base_requires_observation(&groups, &parent, gyro_route_tuning(&groups, &base, Some(&parent)).unwrap()));
     }
 
     #[test]
