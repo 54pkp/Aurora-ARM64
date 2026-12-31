@@ -18640,6 +18640,136 @@ fn w53_root_game_backdrop_respects_60_cap_and_parks_after_terminal() {
             }
         }
     }
+    // Reuse the same actual art fixture and persistent texture consumer.
+    // The real run_ui sizing pass is discarded, not a standalone fake frame.
+    ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+    for hz in [60, 120] {
+        for game in [true, false] {
+            for case in [Solo, Overdue, Uncapped, Covered, LeftVisit, Foreground, OtherDeadline] {
+                tick += 1;
+                let start = anchor + Duration::from_secs(tick);
+                let entry = Duration::from_millis(if case == Overdue { 10 } else { 8 });
+                let cost = Duration::from_millis(if case == Overdue { 18 } else { 10 });
+                let time = tick as f64 + 0.12;
+                let raw = |seconds| egui::RawInput { screen_rect: Some(screen), time: Some(seconds),
+                    predicted_dt: 1.0 / hz as f32, ..Default::default() };
+                for warm in 0..3 {
+                    let mut out = ctx.run_ui(raw(tick as f64 + warm as f64 * 0.001), |_| {});
+                    textures.finish(&mut out);
+                }
+                wakes.lock().unwrap().clear();
+                let child = egui::ViewportId::from_hash_of(("retained-root-independent-owner", tick));
+                let discarded_ink = Color32::from_rgb(11, 239, 99);
+                let mut passes = Vec::new();
+                let mut out = ctx.run_ui(raw(time), |ui| {
+                    let first = ctx.current_pass_index() == 0;
+                    let _budget = frame_pacer::enter_frame_cap_wait_at(Some(&ctx),
+                        frame_pacer::cap_fps_wait(case != Uncapped, None),
+                        if first { start } else { start + entry });
+                    if first {
+                        ctx.request_discard("synthetic native ROOT sizing pass");
+                        ui.painter().rect_filled(screen.shrink(4.0), 0.0, discarded_ink);
+                    } else if case == Covered {
+                        ui.set_invisible();
+                    }
+                    ui.set_clip_rect(screen);
+                    let id = if first { 43 } else { 42 };
+                    let mut prev = (!first).then_some(43);
+                    let moving = if game {
+                        paint_game_backdrop_art(ui, screen, id, time, tick as f64, false, true).1
+                    } else {
+                        paint_crossfade_backdrop_art(ui, screen, Some(id), &mut prev,
+                            time, tick as f64, false, true)
+                    };
+                    let mut pacer = FramePacerState::new();
+                    pacer.begin_frame();
+                    if !first && case == Foreground {
+                        pacer.mark_reason(RepaintReason::UserInput);
+                        pacer.mark_reason(RepaintReason::ActiveAnimation);
+                    }
+                    let solo = mark_root_backdrop_motion(&mut pacer, &ctx, moving, case != LeftVisit);
+                    if !first {
+                        if case == OtherDeadline {
+                            ctx.request_repaint_after(Duration::from_millis(4));
+                            ctx.request_repaint_after_for(Duration::from_millis(1), child);
+                        }
+                        pacer.set_clock_boundary_ms(30_000);
+                    }
+                    let plan = pacer.plan_repaint(0);
+                    passes.push((ctx.cumulative_frame_nr(), first, ctx.will_discard(), solo, plan));
+                    plan.apply_root_backdrop_at(&ctx,
+                        if first { start + Duration::from_millis(3) } else { start + cost }, solo);
+                });
+                textures.with_frame(&mut out, |frame, output| {
+                    assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Rect(rect) if rect.fill == discarded_ink)),
+                        "the sizing-pass marker must not be retained");
+                    if case != Covered {
+                        let brush = output.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == t.id()) => Some(r),
+                            _ => None,
+                        }).expect("retained actual ROOT paint must submit a textured rect");
+                        assert!(frame.image(t.id()).is_some());
+                        let expected_alpha = if game { focus::ease((0.12 / 0.35) as f32) }
+                            else { focus::ease((0.12 / 0.55) as f32) * 0.38 };
+                        assert!((brush.fill.a() as f32 - expected_alpha * 255.0).abs() <= 1.1);
+                        assert!(ctx.tessellate(output.shapes.clone(), output.pixels_per_point).iter().any(|p|
+                            matches!(&p.primitive, egui::epaint::Primitive::Mesh(m) if m.texture_id == t.id() && !m.indices.is_empty())));
+                    }
+                });
+                assert_eq!(passes.len(), 2, "real discarded and retained passes required");
+                assert_eq!(passes[0].0, passes[1].0, "both passes belong to one native ROOT frame");
+                assert!(passes[0].1 && passes[0].2 && !passes[0].3 && passes[0].4.is_wait_for_event(),
+                    "discarded sizing pass never publishes a backdrop continuation");
+                assert!(!passes[1].1 && !passes[1].2);
+                assert_eq!(passes[1].3, matches!(case, Solo | Overdue | Uncapped | OtherDeadline));
+                let callbacks = wakes.lock().unwrap();
+                let first = callbacks.iter().filter(|(vp, _)| *vp == root).map(|(_, delay)| *delay).min();
+                let deadline = first.map(|delay| start + cost + delay);
+                let expected = match case {
+                    Solo => start + cap,
+                    Overdue | Uncapped => start + cost + Duration::from_nanos(1),
+                    Foreground => start + entry + cap,
+                    OtherDeadline => start + cost + Duration::from_millis(4),
+                    Covered | LeftVisit => start + cost + Duration::from_secs(30),
+                    _ => unreachable!(),
+                };
+                assert_eq!(deadline, Some(expected),
+                    "retained root deadline: hz={hz}, game={game}, case={case:?}, {callbacks:?}");
+                if case == OtherDeadline {
+                    assert!(callbacks.contains(&(child, Duration::from_millis(1))));
+                }
+                drop(callbacks);
+                if matches!(case, Overdue | Uncapped) {
+                    // The immediately-due backdrop is a one-shot. Its next
+                    // real terminal sample parks without a gifted repaint.
+                    wakes.lock().unwrap().clear();
+                    let then = tick as f64 + 0.9;
+                    let mut parked = ctx.run_ui(raw(then), |ui| {
+                        let fresh = start + Duration::from_millis(900);
+                        let _budget = frame_pacer::enter_frame_cap_wait_at(Some(&ctx),
+                            frame_pacer::cap_fps_wait(case != Uncapped, None), fresh);
+                        let mut prev = Some(43);
+                        let moving = if game {
+                            paint_game_backdrop_art(ui, screen, 42, then, tick as f64, false, true).1
+                        } else {
+                            paint_crossfade_backdrop_art(ui, screen, Some(42), &mut prev,
+                                then, tick as f64, false, true)
+                        };
+                        let mut pacer = FramePacerState::new();
+                        pacer.begin_frame();
+                        let solo = mark_root_backdrop_motion(&mut pacer, &ctx, moving, true);
+                        pacer.set_clock_boundary_ms(30_000);
+                        pacer.plan_repaint(0).apply_root_backdrop_at(&ctx, fresh, solo);
+                    });
+                    textures.finish(&mut parked);
+                    assert_eq!(wakes.lock().unwrap().iter().filter(|(vp, _)| *vp == root)
+                        .map(|(_, d)| *d).min(), Some(Duration::from_secs(30)));
+                }
+            }
+        }
+    }
+
 }
 
 /// Eased `0.0..=1.0` transition progress that collapses immediately to `1.0`
