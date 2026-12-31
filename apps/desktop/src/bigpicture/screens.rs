@@ -8056,6 +8056,93 @@ fn folder_path_observations(
     (valid,observations)
 }
 
+// Existing local inventory metadata only: no new directory probe or scan.
+// The native inventory explicitly distinguishes incomplete root reads.
+fn ordinary_install_inventory_complete(app: &SteamApp) -> bool {
+    if app.demo { return true; }
+    if app.local.steam_root.as_os_str().is_empty() || app.local.libraries.is_empty()
+        || app.local_rev == 0 { return false; }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { app.local.incomplete_scans.is_empty() }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    { true }
+}
+
+/// Read exactly one frame-local terminal FolderCheck snapshot. A current
+/// reachable manifest is sufficient for a positive row even if a different
+/// root failed; no negative claim is made from an incomplete inventory, nor
+/// from a mark unaccompanied by the same receipt's exact index.
+fn ordinary_install_observation<'a>(app: AppId, has_candidate: bool, scope_current: bool,
+    complete: bool, ready: Option<&InstalledRows>, outcomes: Option<&FolderObservations>,
+    rows: &'a [model::InstalledGame])
+    -> (library_search::LibraryInstallObservation, Option<&'a model::InstalledGame>)
+{
+    use library_search::LibraryInstallObservation as O;
+    if !scope_current { return (O::Unavailable, None); }
+    if let Some(&index) = ready.and_then(|ready| ready.get(&app)) {
+        return rows.get(index).filter(|row| row.app_id == app && complete_manifest(row.state))
+            .map_or((O::Unavailable, None), |row| (O::Verified, Some(row)));
+    }
+    if !has_candidate { return (if complete { O::Absent } else { O::Unavailable }, None); }
+    if ready.is_none() { return (O::Pending, None); }
+    let absent = complete && outcomes.and_then(|outcomes| outcomes.get(&app)) == Some(&O::Absent);
+    (if absent { O::Absent } else { O::Unavailable }, None)
+}
+
+#[cfg(test)]
+#[test]
+fn m35g_ordinary_install_copy_receipt_distinguishes_current_pending_failed_and_absent() {
+    use library_search::{LibraryInstallObservation as O, LibrarySizeFact as F};
+    let root = std::path::Path::new(if cfg!(windows) { r"C:\synthetic" } else { "/synthetic" });
+    let row = |name: &str, size, state| model::InstalledGame {
+        app_id: 42, name: name.into(), install_dir: root.join(name),
+        library: root.join(name), size_on_disk: size, last_updated: None,
+        last_update_bytes: None, last_played: None, playtime_minutes: None, state,
+    };
+    let rows = [row("A", 900, model::InstallState::Installed),
+        row("B", 420, model::InstallState::UpdateRequired)];
+    let paths = |items: &[model::InstalledGame]| items.iter().enumerate().map(|(i,g)|
+        (g.app_id, i, g.install_dir.clone())).collect::<Vec<_>>();
+    let (both, old_outcomes) = folder_path_observations(paths(&rows), Default::default(), |_| O::Verified);
+    let old_ready = reachable_rows(both, |_| true);
+    let (verdict, chosen) = ordinary_install_observation(42,true,true,true,Some(&old_ready),Some(&old_outcomes),&rows);
+    assert_eq!(verdict, O::Verified);
+    assert_eq!(chosen.unwrap().size_on_disk, 900);
+    let survivors = &rows[1..];
+    // New generation after removing A. A late identical AppID/index cannot
+    // authorize the surviving B; pending is neither absent nor installed.
+    let stale = ordinary_install_observation(42,true,false,true,Some(&old_ready),Some(&old_outcomes),survivors);
+    assert_eq!(stale.0, O::Unavailable);
+    assert!(stale.1.is_none());
+    let pending = ordinary_install_observation(42,true,true,true,None,Some(&old_outcomes),survivors);
+    assert_eq!(pending.0, O::Pending);
+    assert!(pending.1.is_none());
+    assert_eq!(F::from_install_observation(pending.0,Some(900)), F::InstallPending);
+    let (live, current_outcomes) = folder_path_observations(paths(survivors),Default::default(),|_| O::Verified);
+    let current_ready = reachable_rows(live, |_| true);
+    let (verdict, chosen) = ordinary_install_observation(42,true,true,false,Some(&current_ready),Some(&current_outcomes),survivors);
+    assert_eq!(verdict,O::Verified); // positive B survives another incomplete root
+    let chosen=chosen.unwrap();
+    assert_eq!(chosen.install_dir, root.join("B"));
+    assert_eq!(chosen.size_on_disk, 420);
+    assert_eq!(chosen.state,model::InstallState::UpdateRequired);
+    assert_eq!(F::from_install_observation(verdict,Some(chosen.size_on_disk)),F::Known(420));
+    let absent=InstalledRows::new();
+    let failed=FolderObservations::from([(42,O::Unavailable)]);
+    let missing=FolderObservations::from([(42,O::Absent)]);
+    for (inventory, marks, expected) in [(true,&failed,O::Unavailable),
+        (false,&missing,O::Unavailable),(true,&missing,O::Absent)] {
+        let got=ordinary_install_observation(42,true,true,inventory,Some(&absent),Some(marks),survivors);
+        assert_eq!(got.0,expected);
+        assert!(got.1.is_none());
+    }
+    assert_eq!(ordinary_install_observation(42,true,true,true,Some(&absent),None,survivors).0,O::Unavailable);
+    let partial=[row("B",420,model::InstallState::Downloading)];
+    assert_eq!(ordinary_install_observation(42,true,true,true,Some(&current_ready),Some(&current_outcomes),&partial).0,O::Unavailable);
+    assert_eq!(ordinary_install_observation(42,false,true,true,Some(&absent),None,&[]).0,O::Absent);
+    assert_eq!(ordinary_install_observation(42,false,true,false,Some(&absent),None,&[]).0,O::Unavailable);
+}
+
 /// Resolve only the existing current folder receipt; no additional read.
 /// A known owned album without any local candidate is explicitly absent.
 /// A candidate without an admitted verdict is not evidence of absence.
@@ -9352,6 +9439,7 @@ fn steam_library_source_fingerprint(ui: &Ui, app: &SteamApp, folders: &FolderChe
     (app.local_rev, app.apps_rev, app.player_games_rev, state.apps.as_ref().map(|r| r.len()),
         app.local.games.len(), app.local.steam_root.as_path()).hash(&mut h);
     (folders.fingerprint, folder_digest, history_digest).hash(&mut h);
+    ordinary_install_inventory_complete(app).hash(&mut h);
     crate::offline_ui::owns_local_history(state, &app.local.accounts).hash(&mut h);
     for row in &state.offline_playtime { row.hash(&mut h); }
     // Launch/transfer progress belongs to Home, not the Library catalog.
@@ -10742,6 +10830,9 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let SteamLibraryInputs { folders, draw_deck_badges, mut steam_filter, mut explicit_search_sort, sources,ready_apps,shortcut_view,shortcut_revision,sort_now } = inputs;
     let previous_sort_view=library_sort_prefs::steam_view_key(bp.steam_library_tab,bp.steam_library_collection.as_ref().map(|(key,_)|key),owner);
     let installed_map = folders.ready.get();
+    // Observe both cells only after the terminal ready cell was published;
+    // a worker completing mid-projection does not produce mixed generations.
+    let folder_outcomes = installed_map.and_then(|_| folders.folder_observations.get());
     let SteamLibrarySources {
         collections_snapshot, imported, discovered, discovered_generation: _, discovery_read,
         shortcut_rows, shortcut_sort_names, shortcut_stops, shortcut_history,
@@ -10845,6 +10936,17 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
     let folder_candidates:std::collections::HashSet<_>=folder_rows(f.app).iter().map(|g|g.app_id).collect();
     let soundtrack_scope_current=folders.probe_stamp==folder_probe_stamp(
         &f.app.state,f.app.demo,f.app.local_rev,f.app.apps_rev,folder_rows(f.app));
+    let ordinary_inventory_complete = ordinary_install_inventory_complete(f.app);
+    let ordinary_scope_current = soundtrack_scope_current && !f.app.exiting;
+    // Only use other facets to decide if an unresolved candidate could match.
+    // This pass is passive and cannot admit a row or action.
+    let installed_other_facets = (active_tab == LibraryTab::Installed
+        && matches!(steam_filter.install_scope, library_search::LibraryInstallScope::All
+            | library_search::LibraryInstallScope::InstalledLocal)).then(|| {
+        let mut filter = steam_filter.clone();
+        filter.install_scope = library_search::LibraryInstallScope::All;
+        filter
+    });
     // For an unresolved Soundtrack excluded by an install facet, evaluate
     // only the other existing predicates for a truthful passive read notice.
     // These candidates will never enter the installed/absent results.
@@ -10873,6 +10975,12 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         non_steam_read: discovery_read,
         ..Default::default()
     };
+    counts.installed_receipt = ordinary_scope_current.then(|| (
+        folders.fingerprint, std::sync::Arc::as_ptr(&folders.ready) as usize, installed_map.is_some()));
+    if !ordinary_scope_current || !ordinary_inventory_complete {
+        counts.note_installed_wait(library_search::LibraryInstallObservation::Unavailable,
+            active_tab == LibraryTab::Installed && installed_other_facets.is_some());
+    }
     let mut genre_counts = HashMap::new();
 
     // Aggregate the same current authenticated CM presence as the detail
@@ -10905,6 +11013,11 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             soundtrack_install_observation(e.app_id,e.owned.is_some(),
                 folder_candidates.contains(&e.app_id)||e.installed.is_some(),
                 soundtrack_scope_current,&folders,folder_rows(f.app))
+        }else if game {
+            ordinary_install_observation(e.app_id,
+                folder_candidates.contains(&e.app_id) || e.installed.is_some(),
+                ordinary_scope_current, ordinary_inventory_complete, installed_map,
+                folder_outcomes, folder_rows(f.app))
         }else{
             (library_search::LibraryInstallObservation::from_legacy(valid.is_some()),valid)
         };
@@ -10916,6 +11029,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             counts.soundtracks += 1;
         } else if game {
             counts.all_games += 1;
+            counts.note_installed_wait(install_observation, false);
             if game_installed {
                 counts.installed += 1;
             }
@@ -10976,12 +11090,16 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             LibraryTab::NonSteam => false,
             LibraryTab::Soundtracks => soundtrack,
         };
-        if !in_tab && !count_collection_match { continue; }
-        if !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
+        let excluded_installed_wait = game && install_observation.unresolved()
+            && installed_other_facets.is_some();
+        if !in_tab && !count_collection_match && !excluded_installed_wait { continue; }
+        if !excluded_installed_wait && !steam_filter.allows_ready(ready_apps.contains(&e.app_id)) {continue;}
 
         let excluded_soundtrack_wait=soundtrack&&install_observation.unresolved()
             && soundtrack_other_facets.is_some();
-        let observed_filter=if excluded_soundtrack_wait {
+        let observed_filter=if excluded_installed_wait {
+            installed_other_facets.as_ref().unwrap_or(&steam_filter)
+        }else if excluded_soundtrack_wait {
             soundtrack_other_facets.as_ref().unwrap_or(&steam_filter)
         }else{&steam_filter};
         if !matches_steam_library_filter_observed(
@@ -11011,6 +11129,10 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
             account.copied(),
         );
         if !steam_filter.extra.history_matches(played.minutes, played.last, played.never) { continue; }
+        if excluded_installed_wait {
+            counts.note_installed_wait(install_observation, true);
+            continue; // no unverified Installed card, hit or action
+        }
         if excluded_soundtrack_wait {
             counts.note_soundtrack_install_wait(install_observation);
             continue; // passive wait reason never creates a card or action
@@ -11021,7 +11143,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
         let size_fact = library_search::LibrarySizeFact::from_install_observation(
             install_observation,valid.map(|g|g.size_on_disk));
         let deck = e.owned.map_or(0, |o| o.deck);
-        let update_pending = (!soundtrack||installed_local) && matches!(
+        let update_pending = (!(soundtrack || game) || installed_local) && matches!(
             local_copy.map(|g| g.state),
             Some(model::InstallState::UpdateRequired)
         );

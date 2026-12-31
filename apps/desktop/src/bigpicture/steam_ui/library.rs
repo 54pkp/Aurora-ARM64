@@ -565,9 +565,33 @@ pub(crate) struct LibraryTabCounts {
     /// Passive receipt for otherwise-matching soundtrack candidates excluded
     /// by a verified-install/absence filter; never contributes a count or hit.
     pub soundtrack_install_wait:Option<super::super::screens::library_search::LibraryInstallObservation>,
+    /// The count is a lower bound while any visible game/scan is unresolved;
+    /// the current filtered gallery can independently have a proved no match.
+    pub installed_count_wait: Option<super::super::screens::library_search::LibraryInstallObservation>,
+    pub installed_result_wait: Option<super::super::screens::library_search::LibraryInstallObservation>,
+    /// Current folder receipt identity for retiring the old card contact when
+    /// an equal AppID/equal-sized alternate copy replaces an old generation.
+    pub installed_receipt: Option<(u64, usize, bool)>,
 }
 
 impl LibraryTabCounts {
+    pub(crate) fn note_installed_wait(&mut self,
+        read: super::super::screens::library_search::LibraryInstallObservation, matches_view: bool)
+    {
+        self.installed_count_wait = read.merge_wait(self.installed_count_wait);
+        if matches_view {
+            self.installed_result_wait = read.merge_wait(self.installed_result_wait);
+        }
+    }
+
+    fn installed_wait_status(self) -> Option<&'static str> {
+        use super::super::screens::library_search::LibraryInstallObservation as O;
+        match self.installed_count_wait {
+            Some(O::Pending) => Some(t!("Checking")),
+            Some(O::Unavailable) => Some(t!("Unknown")),
+            _ => None,
+        }
+    }
     pub(crate) fn note_soundtrack_install_wait(&mut self,read:super::super::screens::library_search::LibraryInstallObservation){
         use super::super::screens::library_search::LibraryInstallObservation as O;
         if read.unresolved()&&(self.soundtrack_install_wait!=Some(O::Pending)||read==O::Pending){
@@ -601,7 +625,8 @@ impl LibraryTabCounts {
     /// Only a complete current catalogue can certify the exact compatibility
     /// total (including zero). Rows already proved compatible remain visible.
     fn display_count(self,tab:LibraryTab)->Option<usize>{
-        (tab!=LibraryTab::GreatOnDeck || self.steamos_coverage==client::StoreOsCoverage::Complete)
+        ((tab!=LibraryTab::GreatOnDeck || self.steamos_coverage==client::StoreOsCoverage::Complete)
+            && (tab!=LibraryTab::Installed || self.installed_count_wait.is_none()))
             .then(||self.count_for(tab))
     }
     pub(crate) fn visible_tabs(self, active: LibraryTab) -> Vec<LibraryTab> {
@@ -3216,6 +3241,9 @@ fn draw_inner(
                     return format!("{label} · {status}");
                 }
             }
+            if tab==LibraryTab::Installed && model.active_tab==tab {
+                if let Some(status)=counts.installed_wait_status() { return format!("{label} · {status}"); }
+            }
             if tab==LibraryTab::Soundtracks&&model.active_tab==tab {
                 use super::super::screens::library_search::LibraryInstallObservation as O;
                 let status=match model.counts.soundtrack_install_wait {
@@ -4045,7 +4073,8 @@ enum EmptyClearSelection {
 impl EmptyClearSelection {
     fn from_model(model: &LibraryModel) -> Option<Self> {
         model.filter_scope.filter(|scope| scope.owner != 0)?;
-        if loading_local_collection(model) { return None; }
+        if loading_local_collection(model) || (model.active_tab == LibraryTab::Installed
+            && model.counts.installed_result_wait.is_some()) { return None; }
         if model.active_tab == LibraryTab::NonSteam {
             (model.shortcut_view.active_count() > 0)
                 .then_some(Self::Shortcut(model.shortcut_view, model.shortcut_revision))
@@ -4155,6 +4184,8 @@ impl LibraryCardActivation {
         let scope = Id::new((
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
+            (source == "capsules" && model.active_tab == LibraryTab::Installed)
+                .then_some(model.counts.installed_receipt).flatten(),
             (&model.search_query, model.search_open),
             (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view), local_revision,
                 (source == "non-steam" && model.shortcuts.is_empty()).then_some(model.counts.non_steam_read)),
@@ -7599,7 +7630,13 @@ fn draw_empty_state(
             Some(O::Unavailable) => Some((t!("Unknown"), t!("Unavailable"))),
             _ => None,
         }).flatten();
-    let (title, subtitle) = if let Some(status) = discovery_empty.or(compat_empty).or(soundtrack_wait) {
+    let installed_wait = (model.active_tab == LibraryTab::Installed)
+        .then(|| match model.counts.installed_result_wait {
+            Some(O::Pending) => Some((t!("Checking install folders…"), "")),
+            Some(O::Unavailable) => Some((t!("Unknown"), t!("Unavailable"))),
+            _ => None,
+        }).flatten();
+    let (title, subtitle) = if let Some(status) = discovery_empty.or(installed_wait).or(compat_empty).or(soundtrack_wait) {
         status
     } else if model.loading_library {
         (t!("Loading your library…"), "")
@@ -12654,6 +12691,7 @@ mod tests {
                 non_steam_read: ShortcutDiscoveryRead::Confirmed,
                 soundtracks: 1,
                 soundtrack_install_wait:None,
+                installed_count_wait:None, installed_result_wait:None, installed_receipt:None,
             },
             sort_mode: LibrarySortMode::Title,
             explicit_search_sort: None,
@@ -14734,6 +14772,7 @@ mod tests {
             non_steam_read: ShortcutDiscoveryRead::Confirmed,
             soundtracks: 1,
             soundtrack_install_wait:None,
+            installed_count_wait:None, installed_result_wait:None, installed_receipt:None,
         };
         assert_eq!(full.visible_tabs(LibraryTab::AllGames), LibraryTab::ALL.to_vec());
 
@@ -15200,6 +15239,114 @@ mod tests {
                     let verified=frame(&model);
                     assert!(verified.iter().any(|s|s==&ui::bytes(420)));
                     assert!(!verified.iter().any(|s|s==t!("Not installed")));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m35g_installed_current_receipt_paints_wait_and_preserves_verified_query_and_contact() {
+        use super::super::super::screens::library_search::{LibraryInstallObservation as O,LibrarySizeFact as F};
+        use egui::{Event, Modifiers, PointerButton};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0,1080.0));
+        let view = Rect::from_min_max(pos2(0.0,56.0),pos2(1920.0,1020.0));
+        let theme = Theme::default();
+        let state = w41_fixture_identity();
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (scale,auto) in [(1.38,true),(1.5,false)] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    let mut model = sample_model(LibraryTab::Installed);
+                    model.sort_mode = LibrarySortMode::Size;
+                    model.games.truncate(1);
+                    model.games[0].installed=true;
+                    model.games[0].size_fact=F::Known(420);
+                    let current=model.games[0].clone();
+                    let id=current.focus_id; let app=current.app_id;
+                    model.counts.installed=1;
+                    model.counts.installed_receipt=Some((1,10,true));
+                    bp.focus.current=Some(id);
+                    let mut frame = |bp:&mut BigPicture, model:&LibraryModel, confirm:bool,events:Vec<Event>| {
+                        let mut action=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,events,..Default::default()},|ui|{
+                            let mut page=ui.new_child(egui::UiBuilder::new().max_rect(view));
+                            page.set_clip_rect(view);
+                            bp.preferred=None;
+                            bp.focus.begin(&page,None,confirm);
+                            let mut input=base_draw_input(view,&theme);
+                            input.scale=scale;
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            input.family_state=Some(&state);
+                            input.gallery_contrast=Some(false);
+                            action=draw_inner(bp,&mut page,input,model).1;
+                            let prefer:Vec<_>=bp.preferred.into_iter().collect();
+                            bp.focus.end(&prefer,model.active_tab.id());
+                        });
+                        textures.finish(&mut out);
+                        let labels=flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape|
+                            if let Shape::Text(t)=shape { Some(t.galley.job.text.clone()) }else{None})
+                            .collect::<Vec<_>>();
+                        (action,labels)
+                    };
+                    assert_eq!(model.counts.display_count(LibraryTab::Installed),Some(1));
+                    assert!(frame(&mut bp,&model,false,vec![]).1.iter().any(|s|s==&ui::bytes(420)));
+                    frame(&mut bp,&model,false,vec![]);
+                    let point=ctx.read_response(id).unwrap().interact_rect.center();
+                    let pointer=|pos,pressed|Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE};
+                    assert_eq!(frame(&mut bp,&model,false,vec![Event::PointerMoved(point),pointer(point,true)]).0,None);
+                    // Same AppID, same size, same rectangle, NEW folder receipt.
+                    // The old click may not be replayed against the new generation.
+                    model.counts.installed_receipt=Some((2,20,true));
+                    assert_eq!(frame(&mut bp,&model,false,vec![pointer(point,false)]).0,None);
+                    assert_eq!(frame(&mut bp,&model,false,vec![]).0,None);
+                    assert_eq!(frame(&mut bp,&model,false,vec![Event::PointerMoved(point),pointer(point,true)]).0,None);
+                    assert_eq!(frame(&mut bp,&model,false,vec![pointer(point,false)]).0,Some(LibraryAction::OpenGame(app)));
+
+                    // A removed, new B still pending: neither a stale A nor an
+                    // unresolved filtered result creates a card or Clear action.
+                    model.games.clear();model.counts.installed=0;
+                    model.active_filter_count=1;
+                    model.search_query="anonymous".into();
+                    model.counts.installed_receipt=Some((3,30,false));
+                    model.counts.note_installed_wait(O::Pending,true);
+                    assert_eq!(model.counts.display_count(LibraryTab::Installed),None);
+                    assert!(EmptyClearSelection::from_model(&model).is_none());
+                    bp.focus.current=Some(id);
+                    let (action,labels)=frame(&mut bp,&model,true,vec![]);
+                    assert_eq!(action,None);
+                    assert!(labels.iter().any(|s|s==t!("Checking install folders…")));
+                    assert!(!labels.iter().any(|s|s==t!("No games here")||s==t!("No matching games")));
+                    model.counts.installed_count_wait=None;model.counts.installed_result_wait=None;
+                    model.counts.installed_receipt=Some((3,30,true));
+                    model.counts.note_installed_wait(O::Unavailable,true);
+                    let (action,labels)=frame(&mut bp,&model,true,vec![]);
+                    assert_eq!(action,None);
+                    assert!(labels.iter().any(|s|s==t!("Unavailable")));
+                    assert!(!labels.iter().any(|s|s==t!("No matching games")));
+
+                    // Global unknown does not erase a positively proved no-match
+                    // query or its original scoped Clear. Completeness restores zero.
+                    model.counts.installed_result_wait=None;
+                    assert!(EmptyClearSelection::from_model(&model).is_some());
+                    assert_eq!(model.counts.display_count(LibraryTab::Installed),None);
+                    assert!(frame(&mut bp,&model,false,vec![]).1.iter().any(|s|s==t!("No matching games")));
+                    model.counts.installed_count_wait=None;
+                    assert_eq!(model.counts.display_count(LibraryTab::Installed),Some(0));
+                    // New verified B, exact AppID and current size, no retained
+                    // old pointer or A. A new settled press remains admissible.
+                    model.games=vec![current.clone()];
+                    model.counts.installed=1;
+                    model.counts.installed_receipt=Some((4,40,true));
+                    model.active_filter_count=0; model.search_query.clear();
+                    bp.focus.current=Some(id);
+                    let (action,labels)=frame(&mut bp,&model,true,vec![]);
+                    assert_eq!(action,None);
+                    assert!(labels.iter().any(|s|s==&ui::bytes(420)));
+                    frame(&mut bp,&model,false,vec![]);
+                    bp.focus.current=Some(id);
+                    assert_eq!(frame(&mut bp,&model,true,vec![]).0,Some(LibraryAction::OpenGame(app)));
                 }
             });
         }
