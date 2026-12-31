@@ -6831,6 +6831,7 @@ mod tests {
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "alice".into() });
         state.apply(&client::Event::Link(client::Link::Online));
         state.apply(&client::Event::LaunchEpoch{owner:7,epoch:11});
+        state.apply(&client::Event::AccountInfo { persona_name: "alice".into(), country: "us".into() });
         store.open(View::Discovery(2));
         let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();
         with_ctx(&state,&tx,|ctx|store.ask_queue(ctx,false));
@@ -7217,11 +7218,38 @@ mod tests {
 
     fn w42_live_discovery_fixture() -> client::State {
         let mut state = client::State::default();
-        state.country = "us".into();
         state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
         state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
         state.apply(&client::Event::Link(client::Link::Online));
+        // Switching owner clears the previous account's market. The current
+        // account reports its region after login, as it does in the client.
+        state.apply(&client::Event::AccountInfo { persona_name: "fixture".into(), country: "us".into() });
         state
+    }
+
+    // Present a real scoped queue read through the Store event and draw paths.
+    // A raw vector alone does not establish the current locale or card lease.
+    fn w42_present_fixture_queue(
+        store: &mut super::Store,
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<client::Command>,
+    ) {
+        assert!(store.bp_discovery_enter_visit(20));
+        assert_eq!(with_ctx(state, tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let request = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped {
+                owner: 7, launch_epoch: 11, rebuild: false, country, request,
+            }) if country == "us" => request,
+            other => panic!("expected the current fixture market read, got {other:?}"),
+        };
+        run_event(store, state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: request.clone(), result: Ok(vec![91, 92]),
+        });
+        assert!(store.bp_discovery_card(0).is_none(), "staged is not published");
+        assert_eq!(with_ctx(state, tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
+        assert!(request.upgrade().is_none());
+        assert!(rx.try_recv().is_err());
     }
 
     // Inspect the private channel, not an actor/service or a user's queue.
@@ -7246,8 +7274,7 @@ mod tests {
         let (_rt, mut store) = offline_store();
         let state = w42_live_discovery_fixture();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
-        assert!(store.bp_discovery_enter_visit(20));
+        w42_present_fixture_queue(&mut store, &state, &tx, &mut rx);
         let first = store.bp_discovery_card(0).unwrap();
         let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, first);
         run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
@@ -7279,8 +7306,7 @@ mod tests {
         let (_rt, mut store) = offline_store();
         let state = w42_live_discovery_fixture();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
-        store.bp_discovery_enter_visit(20);
+        w42_present_fixture_queue(&mut store, &state, &tx, &mut rx);
         let before = store.bp_discovery_card(0).unwrap();
         let old = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, before);
         run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: old.clone(), confirmed: true });
@@ -7323,37 +7349,99 @@ mod tests {
         let (_rt, mut store) = offline_store();
         let mut state = w42_live_discovery_fixture();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        store.replace_discovery_queue(Some(Ok(vec![91, 92])));
-        store.bp_discovery_enter_visit(20);
+        w42_present_fixture_queue(&mut store, &state, &tx, &mut rx);
         let card = store.bp_discovery_card(0).unwrap();
         let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, card);
         run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
         assert!(store.bp_discovery_advancing());
 
-        state.apply(&client::Event::Link(client::Link::Offline));
-        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, card)), None);
-        assert!(!store.bp_discovery_advancing());
-        state.apply(&client::Event::Link(client::Link::Online));
-        store.bp_discovery_enter_visit(20);
-        let reconnected = store.bp_discovery_card(0).unwrap();
-        assert_ne!(card, reconnected);
-        assert_eq!(card.focus_id("details"), reconnected.focus_id("details"));
-        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, reconnected)), None);
-        let card = reconnected;
-
-        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, card);
-        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
-        // Simulate another Store screen keeping the shared witness fresh,
-        // without any actual native Discovery presentation in the gap.
+        // A presentation gap retains the *same* queue and focus identity,
+        // but never its old one-shot authority or a completed step.
         store.frames += 2;
-        store.drawn_frame = store.frames;
+        store.drawn_frame = store.frames; // a different Store page remained visible
         assert!(!store.bp_discovery_enter_visit(20));
         let after_gap = store.bp_discovery_card(0).unwrap();
         assert_ne!(card, after_gap);
+        assert_eq!(card.focus_id("details"), after_gap.focus_id("details"));
         assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, card)), None);
         assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after_gap)), None);
         assert!(rx.try_recv().is_err());
         assert!(!store.bp_discovery_advancing());
+
+        let request = w42_discovery_skip_request(&mut store, &state, &tx, &mut rx, after_gap);
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request: request.clone(), confirmed: true });
+        assert!(store.bp_discovery_advancing());
+        let offline = client::Event::Link(client::Link::Offline);
+        state.apply(&offline);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after_gap)), None);
+        assert!(!store.bp_discovery_advancing());
+        assert!(store.bp_discovery_card(0).is_none());
+        run_event(&mut store, &state, &offline);
+
+        // Reconnection is different: the old queue is not a focus target.
+        // A fresh queue receipt is still not a fresh tag-preference receipt.
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 12 });
+        assert!(store.bp_discovery_enter_visit(20));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let fresh = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped {
+                owner: 7, launch_epoch: 12, rebuild: false, country, request,
+            }) if country == "us" => request,
+            other => panic!("expected fresh non-rebuild read, got {other:?}"),
+        };
+        run_event(&mut store, &state, &client::Event::DiscoverySkipped { request, confirmed: true });
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 12, request: fresh, result: Ok(vec![91, 92]),
+        });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        assert_eq!(store.discovery, Some(Ok(vec![91, 92])));
+        assert_eq!(store.recommendation_preference, super::RecommendationPreference::Awaiting);
+        assert!(store.bp_discovery_card(0).is_none());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, after_gap)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_poll_advance(ctx, after_gap)), None);
+        assert!(rx.try_recv().is_err());
+        assert!(!store.bp_discovery_advancing());
+    }
+
+    #[test]
+    fn m34y_discovery_unknown_market_cannot_publish_before_current_market_read() {
+        let (_rt, mut store) = offline_store();
+        let mut state = w42_live_discovery_fixture();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        state.apply(&client::Event::AccountInfo { persona_name: "fixture".into(), country: String::new() });
+        assert!(store.bp_discovery_enter_visit(30));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let unknown = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped {
+                owner: 7, launch_epoch: 11, rebuild: false, country, request,
+            }) if country.is_empty() => request,
+            other => panic!("expected unlocalized read, got {other:?}"),
+        };
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: unknown.clone(), result: Ok(vec![91]),
+        });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        assert_eq!(store.discovery, Some(Ok(vec![91])));
+        assert!(store.bp_discovery_card(0).is_none());
+        assert!(rx.try_recv().is_err());
+
+        state.apply(&client::Event::AccountInfo { persona_name: "fixture".into(), country: "ca".into() });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let current = match rx.try_recv() {
+            Ok(client::Command::LoadDiscoveryQueueScoped {
+                owner: 7, launch_epoch: 11, rebuild: false, country, request,
+            }) if country == "ca" => request,
+            other => panic!("expected a replacement CA read, got {other:?}"),
+        };
+        assert!(!with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &unknown, &Ok(vec![999]))));
+        assert!(store.bp_discovery_card(0).is_none());
+        run_event(&mut store, &state, &client::Event::DiscoveryQueueScoped {
+            owner: 7, launch_epoch: 11, request: current, result: Ok(vec![92]),
+        });
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![92])));
+        assert!(store.bp_discovery_card(0).is_some());
+        assert!(rx.try_recv().is_err(), "no implicit step or rebuild");
     }
 
     #[test]
