@@ -13928,23 +13928,22 @@ fn installed_game_info_preview_with(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
         || !app.local.installations.iter().any(|g|g.app_id==id&&g.library==copy.library&&g.install_dir==copy.install_dir) {
         clear();return None;
     }
-    // A known mandatory update is not Play, even when the last route is
-    // still cached (or the current CTA is blocked by connectivity). Retire
-    // the prior visit ticket so update completion cannot reuse its receipt.
-    match primary.launch_preview_action(matches!(copy.state, model::InstallState::UpdateRequired)) {
-        LaunchPreviewAction::UpdateRequired => {
-            clear();
-            return Some(launch_hint::detail_update_required_preview());
-        }
+    // The primary CTA keeps its own independent resolver. For the read-only
+    // preview, a cached manifest's mandatory-update bit is meaningful only
+    // for the *currently confirmed* installed library, just like a Play route.
+    // Unavailable CTA states still retire the preview without a volume read.
+    let mandatory_update=match primary.launch_preview_action(matches!(copy.state, model::InstallState::UpdateRequired)) {
+        LaunchPreviewAction::UpdateRequired => true,
         LaunchPreviewAction::Unavailable => {
             clear();
             return None;
         }
-        LaunchPreviewAction::Play => {}
-    }
+        LaunchPreviewAction::Play => false,
+    };
 
-    // LocalState carries the exact before/after discovery receipt. This is
-    // a cache cross-check, not recheck()/preview() or a blocking mount scan.
+    // LocalState carries the exact before/after discovery receipt. Use the
+    // same existing cache cross-check for both branches, not recheck()/preview()
+    // or a blocking mount scan. Old path/copy data is not current volume proof.
     if app.local.incomplete_scans.contains(&copy.library) {
         clear();return Some(launch_hint::detail_copy_preview(None));
     }
@@ -13955,6 +13954,12 @@ fn installed_game_info_preview_with(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
             reason:"The game folder or library manifest is unavailable.".into()})));}
         Err(_)=>{clear();return Some(launch_hint::detail_copy_preview(None));}
     };
+    // A confirmed mandatory update is never calculated as Play. Retire the
+    // prior route ticket and stop before a peek, even with a ready old route.
+    if mandatory_update {
+        clear();
+        return Some(launch_hint::detail_update_required_preview());
+    }
     let Some(owned)=state.apps.as_ref().and_then(|apps|apps.get(&id)).filter(|a|a.app_id==id&&!a.is_dlc()) else {
         clear();return None;
     };
@@ -14437,8 +14442,18 @@ fn w53_game_info_installed_launch_preview_is_scoped_and_read_only() {
             })).unwrap();
             let first=make_volume(1);
             let second=make_volume(2);
+            assert_ne!(first,second,"same synthetic root/dir, different exact mount identity");
+            // The fake discovery witness compares two immutable synthetic IDs.
+            // It does not query the actual local library or any real path.
+            let paired=|scanned:&LibraryId,current:&LibraryId| if scanned==current {
+                Ok(current.clone())
+            } else { Err(StorageError::LibraryChanged) };
+            let scan_calls=std::cell::Cell::new(0usize);
+            let scan_root=std::cell::RefCell::new(None::<std::path::PathBuf>);
+            let peek_calls=std::cell::Cell::new(0usize);
             let mut frame=|bp:&mut BigPicture,app:&mut SteamApp,id:AppId,volume:Result<LibraryId,StorageError>,
                 ready:Option<(Arc<()>,client::LaunchMode)>|{
+                scan_calls.set(0);*scan_root.borrow_mut()=None;peek_calls.set(0);
                 let now=2.0+ctx.cumulative_frame_nr() as f64/10.;
                 let mut result=None;let mut observed=None;let mut action=None;let mut feature_rect=None;
                 let mut primary_cta=None;
@@ -14452,8 +14467,12 @@ fn w53_game_info_installed_launch_preview_is_scoped_and_read_only() {
                         x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
                     let model=build_game_detail_model_with(bp,ui,&mut f,id,|bp,ui,f,id,copy,soundtrack,primary|
                         installed_game_info_preview_with(bp,ui,f,id,copy,soundtrack,primary,
-                            |_,_|volume.clone(),
+                            |_,path|{
+                                scan_calls.set(scan_calls.get()+1);*scan_root.borrow_mut()=Some(path.to_owned());
+                                volume.clone()
+                            },
                             |_,_,_,_,ticket|{
+                                peek_calls.set(peek_calls.get()+1);
                                 observed=Some(ticket.clone());
                                 ready.as_ref().filter(|(old,_)|Arc::ptr_eq(old,ticket)).map(|(_,mode)|mode.clone())
                             }));
@@ -14558,38 +14577,99 @@ fn w53_game_info_installed_launch_preview_is_scoped_and_read_only() {
             app.local.games[0].state=model::InstallState::UpdateRequired;
             app.local.installations[0].state=model::InstallState::UpdateRequired;
             app.local_rev+=1;
-            let (update,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((play_ticket.clone(),proton.clone())));
+            let (update,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,paired(&second,&second),Some((play_ticket.clone(),proton.clone())));
             assert!(matches!(cta,Some(PrimaryCtaKind::Update)));
             let reason=detail_update_required_preview();
             assert_eq!(update.as_deref(),Some(reason.as_str()));
             assert!(ticket.is_none(),"mandatory update retired its route read ticket");
+            assert_eq!(scan_calls.get(),1,"even mandatory update must confirm the current volume");
+            assert_eq!(*scan_root.borrow(),Some(root.clone()));
+            assert_eq!(peek_calls.get(),0,"confirmed mandatory update never calculates Play");
+            assert!(ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).is_none());
             assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
                 if text.galley.text()==reason)));
             assert!(!shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
                 if text.galley.text()==detail_copy_preview(Some(&proton)))));
             assert_eq!(bp.page_focus_epoch,visit_before_update);
 
+            // Old inventory still declares this same app/root/dir mandatory,
+            // but the paired scan now sees a different LibraryId at that path.
+            // The independent primary action must not be rewritten by preview.
+            let changed=detail_copy_preview(Some(&client::LaunchMode::NoSteam{
+                reason:"Storage changed. Select the library again.".into()}));
+            let (bad,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,paired(&second,&first),
+                Some((play_ticket.clone(),proton.clone())));
+            assert!(matches!(cta,Some(PrimaryCtaKind::Update)));
+            assert_eq!(bad,Some(changed.clone()));
+            assert!(ticket.is_none());
+            assert_eq!(scan_calls.get(),1);assert_eq!(peek_calls.get(),0);
+            assert_eq!(*scan_root.borrow(),Some(root.clone()));
+            assert!(ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).is_none());
+            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==changed)));
+            assert!(!shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==reason||text.galley.text()==detail_copy_preview(Some(&proton)))));
+
+            // While this very library is incomplete, even a positive injected
+            // pair cannot be consulted or certify Update; it is Checking.
+            app.local.incomplete_scans.push(root.clone());
+            let (pending,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,paired(&first,&first),
+                Some((play_ticket.clone(),proton.clone())));
+            assert!(matches!(cta,Some(PrimaryCtaKind::Update)));
+            let checking=detail_copy_preview(None);
+            assert_eq!(pending,Some(checking.clone()));assert!(ticket.is_none());
+            assert_eq!(scan_calls.get(),0);assert_eq!(peek_calls.get(),0);
+            assert!(scan_root.borrow().is_none());
+            assert!(ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).is_none());
+            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==checking)));
+            assert!(!shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==reason||text.galley.text()==detail_copy_preview(Some(&proton)))));
+            app.local.incomplete_scans.clear();
+            assert_eq!(bp.page_focus_epoch,visit_before_update);
+
             app.state.apply(&client::Event::Link(client::Link::Offline));
             let (offline,ticket,_,_,cta)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((play_ticket.clone(),proton.clone())));
             assert!(offline.is_none());
             assert!(ticket.is_none());
+            assert_eq!(scan_calls.get(),0);assert_eq!(peek_calls.get(),0);
             assert!(!matches!(cta,Some(PrimaryCtaKind::Play)),"offline mandatory update is not cached Play");
             // Reconnect same synthetic owner, fresh login generation, same visit.
             login(&mut app.state,8,44,APP,"game");
-            let (update,ticket,_,_,cta)=frame(&mut bp,&mut app,APP,Err(StorageError::Unavailable),
+            let (unavailable,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,Err(StorageError::Unavailable),
                 Some((play_ticket.clone(),proton.clone())));
             assert!(matches!(cta,Some(PrimaryCtaKind::Update)));
-            assert_eq!(update,Some(reason));
-            assert!(ticket.is_none(),"no route on unreadable dependency during update");
+            let missing_storage=detail_copy_preview(Some(&client::LaunchMode::NoSteam{
+                reason:"The game folder or library manifest is unavailable.".into()}));
+            assert_eq!(unavailable,Some(missing_storage.clone()));
+            assert!(ticket.is_none(),"an unavailable library is not a missing-runtime route or confirmed Update");
+            assert_eq!(scan_calls.get(),1);assert_eq!(peek_calls.get(),0);
+            assert!(ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).is_none());
+            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==missing_storage)));
+            assert!(!shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==reason||text.galley.text()==detail_copy_preview(Some(&proton)))));
+
+            // Stable paired evidence again supports exactly the mandatory
+            // reason, without a route ticket or a peek at the old receipt.
+            let (confirmed,ticket,shapes,_,cta)=frame(&mut bp,&mut app,APP,paired(&second,&second),
+                Some((play_ticket.clone(),proton.clone())));
+            assert!(matches!(cta,Some(PrimaryCtaKind::Update)));
+            assert_eq!(confirmed,Some(reason.clone()));assert!(ticket.is_none());
+            assert_eq!(scan_calls.get(),1);assert_eq!(peek_calls.get(),0);
+            assert!(ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).is_none());
+            assert!(shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
+                if text.galley.text()==reason)));
 
             // Update completes only for this copy. The other copy is still
             // mandatory Update and must neither block nor authorize this Play.
             app.local.games[0].state=model::InstallState::Installed;
             app.local.installations[0].state=model::InstallState::Installed;
             app.local_rev+=1;
-            let (pending,ticket,_,_,cta)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((play_ticket.clone(),proton.clone())));
+            let (pending,ticket,_,_,cta)=frame(&mut bp,&mut app,APP,paired(&second,&second),Some((play_ticket.clone(),proton.clone())));
             assert!(matches!(cta,Some(PrimaryCtaKind::Play)));
             assert_eq!(pending,Some(detail_copy_preview(None)));
+            assert_eq!(scan_calls.get(),1);assert_eq!(peek_calls.get(),1);
             let returned=ticket.unwrap();
             assert!(!Arc::ptr_eq(&returned,&play_ticket),"completion must create a fresh scoped route ticket");
             let (preview,_,shapes,feature,cta)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((returned.clone(),proton.clone())));
