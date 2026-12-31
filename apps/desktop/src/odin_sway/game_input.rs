@@ -4,8 +4,8 @@
 //! owns the compositor connection. The sampler's sink never calls pad APIs.
 use super::recording_scope::{self, Key as CandidateKey, ManagedPeer};
 use client::pads::{
-    GyroForegroundLease, GyroInputEndpoint, GyroLastWrite, GyroOutputReceipt, GyroRelativePending,
-    GyroTargetRelativeSink,
+    GyroForegroundLease, GyroInputEndpoint, GyroLastWrite, GyroLayerWitness, GyroOutputReceipt,
+    GyroRelativePending, GyroTargetRelativeSink,
 };
 use std::{
     io::{self, Read, Write}, os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd},
@@ -210,12 +210,18 @@ struct Motion {
     dx:i32,dy:i32,
     deadline:Instant,
     gate:Arc<AtomicBool>,
+    layer_current:Option<GyroLayerWitness>,
     reply:mpsc::SyncSender<Option<Instant>>,
 }
 impl Motion {
+    fn layer_allowed(&self)->bool{
+        self.layer_current.as_ref().is_none_or(|current| current())
+    }
     fn allowed(&self,shared:&Shared,now:Instant)->bool{
         now<self.deadline && self.gate.load(Acquire) && shared.same(&self.target,now)
             && (self.dx!=0 || self.dy!=0) && self.dx.unsigned_abs()<=MAX_DELTA && self.dy.unsigned_abs()<=MAX_DELTA
+            && self.layer_allowed()
+            && self.gate.load(Acquire)
             && Instant::now()<self.deadline
     }
 }
@@ -224,15 +230,15 @@ impl Motion {
 /// blocking send, reentrancy, or retry. The existing 12ms deadline now
 /// bounds the worker and receipt rather than blocking an 8.33ms sample.
 fn relative_sink(shared:Arc<Shared>,sender:mpsc::SyncSender<Motion>,target:Target,gate:Arc<AtomicBool>)->GyroTargetRelativeSink{
-    Arc::new(move |dx,dy|{
+    Arc::new(move |dx,dy,layer_current|{
         let now = Instant::now();
         let deadline = now.checked_add(MOVE_BUDGET)?;
         let (reply, proof) = mpsc::sync_channel(1);
-        let motion = Motion { target: target.clone(), dx, dy, deadline, gate: gate.clone(), reply };
+        let motion = Motion { target: target.clone(), dx, dy, deadline, gate: gate.clone(), layer_current: layer_current.clone(), reply };
         if !motion.allowed(&shared, now) || sender.try_send(motion).is_err() || shared.wake.notify().is_err() {
             gate.store(false, Release); shared.retire(); return None;
         }
-        Some(GyroRelativePending::new(deadline, proof, gate.clone()))
+        Some(GyroRelativePending::new(deadline, proof, gate.clone()).with_layer_witness(layer_current))
     })
 }
 
@@ -293,6 +299,12 @@ impl Wire {
         Ok(())
     }
     fn submit(&mut self,motion:Motion)->io::Result<()>{
+        let proxy=self.proxy.clone();
+        self.submit_with(motion,|request|{
+            proxy.as_ref().ok_or_else(invalid)?.send_request(request).map_err(|_|invalid())
+        })
+    }
+    fn submit_with(&mut self,motion:Motion,send:impl FnOnce(WireRequest)->io::Result<()>)->io::Result<()>{
         if self.pending.is_some() || !motion.allowed(&self.shared,Instant::now()){
             motion.gate.store(false, Release); let _=motion.reply.try_send(None);self.fail();return Err(invalid());
         }
@@ -306,7 +318,19 @@ impl Wire {
         if self.pending.as_ref().is_none_or(|p|!p.motion.allowed(&self.shared,Instant::now())){
             self.fail();return Err(invalid());
         }
-        self.proxy.as_ref().ok_or_else(invalid)?.send_request(request).map_err(|_|invalid())?;
+        if let Err(err)=send(request){
+            self.fail();return Err(err);
+        }
+        Ok(())
+    }
+    fn flush_with(&mut self,flush:impl FnOnce()->io::Result<()>)->io::Result<()>{
+        let now=Instant::now();
+        if !self.shared.live(now) || self.pending.as_ref().is_some_and(|p|!p.motion.allowed(&self.shared,now)){
+            self.fail();return Err(invalid());
+        }
+        if let Err(err)=flush(){
+            self.fail();return Err(err);
+        }
         Ok(())
     }
 }
@@ -412,11 +436,7 @@ fn receive_until(conn:&Connection, queue:&mut EventQueue<Wire>, state:&mut Wire,
 fn pump(conn:&Connection,queue:&mut EventQueue<Wire>,state:&mut Wire,next:Instant)->io::Result<()>{
     // Read already-available revokes before flushing even buffered moves.
     let active = receive_until(conn, queue, state, Instant::now())?;
-    let now=Instant::now();
-    if !state.shared.live(now) || state.pending.as_ref().is_some_and(|p|!p.motion.allowed(&state.shared,now)){
-        state.fail();return Err(invalid());
-    }
-    queue.flush().map_err(|_|invalid())?;
+    state.flush_with(|| { queue.flush().map_err(|_| invalid())?; Ok(()) })?;
     if !active {
         let until = state.wait_deadline(next);
         receive_until(conn, queue, state, until)?;
@@ -894,7 +914,7 @@ mod tests{
         let (reply, _rx) = mpsc::sync_channel(1);
         let deadline = base + MOVE_BUDGET;
         wire.pending = Some(PendingMove { motion: Motion { target: target(), dx: 1, dy: 0,
-            gate: Arc::new(AtomicBool::new(true)), deadline, reply }, seq: 1, ack: None });
+            gate: Arc::new(AtomicBool::new(true)), layer_current: None, deadline, reply }, seq: 1, ack: None });
         assert_eq!(wire.wait_deadline(next), deadline);
         assert_eq!(wire.wait_deadline(base + START_TIMEOUT), deadline);
         assert!(!wire.pending.as_ref().unwrap().motion.allowed(&shared, deadline));
@@ -914,7 +934,7 @@ mod tests{
         let sink = relative_sink(shared.clone(), tx, target(), gate);
         let poll = || wait_ready(display.0.as_fd(), &shared.wake, Instant::now()).unwrap();
         assert_eq!(poll(), Ready { display: false, wake: false });
-        let _receipt = sink(2, -1).expect("first motion queued without waiting");
+        let _receipt = sink(2, -1, None).expect("first motion queued without waiting");
         assert_eq!(poll(), Ready { display: false, wake: true });
         display.notify().unwrap();
         let ready = poll();
@@ -996,7 +1016,7 @@ mod tests{
         // expiry; no real motion sender/transport is ever created.
         let motion = Motion { target: target(), dx: 1, dy: -2,
             deadline: Instant::now() + Duration::from_secs(1),
-            gate: Arc::new(AtomicBool::new(true)), reply };
+            gate: Arc::new(AtomicBool::new(true)), layer_current: None, reply };
         assert!(motion.allowed(&old, Instant::now()));
         state.worker.as_ref().unwrap().commands.try_send(motion).ok().unwrap();
 
@@ -1183,7 +1203,7 @@ mod tests{
         let shared=Shared::new().unwrap();let now=Instant::now();
         shared.publish(Some(FocusReceipt{target:target(),serial:1,sent_at:now}));
         let gate=Arc::new(AtomicBool::new(true));let (reply,_rx)=mpsc::sync_channel(1);
-        let motion=Motion{target:target(),dx:1,dy:-2,deadline:now+MOVE_BUDGET,gate:gate.clone(),reply};
+        let motion=Motion{target:target(),dx:1,dy:-2,deadline:now+MOVE_BUDGET,gate:gate.clone(),layer_current:None,reply};
         assert!(motion.allowed(&shared,now+Duration::from_millis(1)));
         assert!(!motion.allowed(&shared,now+MOVE_BUDGET));
         let mut pending=PendingMove{motion,seq:9,ack:None};
@@ -1205,11 +1225,228 @@ mod tests{
         let (tx,rx)=mpsc::sync_channel(1);
         let gate=Arc::new(AtomicBool::new(true));
         let sink=relative_sink(shared.clone(),tx,target(),gate.clone());
-        let _pending = sink(1,1).expect("returned a pending proof without waiting");
+        let _pending = sink(1,1,None).expect("returned a pending proof without waiting");
         let old=rx.try_recv().expect("synthetic queued motion");
         assert!(!old.allowed(&shared,old.deadline)); // 12ms receipt expires
         gate.store(false, Release);
         assert!(!old.allowed(&shared,Instant::now()));
-        assert!(sink(2,2).is_none()); assert!(rx.try_recv().is_err());
+        assert!(sink(2,2,None).is_none()); assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn w53_relative_wire_revalidates_exact_layer_at_send_flush_and_ack() {
+        use std::sync::atomic::AtomicUsize;
+        let stack = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let observed = Arc::new(Mutex::new(Some((1u64, stack(&["Aim"])))));
+        let witness = |epoch: u64, expected: &[&str]| -> GyroLayerWitness {
+            let expected = stack(expected);
+            let observed = Arc::clone(&observed);
+            Arc::new(move || {
+                observed.try_lock().ok().is_some_and(|runtime| {
+                    runtime.as_ref().is_some_and(|(live_epoch, live_stack)| {
+                        *live_epoch == epoch && live_stack == &expected
+                    })
+                })
+            })
+        };
+        let setup_wire = || {
+            let shared = Arc::new(Shared::new().unwrap());
+            let mut wire = idle_wire(shared.clone());
+            let now = Instant::now();
+            assert!(wire.observations.begin(now));
+            assert!(wire.observations.accept(4, 7, 3, 1, "fixture".into(), now));
+            wire.settle().unwrap();
+            let (tx, rx) = mpsc::sync_channel(1);
+            let gate = Arc::new(AtomicBool::new(true));
+            let sink = relative_sink(shared.clone(), tx, target(), gate.clone());
+            (shared, wire, rx, gate, sink)
+        };
+        let record_move = |buffered: &mut Vec<(u32, u32, i32, i32)>, req: WireRequest| -> io::Result<()> {
+            match req {
+                WireRequest::Move { epoch, seq, dx, dy } => {
+                    buffered.push((epoch, seq, dx, dy));
+                    Ok(())
+                }
+                _ => Err(invalid()),
+            }
+        };
+
+        // 1) Suspended in queue before submit: A -> Off, A -> Stick, A -> B -> A all reject without sending.
+        for transition in [
+            vec![(2u64, &["Off"][..])],
+            vec![(2u64, &["Stick"][..])],
+            vec![(2u64, &["Menu"][..]), (3u64, &["Aim"][..])],
+        ] {
+            *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+            let (shared, mut wire, rx, gate, sink) = setup_wire();
+            let _pending = sink(6, -3, Some(witness(1, &["Aim"]))).expect("enqueued on live layer A");
+            let mut motion = rx.try_recv().expect("queued motion");
+            let (reply, proof) = mpsc::sync_channel(1);
+            let _orig = std::mem::replace(&mut motion.reply, reply);
+            for (next_epoch, next_stack) in transition {
+                *observed.lock().unwrap() = Some((next_epoch, stack(next_stack)));
+            }
+            let mut buffered = Vec::new();
+            assert!(wire.submit_with(motion, |req| record_move(&mut buffered, req)).is_err());
+            assert!(buffered.is_empty());
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(!gate.load(Acquire) && !shared.live(Instant::now()));
+        }
+
+        // 2) Contended layer witness fails closed at submit without blocking or delivering.
+        *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+        let (shared, mut wire, rx, gate, sink) = setup_wire();
+        let _pending = sink(6, -3, Some(witness(1, &["Aim"]))).expect("enqueued on live layer A");
+        let mut motion = rx.try_recv().expect("queued motion");
+        let (reply, proof) = mpsc::sync_channel(1);
+        let _orig = std::mem::replace(&mut motion.reply, reply);
+        {
+            let _busy = observed.lock().unwrap();
+            let mut buffered = Vec::new();
+            assert!(wire.submit_with(motion, |req| record_move(&mut buffered, req)).is_err());
+            assert!(buffered.is_empty());
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(!gate.load(Acquire) && !shared.live(Instant::now()));
+        }
+
+        // 3) Buffered in Wayland queue before flush: A -> Off, A -> Stick, A -> B -> A never flush to transport.
+        for transition in [
+            vec![(2u64, &["Off"][..])],
+            vec![(2u64, &["Stick"][..])],
+            vec![(2u64, &["Menu"][..]), (3u64, &["Aim"][..])],
+        ] {
+            *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+            let (shared, mut wire, rx, gate, sink) = setup_wire();
+            let _pending = sink(6, -3, Some(witness(1, &["Aim"]))).expect("enqueued on live layer A");
+            let mut motion = rx.try_recv().expect("queued motion");
+            let (reply, proof) = mpsc::sync_channel(1);
+            let _orig = std::mem::replace(&mut motion.reply, reply);
+            let mut buffered = Vec::new();
+            let mut delivered = Vec::new();
+            wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+            assert_eq!(buffered, vec![(4, 1, 6, -3)]);
+            for (next_epoch, next_stack) in transition {
+                *observed.lock().unwrap() = Some((next_epoch, stack(next_stack)));
+            }
+            assert!(wire.flush_with(|| { delivered.extend(buffered.drain(..)); Ok(()) }).is_err());
+            assert!(delivered.is_empty());
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(wire.pending.is_none() && !gate.load(Acquire) && !shared.live(Instant::now()));
+        }
+
+        // 4) Flushed then stale before positive ACK: A -> Off, A -> Stick, A -> B -> A produce no positive ACK.
+        for transition in [
+            vec![(2u64, &["Off"][..])],
+            vec![(2u64, &["Stick"][..])],
+            vec![(2u64, &["Menu"][..]), (3u64, &["Aim"][..])],
+        ] {
+            *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+            let (shared, mut wire, rx, gate, sink) = setup_wire();
+            let _pending = sink(6, -3, Some(witness(1, &["Aim"]))).expect("enqueued on live layer A");
+            let mut motion = rx.try_recv().expect("queued motion");
+            let (reply, proof) = mpsc::sync_channel(1);
+            let _orig = std::mem::replace(&mut motion.reply, reply);
+            let mut buffered = Vec::new();
+            let mut delivered = Vec::new();
+            wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+            wire.flush_with(|| { delivered.extend(buffered.drain(..)); Ok(()) }).unwrap();
+            assert_eq!(delivered, vec![(4, 1, 6, -3)]);
+            assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+            for (next_epoch, next_stack) in transition {
+                *observed.lock().unwrap() = Some((next_epoch, stack(next_stack)));
+            }
+            assert!(wire.settle().is_err());
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(wire.pending.is_none() && !gate.load(Acquire) && !shared.live(Instant::now()));
+        }
+
+        // 5) Revocation right between settle's pre-check and positive-ACK proof emission also refuses ACK.
+        {
+            let (shared, mut wire, rx, gate, sink) = setup_wire();
+            // Allowed at sink (1), submit pre (2), submit post (3), flush (4), settle pre (5), then stale at ACK (6).
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            let countdown: GyroLayerWitness = Arc::new(move || counter.fetch_add(1, AcqRel) < 5);
+            let _pending = sink(6, -3, Some(countdown)).expect("enqueued");
+            let mut motion = rx.try_recv().expect("queued motion");
+            motion.deadline = Instant::now() + Duration::from_millis(60);
+            let (reply, proof) = mpsc::sync_channel(1);
+            let _orig = std::mem::replace(&mut motion.reply, reply);
+            let mut buffered = Vec::new();
+            wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+            assert_eq!(buffered, vec![(4, 1, 6, -3)]);
+            wire.flush_with(|| Ok(())).unwrap();
+            assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+            assert!(wire.settle().is_err());
+            assert_eq!(calls.load(Acquire), 6);
+            assert_eq!(proof.try_recv().unwrap(), None);
+            assert!(!gate.load(Acquire) && !shared.live(Instant::now()));
+        }
+
+        // 6) Fresh same-layer A heartbeat delivers and emits positive ACK within original deadline.
+        *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+        let (shared, mut wire, rx, gate, sink) = setup_wire();
+        let before_sink = Instant::now();
+        let _pending = sink(6, -3, Some(witness(1, &["Aim"]))).expect("enqueued on live layer A");
+        let after_sink = Instant::now();
+        let mut motion = rx.try_recv().expect("queued motion");
+        let original_deadline = motion.deadline;
+        assert!(original_deadline >= before_sink + MOVE_BUDGET && original_deadline <= after_sink + MOVE_BUDGET);
+        assert!(!motion.allowed(&shared, original_deadline)); // original 12ms deadline still enforced
+        // Isolate slow-host scheduling jitter from the layer-heartbeat assertion while keeping < FOCUS_MAX_AGE.
+        let test_deadline = Instant::now() + Duration::from_millis(60);
+        motion.deadline = test_deadline;
+        let (reply, proof) = mpsc::sync_channel(1);
+        let _orig = std::mem::replace(&mut motion.reply, reply);
+        *observed.lock().unwrap() = Some((1, stack(&["Aim"])));
+        let mut buffered = Vec::new();
+        let mut delivered = Vec::new();
+        wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+        wire.flush_with(|| { delivered.extend(buffered.drain(..)); Ok(()) }).unwrap();
+        assert_eq!(delivered, vec![(4, 1, 6, -3)]);
+        assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+        wire.settle().unwrap();
+        let ack_at = proof.try_recv().unwrap().expect("positive ACK on fresh heartbeat");
+        assert!(ack_at < test_deadline && gate.load(Acquire) && shared.live(Instant::now()));
+
+        // 7) Genuine re-entry new request after A -> B -> A (epoch 3) recovers and delivers cleanly.
+        *observed.lock().unwrap() = Some((3, stack(&["Aim"])));
+        let (shared, mut wire, rx, gate, sink) = setup_wire();
+        let _pending = sink(5, -2, Some(witness(3, &["Aim"]))).expect("re-entered on epoch 3");
+        let mut motion = rx.try_recv().expect("queued re-entry motion");
+        motion.deadline = Instant::now() + Duration::from_millis(60);
+        let mut buffered = Vec::new();
+        let mut delivered = Vec::new();
+        wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+        wire.flush_with(|| { delivered.extend(buffered.drain(..)); Ok(()) }).unwrap();
+        assert_eq!(delivered, vec![(4, 1, 5, -2)]);
+        assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+        wire.settle().unwrap();
+        assert!(gate.load(Acquire) && shared.live(Instant::now()));
+
+        // 8) Non-layered / managed / legacy sole-device path (layer_current = None) remains intact.
+        *observed.lock().unwrap() = None;
+        let (shared, mut wire, rx, gate, sink) = setup_wire();
+        let _pending = sink(4, 2, None).expect("non-layered relative move");
+        let mut motion = rx.try_recv().expect("queued non-layered motion");
+        motion.deadline = Instant::now() + Duration::from_millis(60);
+        let (reply, proof) = mpsc::sync_channel(1);
+        let _orig = std::mem::replace(&mut motion.reply, reply);
+        let mut buffered = Vec::new();
+        let mut delivered = Vec::new();
+        wire.submit_with(motion, |req| record_move(&mut buffered, req)).unwrap();
+        wire.flush_with(|| { delivered.extend(buffered.drain(..)); Ok(()) }).unwrap();
+        assert_eq!(delivered, vec![(4, 1, 4, 2)]);
+        assert!(wire.pending.as_mut().unwrap().accept_ack(4, 1, 1));
+        wire.settle().unwrap();
+        assert!(proof.try_recv().unwrap().is_some());
+        assert!(gate.load(Acquire) && shared.live(Instant::now()));
+
+        // 9) Enqueue-time stale witness fails closed in relative_sink without queueing anything.
+        *observed.lock().unwrap() = Some((2, stack(&["Off"])));
+        let (shared, _wire, rx, gate, sink) = setup_wire();
+        assert!(sink(6, -3, Some(witness(1, &["Aim"]))).is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(!gate.load(Acquire) && !shared.live(Instant::now()));
     }
 }
