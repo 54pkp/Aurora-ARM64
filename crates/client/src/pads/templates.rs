@@ -1307,6 +1307,14 @@ impl PersonalTemplate {
         let candidate_kind = crate::input_config::current::declared_controller_kind(&candidate).ok()??;
         (original_kind == candidate_kind).then_some(candidate)
     }
+    /// Same title equivalence used by the private copy confirmation UI.
+    pub fn matches_folded_title(&self, folded: &str) -> bool {
+        match &self.content {
+            PersonalContent::Document(_) => self.document().is_some_and(|doc|
+                doc.title().is_some_and(|name| name.to_lowercase() == folded)),
+            PersonalContent::Preview(layout) => layout.template_id.name_en().to_lowercase() == folded,
+        }
+    }
     fn valid(&self) -> bool {
         self.id != 0 && self.revision != 0 && self.scope.valid()
             && !matches!(&self.origin.choice, crate::BindingChoice::LocalFile(_) | crate::BindingChoice::Workshop(_))
@@ -1490,6 +1498,36 @@ pub fn save_personal_template(scope: &PersonalScope, expected: Option<&PersonalT
     write_personal(&path, &before, &next)?;
     Ok(record)
 }
+/// Overwrite only the exact, uniquely named copy from the retained confirmation.
+pub fn overwrite_personal_template_copy(scope: &PersonalScope, expected: &PersonalTemplate,
+    title: &str, origin: PersonalOrigin, content: PersonalContent, current: impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalFailure> {
+    overwrite_personal_template_copy_at(&personal_path(), scope, expected, title, origin, content, &current)
+}
+
+fn overwrite_personal_template_copy_at(path: &Path, scope: &PersonalScope, expected: &PersonalTemplate,
+    title: &str, origin: PersonalOrigin, content: PersonalContent, current: &impl Fn() -> bool,
+) -> Result<PersonalTemplate, PersonalFailure> {
+    let _lock = personal_lock().lock().map_err(|_| PersonalFailure::Unavailable)?;
+    if !current() { return Err(PersonalFailure::Conflict); }
+    if !personal_template_name_valid(title) { return Err(PersonalFailure::Invalid); }
+
+    let before = read_personal(path)?;
+    let folded = title.to_lowercase();
+    let mut matches = before.records.iter().filter(|record|
+        &record.scope == scope && record.matches_folded_title(&folded));
+    if matches.next() != Some(expected) || matches.next().is_some() {
+        return Err(PersonalFailure::Conflict);
+    }
+    let mut next = before.clone();
+    let saved = next.save(scope, Some(expected), origin, content)?;
+    if !saved.matches_folded_title(&folded) { return Err(PersonalFailure::Invalid); }
+    // Recheck the same confirmation lease after staging/fsync, just before
+    // publication. A cancelled or superseded lease cannot acquire a new target.
+    write_personal_guarded(path, &before, &next, current)?;
+    Ok(saved)
+}
+
 /// Result of a preview's explicitly named, create-only personal copy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PersonalCopyFailure { Duplicate, Invalid, Stale, Retry, Unconfirmed }
@@ -1832,6 +1870,86 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn w53_personal_copy_overwrite_retired_endpoint_never_publishes() {
+        use std::cell::Cell;
+
+        let a = PersonalScope { owner: 7, app: 42,
+            device: PersonalDevice { id: "fixture-a".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let mut b = a.clone();
+        b.device.id = "fixture-b".into();
+        assert_eq!((a.device.vendor, a.device.product), (b.device.vendor, b.device.product));
+        let mut original = crate::LayoutDocument::automatic();
+        original.set_title("Arena");
+        original.add_action_set("Driving").unwrap();
+        let raw = original.write();
+        let origin = PersonalOrigin { choice: crate::BindingChoice::Community(99), revision: 13,
+            document: raw.clone() };
+        let mut before = PersonalStore::default();
+        let old_a = before.save(&a, None, origin.clone(), PersonalContent::Document(raw.clone())).unwrap();
+        let old_b = before.save(&b, None, origin.clone(), PersonalContent::Document(raw)).unwrap();
+        let mut revised = original.clone();
+        revised.set_binding(crate::Control::A, &crate::Output::Pad(crate::Control::B));
+        let contents = PersonalContent::Document(revised.write());
+        assert_ne!(contents, old_a.content);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("overwrite-fixture.json");
+        write_personal(&path, &PersonalStore::default(), &before).unwrap();
+        let old_bytes = std::fs::read(&path).unwrap();
+        let a_confirmed = ("fixture-a", 11);
+        for replacement in [("fixture-b", 12), ("fixture-a", 12)] {
+            let live = Cell::new(a_confirmed);
+            let staged = Cell::new(false);
+            let current = || {
+                // The production guard calls back after fsync, before rename.
+                // At that instant the staged file exists but the public file
+                // must still be the exact original byte sequence.
+                if dir.path().read_dir().unwrap().any(|entry| entry.unwrap().path() != path) {
+                    assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
+                    staged.set(true);
+                    live.set(replacement);
+                }
+                live.get() == a_confirmed
+            };
+            assert_eq!(overwrite_personal_template_copy_at(
+                &path, &a, &old_a, "ARENA", origin.clone(), contents.clone(), &current,
+            ), Err(PersonalFailure::Conflict));
+            assert!(staged.get(), "withdraw the exact lease at the real publication boundary");
+            assert_eq!(std::fs::read(&path).unwrap(), old_bytes);
+            assert_eq!(read_personal(&path).unwrap(), before);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1, "retired stage must be gone");
+        }
+
+        // A new confirmation of the exact A row publishes once. The old
+        // confirmation cannot spend a revision again or affect same-name B.
+        let fresh = Cell::new(a_confirmed);
+        let current = || fresh.get() == a_confirmed;
+        let saved = overwrite_personal_template_copy_at(
+            &path, &a, &old_a, "ARENA", origin.clone(), contents.clone(), &current,
+        ).unwrap();
+        assert_eq!(saved.id, old_a.id);
+        assert_eq!(saved.revision, old_a.revision + 1);
+        assert_eq!(saved.content, contents);
+        assert_eq!(read_personal(&path).unwrap().records, vec![saved.clone(), old_b.clone()]);
+        assert_eq!(overwrite_personal_template_copy_at(
+            &path, &a, &old_a, "ARENA", origin.clone(), contents.clone(), &current,
+        ), Err(PersonalFailure::Conflict));
+
+        // Duplicate on A's own scope added after confirmation: the full record
+        // can still match, but the name is no longer uniquely owned by it.
+        let single = read_personal(&path).unwrap();
+        let mut ambiguous = single.clone();
+        ambiguous.save(&a, None, origin.clone(), contents.clone()).unwrap();
+        write_personal(&path, &single, &ambiguous).unwrap();
+        let ambiguous_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(overwrite_personal_template_copy_at(
+            &path, &a, &saved, "ARENA", origin, contents, &current,
+        ), Err(PersonalFailure::Conflict));
+        assert_eq!(std::fs::read(&path).unwrap(), ambiguous_bytes);
+        assert_eq!(read_personal(&path).unwrap().records[1], old_b);
     }
 
     #[test]
