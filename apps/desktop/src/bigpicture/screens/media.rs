@@ -813,6 +813,7 @@ struct Album {
     dir: Option<Arc<File>>,
     path: PathBuf,
     game_shots: Vec<(Arc<File>, PathBuf)>,
+    incomplete_game_shots: bool,
     recordings_dir: Option<Arc<File>>,
     recordings_path: Option<PathBuf>,
     names: Vec<std::ffi::OsString>,
@@ -1179,6 +1180,69 @@ fn scan_filtered_while(
     dirs: &mut ViewerDirs,
     current: &impl Fn() -> bool,
 ) -> std::io::Result<Option<Album>> {
+    scan_filtered_with_game_dir_open(root, owner, game, shared, order, tab, recordings_root,
+        owner_assets, dirs, current, &open_game_shot_dir)
+}
+
+fn open_game_shot_dir(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new().read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(path)
+}
+
+#[derive(Default)]
+struct GameShotReadCoverage {
+    error: Option<std::io::Error>,
+    verified_directory: bool,
+}
+
+impl GameShotReadCoverage {
+    fn error(&mut self, error: std::io::Error) {
+        if self.error.is_none() { self.error = Some(error); }
+    }
+
+    fn optional<T>(&mut self, result: std::io::Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            // A genuinely missing app/screenshot directory or vanished entry
+            // contributes no rows. An access or iterator error is not absence.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => { self.error(e); None }
+        }
+    }
+
+    fn finish(self, has_verified_rows: bool) -> std::io::Result<bool> {
+        match self.error {
+            None => Ok(false),
+            Some(_) if self.verified_directory || has_verified_rows => Ok(true),
+            Some(e) => Err(e),
+        }
+    }
+}
+
+fn game_shot_dir_still_named(dir: &File, path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let held = dir.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    if named.is_dir() && (held.dev(), held.ino()) == (named.dev(), named.ino()) {
+        Ok(())
+    } else {
+        Err(std::io::Error::other("screenshot directory changed during scan"))
+    }
+}
+
+fn scan_filtered_with_game_dir_open(
+    root: &Path,
+    owner: u64,
+    game: AppId,
+    shared: bool,
+    order: SortOrder,
+    tab: MediaTab,
+    recordings_root: Option<&Path>,
+    owner_assets: Option<&std::collections::BTreeMap<PathBuf, recording::RecordingAssetReceipt>>,
+    dirs: &mut ViewerDirs,
+    current: &impl Fn() -> bool,
+    open_child: &impl Fn(&Path) -> std::io::Result<File>,
+) -> std::io::Result<Option<Album>> {
     viewer_checkpoint(current)?;
     let (base, path) = source(root, owner, game, shared, || {
         directories::ProjectDirs::from("dev", "SteamInRust", "SteamInRust")
@@ -1213,33 +1277,59 @@ fn scan_filtered_while(
 
     let mut files = Vec::new();
     let mut game_shots = Vec::new();
+    let mut game_shot_coverage = GameShotReadCoverage::default();
     if game == 0 {
         // Only enumerate the active account's numeric app directories. Keep the open
         // dir alongside its absolute path: two games may have the same basename.
         if let Some(remote) = primary_dir.take().filter(|_| tab != MediaTab::Clips) {
             let remote_before = dirs.opened(&remote);
+            let remote_fd = fd(&remote);
             let mut games = Vec::new();
-            for entry in std::fs::read_dir(fd(&remote))?.flatten() {
-                viewer_checkpoint(current)?;
-                let name = entry.file_name();
-                let Some(id) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue; };
-                if id != 0 && name == std::ffi::OsString::from(id.to_string()) { games.push(name); }
+            match std::fs::read_dir(&remote_fd) {
+                Ok(entries) => for entry in entries {
+                    viewer_checkpoint(current)?;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => { game_shot_coverage.error(error); continue; }
+                    };
+                    let name = entry.file_name();
+                    let Some(id) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else { continue; };
+                    if id != 0 && name == std::ffi::OsString::from(id.to_string()) {
+                        // Non-directories (including symlinks) are not candidates.
+                        if game_shot_coverage.optional(entry.file_type()).is_some_and(|kind| kind.is_dir()) {
+                            games.push(name);
+                        }
+                    }
+                },
+                Err(error) => game_shot_coverage.error(error),
             }
             games.sort();
             for game_name in games {
                 viewer_checkpoint(current)?;
-                let open_child = |p: PathBuf| OpenOptions::new().read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(p);
-                let Ok(app_dir) = open_child(fd(&remote).join(&game_name)) else { continue; };
-                let Ok(shots) = open_child(fd(&app_dir).join("screenshots")) else { continue; };
-                let Ok(entries) = std::fs::read_dir(fd(&shots)) else { continue; };
+                let app_path = remote_fd.join(&game_name);
+                let Some(app_dir) = game_shot_coverage.optional(open_child(&app_path)) else { continue; };
+                let shots_path = fd(&app_dir).join("screenshots");
+                let Some(shots) = game_shot_coverage.optional(open_child(&shots_path)) else { continue; };
+                let entries = match std::fs::read_dir(fd(&shots)) {
+                    Ok(entries) => entries,
+                    Err(error) => { game_shot_coverage.error(error); continue; }
+                };
                 let first = files.len();
                 let before = dirs.opened(&shots);
-                for entry in entries.flatten() {
+                let mut complete = true;
+                for entry in entries {
                     viewer_checkpoint(current)?;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) => { game_shot_coverage.error(error); complete = false; continue; }
+                    };
                     let name = entry.file_name();
                     if !supported(Path::new(&name)) { continue; }
-                    let Ok(meta) = entry.metadata() else { continue; };
+                    let meta = match entry.metadata() {
+                        Ok(meta) => meta,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => { game_shot_coverage.error(error); complete = false; continue; }
+                    };
                     let Some(thumb_stamp) = stamp(&meta) else { continue; };
                     files.push(MediaEntry {
                         thumb_stamp: Some(thumb_stamp),
@@ -1249,13 +1339,31 @@ fn scan_filtered_while(
                         source: EntrySource::GameShots(game_shots.len()),
                     });
                 }
+                // A held fd may refer to a now-unlinked/replaced directory.
+                // Never leave those rows in a new account/game snapshot.
+                if let Err(error) = game_shot_dir_still_named(&app_dir, &app_path)
+                    .and_then(|_| game_shot_dir_still_named(&shots, &shots_path))
+                {
+                    files.truncate(first);
+                    game_shot_coverage.error(error);
+                    continue;
+                }
+                game_shot_coverage.verified_directory |= complete;
                 if files.len() > first {
                     if dirs.enabled { dirs.games.push(dirs.unchanged(&shots, before)); }
                     game_shots.push((Arc::new(shots), path.join(game_name).join("screenshots")));
                 }
             }
-            dirs.remote = dirs.unchanged(&remote, remote_before)
-                .map(|stamp| (Arc::new(remote), path.clone(), stamp));
+            if let Err(error) = game_shot_dir_still_named(&remote, &path) {
+                files.clear(); // only this remote's screenshot rows exist here
+                game_shots.clear();
+                dirs.games.clear();
+                game_shot_coverage.verified_directory = false;
+                game_shot_coverage.error(error);
+            } else {
+                dirs.remote = dirs.unchanged(&remote, remote_before)
+                    .map(|stamp| (Arc::new(remote), path.clone(), stamp));
+            }
         }
     }
     if let Some(ref dir) = primary_dir {
@@ -1392,7 +1500,9 @@ fn scan_filtered_while(
         recordings_path = Some(rec_root.to_path_buf());
     }
 
-    if primary_dir.is_none() && files.is_empty() {
+    viewer_checkpoint(current)?;
+    let incomplete_game_shots = game_shot_coverage.finish(!files.is_empty())?;
+    if primary_dir.is_none() && files.is_empty() && !incomplete_game_shots {
         return Ok(None);
     }
 
@@ -1410,6 +1520,7 @@ fn scan_filtered_while(
         dir: primary_dir.map(Arc::new),
         path,
         game_shots,
+        incomplete_game_shots,
         recordings_dir: recordings_dir.map(Arc::new),
         recordings_path,
         names,
@@ -1918,6 +2029,17 @@ fn entry_stamp(name: &std::ffi::OsStr, meta: &std::fs::Metadata) -> Option<FileS
 }
 
 impl Album {
+    fn lost_selection_in_partial_game_shots(
+        &self, had_previous_path: bool, previous_index: Option<usize>,
+        was_inspected: bool, origin: Option<&MediaD01Origin>,
+    ) -> bool {
+        self.incomplete_game_shots && had_previous_path
+            && match origin {
+                Some(old) => old.requested_index(self).is_none(),
+                None => was_inspected || previous_index.is_none(),
+            }
+    }
+
     fn entry_dir_handle(&self, idx: usize) -> Option<(&Arc<File>, &Path)> {
         match self.sources.get(idx).copied()? {
             EntrySource::GameShots(i) => self.game_shots.get(i).map(|(f, p)| (f, p.as_path())),
@@ -3105,6 +3227,15 @@ fn steam_media_empty_message(
             MediaTab::Clips=>t!("No results"),
         }
     }
+}
+
+fn all_game_shot_scan_notice(same: bool, game: AppId, tab: MediaTab, failed: bool, album: Option<&Album>)
+    -> Option<&'static str>
+{
+    if !same || game != 0 || tab == MediaTab::Clips { return None; }
+    if failed { Some(t!("Unavailable")) }
+    else if album.is_some_and(|a| a.incomplete_game_shots) { Some(t!("Scan incomplete")) }
+    else { None }
 }
 
 fn cloud_coverage_message(coverage: CloudGalleryCoverage) -> Option<String> {
@@ -5045,34 +5176,6 @@ type CardThumbResult = Result<egui::ColorImage, CardThumbError>;
 
 const CARD_THUMB_MAX_SIZE: (u32, u32) = (512, 288);
 
-/// A Steam thumbnail is only a hint for the already verified same-directory original.
-/// Use anchored, no-follow opens for both components. Any missing, stale or invalid
-/// sidecar falls through to a decode of the original already held by the worker.
-fn try_steam_shot_thumbnail(
-    dir: &File,
-    name: &std::ffi::OsStr,
-    original: &std::fs::Metadata,
-) -> Option<egui::ColorImage> {
-    let thumbs = OpenOptions::new().read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-        .open(fd(dir).join("thumbnails")).ok()?;
-    let path = fd(&thumbs).join(name);
-    let thumb = OpenOptions::new().read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path).ok()?;
-    let meta = thumb.metadata().ok()?;
-    let expected = stamp(&meta)?;
-    if identity(&meta) == identity(original) || meta.modified().ok()? < original.modified().ok()?
-        || expected.5 < FileStamp::read(original)?.5
-    {
-        return None;
-    }
-    // The bounded, format-sniffing decoder normalizes JPEG CMYK/RGB/grayscale and
-    // alpha-bearing images to the same RGBA input expected by egui.
-    let image = Screenshots::decode_file(thumb, Some(CARD_THUMB_MAX_SIZE)).ok()?;
-    (std::fs::symlink_metadata(path).ok().and_then(|m| stamp(&m)) == Some(expected)).then_some(image)
-}
-
 fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
     use CardThumbError::{Corrupt, NoPreview, Unreadable};
     let name = key.path.file_name().ok_or(Unreadable)?;
@@ -5091,10 +5194,11 @@ fn decode_card_thumb(dir: &File, key: &CardThumbKey) -> CardThumbResult {
         if resolve_validated_clip_path(parent, name, &meta).is_none() { return Err(Unreadable); }
         image
     } else {
-        match try_steam_shot_thumbnail(dir, name, &meta) {
-            Some(image) => image,
-            None => Screenshots::decode_file(file, Some(CARD_THUMB_MAX_SIZE)).map_err(|_| Corrupt)?,
-        }
+        // No signed/content-bound Steam thumbnail witness exists. A filename,
+        // fresh timestamp or stable sidecar cannot prove it came from this
+        // screenshot. Only decode the already admitted original, with the
+        // current image limits and a bounded output; the cache stays original-keyed.
+        Screenshots::decode_file(file, Some(CARD_THUMB_MAX_SIZE)).map_err(|_| Corrupt)?
     };
     // Never return another item's pixels on disappearance or replacement during decode.
     if !current_card_key(root, dir, key) {
@@ -7880,6 +7984,7 @@ impl Gallery {
             self.steam_cloud_return = None;
             self.texture = None;
             self.shot_error = None;
+            self.failed = false;
             tab_changed = true;
         }
         let mut sort_changed = false;
@@ -8287,7 +8392,7 @@ impl Gallery {
             }
             // Preemption is cooperative. An in-progress syscall can finish, but
             // a retired request may not start the next read, process, or fallback.
-            let current = || !front || !tx.is_closed();
+            let current = || (!front && id != 0) || !tx.is_closed();
             if let Some((shown, target, cached)) = fast
                 && current() && shown.current()
                 && let Some(decoded) = target.adjacent_preview_with(cached, &current, || target.decode(&current))
@@ -8310,7 +8415,9 @@ impl Gallery {
             let result = album.map(|a| {
                 a.map(|mut a| {
                     let locate = |wish: &mut Option<PathBuf>| take_clip_focus_index(wish, (0..a.names.len()).map(|i| a.entry_path(i)));
-                    let base = selection_indices(a.names.len(), locate(&mut prev_path), prev_at, step, locate(&mut neighbor));
+                    let had_previous_path = prev_path.is_some();
+                    let previous_index = locate(&mut prev_path);
+                    let base = selection_indices(a.names.len(), previous_index, prev_at, step, locate(&mut neighbor));
 
 
                     if let Some(expected) = trim_stamp {
@@ -8386,6 +8493,15 @@ impl Gallery {
                     // A real explicit row selection/new scope still works.
                     if passive && wanted.is_none() && !fresh && !switch && !tab_changed
                         && rejected_trim_selection
+                    {
+                        a.clear_trim_selection();
+                        return (a, Some(Err(ShotError::Missing)), false);
+                    }
+                    // A partial scan cannot transfer a lost selection to an
+                    // unrelated visible row or a same-name replacement.
+                    if passive && wanted.is_none() && !fresh && !switch && !tab_changed
+                        && a.lost_selection_in_partial_game_shots(
+                            had_previous_path, previous_index, previously_inspected, passive_origin.as_ref())
                     {
                         a.clear_trim_selection();
                         return (a, Some(Err(ShotError::Missing)), false);
@@ -9923,10 +10039,12 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
         bp.media.refresh = true;
     }
 
+    let retry_shot_scan = bp.media.pending.is_none()
+        && all_game_shot_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref()).is_some();
     if same && hit.activated && !bp.focus.moved {
         let pointer = hit.response.as_ref().filter(|r| r.clicked()).and_then(|r| r.interact_pointer_pos());
         if let Some(pos) = pointer {
-            // Edge taps step previous/next; center tap opens full-screen preview.
+            // Edge taps step previous/next; center tap opens preview or retries the incomplete scan.
             if pos.x < stage_area.left() + stage_area.width() * 0.25 {
                 bp.media.step = -1;
             } else if pos.x > stage_area.right() - stage_area.width() * 0.25 {
@@ -9937,6 +10055,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
                 bp.media.open_fullscreen(&mut bp.focus, shot_id);
                 ui.ctx().request_repaint();
                 return f.view.height();
+            } else if retry_shot_scan {
+                bp.media.refresh = true;
             }
         } else if show_play {
             play_origin = shot_id;
@@ -9945,7 +10065,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
             bp.media.open_fullscreen(&mut bp.focus, shot_id);
             ui.ctx().request_repaint();
             return f.view.height();
-        } else if bp.media.failed || bp.media.shot_error.is_some() {
+        } else if retry_shot_scan || bp.media.failed || bp.media.shot_error.is_some() {
             bp.media.refresh = true;
         }
     }
@@ -10005,6 +10125,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
 
     let gallery = &mut bp.media;
     gallery.update(f.app, ui.ctx(), id, toggle, cycle_sort, next_tab);
+    let local_scan_status = all_game_shot_scan_notice(
+        gallery.same_scope(f.app, id), id, gallery.tab, gallery.failed, gallery.album.as_ref(),
+    );
     let p = ui.painter().with_clip_rect(stage_area.intersect(ui.clip_rect()));
     let title = f
         .app
@@ -10015,11 +10138,13 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     let title = if gallery.shared { t!("Shared local screenshots") } else { title };
     let y = stage_area.top() + 23.0 * s;
     paint::line(&p, pos2(stage_area.left(), y), Align2::LEFT_CENTER, title, w::font_semibold(28.0 * s), f.t.text, title_w);
+    let retry_label = local_scan_status.filter(|_| gallery.pending.is_none())
+        .map(|message| format!("{} · {} ({})", message, t!("Retry"), "Y"));
     paint::line(
         &p,
         pos2(stage_area.left(), y + 22.0 * s),
         Align2::LEFT_CENTER,
-        t!("Local media only (never modifies Steam VDF)"),
+        retry_label.as_deref().unwrap_or(t!("Local media only (never modifies Steam VDF)")),
         w::font(13.0 * s),
         f.t.text_dim,
         stage_area.width(),
@@ -10094,6 +10219,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId) -
     } else {
         let text = if gallery.pending.is_some() {
             t!("Loading…")
+        } else if let Some(message) = local_scan_status {
+            message
         } else if gallery.failed {
             t!("Unable to load local screenshots")
         } else if gallery.shot_error.is_some() || album.is_some() {
@@ -11080,9 +11207,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let view_mode = bp.media.view_mode;
     let partial_cloud = !page_items.is_empty() && matches!(cloud_coverage,
         CloudGalleryCoverage::Offline | CloudGalleryCoverage::Pending(_) | CloudGalleryCoverage::Failed(_) | CloudGalleryCoverage::Bounded { .. });
-    let cloud_status_h = if partial_cloud { (44.0 * scale).max(44.0).min(area.height().max(0.0)) } else { 0.0 };
-    let grid_area = Rect::from_min_max(pos2(area.left(), area.top() + cloud_status_h), area.max);
-    let viewport_top = cloud_status_h + match view_mode {
+    let local_status = all_game_shot_scan_notice(same, id, bp.media.tab, bp.media.failed, bp.media.album.as_ref());
+    let local_status_row = !page_items.is_empty() && local_status.is_some();
+    let status_rows = usize::from(partial_cloud) + usize::from(local_status_row);
+    let status_row_h = (44.0 * scale).max(44.0)
+        .min(area.height().max(0.0) / status_rows.max(1) as f32);
+    let status_h = status_rows as f32 * status_row_h;
+    let grid_area = Rect::from_min_max(pos2(area.left(), area.top() + status_h), area.max);
+    let viewport_top = status_h + match view_mode {
         steam_skin_views::MediaViewMode::Grid => {
             area.top() + steam_skin_views::MEDIA_GRID_TOP_OFFSET_CSS * scale
         }
@@ -11096,9 +11228,12 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let grid_p = p.with_clip_rect(grid_clip);
     // Return focus and paint use the same visible Retry button admission.
     let cloud_failed = matches!(cloud_coverage, CloudGalleryCoverage::Failed(_));
-    let local_retry = media_retry_enabled(browse, same, bp.media.pending.is_some(), bp.media.failed, bp.media.shot_error);
+    let local_retry = media_retry_enabled(
+        browse, same, bp.media.pending.is_some(), bp.media.failed || local_status.is_some(), bp.media.shot_error,
+    );
     let cloud_retry = browse && same && cloud_failed;
     let mut retry_cloud_requested = false;
+    let mut retry_local_requested = false;
     let retry_rect = (page_items.is_empty() && (local_retry || cloud_retry))
         .then(|| {
             let size = vec2((260.0 * scale).min(viewport.width()), (48.0 * scale).max(44.0));
@@ -11107,9 +11242,30 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             Rect::from_center_size(center, size)
         }).filter(|rect| media_d01_visible(ui, *rect, grid_clip));
 
-    if partial_cloud {
+    if local_status_row {
         let status_rect = Rect::from_min_size(pos2(viewport.left(), area.top()),
-            vec2(viewport.width(), cloud_status_h)).intersect(p.clip_rect());
+            vec2(viewport.width(), status_row_h));
+        let clip = status_rect.intersect(p.clip_rect());
+        let message = format!("{} · {}", t!("Screenshots"), local_status.unwrap_or_default());
+        let retry_width = (150.0 * scale).min(status_rect.width() * 0.40);
+        let retry = Rect::from_min_max(pos2(status_rect.right() - retry_width, status_rect.top()), status_rect.max);
+        let show_retry = local_retry && media_d01_visible(ui, retry, clip);
+        let message_width = if show_retry { retry.left() - status_rect.left() } else { status_rect.width() };
+        paint::line(&p.with_clip_rect(clip), status_rect.left_center(), Align2::LEFT_CENTER, &message,
+            w::font(16.0 * scale), steam_skin_views::STEAM_TEXT_SECONDARY, message_width);
+        if show_retry {
+            // Separate from cloud Retry and retired when owner/login/visit changes.
+            let retry_id = Id::unique(("bp-local-shot-scan-retry", scope.owner, scope.login, scope.visit));
+            let hit = super::super::steam_ui::primitives::sp_button(ui, &mut bp.focus, retry_id,
+                retry, clip, None, t!("Retry"), super::super::steam_ui::primitives::SpButtonKind::Neutral, None, scale);
+            retry_local_requested = hit.activated && !bp.focus.moved && !f.lb && !f.rb
+                && !f.x && !f.y && !f.start && f.lt == f.rt;
+        }
+    }
+    if partial_cloud {
+        let y = area.top() + if local_status_row { status_row_h } else { 0.0 };
+        let status_rect = Rect::from_min_size(pos2(viewport.left(), y),
+            vec2(viewport.width(), status_row_h)).intersect(p.clip_rect());
         let message = cloud_coverage_message(cloud_coverage).unwrap_or_default();
         let retry_width = (150.0 * scale).min(status_rect.width() * 0.40);
         let retry = Rect::from_min_max(pos2(status_rect.right() - retry_width, status_rect.top()), status_rect.max);
@@ -11181,7 +11337,7 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         let gone = bp.focus.current;
         focused_pos = bp.media.steam_shelf_focus_origin.as_ref()
             .filter(|(id, _, _)| Some(*id) == gone).and_then(|(_, origin, previous)| {
-                let album = bp.media.album.as_ref()?;
+                let album = bp.media.album.as_ref().filter(|a| !a.incomplete_game_shots)?;
                 let candidate = origin.exact_or_distinct(album, *previous)?;
                 steam_shelf_position(&page_items, album.tile_focus_id(candidate.requested_index(album)?))
             });
@@ -11585,14 +11741,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             let h=super::super::steam_ui::primitives::sp_button(ui,&mut bp.focus,shot_id,retry_rect,grid_clip,
                 None,t!("Retry"),super::super::steam_ui::primitives::SpButtonKind::Neutral,None,scale);
             if h.activated && !bp.focus.moved {
-                if local_retry { bp.media.refresh = true; }
+                if local_retry { retry_local_requested = true; }
                 if cloud_retry && requested_tab.is_none() && !f.x && !f.y && !f.start && f.lt == f.rt {
                     retry_cloud_requested = true;
                 }
             }
         }
-        let local_text = if show_loading_grid || bp.media.failed || bp.media.shot_error.is_some() {
-            Some(steam_media_empty_message(bp.media.tab, show_loading_grid, bp.media.failed, bp.media.shot_error))
+        let local_text = if show_loading_grid {
+            Some(t!("Loading…"))
+        } else if local_status.is_some() {
+            local_status
+        } else if same && (bp.media.failed || bp.media.shot_error.is_some()) {
+            Some(steam_media_empty_message(bp.media.tab, false, bp.media.failed, bp.media.shot_error))
         } else { None };
         let text = match (local_text, cloud_coverage_message(cloud_coverage)) {
             (Some(local), Some(cloud)) => format!("{} · {local} / {cloud}", t!("Local media")),
@@ -12395,6 +12555,14 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
             }
             ui.ctx().request_repaint();
         }
+    }
+
+    if retry_local_requested && next_tab.is_none() && !toggle && !cycle_sort
+        && !bp.media.media_modal_open() && bp.media.same_scope(f.app, id)
+        && bp.media.pending.is_none()
+    {
+        bp.media.refresh = true;
+        ui.ctx().request_repaint();
     }
 
     // Only the still-present, same query failed page may be retired. Keep
@@ -13851,6 +14019,7 @@ mod tests {
             let album = Album {
                 // Only a synthetic root handle is needed for constructing identity paths.
                 dir: Some(Arc::new(inert_gallery_handle())), path: "/synthetic".into(),
+                incomplete_game_shots: false,
                 game_shots: vec![], recordings_dir: None, recordings_path: None,
                 names: vec!["a.png".into(), "z.png".into()], thumb_stamps: vec![Some(newest),Some(oldest)],
                 modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(5),SystemTime::UNIX_EPOCH],
@@ -14009,6 +14178,7 @@ mod tests {
     fn w52_media_duplicate_title_is_stable_after_reorder_without_path_disclosure() {
         let mut album = Album {
             dir: Some(Arc::new(tempfile::tempfile().unwrap())), path: PathBuf::from("synthetic-private-root"),
+            incomplete_game_shots: false,
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["frame.png".into(), "frame\u{200b}.png".into()],
             thumb_stamps: vec![Some(FileStamp(1, 2, 3, 4, 5, (0,0))), Some(FileStamp(1, 3, 3, 4, 5, (0,0)))],
@@ -14082,7 +14252,7 @@ mod tests {
     #[test]
     fn w33_media_d01_gallery_origin_rechecks_the_original_stamp_after_reorder() {
         let mut album = Album {
-            dir: None, path: PathBuf::new(), game_shots: Vec::new(), recordings_dir: None,
+            dir: None, path: PathBuf::new(), incomplete_game_shots: false, game_shots: Vec::new(), recordings_dir: None,
             recordings_path: None, names: vec!["old".into(), "card".into()],
             thumb_stamps: vec![None, Some(FileStamp(1, 2, 3, 4, 5, (0, 0)))], modified: Vec::new(), display_times: vec![MediaTime::Unknown; 2],
             sizes: Vec::new(), durations: Vec::new(), sources: vec![EntrySource::Primary; 2],
@@ -14100,6 +14270,7 @@ mod tests {
         use super::*;
         Album {
             dir: Some(Arc::new(File::open(root).unwrap())), path: root.to_path_buf(),
+            incomplete_game_shots: false,
             game_shots: Vec::new(), recordings_dir: None, recordings_path: None,
             names: vec!["a.mp4".into(), "b.mp4".into()],
             thumb_stamps: stamps.into_iter().map(Some).collect(),
@@ -14622,8 +14793,9 @@ mod tests {
             image::RgbaImage::from_pixel(6, 4, image::Rgba([25, 40 + 18 * i as u8, 50, 255]))
                 .save(&path).unwrap();
         }
-        // A real sidecar is consumed for the first card. A corrupt sidecar, symlink,
-        // stale sidecar, and missing sidecars all use their own full image instead.
+        // None of these sidecars carries content proof. A newer well-formed
+        // but unrelated CMYK image is rejected just like corrupt, linked or
+        // stale sidecars; decode each card's own admitted original.
         std::fs::write(mini(0), steam_skin_views::RE5_TEST_CMYK_JPEG).unwrap();
         std::fs::write(mini(1), b"corrupt sidecar").unwrap();
         symlink(full(0), mini(2)).unwrap();
@@ -14640,6 +14812,7 @@ mod tests {
         );
         assert_eq!(rows.len(), PAGE_SIZE);
         let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut cache = CardThumbCache::default();
         for _ in 0..PAGE_SIZE.div_ceil(CARD_THUMB_WORKERS) {
             let mut jobs = Vec::new();
@@ -14652,13 +14825,8 @@ mod tests {
             for (index, key, tx) in jobs.into_iter().rev() {
                 let image = decode_card_thumb(album.entry_dir(index).unwrap().0, key).unwrap();
                 let px = image.pixels[0];
-                if index == 0 {
-                    assert_eq!(image.size, [4, 3]);
-                    assert!(px.r() > 240 && px.g() < 16 && px.b() < 16, "{px:?}");
-                } else {
-                    assert_eq!(image.size, [6, 4]);
-                    assert_eq!(px, Color32::from_rgb(25, 40 + 18 * index as u8, 50));
-                }
+                assert_eq!(image.size, [6, 4]);
+                assert_eq!(px, Color32::from_rgb(25, 40 + 18 * index as u8, 50));
                 tx.send(Ok(image)).unwrap();
             }
             cache.poll(&ctx);
@@ -14667,7 +14835,219 @@ mod tests {
             cache.get_or_request(row.thumb.as_ref().unwrap(), |_| panic!("visible card was dropped"))
                 .texture().unwrap().0
         }).collect();
-        assert_eq!(ids.len(), PAGE_SIZE);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        textures.with_frame(&mut out, |frame, _| {
+            assert_eq!(ids.len(), PAGE_SIZE);
+            for row in &rows {
+                let id = cache.get_or_request(row.thumb.as_ref().unwrap(), |_| panic!("visible card was dropped"))
+                    .texture().unwrap().0;
+                let uploaded = frame.image(id).expect("admitted original pixels uploaded");
+                assert_eq!(uploaded.size, [6, 4]);
+                assert_eq!(uploaded.pixels[0], Color32::from_rgb(25, 40 + 18 * row.index as u8, 50));
+            }
+        });
+        // The CMYK decoder remains independently covered, including when a
+        // CMYK file itself is the verified original rather than a sidecar.
+        let jpeg = dir.join("cmyk.jpg");
+        std::fs::write(&jpeg, steam_skin_views::RE5_TEST_CMYK_JPEG).unwrap();
+        let cmyk_key = CardThumbKey { path: jpeg.clone(), stamp: stamp(&std::fs::metadata(jpeg).unwrap()).unwrap() };
+        let dir = open_game_shot_dir(&dir).unwrap();
+        let original_cmyk = decode_card_thumb(&dir, &cmyk_key).unwrap();
+        let px = original_cmyk.pixels[0];
+        assert_eq!(original_cmyk.size, [4, 3]);
+        assert!(px.r() > 240 && px.g() < 16 && px.b() < 16, "{px:?}");
+        drop(cache);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        textures.with_frame(&mut out, |_, out| {
+            assert!(ids.iter().all(|id| out.textures_delta.free.contains(id)));
+        });
+    }
+
+    #[test]
+    fn w53_m33i_local_shot_shelf_distinguishes_empty_partial_and_unavailable() {
+        use super::*;
+        use std::io::{Error, ErrorKind};
+        let temp = tempfile::tempdir().unwrap();
+        let remote = |owner| source(temp.path(), owner, 0, false, || unreachable!()).unwrap().1;
+        let a = location(temp.path(), 7, 42).unwrap();
+        let b = location(temp.path(), 7, 43).unwrap();
+        let other = location(temp.path(), 8, 45).unwrap();
+        let read = |fail_a, fail_b| {
+            scan_filtered_with_game_dir_open(temp.path(), 7, 0, false, SortOrder::Name, MediaTab::Screenshots,
+                None, None, &mut ViewerDirs::default(), &|| true, &|p| {
+                    match p.file_name().and_then(|n| n.to_str()) {
+                        Some("42") if fail_a => Err(ErrorKind::PermissionDenied.into()),
+                        Some("43") if fail_b => Err(Error::from_raw_os_error(libc::EIO)),
+                        Some("45") => panic!("other owner directory was opened"),
+                        _ => open_game_shot_dir(p),
+                    }
+                })
+        };
+        assert!(read(false, false).unwrap().is_none()); // No remote yet.
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("other-user.png"), b"never selected").unwrap();
+        std::fs::create_dir_all(remote(7).join("44")).unwrap(); // No screenshots directory.
+        assert!(read(false, false).unwrap().is_none());
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        assert!(read(false, false).unwrap().is_none()); // Actual verified empty app directories.
+        let error = read(true, true).err().expect("no verified source cannot masquerade as empty");
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(all_game_shot_scan_notice(true, 0, MediaTab::Screenshots, true, None),
+            Some(t!("Unavailable")));
+        let partial_empty = read(true, false).unwrap().unwrap();
+        assert!(partial_empty.incomplete_game_shots && partial_empty.names.is_empty());
+        assert_eq!(all_game_shot_scan_notice(true, 0, MediaTab::Screenshots, false, Some(&partial_empty)),
+            Some(t!("Scan incomplete")));
+        assert_eq!(all_game_shot_scan_notice(false, 0, MediaTab::Screenshots, false, Some(&partial_empty)), None);
+        assert_eq!(all_game_shot_scan_notice(true, 0, MediaTab::Clips, false, Some(&partial_empty)), None);
+        assert_eq!(all_game_shot_scan_notice(true, 43, MediaTab::Screenshots, false, Some(&partial_empty)), None);
+
+        let private = a.join("hidden-by-denial.png");
+        let visible = b.join("available.png");
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([1, 2, 3, 255])).save(&private).unwrap();
+        image::RgbaImage::from_pixel(6, 4, image::Rgba([4, 5, 6, 255])).save(&visible).unwrap();
+        let previous = read(false, false).unwrap().unwrap();
+        let inspected = MediaD01Origin::capture(&previous,
+            (0..previous.names.len()).find(|&i| previous.entry_path(i).as_ref() == Some(&private)).unwrap()).unwrap();
+        let mut partial = read(true, false).unwrap().unwrap();
+        assert!(partial.incomplete_game_shots);
+        assert_eq!(partial.names.len(), 1);
+        assert_eq!(partial.entry_path(0), Some(visible.clone()));
+        assert!(partial.lost_selection_in_partial_game_shots(true, None, true, Some(&inspected)));
+        assert!(partial.lost_selection_in_partial_game_shots(true, Some(0), true, None),
+            "a replacement at the same path without the inspected witness is not a selection");
+        partial.clear_trim_selection();
+        assert!(partial.inspected.is_none() && partial.selected_id.is_none() && partial.entry_path(partial.at).is_none());
+        let recovered = read(false, false).unwrap().unwrap();
+        assert!(!recovered.incomplete_game_shots);
+        assert_eq!(recovered.names.len(), 2);
+        assert!(inspected.requested_index(&recovered).is_some());
+    }
+
+    #[test]
+    fn w53_m33i_local_shot_shelf_drops_replaced_source_and_retired_account_reply() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let a = location(root, 7, 42).unwrap();
+        let b = location(root, 7, 43).unwrap();
+        for (path, name) in [(&a, "old.png"), (&b, "stays.png")] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join(name), b"synthetic file metadata").unwrap();
+        }
+        let opens = std::cell::Cell::new(0);
+        let partial = scan_filtered_with_game_dir_open(root, 7, 0, false, SortOrder::Name, MediaTab::Screenshots,
+            None, None, &mut ViewerDirs::default(), &|| true, &|path| {
+                let held = open_game_shot_dir(path)?;
+                if path.file_name().is_some_and(|name| name == "screenshots") {
+                    let count = opens.replace(opens.get() + 1);
+                    if count == 0 {
+                        // Entry paths change while the worker still holds the old fd.
+                        std::fs::rename(&a, a.with_file_name("retired-fixture"))?;
+                        std::fs::create_dir(&a)?;
+                        std::fs::write(a.join("replacement.png"), b"different synthetic fixture")?;
+                    }
+                }
+                Ok(held)
+            }).unwrap().unwrap();
+        assert!(partial.incomplete_game_shots);
+        assert_eq!(partial.names, [std::ffi::OsString::from("stays.png")]);
+        let (tx, rx) = oneshot::channel();
+        let mut gallery = Gallery { scope: Some((7, 0, root.to_owned())), scope_login_epoch: 2,
+            album: Some(partial), pending: Some(rx), ..Default::default() };
+        assert!(gallery.matches_login(7, 0, root, 2));
+        assert!(!gallery.matches_login(8, 0, root, 3));
+        gallery.reset_for_scope_change(&mut Default::default());
+        assert!(gallery.album.is_none() && gallery.pending.is_none() && gallery.texture.is_none());
+        assert!(tx.send(Reply::Scan(Err(std::io::ErrorKind::PermissionDenied.into()), None)).is_err(),
+            "a late directory error must not turn a different user's shelf unavailable");
+        let retired = scan_filtered_with_game_dir_open(root, 7, 0, false, SortOrder::Name, MediaTab::Screenshots,
+            None, None, &mut ViewerDirs::default(), &|| false, &|_| panic!("retired read attempted an open"));
+        assert_eq!(retired.err().unwrap().kind(), std::io::ErrorKind::Interrupted);
+        assert!(all_game_shot_scan_notice(false, 0, MediaTab::Screenshots, true, None).is_none());
+    }
+
+    #[test]
+    fn w53_m33i_grid_list_and_fullscreen_keep_original_pixels_across_sidecar_replacement() {
+        use super::*;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = location(temp.path(), 7, 42).unwrap();
+        let thumbs = dir.join("thumbnails");
+        std::fs::create_dir_all(&thumbs).unwrap();
+        let path = dir.join("shot.png");
+        let sidecar = thumbs.join("shot.png");
+        let write = |path: &Path, color: [u8; 4]| image::RgbaImage::from_pixel(720, 360, image::Rgba(color))
+            .save(path).unwrap();
+        let green = [25, 160, 50, 255];
+        let blue = [20, 71, 230, 255];
+        write(&path, green);
+        std::fs::copy(&path, &sidecar).unwrap(); // Matching but untrusted.
+        let scan = || scan_filtered_with_recordings(
+            temp.path(), 7, 0, false, SortOrder::Name, MediaTab::Screenshots, None,
+        ).unwrap().unwrap();
+        let mut g = Gallery { album: Some(scan()), tab: MediaTab::Screenshots, ..Default::default() };
+        let key = |g: &mut Gallery| g.page_paint(true, 0, "All Games", steam_album_window(1), 1)
+            .rows[0].thumb.clone().unwrap();
+        g.view_mode = steam_skin_views::MediaViewMode::Grid;
+        let original_key = key(&mut g);
+        let thumbnail = |g: &Gallery, key: &CardThumbKey| decode_card_thumb(
+            g.album.as_ref().unwrap().entry_dir(0).unwrap().0, key);
+        let first = thumbnail(&g, &original_key).unwrap();
+        assert_eq!(first.size, [512, 256]);
+        assert_eq!(first.pixels[0], Color32::from_rgb(green[0], green[1], green[2]));
+
+        std::fs::write(&sidecar, steam_skin_views::RE5_TEST_CMYK_JPEG).unwrap(); // replacement newer/unrelated
+        g.view_mode = steam_skin_views::MediaViewMode::List;
+        g.album = Some(scan());
+        g.page_paint = None;
+        assert_eq!(key(&mut g), original_key);
+        let second = thumbnail(&g, &original_key).unwrap();
+        assert_eq!(second.size, first.size);
+        assert_eq!(second.pixels, first.pixels);
+        let full_view = |g: &mut Gallery| {
+            let album = g.album.as_mut().unwrap();
+            let origin = MediaD01Origin::capture(album, 0).unwrap();
+            album.load_d01_target(&origin).unwrap().unwrap()
+        };
+        let full = full_view(&mut g);
+        assert_eq!(full.size, [720, 360]);
+        assert_eq!(full.pixels[0], first.pixels[0]);
+
+        let replacement = dir.join("new.png");
+        write(&replacement, blue);
+        std::fs::rename(replacement, &path).unwrap();
+        assert!(matches!(thumbnail(&g, &original_key), Err(CardThumbError::Unreadable)));
+        g.album = Some(scan());
+        g.page_paint = None;
+        let changed_key = key(&mut g);
+        assert_ne!(changed_key, original_key);
+        let changed = thumbnail(&g, &changed_key).unwrap();
+        assert_eq!(changed.pixels[0], Color32::from_rgb(blue[0], blue[1], blue[2]));
+        assert_eq!(full_view(&mut g).pixels[0], changed.pixels[0]);
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut cache = CardThumbCache::default();
+        let mut late = None;
+        cache.begin_window(7, &[&original_key]);
+        assert_eq!(cache.get_or_request(&original_key, |tx| late = Some(tx)), CardThumb::Pending);
+        cache.after_scan();
+        cache.begin_window(8, &[&changed_key]);
+        assert_eq!(cache.get_or_request(&changed_key, |tx| tx.send(Ok(changed)).unwrap()), CardThumb::Pending);
+        late.unwrap().send(Ok(first)).unwrap();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            cache.poll_checked(ui.ctx(), |key| key == &changed_key);
+        });
+        textures.with_frame(&mut out, |frame, _| {
+            assert_eq!(cache.ready.len(), 1);
+            let (id, size) = cache.get_or_request(&changed_key, |_| panic!("replacement discarded")).texture().unwrap();
+            assert_eq!(size, [512, 256]);
+            assert_eq!(frame.image(id).unwrap().pixels[0], Color32::from_rgb(blue[0], blue[1], blue[2]));
+        });
+        drop(cache);
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        textures.finish(&mut out);
     }
 
     #[test]
@@ -14892,7 +15272,7 @@ mod tests {
     #[test]
     fn cloud_media_merge_owner_game_and_ambiguous_identity_are_fail_closed() {
         let mut album = Album {
-            dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
             display_times: vec![MediaTime::Modified(12345)], sizes: vec![321], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
@@ -15076,7 +15456,7 @@ mod tests {
         let source = client::hub::FilePage { total: 2, items: vec![cloud_fixture(1, 42, owner),
             cloud_fixture(2, 42, owner + 1)] };
         let mut album = Album {
-            dir: None, path: PathBuf::from("/synthetic/screenshots"), game_shots: Vec::new(),
+            dir: None, path: PathBuf::from("/synthetic/screenshots"), incomplete_game_shots: false, game_shots: Vec::new(),
             recordings_dir: None, recordings_path: None, names: vec!["shot.png".into()],
             thumb_stamps: vec![None], modified: vec![SystemTime::UNIX_EPOCH + Duration::from_secs(12345)],
             display_times: vec![MediaTime::Modified(12345)], sizes: vec![320], durations: vec![None], sources: vec![EntrySource::Primary], at: 0,
@@ -18866,6 +19246,7 @@ mod tests {
         let mixed = Album {
             dir: Some(shots_dir),
             path: shots_path,
+            incomplete_game_shots: false,
             game_shots: Vec::new(),
             recordings_dir: Some(recordings_dir),
             recordings_path: Some(recordings_path),
@@ -19018,6 +19399,7 @@ mod tests {
         let mut album = Album {
             dir: None,
             path: dir.path().join("shots"),
+            incomplete_game_shots: false,
             game_shots: Vec::new(),
             recordings_dir: Some(rec_fd),
             recordings_path: Some(rec_dir.clone()),
@@ -19401,6 +19783,7 @@ mod tests {
         let album = Album {
             dir: Some(Arc::new(File::open(&shot_dir).unwrap())),
             path: shot_dir,
+            incomplete_game_shots: false,
             game_shots: Vec::new(),
             recordings_dir: Some(Arc::new(File::open(&rec_dir).unwrap())),
             recordings_path: Some(rec_dir),
