@@ -4368,6 +4368,15 @@ struct LibraryGridFocusScope {
     login: u64,
 }
 
+// A one-frame paint receipt, not an action or a substitute for a real card anchor.
+#[derive(Clone)]
+struct ColdClearPaint {
+    frame: u64,
+    scope: LibraryGridFocusScope,
+    tab: LibraryTab,
+    filters: FilterDraft,
+}
+
 fn collection_back_id(key: &CollectionKey, scope: Option<LibraryGridFocusScope>) -> Id {
     Id::unique(("bp-steam-lib-collection-back", key, scope.map(|s| (s.parent, s.login))))
 }
@@ -5094,6 +5103,13 @@ fn draw_capsule_grid(
     let returning = interactive && cached.as_ref().is_some_and(|old|
         old.is_detail_return(scope, model.active_tab, collection, bp.focus.current));
     let old = cached.filter(|old| returning || old.matches(scope, model.active_tab, collection));
+    let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+    let cold_key = Id::unique(("bp-library-cold-clear", bp.in_game(), ui.ctx().viewport_id()));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let cold_scope = scope.filter(|_| interactive && model.active_tab.has_gap16_filter_sheet() && !bp.in_game()
+        && collection.is_none() && input.returned_collection.is_none() && model.search_query.is_empty()
+        && !model.loading_library && !model.offline_library_empty && model.active_filter_count > 0
+        && old.as_ref().is_none_or(|old| old.focused.is_none()));
     if returning {
         // Neither the Back edge nor an overlapping contact belongs to the
         // returned grid, even if a new card already occupies the old rect.
@@ -5119,6 +5135,19 @@ fn draw_capsule_grid(
         } else {
             let mut activation = LibraryCardActivation::begin(bp, ui, input, model, "empty-capsules", false);
             let result = draw_empty_state(bp, ui, left, top, width, clip.intersect(input.view), model, s, &mut activation);
+            // Record only the Clear button the real painter actually registered and fully
+            // presented. Its focus may still be assigned by the host at the end of this pass.
+            let receipt = cold_scope.and_then(|scope| {
+                if result.1.is_some() || !bp.focus.exists(clear)
+                    || !activation.paint.current.complete.get(&clear).is_some_and(|r| ui.clip_rect().contains_rect(*r))
+                { return None; }
+                let EmptyClearSelection::Steam(filters) = activation.paint.current.empty_clear.as_ref()? else { return None };
+                Some(ColdClearPaint { frame, scope, tab: model.active_tab, filters: filters.clone() })
+            });
+            ui.data_mut(|d| match receipt {
+                Some(receipt) => d.insert_temp(cold_key, receipt),
+                None => d.remove::<ColdClearPaint>(cold_key),
+            });
             activation.finish(ui);
             result
         };
@@ -5235,7 +5264,22 @@ fn draw_capsule_grid(
     } else {
         None
     };
-    let mut replaced = resumed.is_some() || reflow_source.is_some();
+    // Cache keys and frame numbers were read before entering the Context data lock.
+    // Keep the previous paint through this whole frame (including repeat sizing
+    // passes). Only an interactive pass may use it, and it expires after one frame.
+    let prior_clear = ui.data_mut(|d| {
+        let prior = d.get_temp::<ColdClearPaint>(cold_key);
+        if prior.as_ref().is_some_and(|p| frame.saturating_sub(p.frame) > 1) {
+            d.remove::<ColdClearPaint>(cold_key);
+        }
+        prior
+    });
+    let from_clear = bp.focus.current == Some(clear) && !bp.focus.by_pointer
+        && quiet_grid_refill(bp, ui, input) && !manual_scroll && resumed.is_none()
+        && prior_clear.is_some_and(|p| frame.checked_sub(1) == Some(p.frame)
+            && Some(p.scope) == cold_scope && p.tab == model.active_tab
+            && p.filters == FilterDraft::from_model(model));
+    let mut replaced = resumed.is_some() || reflow_source.is_some() || from_clear;
     if let Some((id, _)) = resumed {
         bp.focus.take_press();
         bp.focus.suppress_drawer_pointer();
@@ -5293,6 +5337,7 @@ fn draw_capsule_grid(
     // Registration pass (register visible rows + 1 neighbor row + row 0 + jump target for D-pad).
     let mut visible_cells: Vec<(usize, Rect, Hit)> = Vec::new();
     let mut action = None;
+    let mut first_presented = None;
 
     let ranges = plan.registration_ranges(top, clip, card_size.y, date_h, row_h,
         focused_row, jump.and_then(|id| plan.index_of(id)));
@@ -5325,13 +5370,33 @@ fn draw_capsule_grid(
             // generic focus reveal undo the manual-scroll priority either.
             bp.focus.moved = false;
         }
-        let allowed = activation.allow(bp, ui, item.focus_id.with(item.app_id), hit_rect, paint_clip, &hit);
+        let key = item.focus_id.with(item.app_id);
+        let allowed = activation.allow(bp, ui, key, hit_rect, paint_clip, &hit);
+        if from_clear && first_presented.is_none() && activation.paint.current.complete.contains_key(&key)
+            && bp.focus.exists(item.focus_id)
+        {
+            first_presented = Some(item.focus_id);
+        }
         if allowed && !returning && !replaced && action.is_none() && recovering != Some(item.focus_id) {
             action = collection_member_action(model, item.focus_id, LibraryAction::OpenGame(item.app_id));
         }
         if near {
             visible_cells.push((idx, rect, hit));
         }
+    }
+
+    // The vanished Clear shares Place::Page with persistent tabs. Keeping its ID
+    // would make Focus::end choose their geometric neighbour before the grid's
+    // preferred card. Retire it only if registration did not hand focus to a new
+    // pointer target; leave the host to assign/reveal the first actual result.
+    if from_clear && bp.focus.current == Some(clear)
+        && let Some(first) = first_presented
+    {
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        bp.focus.current = None;
+        bp.preferred = Some(first);
+        ui.ctx().request_repaint();
     }
 
     // A simultaneous RT/LT keeps its navigation but did not authorize an OpenGame.
@@ -9886,6 +9951,145 @@ mod tests {
             assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), None);
             assert_eq!(frame(&mut bp, &empty, false, vec![edge(true)]), None);
             assert_eq!(frame(&mut bp, &empty, false, vec![edge(false)]), Some(LibraryAction::ExitCollection));
+        }
+    }
+
+    // Drive the same rail, empty body, card registration and Focus::end as the host.
+    // The pre-end ID distinguishes an explicit transfer from a coincidental default.
+    #[allow(clippy::too_many_arguments)]
+    fn cold_library_frame(ctx: &egui::Context, bp: &mut BigPicture, view: Rect, scale: f32,
+        model: &LibraryModel, state: &client::state::State, dir: Option<Dir>, press: bool,
+        covered: bool, events: Vec<egui::Event>) -> (Option<LibraryAction>, Option<Id>)
+    {
+        let mut observed = (None, None);
+        let theme = Theme::default();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(view), focused: true, events, ..Default::default()
+        }, |ui| {
+            let mut page = ui.new_child(egui::UiBuilder::new().max_rect(view));
+            page.set_clip_rect(view);
+            bp.preferred = None;
+            if covered { page.disable(); bp.focus.pause_frame(); }
+            else { bp.focus.begin(&page, dir, press); }
+            let mut input = base_draw_input(view, &theme);
+            input.scale = scale;
+            input.family_state = Some(state);
+            let (_, action) = draw_inner(bp, &mut page, input, model);
+            observed = (action, bp.focus.current);
+            let first: Vec<_> = bp.preferred.into_iter().collect();
+            bp.focus.end(&first, model.active_tab.id());
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+        if !covered && !model.search_open && model.active_filter_count == 2 {
+            let label = applied_filter_label(model).expect("committed filter badge");
+            assert!(flatten_clipped_shapes(&out.shapes).iter().any(|s| matches!(s,
+                Shape::Text(t) if t.galley.text() == label.as_str())),
+                "empty and refilled pages must both paint the same applied count");
+        }
+        observed
+    }
+
+    fn cold_refill_model(empty: &LibraryModel, screen: Rect) -> LibraryModel {
+        let mut full = empty.clone();
+        full.games = multirow_fixture(screen).0.games;
+        for game in &mut full.games {
+            game.installed = true;
+            game.deck_badge = CapsuleDeckBadge::Verified;
+        }
+        full.counts.all_games = full.games.len();
+        full.counts.installed = full.games.len();
+        full
+    }
+
+    fn pad_to_empty_clear(ctx: &egui::Context, bp: &mut BigPicture, screen: Rect, scale: f32,
+        empty: &LibraryModel, state: &client::state::State) -> Rect
+    {
+        let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+        assert!(empty.games.is_empty());
+        bp.focus.current = Some(empty.active_tab.id());
+        for _ in 0..2 {
+            assert_eq!(cold_library_frame(ctx, bp, screen, scale, empty, state,
+                None, false, false, vec![]).0, None);
+        }
+        assert!(bp.focus.exists(empty.active_tab.id()) && bp.focus.exists(clear));
+        assert_eq!(cold_library_frame(ctx, bp, screen, scale, empty, state,
+            Some(Dir::Down), false, false, vec![]).0, None);
+        assert_eq!(bp.focus.current, Some(clear), "the real registered Clear must own pad focus");
+        cold_library_frame(ctx, bp, screen, scale, empty, state, None, false, false, vec![]);
+        bp.focus.focused().expect("painted Clear").0
+    }
+
+    fn check_applied_cold_refill(ctx: &egui::Context, screen: Rect, scale: f32, empty: &LibraryModel) {
+        let state = w41_fixture_identity();
+        let mut bp = BigPicture::default();
+        let clear = pad_to_empty_clear(ctx, &mut bp, screen, scale, empty, &state);
+        let full = cold_refill_model(empty, screen);
+        let first = full.games[0].focus_id;
+        assert_eq!(applied_filter_label(empty), applied_filter_label(&full));
+        assert_eq!(full.active_filter_count, 2);
+        assert_eq!(cold_library_frame(ctx, &mut bp, screen, scale, &full, &state,
+            None, true, false, vec![]).0, None, "the old A is not a card action");
+        assert_eq!(bp.focus.current, Some(first));
+        assert!(!bp.focus.exists(Id::unique("bp-steam-lib-empty-clear-filters")));
+        let first_distance = bp.focus.focused().unwrap().0.center().distance_sq(clear.center());
+        // Inspect the real registered rectangles after the assertion; restore the
+        // original owner before sending the next real controller edge.
+        let closer = full.games.iter().skip(1).any(|item| {
+            bp.focus.current = Some(item.focus_id);
+            bp.focus.focused().is_some_and(|(r,_)| r.center().distance_sq(clear.center()) < first_distance)
+        });
+        bp.focus.current = Some(first);
+        assert!(closer, "same-scene proximity must not be equivalent to first result");
+        assert_eq!(cold_library_frame(ctx, &mut bp, screen, scale, &full, &state,
+            None, false, false, vec![]).0, None);
+        assert_eq!(cold_library_frame(ctx, &mut bp, screen, scale, &full, &state,
+            None, true, false, vec![]).0, Some(LibraryAction::OpenGame(full.games[0].app_id)));
+    }
+
+    #[test]
+    fn w53_cold_clear_refill_requires_the_same_live_paint_and_current_controller() {
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1536.0, 900.0));
+        for boundary in ["tab-focus", "owner", "login", "visit", "tab", "filter", "search", "covered", "release"] {
+            let ctx = egui::Context::default();
+            let mut bp = BigPicture::default();
+            let mut state = w41_fixture_identity();
+            let mut empty = sample_model(LibraryTab::Installed);
+            empty.games.clear();
+            empty.active_filter_count = 2;
+            empty.steamos_filter = SteamOsFilter::Compatible;
+            empty.install_scope = InstallScope::InstalledLocal;
+            let clear = pad_to_empty_clear(&ctx, &mut bp, view, 1.0, &empty, &state);
+            let mut full = cold_refill_model(&empty, view);
+            let mut events = vec![];
+            let mut nav = None;
+            match boundary {
+                "tab-focus" => nav = Some(Dir::Up),
+                "owner" => full.filter_scope.as_mut().unwrap().owner = 8,
+                "login" => state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 5 }),
+                "visit" => full.filter_scope.as_mut().unwrap().visit += 1,
+                "tab" => full.active_tab = LibraryTab::AllGames,
+                "filter" => full.selected_tag = Some("other committed selection".into()),
+                "search" => { full.search_open = true; full.search_query = "synthetic".into(); },
+                "covered" => {
+                    cold_library_frame(&ctx, &mut bp, view, 1.0, &empty, &state,
+                        None, false, true, vec![]);
+                }
+                "release" => {
+                    let button = |pressed| egui::Event::PointerButton { pos: clear.center(),
+                        button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+                    cold_library_frame(&ctx, &mut bp, view, 1.0, &empty, &state, None, false,
+                        false, vec![egui::Event::PointerMoved(clear.center()), button(true)]);
+                    events.push(button(false));
+                }
+                _ => unreachable!(),
+            }
+            let (action, before_end) = cold_library_frame(&ctx, &mut bp, view, 1.0, &full, &state,
+                nav, false, false, events);
+            assert_eq!(action, None, "{boundary}: no OpenGame or ClearFilters");
+            assert!(before_end.is_some(), "{boundary}: cold path must not retire the current owner");
+            if boundary == "tab-focus" {
+                assert!(LibraryTab::ALL.iter().any(|tab| Some(tab.id()) == bp.focus.current));
+            }
         }
     }
 
@@ -19033,6 +19237,14 @@ mod tests {
         model.steamos_filter = draft.steamos_filter;
         model.install_scope = draft.install_scope;
         assert_eq!(frame(&mut drawer, &model, 0.05), (None, true, vec![]));
+        // Continue the real scoped F3 Apply on the same egui Context. Only the
+        // host's synthetic catalog and committed count are supplied by the fixture.
+        model.active_filter_count = 2;
+        check_applied_cold_refill(&ctx, screen, 1.0, &model);
+        let mut installed = model.clone();
+        installed.active_tab = LibraryTab::Installed;
+        check_applied_cold_refill(&ctx, Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0)), 1.25, &installed);
+        clock.set(ctx.input(|i| i.time));
 
         let mut drawer = LibraryFilterDrawerState::new(0.0);
         assert_eq!(frame(&mut drawer, &model, 0.05), (None, false, vec![]));
