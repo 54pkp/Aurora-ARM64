@@ -5536,6 +5536,189 @@ fn paint_installed_manage_option(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect
         && complete_row_clip(rect, clip) && complete_row_clip(rect, ui.clip_rect())
 }
 
+// Keep these helpers at module scope. The installed-files body is a block
+// expression included inside the Properties painter. Its nested tests cannot
+// be discovered by the Rust test harness.
+#[derive(Clone, PartialEq, Eq)]
+struct InstalledCopy {
+    account: model::SteamId,
+    login_epoch: u64,
+    app: AppId,
+    visit: (u64, u64),
+    library: std::path::PathBuf,
+    folder: std::path::PathBuf,
+    bytes: u64,
+    updated: Option<u64>,
+    state: model::InstallState,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    volume: Option<local::odin_storage::LibraryId>,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct BrowseScope {
+    copy: InstalledCopy,
+    inventory_revision: u64,
+}
+
+fn installed_copy_folder_valid(copy: &InstalledCopy) -> bool {
+    copy.folder.is_absolute()
+        && copy.folder != copy.library
+        && copy.folder.starts_with(&copy.library)
+        && !copy.folder.components().any(|c| matches!(
+            c, std::path::Component::ParentDir | std::path::Component::CurDir
+        ))
+}
+
+fn installed_manage_location<'a>(
+    open: bool,
+    folder: &'a std::path::Path,
+    secondary: bool,
+    current: Option<&'a BrowseScope>,
+) -> Option<&'a std::path::Path> {
+    if !open { return None; }
+    if !secondary { return Some(folder); }
+    // The read-only row shares the live owner's current copy witness,
+    // not Browse's asynchronous result or any primary/default folder.
+    let copy = &current?.copy;
+    (copy.folder.as_path() == folder && installed_copy_folder_valid(copy))
+        .then_some(copy.folder.as_path())
+}
+
+// Stock info rows elide both captions at a fixed 55% value lane.
+// Keep that face when the real measured strings fit, otherwise use
+// the whole width and measured height for non-interactive text.
+fn installed_info_inline(width: f32, row_h: f32, scale: f32,
+    title: Vec2, value: Vec2) -> bool {
+    let inner = (width - 28.0 * scale).max(1.0);
+    value.x <= inner * 0.55 && title.x + value.x + 12.0 * scale <= inner
+        && title.y.max(value.y) <= row_h
+}
+fn installed_info_galleys(p: &egui::Painter, title: &str, value: &str, width: f32, s: f32)
+    -> [std::sync::Arc<egui::Galley>; 2] {
+    let pad = (14.0 * s).min(width.max(0.0) * 0.12);
+    let galley = |text: &str, font: egui::FontId| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
+            Color32::PLACEHOLDER, (width - 2.0 * pad).max(1.0));
+        job.wrap.break_anywhere = true;
+        p.layout_job(job)
+    };
+    [galley(title, w::font(SpTypography::FIELD_LABEL * s)),
+        galley(value, w::font(SpTypography::ACTIVITY_META * s))]
+}
+fn paint_installed_info_row(ui: &Ui, left: f32, top: f32, width: f32, row_h: f32,
+    clip: Rect, title: &str, value: &str, s: f32) -> f32 {
+    let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+    let title_size = p.layout_no_wrap(title.to_owned(), w::font(SpTypography::FIELD_LABEL * s),
+        Color32::PLACEHOLDER).size();
+    let value_size = p.layout_no_wrap(value.to_owned(), w::font(SpTypography::ACTIVITY_META * s),
+        Color32::PLACEHOLDER).size();
+    if installed_info_inline(width, row_h, s, title_size, value_size) {
+        let rect = Rect::from_min_size(pos2(left, top), vec2(width, row_h));
+        primitives::sp_row_info(&p, rect, title, value, s);
+        return rect.bottom();
+    }
+    let [label, info] = installed_info_galleys(&p, title, value, width, s);
+    let pad = (14.0 * s).min(width.max(0.0) * 0.12);
+    let inset = 6.0 * s;
+    let gap = 4.0 * s;
+    let h = (label.size().y + info.size().y + gap + 2.0 * inset).max(row_h);
+    let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
+    let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    let x = left + pad;
+    let value_top = top + inset + label.size().y + gap;
+    row_p.galley(pos2(x, top + inset), label, SpPalette::GREYNEUTRAL_12);
+    row_p.galley(pos2(x, value_top), info, SpPalette::HIGH_EMPHASIS);
+    row_p.line_segment([pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+        Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
+    rect.bottom()
+}
+
+#[cfg(test)]
+#[test]
+fn w53_installed_manage_location_tracks_current_copy_and_wraps_passively() {
+    use std::path::PathBuf;
+
+    let root = if cfg!(windows) { "X:/fixture" } else { "/fixture" };
+    let a = PathBuf::from(root).join("primary").join("SameLabel");
+    let b = PathBuf::from(root).join("secondary").join("SameLabel");
+    let primary = a.join("steamapps/common/PrimaryOnly");
+    let secondary = b.join("steamapps/common").join(format!(
+        "{}-SecondaryOnly", "\u{957f}\u{76ee}\u{5f55}".repeat(32)
+    ));
+    let live = BrowseScope { copy: InstalledCopy {
+        account: 77, login_epoch: 3, app: 4, visit: (5, 6),
+        library: b, folder: secondary.clone(), bytes: 256, updated: None,
+        state: model::InstallState::Installed,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        volume: None,
+    }, inventory_revision: 7 };
+    let mut wrong_copy = live.clone();
+    wrong_copy.copy.library = a;
+    wrong_copy.copy.folder = primary.clone();
+    let mut malformed = live.clone();
+    malformed.copy.folder = live.copy.library.join("../OldCopy");
+    let mut empty = live.clone();
+    empty.copy.folder = PathBuf::new();
+
+    // No current witness after invalidation, ownership change or
+    // occlusion; cancellation also suppresses a data-bearing frame.
+    assert_eq!(installed_manage_location(true, &primary, false, None), Some(primary.as_path()));
+    assert_eq!(installed_manage_location(true, &secondary, true, Some(&live)), Some(secondary.as_path()));
+    assert_eq!(installed_manage_location(false, &secondary, true, Some(&live)), None);
+    assert_eq!(installed_manage_location(true, &secondary, true, None), None);
+    assert_eq!(installed_manage_location(true, &secondary, true, Some(&wrong_copy)), None);
+    assert_eq!(installed_manage_location(true, &malformed.copy.folder, true, Some(&malformed)), None);
+    assert_eq!(installed_manage_location(true, &empty.copy.folder, true, Some(&empty)), None);
+
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 900.0));
+    for label in ["Location", "\u{4f4d}\u{7f6e}"] {
+        for (scale, width) in [(1.0, 400.0), (1.42, 300.0), (1.5, 220.0)] {
+            for (open, folder, secondary, witness, expected_row) in [
+                (true, primary.as_path(), false, None, true),
+                (true, secondary.as_path(), true, Some(&live), true),
+                (true, secondary.as_path(), true, None, false),
+                (true, secondary.as_path(), true, Some(&wrong_copy), false),
+                (true, malformed.copy.folder.as_path(), true, Some(&malformed), false),
+                (false, secondary.as_path(), true, Some(&live), false),
+            ] {
+                let expected = folder.display().to_string();
+                let clip = Rect::from_min_size(pos2(12.0, 12.0), vec2(width, 800.0));
+                let mut bottom = clip.top();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    if let Some(location) = installed_manage_location(open, folder, secondary, witness) {
+                        bottom = paint_installed_info_row(ui, clip.left(), clip.top(),
+                            width, 40.0 * scale, clip, label, &location.display().to_string(), scale);
+                    }
+                });
+                textures.finish(&mut out);
+                let painted = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(ink) if ink.galley.text() == expected.as_str() => Some(ink),
+                    _ => None,
+                });
+                if expected_row {
+                    assert!(bottom > clip.top());
+                    let ink = painted.expect("the actual painter preserves the selected full path");
+                    assert!(!ink.galley.elided);
+                    assert!(ink.galley.size().x <= width + 0.01);
+                    if secondary {
+                        assert!(ink.galley.rows.len() > 1);
+                        assert!(ink.galley.text().ends_with("SecondaryOnly"));
+                    }
+                } else {
+                    assert_eq!(bottom, clip.top());
+                    assert!(painted.is_none(), "retired path must leave no row ink");
+                    assert!(!out.shapes.iter().any(|clipped|
+                        matches!(&clipped.shape, egui::Shape::Text(_))),
+                        "a retired row must not paint even the primary location or label");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn w52_installed_secondary_manage_preserves_real_option_and_same_visit_back() {
     assert!(installed_compact_manage(true, true, Some("Game"), true, false));

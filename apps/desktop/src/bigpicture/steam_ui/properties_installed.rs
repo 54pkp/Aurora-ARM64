@@ -336,54 +336,6 @@
             (Some(manage_top), text_bottom.max(manage_top + height) + gap)
         }
 
-        // Stock info rows elide both captions at a fixed 55% value lane.
-        // Keep that face when the real measured strings fit, otherwise use
-        // the whole width and measured height for non-interactive text.
-        fn installed_info_inline(width: f32, row_h: f32, scale: f32,
-            title: Vec2, value: Vec2) -> bool {
-            let inner = (width - 28.0 * scale).max(1.0);
-            value.x <= inner * 0.55 && title.x + value.x + 12.0 * scale <= inner
-                && title.y.max(value.y) <= row_h
-        }
-        fn installed_info_galleys(p: &egui::Painter, title: &str, value: &str, width: f32, s: f32)
-            -> [std::sync::Arc<egui::Galley>; 2] {
-            let pad = (14.0 * s).min(width.max(0.0) * 0.12);
-            let galley = |text: &str, font: egui::FontId| {
-                let mut job = egui::text::LayoutJob::simple(text.to_owned(), font,
-                    Color32::PLACEHOLDER, (width - 2.0 * pad).max(1.0));
-                job.wrap.break_anywhere = true;
-                p.layout_job(job)
-            };
-            [galley(title, w::font(SpTypography::FIELD_LABEL * s)),
-                galley(value, w::font(SpTypography::ACTIVITY_META * s))]
-        }
-        fn paint_installed_info_row(ui: &Ui, left: f32, top: f32, width: f32, row_h: f32,
-            clip: Rect, title: &str, value: &str, s: f32) -> f32 {
-            let p = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-            let title_size = p.layout_no_wrap(title.to_owned(), w::font(SpTypography::FIELD_LABEL * s),
-                Color32::PLACEHOLDER).size();
-            let value_size = p.layout_no_wrap(value.to_owned(), w::font(SpTypography::ACTIVITY_META * s),
-                Color32::PLACEHOLDER).size();
-            if installed_info_inline(width, row_h, s, title_size, value_size) {
-                let rect = Rect::from_min_size(pos2(left, top), vec2(width, row_h));
-                primitives::sp_row_info(&p, rect, title, value, s);
-                return rect.bottom();
-            }
-            let [label, info] = installed_info_galleys(&p, title, value, width, s);
-            let pad = (14.0 * s).min(width.max(0.0) * 0.12);
-            let inset = 6.0 * s;
-            let gap = 4.0 * s;
-            let h = (label.size().y + info.size().y + gap + 2.0 * inset).max(row_h);
-            let rect = Rect::from_min_size(pos2(left, top), vec2(width, h));
-            let row_p = p.with_clip_rect(rect.intersect(p.clip_rect()));
-            let x = left + pad;
-            let value_top = top + inset + label.size().y + gap;
-            row_p.galley(pos2(x, top + inset), label, SpPalette::GREYNEUTRAL_12);
-            row_p.galley(pos2(x, value_top), info, SpPalette::HIGH_EMPHASIS);
-            row_p.line_segment([pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
-                Stroke::new(s.max(1.0), SpPalette::FIELD_SEPARATOR));
-            rect.bottom()
-        }
         fn installed_action_visible(target: Rect, viewport: Rect) -> bool {
             target.is_finite() && target.is_positive() && viewport.is_finite()
                 && target.width() + 0.01 >= paint::MIN_HIT_TARGET_PX
@@ -847,26 +799,6 @@
             paint_property_transfer_readout(ui, clip, left, &mut y, width, s, &text, fraction);
         }
 
-        #[derive(Clone, PartialEq, Eq)]
-        struct InstalledCopy {
-            account: model::SteamId,
-            login_epoch: u64,
-            app: AppId,
-            visit: (u64, u64),
-            library: std::path::PathBuf,
-            folder: std::path::PathBuf,
-            bytes: u64,
-            updated: Option<u64>,
-            state: model::InstallState,
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            volume: Option<local::odin_storage::LibraryId>,
-        }
-        #[derive(Clone, PartialEq, Eq)]
-        struct BrowseScope {
-            copy: InstalledCopy,
-            inventory_revision: u64,
-        }
-
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         enum BrowseOutcome {
@@ -986,30 +918,6 @@
                     _ => BrowseOutcome::Rejected,
                 },
             }
-        }
-
-        fn installed_copy_folder_valid(copy: &InstalledCopy) -> bool {
-            copy.folder.is_absolute()
-                && copy.folder != copy.library
-                && copy.folder.starts_with(&copy.library)
-                && !copy.folder.components().any(|c| matches!(
-                    c, std::path::Component::ParentDir | std::path::Component::CurDir
-                ))
-        }
-
-        fn installed_manage_location<'a>(
-            open: bool,
-            folder: &'a std::path::Path,
-            secondary: bool,
-            current: Option<&'a BrowseScope>,
-        ) -> Option<&'a std::path::Path> {
-            if !open { return None; }
-            if !secondary { return Some(folder); }
-            // The read-only row shares the live owner's current copy witness,
-            // not Browse's asynchronous result or any primary/default folder.
-            let copy = &current?.copy;
-            (copy.folder.as_path() == folder && installed_copy_folder_valid(copy))
-                .then_some(copy.folder.as_path())
         }
 
         fn validate_browse_copy(copy: &InstalledCopy) -> Result<(), BrowseOutcome> {
