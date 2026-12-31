@@ -1178,9 +1178,12 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                 reply.draft = draft.into();
                 reply.cursor = Some(cursor);
 
-                for step in 0..=7_usize {
-                    let now = 1.0 + step as f64;
+                // A new OSK Area measures invisibly in the first single pass. A
+                // cold open must not lend Wayland a predicted field/caret.
+                for step in -1_i32..=7 {
+                    let now = 1.0 + f64::from(step);
                     let (clip, focused, events, button) = match step {
+                        -1 => (bounds, true, vec![Event::Text("stale".into())], None),
                         0 | 2 | 5 => (bounds, true, vec![], None),
                         1 => (tiny, true, vec![], None),
                         3 => (bounds, false, vec![Event::WindowFocused(false)], None),
@@ -1202,7 +1205,7 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                     let mut actual_keyboard = None;
                     let mut out = ctx.run_ui(input, |ui| {
                         ui.set_clip_rect(clip);
-                        if step == 0 {
+                        if step == -1 {
                             reply.open_editor(&ctx, scope);
                             let ed = reply.editor.as_mut().unwrap();
                             ed.keyboard.apply_preferences(OskPreferences { position, ..Default::default() });
@@ -1259,6 +1262,11 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                         assert!(out.platform_output.ime.is_none(),
                             "IME must be cleared on step={step} scale={scale} top={dock_top} detail={detail}");
                         match step {
+                            -1 => {
+                                assert!(actual_keyboard.is_none(), "sizing is not a keyboard paint");
+                                assert!(reply.editor.as_ref().unwrap().concealed);
+                                assert_eq!(reply.draft, draft, "cold input cannot edit an unpainted field");
+                            }
                             1 => assert!(reply.editor.as_ref().unwrap().concealed),
                             3 => assert!(reply.editor.as_ref().unwrap().blurred.is_some()),
                             5 => assert!(reply.editor.as_ref().unwrap().keyboard.has_extended_popup()),
@@ -1299,8 +1307,11 @@ fn w53_home_reply_first_paint_after_dock_preference_publish_avoids_actual_keyboa
             let mut reply = Actions::default();
             reply.draft = "Synthetic reply".into();
 
-            for (step, top, scale_pct) in [(0, first_top, 85), (1, !first_top, 125), (2, !first_top, 125)] {
-                if step < 2 {
+            // Measure the real foreground Area before publishing either
+            // changed preference; both publications still require a paint
+            // in their very first frame (not a later settling frame).
+            for (step, top, scale_pct) in [(-1_i32, first_top, 85), (0, first_top, 85), (1, !first_top, 125), (2, !first_top, 125)] {
+                if (0..=1).contains(&step) {
                     osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
                         position: if top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
                         scale_pct,
@@ -1316,7 +1327,7 @@ fn w53_home_reply_first_paint_after_dock_preference_publish_avoids_actual_keyboa
                 let mut presses = if step == 2 { vec![(Press::B, false)] } else { Vec::new() };
                 let mut out = ctx.run_ui(input, |ui| {
                     ui.set_clip_rect(bounds);
-                    if step == 0 { reply.open_editor(&ctx, scope); }
+                    if step == -1 { reply.open_editor(&ctx, scope); }
                     reply.route_editor(&ctx, &mut presses);
                     reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, false);
                     dock = osk::painted_keyboard_rect(&ctx);
@@ -1326,7 +1337,11 @@ fn w53_home_reply_first_paint_after_dock_preference_publish_avoids_actual_keyboa
                 assert!(presses.is_empty());
                 assert_eq!(reply.draft, "Synthetic reply");
                 assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
-                if step == 2 {
+                if step == -1 {
+                    assert!(dock.is_none() && out.platform_output.ime.is_none(),
+                        "sizing-only pass must not publish a keyboard or IME rect");
+                    assert!(reply.editor.as_ref().unwrap().concealed);
+                } else if step == 2 {
                     assert!(reply.editor.is_none());
                     assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
                 } else {
@@ -1471,7 +1486,7 @@ fn w53_detail_multiline_reply_enables_pinyin_on_open_and_pointer_only_roundtrip(
     let seed = "这是一段用于详情页多行自动换行与软键盘停靠回归测试的离线中文长拟文，用来验证打开首帧即启用拼音布局与语言切换键且软键盘不遮挡多行文本。\n第二行纯指针回环继续输入：";
     let mut now = 1.0_f64;
 
-    for scale in [1.0_f32, 1.5] {
+    for (visit, scale) in [1.0_f32, 1.5].into_iter().enumerate() {
         let mut bp = BigPicture::default();
         bp.skin.set_skin(ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(&ctx);
@@ -1561,6 +1576,20 @@ fn w53_detail_multiline_reply_enables_pinyin_on_open_and_pointer_only_roundtrip(
                 draft_galley.size().x, inner.width());
             assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
         };
+
+        if visit == 0 {
+            // Keep the persistent Context/texture consumer across visits.
+            // A genuinely cold Area has no paint during measurement, but
+            // Pinyin must already be chosen and editing must not be armed.
+            let (lang, target, sizing, _) = step_frame(&mut textures, &mut reply, true, false, vec![]);
+            assert_eq!(lang, Some("ZhCnPinyin"));
+            assert!(sizing.is_none() && reply.editor.as_ref().unwrap().concealed);
+            assert_eq!(reply.draft, seed);
+            let (_, _, first, shapes) = step_frame(&mut textures, &mut reply, false, false, vec![]);
+            verify_geometry(&reply, target.unwrap(), first, &shapes, "cold-first-visible");
+            assert!(reply.editor.as_ref().unwrap().keyboard.focus.exists(globe));
+            reply.cancel_transient(None);
+        }
 
         // Frame 0 (frame == ed.opened, routed == false, owned == false):
         // ZhCnPinyin and Globe must be active immediately on open.
