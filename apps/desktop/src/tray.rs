@@ -82,6 +82,27 @@ pub struct Tray {
 }
 
 impl Tray {
+    /// A pure in-memory fixture for the offline test host. Never register a
+    /// native icon/event handler or construct a Linux tray/activator, even if
+    /// registration would fail. Both channels and menu state are per-instance.
+    #[cfg(test)]
+    pub(crate) fn for_offline_test() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self {
+            #[cfg(windows)]
+            _icon: None,
+            #[cfg(target_os = "linux")]
+            linux: None,
+            #[cfg(target_os = "linux")]
+            activator: None,
+            wayland: false,
+            rx,
+            tx: Arc::new(Mutex::new(tx)),
+            menu: Arc::new(Mutex::new(MenuState { height: 400.0, ..Default::default() })),
+            created: false,
+        }
+    }
+
     pub fn new(cc: &eframe::CreationContext) -> Self {
         let ctx = &cc.egui_ctx;
         let (tx, rx) = mpsc::channel();
@@ -194,6 +215,47 @@ impl Tray {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+
+    #[test]
+    fn offline_tray_has_no_platform_resources_and_independent_memory() {
+        // Read only the real fixture fields/capability queries. Never call
+        // new/show/open_menu/poll/activate_window or any platform operation.
+        let assert_inert = |tray: &Tray| {
+            #[cfg(windows)]
+            assert!(tray._icon.is_none());
+            #[cfg(target_os = "linux")]
+            {
+                assert!(tray.linux.is_none());
+                assert!(tray.activator.is_none());
+            }
+            assert!(!tray.available());
+            assert!(!tray.wayland());
+            assert!(!tray.created);
+            assert_eq!(Arc::strong_count(&tray.tx), 1);
+            assert_eq!(Arc::strong_count(&tray.menu), 1);
+            assert!(matches!(tray.rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let menu = tray.menu.lock().unwrap();
+            assert!(!menu.open && !menu.had_focus);
+            assert_eq!(menu.height, 400.0);
+            assert!(!menu.data.signed_in);
+            assert!(menu.data.name.is_empty() && menu.data.download.is_none());
+            assert_eq!(menu.data.online, 0);
+        };
+        let first = Tray::for_offline_test();
+        let second = Tray::for_offline_test();
+        assert_inert(&first);
+        assert_inert(&second);
+        assert!(!Arc::ptr_eq(&first.tx, &second.tx));
+        assert!(!Arc::ptr_eq(&first.menu, &second.menu));
+        drop(first);
+        assert_inert(&second);
+        drop(second);
     }
 }
 
