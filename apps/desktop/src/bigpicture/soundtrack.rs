@@ -1087,7 +1087,22 @@ pub(crate) fn snapshot(app: &SteamApp) -> Option<Snapshot> {
 /// can preserve a drawer's focus, but only Ready is transport readback.
 pub(crate) enum QamReadback {
     Ready { token: u64, snapshot: Snapshot },
-    Pending { token: u64, app_id: u32, generation: u64, may_switch: bool },
+    Waiting(QamWait),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct QamPending {
+    pub token: u64,
+    pub app_id: u32,
+    pub generation: u64,
+    pub may_switch: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QamWait {
+    Pending(QamPending),
+    // A fresh, positive worker observation, not proof of Stop or authority to retry.
+    OutputUnknown(Option<QamPending>),
 }
 
 impl Active {
@@ -1096,6 +1111,18 @@ impl Active {
         if let Some(snapshot) = self.published_view_at(now).cloned() {
             return Some(QamReadback::Ready { token, snapshot });
         }
+        // One grant, one lock and one clock sample decide both the caption and
+        // whether the original command may retain its inert focus placeholder.
+        let pending = self.qam_pending_at(now);
+        let wait = if self.output_unconfirmed_at(now) {
+            QamWait::OutputUnknown(pending)
+        } else {
+            QamWait::Pending(pending?)
+        };
+        Some(QamReadback::Waiting(wait))
+    }
+
+    fn qam_pending_at(&self, now: ClockStamp) -> Option<QamPending> {
         let pending = self.pending?;
         let may_switch = matches!(pending.action, Transport::Next | Transport::Previous);
         let generation = pending.generation;
@@ -1118,7 +1145,7 @@ impl Active {
         {
             return None;
         }
-        Some(QamReadback::Pending { token, app_id: self.grant.app_id, generation, may_switch })
+        Some(QamPending { token: self.token, app_id: self.grant.app_id, generation, may_switch })
     }
 }
 
@@ -1141,13 +1168,6 @@ pub(crate) fn qam_controls(app: &SteamApp, generation: u64) -> Option<(TrackCloc
     (clock.generation == generation && g == generation && seen == clock.seen && now.fresh_since(seen))
         .then_some((clock, settings))
 }
-pub(crate) fn qam_output_unconfirmed(app: &SteamApp) -> bool {
-    let Some(s) = SERVICE.get().and_then(Option::as_ref) else {return false;};
-    let Ok(mut slot) = s.state.lock() else {return false;};
-    retain_grant(&mut slot, |g| grant(app, g.app_id, &g.root));
-    slot.as_ref().is_some_and(|a| a.output_unconfirmed_at(ClockStamp::now()))
-}
-
 pub(super) fn detail_readback(
     app: &SteamApp,
     app_id: u32,
@@ -2153,9 +2173,9 @@ mod tests {
             active.pending = Some(PendingTransport {
                 generation: 6, action, queued_at: start, started_at: None,
             });
-            assert!(matches!(active.qam_readback(start), Some(QamReadback::Pending {
+            assert!(matches!(active.qam_readback(start), Some(QamReadback::Waiting(QamWait::Pending(QamPending {
                 token: 17, app_id: 4, generation: 6, may_switch: false,
-            })));
+            })))));
             assert!(active.begin_pending(6, action, start));
             let ticket = active.pending.unwrap();
             assert!(!active.reject_toggle(99, &grant, ticket, start));
@@ -2651,6 +2671,57 @@ mod tests {
         let seek_ticket = active.pending.unwrap();
         assert!(!active.claim_paused_seek_reload(5, &grant, 6, Some(seek_ticket), after_suspend));
         assert!(active.claim_paused_seek_reload(5, &grant, 6, Some(seek_ticket), at(10, 1_010)));
+    }
+
+    #[test]
+    fn m34p_qam_projects_one_current_worker_without_playback_or_metadata() {
+        let grant = Grant { owner: 1, epoch: 3, catalog_turn: 7, app_id: 8,
+            root: "fixture".into(), installed: (1, None, None) };
+        let mut active = Active::new(grant.clone(), 11);
+        let at = active.grant_seen_at;
+        let next = at.plus(Duration::from_millis(20));
+        let later = next.plus(Duration::from_millis(20));
+        let same_title = Snapshot { app_id: 8, title: "Fixture".into(), paused: false,
+            can_next: true, can_previous: false, generation: 6 };
+        let ticket = QamPending { token: 11, app_id: 8, generation: 6, may_switch: false };
+        assert!(active.qam_readback(at).is_none(), "idle is not unknown");
+        assert!(active.worker_readback(11, &grant, Some(same_title.clone()), at));
+        active.pending = Some(PendingTransport { generation: 6, action: Transport::Pause,
+            queued_at: at, started_at: None });
+        assert!(active.begin_pending(6, Transport::Pause, at));
+        assert!(active.worker_readback(11, &grant, None, next));
+        assert!(matches!(active.qam_readback(next), Some(QamReadback::Waiting(QamWait::Pending(t))) if t == ticket));
+        assert!(active.note_output_unknown(11, &grant, 6, next));
+        assert!(matches!(active.qam_readback(next),
+            Some(QamReadback::Waiting(QamWait::OutputUnknown(Some(t)))) if t == ticket));
+        assert!(active.pending.is_some(), "observation neither retries nor settles Pause");
+        let ready = Snapshot { paused: true, ..same_title.clone() };
+        assert!(active.worker_readback(11, &grant, Some(ready.clone()), later));
+        assert!(matches!(active.qam_readback(later),
+            Some(QamReadback::Ready { token: 11, snapshot }) if snapshot == ready));
+        assert!(active.pending.is_none());
+        assert!(active.worker_readback(11, &grant, None, later));
+        assert!(active.qam_readback(later).is_none(), "read failure alone is not output unknown");
+        assert!(active.note_output_unknown(11, &grant, 6, later));
+        assert!(matches!(active.qam_readback(later),
+            Some(QamReadback::Waiting(QamWait::OutputUnknown(None)))));
+        assert!(active.qam_readback(later.plus(FRESH + Duration::from_millis(1))).is_none());
+        assert!(active.close_readback(6));
+        assert!(!active.note_output_unknown(11, &grant, 6, later));
+        assert!(active.qam_readback(later).is_none(), "retired generation cannot revive");
+
+        let other = Grant { app_id: 9, ..grant.clone() };
+        let mut slot = Some(active);
+        retain_grant(&mut slot, |_| Some(other.clone()));
+        assert!(slot.is_none(), "a superseded grant carries no status or focus ticket");
+        let mut replacement = Active::new(other.clone(), 21);
+        let stamp = replacement.grant_seen_at;
+        assert!(!replacement.note_output_unknown(11, &grant, 6, stamp));
+        assert!(replacement.qam_readback(stamp).is_none());
+        let same_name = Snapshot { app_id: 9, generation: 7, ..same_title };
+        assert!(replacement.worker_readback(21, &other, Some(same_name.clone()), stamp));
+        assert!(matches!(replacement.qam_readback(stamp),
+            Some(QamReadback::Ready { token: 21, snapshot }) if snapshot == same_name));
     }
 
     #[test]
