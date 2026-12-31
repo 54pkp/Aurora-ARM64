@@ -14164,6 +14164,11 @@ impl BigPicture {
                                 self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id)))
                             || steam_ui::game_menus::dismiss_properties_dropdown_on_back(
                             self, &ctx, (app.state.steam_id != 0).then_some(app.state.steam_id))
+                            || (!reader_cover_at_start && !private_beta_owned && !private_beta_fenced
+                                && !typing && !top_input.pointer && !top_input.unsettled
+                                && !settings_dropdown_frame.blocks_background && !view_layout_frame
+                                && self.page_focus_frame_current(&page, input_page_epoch)
+                                && screens::consume_news_link_review_back(self, &ctx, app))
                             || steam_ui::home::news_menu::consume_back(self, &ctx, app)
                             || self.consume_steam_home_back() || settings::consume_active_settings_back(self)
                             || screens::close_download_options_on_back(self, &ctx, app.state.steam_id)
