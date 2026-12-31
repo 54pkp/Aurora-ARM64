@@ -966,7 +966,6 @@ class Syntax:
         if guard_limit <= scan_start:
             return results
 
-
         def touches_raw_delta(lo: int, hi: int) -> str | None:
             for m in range(lo, hi - 2):
                 if (
@@ -988,6 +987,33 @@ class Syntax:
                 detail = f"{trigger} before {guard_label} while `{name}` is unconsumed"
             f = self.evidence(sig_start, sig_end, "panic-before-finish", path, line_tok)
             results.append(Finding(f.path, f.line, f.code, f.signature, detail))
+
+        def direct_index(k: int) -> tuple[str, int] | None:
+            # Narrow to the producing local, straight-line assignment RHS and
+            # known potentially panicking Index implementations on FullOutput.
+            # A get/first, guarded branch, safe slice or unrelated map is not
+            # evidence. Leave arbitrary index expressions to a Rust type checker.
+            field = self.at(k + 2)
+            if (self.parent[k] != scope or self.at(k + 1) != "." or self.at(k + 3) != "["
+                    or field not in {"shapes", "viewport_output"}):
+                return None
+            close = self.pair[k + 3]
+            key = self.t[k + 4:close]
+            if field == "shapes":
+                if len(key) != 1 or not (IDENT.fullmatch(key[0]) or re.fullmatch(r"\d\w*", key[0])):
+                    return None
+            elif key[:1] != ["&"] or not self.simple_path(key[1:]):
+                return None  # a concrete borrowed viewport ID, e.g. &egui::ViewportId::ROOT
+            lhs = self.t[self.statement_start(k):k]
+            if "=" not in lhs:
+                return None
+            eq = lhs.index("=")
+            target = lhs[:eq]
+            if (lhs[eq + 1:] not in ([], ["&"], ["&", "mut"]) or not target
+                    or not (target[0] == "let" or (len(target) == 1 and IDENT.fullmatch(target[0])))
+                    or self.rebound(name, scan_start, k)):
+                return None
+            return field, close
 
         def walk(seg_start: int, seg_end: int, loop_depth: int, in_match: bool, stmt_hit: bool) -> bool:
             k = seg_start
@@ -1064,20 +1090,13 @@ class Syntax:
                         emit(k, self.statement_start(k), call_close + 1, f".{w}()")
                     k = call_close + 1
                     continue
-                if w == name and self.parent[k] == scope and self.seq(k + 1, ".", "shapes", "["):
-                    # Direct let RHS on the producer's straight-line path only:
-                    # no guarded branches, short-circuit expressions, unrelated
-                    # indexing, safe .get/.first, or accesses after the guard.
-                    stmt = self.statement_start(k)
-                    lhs = self.t[stmt:k]
-                    index = self.at(k + 4)
-                    if (self.pair[k + 3] == k + 5 and (IDENT.fullmatch(index) or re.fullmatch(r"\d\w*", index))
-                            and lhs[:1] == ["let"] and "=" in lhs
-                            and lhs[lhs.index("=") + 1:] in ([], ["&"], ["&", "mut"])
-                            and not self.rebound(name, scan_start, k) and not stmt_hit and k not in reported):
+                if w == name and not stmt_hit and k not in reported:
+                    index = direct_index(k)
+                    if index is not None:
+                        field, close = index
                         reported.add(k)
                         stmt_hit = True
-                        emit(k, k, self.pair[k + 3] + 1, f"index into {name}.shapes")
+                        emit(k, k, close + 1, f"index into {name}.{field}")
                 if w == "return" and self.at(k - 1) not in {".", "::"}:
                     if not stmt_hit and k not in reported:
                         reported.add(k)
