@@ -6204,6 +6204,158 @@ fn settings_slim_zero_focus_loss_on_skin_switch_and_section_reentry() {
     });
 }
 
+
+#[test]
+fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text() {
+    use crate::bigpicture::{
+        Press,
+        steam_ui::{chrome, settings_paint},
+        system::{
+            CurrentOutputDensityReadback as Density, OutputDensityUnavailableReason,
+            OutputRotation, VerifiedOutputDensity, VerifiedOutputIdentity,
+            display_ergonomics::ViewScalePreference as V,
+        },
+    };
+    with_slim_settings_host(|_, app| {
+        app.prefs.bigpicture_scale = 1.0; // legacy value must not override committed mode
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+        let output = VerifiedOutputIdentity {
+            generation: 1,
+            connector: "DSI-1".into(),
+            output_node: Some(10),
+            mode_px: (1080, 1920),
+            rotation: OutputRotation::Rotate90,
+        };
+        let verified = Density::Verified(VerifiedOutputDensity {
+            output: output.clone(),
+            ppi: 367.0,
+        });
+        // A neutral ROOT scale is a valid Auto fallback, not proof of Manual 100%.
+        let no_provider = Density::Unavailable(OutputDensityUnavailableReason::MissingProvider);
+        let auto = V::Auto { restore: 1.50 };
+        for (mode, density, text, root_px, chrome_px, css_px) in [
+            (V::Manual(1.0), &verified, 100, 1.0, 1.0, 1.06),
+            (auto, &no_provider, 100, 1.0, 1.42, 1.06),
+            (auto, &verified, 100, 1.38, 1.42, 1.42),
+            (V::Manual(1.50), &verified, 100, 1.50, 1.50, 1.59),
+            (auto, &verified, 150, 1.38, 1.42, 1.4628),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.open_settings_at(KEYBOARD, 1.0);
+            bp.settings.publish_view_scale_config(accessibility::AccessibilityConfig {
+                ui_view_scale: Some(mode),
+                ui_text_scale_pct: text,
+                ..Default::default()
+            });
+            bp.settings.osk_prefs_loaded = true;
+            let before = bp.settings.osk_prefs.clone();
+            notifications::publish_osk_prefs(&ctx, &before);
+            let category = nav_id(KEYBOARD);
+            let theme = osk_position_dropdown::theme_root_focus_id();
+            let preview = osk_position_dropdown::theme_preview_focus_id();
+            let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
+            let mut now = 1.0;
+            let mut frame = |bp: &mut BigPicture, dir: Option<Dir>, b: bool, events| {
+                now += 0.1;
+                bp.settings.hw_probe = Some((Instant::now(), HardwareProbeSnapshot::default()));
+                let mut actions = Vec::new();
+                let mut presses = if b { vec![(Press::B, false)] } else { Vec::new() };
+                let mut receipt = None;
+                let mut direction = dir;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(now), events,
+                    ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    let mut paint = bp.root_view_scale_paint_for_output(
+                        screen, ctx.pixels_per_point(), ctx.zoom_factor(),
+                        app.prefs.bigpicture_scale, density, Some(&output),
+                    );
+                    let (s, text_pct) = bp.finalize_root_view_scale_paint(&mut paint);
+                    settings_paint::publish_native_text_scale(ctx, text_pct);
+                    chrome::publish_root_launcher_geometry_with_text(
+                        ctx, screen, paint.committed, paint.picture,
+                        settings_paint::text_scale_factor(text_pct),
+                    );
+                    let glass = chrome::root_launcher_glass_scale(ctx);
+                    // Supply the same reserved bands used by standard launcher chrome.
+                    let view = match glass {
+                        Some(u) => Rect::from_min_max(pos2(0.0, 40.0 * u),
+                            pos2(screen.right(), screen.bottom() - 41.5 * u)),
+                        None => screen,
+                    };
+                    let input = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
+                    if input.blocks_background {
+                        bp.focus.pause_frame();
+                    } else {
+                        bp.focus.begin(ui, direction.take(), false);
+                    }
+                    presses.clear();
+                    let mut f = Frame {
+                        app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                        s, view, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                        lb: false, rb: false, start: false, stick_scroll: 0.0,
+                    };
+                    page(bp, ui, &mut f);
+                    draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
+                    bp.focus.end(&[category], super::super::top_search_id());
+                    receipt = Some((paint.committed, paint.picture, glass,
+                        settings_paint::settings_scale_readback(ctx), view));
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty(), "preview must not dispatch Store, OSK, or save actions");
+                assert_eq!(bp.settings.osk_prefs, before);
+                assert_eq!(bp.page(), Page::Settings);
+                assert_eq!(bp.settings.section, KEYBOARD);
+                assert!(!bp.settings.root_row_ids.contains(&shop), "offline Store row must not be actionable");
+                (receipt.unwrap(), bp.focus.current, bp.settings.keyboard_preview.is_open())
+            };
+            frame(&mut bp, None, false, vec![]);
+            let ((committed, picture, glass, settings, view), focus, opened) =
+                frame(&mut bp, None, false, vec![]);
+            assert_eq!(committed, Some(mode));
+            assert!((picture - root_px).abs() < 0.001, "{mode:?}, T={text}: {picture}");
+            assert!((glass.unwrap() - chrome_px).abs() < 0.001);
+            let (painted_text, _, css, draft) = settings.expect("real, settled Settings paint receipt");
+            assert_eq!(painted_text, text);
+            assert!(!draft);
+            assert!((css - css_px).abs() < 0.001, "{mode:?}, T={text}: {css}");
+            assert_eq!((focus, opened), (Some(category), false));
+
+            let rail = ctx.read_response(category).expect("painted Keyboard rail target").rect;
+            assert!(view.expand(0.5).contains_rect(rail), "{mode:?}, T={text}: {rail:?}");
+            assert!((40.0 * css_px - 1.0..=42.0 * css_px + 1.0).contains(&rail.height()));
+            assert_eq!(frame(&mut bp, Some(Dir::Right), false, vec![]).1, Some(theme));
+            frame(&mut bp, None, false, vec![]);
+            let button = ctx.read_response(preview).expect("visible native preview button").rect;
+            assert!(button.left() > rail.right() && view.contains_rect(button));
+            let pos = button.center();
+            let touch = |pressed| vec![
+                egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), pos, force: None,
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                },
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            assert!(!frame(&mut bp, None, false, touch(true)).2);
+            assert!(frame(&mut bp, None, false, touch(false)).2);
+            frame(&mut bp, None, false, vec![]);
+            let (_, focus, opened) = frame(&mut bp, None, true, vec![]);
+            assert_eq!((focus, opened), (Some(preview), false));
+        }
+    });
+}
+
 // Drive the actual Keyboard page, not a hand-built row list or a forced target.
 // Inputs are synthetic; never select the Points Shop or dispatch an OSK key.
 #[test]
