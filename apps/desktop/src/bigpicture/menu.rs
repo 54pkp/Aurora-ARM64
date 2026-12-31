@@ -3350,6 +3350,7 @@ impl RunningDrawerChild {
 struct IdleMediaReturn {
     source: MenuParentScope,
     epochs: (u64, u64),
+    last_frame: u64,
     tab: Tab,
     stack: Vec<Page>,
     parent_focus: Option<Id>,
@@ -3358,8 +3359,14 @@ struct IdleMediaReturn {
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl IdleMediaReturn {
-    fn key(ctx: &egui::Context) -> Id {
-        Id::new(("idle-media-drawer-return", ctx.viewport_id()))
+    fn key() -> Id {
+        // One context bookmark lets a competing viewport retire it, rather
+        // than leave an unobserved per-viewport ticket for a later ABA.
+        Id::unique("idle-media-drawer-return")
+    }
+
+    fn observed_contiguously(&self, frame: u64) -> bool {
+        frame.checked_sub(self.last_frame).is_some_and(|gap| gap <= 1)
     }
 
     fn child_surface(&self) -> super::PictureSurface {
@@ -3417,7 +3424,7 @@ fn idle_media_input_live(bp: &BigPicture, app: &super::SteamApp, ctx: &egui::Con
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn open_idle_media_drawer_child(menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, active: bool) -> bool {
     let ctx = ui.ctx();
-    let key = IdleMediaReturn::key(ctx);
+    let key = IdleMediaReturn::key();
     // A new actual menu intent cannot reuse an earlier idle Media bookmark.
     ctx.data_mut(|data| data.remove::<IdleMediaReturn>(key));
     let source = menu_parent_scope(bp, f, ctx);
@@ -3431,7 +3438,8 @@ fn open_idle_media_drawer_child(menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &F
         || !ui.is_enabled() || !ui.is_visible() || ctx.current_pass_index() != 0 || ctx.will_discard()
     { return false; }
     let origin = IdleMediaReturn {
-        source, epochs: f.app.qam_identity_epochs(), tab: bp.tab, stack: bp.stack.clone(),
+        source, epochs: f.app.qam_identity_epochs(), last_frame: ctx.cumulative_frame_nr(),
+        tab: bp.tab, stack: bp.stack.clone(),
         parent_focus: menu.parent_focus, scroll: menu.scroll.pos,
     };
     bp.open(Page::Media(0), f.now);
@@ -3445,12 +3453,18 @@ fn open_idle_media_drawer_child(menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &F
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn sync_idle_media_drawer_return(bp: &mut BigPicture, app: &super::SteamApp,
     ctx: &egui::Context, now: f64) -> bool {
-    let key = IdleMediaReturn::key(ctx);
-    let Some(origin) = ctx.data(|data| data.get_temp::<IdleMediaReturn>(key)) else { return false; };
+    let key = IdleMediaReturn::key();
+    let Some(mut origin) = ctx.data(|data| data.get_temp::<IdleMediaReturn>(key)) else { return false; };
+    let frame = ctx.cumulative_frame_nr();
     let live = main_menu_scope_for_app(bp, app);
     let valid = bp.menu.is_none() && idle_media_input_live(bp, app, ctx)
+        && origin.observed_contiguously(frame)
         && origin.identity_current(live, app.qam_identity_epochs(), ctx.viewport_id());
-    if valid && origin.child_current(bp) { return false; }
+    if valid && origin.child_current(bp) {
+        origin.last_frame = frame;
+        ctx.data_mut(|data| data.insert_temp(key, origin));
+        return false;
+    }
     if ctx.current_pass_index() != 0 || ctx.will_discard() {
         ctx.request_repaint();
         return false;
@@ -3743,7 +3757,7 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     {
-        let key = IdleMediaReturn::key(ctx);
+        let key = IdleMediaReturn::key();
         ctx.data_mut(|data| data.remove::<IdleMediaReturn>(key));
     }
     // Verify the original row remains in the actual current native menu model.
@@ -4023,13 +4037,15 @@ fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
                 account: Some((101, 9)),
             }, surface: idle.surface, viewport: egui::ViewportId::ROOT,
         };
-        let origin = IdleMediaReturn { source, epochs: (3, 4), tab: idle.tab, stack: idle.stack.clone(),
+        let origin = IdleMediaReturn { source, epochs: (3, 4), last_frame: 9, tab: idle.tab, stack: idle.stack.clone(),
             parent_focus: Some(menu_id("home")), scroll: 17.0 };
         idle.open(Page::Media(0), 1.0);
         assert!(origin.child_current(&idle));
         assert!(!origin.returned_to_source(&idle));
         let live = steam_ui::main_menu::MainMenuScope { page: idle.page_focus_epoch, ..source.menu };
         assert!(origin.identity_current(live, (3, 4), source.viewport));
+        assert!(origin.observed_contiguously(9) && origin.observed_contiguously(10));
+        assert!(!origin.observed_contiguously(8) && !origin.observed_contiguously(11));
         for changed in [
             steam_ui::main_menu::MainMenuScope { owner: 102, ..live },
             steam_ui::main_menu::MainMenuScope { login: 10, ..live },
@@ -10430,7 +10446,7 @@ mod power_tests {
                             page: bp.page_focus_epoch, account: Some((7, 3)) },
                         surface: bp.surface, viewport: ctx.viewport_id(),
                     };
-                    let origin = IdleMediaReturn { source, epochs: (1, 2), tab: bp.tab,
+                    let origin = IdleMediaReturn { source, epochs: (1, 2), last_frame: ctx.cumulative_frame_nr(), tab: bp.tab,
                         stack: bp.stack.clone(), parent_focus: Some(menu_id("home")), scroll: 25.0 };
                     bp.open(Page::Media(0), 1.0);
                     assert!(origin.child_current(&bp));
