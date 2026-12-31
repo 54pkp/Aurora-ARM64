@@ -104,6 +104,42 @@ fn may_suspend_draft(actions: &Actions) -> bool {
         && card::valid_reply(&actions.draft)
 }
 
+fn suspend_local_reply(actions: &mut Actions, scroll: ThreadScroll) -> Option<SuspendedReply> {
+    may_suspend_draft(actions).then(|| SuspendedReply {
+        text: std::mem::take(&mut actions.draft),
+        cursor: actions.cursor.take(),
+        scroll,
+    })
+}
+
+fn settle_read_actions(actions: &mut Actions, next: (Option<bool>, Option<FriendThreadRating>)) {
+    if next.0 != Some(true) && (actions.availability.0 == Some(true)
+        || !actions.draft.is_empty() || actions.cursor.is_some())
+    {
+        actions.cancel();
+    }
+    actions.availability = next;
+    actions.advance();
+}
+
+fn revoked_reply_focus(screen: Id, focus: Option<Id>) -> bool {
+    ["reply", "prepare", "confirm", "cancel"].into_iter()
+        .any(|tag| focus == Some(screen.with(("thread-action-card", tag))))
+}
+
+fn focus_reading_heading(bp: &mut BigPicture, screen: Id) {
+    bp.focus.current = Some(screen.with("heading"));
+    bp.focus.by_pointer = false;
+    bp.focus.moved = true;
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.take_press();
+    bp.recording_fresh_a = false;
+}
+
+fn read_only_back(reading: bool, actions: &Actions) -> bool {
+    reading && !actions.busy()
+}
+
 fn may_restore_suspended_reply(can_post: Option<bool>, verified_read: bool, reading: bool) -> bool {
     can_post == Some(true) && verified_read && !reading
 }
@@ -323,6 +359,12 @@ pub(super) fn consume_back(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,from_ke
     let mut reader=stored.lock().ok()?;
     if reader.origin!=origin || !uncovered(bp,app,ctx) || !reader.actions.engaged() {return None;}
     if !fresh || reader.actions.editor.is_some() {return Some(FriendOverflowBack::Duplicate);}
+    if read_only_back(reader.pending.is_some(), &reader.actions) {
+        // In-flight read content cannot authorize parking a draft. Retire its
+        // ticket and let ordinary Back use the existing parent return witness.
+        reader.set_failed(Stage::Unavailable);
+        return None;
+    }
     // A reviewed, pending or unconfirmed send is still cancelled by the
     // original action path; a settled local draft alone may follow the pop.
     if reader.actions.pending.is_none() && reader.actions.offer.is_none() && !reader.actions.sending
@@ -431,11 +473,8 @@ impl Reader {
     }
 
     fn suspend_for_readback(&mut self, fallback_scroll: ThreadScroll) {
-        let suspended = may_suspend_draft(&self.actions).then(|| SuspendedReply {
-            text: std::mem::take(&mut self.actions.draft),
-            cursor: self.actions.cursor.take(),
-            scroll: self.editor_scroll.unwrap_or(fallback_scroll),
-        }).or_else(|| self.suspended.take());
+        let scroll = self.editor_scroll.unwrap_or(fallback_scroll);
+        let suspended = suspend_local_reply(&mut self.actions, scroll).or_else(|| self.suspended.take());
         self.set_failed(Stage::Unknown);
         self.suspended = suspended;
     }
@@ -472,8 +511,17 @@ impl Reader {
                         && can_append(&self.rows, &page.comments) =>
                     {
                         self.access = Some(access);
-                        self.actions.availability=page.action_state();
-                        self.actions.advance();
+                        let next = page.action_state();
+                        if next != self.actions.availability {
+                            self.visit.cancel_actions();
+                            self.intent = None;
+                        }
+                        settle_read_actions(&mut self.actions, next);
+                        if next.0 != Some(true) {
+                            self.suspended = None;
+                            self.resume = None;
+                            self.editor_scroll = None;
+                        }
                         let filtered = page.comments.is_empty() && !page.confirmed_empty;
                         let remaining = MAX_COMMENTS.saturating_sub(self.rows.len());
                         let terminal_limit = page.comments.len() > remaining
@@ -660,18 +708,44 @@ pub(super) fn page(
         if real_pass { reader.actions.pause_editor_focus(ui.ctx()); }
         return f.view.height();
     }
-    let valid = reader.origin == origin && active && origin.source(bp, f.app).is_some_and(|post| {
+    let source = (reader.origin == origin && active).then(|| origin.source(bp, f.app)).flatten();
+    let valid = source.is_some_and(|post| {
         if real_pass { reader.visit.keep_visible(&f.app.state, post, language) }
         else { reader.visit.is_current(&f.app.state, post, language) }
     });
     if !valid {
+        let still_current = real_pass && source.is_some_and(|post|
+            reader.visit.is_current(&f.app.state, post, language));
+        let stage = if still_current { Stage::Unknown } else { Stage::Unavailable };
         if real_pass {
-            origin.back_witness(ui.ctx(), false);
-            reader.set_failed(Stage::Unavailable);
+            if still_current {
+                // Dropping the old attempt frees the exact visit for an
+                // explicit fresh read. Keep the return witness, not the ticket.
+                let repaint = reader.stage != Stage::Unknown || reader.pending.is_some();
+                let scroll = ThreadScroll::capture(bp.scroller("page"), reader.scale);
+                let was_editing = reader.actions.editor.is_some();
+                reader.suspend_for_readback(scroll);
+                origin.back_witness(ui.ctx(), true);
+                if was_editing {
+                    ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e,
+                        egui::Event::Text(_) | egui::Event::Ime(_) | egui::Event::Paste(_)
+                        | egui::Event::Copy | egui::Event::Cut)));
+                }
+                if was_editing || revoked_reply_focus(screen, bp.focus.current) {
+                    focus_reading_heading(bp, screen);
+                }
+                if repaint {
+                    reader.revision = reader.revision.saturating_add(1);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                origin.back_witness(ui.ctx(), false);
+                reader.set_failed(Stage::Unavailable);
+                ui.ctx().data_mut(|d| d.remove::<Stored>(key));
+            }
             bp.focus.take_press(); bp.recording_fresh_a=false;
-            ui.ctx().data_mut(|d| d.remove::<Stored>(key));
         }
-        return status_thread::draw(bp, ui, f, top, screen, 0, Stage::Unavailable, &[], false, false).0;
+        return status_thread::draw(bp, ui, f, top, screen, reader.revision, stage, &[], false, false).0;
     }
     if real_pass {
         origin.back_witness(ui.ctx(), true);
@@ -691,9 +765,15 @@ pub(super) fn page(
         let previous=reader.stage;
         let previous_count=reader.rows.len();
         let previous_revision=reader.revision;
+        let could_post = reader.actions.availability.0 == Some(true);
         let anchor_focused=bp.focus.current==Some(status_thread::history_anchor(screen))
             && bp.focus.last_dir.is_none();
         reader.poll();
+        if could_post && reader.actions.availability.0 != Some(true)
+            && revoked_reply_focus(screen, bp.focus.current)
+        {
+            focus_reading_heading(bp, screen);
+        }
         if reader.revision!=previous_revision {
             if let Some(focus)=status_thread::history_receipt_focus(screen,previous,previous_count,reader.stage,
                 &reader.rows,anchor_focused){
@@ -1001,6 +1081,86 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_home_read_loss_parks_only_local_reply_and_revocation_retires_reply_focus() {
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scale in [1.0, 1.42, 1.5] {
+            for (language, message) in [("english", "local draft"), ("schinese", "\u{672a}\u{53d1}\u{8349}\u{7a3f}")] {
+                let event = Id::new(("w53-read-loss", language));
+                let origin = Origin { owner: 7, event, object: home::status_thread_object(event),
+                    launch: 2, login: 3, language, reader_epoch: 4 };
+                let scroll = ThreadScroll { pos: 54.0, target: 72.0, scale: 1.0 };
+                let mut actions = Actions::default();
+                let mut bp = BigPicture::default();
+                let mut parked = None;
+                let mut rating_focus_retired = false;
+                let mut offer_activation = true;
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let screen = origin.screen(ui.ctx().viewport_id());
+                    actions.availability.0 = Some(true);
+                    actions.draft = message.into();
+                    actions.cursor = Some(ActivityCursor::capture(message, 2, Some(1), false));
+                    parked = suspend_local_reply(&mut actions, scroll);
+
+                    // A fresh reply-enabled read can restore only local text.
+                    settle_read_actions(&mut actions, (Some(true), None));
+                    if may_restore_suspended_reply(actions.availability.0, true, false)
+                        && let Some(draft) = parked.as_ref()
+                    {
+                        actions.draft = draft.text.clone();
+                        actions.cursor = draft.cursor;
+                    }
+                    bp.focus.current = Some(screen.with(("thread-action-card", "prepare")));
+                    bp.recording_fresh_a = true;
+                    // A later exact page with revoked posting must not keep
+                    // a draft or leave a vanished action holding focus.
+                    settle_read_actions(&mut actions, (Some(false), None));
+                    if revoked_reply_focus(screen, bp.focus.current) {
+                        focus_reading_heading(&mut bp, screen);
+                    }
+                    rating_focus_retired = revoked_reply_focus(screen,
+                        Some(screen.with(("thread-action-card", "rating"))));
+                    offer_activation = bp.recording_fresh_a;
+                });
+                textures.finish(&mut out);
+                let parked = parked.expect("only settled text should survive a visibility gap");
+                assert_eq!(parked.text, message);
+                assert!(parked.cursor.is_some_and(|c| c.current(message)));
+                assert_eq!(parked.scroll.restore(scale).pos, 54.0 * scale);
+                assert_eq!(actions.availability.0, Some(false));
+                assert!(actions.draft.is_empty() && actions.cursor.is_none());
+                assert!(!actions.busy() && !offer_activation && !rating_focus_retired);
+                assert_eq!(bp.focus.current, Some(origin.screen(egui::ViewportId::ROOT).with("heading")));
+            }
+        }
+    }
+
+    #[test]
+    fn w53_home_loading_older_back_remains_ordinary_parent_return() {
+        let event = Id::new("w53-loading-older-back");
+        let object = home::status_thread_object(event);
+        let mut bp = BigPicture::default();
+        let home = bp.page();
+        bp.steam_home_tab = HomeTab::Friends;
+        bp.focus.current = Some(object);
+        bp.scroller("page").pos = 176.0;
+        bp.open(Page::CommunityNews(7, View::feed(event, object, 2, 3, "english")), 1.0);
+        let mut actions = Actions::default();
+        actions.availability.0 = Some(true);
+        actions.draft = "settled local draft".into();
+        assert!(read_only_back(true, &actions));
+        assert!(!read_only_back(false, &actions));
+        actions.sending = true;
+        assert!(!read_only_back(true, &actions), "unconfirmed actions still use cancellation");
+        actions.cancel();
+        bp.back(2.0);
+        assert_eq!(bp.page(), home);
+        assert_eq!(bp.focus.current, Some(object));
+        assert_eq!(bp.scroller("page").pos, 176.0);
+        assert!(Origin::of_page(&bp).is_none());
     }
 
     #[test]
