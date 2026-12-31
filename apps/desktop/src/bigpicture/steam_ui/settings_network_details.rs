@@ -72,6 +72,7 @@ struct ContactFrame {
     began: bool,
     end: Option<egui::Pos2>,
     cancelled: bool,
+    rejected_successor: bool,
     outside: bool,
 }
 
@@ -87,6 +88,7 @@ fn scroll_contact_frame(
 ) -> ContactFrame {
     use egui::{Event, PointerButton::Primary, TouchPhase};
     let mut sample = ContactFrame::default();
+    let mut projected_owner_end = false;
     while let Some((event, rest)) = events.split_first() {
         events = rest;
         let edge = match *event {
@@ -118,6 +120,7 @@ fn scroll_contact_frame(
                             Event::PointerGone, tail @ ..] = events
                         {
                             events = tail;
+                            projected_owner_end |= owner.is_some_and(|old| old.finger == contact.finger);
                         }
                         ContactEdge::Up(contact)
                     }
@@ -142,8 +145,14 @@ fn scroll_contact_frame(
                 *owner = Some(at);
                 sample.began = true;
             }
+            ContactEdge::Down(at) if sample.end.is_some() && projected_owner_end && at.finger.is_some() => {
+                // The admitted finger already ended, including its compatibility up/gone.
+                // Fence the next projection and its motion without cancelling that receipt.
+                sample.rejected_successor = true;
+                break;
+            }
             ContactEdge::Down(_) | ContactEdge::Cancel => {
-                // Never join two gestures in the same batch.
+                // No witnessed handoff: never join two gestures in the same batch.
                 *owner = None;
                 sample.cancelled = true;
                 break;
@@ -311,8 +320,8 @@ impl Navigation {
             ui.input(|i| scroll_contact_frame(&mut state.contact, &i.events, visible))
         } else { ContactFrame::default() };
         if sample.began { state.lost_contact = false; }
-        state.lost_contact |= sample.cancelled;
-        let lost = state.lost_contact;
+        let lost = state.lost_contact || sample.cancelled;
+        state.lost_contact = lost || sample.rejected_successor;
         let end_visible = sample.end.is_some_and(|p| ctx.layer_id_at(p) == Some(layer));
         if sample.outside || (!pointer_in_body && !end_visible && !lost) {
             state.retired_contact |= down || released || was_dragging;
@@ -335,7 +344,9 @@ impl Navigation {
         // don't promote a coalesced down/move/up packet to a drag.
         let final_segment = continuous && !retired && !lost && !escape && was_dragging
             && !sample.began && end_visible && sample.dy != 0.0 && released
-            && (response.drag_stopped_by(egui::PointerButton::Primary) || detached);
+            // A same-frame successor can replace egui's aggregate stop witness. Only the
+            // matching native End + projected up/gone above can settle the old segment.
+            && (response.drag_stopped_by(egui::PointerButton::Primary) || detached || sample.rejected_successor);
         if escape {
             state.contact = None;
             state.retired_contact |= down;
@@ -1698,6 +1709,95 @@ mod tests {
         }
     }
 
+    fn native_down(finger: u64, y: f32) -> Vec<egui::Event> {
+        vec![owned_native_touch(finger, egui::TouchPhase::Start, y),
+            egui::Event::PointerMoved(owned_at(y)), owned_pointer_edge(y, egui::PointerButton::Primary, true)]
+    }
+
+    fn native_move(finger: u64, y: f32) -> Vec<egui::Event> {
+        vec![owned_native_touch(finger, egui::TouchPhase::Move, y), egui::Event::PointerMoved(owned_at(y))]
+    }
+
+    fn native_up(finger: u64, end: f32, cached: f32) -> Vec<egui::Event> {
+        vec![owned_native_touch(finger, egui::TouchPhase::End, end),
+            owned_pointer_edge(cached, egui::PointerButton::Primary, false), egui::Event::PointerGone]
+    }
+
+    #[test]
+    fn w53_m36m_native_end_keeps_only_the_admitted_terminal_segment() {
+        for (other_end, next_down) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut frame = owned_drag_frames();
+            frame(vec![], 0.0);
+            let mut down = native_down(1, 300.0);
+            if other_end { down.push(owned_native_touch(9, egui::TouchPhase::Start, 195.0)); }
+            frame(down, 0.0);
+            assert_eq!(frame(native_move(1, 250.0), 0.0).drag, Some(-50.0));
+            let mut batch = Vec::new();
+            if other_end { batch.push(owned_native_touch(9, egui::TouchPhase::End, 190.0)); }
+            batch.extend(native_up(1, 220.0, 250.0));
+            if next_down { batch.extend(native_down(2, 280.0)); }
+            let end = frame(batch, 0.0);
+            assert_eq!((end.drag, end.delta, end.block_actions), (Some(-30.0), 0.0, true),
+                "secondary end={other_end}, projected successor={next_down}");
+            if next_down {
+                let moved = frame(native_move(2, 260.0), 0.0);
+                assert_eq!((moved.drag, moved.delta, moved.block_actions), (None, 0.0, true));
+                let up = frame(native_up(2, 210.0, 260.0), 0.0);
+                assert_eq!((up.drag, up.delta, up.block_actions), (None, 0.0, true));
+            }
+            assert_eq!(frame(vec![], 0.0).drag, None);
+            frame(native_down(3, 300.0), 0.0);
+            assert_eq!(frame(native_move(3, 280.0), 0.0).drag, Some(-20.0));
+        }
+    }
+
+    #[test]
+    fn w53_m36m_invalidated_native_end_cannot_settle_or_transfer() {
+        #[derive(Clone, Copy, Debug)]
+        enum Loss { Cancel, Focus, Cover, Reopen, MissingUp, Outside }
+        for loss in [Loss::Cancel, Loss::Focus, Loss::Cover, Loss::Reopen, Loss::MissingUp, Loss::Outside] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 360.0));
+            let mut nav = Navigation::default();
+            assert!(nav.enter(true, Some(3), 24.0, 38.0));
+            let mut frame = |nav: &mut Navigation, events, active| {
+                let mut sample = LeafScrollSample::default();
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events, screen_rect: Some(screen), ..Default::default()
+                }, |ui| { sample = nav.scroll_body(ui, screen, active, 0.0); });
+                textures.finish(&mut out);
+                sample
+            };
+            frame(&mut nav, vec![], true);
+            frame(&mut nav, native_down(1, 300.0), true);
+            assert_eq!(frame(&mut nav, native_move(1, 250.0), true).drag, Some(-50.0));
+            if matches!(loss, Loss::Reopen) {
+                let parent = nav.back().unwrap();
+                assert!(nav.enter(true, parent.row_index, parent.scroll, parent.scroll_target));
+            }
+            let mut batch = match loss {
+                Loss::MissingUp => vec![owned_native_touch(1, egui::TouchPhase::End, 220.0)],
+                Loss::Outside => native_up(1, -10.0, 250.0),
+                _ => native_up(1, 220.0, 250.0),
+            };
+            if matches!(loss, Loss::Cancel) {
+                batch.insert(0, owned_native_touch(1, egui::TouchPhase::Cancel, 250.0));
+            } else if matches!(loss, Loss::Focus) {
+                batch.push(egui::Event::WindowFocused(false));
+            }
+            batch.extend(native_down(2, 280.0));
+            let end = frame(&mut nav, batch, !matches!(loss, Loss::Cover));
+            assert_eq!((end.drag, end.delta), (None, 0.0), "{loss:?}");
+            let moved = frame(&mut nav, native_move(2, 260.0), true);
+            assert_eq!((moved.drag, moved.delta), (None, 0.0), "{loss:?}");
+            let up = frame(&mut nav, native_up(2, 210.0, 260.0), true);
+            assert_eq!((up.drag, up.delta), (None, 0.0), "{loss:?}");
+            assert_eq!(nav.back(), Some(ReturnFocus { row: entry_id(), row_index: Some(3),
+                scroll: 24.0, scroll_target: 38.0 }));
+        }
+    }
+
     #[test]
     fn w53_m36f_primary_segments_ignore_secondary_origin_and_keep_the_last_move() {
         use egui::{Event::{PointerGone, PointerMoved}, PointerButton::{Primary, Secondary}};
@@ -1730,8 +1830,7 @@ mod tests {
         assert_eq!((up.drag, up.delta, up.block_actions), (Some(-30.0), 0.0, true));
     }
 
-    #[test]
-    fn w53_m36f_network_page_consumes_terminal_segment_without_reflowing_parent() {
+    fn check_network_page_terminal_segment(native_successor: bool) {
         use super::super::system::{apply_network_transition_focus, close_network_details,
             draw_cached_network_details, enter_network_details, network_details_open};
         use egui::{Event::{PointerMoved, PointerGone}, PointerButton::{Primary, Secondary}};
@@ -1761,26 +1860,58 @@ mod tests {
         paint(&mut bp, vec![], false);
         let focus = info_id("dns");
         bp.focus.current = Some(focus);
-        paint(&mut bp, vec![PointerMoved(owned_at(300.0)),
-            owned_pointer_edge(300.0, Primary, true), PointerMoved(owned_at(260.0)),
-            owned_pointer_edge(260.0, Secondary, true), PointerMoved(owned_at(240.0))], false);
+        if native_successor {
+            paint(&mut bp, native_down(1, 300.0), false);
+            paint(&mut bp, native_move(1, 240.0), false);
+        } else {
+            paint(&mut bp, vec![PointerMoved(owned_at(300.0)),
+                owned_pointer_edge(300.0, Primary, true), PointerMoved(owned_at(260.0)),
+                owned_pointer_edge(260.0, Secondary, true), PointerMoved(owned_at(240.0))], false);
+        }
         let pose = bp.scroller("network-details");
         assert_eq!((pose.pos, pose.target), (60.0, 60.0));
-        paint(&mut bp, vec![owned_pointer_edge(240.0, Secondary, false),
-            PointerMoved(owned_at(250.0))], false);
+        let moved = if native_successor { native_move(1, 250.0) } else {
+            vec![owned_pointer_edge(240.0, Secondary, false), PointerMoved(owned_at(250.0))]
+        };
+        paint(&mut bp, moved, false);
         let pose = bp.scroller("network-details");
         assert_eq!((pose.pos, pose.target), (50.0, 50.0));
-        paint(&mut bp, vec![PointerMoved(owned_at(220.0)),
-            owned_pointer_edge(220.0, Primary, false), PointerGone], true);
+        let terminal = if native_successor {
+            let mut packet = native_up(1, 220.0, 250.0);
+            packet.extend(native_down(2, 280.0));
+            packet
+        } else {
+            vec![PointerMoved(owned_at(220.0)), owned_pointer_edge(220.0, Primary, false), PointerGone]
+        };
+        paint(&mut bp, terminal, true);
         let pose = bp.scroller("network-details");
         assert_eq!((pose.pos, pose.target), (80.0, 80.0));
+        if native_successor {
+            for packet in [native_move(2, 260.0), native_up(2, 210.0, 260.0)] {
+                paint(&mut bp, packet, true);
+                let pose = bp.scroller("network-details");
+                assert_eq!((pose.pos, pose.target), (80.0, 80.0));
+            }
+        }
         assert!(network_details_open(&bp));
         assert_eq!(bp.focus.current, Some(focus));
         let rows = bp.scroller("rows");
         assert_eq!((rows.pos, rows.target), (24.0, 38.0));
         assert!(close_network_details(&mut bp));
+        apply_network_transition_focus(&mut bp);
+        assert_eq!(bp.focus.current, Some(entry_id()));
         let rows = bp.scroller("rows");
         assert_eq!((rows.pos, rows.target), (24.0, 38.0));
+    }
+
+    #[test]
+    fn w53_m36f_network_page_consumes_terminal_segment_without_reflowing_parent() {
+        check_network_page_terminal_segment(false);
+    }
+
+    #[test]
+    fn w53_m36m_network_page_settles_native_end_once_and_keeps_parent_focus_and_pose() {
+        check_network_page_terminal_segment(true);
     }
 
     #[test]
