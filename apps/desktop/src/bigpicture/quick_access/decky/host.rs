@@ -774,6 +774,23 @@ pub(super) fn reset_verified_plugin_backoff(name: &str) {
     runtime::clear_plugin_recovery(name);
 }
 
+pub(super) fn reset_recoverable_plugin_backoff() {
+    runtime::clear_recoverable_plugin_recovery();
+}
+
+#[cfg(test)]
+pub(super) use runtime::Fault as RuntimeFault;
+
+#[cfg(test)]
+pub(super) fn record_plugin_fault_for_test(name: &str, fault: Fault) {
+    runtime::record_plugin_fault_for_test(name, fault);
+}
+
+#[cfg(test)]
+pub(super) fn check_plugin_attach_for_test(name: &str) -> Result<(), Fault> {
+    runtime::check_plugin_attach_for_test(name)
+}
+
 fn live_plugin_view(logged_in: bool, owner: u64, demo: bool, local_surface: bool) -> bool {
     logged_in && owner != 0 && !demo && local_surface
 }
