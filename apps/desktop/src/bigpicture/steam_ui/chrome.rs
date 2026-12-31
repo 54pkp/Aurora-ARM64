@@ -114,7 +114,7 @@ impl HeaderRecording {
             (Phase::Healthy { .. }, Some(ms)) if ms > 0 => Self::BackgroundReplay,
             // A healthy ring with no sealed interval cannot save a replay
             // yet; neither that nor startup is a manual capture claim.
-            (Phase::Healthy { .. }, Some(0)) | (Phase::Starting, _) => Self::Checking,
+            (Phase::Healthy { .. }, Some(0)) | (Phase::Starting | Phase::RebuildingGameAudio, _) => Self::Checking,
             _ => Self::Stopped,
         }
     }
@@ -3040,6 +3040,8 @@ fn w50_header_recording_requires_actual_healthy_mode_and_closed_replay() {
         (healthy, Some(29_900), HeaderRecording::BackgroundReplay),
         (healthy, Some(0), HeaderRecording::Checking),
         (Phase::Starting, Some(0), HeaderRecording::Checking),
+        (Phase::RebuildingGameAudio, Some(0), HeaderRecording::Checking),
+        (Phase::RebuildingGameAudio, Some(29_999), HeaderRecording::Checking),
         (Phase::Idle, Some(10_000), HeaderRecording::Stopped),
         (Phase::Stopping, Some(10_000), HeaderRecording::Stopped),
         (Phase::Failed {reason:"fixture"}, Some(10_000), HeaderRecording::Stopped),

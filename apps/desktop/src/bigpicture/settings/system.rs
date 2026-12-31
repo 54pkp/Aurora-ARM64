@@ -8129,9 +8129,13 @@ pub(super) fn recording_retained_replay_row(
             }
         }
         Some(Some(RecordingCapabilityReadback {
+            phase: RecordingReadbackPhase::RebuildingGameAudio,
+            ..
+        })) => t!("Rebuilding game audio. Saving needs a new complete 30-second window.").into(),
+        Some(Some(RecordingCapabilityReadback {
             phase: RecordingReadbackPhase::Failed { reason },
             ..
-        })) => i18n::tr(reason).into(),
+        })) => recording::capture_unavailable_label(reason).into(),
         Some(Some(_)) => t!("Unavailable").into(),
     };
     Row::Info { label: t!("Current retained replay").into(), value }
@@ -8258,11 +8262,26 @@ fn recording_settings_viewer(bp: &BigPicture, f: &Frame) -> Option<u64> {
 }
 
 #[cfg(target_os = "linux")]
-fn recording_recovery_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordingRecoveryScope> {
-    let account = recording_settings_viewer(bp, f)?;
-    let login = f.app.qam_identity_epochs().0;
+fn recording_recovery_scope_for_app(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context)
+    -> Option<RecordingRecoveryScope>
+{
+    if !bp.active || bp.deck_preview || bp.page() != Page::Settings || !bp.settings.is_section(super::GAME_RECORDING)
+        || bp.is_lock_screen_active() || bp.pin_modal_open() || bp.activate_product.is_open()
+        || bp.cloud_conflict.is_open() || bp.launch_dialog || bp.osk_open()
+        || bp.menu.is_some() || bp.quick_access.is_some() || bp.guide_chord_sheet
+        || bp.game_gear_menu.is_some() || bp.library_filter_drawer.is_some() || bp.shortcut_picker.is_some()
+        || super::settings_dropdown_visible(bp) || app.recording_private_surface()
+        || !ctx.input(|i|i.raw.focused && i.viewport().minimized != Some(true))
+    { return None; }
+    let account = crate::bigpicture::signed_recording_owner(app)?;
+    let login = app.qam_identity_epochs().0;
     (login != 0).then_some(RecordingRecoveryScope { account, login,
-        launch_epoch: f.app.state.launch_epoch, page_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id() })
+        launch_epoch: app.state.launch_epoch, page_epoch: bp.page_focus_epoch, viewport: ctx.viewport_id() })
+}
+
+#[cfg(target_os = "linux")]
+fn recording_recovery_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordingRecoveryScope> {
+    recording_recovery_scope_for_app(bp,f.app,ctx)
 }
 
 #[cfg(target_os = "linux")]
@@ -8271,7 +8290,42 @@ struct RecordingRecoveryVisit {
     scope: RecordingRecoveryScope,
     lease: u64,
     last_frame: u64,
+    last_pass: u64,
     pending: Option<(Instant, std::sync::Arc<std::sync::atomic::AtomicBool>, recording::RecordingRecoveryRead)>,
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::bigpicture) fn cancel_recording_recovery_view(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    let id=egui::Id::new(("settings-recording-cold-recovery",ctx.viewport_id()));
+    if let Some(visit)=ctx.data(|d|d.get_temp::<RecordingRecoveryVisit>(id)) {
+        if let Some((_,running,_))=visit.pending { running.store(false,Ordering::Release); }
+        ctx.data_mut(|d|d.remove::<RecordingRecoveryVisit>(id));
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::bigpicture) fn retire_unpresented_recording_recovery(bp: &BigPicture, app: &crate::app::SteamApp, ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    let id = egui::Id::new(("settings-recording-cold-recovery", ctx.viewport_id()));
+    if let Some(visit) = ctx.data(|d| d.get_temp::<RecordingRecoveryVisit>(id))
+        && (recording_recovery_scope_for_app(bp,app,ctx)!=Some(visit.scope)
+            || visit.last_frame!=ctx.cumulative_frame_nr()
+            || visit.last_pass!=ctx.cumulative_pass_nr() || ctx.will_discard())
+    {
+        if let Some((_,running,_)) = visit.pending { running.store(false, Ordering::Release); }
+        ctx.data_mut(|d| d.remove::<RecordingRecoveryVisit>(id));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recording_recovery_status(data: recording::RecordingRecoveryPreview) -> String {
+    let mut parts=Vec::new();
+    if data.review!=0 { parts.push(t!("{count} interrupted recording(s) need verification",count=data.review).to_owned()); }
+    if data.unavailable!=0 { parts.push(t!("{count} interrupted recording(s) cannot be verified",count=data.unavailable).to_owned()); }
+    if data.incomplete { parts.push(t!("Recording recovery check is incomplete").to_owned()); }
+    if parts.is_empty() { parts.push(t!("No verified interrupted recording was found").to_owned()); }
+    parts.join(" · ")
 }
 
 #[cfg(target_os = "linux")]
@@ -8296,25 +8350,36 @@ fn recording_recovery_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> V
         return Vec::new();
     };
     let mut visit = retained.take().unwrap_or_else(|| RecordingRecoveryVisit {
-        scope, lease: LEASE.fetch_add(1, Ordering::Relaxed), last_frame: frame, pending: None,
+        scope, lease: LEASE.fetch_add(1, Ordering::Relaxed), last_frame: frame,
+        last_pass: ctx.cumulative_pass_nr(), pending: None,
     });
     visit.last_frame = frame;
-    if visit.pending.as_ref().is_some_and(|(started, _, _)| started.elapsed() >= DISPLAY_TTL) {
+    visit.last_pass = ctx.cumulative_pass_nr();
+    if visit.pending.as_ref().is_some_and(|(started, running, read)| started.elapsed() >= DISPLAY_TTL
+        && !(running.load(Ordering::Acquire) && read.progress.try_lock().ok().is_some_and(|value|
+            value.as_ref().is_some_and(|result|result.as_ref().is_ok_and(|p|p.incomplete)))))
+    {
         if let Some((_, running, _)) = visit.pending.take() { running.store(false, Ordering::Release); }
     }
+    let current_root=recording::RecordingManager::try_global().and_then(|m|m.try_lock().ok())
+        .map(|m|m.recordings_dir_path());
+    let retired=visit.pending.as_ref().is_some_and(|(_,_,read)|
+        current_root.as_ref().is_some_and(|path|!read.root_matches(path.as_deref())) || !read.refresh_visit());
+    if retired {
+        if let Some((_,running,_))=visit.pending.take(){running.store(false,Ordering::Release);}
+    }
     let lease = visit.lease;
-    let mut status = None;
+    let mut status = retired.then(||t!("Unable to check interrupted recordings").to_owned());
     let mut review_details = Vec::new();
     let mut checking = false;
     if let Some((started, running, read)) = &visit.pending {
-        let ready = read.try_lock().ok().and_then(|output| {
+        let ready = read.progress.try_lock().ok().and_then(|output| {
             output.as_ref().map(|outcome| outcome.as_ref().ok().copied())
         });
+        let ready = if running.load(Ordering::Acquire) { ready } else { Some(None) };
         match ready {
             Some(Some(data)) => {
-                let mut parts = Vec::new();
                 if data.review != 0 {
-                    parts.push(t!("{count} interrupted recording(s) need verification", count = data.review).to_owned());
                     for detail in data.details.iter().flatten() {
                         let length = format!("{:.1}", detail.duration_ms as f64 / 1000.0);
                         let mib = format!("{:.1}", detail.bytes as f64 / (1024.0 * 1024.0));
@@ -8324,15 +8389,15 @@ fn recording_recovery_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> V
                         });
                     }
                 }
-                if data.unavailable != 0 {
-                    parts.push(t!("{count} interrupted recording(s) cannot be verified", count = data.unavailable).to_owned());
-                }
-                if data.incomplete { parts.push(t!("Recording recovery check is incomplete").to_owned()); }
-                if parts.is_empty() { parts.push(t!("No verified interrupted recording was found").to_owned()); }
-                status = Some(parts.join(" · "));
+                // Keep the actual visible visit alive. The worker only
+                // rechecks directory identity until the next explicit Check.
+                ctx.request_repaint_after(Duration::from_millis(500));
+                status = Some(recording_recovery_status(data));
             }
             Some(None) => status = Some(t!("Unable to check interrupted recordings").into()),
-            None if started.elapsed() < Duration::from_secs(2) => {
+            // Worker has a two-second per-step budget. Leave a small
+            // delivery margin for its final incomplete cursor receipt.
+            None if started.elapsed() < Duration::from_secs(3) => {
                 checking = true;
                 ctx.request_repaint_after(Duration::from_millis(120));
                 status = Some(t!("Checking interrupted recordings…").into());
@@ -8351,17 +8416,40 @@ fn recording_recovery_rows(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> V
                 let fresh = recording_recovery_scope(bp, f, ctx);
                 let Some(mut visit) = ctx.data(|d| d.get_temp::<RecordingRecoveryVisit>(id)) else { return; };
                 if checking || fresh != Some(scope) || visit.scope != scope || visit.lease != lease
-                    || visit.last_frame != frame || ctx.cumulative_frame_nr() != frame { return; }
-                if let Some((_, running, _)) = visit.pending.take() { running.store(false, Ordering::Release); }
-                let running = Arc::new(AtomicBool::new(true));
-                let result = recording::RecordingManager::global().try_lock().ok()
-                    .and_then(|manager| manager.begin_cold_recovery_preview(scope.account, running.clone()).ok());
-                if let Some(read) = result {
-                    visit.pending = Some((Instant::now(), running, read));
-                    ctx.data_mut(|d| d.insert_temp(id, visit));
-                    ctx.request_repaint_after(Duration::from_millis(120));
-                } else {
-                    f.actions.push(Action::Toast(t!("Unable to check interrupted recordings").into()));
+                    || visit.last_frame != frame || ctx.cumulative_frame_nr() != frame
+                    || visit.last_pass != ctx.cumulative_pass_nr() || ctx.will_discard() { return; }
+                let previous = visit.pending.take();
+                // Pass only the live incomplete cursor belonging to this
+                // exact visit. A repeated invocation must not restart at zero.
+                let continuation = previous.as_ref().filter(|(_, running, read)| running.load(Ordering::Acquire)
+                    && read.progress.try_lock().ok().is_some_and(|value|
+                        value.as_ref().is_some_and(|result|result.as_ref().is_ok_and(|p|p.incomplete))));
+                let running = continuation.map(|(_, running, _)|running.clone())
+                    .unwrap_or_else(||Arc::new(AtomicBool::new(true)));
+                let result = recording::RecordingManager::global().try_lock()
+                    .map_err(|_|std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    .and_then(|manager| manager.begin_cold_recovery_preview(scope.account, running.clone(),
+                        continuation.map(|(_,_,read)|read)));
+                match result {
+                    Ok(read) => {
+                        if continuation.is_none() && let Some((_,old,_))=previous { old.store(false,Ordering::Release); }
+                        visit.pending = Some((Instant::now(),running,read));
+                        ctx.data_mut(|d|d.insert_temp(id,visit));
+                        ctx.request_repaint_after(Duration::from_millis(120));
+                    }
+                    Err(e) if e.kind()==std::io::ErrorKind::WouldBlock => {
+                        // A transient worker contention must not discard
+                        // a usable continuation or silently restart.
+                        visit.pending = previous;
+                        ctx.data_mut(|d|d.insert_temp(id,visit));
+                        f.actions.push(Action::Toast(t!("Recording is busy").into()));
+                    }
+                    Err(_) => {
+                        running.store(false,Ordering::Release);
+                        if let Some((_,old,_))=previous { old.store(false,Ordering::Release); }
+                        ctx.data_mut(|d|d.insert_temp(id,visit));
+                        f.actions.push(Action::Toast(t!("Unable to check interrupted recordings").into()));
+                    }
                 }
         })));
     if let Some(value) = status {
@@ -8515,6 +8603,20 @@ mod w40_recording_retention_tests {
             assert!(!scope.continues(Some(different), 12, 11));
         }
         assert!(!scope.continues(None, 12, 11));
+
+        #[cfg(target_os="linux")]
+        {
+            use recording::RecordingRecoveryPreview as R;
+            let partial=recording_recovery_status(R { incomplete:true,..Default::default() });
+            assert_eq!(partial,t!("Recording recovery check is incomplete"));
+            assert!(!partial.contains(t!("No verified interrupted recording was found")));
+            let complete=recording_recovery_status(R::default());
+            assert_eq!(complete,t!("No verified interrupted recording was found"));
+            let found=recording_recovery_status(R { review:1,incomplete:true,..Default::default() });
+            assert!(found.contains(t!("Recording recovery check is incomplete")));
+            let expected=t!("{count} interrupted recording(s) need verification",count=1).to_string();
+            assert!(found.contains(expected.as_str()));
+        }
     }
 
     #[test]
@@ -8654,6 +8756,20 @@ mod w40_recording_retention_tests {
                 sealed_replay_ms: Some(0),
             })
         })), t!("Unavailable"));
+        for ms in [0,29_999] {
+            assert_eq!(value(recording_retained_replay_row(Some(&target), |_| Some(RecordingCapabilityReadback {
+                phase:RecordingReadbackPhase::RebuildingGameAudio,sealed_replay_ms:Some(ms)
+            }))),t!("Rebuilding game audio. Saving needs a new complete 30-second window."));
+        }
+        for (reason,label) in [
+            ("game playback changed audio output",t!("Game audio output changed. Restore it and review recording again, or choose video only.")),
+            ("game playback is muted",t!("Game audio is muted. Unmute it and review recording again, or choose video only.")),
+            ("fixture private detail",t!("Recording source unavailable")),
+        ] {
+            assert_eq!(value(recording_retained_replay_row(Some(&target), |_| Some(RecordingCapabilityReadback {
+                phase:RecordingReadbackPhase::Failed{reason},sealed_replay_ms:Some(0)
+            }))),label);
+        }
     }
 }
 

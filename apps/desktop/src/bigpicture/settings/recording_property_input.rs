@@ -452,6 +452,7 @@ pub(in crate::bigpicture) fn recording_property_feedback(
 pub(in crate::bigpicture) fn recording_live_label(source: Option<RecordingCapabilityReadback>) -> Option<&'static str> {
     Some(match source?.phase {
         RecordingReadbackPhase::Starting => i18n::t!("Waiting for the approved game stream"),
+        RecordingReadbackPhase::RebuildingGameAudio => i18n::t!("Rebuilding game audio. Saving needs a new complete 30-second window."),
         RecordingReadbackPhase::Healthy { .. } => i18n::t!("Recording"),
         RecordingReadbackPhase::Stopping => i18n::t!("Recording is busy"),
         RecordingReadbackPhase::Failed { reason } => recording::capture_unavailable_label(reason),
@@ -1941,6 +1942,18 @@ mod tests {
         let (_, custom_hint) = replay_with_shortcut(
             Some(7), M::Background, Some(&active), ready, None, Some("Shift+Ctrl+K"),
         ).unwrap();
+        for ms in [0,29_999] {
+            let warming=Some(RecordingCapabilityReadback{phase:Phase::RebuildingGameAudio,sealed_replay_ms:Some(ms)});
+            assert_eq!(super::recording_live_label(warming),Some(i18n::t!("Rebuilding game audio. Saving needs a new complete 30-second window.")));
+            assert!(replay_with_shortcut(Some(7), M::Background, Some(&active), warming, None, None).is_none());
+        }
+        let complete=Some(RecordingCapabilityReadback{phase:Phase::Healthy{started_unix_secs:1},sealed_replay_ms:Some(30_000)});
+        assert!(replay_with_shortcut(Some(7), M::Background, Some(&active),complete,None,None).is_some());
+        for reason in ["game playback changed audio output","game playback is muted","private fixture"] {
+            let failed=Some(RecordingCapabilityReadback{phase:Phase::Failed{reason},sealed_replay_ms:Some(0)});
+            assert_eq!(super::recording_live_label(failed),Some(super::recording::capture_unavailable_label(reason)));
+            assert!(replay_with_shortcut(Some(7),M::Background,Some(&active),failed,None,None).is_none());
+        }
         assert!(custom_hint.contains("Guide + Select") && custom_hint.contains("Shift+Ctrl+K"));
 
         // 4. Stale focus reconciliation follows latest policy_ready & media_available.

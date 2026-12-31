@@ -753,6 +753,19 @@ impl PcmSourceFence {
         }
     }
 
+    // Display-only: distinguish the already-proved bounded same-source
+    // pause from an unknown route, without turning it into PCM permission.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn rebuilding(&self, now:u64, current_is_proven: impl FnOnce()->bool) -> bool {
+        let Ok(state)=self.0.try_lock() else { return false; };
+        state.generation!=0 && match state.state {
+            PcmSourceState::Paused{since,proved:true} =>
+                now.checked_sub(since).is_some_and(|age|age<=AUDIO_REJOIN_LIMIT_NS),
+            PcmSourceState::Current => current_is_proven(),
+            _ => false,
+        }
+    }
+
     fn observed_reason(&self) -> Option<&'static str> {
         self.0.lock().ok().and_then(|state| match state.state {
             PcmSourceState::Lost(reason) => reason,
@@ -1391,6 +1404,17 @@ impl PlaybackLossReadback {
     // it cannot use this value to read or authorize any new PCM.
     pub(super) fn continuity_generation(&self,allow_stopped:bool)->Option<u64> {
         self.generation_or_loss(allow_stopped).ok().flatten()
+    }
+
+    pub(super) fn rebuilding(&self) -> bool {
+        #[cfg(target_endian = "little")]
+        {
+            if self.0.stopped.load(Ordering::Acquire) { return false; }
+            let Ok(now)=mono_ns() else { return false; };
+            self.0.source_fence.rebuilding(now, || evidence::fresh(self.0.route_evidence.load(),now))
+        }
+        #[cfg(not(target_endian = "little"))]
+        { false }
     }
 
     pub(super) fn generation_or_loss(&self, allow_stopped: bool) -> Result<Option<u64>, &'static str> {
@@ -3872,8 +3896,11 @@ mod tests {
         assert!(grant.source_fence.pause(pause,false,Some(0),||grant.route_evidence.suspend(pause)).unwrap());
         assert!(grant.source_fence.active_stamp().unwrap().is_none());
         assert!(!grant.source_fence.can_resume(pause+1)); // idle alone insufficient
+        assert!(!grant.source_fence.rebuilding(pause+1,||panic!("unproved pause queried live proof")));
         assert!(grant.source_fence.resume(pause+1).is_err());
         assert!(grant.source_fence.pause(pause+1,true,None,||grant.route_evidence.suspend(pause+1)).unwrap());
+        assert!(grant.source_fence.rebuilding(pause+2,||panic!("proved pause queried current route")));
+        assert!(!grant.source_fence.rebuilding(pause+AUDIO_REJOIN_LIMIT_NS+1,||false));
         assert!(grant.source_fence.superseded(old.source_generation));
         for admitted in [false,true] {
             assert!(grant.source_fence.submit_generation(old.source_generation,admitted,||->io::Result<()>{panic!("old packet enters mux")}).is_err());
@@ -3887,6 +3914,8 @@ mod tests {
         evidence::publish(grant,proof(anchor),||Ok(anchor)).unwrap();
         grant.source_fence.resume(anchor).unwrap();
         assert_eq!(grant.source_fence.active_stamp().unwrap(),Some((1,anchor)));
+        assert!(grant.source_fence.rebuilding(anchor,||true));
+        assert!(!grant.source_fence.rebuilding(anchor,||false)); // current unknown proof is not a recovery
         let fresh=SampleClock::after_drain(2,anchor).unwrap().packet(2,anchor+20_000_000,vec![0x66;CHUNK_BYTES]).unwrap();
         assert_eq!(fresh.pts_ns,anchor);
         assert_eq!(fresh.pts_ns-old.end_ns().unwrap(),290_000_000);

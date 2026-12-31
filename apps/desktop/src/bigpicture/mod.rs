@@ -8385,7 +8385,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 manager.watch_manual_start(scope, app.state.launch_epoch, started_unix_secs);
             }
             if let Err(reason) = result {
-                notices.push((t!("Recording"), i18n::tr(reason).to_owned(), None));
+                notices.push((t!("Recording"), system::recording::capture_unavailable_label(reason).to_owned(), None));
             }
         } else if observed.is_some() {
             // Leaving an unapproved review may never start. Do not retain it
@@ -8416,7 +8416,7 @@ pub(crate) fn poll_recording_receipts(app: &mut SteamApp, now: f64) -> bool {
                 retire_capture_failure_toast(app);
                 let card = CaptureFailureToast {
                     scope, login_epoch: epoch, title: t!("Recording"),
-                    body: i18n::tr(reason).to_owned(),
+                    body: system::recording::capture_unavailable_label(reason).to_owned(),
                     until: now + f64::from(crate::app::Toast::DURATION_MS) / 1000.0,
                 };
                 capture_failure_notice = Some((card.title, card.body.clone(), None));
@@ -11363,6 +11363,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        #[cfg(target_os = "linux")]
+        settings::cancel_recording_recovery_view(ui.ctx());
         app.bigpicture.retire_group_visit();
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
         app.bigpicture.system.retire_ambient_session();
@@ -12769,6 +12771,8 @@ impl BigPicture {
         self.chat_tab_restore_input = None;
         self.chat_tab_restore_open = None;
         self.frame_inner(app, ui, actions);
+        #[cfg(target_os = "linux")]
+        settings::retire_unpresented_recording_recovery(self,app,&ctx);
         self.chat_tab_restore_input = None;
         if let Some((scope, revision, target, visit)) = self.chat_tab_restore_open.take()
             && self.active && !self.deck_preview && !ctx.will_discard()

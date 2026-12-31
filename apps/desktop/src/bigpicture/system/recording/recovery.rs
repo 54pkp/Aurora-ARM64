@@ -277,74 +277,135 @@ mod local {
         }
     }
 
-    pub(super) fn preview(root: &Path, owner: u64, current: impl Fn() -> bool) -> io::Result<RecordingRecoveryPreview> {
-        let stop = || io::Error::from(io::ErrorKind::Interrupted);
-        if owner == 0 || !current() { return Err(stop()); }
-        if !existing_recording_directory(root)? { return Ok(RecordingRecoveryPreview::default()); }
-        let original = publication_root(root).map_err(io::Error::other)?;
-        let dir = match published_asset_dir(root, false) {
-            Ok(dir) => dir,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RecordingRecoveryPreview::default()),
-            Err(e) => return Err(e),
-        };
-        let identity = fs::symlink_metadata(&dir)?;
-        let descriptor = OpenOptions::new().read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&dir)?;
-        let descriptor_meta = descriptor.metadata()?;
-        if !descriptor_meta.is_dir() || descriptor_meta.mode() & 0o077 != 0
-            || descriptor_meta.uid() != unsafe { libc::geteuid() }
-            || (descriptor_meta.dev(), descriptor_meta.ino()) != (identity.dev(), identity.ino())
-        { return Err(io::ErrorKind::PermissionDenied.into()); }
+    type DirectoryStamp = (u64,u64,i64,i64,i64,i64);
+    pub(super) type Names = Box<dyn Iterator<Item=io::Result<std::ffi::OsString>> + Send>;
 
-        let mut result = RecordingRecoveryPreview::default();
-        let still_here = || current() && publication_root(root).ok().as_ref() == Some(&original)
-            && fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()
-                && (m.dev(),m.ino()) == (identity.dev(),identity.ino()));
-        for (n, entry) in fs::read_dir(&dir)?.enumerate() {
-            if !still_here() { return Err(stop()); }
-            if n >= SCAN_MAX { result.incomplete = true; break; }
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue; };
-            let Some(job) = note_job(owner, name) else { continue; }; // don't open a foreign receipt
-            let Some(note) = read_note(&descriptor, name)
-                .filter(|note| note.binds(original.device_inode, owner, job)) else {
-                result.unavailable += 1;
-                continue;
-            };
-            if note.writer == writer() { continue; } // not a cold interruption
-            if !still_here() { return Err(stop()); }
+    fn directory_stamp(m: &fs::Metadata) -> Option<DirectoryStamp> {
+        (m.is_dir() && !m.file_type().is_symlink() && m.mode() & 0o077 == 0
+            && m.uid() == unsafe { libc::geteuid() })
+            .then_some((m.dev(),m.ino(),m.ctime(),m.ctime_nsec(),m.mtime(),m.mtime_nsec()))
+    }
 
-            let target = root.join(&note.destination);
-            let index_path = dir.join(format!("{owner}-{job}.json"));
-            let index = match fs::symlink_metadata(&index_path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => IndexEvidence::Missing,
-                Ok(m) if m.is_file() && !m.file_type().is_symlink()
-                    && read_published_asset_with(root, owner, job, &|p| p == index_path.as_path() || p == target.as_path())
-                        .is_some_and(|receipt| receipt.scope == note.scope
-                            && receipt.duration_ms == note.duration_ms
-                            && receipt.stamp.same_file(note.stamp) && receipt.stamp.len == note.stamp.len
-                            && receipt.stamp.modified == note.stamp.modified) => IndexEvidence::Exact,
-                _ => IndexEvidence::Other,
-            };
-            if index == IndexEvidence::Exact { continue; }
-            let work = root.join(&note.work);
-            let stage = match fs::symlink_metadata(&work) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => FileEvidence::Missing,
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink()
-                    && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }
-                    => object_evidence(&work.join(&note.stage), note.stamp),
-                _ => FileEvidence::Other,
-            };
-            match classify(stage, object_evidence(&target,note.stamp), index) {
-                Candidate::AlreadySaved => {}
-                Candidate::Review => result.add_review(&note),
-                Candidate::Unavailable => result.unavailable += 1,
-            }
+    /// A read-only, one-visit continuation. Neither media nor foreign notes
+    /// are opened by enumeration. Keep the original directory handle/cursor.
+    pub(crate) struct ColdScan {
+        root: std::path::PathBuf,
+        original: super::super::RecordingPublicationRoot,
+        dir: std::path::PathBuf,
+        identity: DirectoryStamp,
+        descriptor: File,
+        owner: u64,
+        entries: Names,
+        result: RecordingRecoveryPreview,
+    }
+
+    impl ColdScan {
+        fn open(root: &Path, owner: u64, current: &impl Fn() -> bool) -> io::Result<Option<Self>> {
+            Self::open_with(root, owner, current, |fd| {
+                use std::os::fd::AsRawFd;
+                // Enumerate the exact verified directory, even if its pathname
+                // races. Path/volume identity is still checked before each read.
+                let entries = fs::read_dir(format!("/proc/self/fd/{}",fd.as_raw_fd()))?;
+                Ok(Box::new(entries.map(|entry|entry.map(|entry|entry.file_name()))))
+            })
         }
-        if !still_here() { return Err(stop()); }
-        Ok(result)
+
+        pub(super) fn open_with(root: &Path, owner: u64, current: &impl Fn() -> bool,
+            names: impl FnOnce(&File)->io::Result<Names>) -> io::Result<Option<Self>> {
+            if owner == 0 || !current() { return Err(io::ErrorKind::Interrupted.into()); }
+            if !existing_recording_directory(root)? { return Ok(None); }
+            let original = publication_root(root).map_err(io::Error::other)?;
+            let dir = match published_asset_dir(root, false) {
+                Ok(dir) => dir,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            };
+            let identity = directory_stamp(&fs::symlink_metadata(&dir)?)
+                .ok_or(io::ErrorKind::PermissionDenied)?;
+            let descriptor = OpenOptions::new().read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&dir)?;
+            if directory_stamp(&descriptor.metadata()?) != Some(identity) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            let entries = names(&descriptor)?;
+            let scan = Self { root:root.to_owned(), original, dir, identity, descriptor,
+                owner, entries, result:RecordingRecoveryPreview::default() };
+            if !scan.still_here(current) { return Err(io::ErrorKind::Interrupted.into()); }
+            Ok(Some(scan))
+        }
+
+        pub(in crate::bigpicture::system::recording) fn still_here(&self, current: &impl Fn()->bool) -> bool {
+            current() && publication_root(&self.root).ok().as_ref() == Some(&self.original)
+                && fs::symlink_metadata(&self.dir).ok().as_ref().and_then(directory_stamp) == Some(self.identity)
+        }
+
+        pub(super) fn step(&mut self, current: &impl Fn()->bool, more: &impl Fn()->bool)
+            -> io::Result<RecordingRecoveryPreview> {
+            let stop = || io::Error::from(io::ErrorKind::Interrupted);
+            self.result.incomplete = true;
+            for _ in 0..SCAN_MAX {
+                if !self.still_here(current) { return Err(stop()); }
+                if !more() { break; }
+                let Some(name) = self.entries.next() else { self.result.incomplete = false; break; };
+                let name = name?;
+                let Some(name) = name.to_str() else { continue; };
+                let Some(job) = note_job(self.owner, name) else { continue; }; // don't open a foreign receipt
+                let Some(note) = read_note(&self.descriptor, name)
+                    .filter(|note| note.binds(self.original.device_inode, self.owner, job)) else {
+                    self.result.unavailable += 1;
+                    continue;
+                };
+                if note.writer == writer() { continue; } // not a cold interruption
+                if !self.still_here(current) { return Err(stop()); }
+
+                let target = self.root.join(&note.destination);
+                let index_path = self.dir.join(format!("{}-{job}.json", self.owner));
+                let index = match fs::symlink_metadata(&index_path) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => IndexEvidence::Missing,
+                    Ok(m) if m.is_file() && !m.file_type().is_symlink()
+                        && read_published_asset_with(&self.root, self.owner, job, &|p| p == index_path.as_path() || p == target.as_path())
+                            .is_some_and(|receipt| receipt.scope == note.scope
+                                && receipt.duration_ms == note.duration_ms
+                                && receipt.stamp.same_file(note.stamp) && receipt.stamp.len == note.stamp.len
+                                && receipt.stamp.modified == note.stamp.modified) => IndexEvidence::Exact,
+                    _ => IndexEvidence::Other,
+                };
+                if index == IndexEvidence::Exact { continue; }
+                let work = self.root.join(&note.work);
+                let stage = match fs::symlink_metadata(&work) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => FileEvidence::Missing,
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink()
+                        && m.mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() }
+                        => object_evidence(&work.join(&note.stage), note.stamp),
+                    _ => FileEvidence::Other,
+                };
+                match classify(stage, object_evidence(&target,note.stamp), index) {
+                    Candidate::AlreadySaved => {}
+                    Candidate::Review => self.result.add_review(&note),
+                    Candidate::Unavailable => self.result.unavailable += 1,
+                }
+            }
+            if !self.still_here(current) { return Err(stop()); }
+            Ok(self.result)
+        }
+    }
+
+    pub(super) fn preview_step(root: &Path, owner: u64, cursor: &mut Option<ColdScan>,
+        current: impl Fn()->bool, more: impl Fn()->bool) -> io::Result<RecordingRecoveryPreview> {
+        if owner == 0 || !current() { *cursor = None; return Err(io::ErrorKind::Interrupted.into()); }
+        if cursor.as_ref().is_some_and(|scan| scan.root.as_path() != root || scan.owner != owner) {
+            *cursor = None; return Err(io::ErrorKind::Interrupted.into());
+        }
+        if cursor.is_none() { *cursor = ColdScan::open(root,owner,&current)?; }
+        let Some(scan) = cursor.as_mut() else {
+            return if current() { Ok(RecordingRecoveryPreview::default()) } else { Err(io::ErrorKind::Interrupted.into()) };
+        };
+        let outcome = scan.step(&current, &more);
+        // Keep an EOF cursor only as an identity witness while its result
+        // is visibly retained. A fresh Check creates a separate cursor.
+        if outcome.as_ref().is_err() { *cursor = None; }
+        outcome
     }
 }
 
@@ -360,9 +421,18 @@ pub(super) fn retire_note(root: &std::path::Path, owner: u64, job: u64) -> std::
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn preview(root: &std::path::Path, owner: u64, current: impl Fn() -> bool)
+pub(super) use local::ColdScan;
+
+#[cfg(target_os = "linux")]
+pub(super) fn preview_step(root: &std::path::Path, owner: u64, cursor: &mut Option<ColdScan>,
+    current: impl Fn()->bool, more: impl Fn()->bool) -> std::io::Result<RecordingRecoveryPreview> {
+    local::preview_step(root,owner,cursor,current,more)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn preview(root: &std::path::Path, owner: u64, current: impl Fn() -> bool)
     -> std::io::Result<RecordingRecoveryPreview> {
-    local::preview(root, owner, current)
+    preview_step(root, owner, &mut None, current, || true)
 }
 
 #[cfg(test)]
@@ -508,6 +578,74 @@ mod tests {
             assert_eq!(cold.details[0].map(|d| (d.duration_ms, d.bytes)), Some((12_000, stamp3.len)));
             assert!(crash_note_path.exists(), "preview must remain strictly read-only");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_cold_recovery_progress_crosses_non_note_entries_without_rebinding() {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::io;
+        use std::fs;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        let work = root.join(".replay-Ab127");
+        fs::create_dir(&work).unwrap();
+        fs::set_permissions(&work, fs::Permissions::from_mode(0o700)).unwrap();
+        let stage = work.join("tail.mp4");
+        fs::write(&stage, b"synthetic cold tail only").unwrap();
+        fs::set_permissions(&stage, fs::Permissions::from_mode(0o600)).unwrap();
+        let stamp = TrimSourceStamp::read(&stage).unwrap();
+        let scope = note().scope;
+        let target = root.join("aurora_replay_17_10_0.mp4");
+        persist_note(root,&stage,stamp,&target,&scope,7,12_000).unwrap();
+        let assets = root.join(".assets-v1");
+        let journal = assets.join("recovery-1-7.json");
+        let mut cold: Note = serde_json::from_slice(&fs::read(&journal).unwrap()).unwrap();
+        cold.writer = Writer { pid:std::process::id().wrapping_add(1).max(1), started:SystemTime::UNIX_EPOCH };
+        fs::write(&journal,serde_json::to_vec(&cold).unwrap()).unwrap();
+        fs::set_permissions(&journal,fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Deterministic read_dir order: the named ordinary manifests aren't
+        // journal inputs. Inject only their names; the only real recovery
+        // metadata is the actual synthetic journal above.
+        let names = || (1..=2049).map(|n| Ok(OsString::from(format!("1-{n}.json"))))
+            .chain([Ok(OsString::from("recovery-99-7.json")),Ok(OsString::from("recovery-1-7.json"))]);
+        let make = || local::ColdScan::open_with(root,1,&||true,
+            |_|Ok(Box::new(names()))).unwrap().unwrap();
+
+        let mut first = Some(make());
+        let partial = preview_step(root,1,&mut first,||true,||true).unwrap();
+        assert_eq!((partial.incomplete,partial.review,partial.unavailable),(true,0,0));
+        assert_eq!(partial.details,[None;4]);
+        let next = preview_step(root,1,&mut first,||true,||true).unwrap();
+        assert_eq!((next.incomplete,next.review,next.unavailable),(false,1,0));
+        assert_eq!(next.details[0].map(|d|(d.duration_ms,d.bytes)),Some((12_000,stamp.len)));
+        assert!(first.as_ref().unwrap().still_here(&||true)); // EOF identity for a visible snapshot
+        drop(first.take());
+        assert!(journal.exists() && stage.exists() && !target.exists());
+
+        let mut revoked = Some(make());
+        assert!(preview_step(root,1,&mut revoked,||true,||false).unwrap().incomplete);
+        assert_eq!(preview_step(root,1,&mut revoked,||false,||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
+        assert!(revoked.is_none());
+        let mut wrong_owner = Some(make());
+        assert_eq!(preview_step(root,2,&mut wrong_owner,||true,||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
+        assert!(wrong_owner.is_none());
+        let other = tempfile::tempdir().unwrap();
+        let mut wrong_root = Some(make());
+        assert_eq!(preview_step(other.path(),1,&mut wrong_root,||true,||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
+        assert!(wrong_root.is_none());
+
+        let mut replaced = Some(make());
+        assert!(preview_step(root,1,&mut replaced,||true,||true).unwrap().incomplete);
+        fs::rename(&assets,root.join(".old-assets-fixture")).unwrap();
+        fs::create_dir(&assets).unwrap();
+        fs::set_permissions(&assets,fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(preview_step(root,1,&mut replaced,||true,||true).unwrap_err().kind(),io::ErrorKind::Interrupted);
+        assert!(replaced.is_none());
+        assert!(root.join(".old-assets-fixture/recovery-1-7.json").exists());
     }
 
     #[test]
