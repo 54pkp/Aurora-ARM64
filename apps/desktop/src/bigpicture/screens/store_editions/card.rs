@@ -32,7 +32,42 @@ pub(super) struct Layout {
     full_pos: Pos2,
 }
 
+pub(super) struct MemberAperture {
+    pub(super) readable: bool,
+    pub(super) reveal: Option<Rect>,
+}
+
 impl Layout {
+    // Use exactly the member galleys/positions passed to paint(), and the
+    // same painter/card intersection. Neither the title nor a clipped
+    // sliver is a readable member preview.
+    pub(super) fn member_aperture(&self, aperture: Rect) -> Option<MemberAperture> {
+        let section = self.membership.as_ref()?;
+        let clip = aperture.intersect(self.rect);
+        let member_rects = || section.rows.iter().zip(&section.row_positions)
+            .map(|(galley, pos)| galley.rect.translate(*pos - galley.rect.min));
+        let body = member_rects().fold(Rect::NOTHING, Rect::union);
+        let fits = |r: Rect| r.is_positive() && r.height() <= aperture.height()
+            && r.left() >= aperture.left() && r.right() <= aperture.right();
+        if fits(body) {
+            return Some(MemberAperture { readable: clip.contains_rect(body), reveal: Some(body) });
+        }
+        // In a short aperture, the page (or even one wrapped member name)
+        // can be taller than the viewport. Keep the content scrollable and
+        // accept a complete member, or a full text line if none can fit.
+        let complete = member_rects().filter(|r| fits(*r));
+        let (first, visible) = first_and_visible(complete, clip);
+        if first.is_some() {
+            return Some(MemberAperture { readable: visible, reveal: first });
+        }
+        let visual_lines = section.rows.iter().zip(&section.row_positions)
+            .flat_map(|(galley, pos)| galley.rows.iter().filter(|line| !line.glyphs.is_empty())
+                .map(move |line| line.rect().translate(*pos - galley.rect.min)))
+            .filter(|r| fits(*r));
+        let (reveal, readable) = first_and_visible(visual_lines, clip);
+        Some(MemberAperture { readable, reveal })
+    }
+
     pub(super) fn name_elided(&self) -> bool {
         self.name.elided
     }
@@ -45,6 +80,17 @@ impl Layout {
     pub(super) fn has_membership(&self) -> bool {
         self.membership.is_some()
     }
+}
+
+fn first_and_visible(rects: impl Iterator<Item = Rect>, clip: Rect) -> (Option<Rect>, bool) {
+    let mut first = None;
+    for r in rects {
+        first.get_or_insert(r);
+        if clip.contains_rect(r) {
+            return (first, true);
+        }
+    }
+    (first, false)
 }
 
 fn text(p: &Painter, value: &str, font: FontId, width: f32, max_rows: usize) -> Arc<Galley> {
