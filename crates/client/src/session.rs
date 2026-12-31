@@ -3555,6 +3555,14 @@ fn social_recipient(recipient: crate::ChatRecipient, relationship: Option<Relati
 }
 
 impl Queued {
+    #[cfg(feature = "desktop-chat-roster-test")]
+    pub(super) fn into_fixture_store_recs_ticket(self) -> Option<crate::store_recs::StoreRecsTicket> {
+        match self.command {
+            Command::LoadStoreRecommendations { ticket } => Some(ticket),
+            _ => None,
+        }
+    }
+
     pub(super) fn stamp_legacy_link(&mut self, origin: Option<crate::LegacyLinkOrigin>) {
         if matches!(&self.command, Command::GoOnline | Command::GoOffline) {
             self.legacy_link = origin.map(|origin| LegacyLinkStamp { origin, issued: legacy_link_order() });

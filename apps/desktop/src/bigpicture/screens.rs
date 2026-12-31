@@ -4860,6 +4860,7 @@ struct HomeStoreRecommendations {
     scope: Option<super::steam_ui::home::HomeStoreScope>,
     cards: Vec<AppId>,
     unconfirmed: bool,
+    confirmed_empty: bool,
 }
 
 fn ranked_home_store_cards(
@@ -4907,7 +4908,13 @@ fn home_store_recommendations(
     let ids: Vec<_> = ml.filter(|_| tab == HomeTab::Recommended).into_iter()
         .flatten().copied().chain(recs.friends.iter().map(|&(id, _)| id)).collect();
     if ids.is_empty() {
-        return HomeStoreRecommendations::default();
+        // An exact successful readback can confirm zero ranked items. A
+        // partial provider result must not promote its placeholder empties.
+        return HomeStoreRecommendations {
+            confirmed_empty: tab == HomeTab::Recommended
+                && f.app.state.store_recs_failed(language) == 0,
+            ..Default::default()
+        };
     }
     with_store(f.app, f.actions, |store, cx| {
         store.prepare_recommendation_view(cx);
@@ -4941,7 +4948,8 @@ fn home_store_recommendations(
         if scope.is_none() {
             return HomeStoreRecommendations { unconfirmed: true, ..Default::default() };
         }
-        HomeStoreRecommendations { scope, cards, unconfirmed: unconfirmed || incomplete_window }
+        HomeStoreRecommendations { scope, cards, unconfirmed: unconfirmed || incomplete_window,
+            confirmed_empty: false }
     }).unwrap_or(HomeStoreRecommendations { unconfirmed: true, ..Default::default() })
 }
 
@@ -5439,6 +5447,7 @@ fn apply_home_action(
             }
         },
         HomeAction::OpenDiscoveryQueue => open_home_discovery_queue(bp, f.now),
+        HomeAction::RetryStoreRecommendations(proof) => retry_home_store_recs(bp, ui, f.app, proof),
         HomeAction::RefreshFriendActivity(owner, language) => {
             if bp.steam_home_tab != super::steam_ui::home::HomeTab::Friends
                 || home_friend_owner(f.app) != Some(owner) { return; }
@@ -5454,72 +5463,162 @@ fn open_home_discovery_queue(bp: &mut BigPicture, now: f64) {
     bp.open(Page::DiscoveryQueue(0), now);
 }
 
+type HomeRecsScope = (u64, u64, &'static str);
+const HOME_RECS_AUTO_SENDS: u8 = 3;
+
 #[derive(Clone)]
-struct HomeRecsRequest { owner:u64, login:u64, language:&'static str, sends:u8, next:f64 }
-fn home_recs_scope(app:&SteamApp)->Option<(u64,u64,&'static str)>{
-    (!app.demo && app.prefs.bp_home_store_recommendations && app.state.online()
-        && app.state.steam_id!=0 && app.state.launch_epoch!=0
-        && app.state.phase==client::state::Phase::LoggedIn)
-        .then(||(app.state.steam_id,app.state.launch_epoch,i18n::language().steam_name()))
-}
-fn home_recs_retry_allowed(pending:bool, ready:bool, failed:u8, sends:u8, now:f64, next:f64)->bool {
-    !pending && (!ready || failed!=0) && sends<3 && now>=next
-}
-fn maybe_request_home_store_recs(ctx: &egui::Context, app: &mut SteamApp) {
-    let key=Id::unique("bp-home-store-recs-request-v33");
-    let Some((owner,login,language))=home_recs_scope(app) else {
-        ctx.data_mut(|d|d.remove::<HomeRecsRequest>(key));return;
-    };
-    let now=ctx.input(|i|i.time);
-    let mut req=ctx.data(|d|d.get_temp::<HomeRecsRequest>(key))
-        .filter(|r|(r.owner,r.login,r.language)==(owner,login,language))
-        .unwrap_or(HomeRecsRequest{owner,login,language,sends:0,next:now});
-    let pending=app.state.store_recs_pending(language);
-    let ready=app.state.store_recs_for(language).is_some();
-    let failed=app.state.store_recs_failed(language);
-    if home_recs_retry_allowed(pending,ready,failed,req.sends,now,req.next){
-        let ticket=client::store_recs::StoreRecsTicket::new(owner,login,language);
-        let accepted=app.client.try_store_recs(ticket);
-        req.sends+=1;
-        // The queue admission alone is not a result. A bounded dispatch grace
-        // prevents issuing an immediate second attempt while Started is in flight.
-        req.next=now+if accepted {35.0} else {2.0};
-    }
-    if !pending && (!ready || failed!=0) && (req.sends<3 || now<req.next) {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64((req.next-now).max(0.05)));
-    }
-    ctx.data_mut(|d|d.insert_temp(key,req));
+struct HomeRecsRequest {
+    scope: HomeRecsScope,
+    sends: u8,
+    next: f64,
+    last_attempt: u64,
 }
 
-fn home_recs_status(bp:&mut BigPicture,ui:&Ui,f:&mut Frame,top:f32,height:f32,store_unconfirmed:bool)->f32 {
-    use super::steam_ui::{home::HomeTab,primitives::{sp_row_info,sp_row_action}};
-    if !f.app.prefs.bp_home_store_recommendations || f.app.demo
-        || !matches!(bp.steam_home_tab,HomeTab::Recommended|HomeTab::WhatsNew) {return height;}
-    let language=i18n::language().steam_name();
-    let scope=home_recs_scope(f.app);
-    let pending=f.app.state.store_recs_pending(language);
-    let failed=f.app.state.store_recs_failed(language);
-    let ready=f.app.state.store_recs_for(language).is_some();
-    if ready && failed==0 && !store_unconfirmed {return height;}
-    let key=Id::unique("bp-home-store-recs-request-v33");
-    let now=ui.input(|i|i.time);
-    let exhausted=scope.is_some_and(|(owner,login,language)|ui.ctx().data(|d|d.get_temp::<HomeRecsRequest>(key))
-        .is_some_and(|r|(r.owner,r.login,r.language)==(owner,login,language)&&r.sends>=3&&now>=r.next));
-    let status=if scope.is_none(){t!("Offline")}
-        else if pending {t!("Loading")}
-        else if (failed!=0 || store_unconfirmed) && ready {t!("Some recommendations unavailable")}
-        else if failed!=0 || exhausted {t!("Recommendations unavailable")}
-        else {t!("Checking recommendations")};
-    let s=steam_views_scale(bp,ui,f);
-    let rect=Rect::from_min_size(pos2(f.view.left()+f.pad,top+height),vec2((f.view.width()-2.0*f.pad).max(1.0),(52.0*s).max(paint::MIN_HIT_TARGET_PX)));
-    if exhausted && !pending && ui.is_enabled() {
-        let hit=sp_row_action(ui,&mut bp.focus,Id::unique("bp-home-recs-retry"),rect,ui.clip_rect(),status,None,Some(t!("Retry")),false,s);
-        if hit.activated && !bp.focus.moved && super::handoff::focused(ui.ctx()) {
-            ui.ctx().data_mut(|d|d.remove::<HomeRecsRequest>(key));
-            ui.ctx().request_repaint();
+fn home_recs_request_key() -> Id {
+    Id::unique("bp-home-store-recs-request-v33")
+}
+
+fn home_recs_scope(app: &SteamApp) -> Option<HomeRecsScope> {
+    (!app.demo && !app.exiting && app.prefs.bp_home_store_recommendations && app.state.online()
+        && app.state.account != "demo" && app.state.steam_id != 0 && app.state.launch_epoch != 0
+        && app.state.phase == client::state::Phase::LoggedIn)
+        .then(|| (app.state.steam_id, app.state.launch_epoch, i18n::language().steam_name()))
+}
+
+#[derive(Clone, Copy)]
+struct HomeRecsReadback { pending: bool, ready: bool, failed: u8, attempt: Option<u64> }
+
+impl HomeRecsReadback {
+    fn current(state: &client::State, language: &str) -> Self {
+        Self {
+            pending: state.store_recs_pending(language),
+            ready: state.store_recs_for(language).is_some(),
+            failed: state.store_recs_failed(language),
+            attempt: state.store_recs_ticket.as_ref().filter(|ticket| {
+                ticket.owner == state.steam_id && ticket.launch_epoch == state.launch_epoch
+                    && ticket.language == language
+            }).map(|ticket| ticket.attempt),
         }
-    }else{sp_row_info(ui.painter(),rect,t!("Store recommendations"),status,s);}
-    height+rect.height()+8.0*s
+    }
+
+    fn can_request_ranked(self) -> bool {
+        !self.pending && (!self.ready || self.failed != 0)
+    }
+
+    fn can_auto_request(self, sends: u8, now: f64, next: f64) -> bool {
+        self.can_request_ranked() && sends < HOME_RECS_AUTO_SENDS && now >= next
+    }
+}
+
+fn home_recs_request(ctx: &egui::Context, scope: HomeRecsScope) -> Option<HomeRecsRequest> {
+    ctx.data(|d| d.get_temp::<HomeRecsRequest>(home_recs_request_key()))
+        .filter(|r| r.scope == scope)
+}
+
+fn send_home_recs(app: &SteamApp, req: &mut HomeRecsRequest, now: f64) {
+    let (owner, login, language) = req.scope;
+    let ticket = client::store_recs::StoreRecsTicket::new(owner, login, language);
+    req.last_attempt = ticket.attempt;
+    let accepted = app.client.try_store_recs(ticket);
+    // Queue admission alone is not a readback. Keep a dispatch grace
+    // period so neither an automatic send nor a Retry repeats in flight.
+    req.next = now + if accepted { 35.0 } else { 2.0 };
+}
+
+fn maybe_request_home_store_recs(ctx: &egui::Context, app: &SteamApp) {
+    let key = home_recs_request_key();
+    let Some(scope) = home_recs_scope(app) else {
+        ctx.data_mut(|d| d.remove::<HomeRecsRequest>(key));
+        return;
+    };
+    let now = ctx.input(|i| i.time);
+    let mut req = home_recs_request(ctx, scope)
+        .unwrap_or(HomeRecsRequest { scope, sends: 0, next: now, last_attempt: 0 });
+    let readback = HomeRecsReadback::current(&app.state, scope.2);
+    if readback.can_auto_request(req.sends, now, req.next) {
+        req.sends += 1;
+        send_home_recs(app, &mut req, now);
+    }
+    if readback.can_request_ranked() && (req.sends < HOME_RECS_AUTO_SENDS || now < req.next) {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64((req.next-now).max(0.05)));
+    }
+    ctx.data_mut(|d| d.insert_temp(key, req));
+}
+
+fn home_recs_retry(
+    req: &HomeRecsRequest,
+    readback: HomeRecsReadback,
+    tab: super::steam_ui::home::HomeTab,
+    now: f64,
+) -> Option<super::steam_ui::home::HomeRecsRetry> {
+    use super::steam_ui::home::{HomeRecsRetry, HomeTab};
+    (matches!(tab, HomeTab::Recommended | HomeTab::WhatsNew) && readback.can_request_ranked()
+        && req.sends >= HOME_RECS_AUTO_SENDS && req.last_attempt != 0 && now >= req.next)
+        .then_some(HomeRecsRetry { scope: req.scope, after_attempt: req.last_attempt,
+            readback_attempt: readback.attempt, tab })
+}
+
+fn home_recs_notice(
+    ctx: &egui::Context,
+    app: &SteamApp,
+    tab: super::steam_ui::home::HomeTab,
+    store_unconfirmed: bool,
+    confirmed_empty: bool,
+) -> super::steam_ui::home::HomeRecsNotice {
+    use super::steam_ui::home::{HomeRecsNotice, HomeRecsStatus, HomeTab};
+    let plain = |status| HomeRecsNotice { status, retry: None };
+    if !app.prefs.bp_home_store_recommendations || app.demo
+        || !matches!(tab, HomeTab::Recommended | HomeTab::WhatsNew)
+    {
+        return HomeRecsNotice::default();
+    }
+    let Some(scope) = home_recs_scope(app) else { return plain(HomeRecsStatus::Offline); };
+    let readback = HomeRecsReadback::current(&app.state, scope.2);
+    if readback.pending { return plain(HomeRecsStatus::Loading); }
+    if readback.ready && readback.failed == 0 && !store_unconfirmed {
+        return plain(if confirmed_empty { HomeRecsStatus::ConfirmedEmpty } else { HomeRecsStatus::None });
+    }
+    let now = ctx.input(|i| i.time);
+    let retry = home_recs_request(ctx, scope).and_then(|r| home_recs_retry(&r, readback, tab, now));
+    let status = if readback.ready {
+        HomeRecsStatus::Partial
+    } else if readback.failed != 0 || retry.is_some() {
+        HomeRecsStatus::Unavailable
+    } else {
+        HomeRecsStatus::Checking
+    };
+    HomeRecsNotice { status, retry }
+}
+
+fn retry_home_store_recs(bp: &mut BigPicture, ui: &Ui, app: &SteamApp,
+    proof: super::steam_ui::home::HomeRecsRetry,
+) {
+    use super::steam_ui::home::{HomeTab, discovery_queue_entry_id};
+    let ctx = ui.ctx();
+    if bp.page() != Page::Tab(Tab::Home) || !ui.is_enabled() || !super::handoff::focused(ctx)
+        || ctx.current_pass_index() != 0 || ctx.will_discard()
+    {
+        return;
+    }
+    let Some(scope) = home_recs_scope(app) else { return; };
+    let Some(mut req) = home_recs_request(ctx, scope) else { return; };
+    let readback = HomeRecsReadback::current(&app.state, scope.2);
+    let now = ctx.input(|i| i.time);
+    if home_recs_retry(&req, readback, bp.steam_home_tab, now) != Some(proof) { return; }
+
+    // One fresh, scoped activation buys one attempt, not a new automatic
+    // budget. A later real failure can expose a newly witnessed Retry.
+    send_home_recs(app, &mut req, now);
+    ctx.data_mut(|d| d.insert_temp(home_recs_request_key(), req));
+    ctx.request_repaint();
+    if bp.focus.current == Some(proof.focus_id()) {
+        bp.focus.current = Some(if proof.tab == HomeTab::Recommended {
+            discovery_queue_entry_id()
+        } else {
+            proof.tab.id()
+        });
+        bp.focus.moved = true;
+    }
 }
 
 #[test]
@@ -5561,11 +5660,27 @@ fn w34_hidden_card_requires_fresh_neutral_complete_same_visit_geometry() {
 
 #[test]
 fn w33_home_recs_retry_and_hidden_scope(){
-    assert!(!home_recs_retry_allowed(false,true,0,0,100.0,0.0));
-    assert!(!home_recs_retry_allowed(true,false,0,0,100.0,0.0));
-    assert!(!home_recs_retry_allowed(false,true,4,3,100.0,0.0));
-    assert!(!home_recs_retry_allowed(false,false,0,1,2.0,3.0));
-    assert!(home_recs_retry_allowed(false,true,4,1,3.0,3.0));
+    use super::steam_ui::home::HomeTab;
+    let complete = HomeRecsReadback { pending: false, ready: true, failed: 0, attempt: Some(7) };
+    let loading = HomeRecsReadback { pending: true, ready: false, ..complete };
+    let partial = HomeRecsReadback { failed: 4, ..complete };
+    let waiting = HomeRecsReadback { ready: false, ..complete };
+    let exhausted = HomeRecsRequest {
+        scope: (1, 2, "english"), sends: HOME_RECS_AUTO_SENDS, next: 3.0, last_attempt: 7,
+    };
+    // Preserve the independent automatic retry guards before exercising
+    // the separate explicit admission at the exhausted deadline.
+    assert!(!complete.can_auto_request(0, 100.0, 0.0));
+    assert!(!loading.can_auto_request(0, 100.0, 0.0));
+    assert!(!partial.can_auto_request(3, 100.0, 0.0));
+    assert!(!waiting.can_auto_request(1, 2.0, 3.0));
+    assert!(partial.can_auto_request(1, 3.0, 3.0));
+    assert!(home_recs_retry(&exhausted, complete, HomeTab::Recommended, 100.0).is_none());
+    assert!(home_recs_retry(&exhausted, loading, HomeTab::Recommended, 100.0).is_none());
+    let automatic = HomeRecsRequest { sends: 1, ..exhausted.clone() };
+    assert!(home_recs_retry(&automatic, partial, HomeTab::Recommended, 100.0).is_none());
+    assert!(home_recs_retry(&exhausted, waiting, HomeTab::Recommended, 2.0).is_none());
+    assert!(home_recs_retry(&exhausted, partial, HomeTab::Recommended, 3.0).is_some());
     assert!(HiddenFilter::All.accepts(None));
     assert!(!HiddenFilter::Never.accepts(None));
     assert!(HiddenFilter::Never.accepts(Some(0)));
@@ -5600,6 +5715,7 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
         let pinned = owner.and_then(|id| f.app.prefs.favorite_friends_by_account.get(&id)).cloned().unwrap_or_default();
         let specials = home_specials(f, bp.steam_home_tab, &hidden);
         let store_recommendations = home_store_recommendations(f, bp.steam_home_tab, &hidden);
+        let confirmed_empty = store_recommendations.confirmed_empty;
         let fp = home_model_fingerprint(bp, f.app, &folders, &recent, &hidden, &news,
             now_unix() / 60, &pinned, &activity, &specials, &store_recommendations);
         let key = Id::unique(("steam-home-model", bp.in_game()));
@@ -5643,12 +5759,12 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                 bp.focus.moved = true;
             }
         }
-        let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref());
+        let notice = home_recs_notice(ui.ctx(), f.app, bp.steam_home_tab, model.store_unconfirmed, confirmed_empty);
+        let (height, action) = super::steam_ui::home::draw(bp, ui, f, top, model.as_ref(), notice);
         if let Some(act) = action {
             apply_home_action(bp, ui, f, act, model.as_ref());
-            return height;
         }
-        return home_recs_status(bp,ui,f,top,height,model.store_unconfirmed);
+        return height;
     }
     // Prioritize a currently running game as hero, then most recently played installed game.
     let playing = f.app.state.playing;
@@ -17667,6 +17783,401 @@ mod m30zp_screens_anchor_tests {
         });
     }
 
+    const HOME_ADMITTED: AppId = 79_310;
+    const HOME_UNKNOWN: AppId = 79_311;
+    const HOME_MATURE: AppId = 79_312;
+    const HOME_HIDDEN_TAG: AppId = 79_313;
+    const HOME_PLAY_NEXT: AppId = 79_314;
+
+    fn recs_fixture_setup(
+        ctx: &egui::Context,
+        app: &mut SteamApp,
+        owner: u64,
+        epoch: u64,
+        mode: super::super::system::display_ergonomics::ViewScalePreference,
+    ) -> BigPicture {
+        use super::super::steam_ui::home::HomeTab;
+        use super::super::system::accessibility::AccessibilityConfig;
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts_with(ctx, false);
+        publish_active_skin(ctx, ActiveSkin::SteamGameMode);
+        app.state = client::State::default();
+        login(&mut app.state, owner, epoch);
+        app.state.country = "US".into();
+        app.state.apply(&client::Event::Wallet { balance: 0, currency: 1, pending: 0 });
+        app.local.games.clear();
+        app.registry = extensions::Registry::default();
+        app.registry.register(Store::new(app._rt.handle().clone(), ctx.clone()));
+        app.prefs.bp_home_store_recommendations = true;
+        app.prefs.bp_home_large_art = false;
+        app.prefs.bigpicture_hints = super::super::ButtonHintMode::Controller;
+        app.prefs.bigpicture_scale = mode.effective_multiplier();
+        app.prefs.bigpicture_instant_menus = true;
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.active = true;
+        bp.switch_tab(Tab::Home, 0.0, true);
+        bp.steam_home_tab = HomeTab::Recommended;
+        bp.settings.set_accessibility_for_test(AccessibilityConfig {
+            reduced_motion: true, ui_text_scale_pct: 100, ui_view_scale: Some(mode),
+            ..Default::default()
+        });
+        bp
+    }
+
+    fn seed_recs_policy(app: &mut SteamApp, admitted: &[AppId]) {
+        let mut actions = Vec::new();
+        assert_eq!(with_store(app, &mut actions, |store, cx| {
+            store.fixture_seed_native_store_home(cx, vec![], admitted, HOME_MATURE, HOME_HIDDEN_TAG)
+        }), Some(true));
+        assert!(actions.is_empty());
+    }
+
+    fn finish_recs(state: &mut client::State, ticket: &client::store_recs::StoreRecsTicket,
+        failed: u8, ranked: &[AppId],
+    ) {
+        state.apply(&client::Event::StoreRecommendations {
+            ticket: ticket.clone(),
+            result: client::store_recs::StoreRecsResult {
+                data: model::StoreRecommendations {
+                    queues: vec![("ml".into(), ranked.to_vec())], ..Default::default()
+                },
+                failed,
+            },
+        });
+    }
+
+    fn recs_card_id(app: AppId, owned: bool) -> Id {
+        Id::unique(("bp-steam-home-rec", app, owned))
+    }
+
+    struct RecsFrame {
+        text: Vec<(String, Rect, Rect)>,
+        height: f32,
+    }
+
+    impl RecsFrame {
+        fn has(&self, wanted: &str) -> bool {
+            self.text.iter().any(|(text, ink, clip)| text == wanted && ink.intersect(*clip).is_positive())
+        }
+
+        fn contained(&self, wanted: &str) -> bool {
+            self.text.iter().any(|(text, ink, clip)| text == wanted && clip.expand(0.1).contains_rect(*ink))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_recs_fixture(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, app: &mut SteamApp,
+        bp: &mut BigPicture, size: egui::Vec2, scale: f32, now: f64,
+        focus: Option<Id>, press: bool, fresh: bool, events: Vec<egui::Event>,
+    ) -> RecsFrame {
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+        let view = Rect::from_min_max(pos2(0.0, 64.0), screen.max - vec2(0.0, 52.0));
+        let mut height = None;
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(now), focused: true, events, ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(view);
+            bp.preferred = None;
+            bp.focus.set_first_page_entry(false);
+            if let Some(id) = focus { bp.focus.current = Some(id); }
+            if press { bp.focus.by_pointer = false; }
+            bp.focus.begin(ui, None, press);
+            bp.recording_fresh_a = fresh;
+            let top = view.top() - bp.scroller("page").pos;
+            let mut f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                s: scale, view, pad: 24.0, now, x: false, y: false, lb: false, rb: false, lt: false,
+                rt: false, start: false, stick_scroll: 0.0 };
+            height = Some(home(bp, ui, &mut f, top));
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty(), "the fixture exercises navigation and in-memory readback only");
+        fn text_shapes(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match shape {
+                egui::Shape::Text(s) => out.push((s.galley.job.text.to_owned(),
+                    Rect::from_min_size(s.pos, s.galley.size()), clip)),
+                egui::Shape::Vec(shapes) => for shape in shapes { text_shapes(shape, clip, out); },
+                _ => {}
+            }
+        }
+        let mut text = Vec::new();
+        for shape in &out.shapes { text_shapes(&shape.shape, shape.clip_rect, &mut text); }
+        RecsFrame { text, height:height.unwrap() }
+    }
+
+    #[test]
+    fn w53_home_recs_requires_current_empty_proof_and_preserves_native_routes() {
+        use super::super::steam_ui::home::{HomeTab, discovery_queue_entry_id};
+        use super::super::system::display_ergonomics::ViewScalePreference::{Auto, Manual};
+        isolated("w53_home_recs_requires_current_empty_proof_and_preserves_native_routes", |_, app, _| {
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    for (mode, size, scale) in [
+                        (Manual(1.0), vec2(1920.0, 1080.0), 1.0),
+                        (Auto { restore: 1.42 }, vec2(1920.0, 1080.0), 1.42),
+                        (Manual(1.5), vec2(540.0, 1320.0), 1.5),
+                    ] {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let (client, mut queued) = client::home_store_recs_test_channel();
+                        app.client = client;
+                        let mut bp = recs_fixture_setup(&ctx, app, OWNER, 11, mode);
+                        let lang_name = lang.steam_name();
+                        let title = if lang == i18n::Lang::English {
+                            "A long synthetic recommendation title with a second descriptive clause".to_owned()
+                        } else {
+                            "\u{5408}\u{6210}\u{63A8}\u{8350}\u{6E38}\u{620F}\u{957F}\u{6807}\u{9898}".repeat(5)
+                        };
+                        let queue = discovery_queue_entry_id();
+                        let admitted = recs_card_id(HOME_ADMITTED, false);
+                        let withheld = recs_card_id(HOME_UNKNOWN, false);
+                        let on_home = Page::Tab(Tab::Home);
+                        let empty = t!("Nothing here yet");
+                        let retry = t!("Retry");
+                        let partial = t!("Some recommendations unavailable");
+                        let checking = t!("Checking recommendations");
+                        let mut tick = 1.0;
+                        let mut render = |app: &mut SteamApp, bp: &mut BigPicture, focus, press, fresh| {
+                            tick += 1.0;
+                            paint_recs_fixture(&ctx, &mut textures, app, bp, size, scale, tick, focus, press, fresh, vec![])
+                        };
+                        let before = render(app, &mut bp, Some(queue), false, false);
+                        assert!(before.contained(checking) && !before.has(empty) && !before.has(retry));
+                        assert!(bp.focus.exists(queue));
+                        assert!(!bp.focus.exists(recs_card_id(HOME_PLAY_NEXT, true)));
+                        let old = queued().expect("initial real ranked enqueue");
+                        assert_eq!((old.owner, old.launch_epoch, old.language.as_str()), (OWNER, 11, lang_name));
+                        assert!(queued().is_none());
+                        app.state.apply(&client::Event::StoreRecsStarted(old.clone()));
+                        let pending = render(app, &mut bp, Some(queue), false, false);
+                        assert!(pending.has(t!("Loading")) && !pending.has(empty) && !pending.has(retry));
+                        assert!(bp.focus.exists(queue) && queued().is_none());
+                        finish_recs(&mut app.state, &old, 0x04, &[]);
+                        let partial_empty = render(app, &mut bp, Some(queue), false, false);
+                        assert!(partial_empty.contained(partial) && !partial_empty.has(empty) && !partial_empty.has(retry));
+                        assert!(queued().is_none());
+
+                        app.state.apply(&client::Event::Link(client::Link::Offline));
+                        let offline = render(app, &mut bp, Some(queue), false, false);
+                        assert!(offline.has(t!("Offline")) && !offline.has(empty) && !offline.has(retry));
+                        assert!(bp.focus.exists(queue) && queued().is_none());
+
+                        // Same owner, different launch; old data and confirmation
+                        // must not become a current card or a Retry.
+                        login(&mut app.state, OWNER, 12);
+                        app.state.apply(&client::Event::StoreRecsStarted(old.clone()));
+                        finish_recs(&mut app.state, &old, 0, &[HOME_ADMITTED]);
+                        let reentered = render(app, &mut bp, Some(admitted), true, true);
+                        assert!(reentered.has(checking) && !reentered.has(empty) && !reentered.has(retry));
+                        assert!(!bp.focus.exists(admitted) && bp.page() == on_home);
+                        let current = queued().expect("new launch has its own automatic ranked enqueue");
+                        assert_eq!((current.owner, current.launch_epoch, current.language.as_str()), (OWNER, 12, lang_name));
+                        assert_ne!(old.attempt, current.attempt);
+                        assert!(queued().is_none());
+                        app.state.apply(&client::Event::StoreRecsStarted(current.clone()));
+                        finish_recs(&mut app.state, &current, 0, &[]);
+                        let confirmed = render(app, &mut bp, Some(queue), false, false);
+                        assert!(confirmed.contained(empty) && !confirmed.has(checking) && !confirmed.has(retry));
+                        assert!(confirmed.height > 0.0 && bp.focus.exists(queue));
+                        assert!(queued().is_none());
+
+                        // Publish an exact newer provider generation and exercise
+                        // both content-policy denials and unknown classification.
+                        let ranked = client::store_recs::StoreRecsTicket::new(OWNER, 12, lang_name);
+                        app.state.apply(&client::Event::StoreRecsStarted(ranked.clone()));
+                        seed_recs_policy(app, &[]);
+                        finish_recs(&mut app.state, &ranked, 0, &[HOME_MATURE, HOME_HIDDEN_TAG]);
+                        let filtered = render(app, &mut bp, Some(queue), false, false);
+                        assert!(!filtered.has(empty) && !filtered.has(retry));
+                        assert!(!bp.focus.exists(recs_card_id(HOME_MATURE, false)));
+                        assert!(!bp.focus.exists(recs_card_id(HOME_HIDDEN_TAG, false)));
+                        let next_ranked = client::store_recs::StoreRecsTicket::new(OWNER, 12, lang_name);
+                        app.state.apply(&client::Event::StoreRecsStarted(next_ranked.clone()));
+                        finish_recs(&mut app.state, &next_ranked, 0, &[HOME_ADMITTED, HOME_UNKNOWN, HOME_MATURE]);
+                        app.state.apply(&client::Event::AppNames(vec![(HOME_ADMITTED, title.clone())]));
+                        let held = render(app, &mut bp, Some(withheld), true, true);
+                        assert!(held.has(partial) && !held.has(empty) && !held.has(retry));
+                        assert!(!bp.focus.exists(admitted) && !bp.focus.exists(withheld));
+                        assert_eq!(bp.page(), on_home);
+
+                        app.state.apply(&client::Event::Apps(vec![model::OwnedApp {
+                            app_id: HOME_PLAY_NEXT, kind: "game".into(), name: "Synthetic Play Next".into(),
+                            ..Default::default()
+                        }]));
+                        app.apps_rev = app.apps_rev.wrapping_add(1);
+                        render(app, &mut bp, Some(queue), false, false);
+                        assert!(bp.focus.exists(recs_card_id(HOME_PLAY_NEXT, true)) && bp.focus.exists(queue));
+                        assert!(!bp.focus.exists(withheld));
+                        app.state.apply(&client::Event::Apps(Vec::new()));
+                        app.apps_rev = app.apps_rev.wrapping_add(1);
+
+                        seed_recs_policy(app, &[HOME_ADMITTED]);
+                        let measured = render(app, &mut bp, Some(admitted), false, false);
+                        // At larger scales the discovered first viewport shows
+                        // the Queue but not all of the shelf. Reveal the measured
+                        // body before asserting the actual title ink and A route.
+                        let bottom = (measured.height - (size.y - 116.0)).max(0.0);
+                        bp.scroller("page").pos = bottom;
+                        bp.scroller("page").target = bottom;
+                        let settled = render(app, &mut bp, Some(admitted), false, false);
+                        assert!(settled.has(partial) && !settled.has(empty) && !settled.has(retry));
+                        assert!(settled.contained(&title), "localized long title remains on its actual card");
+                        assert!(bp.focus.exists(admitted) && !bp.focus.exists(withheld));
+                        assert!(bp.focus.exists(queue));
+                        assert!(queued().is_none());
+                        render(app, &mut bp, Some(admitted), true, true);
+                        assert_eq!(bp.page(), Page::StoreApp(HOME_ADMITTED));
+                        bp.back(ctx.input(|i| i.time) + 0.1);
+                        assert_eq!(bp.page(), on_home, "one Back proves one destination was opened");
+                        assert_eq!(bp.steam_home_tab, HomeTab::Recommended);
+                        bp.scroller("page").pos = 0.0;
+                        bp.scroller("page").target = 0.0;
+
+                        login(&mut app.state, OTHER, 13);
+                        finish_recs(&mut app.state, &next_ranked, 0, &[HOME_ADMITTED]);
+                        render(app, &mut bp, Some(admitted), true, true);
+                        assert_eq!(bp.page(), on_home);
+                        assert!(!bp.focus.exists(admitted));
+                        let switched = queued().expect("only the new viewer's normal automatic read");
+                        assert_eq!((switched.owner, switched.launch_epoch), (OTHER, 13));
+                        assert!(queued().is_none());
+                        app.state.apply(&client::Event::StoreRecsStarted(switched));
+                        render(app, &mut bp, Some(queue), false, false);
+                        render(app, &mut bp, Some(queue), true, true);
+                        assert_eq!(bp.page(), Page::DiscoveryQueue(0));
+                        assert!(queued().is_none(), "entering the Discovery route does not retry recommendations");
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn w53_home_recs_retry_requires_ranked_failure_and_one_fresh_send() {
+        use super::super::steam_ui::home::{HomeRecsRetry, HomeTab, discovery_queue_entry_id};
+        use super::super::system::display_ergonomics::ViewScalePreference::Manual;
+        use client::store_recs::STORE_RECS_ALL_FAILED;
+        isolated("w53_home_recs_retry_requires_ranked_failure_and_one_fresh_send", |_, app, _| {
+            crate::builtin::with_language(i18n::Lang::English, || {
+                for (failed_third, touch) in [(false, false), (true, false), (true, true)] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let (client, mut queued) = client::home_store_recs_test_channel();
+                    app.client = client;
+                    let mut bp = recs_fixture_setup(&ctx, app, OWNER, 11, Manual(1.5));
+                    let queue = discovery_queue_entry_id();
+                    let size = vec2(540.0, 1320.0);
+                    let empty = t!("Nothing here yet");
+                    let retry = t!("Retry");
+                    let mut render = |app: &mut SteamApp, bp: &mut BigPicture,
+                        now, focus, press, fresh, events| {
+                        paint_recs_fixture(&ctx, &mut textures, app, bp, size, 1.5, now, focus, press, fresh, events)
+                    };
+                    let mut last_attempt = 0;
+                    let mut last = None;
+                    for (send_no, now) in [2.0, 42.0, 82.0].into_iter().enumerate() {
+                        render(app, &mut bp, now, Some(queue), false, false, vec![]);
+                        let ticket = queued().expect("real engine queue admits each scheduled attempt");
+                        assert_eq!((ticket.owner, ticket.launch_epoch, ticket.language.as_str()), (OWNER, 11, "english"));
+                        assert!(ticket.attempt > last_attempt && queued().is_none());
+                        last_attempt = ticket.attempt;
+                        app.state.apply(&client::Event::StoreRecsStarted(ticket.clone()));
+                        let pending = render(app, &mut bp, now + 1.0, Some(queue), false, false, vec![]);
+                        assert!(pending.has(t!("Loading")) && !pending.has(empty) && !pending.has(retry));
+                        assert!(queued().is_none());
+                        if send_no < 2 || failed_third {
+                            finish_recs(&mut app.state, &ticket, STORE_RECS_ALL_FAILED, &[]);
+                        } else {
+                            seed_recs_policy(app, &[]);
+                            finish_recs(&mut app.state, &ticket, 0, &[HOME_UNKNOWN]);
+                        }
+                        last = Some(ticket);
+                    }
+                    let third = last.unwrap();
+                    let proof = HomeRecsRetry { scope: (OWNER, 11, "english"),
+                        after_attempt: third.attempt, readback_attempt: Some(third.attempt),
+                        tab: HomeTab::Recommended };
+                    let id = proof.focus_id();
+                    let first_late = render(app, &mut bp, 120.0, Some(id), true, true, vec![]);
+                    assert!(!first_late.has(empty) && queued().is_none(), "first paint never sends a Retry");
+                    if !failed_third {
+                        assert!(first_late.contained(t!("Some recommendations unavailable")));
+                        assert!(!first_late.has(retry) && !bp.focus.exists(id));
+                        assert!(!bp.focus.exists(recs_card_id(HOME_UNKNOWN, false)));
+                        let held = render(app, &mut bp, 121.0, Some(id), true, false, vec![]);
+                        assert!(!held.has(retry) && !held.has(empty) && queued().is_none());
+                        render(app, &mut bp, 122.0, Some(id), true, true, vec![]);
+                        assert!(queued().is_none(), "complete provider plus unknown classification cannot resend ranked");
+                    } else {
+                        assert!(first_late.contained(retry) && first_late.contained(t!("Recommendations unavailable")));
+                        assert!(bp.focus.exists(id) && bp.focus.exists(queue));
+                        render(app, &mut bp, 121.0, Some(id), true, false, vec![]);
+                        assert!(queued().is_none(), "held confirm cannot resend");
+                        render(app, &mut bp, 122.0, Some(id), false, false, vec![]);
+                        if touch {
+                            // Another already-authorized surface can publish a newer
+                            // failed ranking between paints. Its visible Retry is
+                            // new even though the still-exhausted Home budget agrees.
+                            let newer = client::store_recs::StoreRecsTicket::new(OWNER, 11, "english");
+                            app.state.apply(&client::Event::StoreRecsStarted(newer.clone()));
+                            finish_recs(&mut app.state, &newer, STORE_RECS_ALL_FAILED, &[]);
+                            let refreshed = HomeRecsRetry { readback_attempt: Some(newer.attempt), ..proof }.focus_id();
+                            render(app, &mut bp, 122.2, Some(id), true, true, vec![]);
+                            assert!(!bp.focus.exists(id) && bp.focus.exists(refreshed) && queued().is_none());
+                            render(app, &mut bp, 122.4, Some(refreshed), false, false, vec![]);
+                            let center = ctx.read_response(refreshed).expect("retry pointer hit target").interact_rect.center();
+                            let pointer = |pressed| egui::Event::PointerButton {
+                                pos: center, button: egui::PointerButton::Primary, pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            };
+                            let contact = |phase| egui::Event::Touch {
+                                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase,
+                                pos: center, force: None,
+                            };
+                            render(app, &mut bp, 123.0, None, false, false,
+                                vec![egui::Event::PointerMoved(center), contact(egui::TouchPhase::Start), pointer(true)]);
+                            assert!(queued().is_none(), "finger down must not send");
+                            render(app, &mut bp, 124.0, None, false, false,
+                                vec![contact(egui::TouchPhase::End), pointer(false)]);
+                        } else {
+                            render(app, &mut bp, 124.0, Some(id), true, true, vec![]);
+                        }
+                        let fourth = queued().expect("fresh explicit Retry enqueues the real fourth ranked attempt");
+                        assert!(fourth.attempt > third.attempt);
+                        assert_eq!((fourth.owner, fourth.launch_epoch, fourth.language.as_str()),
+                            (third.owner, third.launch_epoch, third.language.as_str()));
+                        assert!(queued().is_none(), "one attempt per explicit activation");
+                        render(app, &mut bp, 125.0, Some(id), true, true, vec![]);
+                        assert!(queued().is_none(), "old retry cannot replay while in dispatch grace");
+                        app.state.apply(&client::Event::StoreRecsStarted(fourth.clone()));
+                        let pending = render(app, &mut bp, 170.0, Some(id), true, true, vec![]);
+                        assert!(pending.has(t!("Loading")) && !pending.has(retry) && queued().is_none());
+                        finish_recs(&mut app.state, &fourth, STORE_RECS_ALL_FAILED, &[]);
+                        render(app, &mut bp, 171.0, Some(id), true, true, vec![]);
+                        assert!(queued().is_none(), "explicit Retry never resets the automatic retry budget");
+                    }
+                    app.state.apply(&client::Event::Link(client::Link::Offline));
+                    let offline = render(app, &mut bp, 180.0, Some(id), true, true, vec![]);
+                    assert!(offline.has(t!("Offline")) && !offline.has(retry) && queued().is_none());
+
+                    login(&mut app.state, OTHER, 12);
+                    let switched = render(app, &mut bp, 181.0, Some(id), true, true, vec![]);
+                    assert!(!switched.has(retry) && !bp.focus.exists(id));
+                    let current = queued().expect("new account gets its normal initial read only");
+                    assert_eq!((current.owner, current.launch_epoch), (OTHER, 12));
+                    assert!(queued().is_none());
+                    app.state.apply(&client::Event::StoreRecsStarted(current.clone()));
+                    finish_recs(&mut app.state, &current, 0, &[]);
+                    let ready = render(app, &mut bp, 182.0, Some(id), true, true, vec![]);
+                    assert!(ready.has(empty) && !ready.has(retry) && queued().is_none());
+                    assert!(bp.focus.exists(queue) && bp.page() == Page::Tab(Tab::Home));
+                }
+            });
+        });
+    }
+
     #[test]
     fn w53_home_recent_name_receipt_preserves_live_focus_contact_and_history() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
@@ -17822,7 +18333,7 @@ mod m30zp_screens_anchor_tests {
                                         now/60, &[], &activity, &specials, &store);
                                     let model = Arc::new(build_home_model(bp, &mut f, news, folders.ready.get(),
                                         folders.home_builds.get(), &recent, &hidden, owner, &[], activity, specials, store));
-                                    let (_, action) = super::super::steam_ui::home::draw(bp, ui, &mut f, view.top(), &model);
+                                    let (_, action) = super::super::steam_ui::home::draw(bp, ui, &mut f, view.top(), &model, Default::default());
                                     let first:Vec<_> = bp.preferred.into_iter().collect();
                                     bp.focus.end(&first, app_focus);
                                     result = Some((fp, model, action));

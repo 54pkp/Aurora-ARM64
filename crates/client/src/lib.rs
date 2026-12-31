@@ -5051,6 +5051,20 @@ enum ClientTx {
     Custom(mpsc::UnboundedSender<Command>),
 }
 
+/// Isolated desktop Home test transport: exercise the real ranked-command
+/// admission and queue without a runner, network, or profile. The reader
+/// exposes only recommendation tickets, and rejects every other command.
+#[cfg(feature = "desktop-chat-roster-test")]
+#[doc(hidden)]
+pub fn home_store_recs_test_channel() -> (Client, impl FnMut() -> Option<store_recs::StoreRecsTicket>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let mut client = Client::from_sender(mpsc::unbounded_channel().0);
+    client.tx = ClientTx::Engine(tx, session::CloudInbox::default());
+    (client, move || rx.try_recv().ok().map(|queued: session::Queued| {
+        queued.into_fixture_store_recs_ticket().expect("non-ranked command on the isolated Home test channel")
+    }))
+}
+
 impl Client {
     /// Start the engine on `rt`. `sink` is called for every event, from a
     /// background thread.

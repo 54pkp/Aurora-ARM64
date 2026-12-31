@@ -467,6 +467,51 @@ pub(crate) struct HomeModel {
     pub store_unconfirmed: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HomeRecsRetry {
+    pub scope: (SteamId, u64, &'static str),
+    pub after_attempt: u64,
+    pub readback_attempt: Option<u64>,
+    pub tab: HomeTab,
+}
+
+impl HomeRecsRetry {
+    pub(crate) fn focus_id(self) -> Id {
+        Id::unique(("bp-home-recs-retry", self.scope, self.after_attempt, self.readback_attempt, self.tab.id()))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct HomeRecsNotice {
+    pub status: HomeRecsStatus,
+    pub retry: Option<HomeRecsRetry>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum HomeRecsStatus {
+    #[default]
+    None,
+    Checking,
+    Loading,
+    Offline,
+    Unavailable,
+    Partial,
+    ConfirmedEmpty,
+}
+
+impl HomeRecsStatus {
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::None | Self::ConfirmedEmpty => None,
+            Self::Checking => Some(t!("Checking recommendations")),
+            Self::Loading => Some(t!("Loading")),
+            Self::Offline => Some(t!("Offline")),
+            Self::Unavailable => Some(t!("Recommendations unavailable")),
+            Self::Partial => Some(t!("Some recommendations unavailable")),
+        }
+    }
+}
+
 // Keep the current login and library owner/country/language observation
 // bound to the new model GID. A stale/reordered ordinal is not article authority.
 #[derive(Clone)]
@@ -778,6 +823,7 @@ enum HomeOpenTarget {
     LibraryTail,
     NewsStory,
     NewsRetry,
+    StoreRecsRetry(HomeRecsRetry),
     RefreshActivity(SteamId, &'static str),
     Activity(Option<SteamId>, SteamId),
     ActivityObject(Option<SteamId>, Id, Id),
@@ -1932,6 +1978,7 @@ pub(crate) enum HomeAction {
     OpenStoreRecommendation(AppId, bool),
     OpenSpecial(AppId),
     OpenDiscoveryQueue,
+    RetryStoreRecommendations(HomeRecsRetry),
 }
 
 // Home has account-derived content even outside Friends. The shared paint
@@ -2235,6 +2282,7 @@ pub(crate) fn draw(
     f: &mut Frame<'_>,
     top: f32,
     model: &HomeModel,
+    recs_notice: HomeRecsNotice,
 ) -> (f32, Option<HomeAction>) {
     let pad_mode = bp.effective_pad_mode(f.app.prefs.bigpicture_hints);
     let glyph_family = bp.active_glyph_family(pad_mode);
@@ -2437,6 +2485,7 @@ pub(crate) fn draw(
         reserved_header,
         favorite_view,
         warm_home_art,
+        recs_notice,
     );
     if blocked || news_menu::blocking(ui.ctx()) {
         result.1 = news_menu::draw_menu(bp, ui, f, model);
@@ -2486,7 +2535,7 @@ fn draw_inner_calibrated(
     other_pad_input: bool,
 ) -> (f32, Option<HomeAction>) {
     draw_inner_with_open_scope(bp, ui, input, model, backdrop, news_unit, portrait_art,
-        calibrated_css, card_compat, other_pad_input, None, true, false, None, FavoriteRailView::default(), true)
+        calibrated_css, card_compat, other_pad_input, None, true, false, None, FavoriteRailView::default(), true, HomeRecsNotice::default())
 }
 
 fn home_backplate_header_height(view: Rect, scale: f32, reserved: Option<f32>) -> f32 {
@@ -2532,6 +2581,7 @@ fn draw_inner_with_open_scope(
     reserved_header: Option<f32>,
     favorite_view: FavoriteRailView,
     warm_home_art: bool,
+    recs_notice: HomeRecsNotice,
 ) -> (f32, Option<HomeAction>) {
     let s = primitives::sanitize_scale(input.scale);
     let view = input.view;
@@ -2619,7 +2669,7 @@ fn draw_inner_with_open_scope(
         }
         let tab_top = top + 288.0 * s + (44.0 * s).max(paint::MIN_HIT_TARGET_PX) * 0.5;
         return draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, None,
-            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view);
+            calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view, recs_notice);
     }
 
 
@@ -3121,7 +3171,7 @@ fn draw_inner_with_open_scope(
         layout.label_band_rect.bottom() + LOWER_TABS_GAP * s
     };
     let result = draw_lower_tabs(bp, ui, &input, model, tab_top, strip_avail_w, action, news_unit,
-        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view);
+        calibrated_css, portrait_art, other_pad_input, account, fresh_confirm, friend_online, favorite_view, recs_notice);
     // The lower strip may steal focus in this very pass. Both the neighbor
     // prefetch and Hero must use the final card focus (not registration order).
     let focused_index = bp.focus.current.and_then(|focus|
@@ -3975,6 +4025,7 @@ fn draw_lower_tabs(
     fresh_confirm: bool,
     friend_online: bool,
     favorite_view: FavoriteRailView,
+    recs_notice: HomeRecsNotice,
 ) -> (f32, Option<HomeAction>) {
     let view = input.view;
     let top = input.top;
@@ -4272,6 +4323,31 @@ fn draw_lower_tabs(
             panel_h += 32.0 * panel_s;
             panel_h += paint_lower_empty_notice(&p, rail.left, panel_top + panel_h, rail.width, notice, panel_s);
         }
+    }
+    if model.active_tab == HomeTab::Recommended && model.recommended.is_empty()
+        && recs_notice.status == HomeRecsStatus::ConfirmedEmpty
+    {
+        panel_h += paint_lower_empty_notice(&ui.painter_at(feed_clip),
+            content_left, panel_top + panel_h, content_w, t!("Nothing here yet"), panel_s);
+    }
+    if let Some(label) = recs_notice.status.label() {
+        panel_h += 8.0 * panel_s;
+        if model.active_tab == HomeTab::Recommended
+            && model.recommended.iter().all(|card| card.owned_play_next)
+        {
+            // Keep short "Loading" and "Offline" readouts tied to their
+            // own source, not to the independent Discovery Queue.
+            paint::line(&ui.painter_at(feed_clip), pos2(content_left, panel_top + panel_h),
+                Align2::LEFT_TOP, t!("Store recommendations"), w::font_medium(18.0 * panel_s),
+                Color32::WHITE, content_w);
+            panel_h += 26.0 * panel_s;
+        }
+        let (status_h, retry) = paint_store_recs_notice(
+            bp, ui, content_left, panel_top + panel_h, content_w, feed_clip,
+            label, recs_notice.retry, panel_s, action.is_some() || pane_animated,
+        );
+        panel_h += status_h;
+        if action.is_none() { action = retry; }
     }
     if let Some(motion) = lower_motion {
         // A real tab-selection edge may itself be pointer/confirm input.
@@ -6726,6 +6802,42 @@ fn paint_recommended_discovery_entry(
     checked.open
 }
 
+#[allow(clippy::too_many_arguments)]
+fn paint_store_recs_notice(
+    bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
+    label: &str, retry: Option<HomeRecsRetry>, s: f32, interrupted: bool,
+) -> (f32, Option<HomeAction>) {
+    let p = ui.painter_at(clip);
+    let retry = retry.filter(|_| !interrupted && home_art_interaction_allowed(bp, ui));
+    let button_w = width.min(150.0 * s);
+    let beside = retry.is_some() && width >= 360.0 * s;
+    let label_w = if beside { width - button_w - 12.0 * s } else { width };
+    let mut job = egui::text::LayoutJob::simple(label.to_owned(), w::font(16.0 * s),
+        SpPalette::LABEL_SUBTEXT, (label_w - 8.0 * s).max(1.0));
+    job.wrap.break_anywhere = true;
+    let label = p.layout_job(job);
+    let label_h = (label.size().y + 12.0 * s).max(48.0 * s);
+    p.galley(pos2(left + 4.0 * s, top + (label_h - label.size().y) * 0.5),
+        label, SpPalette::LABEL_SUBTEXT);
+
+    let Some(proof) = retry else { return (label_h, None); };
+    let button_h = (48.0 * s).max(paint::MIN_HIT_TARGET_PX);
+    let button = Rect::from_min_size(
+        if beside { pos2(left + width - button_w, top) } else { pos2(left, top + label_h) },
+        vec2(button_w, button_h),
+    );
+    // Use Home's settled, visible, previous-paint witness, also on
+    // pointer-up. A blocked frame or a different attempt cannot reuse it.
+    let hit = home_open_item_impl(bp, ui, proof.focus_id(), HomeOpenTarget::StoreRecsRetry(proof),
+        button, clip, interrupted, false, interrupted, false, true);
+    p.rect_filled(button, primitives::corner_radius(SpMetrics::RADIUS_SM * s),
+        if hit.hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+    paint::line(&p, button.center(), Align2::CENTER_CENTER, t!("Retry"),
+        w::font(16.0 * s), SpPalette::FIELD_LABEL, button.width());
+    let height = if beside { label_h.max(button_h) } else { label_h + button_h };
+    (height, hit.open.then_some(HomeAction::RetryStoreRecommendations(proof)))
+}
+
 const HOME_PLAY_NEXT_RAIL: &str = "steam-home-play-next";
 // Keep the historical Store rail key for its existing contact-retirement path.
 const HOME_STORE_RECS_RAIL: &str = "steam-home-recommended";
@@ -6778,12 +6890,7 @@ fn draw_recommended_panel(
     reduced_motion: bool,
     s: f32,
 ) -> (f32, Option<HomeAction>) {
-    if model.recommended.is_empty() {
-        return (
-            paint_lower_empty_notice(ui.painter(), left, top, width, t!("Nothing here yet"), s),
-            None,
-        );
-    }
+    if model.recommended.is_empty() { return (0.0, None); }
 
     let (card_w, img_h, meta_h, gap, cr) = if calibrated {
         (300.0 * s, 169.0 * s, 49.0 * s, 12.0 * s, CornerRadius::ZERO)
@@ -6989,7 +7096,7 @@ mod tests {
                 (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
                     view, top, scale: 1.42, now, lb: false, rb: false, start: false,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: true,
-                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
+                }, model, HomeBackdropStyle::Off, None, None, Some(css), &[], false, Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true, HomeRecsNotice::default());
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             textures.finish(&mut out);
@@ -7122,7 +7229,7 @@ mod tests {
                     view, top, scale, now: time, lb: false, rb: false, start: options,
                     glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: false,
                 }, model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                   Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true);
+                   Some((7, 3)), fresh, false, None, FavoriteRailView::default(), true, HomeRecsNotice::default());
                 bp.focus.end(&[model.carousel[0].focus_id], go_to_library_id());
             });
             textures.finish(&mut out);
@@ -8285,7 +8392,7 @@ mod tests {
                     };
                     let (_, action) = draw_inner_with_open_scope(
                         &mut bp, ui, input, &model, HomeBackdropStyle::Off, None, None,
-                        None, &[], false, None, true, online, None, FavoriteRailView::default(), true,
+                        None, &[], false, None, true, online, None, FavoriteRailView::default(), true, HomeRecsNotice::default(),
                     );
                     assert_eq!(action, None);
                     assert!(!bp.focus.exists(friend_id));
@@ -10871,7 +10978,7 @@ mod tests {
                             let css = (!contrast).then(|| home_calibrated_css_unit(
                                 screen, screen, scale, ui.ctx().pixels_per_point(), text_pct)).flatten();
                             (_, action) = draw_lower_tabs(&mut bp, ui, &input, projected, 120.0, 1450.0,
-                                None, None, css, None, false, None, false, false, FavoriteRailView::default());
+                                None, None, css, None, false, None, false, false, FavoriteRailView::default(), HomeRecsNotice::default());
                         });
                         textures.finish(&mut out);
                         let cell = ctx.read_response(HomeTab::WhatsNew.id()).expect("actual news tab").rect;
@@ -11771,7 +11878,7 @@ mod tests {
                         reduced_motion: true, odin_recents: false,
                     },
                     &model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                    None, true, online, None, FavoriteRailView::default(), warm,
+                    None, true, online, None, FavoriteRailView::default(), warm, HomeRecsNotice::default(),
                 );
             });
             textures.finish(&mut output);
@@ -12354,7 +12461,7 @@ mod tests {
                                 view: screen, top: 0.0, scale, now, lb: false, rb: false, start: false,
                                 glyph_family: GlyphFamily::Xbox, reduced_motion: reduced, odin_recents: true,
                             }, m, HomeBackdropStyle::Off, None, None, None, &[], false, Some((42,3)),
-                                false, false, None, FavoriteRailView::default(), false);
+                                false, false, None, FavoriteRailView::default(), false, HomeRecsNotice::default());
                             // Same post-draw order as the host. Do not preselect the preferred card.
                             let first: Vec<_> = bp.preferred.into_iter().collect();
                             bp.focus.end(&first, go_to_library_id());
@@ -12782,7 +12889,7 @@ mod tests {
                     bp.focus.current = Some(news_store_id());
                     bp.focus.begin(ui, None, press);
                     let (_, action) = draw_lower_tabs(&mut bp, ui, &input, &model, 125.0, 1400.0,
-                        None, None, Some(1.42), None, false, None, press, false, FavoriteRailView::default());
+                        None, None, Some(1.42), None, false, None, press, false, FavoriteRailView::default(), HomeRecsNotice::default());
                     assert_eq!(bp.focus.exists(news_store_id()), enabled);
                     assert_eq!(bp.steam_home_navigation.news_anchor.is_some(), enabled);
                     assert_eq!(action, (press && enabled).then_some(HomeAction::OpenStore));
@@ -13111,7 +13218,7 @@ mod tests {
                 bp.focus.current = Some(id);
                 bp.focus.begin(ui, None, true);
                 let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &model, -500.0, 1400.0,
-                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
+                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default(), HomeRecsNotice::default());
                 assert_eq!(ui.clip_rect(), original, "leaking the sticky body clip hides the page chrome");
                 assert_eq!(got, Some(action));
                 assert!(bp.focus.exists(news_store_id()));
@@ -13149,7 +13256,7 @@ mod tests {
                             bp.focus.current = Some(id);
                             bp.focus.begin(ui, None, false);
                             let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, probe_top, 1400.0,
-                                None, Some(1.0), None, None, false, None, false, false, FavoriteRailView::default());
+                                None, Some(1.0), None, None, false, None, false, false, FavoriteRailView::default(), HomeRecsNotice::default());
                             assert_eq!(got, None);
                             measured = bp.focus.focused().filter(|_| bp.focus.current == Some(id)).map(|(rect, _)| rect);
                             header_y = ui.ctx().read_response(HomeTab::WhatsNew.id()).map(|r| r.interact_rect.center().y);
@@ -13166,7 +13273,7 @@ mod tests {
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, true);
                                 let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, tab_top, 1400.0,
-                                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default());
+                                    None, Some(1.0), None, None, false, None, true, false, FavoriteRailView::default(), HomeRecsNotice::default());
                                 assert_eq!(got, None, "offscreen or missing row cannot open");
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("hidden live row is still registered");
@@ -13189,7 +13296,7 @@ mod tests {
                                 let original = ui.clip_rect();
                                 bp.focus.current = Some(id);
                                 bp.focus.begin(ui, None, active);
-                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, visible_top, 1400.0, None, Some(1.0), None, None, false, None, active, false, FavoriteRailView::default());
+                                let (_, got) = draw_lower_tabs(&mut bp, ui, &input, &filtered, visible_top, 1400.0, None, Some(1.0), None, None, false, None, active, false, FavoriteRailView::default(), HomeRecsNotice::default());
                                 assert_eq!(ui.clip_rect(), original);
                                 if expected.is_some() {
                                     let (rect, _) = bp.focus.focused().expect("visible live row");
@@ -14007,7 +14114,7 @@ mod tests {
                         lb: false, rb: false, start: false, glyph_family: GlyphFamily::SteamDeck,
                         reduced_motion: true, odin_recents: false,
                     }, &model, HomeBackdropStyle::Off, None, None, None, &[], false,
-                    Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(), true,
+                    Some((live.owner, 1)), fresh, false, None, FavoriteRailView::default(), true, HomeRecsNotice::default(),
                 );
             });
             textures.finish(&mut out);
