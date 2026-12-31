@@ -7338,11 +7338,26 @@ fn draw_non_steam_grid(
         }
     }
 
+    // Focus::item snapshots are historical: a later cover or footer can take
+    // focus during this same registration pass. Reproject the final owner
+    // before partitioning, leaving the original hit graph and activation
+    // receipts untouched. Keep a lost card's ordinary zoom fade, but never
+    // let that stale focused bit hide its portrait or draw its focus sheen.
+    let focused_entry = visible_cards.iter().position(|(idx, _, _)|
+        bp.focus.current == Some(model.shortcuts[*idx].focus_id));
+    let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
+    for (entry_idx, (_, _, hit)) in visible_cards.iter_mut().enumerate() {
+        hit.focused = focused_entry == Some(entry_idx);
+        if reduced_motion {
+            hit.glow = if hit.focused { 1.0 } else { 0.0 };
+        }
+    }
+
     // Two-pass 2:3 cover card paint (ZERO Shape::Text inside any cover rect!).
-    let mut focused_entry = None;
+    // All resting covers in stable registration order, then only the actual
+    // final focused cover. A footer owner leaves every cover in the first pass.
     for (entry_idx, &(sc_idx, cover_rect, ref hit)) in visible_cards.iter().enumerate() {
-        if hit.focused {
-            focused_entry = Some(entry_idx);
+        if focused_entry == Some(entry_idx) {
             continue;
         }
         let sc = &model.shortcuts[sc_idx];
@@ -7384,7 +7399,7 @@ fn draw_non_steam_grid(
             },
             s,
         );
-        bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s);
+        bp.focus.ring_around_clipped(shown, SpMetrics::RADIUS_SM * s, body_clip);
     }
 
     activation.finish(ui);
@@ -13177,6 +13192,168 @@ mod tests {
             Some(LibraryAction::LibraryOptions)), Some(LibraryAction::ClearFilters));
         assert_eq!(choose_library_options(LibraryTab::NonSteam, None, Some(LibraryAction::LibraryOptions)),
             Some(LibraryAction::LibraryOptions));
+    }
+
+    #[test]
+    fn w53_nonsteam_final_focus_paints_each_cover_and_keeps_footer_owner() {
+        use egui::{Event, Modifiers, PointerButton};
+        for (scale, lang, reduced, clipped) in [
+            (1.0, i18n::Lang::English, true, false),
+            (1.25, i18n::Lang::SimplifiedChinese, false, false),
+            (1.5, i18n::Lang::SimplifiedChinese, true, true),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                crate::bigpicture::steam_skin_switch::publish_active_skin(
+                    &ctx, crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                paint::set_reduced_motion_ctx(&ctx, reduced);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), true));
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 740.0));
+                let body = Rect::from_min_max(pos2(0.0, 65.0), pos2(1100.0, 694.0));
+                let m = LibraryGridMetrics { gutter: 20.0 * scale, cols: 3, gap: 32.0 * scale,
+                    row_gap: 20.0 * scale, card_w: 145.0 * scale, card_h: 217.5 * scale };
+                let left = m.gutter;
+                let card_y = body.top() + if clipped { -20.0 * scale } else { 72.0 * scale };
+                let top = card_y - paint::row_height(44.0, scale) - 16.0 * scale;
+                let theme = Theme::default();
+                let mut model = dense_shortcut_fixture(3, ShortcutSort::Library);
+                let urls = ["file:///aurora-local-art/m33i-a.png", "file:///aurora-local-art/m33i-b.png",
+                    "file:///aurora-local-art/m33i-c.png"];
+                for (i, row) in model.shortcuts.iter_mut().enumerate() {
+                    row.name = format!("Synthetic long shortcut title 非 Steam fixture #{}", i);
+                    row.cover_path = Some(urls[i].into());
+                    row.has_custom_cover = true;
+                }
+                model.shortcuts[2].stop = Some(ShortcutStop::Ready { owner: 7, launch_id: 42 });
+                let card = |i: usize| Rect::from_min_size(pos2(left + i as f32 * (m.card_w + m.gap), card_y),
+                    vec2(m.card_w, m.card_h));
+                let sources = [Color32::from_rgb(180, 21, 45), Color32::from_rgb(31, 155, 67),
+                    Color32::from_rgb(38, 75, 190)];
+                let handles: Vec<_> = sources.iter().enumerate().map(|(i, &color)| ctx.load_texture(
+                    format!("synthetic m33i cover {i}"), egui::ColorImage::filled([2, 3], color),
+                    egui::TextureOptions::NEAREST)).collect();
+                let ids: Vec<_> = handles.iter().map(|h| h.id()).collect();
+                let textures = urls.iter().zip(&handles).map(|(&uri, handle)|
+                    (uri.to_owned(), (FixtureArt::Ready, egui::load::SizedTexture::from_handle(handle)))).collect();
+                ctx.add_texture_loader(std::sync::Arc::new(LibraryFixtureCovers {
+                    textures, waiting_ready: Default::default(),
+                }));
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.focus.current = Some(model.shortcuts[0].focus_id);
+                let mut time = 1.0;
+                let mut frame = |bp: &mut BigPicture, events: Vec<Event>, expected_focus: Id,
+                    order: [usize; 3]| {
+                    time += 0.25;
+                    let mut action = None;
+                    let mut bounds = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(time), events, ..Default::default() }, |ui| {
+                        ui.set_clip_rect(body);
+                        bp.focus.begin(ui, None, false);
+                        let mut input = base_draw_input(body, &theme);
+                        input.scale = scale;
+                        input.now = time;
+                        input.reduced_motion = reduced;
+                        action = draw_non_steam_grid(bp, ui, left, top, body.width() - 2.0 * left,
+                            body, &input, &m, &model, scale).1;
+                        bounds = bp.focus.focused().map(|(rect, _)| rect);
+                        // Passing the screen rather than the body here checks
+                        // that the cover itself owns the scroll-clip witness.
+                        bp.focus.paint_ring(ui, &theme, scale, SpMetrics::RADIUS_SM * scale, screen);
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        let shapes = flatten_clipped_shapes(&output.shapes);
+                        let painted: Vec<_> = shapes.iter().filter_map(|shape| {
+                            let id = shape.texture_id();
+                            ids.iter().position(|&cover| cover == id)
+                                .map(|i| (i, shape.visual_bounding_rect()))
+                        }).collect();
+                        assert_eq!(painted.iter().map(|(i, _)| *i).collect::<Vec<_>>(), order,
+                            "every old/new/resting cover is painted exactly once, in final Z order");
+                        for (i, rect) in painted {
+                            assert!(rect.contains(card(i).center()), "cover crossed into another card");
+                            let seen = frame.image(ids[i]).expect("painted cover must be resident");
+                            assert_eq!(seen.size, [2, 3]);
+                            assert!(seen.pixels.iter().all(|&pixel| pixel == sources[i]));
+                        }
+                        let mesh_output = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                        for (i, &id) in ids.iter().enumerate() {
+                            assert!(mesh_output.iter()
+                                .any(|primitive| matches!(&primitive.primitive, egui::epaint::Primitive::Mesh(mesh)
+                                    if mesh.texture_id == id && !mesh.indices.is_empty()
+                                        && mesh.vertices.iter().all(|v| card(i).expand(12.0 * scale).contains(v.pos)))),
+                                "real tessellation must retain each cover");
+                        }
+                        let rings: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                            Shape::Rect(r) if r.stroke_kind == egui::StrokeKind::Outside
+                                && (r.stroke.color == SpPalette::FOCUS_BG || r.stroke.color == SpPalette::BLUE_8)
+                                => Some((shape.clip_rect, r.rect)),
+                            _ => None,
+                        }).collect();
+                        let focused_cover = model.shortcuts.iter().position(|row| row.focus_id == expected_focus);
+                        if let Some(i) = focused_cover {
+                            // A Stop click can still paint the button's own border
+                            // on its dispatch frame; there must be exactly one
+                            // global cover ring, with the body's actual clip.
+                            let cover_rings: Vec<_> = rings.iter().filter(|(_, rect)|
+                                (rect.height() - m.card_h).abs() < 20.0 * scale).collect();
+                            assert_eq!(cover_rings.len(), 1, "only one presented cover focus ring");
+                            assert_eq!(cover_rings[0].0, body);
+                            if reduced {
+                                assert!(cover_rings[0].1.center().distance(card(i).center()) < 0.1);
+                            }
+                        } else {
+                            let bounds = bounds.expect("registered final footer focus");
+                            assert!(rings.iter().any(|(_, r)| r.center().distance(bounds.center()) < 0.1),
+                                "footer must retain its own native button highlight");
+                            assert!(rings.iter().all(|(_, r)| (0..3).all(|i|
+                                r.center().distance(card(i).center()) > 4.0)),
+                                "footer must not borrow a stale cover ring");
+                        }
+                    });
+                    assert_eq!(bp.focus.current, Some(expected_focus));
+                    action
+                };
+                let keys = model.shortcuts.iter().map(|row| row.focus_id).collect::<Vec<_>>();
+                assert_eq!(frame(&mut bp, vec![Event::PointerMoved(card(0).center())], keys[0], [1, 2, 0]), None);
+                assert_eq!(frame(&mut bp, vec![Event::PointerMoved(card(1).center())], keys[1], [0, 2, 1]), None);
+                // Later footer registration displaces that same card's focused
+                // bit. It must leave BOTH covers drawn with their own pixels.
+                let label_y = card(1).bottom() + 8.0 * scale;
+                let btn_y = label_y + 42.0 * scale; // 22 label offset + 20 owner history band
+                let btn_h = paint::row_height(44.0, scale).min(44.0 * scale);
+                let clear_w = (m.card_w * 0.36).max(52.0 * scale);
+                let cover_w = (m.card_w - clear_w - 6.0 * scale).max(48.0 * scale);
+                let footer_cases = [
+                    (shortcut_cover_id(&model.shortcuts[1]),
+                        pos2(card(1).left() + cover_w * 0.5, btn_y + btn_h * 0.5),
+                        LibraryAction::SetShortcutCover { owner: 7, key: keys[1] }),
+                    (shortcut_clear_cover_id(&model.shortcuts[1]),
+                        pos2(card(1).left() + cover_w + 6.0 * scale + clear_w * 0.5, btn_y + btn_h * 0.5),
+                        LibraryAction::ClearShortcutCover { owner: 7, key: keys[1] }),
+                    (shortcut_stop_id(&model.shortcuts[2], 7, 42),
+                        pos2(card(2).center().x, btn_y + btn_h * 0.5),
+                        LibraryAction::StopShortcut { owner: 7, key: keys[2], launch_id: 42 }),
+                ];
+                for (id, point, expected) in footer_cases {
+                    assert_eq!(frame(&mut bp, vec![Event::PointerMoved(point)], id, [0, 1, 2]), None);
+                    let pointer = |pressed| Event::PointerButton { pos: point, button: PointerButton::Primary,
+                        pressed, modifiers: Modifiers::NONE };
+                    let touch = |phase| Event::Touch {
+                        device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos: point, force: None,
+                    };
+                    let (down, up) = if clipped {
+                        (vec![Event::PointerMoved(point), touch(egui::TouchPhase::Start), pointer(true)],
+                            vec![touch(egui::TouchPhase::End), pointer(false)])
+                    } else { (vec![pointer(true)], vec![pointer(false)]) };
+                    assert_eq!(frame(&mut bp, down, id, [0, 1, 2]), None);
+                    let final_id = if matches!(&expected, LibraryAction::StopShortcut { .. }) { keys[2] } else { id };
+                    let action = frame(&mut bp, up, final_id, [0, 1, 2]);
+                    assert_eq!(action, Some(expected));
+                }
+            });
+        }
     }
 
     #[test]
