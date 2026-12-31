@@ -402,18 +402,43 @@ impl Profile {
             ui.add(egui::Label::new(w::text(t!("This page needs a connection to Steam."), 13.5, t.text_dim)).wrap());
             return;
         }
-        if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert((id, Section::Reviews, page)) {
+        let scope = (ctx.state.steam_id, ctx.state.launch_epoch, id, page);
+        let key = (id, Section::Reviews, page);
+        let retry = self.review_retry_for(scope);
+        let retry_id = ("profile-review-retry", scope, self.review_retry_input_epoch);
+        if let Some(retry) = retry {
+            if retry.interrupted {
+                // The old result/cache cannot revive an interrupted explicit retry.
+                ui.add_space(10.0);
+                ui.add(egui::Label::new(w::text(t!("Unavailable"), 13.5, t.text_dim)).wrap());
+                if ui.push_id(retry_id, |ui| {
+                    w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                }).inner && self.lists_requested.insert(key) {
+                    self.review_retry = Some(super::ProfileReviewRetry { scope, interrupted: false });
+                    ctx.send(Command::LoadReviews { steam_id: id, page });
+                }
+                return;
+            }
+            if self.lists_requested.contains(&key) {
+                return skeleton_rows(ui, t, 120.0);
+            }
+            self.review_retry = None;
+        }
+
+        if !ctx.state.reviews.contains_key(&(id, page)) && self.lists_requested.insert(key) {
             ctx.send(Command::LoadReviews { steam_id: id, page });
         }
         let reviews = match ctx.state.reviews.get(&(id, page)).cloned() {
             None => return skeleton_rows(ui, t, 120.0),
             Some(Err(e)) => {
                 hidden(ui, t, &e, t!("These reviews are hidden"));
-                let key = (id, Section::Reviews, page);
                 if !self.lists_requested.contains(&key)
-                    && w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    && ui.push_id(retry_id, |ui| {
+                        w::button(ui, t, None, t!("Retry"), w::Kind::Secondary, w::Size::Sm).clicked()
+                    }).inner
                     && self.lists_requested.insert(key)
                 {
+                    self.review_retry = Some(super::ProfileReviewRetry { scope, interrupted: false });
                     ctx.send(Command::LoadReviews { steam_id: id, page });
                 }
                 return;
@@ -1005,6 +1030,55 @@ mod tests {
             apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Online));
             let (_, recovered_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
             assert!(recovered_retry.is_some(), "Retry must recover after offline interruption");
+            assert!(rx.try_recv().is_err(), "an interrupted explicit retry must not re-send on reconnect");
+            assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+
+            // A receipt that predates the new user action cannot open the old result over Retry.
+            apply(&mut profile, &mut state, &mut registry, &mut actions,
+                Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("old interrupted receipt".into()) });
+            let (labels, recovered_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(!labels.iter().any(|s| s.contains("old interrupted receipt")));
+            assert!(rx.try_recv().is_err());
+
+            let hit = recovered_retry.expect("the recovered Retry remains on the same profile and page");
+            let recovered_pointer = |pressed| egui::Event::PointerButton {
+                pos: hit, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            };
+            // A press from the previous connection cannot activate the newly visible button.
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions,
+                vec![egui::Event::PointerMoved(hit), recovered_pointer(true)]);
+            assert!(rx.try_recv().is_err(), "old press alone must not retry");
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Offline));
+            apply(&mut profile, &mut state, &mut registry, &mut actions, Event::Link(Link::Online));
+            let (_, retry_after_release) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions,
+                vec![recovered_pointer(false)]);
+            assert_eq!(retry_after_release, Some(hit), "stale release must leave the visible Retry available");
+            assert!(rx.try_recv().is_err(), "release without a new connection's press must not retry");
+
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions,
+                vec![recovered_pointer(true)]);
+            assert!(rx.try_recv().is_err(), "press alone must not retry");
+            let _ = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions,
+                vec![recovered_pointer(false)]);
+            assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
+            let (_, pending_retry) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
+            assert!(pending_retry.is_none(), "the fresh retry must retire its own button while pending");
+            assert!(rx.try_recv().is_err(), "a repaint must not duplicate the fresh retry");
+        }
+    }
+
+    #[test]
+    fn interrupted_review_retry_is_exact_to_viewer_login_subject_and_page() {
+        let scope = (11, 7, 22, 2);
+        for other in [(12, 7, 22, 2), (11, 8, 22, 2), (11, 7, 23, 2), (11, 7, 22, 3)] {
+            let mut profile = Profile::default();
+            profile.review_retry = Some(super::super::ProfileReviewRetry { scope, interrupted: false });
+            let input_epoch = profile.review_retry_input_epoch;
+            profile.interrupt_review_retry();
+            assert_ne!(input_epoch, profile.review_retry_input_epoch);
+            assert!(profile.review_retry_for(scope).is_some_and(|retry| retry.interrupted));
+            assert!(profile.review_retry_for(other).is_none(), "a different scope must retire the old retry");
+            assert!(profile.review_retry_for(scope).is_none(), "returning must not resurrect a retired retry");
         }
     }
 
