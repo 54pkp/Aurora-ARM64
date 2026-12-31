@@ -842,9 +842,24 @@ fn append_movie_cards_with_cache(
     online: bool,
     cache_statuses: &HashMap<u64, CacheStatus>,
 ) {
-    // Selection actions keep the rendered catalog fence. Preview actions
+    // The official group is a download receipt, not an inference from the
+    // availability of a remote source or a poster. Keep unknown and offline
+    // cards in their ordinary order; partition only explicit NotDownloaded.
+    let not_downloaded = |row: &OwnedRow| online
+        && row.playable.is_some()
+        && cache_statuses.get(&row.id) == Some(&CacheStatus::NotDownloaded);
+    let ordered = catalog.rows.iter().filter(|row| !not_downloaded(row))
+        .chain(catalog.rows.iter().filter(|row| not_downloaded(row)));
+    let mut group_started = false;
+    // Selection actions keep the full original catalog fence. Preview actions
     // instead recheck the actual movie, not the whole inventory snapshot.
-    for row in &catalog.rows {
+    for row in ordered {
+        if !group_started && not_downloaded(row) {
+            out.push(info(
+                loc("#Settings_Customization_StartupVideo_NotDownloaded", "Not Downloaded"), "",
+            ));
+            group_started = true;
+        }
         if let Some(item) = &row.playable {
             let select_key = row.key(scope, "select");
             let status = cache_statuses.get(&row.id).copied();
@@ -870,8 +885,9 @@ fn append_movie_cards_with_cache(
                     online,
                 ),
             ));
-            // Each real owned playable card has its own explicit preview.
-            // Preview does not select the card or change launch/shuffle/wake.
+            // Preserve the separate scoped Act and focus ID. The Steam
+            // Settings renderer lays this adjacent action inside the same card.
+            // Preview does not select the movie or change launch/shuffle/wake.
             {
                 let item = item.clone();
                 let opener = Id::unique(("bp-set-row", APPEARANCE, row.key(scope, "preview").as_str()));
@@ -1498,20 +1514,25 @@ mod tests {
             out.into_iter()
                 .map(|row| match row {
                     Row::Button { key, checked, .. } => (key, checked),
+                    Row::Info { label, value } if value.is_empty()
+                        && label == loc("#Settings_Customization_StartupVideo_NotDownloaded", "Not Downloaded") =>
+                        ("not-downloaded-heading".to_owned(), false),
                     _ => panic!("unexpected row kind"),
                 })
                 .collect::<Vec<_>>()
         };
 
-        // NotDownloaded -> select + preview + cache-download + passive unavailable
+        // The passive/unknown card remains in the first group; explicit
+        // NotDownloaded alone receives the official heading and real actions.
         let not_dl = collect(true, Some(CacheStatus::NotDownloaded));
         assert_eq!(
             not_dl,
             vec![
+                (unavailable_key.clone(), false),
+                ("not-downloaded-heading".to_owned(), false),
                 (select_key.clone(), true),
                 (preview_key.clone(), false),
                 (catalog.rows[0].key(scope, "cache-download"), false),
-                (unavailable_key.clone(), false),
             ]
         );
         assert_eq!(

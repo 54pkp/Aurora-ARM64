@@ -120,6 +120,19 @@ pub(super) fn preview_key(key: &str) -> bool {
         .is_some_and(|raw| raw.parse::<u64>().is_ok_and(|id| id != 0 && raw == id.to_string()))
 }
 
+/// Pair only an admitted adjacent select/preview for the same movie ID.
+/// Their hashed witnesses deliberately differ (art versus exact source);
+/// the original Act, fully scoped key and return token are never rewritten.
+pub(super) fn paired_preview_key(select: &str, preview: &str) -> bool {
+    let Some(raw) = row_suffix(select).and_then(|s| s.strip_prefix("select-")) else { return false; };
+    preview_key(preview) && row_suffix(preview).and_then(|s| s.strip_prefix("preview-")) == Some(raw)
+}
+
+pub(super) fn not_downloaded_heading(label: &str, value: &str) -> bool {
+    value.is_empty() && label == i18n::steam_loc_or(
+        "#Settings_Customization_StartupVideo_NotDownloaded", "Not Downloaded")
+}
+
 pub(super) fn fixed_toggle_key(key: &str) -> bool {
     matches!(row_suffix(key), Some("shuffle" | "resume"))
 }
@@ -214,6 +227,29 @@ fn card_text_job(text: &str, font: FontId, width: f32, rows: usize) -> egui::tex
     job
 }
 
+/// A single card consumes one scroll extent. Two non-overlapping target
+/// rectangles give Down/Up and touch independent select and Preview actions.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct InlinePreview {
+    pub(super) height: f32,
+    primary_height: f32,
+    left: f32,
+    button_width: f32,
+    button_height: f32,
+    gap: f32,
+}
+
+impl InlinePreview {
+    pub(super) fn primary(self, row: Rect) -> Rect {
+        Rect::from_min_size(row.min, vec2(row.width(), self.primary_height))
+    }
+
+    pub(super) fn button(self, row: Rect) -> Rect {
+        Rect::from_min_size(pos2(row.left()+self.left, row.top()+self.primary_height+self.gap),
+            vec2(self.button_width, self.button_height))
+    }
+}
+
 pub(super) struct Layout {
     geo: Geometry,
     title: std::sync::Arc<egui::Galley>,
@@ -251,13 +287,37 @@ impl Layout {
         Self { geo, title, note, text_height, height: geo.height(text_height) }
     }
 
+    pub(super) fn inline_preview(&self, p: &Painter, width: f32, font: FontId) -> Option<InlinePreview> {
+        let g = self.geo;
+        let min = crate::bigpicture::paint::MIN_HIT_TARGET_PX;
+        let button_width = g.text_width.min(160.0*g.scale);
+        if button_width < min { return None; } // preserve the ordinary accessible action at extreme widths
+        let mut job = card_text_job(t!("Preview"), font, (button_width-12.0*g.scale).max(1.0), 2);
+        job.wrap.break_anywhere = true;
+        let caption = p.layout_job(job);
+        let button_height = min.max(30.0*g.scale).max(caption.size().y+8.0*g.scale);
+        let primary_height = min.max(self.text_height+2.0*g.inset);
+        let gap = 3.0*g.scale;
+        let height = self.height.max(primary_height+gap+button_height+g.inset);
+        // Align the button near the primary's horizontal centre for vertical
+        // controller traversal, keeping its entire face out of the art lane.
+        let left = (width*0.5-button_width*0.5)
+            .clamp(g.text_left, (g.text_left+g.text_width-button_width).max(g.text_left));
+        Some(InlinePreview { height, primary_height, left, button_width, button_height, gap })
+    }
+
     pub(super) fn paint(self, child: &Ui, p: &Painter, row: Rect, card: MovieCard,
         checked: bool, focused: bool, inventory: Option<&[model::ProfileItemChoice]>) {
+        self.paint_with_primary(child, p, row, row, card, checked, focused, inventory);
+    }
+
+    pub(super) fn paint_with_primary(self, child: &Ui, p: &Painter, row: Rect, primary: Rect,
+        card: MovieCard, checked: bool, focused: bool, inventory: Option<&[model::ProfileItemChoice]>) {
         let p = p.with_clip_rect(row.intersect(p.clip_rect()));
         if !p.clip_rect().is_positive() { return; }
         let g = self.geo;
         let art = g.art(row);
-        let text_top = row.center().y - self.text_height*0.5;
+        let text_top = primary.center().y - self.text_height*0.5;
         let text_at = pos2(row.left()+g.text_left,text_top);
         let text_p = p.with_clip_rect(Rect::from_min_size(
             pos2(text_at.x,row.top()), vec2(g.text_width,row.height())).intersect(p.clip_rect()));
@@ -269,7 +329,7 @@ impl Layout {
         text_p.galley(text_at,self.title.clone(),ink);
         text_p.galley(text_at+vec2(0.0,self.title.size().y+4.0*g.scale),self.note,sub);
         if checked && card.enabled() {
-            p.text(pos2(row.left()+g.inset+g.check*0.32,row.center().y),Align2::CENTER_CENTER,
+            p.text(pos2(row.left()+g.inset+g.check*0.32,primary.center().y),Align2::CENTER_CENTER,
                 icons::CHECK,ui::widgets::font(20.0*g.scale),Color32::from_rgb(89,191,64));
         }
         let art_p = p.with_clip_rect(art.intersect(p.clip_rect()));
@@ -370,6 +430,47 @@ fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn m33g_inline_preview_targets_share_one_card_at_supported_scales() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        assert!(paired_preview_key("startup-movie-0123456789abcdef-select-7",
+            "startup-movie-1234567890abcdef-preview-7"));
+        assert!(!paired_preview_key("startup-movie-0123456789abcdef-select-8",
+            "startup-movie-1234567890abcdef-preview-7"));
+        assert!(!paired_preview_key("startup-movie-0123456789abcdef-unavailable-7",
+            "startup-movie-1234567890abcdef-preview-7"));
+        let label = "Synthetic multilingual title 长影片 название vidéo película";
+        for scale in [1.0f32, 1.42, 1.5] {
+            for width in [300.0f32, 700.0, 1100.0] {
+                let mut geometry = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter();
+                    let font = FontId::proportional(16.0*scale);
+                    let layout = Layout::new(p, width, scale, label,
+                        t!("Download status not confirmed").to_owned(), font.clone(), FontId::proportional(12.0*scale));
+                    if let Some(inline) = layout.inline_preview(p, width, font) {
+                        let row = Rect::from_min_size(pos2(64.0, 64.0), vec2(width, inline.height));
+                        let primary = inline.primary(row);
+                        let preview = inline.button(row);
+                        let art = layout.geo.art(row);
+                        layout.paint_with_primary(ui, p, row, primary, MovieCard::Owned(7), true, false, Some(&[]));
+                        geometry = Some((row, primary, preview, art));
+                    }
+                });
+                textures.finish(&mut out);
+                let (row, primary, preview, art) = geometry.expect("in-card Preview at supported width");
+                assert!(row.contains_rect(primary) && row.contains_rect(preview) && row.contains_rect(art));
+                assert!(!primary.intersects(preview) && !art.intersects(preview));
+                assert!(preview.center().y > primary.bottom());
+                assert!(preview.height() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+                assert!(preview.width() >= crate::bigpicture::paint::MIN_HIT_TARGET_PX);
+            }
+        }
+    }
 
     #[test]
     fn w52_m27q_movie_cards_reflect_real_cache_states_and_offline_cached_art() {
