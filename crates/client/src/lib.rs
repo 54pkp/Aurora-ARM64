@@ -1198,20 +1198,62 @@ impl WorkshopMutationTicket {
     }
 }
 
+/// Readback provenance for the current authenticated category. A valid
+/// post-write conflict is not a transport error and must not erase the
+/// independent GET's current values. AlreadyCurrent proves only a no-op.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiscoveryPreferencesVerification {
+    Read,
+    AlreadyCurrent,
+    Matched,
+    Mismatch,
+    Unverified,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiscoveryPreferencesReadback {
+    pub kind: u8,
+    pub change: Option<(u8, bool)>,
+    pub values: [Option<bool>; 6],
+    pub verification: DiscoveryPreferencesVerification,
+}
+
+impl DiscoveryPreferencesReadback {
+    /// The one-use reply channel still carries its own immutable lease.
+    /// Independently check category, intended value and status consistency
+    /// before a consumer uses this payload to refresh its panel.
+    pub fn matches_request(&self, kind: u8, change: Option<(u8, bool)>) -> bool {
+        use DiscoveryPreferencesVerification as V;
+        if !matches!(kind, 0 | 3) || self.kind != kind || self.change != change { return false; }
+        match change {
+            None => self.verification == V::Read,
+            Some((index, wanted)) => {
+                let Some(actual) = self.values.get(usize::from(index)) else { return false; };
+                match self.verification {
+                    V::AlreadyCurrent | V::Matched => *actual == Some(wanted),
+                    V::Mismatch => *actual == Some(!wanted),
+                    V::Unverified => actual.is_none(),
+                    V::Read => false,
+                }
+            }
+        }
+    }
+}
+
 /// Single-use response capability for a native Discovery preferences request.
 /// Command is cloneable for the existing host contract, but a cloned command
 /// can neither duplicate the RPC nor send a second terminal receipt.
 #[derive(Clone)]
 pub struct DiscoveryPreferencesReply(
-    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>>>>,
+    std::sync::Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Result<DiscoveryPreferencesReadback, String>>>>>,
 );
 
 impl DiscoveryPreferencesReply {
-    pub fn new(reply: tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>) -> Self {
+    pub fn new(reply: tokio::sync::oneshot::Sender<Result<DiscoveryPreferencesReadback, String>>) -> Self {
         Self(std::sync::Arc::new(std::sync::Mutex::new(Some(reply))))
     }
 
-    pub(crate) fn take(&self) -> Option<tokio::sync::oneshot::Sender<Result<[Option<bool>; 6], String>>> {
+    pub(crate) fn take(&self) -> Option<tokio::sync::oneshot::Sender<Result<DiscoveryPreferencesReadback, String>>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 

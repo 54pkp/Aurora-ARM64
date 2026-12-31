@@ -126,7 +126,8 @@ impl Notice {
     }
 }
 struct Pending {
-    _lease: Arc<()>, reply: oneshot::Receiver<Result<Values,String>>,
+    _lease: Arc<()>, reply: oneshot::Receiver<Result<client::DiscoveryPreferencesReadback,String>>,
+    scope: Scope, pane: Pane, serial: u64,
     change: Option<(u8,bool)>, deadline: Instant,
 }
 struct AccountPending {
@@ -203,21 +204,38 @@ fn field_label(index:usize)->String {
         _=>String::new(),
     }
 }
-fn reconcile(change: Option<(u8, bool)>, values: Values) -> Notice {
-    match change {
-        None if values.iter().any(Option::is_some) => Notice::Idle,
-        None => Notice::Unverified,
-        Some((index, wanted)) => match values.get(usize::from(index)).copied().flatten() {
-            Some(actual) if actual == wanted => Notice::Saved,
-            Some(_) => Notice::Mismatch,
-            // Omitted or ambiguous is not proof of a different setting.
-            None => Notice::Unverified,
-        },
+fn reconcile(kind: u8, change: Option<(u8, bool)>, read: client::DiscoveryPreferencesReadback)
+    -> Option<Notice>
+{
+    use client::DiscoveryPreferencesVerification as V;
+    if !read.matches_request(kind, change) { return None; }
+    Some(match read.verification {
+        V::Read if read.values.iter().all(Option::is_none) => Notice::Unverified,
+        V::Read | V::AlreadyCurrent => Notice::Idle,
+        V::Matched => Notice::Saved,
+        V::Mismatch => Notice::Mismatch,
+        V::Unverified => Notice::Unverified,
+    })
+}
+struct QueueDispatch {
+    owner: model::SteamId, launch_epoch: u64, kind: u8, change: Option<(u8,bool)>,
+    request: std::sync::Weak<()>,
+    reply: oneshot::Sender<Result<client::DiscoveryPreferencesReadback,String>>,
+}
+impl QueueDispatch {
+    fn into_command(self) -> client::Command {
+        client::Command::DiscoveryPreferences {
+            owner:self.owner,launch_epoch:self.launch_epoch,kind:self.kind,change:self.change,
+            request:self.request,reply:client::DiscoveryPreferencesReply::new(self.reply),
+        }
     }
 }
-fn request(view:&mut Active,client:&client::Client,change:Option<(u8,bool)>)->bool {
+fn request_queue(view:&mut Active,expected:Option<(u64,u64)>,change:Option<(u8,bool)>,
+    send:impl FnOnce(QueueDispatch))->bool {
     let (Some(owner),Some(kind))=(view.scope.remote(),view.pane.queue()) else {return false;};
-    if view.pending.is_some(){return false;}
+    if view.pending.is_some() || expected.is_some_and(|stamp| stamp!=(view.serial,view.revision)) {
+        return false;
+    }
     if let Some((index,wanted))=change {
         // Only a current known wire flag, explicitly toggled by the human.
         if view.values.as_ref().and_then(|v|v.get(index as usize)).copied().flatten()!=Some(!wanted) {
@@ -227,15 +245,21 @@ fn request(view:&mut Active,client:&client::Client,change:Option<(u8,bool)>)->bo
     let lease=Arc::new(());
     let (tx,reply)=oneshot::channel();
     let deadline=Instant::now()+MAX_REQUEST;
-    client.send(client::Command::DiscoveryPreferences {
-        owner,launch_epoch:view.scope.epoch,kind,change,request:Arc::downgrade(&lease),
-        reply:client::DiscoveryPreferencesReply::new(tx),
+    send(QueueDispatch {
+        owner,launch_epoch:view.scope.epoch,kind,change,request:Arc::downgrade(&lease),reply:tx,
     });
-    view.pending=Some(Pending{_lease:lease,reply,change,deadline});
+    view.pending=Some(Pending{_lease:lease,reply,scope:view.scope,pane:view.pane,serial:view.serial,change,deadline});
     view.notice=Notice::Checking;
     view.revision=view.revision.saturating_add(1);
     view.ctx.request_repaint();
     true
+}
+fn request(view:&mut Active,client:&client::Client,change:Option<(u8,bool)>)->bool {
+    request_queue(view,None,change,|dispatch| {client.send(dispatch.into_command());})
+}
+fn request_from_row(view:&mut Active,client:&client::Client,serial:u64,revision:u64,
+    change:Option<(u8,bool)>)->bool {
+    request_queue(view,Some((serial,revision)),change,|dispatch| {client.send(dispatch.into_command());})
 }
 // Only an owning panel may request read-only global preferences, distinct
 // from a Discovery/New queue. No account write path exists here.
@@ -326,6 +350,15 @@ fn poll_at(view:&mut Active,now:Instant){ poll_with_clock(view,||now); }
 
 fn poll_with_clock(view:&mut Active,mut clock:impl FnMut()->Instant){
     let Some(pending)=view.pending.as_mut() else {return;};
+    if view.scope.remote().is_none() || pending.scope != view.scope
+        || pending.pane != view.pane || pending.serial != view.serial
+        || view.pane.queue().is_none()
+    {
+        view.pending=None;view.values=None;view.notice=Notice::Failed;
+        view.revision=view.revision.saturating_add(1);
+        view.ctx.request_repaint();
+        return;
+    }
     let now=clock();
     // A queued value is not an in-time receipt. A delayed render must not
     // accept an already expired reply, including a seemingly successful
@@ -350,9 +383,17 @@ fn poll_with_clock(view:&mut Active,mut clock:impl FnMut()->Instant){
     let change=pending.change;
     view.pending=None;
     view.revision=view.revision.saturating_add(1);
-    match outcome {
-        Ok(values)=>{view.notice=reconcile(change,values);view.values=Some(values);}
-        Err(_)=>{view.notice=Notice::Failed;view.values=None;}
+    let settled=outcome.ok().and_then(|read|
+        view.pane.queue().and_then(|kind| reconcile(kind,change,read))
+            .map(|notice| (notice,read.values)));
+    match settled {
+        Some((notice,values)) => {
+            // Match, conflict and unverified target all get their *current*
+            // independent snapshot. A missing/ambiguous field remains None.
+            view.notice=notice;
+            view.values=Some(values);
+        }
+        None=>{view.notice=Notice::Failed;view.values=None;}
     }
     view.ctx.request_repaint();
 }
@@ -527,8 +568,8 @@ fn queue_rows(view:&Active)->Vec<Row>{
                     if !panel_current(serial,bp,f,ctx){return;}
                     NAV.with(|slot|{
                         let mut state=slot.borrow_mut();
-                        if let Some(active)=state.as_mut().filter(|v|v.serial==serial&&v.revision==revision){
-                            request(active,&f.app.client,Some((index,!on)));
+                        if let Some(active)=state.as_mut(){
+                            request_from_row(active,&f.app.client,serial,revision,Some((index,!on)));
                         }
                     });
                 })));
@@ -544,8 +585,8 @@ fn queue_rows(view:&Active)->Vec<Row>{
                 if !panel_current(serial,bp,f,ctx){return;}
                 NAV.with(|slot|{
                     let mut state=slot.borrow_mut();
-                    if let Some(active)=state.as_mut().filter(|v|v.serial==serial&&v.revision==revision){
-                        request(active,&f.app.client,None);
+                    if let Some(active)=state.as_mut(){
+                        request_from_row(active,&f.app.client,serial,revision,None);
                     }
                 });
             })));
@@ -812,6 +853,32 @@ fn queue_revision_focus(
     None
 }
 
+fn rebind_queue_controls(active:&mut Active,bp:&mut BigPicture) {
+    let serial=active.serial;
+    let pending = active.pending.is_some();
+    let refresh = !pending && active.scope.remote().is_some();
+    // First observe real Back input: it cancels a parked refresh handoff.
+    // Then retire previous-revision A/touch before registering new rows.
+    let target=parked_refresh_target(active, bp, "retry", pending, refresh)
+        .or_else(|| queue_revision_focus(
+            serial,active.rendered_revision,active.revision,bp.focus.current,active.values,refresh,
+        ));
+    if active.rendered_revision != active.revision {
+        // Old controls are retired, even when the new value has the
+        // same geometry. The stable Back row is not an old revision ID:
+        // preserve its fresh A while retiring the previous pointer contact.
+        bp.focus.retire_drawer_pointer_for_repaint();
+    }
+    if let Some(target)=target {
+        bp.focus.take_press();
+        bp.focus.redirect_direction(target);
+        bp.settings.last_focus=Some(target);
+        bp.settings.last_row_index=None;
+        bp.settings.pending_step=None;
+    }
+    active.rendered_revision=active.revision;
+}
+
 pub(super) struct PanelRows {pub pane:Pane,pub serial:u64,pub authenticated:bool,pub rows:Vec<Row>}
 fn parent_rail_return(current:Option<Id>,same_scope:bool)->bool {
     same_scope && current==Some(nav_id(STORE_SETTINGS))
@@ -880,19 +947,7 @@ pub(super) fn panel_rows(bp:&mut BigPicture,f:&Frame<'_>)->Option<PanelRows>{
         let mut rows=vec![action_row(&child_key(serial,0,"back"),icons::CARET_LEFT,t!("Back"),
             act(move|bp,f,ctx|{if panel_current(serial,bp,f,ctx){consume_back(bp);}}))];
         if active.pane.queue().is_some(){
-            let pending = active.pending.is_some();
-            let refresh = !pending && active.scope.remote().is_some();
-            if let Some(target)=parked_refresh_target(active, bp, "retry", pending, refresh)
-                .or_else(|| queue_revision_focus(
-                    serial,active.rendered_revision,active.revision,bp.focus.current,active.values,refresh,
-                )) {
-                bp.focus.take_press();
-                bp.focus.redirect_direction(target);
-                bp.settings.last_focus=Some(target);
-                bp.settings.last_row_index=None;
-                bp.settings.pending_step=None;
-            }
-            active.rendered_revision=active.revision;
+            rebind_queue_controls(active,bp);
             rows.extend(queue_rows(active));
         }
         else if active.pane.official_editor() {
@@ -1047,7 +1102,7 @@ mod tests {
         let (reply,rx)=oneshot::channel();
         let lease=Arc::new(());
         let weak=Arc::downgrade(&lease);
-        let mut pending=Some(Pending{_lease:lease,reply:rx,change:None,
+        let mut pending=Some(Pending{_lease:lease,reply:rx,scope:owner,pane:Pane::Discovery,serial:7,change:None,
             deadline:Instant::now()+MAX_REQUEST});
         let mut result=ctx.run_ui(egui::RawInput{focused:true,..Default::default()},|ui|{
             if pending.is_none(){return;}
@@ -1098,9 +1153,13 @@ mod tests {
                 viewport:ctx.viewport_id(),ctx:ctx.clone(),frame:0,pass:0,
                 opener:row_id(&scope.root_key(Pane::Discovery)),old_scroll:(0.0,0.0),
                 values:Some([Some(false);6]),notice:Notice::Checking,
-                pending:Some(Pending{_lease:lease,reply:receiver,change:Some((4,true)),deadline:now+MAX_REQUEST}),
+                pending:Some(Pending{_lease:lease,reply:receiver,scope,pane:Pane::Discovery,serial:7,
+                    change:Some((4,true)),deadline:now+MAX_REQUEST}),
                 account_values:None,account_pending:None,account_editor:AccountEditor::Idle,editor_lease:Arc::new(()),account_refresh: Default::default(), refresh_focus:RefreshFocus::default()};
-            if send_reply { assert!(reply.send(Ok(values)).is_ok()); }
+            if send_reply { assert!(reply.send(Ok(client::DiscoveryPreferencesReadback {
+                kind:0,change:Some((4,true)),values,
+                verification:client::DiscoveryPreferencesVerification::Matched,
+            })).is_ok()); }
             else {
                 // The receiver and weak lease stay alive while still in time.
                 poll_at(&mut view,now);
@@ -1420,14 +1479,214 @@ mod tests {
     fn w50_store_queue_kind_and_six_optional_flags_are_exact() {
         assert_eq!(Pane::Discovery.queue(),Some(0));assert_eq!(Pane::NewOnSteam.queue(),Some(3));
         assert_eq!(Pane::Mature.queue(),None);
+        use client::DiscoveryPreferencesVerification as V;
         let mut result=[None;6];result[4]=Some(true);
-        assert_eq!(reconcile(None,result),Notice::Idle);
-        assert_eq!(reconcile(Some((4,true)),result),Notice::Saved);
-        assert_eq!(reconcile(Some((4,false)),result),Notice::Mismatch);
-        assert_eq!(reconcile(None,[None;6]),Notice::Unverified);
-        assert_eq!(reconcile(Some((1,false)),result),Notice::Unverified);
-        assert_eq!(reconcile(Some((6,true)),result),Notice::Unverified);
+        for kind in [0,3] {
+            for (change,values,verification,expected) in [
+                (None,result,V::Read,Some(Notice::Idle)),
+                (Some((4,true)),result,V::Matched,Some(Notice::Saved)),
+                (Some((4,true)),result,V::AlreadyCurrent,Some(Notice::Idle)),
+                (Some((4,false)),result,V::Mismatch,Some(Notice::Mismatch)),
+                (None,[None;6],V::Read,Some(Notice::Unverified)),
+                (Some((1,false)),result,V::Unverified,Some(Notice::Unverified)),
+                (Some((6,true)),result,V::Unverified,None),
+                (Some((4,false)),result,V::Matched,None),
+                (Some((4,true)),result,V::Unverified,None),
+                (None,result,V::Matched,None),
+            ] {
+                let read=client::DiscoveryPreferencesReadback{kind,change,values,verification};
+                assert_eq!(reconcile(kind,change,read),expected);
+                assert_eq!(reconcile(3-kind,change,read),None);
+                if change.is_some(){assert_eq!(reconcile(kind,None,read),None);}
+            }
+        }
     }
+    fn queue_fixture(scope:Scope, pane:Pane, serial:u64) -> Active {
+        let mut view=exclusion_fixture(scope,serial);
+        view.pane=pane;
+        view.opener=row_id(&scope.root_key(pane));
+        view
+    }
+
+    fn capture_queue(view:&mut Active, expected:Option<(u64,u64)>,
+        change:Option<(u8,bool)>) -> QueueDispatch {
+        let mut captured=None;
+        assert!(request_queue(view,expected,change,|dispatch|captured=Some(dispatch)));
+        captured.unwrap()
+    }
+
+    #[test]
+    fn w53_queue_preference_postwrite_conflict_keeps_current_proven_value() {
+        use client::{DiscoveryPreferencesReadback as Readback,DiscoveryPreferencesVerification as V};
+        for pane in [Pane::Discovery,Pane::NewOnSteam] {
+            let scope=exclusion_scope();
+            let kind=pane.queue().unwrap();
+            for (actual,verification,notice) in [
+                (Some(false),V::Mismatch,Notice::Mismatch),
+                (Some(true),V::Matched,Notice::Saved),
+                (None,V::Unverified,Notice::Unverified),
+            ] {
+                let mut view=queue_fixture(scope,pane,7);
+                view.values=Some([Some(false);6]);
+                let stamp=(view.serial,view.revision);
+                let original=row_id(&child_key(stamp.0,stamp.1,"flag-4"));
+                let dispatch=capture_queue(&mut view,Some(stamp),Some((4,true)));
+                assert_eq!((dispatch.owner,dispatch.launch_epoch,dispatch.kind,dispatch.change),
+                    (7,scope.epoch,kind,Some((4,true))));
+                assert!(dispatch.request.upgrade().is_some());
+                assert!(queue_rows(&view).iter().all(|row|!matches!(row,Row::Button{..}|Row::Toggle{enabled:true,..})));
+                assert!(!request_queue(&mut view,None,Some((4,true)),|_|panic!("duplicate write")));
+                let values=[None,None,None,Some(true),actual,None];
+                let weak=dispatch.request;
+                dispatch.reply.send(Ok(Readback{kind,change:Some((4,true)),values,verification})).unwrap();
+                poll(&mut view);
+                assert!(weak.upgrade().is_none() && view.pending.is_none());
+                assert_eq!((view.notice,view.values),(notice,Some(values)));
+                let retry=row_id(&child_key(view.serial,view.revision,"retry"));
+                // The same production row builder reads all independent
+                // values; the known other field changes even on conflict.
+                for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::French] {
+                    crate::builtin::with_language(lang,|| {
+                        for scale in [1.0,1.5] {
+                            let ctx=egui::Context::default();
+                            let mut textures=crate::test_textures::FrameTextures::default();
+                            let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,720.0));
+                            let mut bp=BigPicture::default();
+                            view.ctx=ctx.clone();
+                            view.viewport=ctx.viewport_id();
+                            bp.focus.current=Some(original);
+                            view.rendered_revision=stamp.1;
+                            let mut activated=false;
+                            // Register the previous revision's DLC row, then
+                            // acquire a primary contact on its actual geometry.
+                            // The reply repaint must retire that held contact.
+                            let old_rect=Rect::from_min_size(pos2(30.0,20.0+6.0*50.0*scale),vec2(800.0,48.0*scale));
+                            let pos=old_rect.center();
+                            for pressed in [false,true] {
+                                let events=if pressed{vec![egui::Event::PointerMoved(pos),
+                                    egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                                        pressed:true,modifiers:egui::Modifiers::NONE}]}else{Vec::new()};
+                                let mut old=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),events,..Default::default()},|ui| {
+                                    bp.focus.begin(ui,None,false);
+                                    let hit=super::super::super::steam_ui::primitives::sp_row_toggle(ui,&mut bp.focus,
+                                        original,old_rect,screen,&field_label(4),None,false,scale);
+                                    activated|=hit.activated;
+                                });
+                                textures.finish(&mut old);
+                                assert!(!activated,"old pointer down is not an action");
+                            }
+                            let mut pointer_exposed=false;
+                            let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                                events:vec![egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                                    pressed:false,modifiers:egui::Modifiers::NONE}],..Default::default()},|ui| {
+                                bp.focus.begin(ui,None,true); // stale A and projected touch release
+                                rebind_queue_controls(&mut view,&mut bp);
+                                // Register the same stable Back ID as the
+                                // owning panel (the fallback is a real row).
+                                let back=row_id(&child_key(view.serial,0,"back"));
+                                let rect=Rect::from_min_size(pos2(30.0,20.0),vec2(800.0,48.0*scale));
+                                let hit=super::super::super::steam_ui::primitives::sp_row_action(ui,&mut bp.focus,
+                                    back,rect,screen,t!("Back"),None,None,false,scale);
+                                activated|=hit.activated;
+                                pointer_exposed|=hit.response.is_some();
+                                let rows=queue_rows(&view);
+                                for (i,row) in rows.iter().enumerate() {
+                                    let rect=Rect::from_min_size(pos2(30.0,20.0+(i+1) as f32*50.0*scale),vec2(800.0,48.0*scale));
+                                    match row {
+                                        Row::Toggle{key,label,note,on,enabled,..}=>{
+                                            let hit=super::super::super::steam_ui::primitives::sp_row_toggle(ui,&mut bp.focus,
+                                                row_id(key),rect,screen,label,Some(note),*on,scale);
+                                            activated|=hit.activated&&*enabled;
+                                            pointer_exposed|=hit.response.is_some();
+                                        }
+                                        Row::Info{label,value}=>super::super::super::steam_ui::primitives::sp_row_info(ui.painter(),rect,label,value,scale),
+                                        Row::Button{key,label,..}=>{
+                                            let hit=super::super::super::steam_ui::primitives::sp_row_action(ui,&mut bp.focus,
+                                                row_id(key),rect,screen,label,None,None,false,scale);
+                                            activated|=hit.activated;
+                                            pointer_exposed|=hit.response.is_some();
+                                        }
+                                        _=>unreachable!(),
+                                    }
+                                }
+                            });
+                            textures.finish(&mut out);
+                            assert!(!activated,"a previous-revision A or touch must not activate new geometry");
+                            assert!(!pointer_exposed,"receipt repaint registers geometry without an old pointer response");
+                            assert!(!out.shapes.is_empty());
+                            assert_eq!(bp.focus.current,Some(if actual.is_some(){
+                                row_id(&child_key(view.serial,view.revision,"flag-4"))
+                            }else{row_id(&child_key(view.serial,0,"back"))}));
+                        }
+                        let rows=queue_rows(&view);
+                        let status=match notice {
+                            Notice::Mismatch=>t!("Steam returned a different queue preference."),
+                            Notice::Unverified=>t!("Steam has not confirmed this queue preference."),
+                            _=>t!("Queue preference saved and verified."),
+                        };
+                        assert!(matches!(&rows[0],Row::Info{value,..} if value==status));
+                        assert!(matches!(&rows[4],Row::Toggle{on:true,enabled:true,..}));
+                        match actual {
+                            Some(value)=>assert!(matches!(&rows[5],Row::Toggle{on,enabled:true,..} if *on==value)),
+                            None=>assert!(matches!(&rows[5],Row::Info{value,..} if value==t!("Unknown"))),
+                        }
+                        assert!(matches!(rows.last().unwrap(),Row::Button{key,label,..}
+                            if row_id(key)==retry && label==if notice==Notice::Saved{t!("Refresh")}else{t!("Retry")}));
+                    });
+                }
+                assert!(!request_queue(&mut view,Some(stamp),Some((4,true)),|_|panic!("stale toggle")));
+                assert!(!request_queue(&mut view,Some(stamp),None,|_|panic!("stale retry")));
+                let fresh=(view.serial,view.revision);
+                let read=capture_queue(&mut view,Some(fresh),None);
+                assert_eq!(read.change,None);
+                assert!(read.reply.send(Ok(Readback{kind,change:None,values,verification:V::Read})).is_ok());
+                poll(&mut view);
+                assert_eq!(view.notice,Notice::Idle);
+                assert_eq!(view.values,Some(values));
+                let fresh=(view.serial,view.revision);
+                if actual.is_none() {
+                    assert!(!request_queue(&mut view,Some(fresh),Some((4,true)),|_|panic!("unknown write")));
+                } else {
+                    // Only a newly scoped input can start another change.
+                    let fresh_write=capture_queue(&mut view,Some(fresh),Some((4,!actual.unwrap())));
+                    let lease=fresh_write.request;
+                    let mut panel=Some(view);
+                    assert!(take_retired_panel(&mut panel,None).is_some());
+                    assert!(lease.upgrade().is_none() && fresh_write.reply.is_closed());
+                    let mut reopened=queue_fixture(scope,pane,8);
+                    assert!(reopened.values.is_none());
+                    let read=capture_queue(&mut reopened,None,None);
+                    assert_eq!(read.change,None);
+                    assert!(!request_queue(&mut reopened,Some(fresh),Some((4,true)),|_|panic!("old visit write")));
+                }
+            }
+
+            // A raw transport/ACK/region error, contradictory typed payload
+            // or stale scope/serial/category cannot refresh even another flag.
+            for stale in 0..8 {
+                let mut view=queue_fixture(scope,pane,7);
+                view.values=Some([Some(false);6]);
+                let dispatch=capture_queue(&mut view,None,Some((4,true)));
+                let mut read=Readback{kind,change:Some((4,true)),values:[Some(true);6],verification:V::Matched};
+                let outcome=match stale {
+                    0=>Err("synthetic ACK or region error".into()),
+                    1=>{read.kind=3-kind;Ok(read)},
+                    2=>{read.change=Some((4,false));Ok(read)},
+                    3=>{read.verification=V::Mismatch;Ok(read)},
+                    4=>{view.scope.epoch+=1;Ok(read)},
+                    5=>{view.scope.connection=Some(9);Ok(read)},
+                    6=>{view.pane=if pane==Pane::Discovery{Pane::NewOnSteam}else{Pane::Discovery};Ok(read)},
+                    _=>{view.serial+=1;Ok(read)},
+                };
+                dispatch.reply.send(outcome).unwrap();
+                poll(&mut view);
+                assert!(dispatch.request.upgrade().is_none());
+                assert_eq!((view.notice,view.values),(Notice::Failed,None));
+                assert!(queue_rows(&view).iter().all(|row|!matches!(row,Row::Toggle{..})));
+            }
+        }
+    }
+
     #[test]
     fn w50_store_scope_queue_rejects_unknown_and_changed_session(){
         let old=Scope{owner:Some(7),epoch:1,login:9,connection:Some(2),generation:3,visit:4,since:0,online:true,demo:false};
