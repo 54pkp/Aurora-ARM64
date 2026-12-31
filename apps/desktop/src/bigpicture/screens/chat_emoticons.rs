@@ -3754,6 +3754,39 @@ mod tests {
             bp
         };
 
+        // This is a current-pass widget snapshot, not a read_response fallback
+        // or an insertion-plan/registration-only surrogate. Keep both actual
+        // egui and tray-side witnesses, tied to the frame and viewport.
+        struct FriendPaint {
+            frame: u64,
+            viewport: egui::ViewportId,
+            pass: usize,
+            widgets: std::collections::HashMap<Id, (Rect, Rect, bool, bool)>,
+            receipt: Option<TrayRegistrationReceipt>,
+        }
+        impl FriendPaint {
+            fn widget(&self, id: Id) -> (Rect, Rect, bool, bool) {
+                *self.widgets.get(&id).unwrap_or_else(|| panic!(
+                    "missing current-pass widget {id:?} frame={} viewport={:?} pass={}",
+                    self.frame, self.viewport, self.pass))
+            }
+
+            fn enabled(&self, id: Id) -> bool {
+                let (rect, interact_rect, enabled, visible) = self.widget(id);
+                assert!(visible && rect.is_positive() && rect.is_finite()
+                    && interact_rect.is_positive() && interact_rect.is_finite(),
+                    "invalid current widget {id:?}: {:?}", self.widget(id));
+                let receipt = self.receipt.as_ref().expect("current tray registration receipt");
+                assert_eq!(receipt.frame, self.frame);
+                let mut matching = receipt.controls.iter().filter(|(key, _, _, _)| *key == id);
+                let (_, logical_rect, branch, response) = matching.next().expect("same widget tray registration");
+                assert!(matching.next().is_none(), "ambiguous current tray registration {id:?}");
+                assert!(interact_rect.intersects(*logical_rect), "current hit geometry no longer matches {id:?}");
+                assert_eq!((*branch, *response == Some(true)), (enabled, enabled));
+                enabled
+            }
+        }
+
         for language in [english, chinese] {
             i18n::set_language(language);
             let limit = t!("Character limit");
@@ -3766,6 +3799,7 @@ mod tests {
                     events: Vec<Event>, pad_confirm: bool| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut actions = Vec::new();
+                    let mut captured = None;
                     let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds),
                         time: Some(now), focused: true, events, ..Default::default() }, |ui| {
                         let login = app.qam_identity_epochs().0;
@@ -3778,31 +3812,55 @@ mod tests {
                             lt: false, rt: false, start: false, stick_scroll: 0.0 };
                         draw_tray(bp, ui, &f, bounds.left(), bounds.right(), bounds.bottom(), bounds.top(), true);
                         bp.focus.end(&[], button_id());
+                        // Capture after the real draw and focus registration,
+                        // before run_ui ends/rotates the current pass. Never call
+                        // another Context API inside the viewport/data closures.
+                        let frame = ui.ctx().cumulative_frame_nr();
+                        let viewport = ui.ctx().viewport_id();
+                        let pass = ui.ctx().current_pass_index();
+                        let key = Id::unique(("bp-chat-picker-cursor", bp.in_game(), viewport))
+                            .with("test-registration-receipt");
+                        let receipt = ui.ctx().data(|d| d.get_temp::<TrayRegistrationReceipt>(key));
+                        let widgets = ui.ctx().viewport(|v| {
+                            let current = &v.this_pass.widgets;
+                            current.layers().flat_map(|(_, layer)| layer.iter())
+                                .filter_map(|candidate| current.get(candidate.id))
+                                .map(|w| (w.id, (w.rect, w.interact_rect, w.enabled, w.visible)))
+                                .collect()
+                        });
+                        captured = Some(FriendPaint { frame, viewport, pass, widgets, receipt });
                     });
                     textures.finish(&mut output);
+                    // The one persistent texture consumer must finish the real
+                    // output even when any new proof/assertion fails.
+                    let captured = captured.expect("real Friend paint was executed");
+                    assert_eq!(captured.viewport, egui::ViewportId::ROOT);
+                    assert_eq!(captured.pass, 0);
                     assert!(actions.is_empty());
-                    output
+                    (output, captured)
                 };
                 let cursor = |bp: &BigPicture| ctx.data(|d| d.get_temp::<TrayCursor>(
                     Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT)))).unwrap();
                 let rect = |c: &TrayCursor, id| c.painted.iter().find(|(key, _)| *key == id).unwrap().1;
-                let enabled = |id| ctx.read_response(id).is_some_and(|r| r.enabled());
+                // Retain the old reading only as a diagnostic comparator. Its
+                // fallback can't prove a present, enabled or disabled widget.
+                let post_enabled = |id| ctx.read_response(id).map(|r| (r.enabled(), r.rect));
 
                 let mut bp = new_picker("a".repeat(MAX_DRAFT_CHARS - 1));
                 let original = bp.drafts.text.clone();
                 let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
-                let output = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let (output, paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
                 let c = cursor(&bp);
                 let sid = cell_id(c.scope, TrayTab::All, &steam);
                 let at = rect(&c, sid).center();
                 assert_eq!(bp.focus.current, Some(sid)); // still browsable
-                assert!(text_has(&output, limit) && !enabled(sid));
+                assert!(text_has(&output, limit) && !paint.enabled(sid));
                 // Both controller confirm and physical Enter hit the actual tray.
                 for (events, pad) in [(vec![], true), (vec![enter(true)], false),
                     (vec![enter(false)], false)]
                 {
-                    let output = step(&mut bp, &mut textures, &mut app, events, pad);
-                    assert!(text_has(&output, limit));
+                    let (output, paint) = step(&mut bp, &mut textures, &mut app, events, pad);
+                    assert!(text_has(&output, limit) && !paint.enabled(sid));
                     assert_eq!(bp.drafts.text, original);
                     assert!(bp.chat_emoticon_picker && cursor(&bp).tap.armed.is_none());
                 }
@@ -3817,27 +3875,36 @@ mod tests {
                 // The bare token would now fit exactly, but its required
                 // separator still keeps this insertion disabled.
                 bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len());
-                let out = step(&mut bp, &mut textures, &mut app, vec![], false);
-                assert!(text_has(&out, limit) && !enabled(sid));
-                let _ = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::Start, at)], false);
+                let (out, paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
+                assert!(text_has(&out, limit) && !paint.enabled(sid));
+                let (_, blocked_paint) = step(&mut bp, &mut textures, &mut app,
+                    vec![touch(TouchPhase::Start, at)], false);
+                assert!(!blocked_paint.enabled(sid));
+                let blocked_post = post_enabled(sid);
                 assert!(cursor(&bp).tap.armed.is_none());
                 bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len() - 1);
                 let has_room = bp.drafts.text.clone();
                 let before_recovery = cursor(&bp);
-                let output = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::End, at)], false);
+                let (output, paint) = step(&mut bp, &mut textures, &mut app,
+                    vec![touch(TouchPhase::End, at)], false);
                 let current = cursor(&bp);
-                let receipt_key = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT))
-                    .with("test-registration-receipt");
-                let receipt = ctx.data(|d| d.get_temp::<TrayRegistrationReceipt>(receipt_key)).unwrap();
+                let receipt = paint.receipt.as_ref().expect("current recovered tray receipt");
                 let actual: Vec<_> = receipt.controls.iter().filter(|(id, _, _, _)| *id == sid).collect();
                 let plan = insertion_plan(&bp.osk, &bp.drafts.text, &steam.token());
-                // Keep the exact frozen assertion; distinguish its operands and
-                // the actual registration so a late response fallback cannot mask
-                // a missing widget or stale touch. No additional warm-up frame.
-                assert!(enabled(sid) && !text_has(&output, limit),
-                    "language={} scale={scale} plan={plan:?} focus={:?} actual={actual:?} post_enabled={} limit={} current={:?} receipt={:?}",
-                    i18n::language().steam_name(), bp.focus.current, enabled(sid), text_has(&output, limit),
+                // Preserve the frozen assertion against the actual widget in
+                // the recovered frame, with no intervening warm-up. The old
+                // post-pass response is diagnostic only, in both directions.
+                let recovered_post = post_enabled(sid);
+                let recovered_enabled = paint.enabled(sid);
+                eprintln!("Friend disabled->enabled language={} scale={scale} sid={sid:?} old_post={blocked_post:?}->{recovered_post:?} actual={:?}->{:?}",
+                    i18n::language().steam_name(), blocked_paint.widget(sid), paint.widget(sid));
+                assert!(recovered_enabled && !text_has(&output, limit),
+                    "language={} scale={scale} plan={plan:?} focus={:?} actual={actual:?} widget={:?} post={recovered_post:?} limit={} current={:?} receipt={:?}",
+                    i18n::language().steam_name(), bp.focus.current, paint.widget(sid), text_has(&output, limit),
                     (current.frame, current.scope), (receipt.frame, receipt.scope));
+                assert_eq!((paint.viewport, paint.frame), (blocked_paint.viewport, blocked_paint.frame + 1));
+                assert_eq!(paint.frame, current.frame);
+                assert_eq!(blocked_paint.receipt.as_ref().unwrap().scope, receipt.scope);
                 assert_eq!(current.frame, before_recovery.frame + 1);
                 assert_eq!((receipt.frame, receipt.scope), (current.frame, current.scope));
                 let box_now = rect(&current, sid);
@@ -3866,9 +3933,9 @@ mod tests {
                 osk::edit_chat_physical(&mut bp.osk, &mut bp.drafts.text, &ctx, false, target);
                 assert_eq!(bp.osk.chat_selection_range(&bp.drafts.text), Some(50..50 + steam.token().len() + 1));
                 let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
-                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let (_, paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
                 let c = cursor(&bp);
-                assert!(enabled(cell_id(c.scope, c.tab, &steam)));
+                assert!(paint.enabled(cell_id(c.scope, c.tab, &steam)));
                 let _ = step(&mut bp, &mut textures, &mut app, vec![], true);
                 assert!(!bp.chat_emoticon_picker);
                 assert_eq!(bp.drafts.text.chars().count(), MAX_DRAFT_CHARS);
@@ -3885,8 +3952,8 @@ mod tests {
                 let c = cursor(&bp);
                 let base_id = cell_id(c.scope, c.tab, &picker_emoji(base));
                 bp.focus.current = Some(base_id);
-                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
-                assert!(enabled(base_id));
+                let (_, paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
+                assert!(paint.enabled(base_id));
                 let _ = step(&mut bp, &mut textures, &mut app, vec![], true);
                 assert!(bp.drafts.emoticon_variants.is_some());
                 let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
@@ -3894,18 +3961,46 @@ mod tests {
                 let variants = c.scope.with(("variants", base));
                 let tone_id = cell_id(variants, c.tab, &picker_emoji(tone));
                 let tone_center = rect(&c, tone_id).center();
-                let touch_out = step(&mut bp, &mut textures, &mut app,
+                let (touch_out, paint) = step(&mut bp, &mut textures, &mut app,
                     vec![touch(TouchPhase::Start, tone_center)], false);
-                assert!(text_has(&touch_out, limit) && cursor(&bp).tap.armed.is_none());
+                assert!(text_has(&touch_out, limit) && !paint.enabled(tone_id)
+                    && cursor(&bp).tap.armed.is_none());
                 let _ = step(&mut bp, &mut textures, &mut app,
                     vec![touch(TouchPhase::End, tone_center)], false);
                 bp.focus.current = Some(tone_id);
-                let out = step(&mut bp, &mut textures, &mut app, vec![], true);
-                assert!(!enabled(tone_id) && text_has(&out, limit));
-                assert!(enabled(cell_id(variants, c.tab, &picker_emoji(base))));
+                let (out, paint) = step(&mut bp, &mut textures, &mut app, vec![], true);
+                assert!(!paint.enabled(tone_id) && text_has(&out, limit));
+                assert!(paint.enabled(cell_id(variants, c.tab, &picker_emoji(base))));
                 assert!(bp.chat_emoticon_picker && bp.drafts.emoticon_variants.is_some());
                 assert_eq!(bp.drafts.text, original);
                 assert!(rx.try_recv().is_err(), "picker must not dispatch a client command");
+
+                // Independent reverse transition, after all original gestures:
+                // add exactly one scalar at the same ordinary Friend picker
+                // visit. These are two different capacity states, not a wait
+                // for the old response to catch up.
+                let mut bp = new_picker(has_room.clone());
+                let (out, ready_paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let ready = cursor(&bp);
+                let same = cell_id(ready.scope, ready.tab, &steam);
+                assert!(ready_paint.enabled(same) && !text_has(&out, limit));
+                let ready_post = post_enabled(same);
+                bp.drafts.text.push('a');
+                let full = bp.drafts.text.clone();
+                let (out, full_paint) = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let current = cursor(&bp);
+                let full_post = post_enabled(same);
+                eprintln!("Friend enabled->disabled language={} scale={scale} sid={same:?} old_post={ready_post:?}->{full_post:?} actual={:?}->{:?}",
+                    i18n::language().steam_name(), ready_paint.widget(same), full_paint.widget(same));
+                assert!(!full_paint.enabled(same) && text_has(&out, limit));
+                assert_eq!((current.scope, current.tab), (ready.scope, ready.tab));
+                assert_eq!(cell_id(current.scope, current.tab, &steam), same);
+                assert_eq!(rect(&current, same), rect(&ready, same));
+                assert_eq!((full_paint.viewport, full_paint.frame), (ready_paint.viewport, ready_paint.frame + 1));
+                assert_eq!(full_paint.frame, current.frame);
+                assert_eq!(bp.drafts.text, full);
+                assert!(bp.chat_emoticon_picker && current.tap.armed.is_none());
+                assert!(rx.try_recv().is_err(), "reverse capacity transition must not dispatch a client command");
             }
         }
         println!("{DONE}");

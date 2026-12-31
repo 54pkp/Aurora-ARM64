@@ -9473,6 +9473,68 @@ fn draw_attested_official_descriptor(
     }
 }
 
+// Both the pre-layout continuation anchor and the actual card renderer must
+// measure the same localized metadata (including temporary read-only status).
+fn community_choose_metadata_copy(row: &client::CommunityLayout,
+    device: Option<&CommunityDevice>, reviewable: bool) -> (String, String) {
+    let title = if row.title.is_empty() { format!("{} #{}", t!("Community"), row.id) }
+        else { summary_caption(&row.title) };
+    let label = format!("{} · {} · {}", t!("Read-only"),
+        if reviewable { t!("Review layout") } else { t!("Source layout unavailable") },
+        community_browse::compatibility_caption(device, &row.controller_type));
+    let note = if row.description.is_empty() { label }
+        else { format!("{} · {}", label, summary_caption(&row.description)) };
+    (title, note)
+}
+
+// This is a geometry-only witness: no action or query can be admitted by it.
+// It expires on a missed frame, different viewport/scale, logical row or an
+// intervening scroll; the existing LiveBrowse tail input gate owns commands.
+#[derive(Clone, Copy)]
+struct CommunityTailPaintAnchor {
+    frame: u64,
+    phase: u8,
+    clip: Rect,
+    row: Rect,
+    scale: u32,
+    offset: f32,
+}
+
+fn community_tail_anchor_phase(tail: community_browse::CommunityTail) -> u8 {
+    match tail {
+        community_browse::CommunityTail::Waiting => 1,
+        community_browse::CommunityTail::Retry => 2,
+        _ => 0,
+    }
+}
+
+fn community_tail_anchor_offset(row_top: f32, row_bottom: f32, clip_top: f32,
+    clip_bottom: f32, offset: f32, margin: f32) -> Option<f32> {
+    if ![row_top,row_bottom,clip_top,clip_bottom,offset,margin].into_iter().all(f32::is_finite)
+        || row_bottom <= row_top || clip_bottom <= clip_top || offset < 0.0
+        || row_bottom-row_top > clip_bottom-clip_top
+        || (row_top >= clip_top && row_bottom <= clip_bottom) { return None; }
+    let margin = margin.max(0.0).min(((clip_bottom-clip_top)-(row_bottom-row_top))*0.5);
+    let delta = if row_bottom > clip_bottom { row_bottom - (clip_bottom-margin) }
+        else { row_top - (clip_top+margin) };
+    let next = (offset+delta).max(0.0);
+    (next.is_finite() && next != offset).then_some(next)
+}
+
+#[test]
+fn m38d_continuation_tail_anchor_geometry_clamps_only_displaced_rows() {
+    let next = community_tail_anchor_offset(90.0,120.0,0.0,100.0,100.0,4.0).unwrap();
+    assert_eq!(next,124.0);
+    assert!(90.0-(next-100.0) >= 0.0 && 120.0-(next-100.0) <= 100.0);
+    let next = community_tail_anchor_offset(-20.0,20.0,0.0,100.0,100.0,4.0).unwrap();
+    assert_eq!(next,76.0);
+    assert!(-20.0-(next-100.0) >= 0.0 && 20.0-(next-100.0) <= 100.0);
+    assert_eq!(community_tail_anchor_offset(10.0,40.0,0.0,100.0,100.0,4.0),None);
+    assert_eq!(community_tail_anchor_offset(-20.0,100.0,0.0,100.0,100.0,4.0),None);
+    assert_eq!(community_tail_anchor_offset(-10.0,20.0,0.0,100.0,0.0,4.0),None);
+    assert_eq!(community_tail_anchor_offset(f32::NAN,20.0,0.0,100.0,0.0,4.0),None);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_steam_choose_config(
     bp: &mut BigPicture,
@@ -9525,7 +9587,7 @@ fn draw_steam_choose_config(
             };
             (opener.tab,if available {opener.scroll} else {0.0})
         }));
-    let top = if let Some((tab, position)) = restore_scroll {
+    let mut top = if let Some((tab, position)) = restore_scroll {
         picker.choose_tab = tab;
         let scroll = bp.scroller("page");
         let restored_top = top + scroll.pos - position;
@@ -9539,7 +9601,7 @@ fn draw_steam_choose_config(
         top
     };
     let cs = calibrated_controller_scale(bp, ui, f);
-    let view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+    let mut view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
     // Content geometry moves with the page scroll. Actual viewport and
     // fixed footer do not; no card can paint or activate underneath it.
     let body_view = Rect::from_min_max(f.view.min,pos2(f.view.right(),
@@ -9590,7 +9652,7 @@ fn draw_steam_choose_config(
     let remote_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope));
 
     // Probe layout for interactive focus hit rects.
-    let probe = cfg_paint::paint_choose_config_pill_bar(
+    let mut probe = cfg_paint::paint_choose_config_pill_bar(
         &ui.painter().with_clip_rect(Rect::NOTHING),
         view,
         cs,
@@ -9599,6 +9661,75 @@ fn draw_steam_choose_config(
         None,
         family,
     );
+    // Waiting/failure can make the already-loaded metadata cards taller
+    // (narrow localized read-only copy) before the same logical tail. The
+    // previous late reveal could only move a later paint; measure the actual
+    // prefix and translate the current layout before registering any rows.
+    // A fully visible, focused, immediately preceding tail paint in this
+    // same scope is required. Deliberate user scrolling remains independent.
+    if active_tab == 3 && read_allowed && ready && !editing && !bp.focus.moved
+        && !f.x && f.stick_scroll == 0.0
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+        && ui.input(|input| input.smooth_scroll_delta == egui::Vec2::ZERO)
+        && f.app.state.online() && f.app.state.launch_epoch != 0
+        && let Some(page) = &remote_page
+    {
+        use crate::builtin::settings::NativeCommunityStatus as Status;
+        let (status, first) = community_browse::live_query_state(remote_page.as_ref(),
+            picker.live_community.as_ref().and_then(|live| live.failed_request));
+        if let Some(tail @ (community_browse::CommunityTail::Waiting | community_browse::CommunityTail::Retry))
+            = community_browse::CommunityTail::from_page(page, status, first)
+        {
+            let rid = Id::unique(("bp-community-next", scope.owner, id, scope.opened,
+                picker.epoch, picker.catalog_search.revision));
+            let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
+            let frame = ui.ctx().cumulative_frame_nr();
+            let offset = bp.scroller("page").pos;
+            let old = ui.ctx().data(|data| data.get_temp::<CommunityTailPaintAnchor>(key));
+            if bp.focus.current == Some(rid) && old.is_some_and(|old|
+                old.frame.checked_add(1) == Some(frame) && old.phase != community_tail_anchor_phase(tail)
+                && old.clip == hit_clip && old.scale == cs.to_bits() && old.offset == offset
+                && old.clip.contains_rect(old.row))
+            {
+                let sort_label = match picker.catalog_search.community_sort {
+                    client::CommunitySort::Votes => t!("Most popular"),
+                    client::CommunitySort::Recent => t!("Most recent"),
+                };
+                let gap = cfg_paint::EDITOR_CARD_GAP_CSS * cs;
+                let mut y = cfg_paint::choose_config_card_rect(ui.painter(), &probe,
+                    probe.body_y, sort_label, "", None).bottom() + gap;
+                // The existing continuation status row has the same localized
+                // title and subtitle, with no new head query action.
+                let status_note = t!("Community Layouts");
+                y = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y,
+                    status_note, status_note, None).bottom() + gap;
+                for row in &page.rows {
+                    if !community_browse::compatible_visible(picker.catalog_search.show_all,
+                        device.as_ref(), &row.controller_type) { continue; }
+                    let reviewable = community_browse::reviewable(row) && device.is_some()
+                        && matches!(page.status, Status::Ready | Status::Partial);
+                    let (title, note) = community_choose_metadata_copy(row, device.as_ref(), reviewable);
+                    y = cfg_paint::choose_config_card_rect(ui.painter(), &probe,
+                        y, &title, &note, None).bottom() + gap;
+                }
+                let (label, note) = tail.copy();
+                let row = cfg_paint::choose_config_card_rect(ui.painter(), &probe, y, label, note, None);
+                if row.left() >= hit_clip.left() && row.right() <= hit_clip.right()
+                    && let Some(next) = community_tail_anchor_offset(row.top(), row.bottom(),
+                        hit_clip.top(), hit_clip.bottom(), offset, 4.0*cs)
+                {
+                    let scroll = bp.scroller("page");
+                    scroll.pos = next;
+                    scroll.target = next;
+                    top -= next-offset;
+                    view = Rect::from_min_size(pos2(f.view.left(), top), f.view.size());
+                    probe = cfg_paint::paint_choose_config_pill_bar(
+                        &ui.painter().with_clip_rect(Rect::NOTHING), view, cs,
+                        &tabs, active_tab, None, family);
+                }
+            }
+        }
+    }
     let mut focused_tab = None;
     if restored.is_some() || template_restored.is_some() || personal_restored.is_some() || remote_return.is_some() || official_return.is_some() {
         // If the exact card is absent or no longer matches the filter, return
@@ -9771,16 +9902,10 @@ fn draw_steam_choose_config(
                 for row in page.rows.iter() {
                     // Service metadata is not a verified VDF or a cache entry.
                     // Render its stated title/type/description only, no Apply.
-                    let title = if row.title.is_empty() { format!("{} #{}", t!("Community"), row.id) }
-                        else { summary_caption(&row.title) };
                     if !community_browse::compatible_visible(picker.catalog_search.show_all, device.as_ref(), &row.controller_type) { continue; }
                     let reviewable = community_browse::reviewable(row) && device.is_some() && online && read_allowed
                         && matches!(page.status, Status::Ready | Status::Partial);
-                    let label = format!("{} · {} · {}", t!("Read-only"),
-                        if reviewable { t!("Review layout") } else { t!("Source layout unavailable") },
-                        community_browse::compatibility_caption(device.as_ref(), &row.controller_type));
-                    let note = if row.description.is_empty() { label }
-                        else { format!("{} · {}", label, summary_caption(&row.description)) };
+                    let (title, note) = community_choose_metadata_copy(row, device.as_ref(), reviewable);
                     // The service may match fields not present in metadata.
                     // Do not hide verified same-query rows with a second local filter.
                     matching_layout_rows += 1;
@@ -9821,6 +9946,16 @@ fn draw_steam_choose_config(
                         if hit.focused {
                             bp.focus.hide_ring();
                             selectable_card_focus |= available;
+                        }
+                        if hit.focused && hit_clip.contains_rect(rr) && read_allowed && ready
+                            && !toggle_all && !sort_changed && picker.choose_tab == active_tab
+                            && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard() {
+                            let anchor = CommunityTailPaintAnchor {
+                                frame: ui.ctx().cumulative_frame_nr(), phase: community_tail_anchor_phase(tail),
+                                row: rr, clip: hit_clip, scale: cs.to_bits(), offset: bp.scroller("page").pos,
+                            };
+                            let key = rid.with(("continuation-paint-anchor", ui.ctx().viewport_id()));
+                            ui.ctx().data_mut(|data| data.insert_temp(key, anchor));
                         }
                         if let Some(live) = picker.live_community.as_mut() {
                             if live.tail_changed(ui, rid, tail) && continuation && hit.focused && read_allowed && ready {
@@ -15982,6 +16117,7 @@ mod tests {
             chooser_width: f32,
             chooser_height: f32,
             chooser_offset: f32,
+            couple_chooser_scroll: bool,
             visible_galleys: Vec<(String, bool, Rect)>,
             textures: crate::test_textures::FrameTextures,
         }
@@ -16083,10 +16219,18 @@ mod tests {
                 picker.catalog_search.set_query(TERMS.into());
                 Self { ctx, app, bp, commands, scale, lang, device: d, saved: BindingChoice::Auto,
                     evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
-                    chooser_height: 0.0, chooser_offset: 0.0, visible_galleys: Vec::new(),
+                    chooser_height: 0.0, chooser_offset: 0.0, couple_chooser_scroll: false, visible_galleys: Vec::new(),
                     textures: crate::test_textures::FrameTextures::default() }
             }
             fn owner(&self) -> model::SteamId { self.app.state.steam_id }
+            fn seek_chooser_tail(&mut self) {
+                let offset = (self.chooser_height - 1152.0).max(0.0) + 32.0;
+                self.couple_chooser_scroll = true;
+                self.chooser_offset = offset;
+                let scroll = self.bp.scroller("page");
+                scroll.pos = offset;
+                scroll.target = offset;
+            }
             fn frame(&mut self, edges: Edges) -> Vec<String> {
                 let labels = self.paint_frame(edges);
                 assert!(!labels.is_empty(), "must inspect actual painted shapes");
@@ -16095,7 +16239,7 @@ mod tests {
             fn paint_frame(&mut self, edges: Edges) -> Vec<String> {
                 assert_eq!(i18n::language(), self.lang, "replay language changed before paint");
                 let Self { ctx, app, bp, scale, device, saved, evidence, review_width, chooser_width,
-                    chooser_height, chooser_offset, visible_galleys: drawn, textures, .. } = self;
+                    chooser_height, chooser_offset, couple_chooser_scroll, visible_galleys: drawn, textures, .. } = self;
                 // Wide enough that the Auto cap, if present, exceeds all
                 // three multipliers; exercise the requested logical scales.
                 let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { *chooser_width };
@@ -16127,8 +16271,10 @@ mod tests {
                             if *chooser_width == 2048.0 {
                                 assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
                             }
+                            let offset = if *couple_chooser_scroll { bp.scroller("page").pos } else { *chooser_offset };
                             *chooser_height = draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME,
-                                32.0 - *chooser_offset, true, saved, evidence, Some(device.clone()));
+                                32.0 - offset, true, saved, evidence, Some(device.clone()));
+                            if *couple_chooser_scroll { *chooser_offset = bp.scroller("page").pos; }
                         }
                         View::CachedCommunity if picker.remote_review.is_some() => {
                             let mut y = 64.0;
@@ -16413,7 +16559,7 @@ mod tests {
                         tail.frame(Edges::default());
                         assert!(tail.sees_visible("M35K fixture row 00"));
                         assert!(!tail.sees_visible(t!("Load more")), "first and last rows must not share a viewport");
-                        tail.chooser_offset = (tail.chooser_height - 1152.0).max(0.0) + 32.0;
+                        tail.seek_chooser_tail();
                         tail.frame(Edges::default());
                         tail.frame(Edges::default());
                         assert!(!tail.sees_visible("M35K fixture row 00"));
@@ -16431,6 +16577,16 @@ mod tests {
                         tail.frame(Edges::default());
                         assert!(tail.sees_visible(t!("Loading…")));
                         assert_eq!(tail.bp.focus.current, Some(id), "waiting holds the same logical stop");
+                        assert_eq!(tail.chooser_offset, tail.bp.scroller("page").pos);
+                        let anchor_key = id.with(("continuation-paint-anchor", tail.ctx.viewport_id()));
+                        let painted = tail.ctx.data(|data| data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("actual focused waiting tail paint geometry");
+                        assert_eq!(painted.phase,1);
+                        assert_eq!(painted.offset,tail.chooser_offset);
+                        let (_, _, loading_ink) = tail.visible_galleys.iter()
+                            .find(|(text,cut,_)| !cut && text == t!("Loading…")).expect("fully painted waiting tail");
+                        assert!(painted.clip.contains_rect(painted.row) && painted.row.contains_rect(*loading_ink),
+                            "visible Loading must belong to the focused complete tail");
                         tail.frame(Edges { confirm: true, ..Default::default() });
                         assert!(tail.commands.try_recv().is_err(), "pressing A while waiting is inert");
                         tail.frame(touch(more, true));
@@ -16438,6 +16594,14 @@ mod tests {
                         tail.frame(Edges::default());
                         assert!(tail.sees_visible(t!("Retry")));
                         assert_eq!(tail.bp.focus.current, Some(id), "failure holds the same logical stop");
+                        assert_eq!(tail.chooser_offset, tail.bp.scroller("page").pos);
+                        let painted = tail.ctx.data(|data| data.get_temp::<CommunityTailPaintAnchor>(anchor_key))
+                            .expect("actual focused retry tail paint geometry");
+                        assert_eq!(painted.phase,2);
+                        assert_eq!(painted.offset,tail.chooser_offset);
+                        let (_, _, retry_ink) = tail.visible_galleys.iter()
+                            .find(|(text,cut,_)| !cut && text == t!("Retry")).expect("fully painted retry tail");
+                        assert!(painted.clip.contains_rect(painted.row) && painted.row.contains_rect(*retry_ink));
                         tail.frame(touch(more, false));
                         assert!(tail.commands.try_recv().is_err(), "a contact that crossed waiting into retry is retired");
                         let retry = tail.ctx.read_response(id).unwrap().interact_rect.center();
@@ -16455,7 +16619,7 @@ mod tests {
                             next: None,
                         }));
                         tail.frame(Edges::default());
-                        tail.chooser_offset = (tail.chooser_height - 1152.0).max(0.0) + 32.0;
+                        tail.seek_chooser_tail();
                         tail.frame(Edges::default());
                         assert!(tail.sees_visible("M35K appended row") && tail.sees_visible(t!("No more layouts")));
                         let line = |name: &str| tail.visible_galleys.iter()
