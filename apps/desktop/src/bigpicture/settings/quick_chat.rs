@@ -1282,7 +1282,7 @@ mod tests {
 
     #[test]
     fn w53_quick_chat_fresh_keyboard_visit_reloads_external_revision() {
-        use crate::bigpicture::{settings::quick_chat_host, steam_skin_switch};
+        use crate::bigpicture::{Tab, settings::quick_chat_host, steam_skin_switch};
 
         // SteamApp fixture must not use the host profile or network.
         const CHILD: &str = "AURORA_W53_QC_VISIT_READ_FIXTURE";
