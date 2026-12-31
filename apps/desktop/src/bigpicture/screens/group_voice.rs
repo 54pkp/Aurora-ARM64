@@ -283,15 +283,18 @@ fn entry_with_rooms(
         // Inactive or retired channels retain the phase/safety entry only.
         // Only this exact live room may report either local media direction.
         if let Some(media) = current_call_media(state, scope, &mut live_room) {
-            // A muted call can independently have a failed input route. The
-            // entry's single-line painter elides at the end, so give that
-            // fault the first position and keep the explicit mute, playback
-            // issue and phase rather than replacing any of them.
+            // The entry elides at the end. Keep a local route fault at the
+            // front, with the microphone taking priority if both fail.
+            // Intentional Sound off and zero gain are not device faults.
             let mic_problem = media.mic_problem;
+            let mut playback = media.output.compact_issue();
             if mic_problem {
                 subtitle = i18n::t!("Microphone unavailable").to_owned();
+            } else if media.output == friends_voice::CallPlaybackReadout::Unavailable
+                && let Some(issue) = playback.take()
+            {
+                subtitle = format!("{issue} · {phase_label}");
             }
-            let playback = media.output.compact_issue();
             let switching = media.input_pending.then(|| format!("{}: {}", i18n::t!("Microphone"), i18n::t!("Pending")));
             for label in [
                 switching.as_deref(),
@@ -750,7 +753,7 @@ mod tests {
         assert_eq!(subtitle(&state, 22), format!("{mic} · {muted} · {} · {phase}", i18n::t!("Sound off")));
         state.voice.call.as_mut().unwrap().deaf = false;
         state.voice.call.as_mut().unwrap().mic_problem = None;
-        assert_eq!(subtitle(&state, 22), format!("{phase} · {muted} · {speakers}"));
+        assert_eq!(subtitle(&state, 22), format!("{speakers} · {phase} · {muted}"));
         state.voice.call.as_mut().unwrap().speaker_problem = None;
         assert_eq!(subtitle(&state, 22), format!("{phase} · {muted}"));
         state.voice.call.as_mut().unwrap().muted = false;
@@ -926,14 +929,10 @@ mod tests {
         assert!(retired.party_roster(&state, next).is_empty(), "old media cannot adopt a replacement");
     }
 
-    #[test]
-    fn w52_room_mic_status_narrow_native_row_retains_complete_fault_before_ellipsis() {
+    fn assert_narrow_native_room_fault(subtitle: &str, fault: &str) {
         use crate::bigpicture::{focus::Focus, steam_skin::SpTypography, steam_ui::primitives::sp_row_action};
         use egui::{Color32, Id, Pos2, Rect, Shape, vec2};
         use ui::{icons, widgets as w};
-        let (state, _) = w52_room_mic_status_fixture();
-        let subtitle = fixture_entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
-        let mic = i18n::t!("Microphone unavailable");
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
@@ -945,7 +944,7 @@ mod tests {
                 // Same subtitle font, pads and right-arrow reservation as
                 // the live voice_entry -> sp_row_action painter. Fit the
                 // entire first fault but deliberately not the full subtitle.
-                let fault_w = p.layout_no_wrap(mic.to_owned(),
+                let fault_w = p.layout_no_wrap(fault.to_owned(),
                     w::font(SpTypography::FIELD_DESC * scale), Color32::WHITE).size().x;
                 let arrow_w = p.layout_no_wrap(icons::CARET_RIGHT.to_owned(),
                     w::font(SpTypography::ACTIVITY_META * scale), Color32::WHITE).size().x;
@@ -953,7 +952,7 @@ mod tests {
                 let row = Rect::from_min_size(Pos2::new(10.0, 10.0), vec2(width, 52.0*scale));
                 focus.begin(ui, None, false);
                 let _ = sp_row_action(ui, &mut focus, Id::new("synthetic-room-entry"), row, screen,
-                    i18n::t!("Voice channels"), Some(&subtitle), Some(icons::CARET_RIGHT), false, scale);
+                    i18n::t!("Voice channels"), Some(subtitle), Some(icons::CARET_RIGHT), false, scale);
             });
             textures.with_frame(&mut out, |_, output| {
                 let painted = output.shapes.iter().find_map(|shape| match &shape.shape {
@@ -963,10 +962,83 @@ mod tests {
                 assert!(painted.galley.elided, "narrow fixture really crops the longer subtitle");
                 let glyphs: String = painted.galley.rows.iter()
                     .flat_map(|row| row.row.glyphs.iter().map(|g| g.chr)).collect();
-                assert!(glyphs.starts_with(mic), "complete microphone fault remains visible at {scale}x");
+                assert!(glyphs.starts_with(fault), "complete leading route fault remains visible at {scale}x");
                 assert!(glyphs.contains('…'));
             });
         }
+    }
+
+    #[test]
+    fn w52_room_mic_status_narrow_native_row_retains_complete_fault_before_ellipsis() {
+        let (state, _) = w52_room_mic_status_fixture();
+        let subtitle = fixture_entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
+        assert_narrow_native_room_fault(&subtitle, i18n::t!("Microphone unavailable"));
+    }
+
+    #[test]
+    fn m36b_room_speaker_fault_narrow_native_row_preserves_current_playback_status() {
+        use model::voice::VoiceSettingsTicket;
+        // Locale is process-global. Keep the bilingual synthetic frames out
+        // of the process running the rest of the desktop test harness.
+        const CHILD: &str = "AURORA_M36B_ROOM_SPEAKER_FAULT_FIXTURE";
+        const DONE: &str = "m36b-room-speaker-fault-fixture-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let exact = thread.name().expect("named Rust test");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", exact, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("launch offline voice entry fixture");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success() && stdout.contains(DONE),
+                "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            let (mut state, session) = w52_room_mic_status_fixture();
+            let scope = state.voice_call_scope.unwrap();
+            let subtitle = |state: &client::State, live| fixture_entry_with_rooms(state, 22,
+                |owner, group, room| live && owner == session && group == 22 && room == 8)
+                    .unwrap().subtitle.unwrap();
+            let phase = i18n::t!("In voice chat");
+            let mic = i18n::t!("Microphone unavailable");
+            let speakers = i18n::t!("Speakers unavailable");
+            let muted = i18n::t!("Muted");
+            let sound_off = i18n::t!("Sound off");
+            let switching = format!("{}: {}", i18n::t!("Microphone"), i18n::t!("Pending"));
+            let ticket = VoiceSettingsTicket { session, call: Some(scope), revision: 1, request: 1 };
+
+            // Both faults are independent, without moving the input fault.
+            assert_eq!(subtitle(&state, true), format!("{mic} · {muted} · {speakers} · {phase}"));
+            state.voice.call.as_mut().unwrap().mic_problem = None;
+            let output_fault = subtitle(&state, true);
+            assert_eq!(output_fault, format!("{speakers} · {phase} · {muted}"));
+            assert_narrow_native_room_fault(&output_fault, speakers);
+            assert_eq!(subtitle(&state, false), phase, "retired lease is phase only");
+
+            // An input switch does not demote an independent output fault.
+            state.voice_settings.readback.session = Some(session);
+            state.voice_settings.readback.input_device.pending = Some((ticket, None));
+            assert_eq!(subtitle(&state, true), format!("{speakers} · {phase} · {switching} · {muted}"));
+            state.voice_settings.readback.input_device.pending = None;
+            // A current output switch supersedes the old fault; intentional
+            // Sound off and a recovered route must not inherit its priority.
+            state.voice_settings.readback.output_device.pending = Some((ticket, None));
+            assert_eq!(subtitle(&state, true), format!("{phase} · {muted}"));
+            state.voice_settings.readback.output_device.pending = None;
+            state.voice.call.as_mut().unwrap().deaf = true;
+            assert_eq!(subtitle(&state, true), format!("{phase} · {muted} · {sound_off}"));
+            let call = state.voice.call.as_mut().unwrap();
+            call.deaf = false;
+            call.speaker_problem = None;
+            assert_eq!(subtitle(&state, true), format!("{phase} · {muted}"));
+            state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic microphone issue".into());
+            assert_eq!(subtitle(&state, true), format!("{mic} · {muted} · {phase}"));
+        }
+        println!("{DONE}");
     }
 
     #[test]
