@@ -4482,6 +4482,7 @@ fn m34u_native_filter_diagnostics_wraps_reveals_and_keeps_stock_back() {
             let mut time = 0.0;
             let mut paint = |section: &mut SectionState, dir, press, sample| {
                 let mut height = 0.0;
+                let mut filter_hit = None;
                 time += 0.1;
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen), time: Some(time), predicted_dt: 0.1, ..Default::default()
@@ -4494,14 +4495,17 @@ fn m34u_native_filter_diagnostics_wraps_reveals_and_keeps_stock_back() {
                         place: Place::Page, open_style: true };
                     status_row(&mut rows, "perf-native-game-scaling", icons::MONITOR, "Sway", "Fit", false);
                     native_filter_status_row(&mut rows, sample, lang);
+                    // A new sample can wrap onto a second line. Capture the hit
+                    // rect after registration, before egui rotates the pass.
+                    filter_hit = rows.ui.ctx().read_response(ids[1]).map(|r| r.rect);
                     height = rows.y + offset + super::STEAM_QAM_BOTTOM_SPACE * scale;
                     section.focus.end(&ids, ids[0]);
                 });
                 textures.finish(&mut out);
-                (out, height)
+                (out, height, filter_hit)
             };
             let _ = paint(&mut section, None, false, None);
-            let (_, height) = paint(&mut section, Some(Dir::Down), false, None);
+            let (_, height, _) = paint(&mut section, Some(Dir::Down), false, None);
             assert_eq!(section.focus.current, Some(ids[1]));
             section.reveal_steam_row(screen, height, scale, false, None);
             assert!(section.scroll.target > 0.0);
@@ -4509,14 +4513,16 @@ fn m34u_native_filter_diagnostics_wraps_reveals_and_keeps_stock_back() {
             let label = format!("Sway · {}", i18n::tr_for_language(lang, "Scaling filter"));
             for (sample, key) in [(Some(F::Linear), "Linear"), (Some(F::Nearest), "Pixel"),
                 (Some(F::Native), "Not measured"), (None, "Not measured")] {
-                let (out, _) = paint(&mut section, None, true, sample);
-                let rect = ctx.read_response(ids[1]).unwrap().rect;
+                let (out, _, filter_hit) = paint(&mut section, None, true, sample);
+                let rect = filter_hit.expect("filter registered in the painted pass");
+                let (row, _) = section.focus.focused().expect("focused diagnostic row");
+                assert_eq!(rect, row, "the complete current row must be interactive");
                 let value = i18n::tr_for_language(lang, key);
                 assert_eq!(section.focus.current, Some(ids[1]));
                 assert!(screen.expand(0.1).contains_rect(rect), "{lang:?}, {scale}, {rect:?}");
                 for text in [&*label, value] {
                     assert!(out.shapes.iter().any(|s| shows(&s.shape, s.clip_rect.intersect(rect), text)),
-                        "{lang:?}, {scale}, {text}");
+                        "{lang:?}, {scale}, {text}, row={rect:?}");
                 }
             }
             let _ = paint(&mut section, Some(Dir::Up), false, None);
