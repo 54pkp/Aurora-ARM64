@@ -314,6 +314,17 @@ pub(crate) fn show_settings_options(
     show_settings_catalog(ui, focus, screen, id, options, selected, css, scale, None, cancel)
 }
 
+/// The caller has matched the focused region by its full key in the same
+/// request. The selection checkmark still belongs to the saved option.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_remapped_region_options(
+    ui: &Ui, focus: &mut Focus, screen: Rect, id: Id, options: &[&str],
+    selected: Option<usize>, css: f32, scale: f32, cancel: Option<usize>,
+) -> SpDropdownOutcome {
+    show_catalog_impl(ui, focus, screen, id, Menu::Proton, options, selected, css, scale, "",
+        None, cancel, true, CompatPickerPass::RemappedRegion)
+}
+
 /// The guard belongs to this exact source on this frame. Cancel is never
 /// a guarded device; read-only choices remain navigable to read their reason.
 #[allow(clippy::too_many_arguments)]
@@ -352,6 +363,7 @@ pub(crate) fn show_compatibility_tool_options(
 enum CompatPickerPass<'a> {
     Guarded(&'a [Option<String>]),
     Normal,
+    RemappedRegion,
     RevealClipped,
     WitnessedRepaint(Option<usize>),
 }
@@ -548,8 +560,12 @@ fn show_catalog_impl(
             }
     });
     let reset = (replaced || compat_repaint.is_some()) && retain.is_none();
+    // A remap supplies a new index, never a license to reuse a drag,
+    // scroll offset, reveal pass or confirmation from the previous list.
+    let remapped_region = matches!(pass, CompatPickerPass::RemappedRegion);
     let active = if reveal_only { state.active.filter(|&i| i < n) } else { None }
-        .or(existing.filter(|_| !reset)).or(selected.filter(|&i| i < n)).unwrap_or(0);
+        .or(existing.filter(|&i| !reset || (remapped_region && Some(i) != cancel)))
+        .or(selected.filter(|&i| i < n)).unwrap_or(0);
     focus.current = Some(row_id(active));
     if reset {
         state.active = None;
@@ -835,6 +851,44 @@ mod tests {
             }
             assert!(!output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                 if t.galley.job.text == icons::CHECK)), "no independent selection check glyph");
+        }
+    }
+
+    #[test]
+    fn m37a_only_a_proven_region_remap_keeps_focus_on_replacement() {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 480.0));
+        let old = ["Automatic", "Hangzhou", "Cancel"];
+        let new = ["Automatic", "[42] Hangzhou", "[41] Hangzhou", "Cancel"];
+        for (remapped, candidate, expected) in [(true, 2usize, 2usize), (false, 2, 0), (true, 3, 0)] {
+            let ctx = test_context();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = FrameTextures::default();
+            let key = Id::unique("m37a-region-focus");
+            let mut focus = Focus::default();
+            let mut draw = |focus: &mut Focus, rows: &[&str], revision: bool, confirm: bool| {
+                let mut shown = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), focused: true, ..Default::default()
+                }, |ui| {
+                    focus.begin_drawer(ui, None, confirm, |_| false, false);
+                    shown = Some(if revision {
+                        show_remapped_region_options(ui, focus, screen, key, rows, Some(0), 1.0, 1.0, Some(3))
+                    } else {
+                        show_settings_options(ui, focus, screen, key, rows, Some(0), 1.0, 1.0, Some(rows.len() - 1))
+                    });
+                });
+                textures.finish(&mut out);
+                assert_eq!(shown, Some(SpDropdownOutcome::Open));
+            };
+            draw(&mut focus, &old, false, false);
+            focus.current = Some(key.with(1usize));
+            draw(&mut focus, &old, false, false);
+            assert_eq!(focus.current, Some(key.with(1usize)));
+            focus.current = Some(key.with(candidate));
+            draw(&mut focus, &new, remapped, true);
+            assert_eq!(focus.current, Some(key.with(expected)));
+            draw(&mut focus, &new, false, false);
+            assert_eq!(focus.current, Some(key.with(expected)));
         }
     }
 

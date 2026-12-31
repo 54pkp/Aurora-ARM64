@@ -1870,6 +1870,11 @@ impl ListedDropdown {
                 } else if let Some(denied) = origin.options.denied.as_deref() {
                     crate::bigpicture::steam_ui::gap5_picker::show_guarded_settings_options(
                         ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index, denied)
+                } else if region_picker && self.region_revision_pending {
+                    // route_row already mapped the old key to this exact option.
+                    // Retain its highlight while the new rows retire old input.
+                    crate::bigpicture::steam_ui::gap5_picker::show_remapped_region_options(
+                        ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
                 } else {
                     crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
                         ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
