@@ -810,16 +810,25 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
             && modal.source.key.steam_root == f.app.local.steam_root;
         let same_selected_clip = bp.media.album.as_ref()
             .and_then(|album| album.entry_path(album.at)).as_deref() == Some(modal.source.key.path.as_path());
+        let _ = modal.permit.cancel();
         let claimed = modal.permit.state.load(Ordering::Acquire) == Permit::CLAIMED;
-        if let Some(receipt) = modal.take_return() {
+        if same_scope && same_selected_clip {
+            if !modal.terminal_presented
+                && let Some(outcome) = changed_source_receipt(same_scope, same_selected_clip, claimed)
+            {
+                f.app.toast(f.now, outcome.message(), "");
+                finish(bp, ui, shot_focus_id());
+            } else {
+                bp.media.trim_child_return_edge = true;
+                bp.focus.take_press();
+                ui.ctx().request_repaint();
+            }
+        } else if let Some(receipt) = modal.take_return() {
             // Never publish a claimed job's status into a changed selection.
             bp.media.clip_receipt = Some(receipt);
             bp.media.trim_child_return_edge = true;
             bp.focus.take_press();
             ui.ctx().request_repaint();
-        } else if !claimed && let Some(outcome) = changed_source_receipt(same_scope, same_selected_clip, false) {
-            f.app.toast(f.now, outcome.message(), "");
-            finish(bp, ui, shot_focus_id());
         } else {
             bp.media.trim_child_return_edge = true;
             bp.focus.take_press();
@@ -890,8 +899,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, a
         terminal_result.map(|result| result as u8), text_scale.to_bits(),
         ui.ctx().pixels_per_point().to_bits(),
     )), target, clip);
-    let (card, chrome, entrance) =
-        zoo::paint_d01_entrance_gated(ui, area, target, scale, has_window, identity, true, 1.0);
+    let (card, chrome, entrance) = zoo::paint_d01_entrance_gated(
+        ui, area, target, scale, has_window, identity, modal.stage.phase() == 0, 1.0,
+    );
     let ready = modal.fence.ready(ui, identity, entrance.confirmation_allowed()) && has_window && pass;
     let painter = ui.painter().with_clip_rect(clip.intersect(card));
     paint::line(&painter, pos2(card.center().x, card.top() + 33.0 * scale),
@@ -1455,4 +1465,266 @@ mod tests {
         assert!(!COPY_BUSY.load(Ordering::Acquire));
     }
 
+    #[test]
+    fn w53_m30ze_clip_export_same_path_replacement_after_claim_reports_unconfirmed_and_restores_focus() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, false);
+
+        let owner = 76561197960265729_u64;
+        let login = 8_u64;
+        let visit = 9_u64;
+        let game = 42_u32;
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let orig_stamp = FileStamp(1, 2, 1024, 4, 5, (6, 7));
+        let replaced_stamp = FileStamp(1, 2, 2048, 4, 6, (6, 8));
+        let other_stamp = FileStamp(1, 3, 4096, 4, 7, (6, 9));
+        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        app.demo = false;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.steam_id = owner;
+        app.state.launch_epoch = login;
+        app.local.steam_root = PathBuf::from("/steam");
+
+        let mut now = 1.0_f64;
+        let mut instance = 100_u64;
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            for text_scale_pct in [100_u8, 150_u8] {
+                crate::builtin::with_language(lang, || {
+                    let mut bp = BigPicture::default();
+                    let mut acc = crate::bigpicture::system::accessibility::AccessibilityConfig::default();
+                    acc.ui_text_scale_pct = text_scale_pct;
+                    bp.settings.set_accessibility_for_test(acc);
+                    bp.page_focus_epoch = visit;
+                    bp.media.scope = Some((owner, game, app.local.steam_root.clone()));
+                    bp.media.scope_login_epoch = login;
+                    bp.media.shared = false;
+                    bp.media.album = Some(Album {
+                        dir: None,
+                        path: PathBuf::new(),
+                        game_shots: vec![],
+                        recordings_dir: Some(Arc::new(super::super::tests::inert_gallery_handle())),
+                        recordings_path: Some(PathBuf::from("/managed/recordings")),
+                        names: vec![
+                            "aurora_clip_42_1700000100.mp4".into(),
+                            "aurora_clip_42_1700000200.mp4".into(),
+                        ],
+                        thumb_stamps: vec![Some(orig_stamp), Some(other_stamp)],
+                        modified: vec![SystemTime::UNIX_EPOCH, SystemTime::UNIX_EPOCH],
+                        display_times: vec![],
+                        sizes: vec![],
+                        durations: vec![],
+                        sources: vec![EntrySource::Recordings, EntrySource::Recordings],
+                        at: 0,
+                        label: "aurora_clip_42_1700000100.mp4".into(),
+                        inspected: Some(orig_stamp),
+                        selected_id: Some(FileIdentity(1, 2)),
+                    });
+
+                    let mut step = |bp: &mut BigPicture, app: &mut SteamApp| -> bool {
+                        now += 1.0 / 60.0;
+                        let mut handled = false;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(area),
+                                time: Some(now),
+                                focused: true,
+                                ..Default::default()
+                            },
+                            |ui| {
+                                let mut actions = Vec::new();
+                                let mut f = Frame {
+                                    app,
+                                    actions: &mut actions,
+                                    t: ui::Theme::default(),
+                                    s: 1.0,
+                                    view: area,
+                                    pad: 24.0,
+                                    now,
+                                    x: false,
+                                    y: false,
+                                    lt: false,
+                                    rt: false,
+                                    lb: false,
+                                    rb: false,
+                                    start: false,
+                                    stick_scroll: 0.0,
+                                };
+                                bp.focus.begin(ui, None, false);
+                                handled = page(bp, ui, &mut f, game, area);
+                            },
+                        );
+                        textures.finish(&mut out);
+                        handled
+                    };
+
+                    // 1. Copying phase (phase == 1) must not replay entrance motion and
+                    //    must release allow_link on live neutral frames.
+                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
+                    let permit = Arc::new(Permit::new());
+                    permit.pulse();
+                    permit.staged.store(true, Ordering::Release);
+                    let (_tx, rx) = oneshot::channel();
+                    let (grant, permission) = std::sync::mpsc::sync_channel(1);
+                    instance += 1;
+                    bp.media.clip_export = Some(Modal {
+                        source,
+                        origin: Id::new("origin-copying"),
+                        instance,
+                        stage: Stage::Copying { outcome: rx, allow_link: Some(grant) },
+                        permit: Arc::clone(&permit),
+                        selection: None,
+                        fence: MediaD01KeyFence::default(),
+                        leaving: None,
+                        status_scroll: None,
+                        terminal_presented: false,
+                    });
+                    assert!(step(&mut bp, &mut app));
+                    assert!(step(&mut bp, &mut app));
+                    assert!(permission.try_recv().is_ok(), "phase==1 copying must grant allow_link without entrance replay");
+                    assert!(bp.media.clip_export.is_some());
+
+                    // 2. CLAIMED + same-path in-place replacement (stamp changes) must emit
+                    //    Outcome::Unconfirmed toast, leave clip_receipt None, and restore focus to shot_focus_id().
+                    permit.pulse();
+                    assert!(permit.claim());
+                    bp.focus.current = Some(Id::new("clip-export-claimed-button"));
+                    bp.media.pending_focus = None;
+                    bp.media.trim_child_return_edge = false;
+                    app.toasts.clear();
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.inspected = Some(replaced_stamp);
+                        album.thumb_stamps[0] = Some(replaced_stamp);
+                    }
+                    assert!(step(&mut bp, &mut app));
+                    assert!(bp.media.clip_export.is_none());
+                    assert!(bp.media.clip_receipt.is_none(), "same-path replacement must not retain unmatchable ClaimedReturn");
+                    assert_eq!(app.toasts.len(), 1);
+                    assert_eq!(app.toasts[0].title, Outcome::Unconfirmed.message());
+                    assert_eq!(bp.focus.current, Some(shot_focus_id()));
+                    assert_eq!(bp.media.pending_focus, Some(shot_focus_id()));
+                    assert!(bp.media.trim_child_return_edge);
+
+                    // 3. Same-path replacement while unclaimed must cancel permit, emit
+                    //    Outcome::SourceChanged toast, leave clip_receipt None, and restore shot_focus_id().
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.inspected = Some(orig_stamp);
+                        album.thumb_stamps[0] = Some(orig_stamp);
+                    }
+                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
+                    let unclaimed = Arc::new(Permit::new());
+                    unclaimed.pulse();
+                    let (_tx, rx) = oneshot::channel();
+                    instance += 1;
+                    bp.media.clip_export = Some(Modal {
+                        source,
+                        origin: Id::new("origin-unclaimed"),
+                        instance,
+                        stage: Stage::Copying { outcome: rx, allow_link: None },
+                        permit: Arc::clone(&unclaimed),
+                        selection: None,
+                        fence: MediaD01KeyFence::default(),
+                        leaving: None,
+                        status_scroll: None,
+                        terminal_presented: false,
+                    });
+                    bp.focus.current = Some(Id::new("clip-export-unclaimed-button"));
+                    bp.media.pending_focus = None;
+                    app.toasts.clear();
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.inspected = Some(replaced_stamp);
+                        album.thumb_stamps[0] = Some(replaced_stamp);
+                    }
+                    assert!(step(&mut bp, &mut app));
+                    assert!(bp.media.clip_export.is_none());
+                    assert!(bp.media.clip_receipt.is_none());
+                    assert!(!unclaimed.claim());
+                    assert_eq!(app.toasts.len(), 1);
+                    assert_eq!(app.toasts[0].title, Outcome::SourceChanged.message());
+                    assert_eq!(bp.focus.current, Some(shot_focus_id()));
+                    assert_eq!(bp.media.pending_focus, Some(shot_focus_id()));
+
+                    // 4. Same-path replacement after terminal_presented must not duplicate toast or retain receipt.
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.inspected = Some(orig_stamp);
+                        album.thumb_stamps[0] = Some(orig_stamp);
+                    }
+                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
+                    let presented_permit = Arc::new(Permit::new());
+                    presented_permit.pulse();
+                    assert!(presented_permit.claim());
+                    instance += 1;
+                    bp.media.clip_export = Some(Modal {
+                        source,
+                        origin: Id::new("origin-presented"),
+                        instance,
+                        stage: Stage::Finished(Outcome::Saved),
+                        permit: presented_permit,
+                        selection: None,
+                        fence: MediaD01KeyFence::default(),
+                        leaving: None,
+                        status_scroll: None,
+                        terminal_presented: true,
+                    });
+                    app.toasts.clear();
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.inspected = Some(replaced_stamp);
+                        album.thumb_stamps[0] = Some(replaced_stamp);
+                    }
+                    assert!(step(&mut bp, &mut app));
+                    assert!(bp.media.clip_export.is_none());
+                    assert!(bp.media.clip_receipt.is_none());
+                    assert!(app.toasts.is_empty());
+
+                    // 5. Switching to a different clip path after CLAIMED must preserve clip_receipt
+                    //    without leaking Unconfirmed toast or overwriting the new clip's focus.
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.at = 0;
+                        album.inspected = Some(orig_stamp);
+                        album.thumb_stamps[0] = Some(orig_stamp);
+                    }
+                    let source = Source::project(&bp.media, &app, scope(&app.state, game, visit)).unwrap();
+                    let switched_permit = Arc::new(Permit::new());
+                    switched_permit.pulse();
+                    assert!(switched_permit.claim());
+                    let (_tx, rx) = oneshot::channel();
+                    instance += 1;
+                    bp.media.clip_export = Some(Modal {
+                        source,
+                        origin: Id::new("origin-switched"),
+                        instance,
+                        stage: Stage::Copying { outcome: rx, allow_link: None },
+                        permit: switched_permit,
+                        selection: None,
+                        fence: MediaD01KeyFence::default(),
+                        leaving: None,
+                        status_scroll: None,
+                        terminal_presented: false,
+                    });
+                    {
+                        let album = bp.media.album.as_mut().unwrap();
+                        album.at = 1;
+                        album.inspected = Some(other_stamp);
+                    }
+                    let other_focus = Id::new("other-clip-focus");
+                    bp.focus.current = Some(other_focus);
+                    bp.media.pending_focus = None;
+                    app.toasts.clear();
+                    assert!(step(&mut bp, &mut app));
+                    assert!(bp.media.clip_export.is_none());
+                    assert!(bp.media.clip_receipt.is_some(), "switching to another clip must retain ClaimedReturn");
+                    assert!(app.toasts.is_empty());
+                    assert_eq!(bp.focus.current, Some(other_focus));
+                    assert!(bp.media.pending_focus.is_none());
+                });
+            }
+        }
+    }
 }
