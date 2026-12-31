@@ -10051,8 +10051,33 @@ fn draw_remote_community_review(
         bp.focus.retire_drawer_pointer_for_repaint();
         ui.ctx().request_repaint();
     }
-    note(ui, f, y, &format!("{} · #{} · {}", summary_caption(&remote.opener.row.title),
-        remote.opener.row.id, t!("Read-only")));
+    // The public ID belongs to this attested opener, not the Current layout or
+    // the downloaded document. A capped title must never elide that identity.
+    let title = summary_caption(&remote.opener.row.title);
+    let provenance = format!("#{} · {}", remote.opener.row.id, t!("Read-only"));
+    let p = ui.painter();
+    let left = f.view.left() + f.pad;
+    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
+    let font = w::font(18.0 * f.s);
+    let ink = f.t.text_dim;
+    let identity = paint::wrapped_galley(p, &provenance, font.clone(), ink, width, usize::MAX);
+    let caption = paint::wrapped_galley(p, &title, font, ink, width, 4);
+    let gap = 8.0 * f.s;
+    if !title.is_empty() && caption.rows.len() == 1 && !caption.elided
+        && identity.rows.len() == 1 && caption.size().x + gap + identity.size().x <= width {
+        let r = paint::line_galley(p, pos2(left, *y), egui::Align2::LEFT_TOP, &title, caption, ink);
+        let id = paint::line_galley(p, pos2(r.right() + gap, *y), egui::Align2::LEFT_TOP,
+            &provenance, identity, ink);
+        *y = r.bottom().max(id.bottom()) + 10.0 * f.s;
+    } else {
+        let id = paint::line_galley(p, pos2(left, *y), egui::Align2::LEFT_TOP, &provenance, identity, ink);
+        *y = id.bottom();
+        if !title.is_empty() {
+            *y = paint::line_galley(p, pos2(left, *y + 2.0 * f.s), egui::Align2::LEFT_TOP,
+                &title, caption, ink).bottom();
+        }
+        *y += 10.0 * f.s;
+    }
     if let Some(preview) = remote.preview.as_ref() {
         if let Some(author) = community_browse::declared_author_line(&preview.document) {
             let ink = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y),
@@ -15265,6 +15290,11 @@ mod tests {
             commands: tokio::sync::mpsc::UnboundedReceiver<client::Command>,
             scale: f32,
             device: CommunityDevice,
+            saved: BindingChoice,
+            evidence: ChooserEvidence,
+            review_width: f32,
+            visible_galleys: Vec<(String, bool, Rect)>,
+            textures: crate::test_textures::FrameTextures,
         }
         #[derive(Default)]
         struct Edges {
@@ -15292,6 +15322,23 @@ mod tests {
                 egui::Shape::Vec(children) => {
                     for child in children { ink(child, out); }
                 }
+                _ => {}
+            }
+        }
+        // The old label probes intentionally cover semantic copy. For
+        // provenance, record only the glyphs actually laid out in a fully
+        // visible mesh. job.text still contains a clipped/elided suffix.
+        fn visible_galleys(shape: &egui::Shape, clip: Rect, out: &mut Vec<(String, bool, Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    let mesh = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                    if mesh.is_positive() && clip.expand(0.1).contains_rect(mesh) {
+                        let chars = text.galley.rows.iter().flat_map(|row|
+                            row.glyphs.iter().map(|glyph| glyph.chr)).collect();
+                        out.push((chars, text.galley.elided, mesh));
+                    }
+                }
+                egui::Shape::Vec(children) => for child in children { visible_galleys(child, clip, out); },
                 _ => {}
             }
         }
@@ -15342,14 +15389,22 @@ mod tests {
                 picker.choose_tab = 3;
                 let _ = picker.sync_device_roster(1, Some(roster(&d)));
                 picker.catalog_search.set_query(TERMS.into());
-                Self { ctx, app, bp, commands, scale, device: d }
+                Self { ctx, app, bp, commands, scale, device: d, saved: BindingChoice::Auto,
+                    evidence: ChooserEvidence::default(), review_width: 2048.0, visible_galleys: Vec::new(),
+                    textures: crate::test_textures::FrameTextures::default() }
             }
             fn owner(&self) -> model::SteamId { self.app.state.steam_id }
             fn frame(&mut self, edges: Edges) -> Vec<String> {
-                let Self { ctx, app, bp, scale, device, .. } = self;
+                let labels = self.paint_frame(edges);
+                assert!(!labels.is_empty(), "must inspect actual painted shapes");
+                labels
+            }
+            fn paint_frame(&mut self, edges: Edges) -> Vec<String> {
+                let Self { ctx, app, bp, scale, device, saved, evidence, review_width, visible_galleys: drawn, textures, .. } = self;
                 // Wide enough that the Auto cap, if present, exceeds all
                 // three multipliers; exercise the requested logical scales.
-                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(2048.0, 1152.0));
+                let width = if bp.settings.layout.view == View::CachedCommunity { *review_width } else { 2048.0 };
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 1152.0));
                 let now = 5.0 + ctx.cumulative_frame_nr() as f64 / 15.0;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), time: Some(now),
                     events: edges.events, focused: true, ..Default::default() }, |ui| {
@@ -15364,7 +15419,7 @@ mod tests {
                         View::Templates => {
                             assert_eq!(calibrated_controller_scale(bp, ui, &f), *scale);
                             draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME, 32.0,
-                                true, &BindingChoice::Auto, &ChooserEvidence::default(), Some(device.clone()));
+                                true, saved, evidence, Some(device.clone()));
                         }
                         View::CachedCommunity if picker.remote_review.is_some() => {
                             let mut y = 64.0;
@@ -15382,12 +15437,15 @@ mod tests {
                     bp.settings.layout = picker;
                     assert!(actions.is_empty(), "read-only chooser emitted a side effect");
                 });
-                crate::test_textures::finish_frame(ctx, &mut out);
+                textures.finish(&mut out);
                 let mut labels = Vec::new();
+                drawn.clear();
                 for shape in &out.shapes {
-                    if shape.clip_rect.is_positive() { ink(&shape.shape, &mut labels); }
+                    if shape.clip_rect.is_positive() {
+                        ink(&shape.shape, &mut labels);
+                        visible_galleys(&shape.shape, shape.clip_rect.intersect(view), drawn);
+                    }
                 }
-                assert!(!labels.is_empty(), "must inspect actual painted shapes");
                 labels
             }
             fn query(&mut self, sort: client::CommunitySort) -> (client::LayoutRequest, std::sync::Weak<()>) {
@@ -15434,6 +15492,30 @@ mod tests {
                 let loading = self.frame(Edges::default());
                 assert!(sees(&loading, t!("Loading…")) && !sees(&loading, t!("Author")));
                 reply.lock().unwrap().take().unwrap().send(result).unwrap();
+            }
+            fn assert_b_ink(&self, a: &client::CommunityLayout, b: &client::CommunityLayout) {
+                let expected = format!("#{} · {}", b.id, t!("Read-only"));
+                assert!(self.visible_galleys.iter().any(|(s, elided, _)| !elided && s == &expected),
+                    "fully visible opener B's published ID and localized read-only marker: {expected}");
+                let forbidden = [format!("#{}", a.id), b.author.to_string()];
+                for (s, _, _) in &self.visible_galleys {
+                    assert!(!forbidden.iter().any(|id| s.contains(id.as_str())), "wrong provenance: {s}");
+                    assert!(s != t!("Apply") && s != t!("Save"), "read-only review exposed {s}");
+                }
+            }
+            fn replace_live_row(&mut self, row: client::CommunityLayout) {
+                // Deliver a new version on the same production query/visit,
+                // without giving paint an intervening frame to retire the row.
+                let mut actions = Vec::new();
+                let f = &mut Frame { app: &mut self.app, actions: &mut actions, t: ui::Theme::default(),
+                    s: self.scale, view: Rect::from_min_size(pos2(0.0, 0.0), vec2(2048.0, 1152.0)),
+                    pad: 24.0, now: 9.0, x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                    start: false, stick_scroll: 0.0 };
+                let scope = visit(&self.bp, f, GAME).unwrap();
+                assert!(self.bp.settings.layout.live_community.as_mut().unwrap().request(f, scope, true));
+                let (key, _) = self.query(client::CommunitySort::Votes);
+                self.page(key, row);
+                assert!(actions.is_empty());
             }
             fn official_reply(&mut self, controller_type: &str, app: AppId) {
                 let client::Command::ReadOfficialControllerSources { owner, epoch, app_id, device, visit, reply } =
@@ -15615,6 +15697,13 @@ mod tests {
                     let author_line = format!("{} · {author}", t!("Author"));
                     let detail = blank.frame(Edges::default());
                     assert!(sees(&detail, &author_line) && sees(&detail, t!("Read-only")));
+                    let compact_id = format!("#{} · {}", a.id, t!("Read-only"));
+                    let visible_bounds = |label: &str| blank.visible_galleys.iter()
+                        .find_map(|(s, cut, ink)| (!cut && s == label).then_some(*ink)).unwrap();
+                    let caption = visible_bounds(same_title);
+                    let identity = visible_bounds(&compact_id);
+                    assert!(caption.right() < identity.left() && caption.top() < identity.bottom()
+                        && identity.top() < caption.bottom(), "short title and identity share a readable line");
                     blank.frame(Edges { next_tab: true, ..Default::default() });
                     assert!(blank.bp.settings.layout.summary_set > 0);
                     assert!(sees(&blank.frame(Edges::default()), &author_line));
@@ -15632,6 +15721,90 @@ mod tests {
                     blank.frame(Edges::default());
                     assert_eq!(blank.bp.focus.current, Some(blank.remote_card(&b)));
                     assert!(blank.commands.try_recv().is_err(), "no write, download or apply");
+
+                    // A is the attested Current row; B has the same legal long
+                    // title but a different published ID/version and author.
+                    // Follow the actual B card, not a synthetic review widget.
+                    let mut origin = Replay::new(scale);
+                    use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
+                    origin.bp.settings.set_accessibility_for_test(AccessibilityConfig {
+                        ui_view_scale: Some(if scale == 1.5 { V::Manual(1.5) } else { V::Auto { restore: 1.0 } }),
+                        ..Default::default()
+                    });
+                    let title = format!("{} 共同", "W".repeat(244));
+                    let a = remote_row(63701, &title, "controller_xboxone");
+                    let b = client::CommunityLayout { author: 800008, updated_at: Some(1235),
+                        ..remote_row(63702, &title, "controller_xboxone") };
+                    origin.saved = BindingChoice::Community(a.id);
+                    let current_item = Item { choice: origin.saved.clone(), title: a.title.clone(), kind: a.controller_type.clone() };
+                    origin.evidence = ChooserEvidence { selected: Some(origin.saved.clone()), title: Some(a.title.clone()),
+                        kind: Some(a.controller_type.clone()), ..Default::default() };
+                    origin.bp.settings.layout.selection.items = vec![current_item];
+                    assert_eq!(community_browse::current_catalog_index(&origin.bp.settings.layout.selection.items,
+                        &origin.saved, &origin.evidence), Some(0));
+                    // Actually paint Current's attested A before opening B.
+                    // The metadata selection alone is not proof it was shown.
+                    origin.bp.settings.layout.choose_tab = 2;
+                    origin.bp.settings.layout.catalog_search.set_query(String::new());
+                    let current = origin.frame(Edges::default());
+                    assert!(sees(&current, t!("Saved layout. Runtime bindings not verified.")));
+                    assert!(origin.visible_galleys.iter().any(|(s, _, _)| s.contains("WWWW")),
+                        "Current A's actual visible title glyphs");
+                    assert!(origin.commands.try_recv().is_err(), "Current is a descriptor only");
+                    origin.bp.settings.layout.catalog_search.set_query(TERMS.into());
+                    origin.frame(Edges { next_tab: true, ..Default::default() });
+                    assert_eq!(origin.bp.settings.layout.choose_tab, 3);
+                    origin.frame(Edges::default());
+                    let (key, _) = origin.query(client::CommunitySort::Votes);
+                    origin.page_result(key, Ok(client::CommunityPage { items: vec![b.clone(), a.clone()], next: None }));
+                    origin.frame(Edges::default());
+                    let card = origin.ctx.read_response(origin.remote_card(&b)).unwrap().interact_rect.center();
+                    let source = LayoutDocument::parse(r#""controller_mappings" { "title" "Fixture remote B"
+                        "controller_type" "controller_xboxone" "actions" { "fixture" { "title" "B fixture" } }
+                        "preset" { "name" "fixture" "group_source_bindings" {} } }"#).unwrap();
+                    origin.remote_read(&b, Ok(source.clone()));
+                    for width in [2048.0, 370.0] {
+                        origin.review_width = width;
+                        origin.frame(Edges::default());
+                        origin.assert_b_ink(&a, &b);
+                        if width < 400.0 {
+                            let (_, _, title_ink) = origin.visible_galleys.iter()
+                                .find(|(s, cut, _)| *cut && s.starts_with("WWW"))
+                                .expect("negative control: title really reached the ellipsis");
+                            let expected = format!("#{} · {}", b.id, t!("Read-only"));
+                            let (_, _, identity_ink) = origin.visible_galleys.iter()
+                                .find(|(s, cut, _)| !cut && s == &expected).unwrap();
+                            assert!(identity_ink.bottom() <= title_ink.top(),
+                                "identity must occupy its own visible row above the capped title");
+                        }
+                    }
+                    origin.back();
+                    origin.frame(Edges { confirm: true, ..Default::default() });
+                    assert_eq!(origin.bp.focus.current, Some(origin.remote_card(&b)));
+                    assert!(origin.bp.settings.layout.view == View::Templates && origin.commands.try_recv().is_err());
+                    origin.frame(Edges::default());
+                    origin.remote_read(&b, Err("offline fixture".into()));
+                    origin.frame(Edges::default());
+                    origin.assert_b_ink(&a, &b);
+                    assert!(origin.visible_galleys.iter().any(|(s, cut, _)| !cut && s == t!("Source layout unavailable")));
+                    assert!(origin.bp.settings.layout.remote_review.as_ref().unwrap().preview.is_none());
+
+                    // A held contact/confirm cannot claim a replacement B.
+                    origin.frame(touch(card, true));
+                    let next = client::CommunityLayout { updated_at: Some(1236), ..b.clone() };
+                    origin.replace_live_row(next.clone());
+                    origin.paint_frame(Edges { confirm: true, ..Default::default() });
+                    assert!(origin.bp.settings.layout.view == View::Templates && origin.bp.settings.layout.remote_review.is_none());
+                    origin.frame(touch(card, false));
+                    assert!(origin.bp.settings.layout.view == View::Templates && origin.commands.try_recv().is_err());
+                    origin.frame(Edges::default());
+                    origin.remote_read(&next, Ok(source));
+                    origin.frame(Edges::default());
+                    origin.assert_b_ink(&a, &next);
+                    origin.device = device(true);
+                    origin.paint_frame(Edges { confirm: true, ..Default::default() });
+                    assert!(origin.bp.settings.layout.view == View::Templates && origin.bp.settings.layout.remote_review.is_none());
+                    assert!(origin.commands.try_recv().is_err(), "no download, save or apply");
                 });
             }
         }
