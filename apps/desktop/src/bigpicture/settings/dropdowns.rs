@@ -2975,6 +2975,47 @@ pub(super) fn settings_keyboard_theme_layout(
     layout
 }
 
+/// Preserve the official selector geometry whenever it already fits. A wide
+/// card can donate only the space left after measuring its real label/note,
+/// rather than putting the Preview action on a separate row merely because
+/// the nominal 250-CSS selector column was sized for shorter theme names.
+fn settings_keyboard_theme_layout_measured(
+    p: &Painter, layout: SettingsDropdownLayout, value: &str, label: &str,
+    note: &str, label_font: &egui::FontId, note_font: &egui::FontId,
+) -> SettingsDropdownLayout {
+    let measure = |text: &str, font: &egui::FontId| {
+        let galley = p.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
+        galley.size().x.max(measured_dropdown_ink(&galley).width())
+    };
+    // Measure the same value font as the paint path, including text scale.
+    let font = settings_dropdown_value_font(p, layout.paint_scale);
+    let longest = OskThemePreset::ALL.iter()
+        .map(|preset| measure(preset.display_name(i18n::language()), &font))
+        .fold(measure(value, &font), f32::max);
+    let inline = settings_keyboard_theme_layout(layout, longest, true);
+    if inline.theme_swatch_left.is_some() || !longest.is_finite() {
+        return inline;
+    }
+
+    let s = layout.paint_scale;
+    let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s;
+    let label_ink = measure(label, label_font).max(measure(note, note_font));
+    let mut widened = layout;
+    let cols = &mut widened.columns;
+    // Keep the actual selector's 52*s ink/caret reserve, the square and
+    // its 10*s gutter. Add a physical pixel of room for raster rounding.
+    let margin = 1.0 / p.ctx().pixels_per_point().max(0.1);
+    let required = longest.max(86.0*s) + 52.0*s + side + 10.0*s + margin;
+    let left = cols.selector_right - required;
+    let label_min = cols.label_left + label_ink + 12.0*s + margin;
+    if !left.is_finite() || !label_min.is_finite() || left < label_min {
+        return inline; // Narrow/long text: keep the full selector and genuine separate button.
+    }
+    cols.selector_left = cols.selector_left.min(left);
+    cols.label_right = cols.selector_left - 12.0*s;
+    settings_keyboard_theme_layout(widened, longest, true)
+}
+
 pub(super) fn settings_keyboard_theme_swatch_rect(row: Rect, layout: SettingsDropdownLayout) -> Option<Rect> {
     let left = layout.theme_swatch_left?;
     let side = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * layout.paint_scale;
@@ -3230,6 +3271,80 @@ fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
     }
 }
 
+#[test]
+fn w53_m29sg_keyboard_theme_measured_inline_and_narrow_preview_have_real_faces() {
+    use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+    for language in i18n::Lang::ALL {
+        crate::builtin::with_language(language, || {
+            for pct in [100, 150] {
+                let ctx = egui::Context::default();
+                ui::install_fonts(&ctx);
+                publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.,0.),vec2(1353.5,761.5));
+                for (width, roomy) in [(1006.,true),(320.,false)] {
+                    let row = Rect::from_min_size(pos2(308.3,62.),vec2(width,64.));
+                    let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.42);
+                    let mut painted = None;
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        let p = ui.painter();
+                        let label = t!("Current Keyboard Theme");
+                        let label_font = w::font(16.0 * f32::from(pct) / 100.0);
+                        let note_font = w::font(12.0 * f32::from(pct) / 100.0);
+                        let font = settings_dropdown_value_font(p, settings_dropdown_layout(width,1.42,
+                            steam_skin_settings::SETTINGS_SELECTOR_WIDTH).paint_scale);
+                        let value = OskThemePreset::ALL.iter().map(|preset|preset.display_name(language))
+                            .max_by(|a,b| paint::text_width(p,a,font.clone()).total_cmp(&paint::text_width(p,b,font.clone())))
+                            .unwrap();
+                        let base = settings_dropdown_layout(width,1.42,steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+                        // Use every real locale; give a narrow card additional real
+                        // caption demand so it must preserve the fallback face.
+                        let note = if roomy {String::new()} else {format!("{label} {label} {label}")};
+                        let layout = settings_keyboard_theme_layout_measured(p,base,value,label,&note,&label_font,&note_font);
+                        let face = settings_dropdown_box(row,layout.paint_scale,layout.columns);
+                        let button = keyboard_preview::button_rect(row,layout,6.0);
+                        assert!(row.contains_rect(face) && face.is_positive());
+                        assert!(button.is_positive() && button.is_finite() && !face.intersects(button));
+                        assert!(button.left()>=row.left() && button.right()<=row.right());
+                        if roomy {
+                            assert!(row.contains_rect(button), "142%-density full theme card cannot put Preview below it");
+                            assert_eq!(face.center().y, button.center().y);
+                            let label_room=layout.columns.label_right-layout.columns.label_left;
+                            assert!(label_room>=paint::text_width(p,label,label_font.clone()));
+                            let (ink, _, _) = selector_value_bounds(face,layout.paint_scale);
+                            assert!(ink.width()>=paint::text_width(p,value,font));
+                            steam_skin_settings::paint_settings_field_card(p,row,false,layout.paint_scale);
+                        } else if !row.contains_rect(button) {
+                            assert!(button.top()>row.bottom());
+                            assert_eq!(layout.columns.selector_right,base.columns.selector_right);
+                            assert_eq!(layout.columns.selector_left,base.columns.selector_left);
+                        }
+                        paint_settings_dropdown_box(p,face,value,false,layout.paint_scale);
+                        keyboard_preview::paint_button(p,button,false,true);
+                        painted=Some((face,button,value.to_owned()));
+                    });
+                    textures.finish(&mut out);
+                    let (face,button,value)=painted.unwrap();
+                    for expected in [face,button] {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Rect(r) if r.rect==expected
+                                && r.fill==steam_skin_settings::COLOR_SETTING_SELECTOR
+                                && shape.clip_rect.contains_rect(expected))),
+                            "the real registered rectangles must have actual painted faces");
+                    }
+                    if roomy {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            egui::Shape::Text(t) if t.galley.text()==value
+                                && !t.galley.elided && face.contains_rect(t.visual_bounding_rect())
+                                && shape.clip_rect.contains_rect(t.visual_bounding_rect()))),
+                            "widest actual theme name must fit its painted selector");
+                    }
+                }
+            }
+        });
+    }
+}
 #[test]
 fn w53_compatibility_selector_keeps_short_geometry_and_reflows_long_ink() {
     // These are synthetic *measured ink widths*, not invented tool options.
@@ -5921,12 +6036,7 @@ pub(super) fn draw_choice(
         if !launcher_theme_row {
             return layout;
         }
-        let font = w::font(16.0 * layout.paint_scale);
-        let lang = i18n::language();
-        let longest = OskThemePreset::ALL.iter().map(|preset| {
-            paint::text_width(q, preset.display_name(lang), font.clone())
-        }).fold(0.0, f32::max);
-        settings_keyboard_theme_layout(layout, longest, launcher_theme_row)
+        settings_keyboard_theme_layout_measured(q, layout, &value, &label, &note, field_label_font, field_note_font)
     });
     let compatibility_face = launcher_compatibility_selector(section, &key, listed_row, steam_launcher);
     let measured_face = if reader_language_selector(section, &key, listed_row) || compatibility_face {
