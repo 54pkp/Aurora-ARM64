@@ -1466,6 +1466,14 @@ impl StopReviewRegistry {
     fn observe_start(&mut self, owner: SteamId, epoch: u64, app: AppId,
         run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, eligible: bool)
         -> Option<Option<crate::StopReviewTicket>> {
+        self.observe_start_after(owner, epoch, app, run, eligible, |_| {})
+    }
+
+    // An old or repeated observer must not retire the current foreground. Run the
+    // handoff only after admission, before replacing the old published ticket.
+    fn observe_start_after(&mut self, owner: SteamId, epoch: u64, app: AppId,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, eligible: bool,
+        handoff: impl FnOnce(&mut Option<crate::StopReviewTicket>)) -> Option<Option<crate::StopReviewTicket>> {
         let binding = self.routes.get_mut(&app)?;
         let run = run?;
         if owner == 0 || epoch == 0 || app == 0 || binding.route_nonce == 0 || binding.worker_nonce == 0
@@ -1474,12 +1482,28 @@ impl StopReviewRegistry {
             || run.load(std::sync::atomic::Ordering::Acquire) { return None; }
         let ticket = crate::StopReviewTicket { owner, launch_epoch: epoch, app_id: app,
             route_nonce: binding.route_nonce, worker_nonce: binding.worker_nonce };
+        handoff(&mut self.ready);
         binding.started = true;
         self.last_started_nonce = binding.route_nonce;
         // Keep the one-time observation even if the real gate has no target.
         // It may start play but cannot mint a normal-exit ticket.
         self.ready = eligible.then_some(ticket);
         Some(self.ready)
+    }
+    fn observe_external_start<T: odin_stop::Owned, H>(&mut self, owner: SteamId, epoch: u64, app: AppId,
+        run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, routes: &HashMap<AppId, odin_stop::Gate<T>>,
+        playing: &mut Option<AppId>, hdr: &mut Option<H>, retired: impl FnOnce(Option<crate::StopReviewTicket>))
+        -> Option<Option<crate::StopReviewTicket>> {
+        let eligible = routes.get(&app).is_some_and(|gate| gate.normal_exit_ready(app, *playing));
+        self.observe_start_after(owner, epoch, app, run, eligible, |ready| {
+            if let Some(old) = (*playing).filter(|&old| old != app) {
+                *hdr = None;
+                if let Some(route) = routes.get(&old).filter(|route| route.scoped()) { route.revoke(); }
+                let revoked = ready.take_if(|ticket| ticket.app_id == old);
+                *playing = None; // external observers do not own the native/CM foreground
+                retired(revoked);
+            }
+        })
     }
     fn claim(&mut self, ticket: crate::StopReviewTicket, owner: SteamId, epoch: u64, issued: u64,
         run: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>) -> bool {
@@ -3874,16 +3898,32 @@ impl NativePendingLaunches {
         self.0.remove(&app);
     }
 
-    fn take_terminal(&mut self, app: AppId, worker: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
-        live: crate::LaunchScope, preparation: Option<u64>, pending: bool, observed: bool) -> Option<crate::LaunchScope> {
-        let worker = worker?;
+    fn take_worker(&mut self, app: AppId, worker: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<crate::LaunchScope> {
         if !self.0.get(&app).is_some_and(|(_, original)| original.ptr_eq(&std::sync::Arc::downgrade(worker))) {
             return None; // an old waiter must not consume the newer binding
         }
-        let (scope, _) = self.0.remove(&app)?;
-        (observed && pending && scope == live && scope.app_id == app
-            && scope.owner != 0 && scope.login_epoch != 0 && scope.turn != 0
-            && scope.phase == crate::LaunchPhase::Spawn && preparation == Some(scope.turn)).then_some(scope)
+        self.0.remove(&app).map(|(scope, _)| scope)
+    }
+
+    fn current(scope: crate::LaunchScope, live: crate::LaunchScope, app: AppId, preparation: Option<u64>) -> bool {
+        scope == live && scope.app_id == app && scope.owner != 0 && scope.login_epoch != 0 && scope.turn != 0
+            && scope.phase == crate::LaunchPhase::Spawn && preparation == Some(scope.turn)
+    }
+
+    fn take_terminal(&mut self, app: AppId, worker: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        live: crate::LaunchScope, preparation: Option<u64>, pending: bool, observed: bool) -> Option<crate::LaunchScope> {
+        let scope = self.take_worker(app, worker?)?;
+        (observed && pending && Self::current(scope, live, app, preparation)).then_some(scope)
+    }
+
+    fn take_started(&mut self, live: crate::LaunchScope, worker: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        preparations: &mut odin_stop::Preparations) -> Option<Event> {
+        let app = live.app_id;
+        let scope = self.take_worker(app, worker)?;
+        let turn = preparations.turn(app);
+        if turn == Some(scope.turn) { preparations.finish(app); }
+        (Self::current(scope, live, app, turn) && !worker.load(std::sync::atomic::Ordering::Acquire))
+            .then_some(Event::LaunchScoped { scope, outcome: crate::LaunchOutcome::Started })
     }
 }
 
@@ -4012,6 +4052,105 @@ mod w38_native_launch_terminals {
             assert!(state.last_error.is_none());
             assert!(ledger.take_terminal(42, Some(&run), s, Some(11), true, true).is_none());
         }
+    }
+
+    #[test]
+    fn w53_observed_external_start_retires_prior_native_foreground_and_scoped_start_seals_launch_outcome() {
+        // Only Gate::normal_exit_ready and revoke are exercised. Any attempt
+        // to inspect or signal processes is a failure, not a fake success.
+        struct LocalScope(AppId);
+        impl odin_stop::ExitProof for LocalScope {
+            fn exited(&self) -> bool { unreachable!() }
+        }
+        impl odin_stop::Owned for LocalScope {
+            type Process = Self;
+            fn app(&self) -> AppId { self.0 }
+            fn members(&self) -> Result<std::collections::BTreeSet<u32>, ()> { unreachable!() }
+            fn birth(&self, _: u32) -> Result<u64, ()> { unreachable!() }
+            fn pin(&self, _: u32) -> Result<Self, ()> { unreachable!() }
+            fn terminate(&self, _: &Self) -> Result<(), ()> { unreachable!() }
+        }
+        let a = Arc::new(AtomicBool::new(false));
+        let b = Arc::new(AtomicBool::new(false));
+        let routes = HashMap::from([(42, odin_stop::Gate::game(Some(LocalScope(42)))),
+            (43, odin_stop::Gate::legacy()), (44, odin_stop::Gate::game(Some(LocalScope(44))))]);
+        let mut reviews = StopReviewRegistry::default();
+        reviews.install(42, &a);
+        let old = reviews.ready(7, 9, 42, Some(&a)).unwrap();
+        reviews.install(43, &b);
+        let mut ui = state();
+        ui.apply(&Event::GameStarted { app_id: 42 });
+        ui.apply(&Event::StopReviewReady { ticket: old });
+        assert_eq!(ui.game_exit_status(42), crate::GameExitStatus::Available);
+        assert!(routes[&42].normal_exit_ready(42, Some(42)));
+        let (mut playing, mut hdr) = (Some(42), Some(Arc::new(())));
+        let lease = Arc::downgrade(hdr.as_ref().unwrap());
+        assert!(reviews.observe_external_start(7, 9, 43, Some(&a), &routes, &mut playing, &mut hdr,
+            |_| panic!("foreign worker retired foreground")).is_none());
+        assert_eq!((playing, reviews.ready), (Some(42), Some(old)));
+        assert!(lease.upgrade().is_some());
+        let mut retired = Vec::new();
+        assert_eq!(reviews.observe_external_start(7, 9, 43, Some(&b), &routes, &mut playing, &mut hdr,
+            |ticket| retired.push(ticket)), Some(None));
+        assert_eq!(retired, [Some(old)]);
+        assert_eq!((playing, reviews.ready), (None, None));
+        assert!(hdr.is_none() && lease.upgrade().is_none());
+        assert!(!routes[&42].normal_exit_ready(42, Some(42)));
+        assert!(routes[&44].normal_exit_ready(44, Some(44))); // unrelated gate survives
+        ui.apply(&Event::StopReviewRevoked { ticket: retired[0].unwrap() });
+        assert_eq!(ui.game_exit_status(42), crate::GameExitStatus::Unavailable);
+        ui.apply(&Event::GameStarted { app_id: 43 });
+        assert!(reviews.observe_external_start(7, 9, 43, Some(&b), &routes, &mut playing, &mut hdr,
+            |_| panic!("duplicate start retired foreground")).is_none());
+        let late = NativeLauncherTerminal { owner: 7, epoch: 9, app_id: 42,
+            reason: crate::NativeLauncherReason::Code(1) };
+        publish_game_stopped(42, Some(late), 7, 9, playing, false, |event| {
+            assert!(matches!(event, Event::GameStopped { app_id: 42 }));
+            ui.apply(&event);
+        });
+        assert_eq!(ui.playing, Some(43));
+        ui.apply(&Event::GameStopped { app_id: 43 });
+        assert_eq!(ui.playing, playing);
+
+        let s = scope(15);
+        let mut ledger = NativePendingLaunches::default();
+        let mut prep = odin_stop::Preparations::default();
+        let path = std::path::PathBuf::from("synthetic-copy");
+        begin(&mut ui, s);
+        ui.apply(&Event::LaunchPreparation(crate::LaunchPreparationReceipt {
+            ticket: crate::ShaderPreparationTicket { scope: s, worker: 1, connection: 1, canonical_copy: path.clone() },
+            stage: crate::LaunchPreparationStage::RuntimePreparing, skip: None, sequence: 1, selected_dir: path.clone(),
+        }));
+        assert!(ui.launch_preparation_for(42, &path).is_some());
+        prep.begin(42, 15, odin_stop::order());
+        ledger.bind(s, &a);
+        assert!(ledger.take_started(s, &b, &mut prep).is_none()); // do not consume the original binding
+        let terminal = ledger.take_started(s, &a, &mut prep).unwrap();
+        assert!(matches!(&terminal, Event::LaunchScoped { scope, outcome: Outcome::Started } if *scope == s));
+        ui.apply(&terminal);
+        assert!(ui.matches_applied_launch_outcome(&s, &Outcome::Started));
+        assert!(ui.launch_preparation_for(42, &path).is_none());
+        assert_eq!((ui.playing, prep.turn(42)), (None, None));
+        ui.apply(&Event::GameStarted { app_id: 42 });
+        assert!(ledger.take_started(s, &a, &mut prep).is_none());
+
+        let cancelled = scope(16);
+        prep.begin(42, 16, odin_stop::order());
+        begin(&mut ui, cancelled);
+        ledger.bind(cancelled, &a);
+        assert_eq!(prep.cancel(42, odin_stop::order()), Some(16));
+        ledger.retire(42); // CancelLaunch already sent its terminal scope.
+        ui.apply(&Event::LaunchScoped { scope: cancelled, outcome: Outcome::Cancelled });
+        prep.begin(42, 17, odin_stop::order());
+        assert!(ledger.take_started(cancelled, &a, &mut prep).is_none());
+        ui.apply(&Event::GameStarted { app_id: 42 }); // a recovered stop handle is not a new scoped Started
+        assert!(ui.matches_applied_launch_outcome(&cancelled, &Outcome::Cancelled));
+        assert_eq!(prep.turn(42), Some(17));
+
+        // An old binding on the same worker must not finish the successor's preparation.
+        ledger.bind(cancelled, &a);
+        assert!(ledger.take_started(scope(17), &a, &mut prep).is_none());
+        assert_eq!(prep.turn(42), Some(17));
     }
 
     #[test]
@@ -10725,6 +10864,24 @@ fn observe_cloud_source(
     (source, admitted)
 }
 
+// The worker and the actor must agree which reads have a recipient. An
+// initial launch failure can retain its source for fallback without publishing it.
+fn has_scoped_cloud_reader(requested: bool, choice: Option<&crate::CloudChoiceTicket>) -> bool {
+    crate::STANDALONE_ARM || requested || choice.is_some_and(|ticket| !ticket.revoked())
+}
+
+fn finished_cloud_source(observed: Option<crate::CloudReportSource>, started: bool, requested: bool,
+    choice: Option<&crate::CloudChoiceTicket>, initial_failure: bool) -> Option<crate::CloudReportSource> {
+    observed.filter(|source| started && source.still_current() && (has_scoped_cloud_reader(requested, choice) || initial_failure))
+}
+
+fn scoped_cloud_read_event(source: Option<&crate::CloudReportSource>, read: u64, request: Option<u64>,
+    choice: Option<&crate::CloudChoiceTicket>, report: &model::CloudReport) -> Option<Event> {
+    source.filter(|_| has_scoped_cloud_reader(request.is_some(), choice)).map(|source| Event::CloudSourceRead {
+        source: source.clone(), read, request, report: report.clone(),
+    })
+}
+
 fn choice_source_matches(source: Option<&crate::CloudReportSource>, dir: &std::path::Path) -> bool {
     source.is_none_or(|source| source.install_dir() == dir && source.still_current())
 }
@@ -10759,6 +10916,72 @@ fn w53_held_and_requested_choices_recapture_source_and_cancel_retires_it() {
     std::fs::create_dir(&dir).unwrap();
     let next = capture().unwrap();
     assert!(choice_source_matches(Some(&next), &dir));
+}
+
+#[cfg(all(test, not(all(target_os = "linux", target_arch = "aarch64"))))]
+#[test]
+fn w53_manual_choice_refresh_emits_paired_source_read_without_browse_request() {
+    use crate::cloud::ConflictChoice;
+    use crate::{CloudChoiceTicket, CloudReportSource, State};
+    let fixture = tempfile::tempdir().unwrap();
+    let dir = fixture.path();
+    let capture = || CloudReportSource::capture(7, 12, 77, dir);
+    let source = capture().unwrap();
+    let report = |changed| model::CloudReport {
+        app_id: 77, finished: 4, review_changed: changed, review: Some(Arc::new(())),
+        conflicts: vec![model::CloudConflict { name: "fixture".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let begin_read = |s: &mut State, read| {
+        s.apply(&Event::CloudSyncing { app_id: 77 });
+        s.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 12, app_id: 77, read });
+    };
+    let finish_read = |s: &mut State, read, report: &model::CloudReport| {
+        s.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+        s.apply(&Event::CloudQuotaReadFinished { owner: 7, epoch: 12, app_id: 77, read, limit: None });
+    };
+
+    for action in [ConflictChoice::KeepLocal, ConflictChoice::KeepCloud] {
+        let mut ui = State::default();
+        ui.apply(&Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+        ui.apply(&Event::LaunchEpoch { owner: 7, epoch: 12 });
+        ui.apply(&Event::Link(Link::Online));
+        let old = report(false);
+        begin_read(&mut ui, 1);
+        finish_read(&mut ui, 1, &old);
+        ui.apply(&scoped_cloud_read_event(Some(&source), 1, Some(18), None, &old).unwrap());
+        let (chosen, first) = ui.cloud_source_for_manual_review(77, dir, &old).unwrap();
+        assert_eq!(first, 1);
+        let ticket = CloudChoiceTicket::prepare(7, 12, None, &old).unwrap();
+        assert!(matches!(ticket.resolve_command(dir.into(), action, None),
+            Some(Command::ReviewCloudChoice { then_launch: None, .. })));
+        assert!(ticket.accept());
+        begin_read(&mut ui, 2);
+        assert!(ui.cloud_source_for_manual_review(77, dir, &old).is_none());
+
+        let (observed, admitted) = observe_cloud_source(false, None, false, Some(&chosen), capture);
+        let started = admitted && ticket.begin_io();
+        let verified = finished_cloud_source(observed, started, false, Some(&ticket), false);
+        let new = report(true);
+        finish_read(&mut ui, 2, &new);
+        assert!(ui.cloud_source_for_manual_review(77, dir, &new).is_none());
+        let paired = scoped_cloud_read_event(verified.as_ref(), 2, None, Some(&ticket), &new).unwrap();
+        assert!(matches!(&paired, Event::CloudSourceRead { request: None, read: 2, .. }));
+        ui.apply(&paired);
+        assert_eq!(ui.cloud_source_for_manual_review(77, dir, &new), Some((chosen.clone(), 2)));
+        assert!(ui.cloud_source_for_manual_review(77, dir, &old).is_none());
+        assert!(ui.cloud_source_for_manual_review(77, &dir.join("other"), &new).is_none());
+        assert!(finished_cloud_source(Some(chosen.clone()), false, false, Some(&ticket), false).is_none());
+
+        // An ordinary read or non-ARM initial-failure fallback alone is not a paired manual report.
+        assert!(finished_cloud_source(Some(chosen.clone()), true, false, None, false).is_none());
+        let fallback = finished_cloud_source(Some(chosen), true, false, None, true).unwrap();
+        assert!(scoped_cloud_read_event(Some(&fallback), 3, None, None, &new).is_none());
+        let revoked = CloudChoiceTicket::prepare(7, 12, None, &new).unwrap();
+        assert!(revoked.accept() && revoked.revoke());
+        assert!(!revoked.begin_io());
+        assert!(scoped_cloud_read_event(Some(&fallback), 3, None, Some(&revoked), &new).is_none());
+    }
 }
 
 /// Publish only metadata already fetched with the original live permit.
@@ -15496,11 +15719,16 @@ async fn online(
                     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                     LaunchUpdate::Observed(receipt) => {
                         if let Some(event) = receipt.take_for(st.stop_flags.get(&app_id)) {
-                            if matches!(&event, Event::GameStarted { app_id: id } if *id == app_id) {
-                                let eligible = st.stop_routes.get(&app_id)
-                                    .is_some_and(|gate| gate.normal_exit_ready(app_id, st.playing));
-                                let Some(ticket) = st.stop_reviews.observe_start(st.me, st.launch_epoch, app_id,
-                                    st.stop_flags.get(&app_id), eligible) else { continue; };
+                            if let Event::GameStarted { app_id: started } = &event {
+                                if *started != app_id { continue; }
+                                let online = st.link == Link::Online;
+                                let Some(ticket) = st.stop_reviews.observe_external_start(st.me, st.launch_epoch, app_id,
+                                    st.stop_flags.get(&app_id), &st.stop_routes, &mut st.playing, &mut st.native_hdr,
+                                    |revoked| {
+                                        if let Some(ticket) = revoked { sink(Event::StopReviewRevoked { ticket }); }
+                                        // Clear our previous native presence; never report the external game (#139).
+                                        if online { let _ = games_played(&conn, None); }
+                                    }) else { continue; };
                                 st.download_games.insert(app_id);
                                 st.refresh_active_throttle(sink);
                                 sink(event);
@@ -15555,13 +15783,12 @@ async fn online(
                         if st.pending_play.remove(&app_id) && st.running.contains_key(&app_id) {
                             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                             {
-                                st.native_pending_launches.retire(app_id);
-                                preparations.finish(app_id);
-                                if let Some(worker) = st.stop_flags.get(&app_id).cloned() {
-                                    st.install_stop_route(app_id, odin_stop::Gate::game(target), &worker, sink);
-                                } else {
-                                    // No valid worker means no review or process authority.
-                                    continue;
+                                let Some(worker) = st.stop_flags.get(&app_id).cloned() else { continue };
+                                st.install_stop_route(app_id, odin_stop::Gate::game(target), &worker, sink);
+                                let live = st.launch_scope(app_id, crate::LaunchPhase::Spawn);
+                                if scoped_observer && let Some(event) = st.native_pending_launches.take_started(live, &worker, &mut preparations) {
+                                    // Cancel recovery can restore ordinary Stop, but not a retired launch ticket.
+                                    sink(event);
                                 }
                             }
                             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -21259,8 +21486,7 @@ impl Online {
                     }
                 }
             };
-            let source = observed.filter(|source| started && source.still_current()
-                && (crate::STANDALONE_ARM || request.is_some() || (initial_launch && initial_failure)));
+            let source = finished_cloud_source(observed, started, request.is_some(), choice.as_ref(), initial_launch && initial_failure);
             let _ = tx.send(CloudUpdate::Finished {
                 generation, owner, login_epoch, read, applied_limit, initial_failure: initial_launch && initial_failure,
                 source, request, permit, guard,
@@ -21470,10 +21696,7 @@ impl Online {
         }
         let limit = if matches!(&work, CloudWork::Sync(Mode::Check, ..))
             && !failed && !changed_review && permit.valid() { applied_limit } else { None };
-        let scoped_report = source.clone().filter(|_| crate::STANDALONE_ARM || request.is_some())
-            .map(|source| Event::CloudSourceRead {
-            source, read, request: request.as_ref().map(|(_, request)| *request), report: report.clone(),
-        });
+        let scoped_report = scoped_cloud_read_event(source.as_ref(), read, request.as_ref().map(|(_, id)| *id), choice.as_ref(), &report);
         let conflict_notice = (initial_conflict_check && copy_current && !cancelled
             && permit.valid() && self.link == Link::Online && !failed && conflict
             && !changed_review && report.finished != 0 && report.uploaded == 0
