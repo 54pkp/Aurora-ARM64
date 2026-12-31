@@ -1151,6 +1151,7 @@ pub(crate) fn is_local_art_uri(uri: &str) -> bool {
 
 pub(crate) fn is_registered_uri(uri: &str) -> bool {
     !is_local_art_uri(uri) || KNOWN.lock().ok().is_some_and(|known| known.source_for(uri).is_some())
+        || shortcut_registered(uri).is_some()
 }
 
 /// Read-only paint validation: never schedule a source probe, mark demand, or
@@ -1169,6 +1170,211 @@ pub(crate) fn preview_registration_matches(app: model::AppId, kind: &str, uri: O
                 && slot.ready.is_none() && slot.capacity_hint.is_none()),
         }
     })
+}
+
+// A shortcut cover is not Steam app artwork. The same numeric ID can belong to
+// unrelated shortcuts, owners and logins. Only the Library that owns the exact
+// row may introduce a source. No loader accepts a path supplied by a URI.
+pub(crate) fn shortcut_cover_store() -> Option<PathBuf> {
+    #[cfg(windows)]
+    { std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))
+        .filter(|v| !v.is_empty()).map(|dir| PathBuf::from(dir).join("aurora").join("custom-covers")) }
+    #[cfg(not(windows))]
+    { std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".local/share")))
+        .map(|dir| dir.join("aurora/custom-covers")) }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ShortcutCoverSource {
+    // Includes publisher identity (not just app ID), or Aurora's instance key.
+    pub entity: String,
+    pub revision: u64,
+    pub selected: Option<PathBuf>,
+    pub user_selected: bool,
+    pub store: Option<PathBuf>,
+    pub grid: Option<(PathBuf, u32)>,
+    pub grid_fallback: bool,
+}
+
+const SHORTCUT_BYTES: u64 = 8 * 1024 * 1024;
+const SHORTCUT_ROWS: usize = 256;
+type ShortcutSession = (u64, u64); // exact Steam owner and login epoch
+struct ShortcutImage {
+    body: Bytes, size: egui::Vec2, ext: &'static str,
+    readers: Mutex<Vec<egui::Context>>,
+}
+static SHORTCUT_URIS: LazyLock<Mutex<HashMap<String, std::sync::Weak<ShortcutImage>>>> =
+    LazyLock::new(Default::default);
+
+fn shortcut_registered(uri: &str) -> Option<Arc<ShortcutImage>> {
+    SHORTCUT_URIS.lock().ok()?.get(uri)?.upgrade()
+}
+struct ShortcutLease { uri: String, image: Arc<ShortcutImage> }
+impl Drop for ShortcutLease {
+    fn drop(&mut self) {
+        if let Ok(mut map) = SHORTCUT_URIS.lock() { map.remove(&self.uri); }
+        let readers = self.image.readers.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
+        for ctx in readers {
+            // Both the sized decoder and bounded texture loader forget variants of the base.
+            ctx.forget_image(&self.uri);
+            ctx.request_repaint();
+        }
+    }
+}
+struct ShortcutEntry {
+    source: ShortcutCoverSource,
+    id: u64,
+    working: bool,
+    checked: bool,
+    touched: Instant,
+    recheck: Instant,
+    ready: Option<ShortcutLease>,
+}
+#[derive(Default)]
+struct ShortcutBook { session: Option<ShortcutSession>, slots: HashMap<egui::Id, ShortcutEntry> }
+#[derive(Default)]
+pub(crate) struct ShortcutCovers(Arc<Mutex<ShortcutBook>>);
+struct ShortcutRead {
+    book: std::sync::Weak<Mutex<ShortcutBook>>, session: ShortcutSession,
+    row: egui::Id, id: u64, source: ShortcutCoverSource, wake: Option<Wake>,
+}
+
+fn read_shortcut_image(source: &ShortcutCoverSource, owner: u64) -> Option<ShortcutImage> {
+    use sha2::{Digest as _, Sha256};
+    let owned_dir = source.store.as_ref().map(|root| root.join(local::shortcuts::plugin_shortcut_owner_tag(owner)));
+    let grid = source.grid.as_ref().filter(|(root, app)| root.is_absolute() && *app != 0 && owner as u32 != 0)
+        .map(|(root, app)| (root.join("userdata").join((owner as u32).to_string()).join("config").join("grid"), *app));
+    let grid_names = |app| ["p", ""].into_iter().flat_map(move |suffix|
+        ["png", "jpg", "jpeg", "webp"].into_iter().map(move |ext| format!("{app}{suffix}.{ext}")));
+    let read = |path: &Path, by_grid: bool| -> Option<ShortcutImage> {
+        let raw = path.to_str()?;
+        if raw.len() > 4096 || raw.chars().any(char::is_control) || !path.is_absolute()
+            || path.components().any(|c| matches!(c, Component::ParentDir)) { return None; }
+        #[cfg(windows)]
+        if !matches!(path.components().next(), Some(Component::Prefix(p)) if
+            matches!(p.kind(), std::path::Prefix::Disk(_))) { return None; }
+        let sensitive = ["/proc", "/sys", "/dev", "/etc", "/run"];
+        if sensitive.iter().any(|prefix| path.starts_with(prefix)) { return None; }
+        let in_private = path.components().any(|c| c.as_os_str().to_str().is_some_and(|v| v.eq_ignore_ascii_case("custom-covers")));
+        let in_userdata = path.components().any(|c| c.as_os_str().to_str().is_some_and(|v| v.eq_ignore_ascii_case("userdata")));
+        let in_owner_grid = grid.as_ref().is_some_and(|(dir, app)| path.parent() == Some(dir.as_path())
+            && grid_names(*app).any(|name| path.file_name().is_some_and(|leaf| leaf == name.as_str())));
+        let private = in_private && owned_dir.as_deref().is_some_and(|dir| path.parent() == Some(dir));
+        if (in_private && !private) || (in_userdata && !in_owner_grid)
+            || (!private && !in_owner_grid && (by_grid || !source.user_selected)) { return None; }
+        let ext = approved_ext(&path.extension()?.to_str()?.to_ascii_lowercase())?;
+        let bytes = read_verified_art_source(path, SHORTCUT_BYTES)?;
+        if private {
+            let digest = Sha256::digest(&bytes);
+            let name: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+            if path.file_stem()?.to_str()? != name { return None; }
+        }
+        let (w,h) = decode_validated_dimensions(&bytes, expected_format(ext)?)?;
+        Some(ShortcutImage { body: Bytes::from(bytes), size: egui::vec2(w as f32, h as f32), ext, readers: Default::default() })
+    };
+    source.selected.as_deref().and_then(|path| read(path, false)).or_else(|| {
+        if !source.grid_fallback { return None; }
+        let (dir, app) = grid.as_ref()?;
+        grid_names(*app).find_map(|leaf| read(&dir.join(leaf), true))
+    })
+}
+
+impl ShortcutRead {
+    fn run(self) {
+        let Some(book) = self.book.upgrade() else { return };
+        let current = |b: &ShortcutBook| b.session == Some(self.session)
+            && b.slots.get(&self.row).is_some_and(|s| s.id == self.id && s.working);
+        if !book.lock().is_ok_and(|b| current(&b)) { return; }
+        let image = read_shortcut_image(&self.source, self.session.0);
+        {
+            let Ok(mut b) = book.lock() else { return };
+            if !current(&b) { return; }
+            let slots = &mut b.slots;
+            let same = slots[&self.row].ready.as_ref().zip(image.as_ref()).is_some_and(|(old,new)|
+                old.image.ext == new.ext && old.image.body[..] == new.body[..]);
+            let slot = slots.get_mut(&self.row).expect("matched current request");
+            slot.working = false;
+            slot.checked = true;
+            slot.recheck = Instant::now() + REVALIDATE;
+            if !same {
+                slot.ready.take();
+                if let Some(image) = image {
+                    // Bound compressed residency independently from the single worker and its queue.
+                    // Evict old leases, never repoint a URI at different bytes.
+                    while slots.values().filter_map(|s| s.ready.as_ref()).map(|l| l.image.body.len())
+                        .sum::<usize>() + image.body.len() > MAX_CACHED_BYTES
+                    {
+                        let Some(key) = slots.iter().filter(|(_,s)| s.ready.is_some())
+                            .min_by_key(|(_,s)| s.touched).map(|(k,_)| *k) else { break };
+                        slots.get_mut(&key).expect("resident slot").ready.take();
+                    }
+                    let identity = (ticket(), self.id, self.session, self.row);
+                    let uri = format!("{PREFIX}{:016x}{:016x}.{}", TOKEN_A.hash_one(identity), TOKEN_B.hash_one(identity), image.ext);
+                    let image = Arc::new(image);
+                    if let Ok(mut map) = SHORTCUT_URIS.lock() {
+                        map.insert(uri.clone(), Arc::downgrade(&image));
+                        slots.get_mut(&self.row).expect("matched slot").ready = Some(ShortcutLease { uri, image });
+                    }
+                }
+            }
+        }
+        if let Some(wake) = self.wake { wake.repaint(); }
+    }
+}
+static SHORTCUT_READS: LazyLock<SyncSender<ShortcutRead>> = LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ShortcutRead>(16);
+    let _ = std::thread::Builder::new().name("shortcut-cover-read".into()).spawn(move ||
+        while let Ok(job) = rx.recv() { job.run(); });
+    tx
+});
+impl ShortcutCovers {
+    #[cfg(test)]
+    pub(crate) fn settled(&self, row: egui::Id) -> bool {
+        self.0.lock().is_ok_and(|b| b.slots.get(&row).is_none_or(|s| s.checked && !s.working && s.recheck > Instant::now()))
+    }
+
+    pub(crate) fn bind(&self, session: Option<(u64, u64)>) {
+        if let Ok(mut b) = self.0.lock() {
+            if b.session != session { b.slots.clear(); b.session = session; }
+        }
+    }
+    pub(crate) fn retire(&self, row: egui::Id) {
+        if let Ok(mut b) = self.0.lock() { b.slots.remove(&row); }
+    }
+    pub(crate) fn retain(&self, live: &std::collections::HashSet<egui::Id>) {
+        if let Ok(mut b) = self.0.lock() { b.slots.retain(|k,_| live.contains(k)); }
+    }
+    pub(crate) fn lookup(&self, owner: u64, row: egui::Id, source: ShortcutCoverSource,
+        ctx: Option<&egui::Context>) -> Option<String> {
+        let wake = PAINT.with(|s| s.borrow().last().cloned()).or_else(|| ctx.map(Wake::from_context));
+        let mut b = self.0.lock().ok()?;
+        let session = b.session.filter(|&(o,e)| o == owner && o != 0 && e != 0)?;
+        if source.selected.is_none() && (!source.grid_fallback || source.grid.is_none()) { b.slots.remove(&row); return None; }
+        let now = Instant::now();
+        if b.slots.get(&row).is_none_or(|s| s.source != source) {
+            if b.slots.len() >= SHORTCUT_ROWS && !b.slots.contains_key(&row) {
+                let victim = b.slots.iter().filter(|(_,s)| !s.working)
+                    .min_by_key(|(_,s)| s.touched).map(|(k,_)| *k)?;
+                b.slots.remove(&victim);
+            }
+            b.slots.insert(row, ShortcutEntry { source, id: ticket(), working: false, checked: false,
+                touched: now, recheck: now, ready: None });
+        }
+        let slot = b.slots.get_mut(&row)?;
+        slot.touched = now;
+        let uri = slot.ready.as_ref().map(|l| l.uri.clone());
+        if !slot.working && now >= slot.recheck {
+            let job = ShortcutRead { book: Arc::downgrade(&self.0), session, row, id: slot.id,
+                source: slot.source.clone(), wake: wake.clone() };
+            if SHORTCUT_READS.try_send(job).is_ok() { slot.working = true; }
+            else { slot.recheck = now + QUEUE_BACKOFF; }
+        }
+        let wait = if slot.working { QUEUE_BACKOFF } else { slot.recheck.saturating_duration_since(now) };
+        drop(b);
+        if let Some(wake) = wake { wake.ctx.request_repaint_after_for(wait, wake.view); }
+        uri
+    }
 }
 
 pub(crate) fn install(ctx: &egui::Context) {
@@ -1195,9 +1401,20 @@ struct LocalArt;
 impl BytesLoader for LocalArt {
     fn id(&self) -> &str { egui::generate_loader_id!(LocalArt) }
 
-    fn load(&self, _: &egui::Context, uri: &str) -> BytesLoadResult {
+    fn load(&self, ctx: &egui::Context, uri: &str) -> BytesLoadResult {
         if !uri.starts_with(PREFIX) {
             return Err(LoadError::NotSupported);
+        }
+        // Serialize observer registration with revocation, then return only immutable bytes.
+        if let Ok(map) = SHORTCUT_URIS.lock()
+            && let Some(image) = map.get(uri).and_then(std::sync::Weak::upgrade) {
+            let mut readers = image.readers.lock().map_err(|_| LoadError::Loading("shortcut cover unavailable".into()))?;
+            if !readers.contains(ctx) {
+                if readers.len() >= 8 { return Err(LoadError::Loading("shortcut cover context limit".into())); }
+                readers.push(ctx.clone());
+            }
+            let mime = match image.ext { "png" => "image/png", "webp" => "image/webp", _ => "image/jpeg" };
+            return Ok(BytesPoll::Ready { size: Some(image.size), bytes: image.body.clone(), mime: Some(mime.into()) });
         }
         let known = KNOWN.lock().map_err(|_| LoadError::Loading("local artwork unavailable".into()))?;
         let source = known.source_for(uri)
@@ -1329,6 +1546,95 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(2, 2).write_to(&mut out, image::ImageFormat::Png).unwrap();
         out.into_inner()
+    }
+
+    #[test]
+    fn m33x_shortcut_admission_owner_hash_grid_format_and_missing() {
+        use sha2::{Digest as _, Sha256};
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let owner = model::account_to_steam_id(7231);
+        let foreign = model::account_to_steam_id(7232);
+        let bytes = png();
+        let digest = Sha256::digest(&bytes);
+        let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+        let store = root.join("custom-covers");
+        let owned = store.join(local::shortcuts::plugin_shortcut_owner_tag(owner));
+        std::fs::create_dir_all(&owned).unwrap();
+        let good = owned.join(format!("{hex}.png"));
+        std::fs::write(&good, &bytes).unwrap();
+        let mut source = ShortcutCoverSource { entity: "synthetic-row".into(), revision: 1,
+            selected: Some(good.clone()), user_selected: false, store: Some(store.clone()),
+            grid: Some((root.to_owned(), 71)), grid_fallback: false };
+        let image = read_shortcut_image(&source, owner).expect("matching, intact content-addressed file");
+        assert_eq!(&image.body[..], bytes.as_slice());
+        assert_eq!(image.size, egui::vec2(2.0,2.0));
+        source.user_selected = true;
+        assert!(read_shortcut_image(&source, foreign).is_none(), "an explicit choice cannot cross owners");
+
+        let wrong = owned.join("00000000000000000000000000000000.png");
+        std::fs::write(&wrong, &bytes).unwrap();
+        source.selected = Some(wrong);
+        assert!(read_shortcut_image(&source, owner).is_none(), "private hash mismatch");
+        let loose = root.join("art.png");
+        std::fs::write(&loose, &bytes).unwrap();
+        source.selected = Some(loose.clone());
+        source.user_selected = false;
+        assert!(read_shortcut_image(&source, owner).is_none(), "publisher metadata cannot open a loose file");
+        source.user_selected = true;
+        assert!(read_shortcut_image(&source, owner).is_some(), "explicit, exact loose choice");
+        let jpeg = root.join("art.jpg");
+        std::fs::write(&jpeg, &bytes).unwrap();
+        source.selected = Some(jpeg);
+        assert!(read_shortcut_image(&source, owner).is_none(), "PNG bytes behind JPEG extension");
+        std::fs::write(&loose, &bytes[..bytes.len()-4]).unwrap();
+        source.selected = Some(loose);
+        assert!(read_shortcut_image(&source, owner).is_none(), "truncated but superficially valid PNG");
+        source.selected = Some(root.join("missing.png"));
+        assert!(read_shortcut_image(&source, owner).is_none());
+
+        let grid = root.join("userdata").join((owner as u32).to_string()).join("config").join("grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let portrait = grid.join("71p.png");
+        std::fs::write(&portrait, &bytes).unwrap();
+        source.selected = None;
+        assert!(read_shortcut_image(&source, owner).is_none(), "clear does not use grid");
+        source.user_selected = false;
+        source.grid_fallback = true;
+        assert!(read_shortcut_image(&source, owner).is_some(), "current owner and app grid");
+        assert!(read_shortcut_image(&source, foreign).is_none(), "same app different owner");
+        source.selected = Some(portrait);
+        source.grid_fallback = false;
+        source.grid = Some((root.to_owned(), 72));
+        source.user_selected = true;
+        assert!(read_shortcut_image(&source, owner).is_none(), "wrong app in current owner's grid");
+    }
+
+    #[test]
+    fn m33x_shortcut_late_worker_does_not_rebind_after_relogin() {
+        let book = ShortcutCovers::default();
+        let owner = model::account_to_steam_id(7311);
+        let row = egui::Id::unique("synthetic-m33x-row");
+        let old = (owner, 40);
+        let next = (owner, 42);
+        let source = ShortcutCoverSource { entity: "fixture".into(), revision: 1, selected: None,
+            user_selected: false, store: None, grid: None, grid_fallback: false };
+        book.bind(Some(old));
+        let id = ticket();
+        let make_slot = |id| ShortcutEntry { source: source.clone(), id, working: true, checked: false,
+            touched: Instant::now(), recheck: Instant::now(), ready: None };
+        book.0.lock().unwrap().slots.insert(row, make_slot(id));
+        let stale = ShortcutRead { book: Arc::downgrade(&book.0), session: old, row, id, source: source.clone(), wake: None };
+        book.bind(None);
+        book.bind(Some(next));
+        let fresh_id = ticket();
+        book.0.lock().unwrap().slots.insert(row, make_slot(fresh_id));
+        stale.run();
+        let guard = book.0.lock().unwrap();
+        assert_eq!(guard.session, Some(next));
+        let current = &guard.slots[&row];
+        assert!(current.working && !current.checked && current.ready.is_none());
+        assert_eq!(current.id, fresh_id, "old completion must not clear the new request");
     }
 
     fn fixture(app: model::AppId) -> (tempfile::TempDir, PathBuf) {

@@ -1569,6 +1569,10 @@ struct CustomGame {
     /// preserved on idempotent re-import).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     custom_cover: Option<String>,
+    // Importing a publisher icon or saving unrelated title/launch fields is not
+    // permission to open a loose file. Only an explicit cover change sets this binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picked_cover_binding: Option<String>,
     /// Optional user tags configured in Aurora (preserved on idempotent re-import).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
@@ -1797,7 +1801,17 @@ impl CustomGame {
             values: self.property_values(),
         }
     }
+    fn mark_picked_cover(&mut self) {
+        let Some((owner, path)) = self.owner_account_id.filter(|o| *o != 0).zip(self.custom_cover.as_ref()) else {
+            self.picked_cover_binding = None;
+            return;
+        };
+        let entity = self.shortcut_entity.clone().unwrap_or_else(|| self.property_fingerprint());
+        self.picked_cover_binding = Some(shortcut_property_digest(&("picked-cover", owner, &entity, path)));
+        self.shortcut_entity = Some(entity);
+    }
     fn apply_properties(&mut self, entity: String, revision: u64, values: ShortcutPropertyValues) {
+        let changed_cover = self.custom_cover.as_ref() != values.cover.as_ref().and_then(Option::as_ref);
         if self.collection_import_owner.is_none() {
             self.collection_import_owner = self.visible_import_owner.filter(|owner| Some(*owner) == self.owner_account_id);
         }
@@ -1815,6 +1829,7 @@ impl CustomGame {
         self.custom_cover = values.cover.flatten();
         self.shortcut_entity = Some(entity);
         self.shortcut_revision = revision;
+        if changed_cover { self.mark_picked_cover(); }
     }
 }
 
@@ -2117,8 +2132,8 @@ pub(crate) struct ShortcutRow {
     pub(crate) key: egui::Id,
     pub(crate) name: String,
     pub(crate) running: bool,
-    /// Resolved `file://` URL when a valid local custom cover exists on disk;
-    /// `None` if unset or the file is missing (safe fallback).
+    /// An opaque, versioned native capability, never an OS path. Missing or
+    /// not-yet-verified artwork falls back to the standard shortcut tile.
     pub(crate) custom_cover: Option<String>,
 }
 
@@ -4747,6 +4762,9 @@ pub struct Library {
     custom: Vec<CustomGame>,
     shortcut_property_book: ShortcutPropertyBook,
     plugin_shortcuts: PluginShortcutCache,
+    shortcut_covers: crate::local_art::ShortcutCovers,
+    #[cfg(test)]
+    shortcut_cover_store_fixture: Option<PathBuf>,
     running_shortcuts: Arc<Mutex<ShortcutLaunches>>,
     shortcut_lease_lifetime: Arc<()>,
     /// Index into `custom` when a non-Steam game is open.
@@ -4980,6 +4998,10 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
+            self.shortcut_covers.bind(None);
+        }
         match event {
             client::Event::LaunchEpoch { owner, .. } if *owner == ctx.state.steam_id => self.retire_family_requests(),
             client::Event::InventoryAccess { owner, key }
@@ -5770,6 +5792,7 @@ impl Extension for Library {
     }
 
     fn tick(&mut self, ctx: &mut Ctx) {
+        self.bind_shortcut_art(ctx.state);
         self.finish_uninstalls(ctx);
         self.sync_plugin_shortcuts_for_ctx(ctx, false);
         if crate::offline_ui::session_owner(ctx.state).is_some() && ctx.state.online() {
@@ -7864,6 +7887,7 @@ impl Library {
                 collection_import_owner: import_owner,
                 owner_account_id: owner,
                 custom_cover: (!s.icon.trim().is_empty()).then_some(s.icon),
+                picked_cover_binding: None,
                 tags: Vec::new(),
                 collections: Vec::new(),
                 shortcut_entity: entity,
@@ -8635,6 +8659,72 @@ impl Library {
             .collect()
     }
 
+    fn owned_shortcut_cover_store(&self) -> Option<PathBuf> {
+        #[cfg(test)]
+        if let Some(root) = &self.shortcut_cover_store_fixture { return Some(root.clone()); }
+        crate::local_art::shortcut_cover_store()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_shortcut_cover_owner(&mut self, owner: u64, fixture: &std::path::Path) {
+        self.account = Some(owner);
+        self.set_plugin_shortcuts_config_root(fixture.join("config"));
+        self.shortcut_cover_store_fixture = Some(fixture.join("custom-covers"));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn synthetic_shortcut_cover_settled(&self, row: egui::Id) -> bool {
+        self.shortcut_covers.settled(row)
+    }
+
+    fn bind_shortcut_art(&self, state: &client::State) {
+        let session = crate::offline_ui::session_owner(state)
+            .filter(|owner| Some(*owner) == self.account && state.launch_epoch != 0)
+            .map(|owner| (owner, state.launch_epoch));
+        self.shortcut_covers.bind(session);
+    }
+
+    fn plugin_native_cover(&self, entry: &PluginShortcutEntry) -> Option<String> {
+        let (entity, fingerprint) = Self::plugin_property_identity(entry);
+        let record = self.plugin_property_record(entry);
+        let override_path = record.and_then(|r| r.values.cover.as_ref());
+        let selected = match override_path {
+            Some(path) => path.as_deref(),
+            None => (!entry.shortcut.icon.trim().is_empty()).then_some(entry.shortcut.icon.as_str()),
+        };
+        // An explicit clear/override suppresses publisher and grid fallback.
+        let grid = (self.plugin_shortcuts.vdf_owner == Some(entry.owner))
+            .then(|| self.plugin_shortcuts.vdf_steam_root.clone()).flatten()
+            .map(|root| (root, entry.shortcut.app_id));
+        self.shortcut_covers.lookup(entry.owner, entry.key(), crate::local_art::ShortcutCoverSource {
+            entity: format!("{entity}:{fingerprint}"), revision: record.map_or(0, |r| r.revision),
+            selected: selected.map(PathBuf::from), user_selected: override_path.is_some(),
+            store: self.owned_shortcut_cover_store(), grid, grid_fallback: override_path.is_none(),
+        }, self.egui.as_ref())
+    }
+
+    fn custom_native_cover(&self, game: &CustomGame) -> Option<String> {
+        let owner = game.owner_account_id?;
+        let key = game.key();
+        let Some(path) = &game.custom_cover else { self.shortcut_covers.retire(key); return None };
+        let fingerprint = game.property_fingerprint();
+        let entity = game.shortcut_entity.as_deref().unwrap_or(&fingerprint);
+        let approved = game.picked_cover_binding.as_ref().is_some_and(|proof|
+            *proof == shortcut_property_digest(&("picked-cover", owner, entity, path)));
+        let imported = game.collection_import_owner == Some(owner) || game.visible_import_owner == Some(owner)
+            || game.prefix_owner == Some(owner);
+        let grid = (imported && self.plugin_shortcuts.vdf_owner == Some(owner))
+            .then(|| self.plugin_shortcuts.vdf_steam_root.clone()).flatten().zip(game.steam_app_id);
+        self.shortcut_covers.lookup(owner, key, crate::local_art::ShortcutCoverSource {
+            entity: format!("{entity}:{fingerprint}"), revision: game.shortcut_revision,
+            selected: Some(path.into()), user_selected: approved, store: self.owned_shortcut_cover_store(),
+            grid, grid_fallback: false,
+        }, self.egui.as_ref())
+    }
+
+    // Preserve the original metadata-only compatibility checks without using
+    // raw file URLs as production renderer capabilities.
+    #[cfg(test)]
     fn plugin_shortcut_cover_url(&self, entry: &PluginShortcutEntry) -> Option<String> {
         if let Some(override_path) = self.plugin_property_record(entry).and_then(|record| record.values.cover.as_ref()) {
             return local::shortcuts::resolve_cover_url(override_path.as_deref());
@@ -8773,11 +8863,18 @@ impl Library {
         values: ShortcutPropertyValues,
         active_catalog: Option<&[(Option<String>, String)]>,
     ) -> Result<egui::Id, &'static str> {
+        // Most unit projections intentionally avoid touching any store. The native
+        // re-entry regression opts into the real writer using its own private fixture.
+        #[cfg(test)]
+        let isolated = self.shortcut_cover_store_fixture.as_ref().and_then(|p| p.parent())
+            .map(|root| root.join("properties"));
         self.commit_shortcut_properties_with_catalog(expected, values, active_catalog, |before, after| {
             #[cfg(not(test))]
             before.commit(&client::store::config_dir(), after).map_err(|_| "Could not save shortcut properties.")?;
             #[cfg(test)]
-            let _ = (before, after);
+            if let Some(dir) = isolated.as_deref() {
+                before.commit(dir, after).map_err(|_| "Could not save shortcut properties.")?;
+            }
             Ok(())
         })
     }
@@ -8876,10 +8973,12 @@ impl Library {
             local_update = Some((index, next));
             key
         };
+        let cover_changed = values.cover != expected.values.cover || next_key != expected.key;
         next_book.records.insert(expected.entity.clone(), ShortcutPropertyRecord {
             owner: expected.owner, plugin: expected.plugin, revision, anchors, values,
         });
         persist(&self.shortcut_property_book, &next_book)?;
+        if cover_changed { self.shortcut_covers.retire(expected.key); }
         self.shortcut_property_book = next_book;
         if let Some((index, next)) = local_update {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -8980,12 +9079,14 @@ impl Library {
             if !previous.plugin_wrappers.empty() || !game.plugin_wrappers.empty() {
                 self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            if game.custom_cover != previous.custom_cover { game.mark_picked_cover(); }
             *previous = game;
             Ok(index)
         } else {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !game.plugin_wrappers.empty() { self.wrappers_dirty.store(true, std::sync::atomic::Ordering::Relaxed); }
             game.property_instance = ShortcutPropertyInstance::default();
+            if game.custom_cover.is_some() { game.mark_picked_cover(); }
             self.custom.push(game);
             Ok(self.custom.len() - 1)
         }
@@ -9074,6 +9175,22 @@ impl Library {
     }
 
     pub(crate) fn shortcut_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
+        self.bind_shortcut_art(ctx.state);
+        let rows = self.project_shortcut_rows(ctx, Self::plugin_native_cover, Self::custom_native_cover);
+        self.shortcut_covers.retain(&rows.iter().map(|r| r.key).collect());
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shortcut_metadata_rows(&mut self, ctx: &Ctx) -> Vec<ShortcutRow> {
+        self.project_shortcut_rows(ctx, Self::plugin_shortcut_cover_url,
+            |_, g| local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()))
+    }
+
+    fn project_shortcut_rows(&mut self, ctx: &Ctx,
+        plugin_cover: fn(&Self, &PluginShortcutEntry) -> Option<String>,
+        custom_cover: fn(&Self, &CustomGame) -> Option<String>,
+    ) -> Vec<ShortcutRow> {
         if ctx.state.account == "demo" {
             return Vec::new();
         }
@@ -9096,7 +9213,7 @@ impl Library {
                 key,
                 name: entry.display_name(),
                 running: running.entries.contains_key(&key),
-                custom_cover: self.plugin_shortcut_cover_url(entry),
+                custom_cover: plugin_cover(self, entry),
             }
         });
         let custom_rows = self
@@ -9109,7 +9226,7 @@ impl Library {
                     key,
                     name: g.name.clone(),
                     running: running.entries.contains_key(&key),
-                    custom_cover: local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()),
+                    custom_cover: custom_cover(self, g),
                 }
             });
         plugin_rows.chain(custom_rows).collect()
@@ -9384,7 +9501,8 @@ impl Library {
             return;
         };
         let resolved = self.resolve_plugin_shortcut_launch(&entry);
-        let cover_url = self.plugin_shortcut_cover_url(&entry);
+        self.bind_shortcut_art(ctx.state);
+        let cover_url = self.plugin_native_cover(&entry);
         let display_name = entry.display_name();
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
@@ -9440,9 +9558,10 @@ impl Library {
             return;
         };
         let mut remove = false;
+        self.bind_shortcut_art(ctx.state);
         ui.add_space(28.0);
         w::centered(ui, 900.0, 32.0, |ui| {
-            if let Some(cover_url) = local::shortcuts::resolve_cover_url(g.custom_cover.as_deref()) {
+            if let Some(cover_url) = self.custom_native_cover(&g) {
                 let (rect, _) = ui.allocate_exact_size(vec2(160.0, 240.0), egui::Sense::hover());
                 if !w::paint_cover(ui, rect, &cover_url, t.corner()) {
                     ui.painter().rect_filled(rect, t.corner(), t.raised);
@@ -21100,7 +21219,7 @@ mod w95_a2_plugin_shortcut_hardening_tests {
 
         {
             let ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
-            let rows = library.shortcut_rows(&ctx);
+            let rows = library.shortcut_metadata_rows(&ctx);
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].name, "melonDS");
             assert!(rows[0].custom_cover.as_deref().is_some_and(|u| u.ends_with("melonDS_icon.png")));

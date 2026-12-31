@@ -186,31 +186,18 @@ fn discover_cover_roots() -> Vec<CoverRoot> {
 }
 
 fn aurora_custom_covers_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .filter(|v| !v.is_empty())
-            .map(|dir| PathBuf::from(dir).join("aurora").join("custom-covers"))
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(data) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(data).join("aurora").join("custom-covers"));
-        }
-        std::env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(|home| PathBuf::from(home).join(".local").join("share").join("aurora").join("custom-covers"))
-    }
+    crate::local_art::shortcut_cover_store()
 }
 
 // Never offer the Aurora cover store as a source to another account's
 // picker. Existing associations remain readable through the normal library.
 fn in_private_cover_store(path: &Path) -> bool {
-    aurora_custom_covers_dir().is_some_and(|root| {
-        path.starts_with(&root)
-            || std::fs::canonicalize(root).is_ok_and(|canonical| path.starts_with(canonical))
-    })
+    in_private_cover_store_at(path, aurora_custom_covers_dir().as_deref())
+}
+
+fn in_private_cover_store_at(path: &Path, root: Option<&Path>) -> bool {
+    root.is_some_and(|root| path.starts_with(root)
+        || std::fs::canonicalize(root).is_ok_and(|canonical| path.starts_with(canonical)))
 }
 
 fn owner_cover_store(root: &Path, owner: u64) -> Option<PathBuf> {
@@ -277,6 +264,15 @@ fn read_cover_source(
     allowed_roots: &[PathBuf],
     expected: Option<CoverSourceVersion>,
 ) -> Result<(Vec<u8>, &'static str), &'static str> {
+    read_cover_source_in(path, allowed_roots, expected, aurora_custom_covers_dir().as_deref())
+}
+
+fn read_cover_source_in(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    expected: Option<CoverSourceVersion>,
+    private_store: Option<&Path>,
+) -> Result<(Vec<u8>, &'static str), &'static str> {
     if is_denied_cover_path(path) {
         return Err("Invalid cover image path.");
     }
@@ -294,7 +290,7 @@ fn read_cover_source(
         return Err("Cover image path must point to an image file.");
     }
     let canon = std::fs::canonicalize(path).map_err(|_| "Invalid cover image path.")?;
-    if is_denied_cover_path(&canon) || in_private_cover_store(&canon) {
+    if is_denied_cover_path(&canon) || in_private_cover_store_at(&canon, private_store) {
         return Err("Invalid cover image path.");
     }
     let Some(matching_root) = allowed_roots.iter().find(|r| canon.starts_with(r)) else {
@@ -340,10 +336,21 @@ fn publish_cover_to_aurora_store(
     store_dir: &Path,
     expected: Option<CoverSourceVersion>,
 ) -> Result<PathBuf, &'static str> {
+    publish_cover_to_aurora_store_in(source, allowed_roots, store_dir, expected,
+        aurora_custom_covers_dir().as_deref())
+}
+
+fn publish_cover_to_aurora_store_in(
+    source: &Path,
+    allowed_roots: &[PathBuf],
+    store_dir: &Path,
+    expected: Option<CoverSourceVersion>,
+    private_store: Option<&Path>,
+) -> Result<PathBuf, &'static str> {
     if is_denied_cover_path(store_dir) || is_steam_grid_or_vdf_path(store_dir) {
         return Err("Invalid cover image path.");
     }
-    let (bytes, ext) = read_cover_source(source, allowed_roots, expected)?;
+    let (bytes, ext) = read_cover_source_in(source, allowed_roots, expected, private_store)?;
     let digest = Sha256::digest(&bytes);
     let mut hex = String::with_capacity(32);
     for b in &digest[..16] {
@@ -8411,6 +8418,202 @@ mod tests {
         assert_eq!(Sha256::digest(&disk_bytes).as_slice(), vdf_hash.as_slice());
     }
 
+    // Production native bytes/image/texture loaders, synthetic files only. Neither
+    // renderer gets a texture handle, filesystem URL, or picker preview from the test.
+    #[test]
+    fn m33x_shortcut_cover_native_card_detail_replace_clear_failed_save_and_relogin() {
+        use crate::builtin::library::{Library, ShortcutRow};
+        use crate::bigpicture::steam_ui::primitives::{sp_capsule_card, SpCapsuleStyle};
+        use crate::bigpicture::focus::Hit;
+        use egui::{Color32, TextureId};
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let property_dir = root.join("properties");
+        std::fs::create_dir(&property_dir).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&property_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let a = model::account_to_steam_id(9101);
+        let b = model::account_to_steam_id(9102);
+        let red = [171, 25, 83];
+        let green = [19, 173, 87];
+        let blue = [37, 69, 199];
+        let palette = [red, green, blue].map(|[r,g,b]| Color32::from_rgb(r,g,b));
+
+        // Select from the same synthetic source path twice; the persisted
+        // Aurora leaf follows its bytes, not the source filename or app ID.
+        let stage = |owner, rgb: [u8;3]| {
+            let picked = root.join("same-source.png");
+            image::RgbImage::from_pixel(20, 30, image::Rgb(rgb)).save(&picked).unwrap();
+            let store = root.join("custom-covers");
+            let dir = owner_cover_store(&store, owner).unwrap();
+            let allowed = [std::fs::canonicalize(root).unwrap()];
+            let version = CoverSourceVersion::of(&picked.symlink_metadata().unwrap()).unwrap();
+            publish_cover_to_aurora_store_in(&picked, &allowed, &dir, Some(version), Some(&store)).unwrap()
+        };
+        let mut lib = Library::default();
+        let select_owner = |lib: &mut Library, owner| {
+            lib.synthetic_shortcut_cover_owner(owner, root);
+            let app = 31337;
+            let _ = lib.import_shortcuts(vec![Shortcut {
+                app_id: app, name: "Synthetic cover".into(), exe: "/synthetic/no-launch".into(), ..Default::default()
+            }]);
+            lib.resolve_shortcut_launch_by_app_id(app).unwrap().key
+        };
+        let state_for = |owner, epoch| {
+            let mut state = client::State::default();
+            state.phase = client::state::Phase::LoggedIn;
+            state.steam_id = owner;
+            state.account = "synthetic".into();
+            state.launch_epoch = epoch;
+            state
+        };
+        let rows = |lib: &mut Library, state: &client::State| {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let local = local::LocalState { steam_root: root.join("steam"), ..Default::default() };
+            let theme = ui::Theme::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let cx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            lib.shortcut_rows(&cx)
+        };
+        let native = || {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            egui_extras::install_image_loaders(&ctx);
+            crate::local_art::install(&ctx);
+            crate::sized_images::SizedLoader::install(&ctx);
+            crate::image_cache::install_bounded_texture_loader(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            (ctx, FrameTextures::default())
+        };
+        fn walk(shape: &egui::Shape, ids: &mut Vec<TextureId>, brushes: &mut Vec<TextureId>) {
+            match shape {
+                egui::Shape::Rect(rect) => if let Some(brush) = &rect.brush {
+                    ids.push(brush.fill_texture_id); brushes.push(brush.fill_texture_id);
+                },
+                egui::Shape::Mesh(mesh) => ids.push(mesh.texture_id),
+                egui::Shape::Vec(parts) => for part in parts { walk(part, ids, brushes); },
+                _ => {}
+            }
+        }
+        let replay = |lib: &mut Library, state: &client::State,
+                      native: &mut (egui::Context, FrameTextures), expected: Option<Color32>| {
+            let (ctx, textures) = native;
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0));
+            let theme = ui::Theme::default();
+            let mut bp = BigPicture::default();
+            let mut last_uri = None;
+            for detail in [false, true] {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    let mut projected = false;
+                    let mut settled = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let projected_rows = rows(lib, state);
+                        let [row]: &[ShortcutRow] = projected_rows.as_slice() else { return };
+                        projected = true;
+                        settled = lib.synthetic_shortcut_cover_settled(row.key);
+                        last_uri = row.custom_cover.clone();
+                        if detail {
+                            if let Some(target) = lib.resolve_shortcut_launch_by_key(row.key) {
+                                let visit = ShortcutVisit { owner: state.steam_id, key: row.key, nonce: 7,
+                                    login: state.launch_epoch, launch_epoch: state.launch_epoch };
+                                bp.focus.begin(ui, None, false);
+                                let _ = draw_shortcut_detail_body(&mut bp, ui, ShortcutDetailUi {
+                                    theme: &theme, scale: 1.0, view: screen, pad: 12.0,
+                                    stick_scroll: 0.0, online: false, scope_open: false,
+                                }, 12.0, 20.0, &visit, "detail", row, &target, None, DetailLeptonStop::NONE);
+                            }
+                        } else {
+                            // Exact card primitive called by both passes of draw_non_steam_grid.
+                            let urls: Vec<&str> = row.custom_cover.as_deref().into_iter().collect();
+                            sp_capsule_card(ui, Rect::from_min_size(pos2(40.0, 40.0), vec2(120.0, 180.0)),
+                                &urls, &Hit { focused: false, glow: 0.0, activated: false, response: None },
+                                SpCapsuleStyle::default(), 1.0);
+                        }
+                    });
+                    let seen = textures.with_frame(&mut out, |frame, output| {
+                        let mut ids = Vec::new();
+                        let mut brushes = Vec::new();
+                        for shape in &output.shapes { walk(&shape.shape, &mut ids, &mut brushes); }
+                        let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                        let marker = |id| {
+                            let image = frame.image(id)?;
+                            palette.iter().copied().find(|color| !image.pixels.is_empty()
+                                && image.pixels.iter().all(|pixel| pixel == color))
+                        };
+                        let mut seen = false;
+                        for id in ids {
+                            if let Some(color) = marker(id) {
+                                assert_eq!(Some(color), expected, "retired/foreign pixels on detail={detail}");
+                                assert!(meshes.iter().any(|mesh| matches!(&mesh.primitive,
+                                    egui::epaint::Primitive::Mesh(m) if m.texture_id == id && !m.indices.is_empty())));
+                                if !detail { assert!(brushes.contains(&id), "Library card lost its real texture brush"); }
+                                seen = true;
+                            }
+                        }
+                        seen
+                    });
+                    assert!(projected, "exact synthetic owner/row disappeared");
+                    if seen || (expected.is_none() && settled && last_uri.is_none()) { break; }
+                    assert!(Instant::now() < deadline, "no matching native pixels: detail={detail}, expected={expected:?}");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            last_uri
+        };
+
+        let key_a = select_owner(&mut lib, a);
+        let first = stage(a, red);
+        lib.set_shortcut_cover(key_a, first.to_str()).unwrap();
+        let state_a = state_for(a, 31);
+        // Context is deliberately created after persistence.
+        let mut native_a = native();
+        let old = replay(&mut lib, &state_a, &mut native_a, Some(palette[0])).unwrap();
+        assert!(!old.contains("same-source") && !old.contains("custom-covers"));
+        let second = stage(a, green);
+        assert_ne!(first, second);
+        let metadata = property_dir.join("shortcut-properties-v1.json");
+        let saved = std::fs::read(&metadata).unwrap();
+        std::fs::write(&metadata, b"incomplete fixture write").unwrap();
+        assert_eq!(lib.set_shortcut_cover(key_a, second.to_str()), Err("Could not save shortcut properties."));
+        assert_eq!(std::fs::read(&metadata).unwrap(), b"incomplete fixture write", "failed Save must not overwrite it");
+        assert_eq!(replay(&mut lib, &state_a, &mut native_a, Some(palette[0])).as_deref(), Some(old.as_str()));
+        std::fs::write(&metadata, &saved).unwrap();
+        lib.set_shortcut_cover(key_a, second.to_str()).unwrap();
+        assert!(!crate::local_art::is_registered_uri(&old));
+        let next = replay(&mut lib, &state_a, &mut native_a, Some(palette[1])).unwrap();
+        assert_ne!(next, old);
+        let key_b = select_owner(&mut lib, b);
+        let state_b = state_for(b, 32);
+        assert_eq!(replay(&mut lib, &state_b, &mut native_a, None), None);
+        assert!(!crate::local_art::is_registered_uri(&next));
+        // Even a saved exact path to A's private hash is never a B capability.
+        lib.set_shortcut_cover(key_b, second.to_str()).unwrap();
+        assert_eq!(replay(&mut lib, &state_b, &mut native_a, None), None);
+        let other = stage(b, blue);
+        lib.set_shortcut_cover(key_b, other.to_str()).unwrap();
+        let foreign = replay(&mut lib, &state_b, &mut native_a, Some(palette[2])).unwrap();
+        assert_eq!(select_owner(&mut lib, a), key_a);
+        let again = state_for(a, 33);
+        let mut cold = native();
+        let fresh = replay(&mut lib, &again, &mut cold, Some(palette[1])).unwrap();
+        assert_ne!(fresh, next);
+        assert!(!crate::local_art::is_registered_uri(&foreign));
+        lib.set_shortcut_cover(key_a, None).unwrap();
+        assert_eq!(replay(&mut lib, &again, &mut cold, None), None);
+        assert!(!crate::local_art::is_registered_uri(&fresh));
+        // Consume release frames on both original Contexts with their own persistent caches.
+        for (ctx, textures) in [&mut native_a, &mut cold] {
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            textures.finish(&mut out);
+        }
+    }
+
     #[test]
     fn l05_08_bigpicture_custom_cover_updates_aurora_metadata_without_touching_vdf() {
         use crate::builtin::library::Library;
@@ -8457,27 +8660,27 @@ mod tests {
 
         // Set cover1
         assert!(apply_cover_update(&mut lib, key, Some(&cover1.to_string_lossy())).is_ok());
-        assert!(lib.shortcut_rows(&ctx)[0].custom_cover.as_deref().is_some_and(|u| u.starts_with("file:///")));
+        assert!(lib.shortcut_metadata_rows(&ctx)[0].custom_cover.as_deref().is_some_and(|u| u.starts_with("file:///")));
 
         // Change to cover2
         assert!(apply_cover_update(&mut lib, key, Some(&cover2.to_string_lossy())).is_ok());
-        let url2 = lib.shortcut_rows(&ctx)[0].custom_cover.clone().unwrap();
+        let url2 = lib.shortcut_metadata_rows(&ctx)[0].custom_cover.clone().unwrap();
         assert!(url2.ends_with("cover2.jpg"));
 
         // Missing file falls back cleanly to None
         std::fs::remove_file(&cover2).unwrap();
-        assert_eq!(lib.shortcut_rows(&ctx)[0].custom_cover, None);
+        assert_eq!(lib.shortcut_metadata_rows(&ctx)[0].custom_cover, None);
 
         // Clear cover
         assert_eq!(apply_cover_update(&mut lib, key, None).unwrap(), None);
-        assert_eq!(lib.shortcut_rows(&ctx)[0].custom_cover, None);
+        assert_eq!(lib.shortcut_metadata_rows(&ctx)[0].custom_cover, None);
 
         // Save/load preserves Aurora metadata only and never mutates Steam's shortcuts.vdf
         assert!(apply_cover_update(&mut lib, key, Some(&cover1.to_string_lossy())).is_ok());
         let saved = lib.save().unwrap();
         let mut reloaded = Library::default();
         reloaded.load(&saved);
-        assert!(reloaded.shortcut_rows(&ctx)[0].custom_cover.is_some());
+        assert!(reloaded.shortcut_metadata_rows(&ctx)[0].custom_cover.is_some());
         assert_eq!(Sha256::digest(&std::fs::read(&vdf).unwrap()).as_slice(), vdf_hash.as_slice());
     }
 
