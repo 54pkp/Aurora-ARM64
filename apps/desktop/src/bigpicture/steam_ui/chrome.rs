@@ -1655,17 +1655,8 @@ pub(crate) fn reserved_footer_height(
     let steam_skin = bp.is_steam_skin();
     let high_contrast = chrome_high_contrast(bp);
     let standard = launcher_footer_view_scale(bp, ui, screen, scale, steam_skin, high_contrast);
-    let base = standard.map_or_else(|| footer_height(screen, scale),
-        |css| standard_launcher_footer_height(screen, css));
     let text_factor = launcher_footer_text_factor(bp, ui.ctx());
-    if text_factor <= 1.0 || !primitives::rect_is_finite(screen) || !screen.is_positive() {
-        base
-    } else {
-        // Preserve all stock 100% coordinates. Give larger captions/keys
-        // vertical room in the same reserve used by page, material and hits.
-        let s = primitives::sanitize_scale(standard.unwrap_or(scale));
-        (base + 18.0 * s * (text_factor - 1.0)).min(screen.height() * 0.25)
-    }
+    footer_height_with_text(screen, standard.unwrap_or(scale), text_factor, standard.is_some())
 }
 
 #[derive(Clone)]
@@ -3862,8 +3853,14 @@ pub(in crate::bigpicture) fn gap6_keyboard_unit(bp: &mut BigPicture, ui: &Ui, sc
     if !eligible || !primitives::rect_is_finite(screen) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
-    // Use the adaptive legend when the fixed keyboard hints have no room.
-    footer_flow::unit(screen.width(), footer_height(screen, scale), paint::MIN_HIT_TARGET_PX)
+    // Derive the keyboard bar unit from the same root-calibrated reserved footer
+    // height across Home/Library/Detail, normalizing physical DPR so 1080p at
+    // 1.42x/2.0x keeps identical physical proportions to 1080p @ 1.0x.
+    let ppp = ui.ctx().pixels_per_point();
+    let dpr = if ppp.is_finite() && ppp > 0.0 { ppp } else { 1.0 };
+    let bar_h = reserved_footer_height(bp, ui, screen, scale);
+    footer_flow::unit(screen.width() * dpr, bar_h * dpr, paint::MIN_HIT_TARGET_PX)
+        .map(|unit_px| unit_px / dpr)
 }
 
 fn detail_row_footer_select(bp: &BigPicture, ui: &Ui, page: &Page) -> Option<bool> {
@@ -4015,8 +4012,15 @@ fn draw_gap6_keyboard_footer(
     } else { gap6_keyboard_unit(bp, ui, screen, s, keyboard) };
     let Some(u) = profile else { return false; };
     let bar_h = reserved_footer_height(bp, ui, screen, s);
-    let text_factor = if sort { 1.0 } else { launcher_footer_text_factor(bp, ui.ctx()) };
-    let font = w::font(29.0 * u * text_factor);
+    let text_factor = if sort {
+        1.0
+    } else {
+        header_text_factor(launcher_footer_text_factor(bp, ui.ctx()))
+    };
+    let key_h = (45.0 * u * text_factor).min(bar_h * 0.85);
+    let max_font_size = (29.0 * u * text_factor)
+        .min(key_h * (29.0 / 45.0))
+        .min(bar_h * 0.56);
     let library_footer = if library && !overlay {
         if bp.library_search_open || !super::super::handoff::focused(ui.ctx()) { return false; }
         let Some(footer) = super::library::gap6_library_footer(ui, bp.steam_library_tab, bp.focus.current)
@@ -4042,18 +4046,38 @@ fn draw_gap6_keyboard_footer(
             Key::Select => ("Enter", t!("Select"), Some(Press::A)),
             Key::Back => ("Esc", t!("Back"), Some(Press::B)),
         };
-    let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
-    let separator = width("+") + 8.0;
-    let Some(slots) = footer_flow::fitted_slots(
-        library_footer.is_some_and(|footer| footer.filter_sort), options, bar.width() / u, |key| {
-        let (cap,label,_) = command(key);
-        let cap_text = if key == Key::Menu && home_chord.is_some() {
-            gap6_chord_span(cap, separator, width) - 18.0 // fitted_slots adds the outer cap padding
-        } else {
-            width(cap)
+    let filter_sort = library_footer.is_some_and(|footer| footer.filter_sort);
+    let mut chosen = None;
+    for step in [1.0_f32, 0.90, 0.80, 0.72, 0.64] {
+        let candidate_font = w::font((max_font_size * step).max(1.0));
+        let (separator, slots) = {
+            let width = |v: &str| {
+                p.layout_no_wrap(v.to_owned(), candidate_font.clone(), Color32::WHITE).size().x / u
+            };
+            let separator = width("+") + 8.0;
+            let slots = footer_flow::fitted_slots(
+                filter_sort,
+                options,
+                bar.width() / u,
+                |key| {
+                    let (cap, label, _) = command(key);
+                    let cap_text = if key == Key::Menu && home_chord.is_some() {
+                        gap6_chord_span(cap, separator, width) - 18.0 // fitted_slots adds the outer cap padding
+                    } else {
+                        width(cap)
+                    };
+                    (cap_text, width(label))
+                },
+            );
+            (separator, slots)
         };
-        (cap_text,width(label))
-    }) else { return false; };
+        if let Some(slots) = slots {
+            chosen = Some((candidate_font, separator, slots));
+            break;
+        }
+    }
+    let Some((font, separator, slots)) = chosen else { return false; };
+    let width = |v: &str| p.layout_no_wrap(v.to_owned(), font.clone(), Color32::WHITE).size().x / u;
     let odin = Some(if home { PageChrome::Home } else if library { PageChrome::Library } else { PageChrome::Detail });
     publish_footer_footprint(bp, ui, bar, text_factor);
     let scope = footer_action_scope(bp, ui.ctx());
@@ -4075,7 +4099,6 @@ fn draw_gap6_keyboard_footer(
         let detail_select_key = key == Key::Select && detail_select.is_some();
         if detail_select_key && detail_select == Some(false) { continue; }
         let (cap,label,press) = command(key);
-        let key_h = (45.0 * u * text_factor).min(bar.height());
         let key_rect = Rect::from_min_size(pos2(x(l), cy - key_h * 0.5), vec2(kw * u, key_h));
         let hit = Rect::from_min_max(pos2(x(l),bar.top()),pos2(x(r),bar.bottom()))
             .intersect(ui.clip_rect());
@@ -8378,8 +8401,12 @@ mod tests {
                             let top = reserved_header_height(&mut bp, ui, screen, page_scale, false);
                             let bottom = reserved_footer_height(&mut bp, ui, screen, page_scale);
                             assert!((top - header_height_with_text(screen, expected, text)).abs() < 1.0e-3);
-                            assert!((bottom - (standard_launcher_footer_height(screen, expected)
-                                + 18.0 * expected * (text - 1.0))).abs() < 1.0e-3);
+                            assert!((bottom - footer_height_with_text(screen, expected, text, true)).abs() < 1.0e-3);
+                            assert!(bottom <= screen.height() * FOOTER_MAX_SCREEN_HEIGHT_SHARE + 1.0e-3);
+                            if text > 1.0 {
+                                assert!(bottom < standard_launcher_footer_height(screen, expected)
+                                    + 18.0 * expected * (text - 1.0));
+                            }
                             if let Some((old_top, old_bottom)) = heights {
                                 assert_eq!((top, bottom), (old_top, old_bottom));
                             }
@@ -8391,7 +8418,7 @@ mod tests {
                         assert_eq!(root_launcher_geometry_scale(ui.ctx()).is_some(), text == 1.0);
                         let (top, bottom) = heights.unwrap();
                         if let Some((old_top, old_bottom)) = previous {
-                            assert!(top > old_top && bottom > old_bottom);
+                            assert!(top > old_top && bottom >= old_bottom);
                         }
                         previous = Some((top, bottom));
                     });
@@ -8406,6 +8433,210 @@ mod tests {
             });
             textures.finish(&mut out);
         }
+    }
+
+    #[test]
+    fn m30zo_footer_height_stays_bounded_under_142x_manual_150_and_text_150() {
+        use crate::bigpicture::{
+            steam_skin_switch::ActiveSkin,
+            system::display_ergonomics::ViewScalePreference::{Auto, Manual},
+        };
+
+        let root = egui::ViewportId::ROOT;
+        for (phys_w, phys_h, ppp) in [
+            (1920.0_f32, 1080.0_f32, 1.0_f32),
+            (1920.0, 1080.0, 1.42),
+            (1920.0, 1080.0, 2.0),
+            (1280.0, 800.0, 1.0),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            install_chrome_footer_test_fonts(&ctx);
+            let ctx_handle = ctx.clone();
+            let _vp = ctx_handle.viewport_id();
+            let _pass = ctx_handle.cumulative_pass_nr();
+
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(phys_w / ppp, phys_h / ppp));
+            let base = (phys_w / 1920.0).min(phys_h / 1080.0);
+            let modes = [
+                (Auto { restore: 1.0 }, (base * 1.38).clamp(0.55, 3.0) / ppp, true),
+                (Manual(1.0), (base * 1.38 * 1.0).clamp(0.55, 3.0) / ppp, false),
+                (Manual(1.25), (base * 1.38 * 1.25).clamp(0.55, 3.0) / ppp, false),
+                (Manual(1.5), (base * 1.38 * 1.5).clamp(0.55, 3.0) / ppp, false),
+                (Manual(1.5), 3.0 / ppp, false),
+            ];
+
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.settings.set_accessibility_for_test(Default::default());
+
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang, || {
+                    for &(mode, picture, is_auto) in &modes {
+                        for text in [1.0_f32, 1.25, 1.5] {
+                            let mut raw = egui::RawInput {
+                                focused: true,
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            };
+                            raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                            let mut out = ctx_handle.run_ui(raw, |ui| {
+                                publish_root_launcher_geometry_with_text(
+                                    ui.ctx(), screen, Some(mode), picture, text,
+                                );
+                                let mut shared_bot = None;
+                                let mut shared_gap6 = None;
+                                for (page, page_scale) in [
+                                    (Page::Tab(Tab::Home), picture * (5.0 / 6.0)),
+                                    (Page::Tab(Tab::Library), picture),
+                                    (Page::Game(570), picture),
+                                    (Page::Settings, picture),
+                                ] {
+                                    bp.stack = vec![page.clone()];
+                                    let top_h = reserved_header_height(&mut bp, ui, screen, page_scale, false);
+                                    let bot_h = reserved_footer_height(&mut bp, ui, screen, page_scale);
+                                    let phys_bot = bot_h * ppp;
+                                    assert!(
+                                        phys_bot <= phys_h * FOOTER_MAX_SCREEN_HEIGHT_SHARE + 1.0e-2
+                                            && phys_bot < 90.0,
+                                        "footer bloated to {phys_bot}px on {phys_w}x{phys_h}@{ppp} {mode:?} text={text} {page:?}"
+                                    );
+                                    if phys_w == 1920.0 && phys_h == 1080.0 && is_auto && text == 1.0 {
+                                        assert!(
+                                            (phys_bot - 58.93).abs() < 1.0e-2,
+                                            "Auto 100% 1080p footer drifted to {phys_bot}px at ppp={ppp}"
+                                        );
+                                    }
+                                    if let Some(prev) = shared_bot {
+                                        assert!((bot_h - prev).abs() < 1.0e-4);
+                                    } else {
+                                        shared_bot = Some(bot_h);
+                                    }
+                                    // Body viewport and bottom focus ring preserve breathing room above footer.
+                                    let bar = launcher_footer_rect(screen, bot_h);
+                                    let view = Rect::from_min_max(
+                                        pos2(screen.left(), screen.top() + top_h),
+                                        pos2(screen.right(), screen.bottom() - bot_h),
+                                    );
+                                    assert!((view.bottom() - bar.top()).abs() < 1.0e-3);
+                                    assert!(view.height() >= screen.height() * 0.72);
+                                    let inset = 8.0 / ppp;
+                                    let focus_card = Rect::from_min_max(
+                                        pos2(view.left() + inset, (view.bottom() - inset - 48.0 / ppp).max(view.top())),
+                                        pos2(view.right() - inset, view.bottom() - inset),
+                                    );
+                                    let focus_ring = focus_card.expand(3.0 / ppp);
+                                    assert!(focus_ring.bottom() <= bar.top() - 4.0 / ppp);
+
+                                    if !matches!(page, Page::Settings) {
+                                        let u = gap6_keyboard_unit(&mut bp, ui, screen, page_scale, true);
+                                        if let Some(prev_u) = shared_gap6 {
+                                            assert_eq!(u, prev_u, "gap6 unit diverged across pages");
+                                        } else {
+                                            shared_gap6 = Some(u);
+                                        }
+                                    }
+                                }
+                            });
+                            textures.finish(&mut out);
+                        }
+                    }
+
+                    // gap6 keyboard footer must never overflow fitted_slots and silently abort
+                    // at handheld Manual 150% + Text 150% across Home (Shift+Tab) and Detail.
+                    let manual150_picture = (base * 1.38 * 1.5).clamp(0.55, 3.0) / ppp;
+                    for (page, page_scale, chord) in [
+                        (Page::Tab(Tab::Home), manual150_picture * (5.0 / 6.0), Some("Shift+Tab")),
+                        (Page::Game(570), manual150_picture, None),
+                    ] {
+                        bp.stack = vec![page.clone()];
+                        let mut raw = egui::RawInput {
+                            focused: true,
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+                        let mut painted_bar = Rect::NOTHING;
+                        let mut drew_gap6 = false;
+                        let mut out = ctx_handle.run_ui(raw, |ui| {
+                            publish_root_launcher_geometry_with_text(
+                                ui.ctx(), screen, Some(Manual(1.5)), manual150_picture, 1.5,
+                            );
+                            sync_footer_session(ui.ctx(), &mut bp, (7, 1, 1));
+                            let h = reserved_footer_height(&mut bp, ui, screen, page_scale);
+                            painted_bar = launcher_footer_rect(screen, h);
+                            drew_gap6 = draw_gap6_keyboard_footer(
+                                &mut bp, ui, screen, &page, (page_scale, 1.0, true), None, chord,
+                            );
+                        });
+                        textures.finish(&mut out);
+                        assert!(
+                            drew_gap6,
+                            "gap6 keyboard footer silently aborted on {phys_w}x{phys_h}@{ppp} {lang:?} {page:?}"
+                        );
+                        let shapes = collect_shapes(&out.shapes);
+                        let caps: Vec<Rect> = shapes.iter().filter_map(|s| match s {
+                            egui::Shape::Rect(r) if r.fill == Color32::WHITE && painted_bar.contains_rect(r.rect) => {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        }).collect();
+                        assert!(!caps.is_empty(), "expected painted white gap6 keycaps");
+                        assert!(caps.iter().all(|r| r.height() < painted_bar.height() - 1.0e-2));
+                        assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                            if painted_bar.expand(0.51).contains_rect(t.visual_bounding_rect()))));
+                    }
+                });
+            }
+
+            // German (de) long labels on live footer under Manual 150% + Text 150%.
+            let manual150_picture = (base * 1.38 * 1.5).clamp(0.55, 3.0) / ppp;
+            let de_hints = [
+                (Press::Guide, "Systemeinstellungen".to_owned()),
+                (Press::Start, "Optionen".to_owned()),
+                (Press::A, "Auswahl bestätigen".to_owned()),
+                (Press::B, "Zurück".to_owned()),
+            ];
+            bp.stack = vec![Page::Settings];
+            let mut raw = egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&root).unwrap().native_pixels_per_point = Some(ppp);
+            let mut de_bar = Rect::NOTHING;
+            let mut out = ctx_handle.run_ui(raw, |ui| {
+                publish_root_launcher_geometry_with_text(
+                    ui.ctx(), screen, Some(Manual(1.5)), manual150_picture, 1.5,
+                );
+                let h = reserved_footer_height(&mut bp, ui, screen, manual150_picture);
+                de_bar = launcher_footer_rect(screen, h);
+                draw_footer_items(&mut bp, ui, manual150_picture, screen, true, 1.0, &de_hints);
+            });
+            textures.finish(&mut out);
+            assert!(de_bar.height() * ppp <= phys_h * FOOTER_MAX_SCREEN_HEIGHT_SHARE + 1.0e-2);
+            let shapes = collect_shapes(&out.shapes);
+            for expected in ["AUSWAHL BESTÄTIGEN", "ZURÜCK"] {
+                assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t)
+                    if t.galley.job.text == expected
+                        && de_bar.expand(0.51).contains_rect(t.visual_bounding_rect()))),
+                    "de footer missing/clipped {expected} on {phys_w}x{phys_h}@{ppp}");
+            }
+        }
+
+        // Compact width <= 720 keeps the 44pt touch floor intact.
+        let compact = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(compact), ..Default::default() }, |ui| {
+            for s in [0.67_f32, 1.0, 1.5] {
+                assert!(reserved_footer_height(&mut bp, ui, compact, s) >= paint::MIN_HIT_TARGET_PX);
+            }
+        });
+        textures.finish(&mut out);
     }
 
     #[test]

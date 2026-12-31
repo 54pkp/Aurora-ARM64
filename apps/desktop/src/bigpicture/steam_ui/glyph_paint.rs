@@ -121,6 +121,10 @@ fn draw_fitted_badge_text(p: &Painter, rect: Rect, label: &str, mut font: FontId
     for _ in 0..4 {
         let galley = p.layout_no_wrap(label.to_owned(), font.clone(), ink);
         let anchor = Align2::CENTER_CENTER.anchor_size(center, galley.size()).min;
+        if !rect_is_finite(galley.mesh_bounds) {
+            p.galley(anchor, galley, ink);
+            return;
+        }
         let bounds = galley.mesh_bounds.translate(anchor.to_vec2());
         if room.contains_rect(bounds) {
             p.galley(anchor, galley, ink);
@@ -199,12 +203,11 @@ pub(crate) fn measure_glyph(
     glyph: SteamGlyph,
     family: GlyphFamily,
     height: f32,
-    scale: f32,
+    _scale: f32,
 ) -> f32 {
     if !height.is_finite() || height <= 0.0 {
         return 0.0;
     }
-    let s = sanitize_scale(scale);
     match glyph {
         SteamGlyph::Steam => {
             let label = steam_pill_label(family);
@@ -245,7 +248,7 @@ pub(crate) fn measure_glyph(
                 _ => unreachable!(),
             };
             let font = w::font_bold((height * 0.48).max(6.0));
-            let pad = (10.0 * s).max(height * 0.45);
+            let pad = height * 0.45;
             (text_width(p, cap, font) + pad).max(height)
         }
     }
@@ -955,8 +958,22 @@ pub(crate) fn paint_glyph(
     }
 }
 
-fn footer_label_bounds(galley:&Galley)->Rect {
-    Rect::from_min_size(Pos2::ZERO,galley.size()).union(galley.mesh_bounds)
+#[inline]
+pub(super) fn bounded_label_rect(size: egui::Vec2, mesh_bounds: Rect) -> Rect {
+    let logical = if size.x.is_finite() && size.y.is_finite() && size.x >= 0.0 && size.y >= 0.0 {
+        Rect::from_min_size(Pos2::ZERO, size)
+    } else {
+        Rect::from_min_size(Pos2::ZERO, vec2(0.0, 0.0))
+    };
+    if rect_is_finite(mesh_bounds) {
+        logical.union(mesh_bounds)
+    } else {
+        logical
+    }
+}
+
+fn footer_label_bounds(galley: &Galley) -> Rect {
+    bounded_label_rect(galley.size(), galley.mesh_bounds)
 }
 
 /// Measure total logical width of a `.ActionButtonLegend` prompt
