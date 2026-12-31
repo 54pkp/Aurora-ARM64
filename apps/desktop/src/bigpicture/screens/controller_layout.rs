@@ -5126,6 +5126,9 @@ struct DpadRows {
     behavior: String,
     bindings: [String; 4],
     native: [bool; 4],
+    // A missing direction is known empty only in the exact declared inputs
+    // object, not from the absence of a legacy_map entry on its own.
+    declared_empty: [bool; 4],
     // The existing key editor edits the default legacy preset only.
     base_editable: bool,
 }
@@ -5146,6 +5149,7 @@ impl DpadRows {
             behavior: t!("Source layout unavailable").into(),
             bindings: std::array::from_fn(|_| t!("Unknown").into()),
             native: [false; 4],
+            declared_empty: [false; 4],
             base_editable: false,
         };
         let Some(doc) = doc else { return out; };
@@ -5212,11 +5216,42 @@ impl DpadRows {
             } else if group_action {
                 out.bindings[i] = t!("Game action (native Steam Input)").into();
             } else if group.obj("inputs").is_some_and(|inputs| inputs.get(input).is_none()) {
+                out.declared_empty[i] = true;
                 out.bindings[i] = t!("Unbound").into();
             }
         }
         out
     }
+}
+
+/// The editor may contain an actual new draft override: prefer the same
+/// legacy output caption as before (including explicit disabled bindings).
+/// For an absent *D-pad* output use the very same exact group proof as the
+/// row, not a localized string comparison or an invented default binding.
+fn key_binding_value(doc: &LayoutDocument, control: client::Control) -> String {
+    let value = doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
+        .map(|v| v.display_label()).collect::<Vec<_>>().join(", "))
+        .filter(|v| !v.is_empty());
+    if let Some(value) = value {
+        return value;
+    }
+    if let Some(i) = DPAD_KEYS.iter().position(|&key| key == control) {
+        // Read the current draft, so removing an override can reveal a
+        // proved empty direction again. Invalid/ambiguous layouts retain
+        // Unknown rather than becoming an empty or inherited binding.
+        let rows = DpadRows::read(Some(doc));
+        if rows.base_editable && rows.declared_empty[i] && !rows.native[i] {
+            t!("Unbound").into()
+        } else {
+            t!("Unknown").into()
+        }
+    } else {
+        t!("Default").into()
+    }
+}
+
+fn key_current_binding_note(doc: &LayoutDocument, control: client::Control) -> String {
+    format!("{}: {}", t!("Current binding"), key_binding_value(doc, control))
 }
 
 fn selected_set_is_base(doc: &LayoutDocument, name: &str) -> bool {
@@ -6617,9 +6652,14 @@ fn visit(bp: &BigPicture, f: &Frame, game: AppId) -> Option<Visit> {
 }
 
 fn note(ui: &Ui, f: &Frame, y: &mut f32, label: &str) {
-    let r = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y), label,
-        w::font(18.0 * f.s), f.t.text_dim, f.view.width() - 2.0 * f.pad, 4);
-    *y = r.bottom() + 10.0 * f.s;
+    paint_editor_note(ui.painter(), f.view, f.pad, f.s, f.t.text_dim, y, label);
+}
+
+fn paint_editor_note(p: &egui::Painter, view: Rect, pad: f32, scale: f32,
+    ink: egui::Color32, y: &mut f32, label: &str) {
+    let r = paint::wrapped(p, pos2(view.left() + pad, *y), label,
+        w::font(18.0 * scale), ink, view.width() - 2.0 * pad, 4);
+    *y = r.bottom() + 10.0 * scale;
 }
 
 fn is_file_layout(choice: &BindingChoice) -> bool {
@@ -14132,10 +14172,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     if saved == BindingChoice::Auto && picker.key_base.as_ref() == Some(&LayoutDocument::automatic()) {
                         note(ui, f, &mut y, t!("Starting from a new automatic gamepad layout."));
                     }
-                    let value = doc.legacy_map().0.get(&control).map(|outputs| outputs.iter()
-                        .map(|v| v.display_label()).collect::<Vec<_>>().join(", "))
-                        .filter(|v| !v.is_empty()).unwrap_or_else(|| t!("Default").to_owned());
-                    note(ui, f, &mut y, &format!("{}: {}", t!("Current binding"), value));
+                    note(ui, f, &mut y, &key_current_binding_note(doc, control));
                     if gear {
                         let has_override = doc.overrides().any(|(k, _)| k == control);
                         if has_override {
@@ -17533,6 +17570,160 @@ mod tests {
             let mut invalid = LayoutDocument::parse(&raw).unwrap();
             invalid.set_binding(DPAD_KEYS[0], &client::Output::Pad(client::Control::A));
             check(&invalid, "Base");
+        }
+    }
+
+
+    #[test]
+    fn w53_dpad_current_binding_requires_exact_empty_direction_evidence() {
+        use client::{Control as C,Output};
+        let empty=LayoutDocument::parse(r#""controller_mappings" {
+            "group" { "id" "1" "mode" "dpad" "inputs" {} }
+            "preset" { "id" "0" "name" "Base" "group_source_bindings" { "1" "dpad active" } }
+        }"#).unwrap();
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||{
+                let rows=DpadRows::read(Some(&empty));
+                assert!(rows.base_editable && rows.declared_empty==[true;4]);
+                for (i,&key) in DPAD_KEYS.iter().enumerate() {
+                    assert_eq!(rows.bindings[i],t!("Unbound"));
+                    assert_eq!(key_binding_value(&empty,key),t!("Unbound"));
+                    assert_eq!(key_current_binding_note(&empty,key),format!("{}: {}",t!("Current binding"),t!("Unbound")));
+                }
+                let base=w53_dpad_caption_document();
+                let rows=DpadRows::read(Some(&base));
+                assert_eq!(rows.declared_empty,[false,true,true,true]);
+                assert_eq!(key_binding_value(&base,DPAD_KEYS[0]),"Pad: Y");
+                let key=DPAD_KEYS[1];
+                let saved=base.write();
+                let mut draft=base.clone();
+                draft.set_binding(key,&Output::Pad(C::X));
+                assert_eq!(key_binding_value(&draft,key),Output::Pad(C::X).display_label());
+                draft.set_binding(key,&Output::Unassigned);
+                assert_eq!(key_binding_value(&draft,key),Output::Unassigned.display_label());
+                draft.clear_binding(key);
+                assert_eq!(key_binding_value(&draft,key),t!("Unbound"));
+                assert_eq!(base.write(),saved);
+                // Exact alternate preset contains a native action; list
+                // retains read-only identity and does not invent editable empty.
+                let drive=DpadRows::read_named(Some(&base),Some("Drive"));
+                assert!(!drive.base_editable && drive.native[1]);
+                assert!(!drive.declared_empty[1]);
+                let mut alternate=base.clone();
+                alternate.set_legacy_startup_set(Some("Drive")).unwrap();
+                assert_eq!(key_binding_value(&alternate,DPAD_KEYS[3]),t!("Unknown"));
+
+                // Missing or ambiguous source/group, absent inputs object,
+                // or a malformed declared input are not proof of empty.
+                for groups in [
+                    "",
+                    r#""group" { "id" "1" "mode" "dpad" }"#,
+                    r#""group" { "id" "1" "mode" "dpad" "inputs" {} } "group" { "id" "1" "mode" "dpad" "inputs" {} }"#,
+                    r#""group" { "id" "1" "mode" "dpad" "inputs" { "dpad_north" {} } }"#,
+                ] {
+                    let raw=format!(r#""controller_mappings" {{ {groups}
+                        "preset" {{ "id" "0" "name" "Base" "group_source_bindings" {{ "1" "dpad active" }} }}
+                    }}"#);
+                    let uncertain=LayoutDocument::parse(&raw).unwrap();
+                    assert!(!DpadRows::read(Some(&uncertain)).declared_empty[0]);
+                    assert_eq!(key_binding_value(&uncertain,DPAD_KEYS[0]),t!("Unknown"));
+                }
+                assert_eq!(DpadRows::read(None).declared_empty,[false;4]);
+                // Non-direction legacy absence keeps its established Default.
+                assert_eq!(key_binding_value(&empty,C::A),t!("Default"));
+            });
+        }
+    }
+
+    #[test]
+    fn w53_dpad_empty_row_and_gear_leaf_share_real_unbound_readout_and_back() {
+        use crate::bigpicture::{focus::Focus,system::display_ergonomics::ViewScalePreference};
+        use cfg_paint::{ConfiguratorNavTab as Tab,ControlVisualState as State};
+        use client::Output;
+        fn visible_label(shape:&egui::Shape,clip:Rect,label:&str)->bool {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text==label => {
+                    let mesh=t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    mesh.is_positive() && clip.expand(0.25).contains_rect(mesh) && !t.galley.elided
+                }
+                egui::Shape::Vec(children)=>children.iter().any(|child|visible_label(child,clip,label)),
+                _=>false,
+            }
+        }
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||{
+                let ctx=egui::Context::default();
+                let mut textures=crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let full=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+                for (pref,view) in [
+                    (ViewScalePreference::Auto{restore:1.0},full),
+                    (ViewScalePreference::Manual(1.0),Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,840.0))),
+                    (ViewScalePreference::Manual(1.42),Rect::from_min_size(pos2(0.0,0.0),vec2(700.0,760.0))),
+                    (ViewScalePreference::Manual(1.5),Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,700.0))),
+                ] {
+                    let frame=crate::bigpicture::picture_scale(full,1.0,1.0,Some(215.0),pref.effective_multiplier(),false);
+                    let scale=controller_scale_for_preference(full,full,frame,1.0,true,Some(pref));
+                    // Long declared source mode tests the real wrapped leaf note.
+                    let base=LayoutDocument::parse(r#""controller_mappings" {
+                        "group" { "id" "1" "mode" "Long descriptive directional pad source behavior" "inputs" {} }
+                        "preset" { "id" "0" "name" "Base" "group_source_bindings" { "1" "dpad active" } }
+                    }"#).unwrap();
+                    let original=base.write();
+                    let rows=DpadRows::read(Some(&base));
+                    let key=DPAD_KEYS[1];
+                    assert!(key_card(key)==Some((Tab::Dpad,1)) && rows.base_editable && rows.declared_empty[1]);
+                    let card=Rect::from_min_size(pos2(20.0,20.0),vec2(view.width()-40.0,cfg_paint::EDITOR_CARD_H_CSS*scale));
+                    let controls=cfg_paint::BindingRowControlLayout::compute(card,scale);
+                    assert!(card.contains_rect(controls.primary_btn) && card.contains_rect(controls.gear_btn));
+                    for gear in [false,true] {
+                        let row_id=Id::new(("dpad-leaf-fixture",false));
+                        let gear_id=Id::new(("dpad-leaf-fixture",true));
+                        let mut focus=Focus::default();
+                        let mut activated=(false,false);
+                        // Both real card controls register, then synthetic A
+                        // reaches only the requested one. The real capture
+                        // dependency is supplied by an exact synthetic doc.
+                        for press in [false,true] {
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                                if press { focus.current=Some(if gear{gear_id}else{row_id}); }
+                                focus.begin(ui,None,press);
+                                let prim=focus.item(ui,row_id,controls.primary_btn,view,Place::Page);
+                                let cog=focus.item(ui,gear_id,controls.gear_btn,view,Place::Page);
+                                activated=(prim.activated,cog.activated);
+                                cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,false,Some(Icon::DpadDown),
+                                    paint::GlyphFamily::Xbox,t!("D-Pad Down"),&rows.bindings[1],false,State::Normal,State::Normal);
+                                focus.end(&[row_id,gear_id],row_id);
+                            });
+                            textures.finish(&mut out);
+                            assert!(out.shapes.iter().any(|sh|visible_label(&sh.shape,sh.clip_rect,t!("Unbound"))));
+                            if press { assert_eq!(activated,(!gear,gear)); }
+                            else { assert_eq!(activated,(false,false)); }
+                        }
+                        let mut picker=Picker{view:View::KeyBinding(key,gear),key_base:Some(base.clone()),
+                            key_draft:Some(base.clone()),..Default::default()};
+                        for edited in [false,true] {
+                            if edited { picker.key_draft.as_mut().unwrap().set_binding(key,&Output::Pad(client::Control::X)); }
+                            let draft=picker.key_draft.as_ref().unwrap();
+                            let current=key_current_binding_note(draft,key);
+                            let source_note=format!("{} · {}",rows.behavior,rows.bindings[1]);
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                                let mut y=12.0;
+                                let ink=ui::Theme::default().text_dim;
+                                paint_editor_note(ui.painter(),view,20.0,scale,ink,&mut y,&source_note);
+                                paint_editor_note(ui.painter(),view,20.0,scale,ink,&mut y,&current);
+                            });
+                            textures.finish(&mut out);
+                            assert!(out.shapes.iter().any(|sh|visible_label(&sh.shape,sh.clip_rect,&current)),
+                                "actual leaf readout {current:?} clipped at {lang:?}/{scale}");
+                        }
+                        assert!(picker.back() && picker.view==View::Browse);
+                        assert_eq!(picker.key_return,Some((key,gear)));
+                        assert!(picker.key_draft.is_none() && picker.key_base.is_none());
+                        assert_eq!(base.write(),original);
+                    }
+                }
+            });
         }
     }
 
