@@ -61,6 +61,12 @@ impl TransportObservation {
         *receipts = Receipts { pending: CloudPendingReadout::Stale, ..Receipts::default() };
     }
 
+    fn admits_action(&mut self, link: Link, online: bool, connection: &mut Arc<()>,
+        receipts: &mut Receipts, shown: &Arc<()>) -> bool {
+        self.observe(link, online, connection, receipts);
+        Arc::ptr_eq(connection, shown)
+    }
+
     fn current_actor_online(self) -> bool {
         self.actor_online && !self.lost_before_link
     }
@@ -206,6 +212,12 @@ impl Receipts {
         }
     }
 
+    fn observe_current(&mut self, state: &State, event: &Event, transport: TransportObservation) {
+        if state.online() && transport.current_actor_online() {
+            self.observe(state, event);
+        }
+    }
+
     fn observe(&mut self, state: &State, event: &Event) {
         match event {
             Event::OtherDevicePlaying { owner, epoch, blocked: Some(true), app_id: Some(app) }
@@ -344,9 +356,7 @@ pub(super) fn observe_after_apply(state: &State, event: &Event) {
             visit.link = state.link;
             visit.observe_root(root_generation, receipts);
             visit.observe_actor(actor_online, receipts);
-            if online && visit.transport.current_actor_online() {
-                receipts.observe(state, event);
-            }
+            receipts.observe_current(state, event, visit.transport);
         }
     });
 }
@@ -385,15 +395,36 @@ fn guest_device_controls(state: &State) -> bool {
         && crate::offline_ui::cloud_view().is_none()
 }
 
-pub(super) fn rows(bp: &super::super::BigPicture, f: &Frame<'_>, ctx: &egui::Context,
-    allowed: bool, after_exit: bool) -> Vec<Row> {
-    let presentation = present_cloud_page(bp, f, ctx);
-    rows_inner(&f.app.state, f.app.demo, allowed, after_exit,
-        presentation.map(|page| (ctx, page, f.now)), Some(&f.app.local))
+fn library_permits(lib: &crate::builtin::library::Library, cx: &extensions::Ctx<'_>, id: AppId) -> bool {
+    !lib.launch_dialog_pending() && !lib.has_cloud_hold() && !lib.is_app_busy(cx, id)
+}
+
+fn permits_action_library(f: &mut Frame<'_>, id: AppId) -> bool {
+    super::super::screens::with_library(f.app, f.actions, |lib, cx|
+        library_permits(lib, cx, id)).unwrap_or(false)
+}
+
+// Borrow the actual library once. A missing extension denies only cloud transfer
+// entries; it does not suppress status, local backup browsing or preferences.
+fn project_with_library<R>(f: &mut Frame<'_>,
+    mut project: impl FnMut(&State, &local::LocalState, &dyn Fn(AppId) -> bool) -> R) -> R {
+    super::super::screens::with_library(f.app, f.actions, |lib, cx|
+        project(cx.state, cx.local, &|id| library_permits(lib, cx, id)))
+        .unwrap_or_else(|| project(&f.app.state, &f.app.local, &|_| false))
+}
+
+pub(super) fn rows(bp: &super::super::BigPicture, f: &mut Frame<'_>, ctx: &egui::Context,
+    allowed: bool) -> Vec<Row> {
+    let presentation = present_cloud_page(bp, f, ctx).map(|page| (ctx, page, f.now));
+    let after_exit = f.app.prefs.bp_manage_screenshots_after_game;
+    let demo = f.app.demo;
+    project_with_library(f, |state, local, open|
+        rows_inner(state, demo, allowed, after_exit, presentation, Some(local), open))
 }
 
 fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
-    presentation: Option<(&egui::Context, PageWitness, f64)>, local: Option<&local::LocalState>) -> Vec<Row> {
+    presentation: Option<(&egui::Context, PageWitness, f64)>, local: Option<&local::LocalState>,
+    library_allows: impl Fn(AppId) -> bool) -> Vec<Row> {
     let overview = (!demo).then(|| current_overview(state)).flatten();
     let bound = overview.as_ref().map(|(visit, _, _)| visit.clone());
     // Keep genuine device preferences in a signed-out visit. Do not paint
@@ -469,6 +500,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
             key,
             id,
             busy,
+            library_allows(id),
             current_check(id).unwrap_or(CheckProgress::Idle),
             |page, expected| game_action(&visit, id, GameAction::Check(key),
                 Some(CheckClick { page, expected })),
@@ -587,6 +619,7 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
             local,
             online,
             active.contains(&id),
+            library_allows(id),
             id,
             turn,
             current_check(id),
@@ -758,11 +791,12 @@ fn current(visit: &Visit, f: &Frame<'_>) -> bool {
     };
     let same_slot = OVERVIEW.with_borrow_mut(|slot| {
         let Some((now, receipts)) = slot.as_mut() else { return false; };
-        if now.view.same_login(&visit.view) && now.owner == visit.owner {
-            now.observe_root(summary.root_generation, receipts);
-        }
-        Arc::ptr_eq(&now.connection, &visit.connection)
-            && now.root_generation == visit.root_generation
+        if !now.view.same_login(&visit.view) || now.owner != visit.owner || now.link != s.link { return false; }
+        now.observe_root(summary.root_generation, receipts);
+        // A rejected click can be the only observation of an actor outage.
+        // Retire the source before comparing, just as the paint/event paths do.
+        now.transport.admits_action(now.link, summary.online, &mut now.connection,
+            receipts, &visit.connection) && now.root_generation == visit.root_generation
     });
     summary.root_generation == visit.root_generation
         && summary.online == visit.transport.actor_online
@@ -877,7 +911,7 @@ fn browse_row(
 
 /// Shared display-only block reason mirroring `game_action`'s local state
 /// gates so Check/Review rows degrade to read-only Info instead of dead buttons.
-fn game_action_block(state: &State, id: AppId, syncing: bool) -> Option<&'static str> {
+fn game_action_block(state: &State, id: AppId, syncing: bool, library_open: bool) -> Option<&'static str> {
     if syncing || state.cloud_syncing.contains(&id) {
         Some(t!("Syncing…"))
     } else if state.restoring.is_some() {
@@ -886,6 +920,8 @@ fn game_action_block(state: &State, id: AppId, syncing: bool) -> Option<&'static
         Some(t!("Launching…"))
     } else if state.playing == Some(id) {
         Some(t!("Running"))
+    } else if !library_open {
+        Some(t!("Cloud action unavailable"))
     } else {
         None
     }
@@ -898,11 +934,12 @@ fn pending_check_row(
     key: CloudPendingKey,
     id: AppId,
     busy: bool,
+    library_open: bool,
     progress: CheckProgress,
     make_action: impl FnOnce(PageWitness, ExpectedCheck) -> Act,
 ) -> Row {
     let label = t!("Check pending saves: App {id}", id = id);
-    if let Some(reason) = game_action_block(state, id, busy) {
+    if let Some(reason) = game_action_block(state, id, busy, library_open) {
         return info(&label, reason);
     }
     if let Err(block) = browse_install_entry(state, local, id) {
@@ -922,12 +959,13 @@ fn review_conflict_row_for_state(
     local: Option<&local::LocalState>,
     online: bool,
     busy: bool,
+    library_open: bool,
     id: AppId,
     turn: Option<u64>,
     progress: Option<CheckProgress>,
     make_action: impl FnOnce(u64) -> Act,
 ) -> Row {
-    if online && let Some(reason) = game_action_block(state, id, busy) {
+    if online && let Some(reason) = game_action_block(state, id, busy, library_open) {
         return info(&t!("Review conflicts: App {id}", id = id), reason);
     }
     let has_current_install = local.is_none_or(|local|
@@ -1338,8 +1376,7 @@ fn game_action(visit: &Visit, id: AppId, action: GameAction, check: Option<Check
             || !crate::offline_ui::cloud_live(&f.app.state) || f.app.state.restoring.is_some()
             || f.app.state.launching == Some(id) || f.app.state.playing == Some(id)
             || f.app.state.cloud_syncing.contains(&id)
-            || super::super::screens::with_library(f.app, f.actions, |lib, cx|
-                lib.is_app_busy(cx, id) || lib.launch_dialog_pending() || lib.has_cloud_hold()).unwrap_or(true)
+            || !permits_action_library(f, id)
         { unavailable(f); return }
         match action {
             GameAction::Check(key) => {
@@ -1543,6 +1580,259 @@ mod tests {
         });
         assert_eq!(rows.len(), 1);
         assert_eq!(current.pending.ready().unwrap().0,new_key);
+    }
+
+    // The actual Settings row renderer, with the protected transport replaced only
+    // at its side-effect boundary by a counter. A preview subprocess owns all
+    // storage and never authenticates, launches a game or reads a user's games.
+    #[test]
+    fn w53_cloud_readout_paint_action_gate_and_actor_loss() {
+        use crate::bigpicture::{BigPicture, settings::{CLOUD_READOUT, SettingsPageLayout,
+            SettingsRowPass, dropdowns::W21BodyInput}};
+        use client::cloud::{CloudPendingPublication as Publication, CloudPendingPublicationState as P};
+        use egui::{Id, Rect, pos2, vec2};
+        use std::{cell::Cell, rc::Rc};
+        const CHILD: &str = "AURORA_M33J_CLOUD_GATE_FIXTURE";
+        const DONE: &str = "m33j-cloud-gate-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview");
+        store::disable_for_preview().unwrap();
+        let id = 41;
+        let other = 73;
+        let key = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+        let private = tempfile::tempdir().unwrap();
+        let dir = private.path().join("steamapps/common/m33j-synthetic");
+        std::fs::create_dir_all(&dir).unwrap();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for factor in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+                let mut app = crate::app::SteamApp::new(&cc, None);
+                assert!(app.demo);
+                // Only the isolated demo client exists. Use positive synthetic
+                // state so the real account/installation/paired-read gates run.
+                app.demo = false;
+                app.state = online_state(key.owner, key.login_epoch);
+                app.local = local::LocalState::default();
+                let copy = model::InstalledGame { app_id: id, name: "fixture".into(),
+                    install_dir: dir.clone(), library: private.path().into(), size_on_disk: 0,
+                    last_updated: None, last_update_bytes: None, last_played: None,
+                    playtime_minutes: None, state: model::InstallState::Installed };
+                app.local.games = vec![copy.clone()];
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                { app.local.installations = vec![copy]; }
+                app.state.apps = Some([id, other].into_iter().map(|app_id| (app_id, model::OwnedApp {
+                    app_id, name: "fixture".into(), cloud: Some(Default::default()), ..Default::default()
+                })).collect());
+                for state in [P::Loading, P::Ready { pending: [id].into_iter().collect(),
+                    owned: [id].into_iter().collect() }] {
+                    app.state.apply(&Event::CloudPendingPaired(Publication { key, state }));
+                }
+                assert!(crate::offline_ui::owns_pending_save(&app.state, key, id));
+                let token = Arc::new(());
+                let report = model::CloudReport { app_id: id, finished: 12, review: Some(token.clone()),
+                    conflicts: vec![model::CloudConflict { name: "synthetic.sav".into(), ..Default::default() }],
+                    ..Default::default() };
+                app.state.apply(&Event::CloudSyncing { app_id: id });
+                app.state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 8, app_id: id, report: token, origin: None });
+                app.state.apply(&Event::CloudQuotaReadStarted { owner: 7, epoch: 8, app_id: id, read: 1 });
+                app.state.apply(&Event::CloudReport { report: report.clone(), held_launch: None });
+                // No fabricated ARM scanned volume. An unverified copy must stay
+                // read-only there even after the Library is idle again.
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                app.state.apply(&Event::CloudSourceRead {
+                    source: client::CloudReportSource::capture(7, 8, id, &dir).unwrap(),
+                    read: 1, request: Some(1), report: report.clone(),
+                });
+                let turn = app.state.cloud_readout_stamp(id).unwrap().turn;
+                let s = 1.42 * factor;
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1130.0, 760.0));
+                let area = Rect::from_min_max(pos2(130.0, 50.0), pos2(1030.0, 710.0));
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.open_settings_at(CLOUD_READOUT, 1.0);
+                let calls = Rc::new(Cell::new(0usize));
+                let mut center = area.center();
+                let mut old_focus = None;
+                for (n, mode) in ["warm", "warm", "move", "move-press", "move-release",
+                    "backup", "download", "other", "changed-at-click", "restored",
+                    "touch-down", "touch-up", "missing", "global"].into_iter().enumerate() {
+                    // Only these dedicated, in-memory synthetic jobs are changed.
+                    app.state.moving.clear();
+                    app.state.backing_up.clear();
+                    app.state.download_queue.clear();
+                    let job = || client::state::TransferProgress { done_bytes: 1, total_bytes: 2 };
+                    match mode {
+                        "move" | "move-press" | "move-release" => { app.state.moving.insert(id, job()); }
+                        "backup" => { app.state.backing_up.insert(id, job()); }
+                        "download" => { app.state.download_queue.push(id); }
+                        "other" => { app.state.moving.insert(other, job()); }
+                        _ => {}
+                    }
+                    let missing = (mode == "missing").then(|| std::mem::take(&mut app.registry));
+                    if mode == "global" {
+                        let scope = client::LaunchScope { owner: 7, login_epoch: 8, app_id: other, turn: 3,
+                            phase: client::LaunchPhase::Cloud };
+                        app.state.launch_scope = Some(scope);
+                        app.state.launch_outcome = Some(client::LaunchOutcome::HeldCloudReview);
+                        let tag = Arc::new(());
+                        app.state.apply(&Event::CloudSyncing { app_id: other });
+                        app.state.apply(&Event::CloudReviewOrigin { owner: 7, epoch: 8, app_id: other,
+                            report: tag.clone(), origin: Some(scope) });
+                        let held = Event::CloudReport { report: model::CloudReport { app_id: other, finished: 15,
+                            review: Some(tag), conflicts: vec![model::CloudConflict { name: "fixture".into(),
+                                ..Default::default() }], ..Default::default() }, held_launch: Some(Default::default()) };
+                        app.state.apply(&held);
+                        let mut effects = Vec::new(); // never delivered to a device or actor
+                        let is_held = crate::bigpicture::screens::with_library(&mut app, &mut effects, |lib, cx| {
+                            extensions::Extension::on_event(lib, &held, cx);
+                            lib.launch_dialog_pending() && lib.has_cloud_hold()
+                        });
+                        assert_eq!(is_held, Some(true), "other app has a real Library-wide hold");
+                    }
+                    let tap = |pressed| egui::Event::PointerButton { pos: center,
+                        button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                    let events = match mode {
+                        "move-press" | "touch-down" => vec![egui::Event::PointerMoved(center), tap(true)],
+                        "move-release" | "touch-up" => vec![tap(false)],
+                        _ => vec![],
+                    };
+                    let now = 2.0 + n as f64 / 30.0;
+                    let mut result = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        time: Some(now), events, ..Default::default() }, |ui| {
+                        let mut effects = Vec::new();
+                        let mut f = Frame { app: &mut app, actions: &mut effects, t: ui::Theme::default(),
+                            s, view: screen, pad: 24.0, now, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        let Some(page) = present_cloud_page(&bp, &f, ui.ctx()) else { return };
+                        let rows = project_with_library(&mut f, |state, local, open| {
+                            let (_, mut checks) = pending_readout_rows(CloudConnection::Online,
+                                state.cloud_pending_readout(), &Default::default(), |key, app, busy| {
+                                let calls = calls.clone();
+                                pending_check_row(state, Some(local), Some((ui.ctx(), page)), key, app, busy,
+                                    open(app), CheckProgress::Idle, |shown, _| act(move |bp, f, ctx| {
+                                        if shown.current(bp, f, ctx) && permits_action_library(f, app)
+                                            && crate::offline_ui::owns_pending_save(&f.app.state, key, app) {
+                                            calls.set(calls.get() + 1);
+                                        }
+                                    }))
+                            });
+                            checks.push(review_conflict_row_for_state(state, Some(local), true, false, open(id),
+                                id, Some(turn), None, |_| act(|_,_,_| panic!("unexpected Review dispatch"))));
+                            checks
+                        });
+                        let pairs: Vec<_> = rows.iter().map(|r| match r {
+                            Row::Button { key, .. } => (Some(Id::unique(("bp-set-row", CLOUD_READOUT, key.as_str()))), false),
+                            Row::Info { .. } => (None, true),
+                            _ => (None, false),
+                        }).collect();
+                        if old_focus.is_none() { old_focus = pairs.first().and_then(|p| p.0); }
+                        bp.focus.current = old_focus;
+                        bp.focus.begin(ui, None, mode == "move" || mode == "changed-at-click");
+                        let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                            header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                            launcher_page_scale: Some(s), reference: None, gap_style: None, gap_group: None,
+                            gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                            gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                            visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                            security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                            skin_overlay: false, dir: None };
+                        let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                            clip: area.intersect(ui.clip_rect()), reveal: Cell::new(None) };
+                        let painted = pass.render(&mut bp, ui, &mut f, rows, &body);
+                        if mode == "changed-at-click" { f.app.state.download_queue.push(id); }
+                        let picked = painted.picked.is_some();
+                        SettingsPageLayout::dispatch_row_action(painted.picked, painted.picked_step,
+                            &mut bp, &mut f, ui.ctx().clone());
+                        result = Some((pairs, painted.rendered_rows, picked));
+                    });
+                    textures.finish(&mut out);
+                    let (pairs, registered, picked) = result.expect("actual focused Cloud Settings route");
+                    let open = matches!(mode, "warm" | "other" | "changed-at-click" | "restored" | "touch-down" | "touch-up");
+                    assert_eq!(pairs.len(), 2, "{mode}: one paired Check and one Review");
+                    assert_eq!(pairs[0].1, !open, "{mode}: Check must switch between Button and Info");
+                    assert_eq!(pairs[1].1, !open || client::STANDALONE_ARM, "{mode}: Review also needs a verified copy");
+                    let offered: Vec<_> = pairs.iter().filter_map(|p| p.0).collect();
+                    assert_eq!(registered.iter().map(|r| r.0).collect::<Vec<_>>(), offered,
+                        "{mode}: Info must register no focus/touch target");
+                    if let Some((_, top, bottom)) = registered.first() {
+                        center = pos2(area.center().x, area.top() + (*top + *bottom) * 0.5);
+                    }
+                    assert_eq!(picked, matches!(mode, "changed-at-click" | "touch-up"), "{mode}: real row activation");
+                    assert_eq!(calls.get(), usize::from(matches!(mode, "touch-up" | "missing" | "global")),
+                        "{mode}: stale/globally held/disabled actions cannot dispatch; one fresh tap dispatches once");
+                    if let Some(original) = missing { app.registry = original; }
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_cloud_readout_action_only_loss_retires_receipts_until_new_paired_link() {
+        use client::cloud::{CloudPendingPublication as Publication, CloudPendingPublicationState as P};
+        let id = 41;
+        let mut state = online_state(7, 8);
+        let old = CloudPendingKey { owner: 7, login_epoch: 8, connection: 3, read: 1 };
+        let publication = |key, status| Event::CloudPendingPaired(Publication { key, state: status });
+        let ready = || P::Ready { pending: [id].into_iter().collect(), owned: [id].into_iter().collect() };
+        let mut receipts = Receipts::default();
+        apply(&mut receipts, &mut state, publication(old, P::Loading));
+        apply(&mut receipts, &mut state, publication(old, ready()));
+        assert_eq!(receipts.pending.ready().unwrap().0, old);
+        receipts.conflicts.insert(id, Some(1));
+        receipts.last_transfer = Some((id, 3, 1));
+        let mut actor = TransportObservation::new(true);
+        let mut token = Arc::new(());
+        let shown = token.clone();
+        assert!(actor.admits_action(state.link, true, &mut token, &mut receipts, &shown));
+        // No intervening paint or UI event: only the action sees actor loss.
+        assert!(!actor.admits_action(state.link, false, &mut token, &mut receipts, &shown));
+        assert!(receipts.pending.ready().is_none() && receipts.conflicts.is_empty()
+            && receipts.last_transfer.is_none());
+        let lost = token.clone();
+        // A late actor report made the summary online before the next paint.
+        assert!(!actor.admits_action(state.link, true, &mut token, &mut receipts, &shown));
+        assert!(!Arc::ptr_eq(&lost, &token));
+        assert!(!actor.current_actor_online());
+        for event in [
+            Event::CloudSyncing { app_id: id },
+            Event::CloudReport { report: model::CloudReport { app_id: id, uploaded: 1,
+                finished: 100, ..Default::default() }, held_launch: None },
+        ] {
+            state.apply(&event);
+            receipts.observe_current(&state, &event, actor);
+        }
+        assert!(state.cloud.contains_key(&id), "the reducer really received the late report");
+        assert!(receipts.last.is_none() && receipts.last_transfer.is_none() && receipts.pending.ready().is_none());
+        assert_eq!(receipts.clone().for_display(state.link, actor.current_actor_online()).0,
+            CloudConnection::Unverified);
+        // Current local controls are still current; only remote evidence was lost.
+        let local = token.clone();
+        assert!(actor.admits_action(state.link, true, &mut token, &mut receipts, &local));
+        assert!(!actor.current_actor_online());
+        apply(&mut receipts, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        apply(&mut receipts, &mut state, Event::Link(Link::Online));
+        apply(&mut receipts, &mut state, publication(old, ready()));
+        assert!(receipts.pending.ready().is_none(), "old pair cannot revive across the link");
+        // The actual State reducer requires its new actor epoch after a Link
+        // retirement, not just an online summary or an unsolicited Ready.
+        apply(&mut receipts, &mut state, Event::LaunchEpoch { owner: old.owner, epoch: old.login_epoch + 1 });
+        let next = CloudPendingKey { login_epoch: old.login_epoch + 1, connection: 4, read: 1, ..old };
+        apply(&mut receipts, &mut state, publication(next, P::Loading));
+        apply(&mut receipts, &mut state, publication(next, ready()));
+        assert_eq!(receipts.pending.ready().unwrap().0, next);
     }
 
     #[test]
@@ -1759,7 +2049,7 @@ mod tests {
             (Link::Online, t!("Not yet verified")),
         ] {
             state.apply(&Event::Link(link));
-            let rows = rows_inner(&state, false, false, true, None, None);
+            let rows = rows_inner(&state, false, false, true, None, None, |_| false);
             assert!(matches!(&rows[..], [
                 Row::Toggle { enabled: false, on: false, .. },
                 Row::Toggle { enabled: false, on: true, .. },
@@ -1932,7 +2222,7 @@ mod tests {
     #[test]
     fn w181_cloud_shows_real_policy_and_manual_screenshot_manager() {
         for allowed in [false, true] {
-            let rows = rows_inner(&State::default(), false, allowed, !allowed, None, None);
+            let rows = rows_inner(&State::default(), false, allowed, !allowed, None, None, |_| false);
             assert!(matches!(rows.last(), Some(Row::Info { .. })));
             assert!(matches!(&rows[..3], [Row::Toggle { key, on, enabled:true, .. },
                 Row::Toggle { key: auto, on: after, enabled:true, .. }, Row::Button { key: gallery, .. }]
@@ -2032,7 +2322,7 @@ mod tests {
         let mut state = online_state(7, 8);
         state.apply(&Event::Link(Link::Offline));
         for allowed in [false, true] {
-            let rows = rows_inner(&state, false, allowed, false, None, None);
+            let rows = rows_inner(&state, false, allowed, false, None, None, |_| false);
             let Row::Toggle { on, note, .. } = &rows[0] else { panic!("cloud policy row") };
             assert_eq!(*on, allowed);
             assert_eq!(note.as_str(), if allowed { t!("Enable Steam Cloud for supported games on this device.") }
@@ -2467,7 +2757,7 @@ mod tests {
         ] {
             crate::builtin::with_language(lang, || {
                 let row = pending_check_row(
-                    &state, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+                    &state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                     |_, _| panic!("state.apps == None must not construct a check button"),
                 );
                 assert!(matches!(row, Row::Info { value, .. } if value == expected));
@@ -2481,7 +2771,7 @@ mod tests {
 
         // local == None -> Not yet verified.
         assert!(matches!(
-            pending_check_row(&state, None, Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, None, Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| panic!("missing local state must not construct a check button")),
             Row::Info { value, .. } if value == t!("Not yet verified")
         ));
@@ -2496,7 +2786,7 @@ mod tests {
             ] {
                 crate::builtin::with_language(lang, || {
                     let row = pending_check_row(
-                        &state, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+                        &state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                         |_, _| panic!("incomplete_scans must not construct a check button"),
                     );
                     assert!(matches!(row, Row::Info { value, .. } if value == expected));
@@ -2508,7 +2798,7 @@ mod tests {
         // 0 copies -> Not installed; 2 copies -> Multiple installations; unowned -> Cloud action unavailable.
         let empty_local = local::LocalState::default();
         assert!(matches!(
-            pending_check_row(&state, Some(&empty_local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&empty_local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| panic!("uninstalled app must not construct a check button")),
             Row::Info { value, .. } if value == t!("Not installed")
         ));
@@ -2519,12 +2809,12 @@ mod tests {
             dup_local.installations = vec![copy_a.clone(), copy_b];
         }
         assert!(matches!(
-            pending_check_row(&state, Some(&dup_local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&dup_local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| panic!("multiple copies must not construct a check button")),
             Row::Info { value, .. } if value == t!("Multiple installations")
         ));
         assert!(matches!(
-            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, 99, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, 99, false, true, CheckProgress::Idle,
                 |_, _| panic!("unowned app must not construct a check button")),
             Row::Info { value, .. } if value == t!("Cloud action unavailable")
         ));
@@ -2545,30 +2835,30 @@ mod tests {
         });
         let turn = state.cloud_readout_stamp(id).unwrap().turn;
         assert!(matches!(
-            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| act(|_, _, _| {})),
             Row::Button { key: btn_key, .. } if is_presented_check_key(&btn_key)
         ));
         assert!(matches!(
-            review_conflict_row_for_state(&state, None, true, false, id, Some(turn), None, |_| act(|_, _, _| {})),
+            review_conflict_row_for_state(&state, None, true, false, true, id, Some(turn), None, |_| act(|_, _, _| {})),
             Row::Button { key: btn_key, .. } if btn_key == format!("cloud-review-{id}-{turn}")
         ));
 
         // Unrelated app launching/playing does not block this app.
         state.launching = Some(id + 1);
         assert!(matches!(
-            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| act(|_, _, _| {})),
             Row::Button { .. }
         ));
         assert!(matches!(
-            review_conflict_row_for_state(&state, None, true, false, id, Some(turn), None, |_| act(|_, _, _| {})),
+            review_conflict_row_for_state(&state, None, true, false, true, id, Some(turn), None, |_| act(|_, _, _| {})),
             Row::Button { .. }
         ));
         state.launching = None;
         state.playing = Some(id + 1);
         assert!(matches!(
-            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+            pending_check_row(&state, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                 |_, _| act(|_, _, _| {})),
             Row::Button { .. }
         ));
@@ -2594,12 +2884,12 @@ mod tests {
             for (lang, expected) in [(i18n::Lang::English, en), (i18n::Lang::SimplifiedChinese, sc)] {
                 crate::builtin::with_language(lang, || {
                     let check = pending_check_row(
-                        &blocked, Some(&local), Some((&ctx, page)), key, id, false, CheckProgress::Idle,
+                        &blocked, Some(&local), Some((&ctx, page)), key, id, false, true, CheckProgress::Idle,
                         |_, _| panic!("blocking state must not construct a check button"),
                     );
                     assert!(matches!(check, Row::Info { value, .. } if value == expected));
                     let review = review_conflict_row_for_state(
-                        &blocked, None, true, false, id, Some(turn), None,
+                        &blocked, None, true, false, true, id, Some(turn), None,
                         |_| panic!("blocking state must not construct a review button"),
                     );
                     assert!(matches!(review, Row::Info { value, .. } if value == expected));

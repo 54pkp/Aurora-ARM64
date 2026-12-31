@@ -8614,7 +8614,7 @@ mod categories {
                 FRIENDS_CHAT => account::native_friends_chat_rows(bp,f,ctx,flags,steam_launcher),
                 SETTINGS_HOME => account::home_rows(bp, f, flags),
                 INTERFACE => account::interface_rows(bp, f, ctx, flags, steam_launcher),
-                CLOUD_READOUT => cloud_readout::rows(bp, f, ctx, flags.cloud, f.app.prefs.bp_manage_screenshots_after_game),
+                CLOUD_READOUT => cloud_readout::rows(bp, f, ctx, flags.cloud),
                 REMOTE_READOUT => gap1a::remote_rows(),
                 FAMILY_READOUT => security::family_readout_rows(bp, f, ctx),
                 STORE_SETTINGS => account::store_rows(bp, f, steam_launcher),
