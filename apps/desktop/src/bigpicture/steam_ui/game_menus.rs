@@ -17387,9 +17387,14 @@ mod tests {
         run_properties_frames_fixture(PropertiesFixture::UpdatesReturn);
     }
 
+    #[test]
+    fn m38u_updates_open_sheet_busy_retires_before_old_release() {
+        run_properties_frames_fixture(PropertiesFixture::UpdatesRetire);
+    }
+
     // A genuine parent/page/child sequence in the existing isolated preview
     // process, with one app, one Context and one texture consumer throughout.
-    fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context) {
+    fn exercise_updates_parent_return(app: &mut crate::app::SteamApp, ctx: &egui::Context, open_sheet_busy: bool) {
         use extensions::Extension;
         use PropertiesDropdownKind::{AutoUpdate, BackgroundDownloads};
         const APP: AppId = 900_038_381;
@@ -17440,6 +17445,16 @@ mod tests {
             review: Option<UpdatePolicyReview>,
             labels: Vec<(String, Rect)>,
             rects: Vec<(Rect, Rect, Color32)>,
+            session: Option<PropertiesDropdownSession>,
+            scope: Option<PropertiesDropdownScope>,
+            preference: Option<Id>,
+            frame: u64,
+            pointer_down: bool,
+            picker: Option<(Id,usize)>,
+            child_hits: Vec<Option<Rect>>,
+            child_registered: Vec<bool>,
+            watched_hit: Vec<Option<Rect>>,
+            watched_registered: Vec<bool>,
         }
         impl Painted {
             fn matching(&self, caption: &str) -> Vec<Rect> {
@@ -17467,6 +17482,9 @@ mod tests {
             }
         }
 
+        // Sample the previous child's exact IDs even after the session no
+        // longer exists. This is not a response-cache or option-index guess.
+        let watch_picker = std::cell::Cell::new(None::<(Id,usize)>);
         let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
                         a: bool, events: Vec<egui::Event>| {
             let mut painted = Painted::default();
@@ -17483,12 +17501,39 @@ mod tests {
                     x: false, y: false, lb: false, rb: false, lt: false, rt: false,
                     start: false, stick_scroll: 0.0 };
                 painted.review = property_update_review(&mut f, owner, APP);
+                if open_sheet_busy {
+                    let viewer = identity::viewer(&f.app.state);
+                    painted.scope = live_properties_dropdown_scope(bp,&child,APP,viewer,false);
+                    painted.preference = property_preference_key(bp,&child,APP,viewer,&f.app.state,false);
+                    painted.frame = ctx.cumulative_frame_nr();
+                    painted.pointer_down = ui.input(|i| i.pointer.primary_down());
+                }
                 draw_properties(bp, &mut child, &mut f, view.top(), APP);
                 // Sample *this pass*, not Context::read_response on the next frame.
                 painted.hit = rows.map(|row| updates_hit_this_pass(&child, row));
                 painted.registered = rows.map(|row| bp.focus.exists(row));
-                painted.sheet = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(
-                    properties_dropdown_key())).map(|sheet| sheet.kind);
+                painted.session = ctx.data(|d| d.get_temp::<PropertiesDropdownSession>(
+                    properties_dropdown_key()));
+                painted.sheet = painted.session.map(|sheet| sheet.kind);
+                if open_sheet_busy {
+                    if let Some((picker,count)) = painted.session.and_then(|s| {
+                        Some((s.input.shown?.scope,update_picker_labels(s.kind,s.update_policy_review?).len()))
+                    }) {
+                        painted.picker=Some((picker,count));
+                        painted.child_hits=(0..=count).map(|i| {
+                            let id=picker.with(i);
+                            ctx.viewport(|v| v.this_pass.widgets.get(id).copied())
+                                .filter(|w| w.enabled && w.rect==w.interact_rect && w.rect.is_positive())
+                                .map(|w| w.interact_rect)
+                        }).collect();
+                        painted.child_registered=(0..=count).map(|i| bp.focus.exists(picker.with(i))).collect();
+                    }
+                    if let Some((picker,count))=watch_picker.get() {
+                        painted.watched_hit=(0..=count).map(|i|
+                            updates_hit_this_pass(&child,picker.with(i))).collect();
+                        painted.watched_registered=(0..=count).map(|i| bp.focus.exists(picker.with(i))).collect();
+                    }
+                }
                 bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
             });
             textures.finish(&mut out);
@@ -17543,6 +17588,147 @@ mod tests {
         tick(app, &mut bp, false, vec![]);
         available(&tick(app, &mut bp, false, vec![]));
         let visit = bp.page_since.to_bits();
+
+        if open_sheet_busy {
+            // This is a separate exact real-app test, not an alteration of the
+            // existing parent-before-open/Cancel-return or their mutation cases.
+            let epoch = app.state.launch_epoch;
+            let stable_identity = |app: &crate::app::SteamApp, bp: &BigPicture| {
+                assert_eq!(app.state.steam_id, owner);
+                assert_eq!(app.state.launch_epoch, epoch);
+                assert_eq!(app.state.account, account);
+                assert_eq!(bp.page_since.to_bits(), visit);
+                assert_eq!(bp.page(), Page::GameManage(APP));
+                assert_eq!(bp.manage.property_tab, GamePropertiesTab::Updates);
+            };
+            let old_picker_absent = |p: &Painted, count: usize| {
+                assert_eq!(p.watched_hit, vec![None; count+1],
+                    "retired child's actual previous IDs cannot remain hit targets");
+                assert_eq!(p.watched_registered, vec![false; count+1]);
+            };
+            for (i, kind) in kinds.into_iter().enumerate() {
+                let row = rows[i];
+                assert_eq!(app.state.playing, None);
+                available(&tick(app, &mut bp, false, vec![]));
+                bp.focus.current = Some(row);
+                assert_eq!(tick(app, &mut bp, true, vec![]).sheet, Some(kind));
+                tick(app, &mut bp, false, vec![]);
+                tick(app, &mut bp, false, vec![]);
+                let child = tick(app, &mut bp, false, vec![]);
+                let session = child.session.expect("actual live policy sheet");
+                let review = session.update_policy_review.expect("a proven read");
+                let shown = session.input.shown.expect("actual adaptive picker paint");
+                assert!(shown.ready && !shown.wait_pointer_up);
+                assert_eq!(child.sheet, Some(kind));
+                assert_eq!(child.review, Some(review));
+                assert_eq!(child.hit, [None,None]);
+                assert_eq!(child.registered, [false,false]);
+                let (picker, count) = child.picker.expect("actual child's paint signature");
+                assert_eq!(picker, shown.scope);
+                assert_eq!(count, update_picker_labels(kind, review).len());
+                let option = if kind == AutoUpdate { 2 } else { 1 };
+                assert!(property_update_choice(kind, Some(review), Some(review), option).is_some(),
+                    "the chosen physical row must be a different, eligible stored mode, not Cancel/current");
+                assert!(option < count);
+                let rect = child.child_hits[option].expect("the real non-current option is fully visible and enabled");
+                assert!(rect.is_positive() && view.contains_rect(rect));
+                assert!(child.child_registered[option]);
+                let labels=update_picker_labels(kind,review);
+                let label=&labels[option];
+                assert!(child.labels.iter().any(|(ink,bounds)| rect.contains_rect(*bounds)
+                    && (ink==label || label.lines().next()==Some(ink.as_str()))),
+                    "actual non-current option ink must be visibly inside its registered widget");
+                watch_picker.set(Some((picker,count)));
+                let at = rect.center();
+                let down = tick(app, &mut bp, false, pointer(at,true));
+                let armed = down.session.expect("a genuine held press on the child, not a closed/reopened sheet");
+                assert_eq!(down.sheet, Some(kind));
+                assert!(down.pointer_down && armed.input.primary_press_armed);
+                assert_eq!(armed.input.shown.map(|shown| shown.scope), Some(picker));
+                assert_eq!(armed.opened_frame, session.opened_frame);
+                assert_eq!(armed.scope, session.scope);
+                assert_eq!(armed.preference_key, session.preference_key);
+                assert_eq!(armed.update_policy_review, Some(review));
+                assert_eq!(down.watched_hit[option], Some(rect),
+                    "held edge originated on the same real option geometry");
+                assert_eq!(down.picker,Some((picker,count)));
+                stable_identity(app, &bp);
+
+                // Change exactly one synthetic state field. Owner/login/app/
+                // visit, readback, prior press scope, and all other sheet
+                // admission evidence remain valid. The transition frame itself
+                // must close the real opened child, not merely refuse a write.
+                app.state.playing = Some(APP);
+                let busy = tick(app, &mut bp, false, vec![]);
+                assert!(busy.pointer_down, "the old physical contact is still held through the Busy transition");
+                assert_eq!(busy.review, Some(review));
+                assert!(armed.current(busy.scope, busy.frame));
+                assert!(armed.preference_current(busy.preference));
+                assert!(armed.auto_review_current(busy.review.map(|r| r.auto)));
+                assert!(armed.update_raw_current(busy.review));
+                stable_identity(app, &bp);
+                assert!(busy.session.is_none(),
+                    "Busy must retire the open policy sheet on this same frame, before rendering (early-retire mutation)");
+                blocked(&busy, false);
+                old_picker_absent(&busy,count);
+                assert_eq!(bp.focus.current, Some(rail));
+
+                let released = tick(app, &mut bp, false, pointer(at,false));
+                assert!(!released.pointer_down);
+                assert_eq!(released.review,Some(review));
+                blocked(&released,false);
+                old_picker_absent(&released,count);
+                assert_eq!(bp.focus.current,Some(rail));
+                stable_identity(app,&bp);
+                let neutral_busy = tick(app, &mut bp, false, vec![]);
+                blocked(&neutral_busy,false);
+                old_picker_absent(&neutral_busy,count);
+
+                app.state.playing = None;
+                let restored = tick(app,&mut bp,false,vec![]);
+                available(&restored);
+                old_picker_absent(&restored,count);
+                assert_eq!(restored.review,Some(review));
+                assert_eq!(bp.focus.current,Some(rail),"old release cannot restore the child");
+                let live = tick(app,&mut bp,false,vec![]);
+                available(&live);
+                let new_at = live.hit[i].unwrap().center();
+                available(&tick(app,&mut bp,false,pointer(new_at,true)));
+                let fresh = tick(app,&mut bp,false,pointer(new_at,false));
+                assert_eq!(fresh.sheet,Some(kind),"a new independent physical gesture reopens the exact policy");
+                assert_ne!(fresh.session.unwrap().opened_frame,armed.opened_frame);
+                old_picker_absent(&fresh,count);
+                tick(app,&mut bp,false,vec![]);
+                tick(app,&mut bp,false,vec![]);
+                let fresh_child = tick(app,&mut bp,false,vec![]);
+                let fresh_session = fresh_child.session.expect("fresh painted child");
+                let (fresh_picker,fresh_count)=fresh_child.picker.expect("fresh children's actual IDs");
+                assert_ne!(fresh_picker,picker);
+                assert_eq!(fresh_count,count);
+                assert_eq!(fresh_session.scope,armed.scope);
+                assert_eq!(fresh_session.preference_key,armed.preference_key);
+                assert_eq!(fresh_session.update_policy_review,Some(review));
+                assert_eq!(fresh_child.sheet,Some(kind));
+                old_picker_absent(&fresh_child,count);
+                let cancel = fresh_child.child_hits[fresh_count].expect("actual fresh Cancel row");
+                assert!(fresh_child.child_registered[fresh_count]);
+                assert!(fresh_child.matching(t!("Cancel")).iter().any(|ink| cancel.contains_rect(*ink)));
+                let cancel_at=cancel.center();
+                let cancel_down=tick(app,&mut bp,false,pointer(cancel_at,true));
+                assert_eq!(cancel_down.sheet,Some(kind));
+                let cancel_up=tick(app,&mut bp,false,pointer(cancel_at,false));
+                assert!(cancel_up.session.is_none(),"real fresh Cancel closes without a policy write");
+                assert_eq!(cancel_up.hit,[None,None]);
+                let returned=tick(app,&mut bp,false,vec![]);
+                available(&returned);
+                assert_eq!(bp.focus.current,Some(row));
+                assert_eq!(returned.review,Some(review));
+                stable_identity(app,&bp);
+                watch_picker.set(None);
+            }
+            return;
+        }
+
         for unavailable in [false, true] {
             for (i, kind) in kinds.into_iter().enumerate() {
                 let row = rows[i];
@@ -17689,6 +17875,7 @@ mod tests {
         BetaVisit,
         CompatCatalog,
         UpdatesReturn,
+        UpdatesRetire,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -17707,6 +17894,7 @@ mod tests {
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
                 PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
                 PropertiesFixture::UpdatesReturn => "m38m_updates_parent_same_id_block_return",
+                PropertiesFixture::UpdatesRetire => "m38u_updates_open_sheet_busy_retires_before_old_release",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -17737,7 +17925,7 @@ mod tests {
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
         #[cfg(target_os = "linux")]
-        if !cloud_only && case != PropertiesFixture::UpdatesReturn {
+        if !cloud_only && !matches!(case,PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire) {
             app.seed_properties_compatibility_fixture(profile.path());
         }
         // Select the normal presentation using synthetic account/library data.
@@ -17752,8 +17940,9 @@ mod tests {
         app.state.account = "properties-fixture".into();
         app.state.link = client::Link::Online;
         app.local.steam_root = profile.path().to_owned();
-        if case == PropertiesFixture::UpdatesReturn {
-            crate::builtin::with_language(i18n::Lang::English, || exercise_updates_parent_return(&mut app, &ctx));
+        if matches!(case, PropertiesFixture::UpdatesReturn | PropertiesFixture::UpdatesRetire) {
+            crate::builtin::with_language(i18n::Lang::English, ||
+                exercise_updates_parent_return(&mut app, &ctx, case == PropertiesFixture::UpdatesRetire));
             println!("{DONE}");
             return;
         }
