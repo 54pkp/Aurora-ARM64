@@ -3359,7 +3359,13 @@ fn settings_dropdown_value_font(p: &Painter, s: f32) -> egui::FontId {
 }
 
 fn selector_value_bounds(rect: Rect, s: f32) -> (Rect, [egui::Pos2; 3], f32) {
-    let inset = (16.0 * s).min(rect.width() * 0.20);
+    selector_value_bounds_with_inset(rect, s, 16.0, 8.0)
+}
+
+fn selector_value_bounds_with_inset(rect: Rect, s: f32, side: f32, gap: f32)
+    -> (Rect, [egui::Pos2; 3], f32)
+{
+    let inset = (side * s).min(rect.width() * 0.20);
     let half = (6.0 * s).min(rect.width() * 0.10).min(rect.height() * 0.25);
     let center = pos2(rect.right() - inset - half, rect.center().y);
     let glyph = [
@@ -3367,12 +3373,21 @@ fn selector_value_bounds(rect: Rect, s: f32) -> (Rect, [egui::Pos2; 3], f32) {
         pos2(center.x + half, center.y - half * 0.5),
         pos2(center.x, center.y + half * 0.5),
     ];
-    let end = glyph[0].x - (8.0 * s).min(rect.width() * 0.1);
+    let end = glyph[0].x - (gap * s).min(rect.width() * 0.1);
     (Rect::from_min_max(pos2(rect.left() + inset, rect.top()), pos2(end, rect.bottom())), glyph, half)
 }
 
 fn reader_language_selector(section: usize, key: &str, listed_row: bool) -> bool {
     listed_row && section == ACCESSIBILITY && key == "disp-reader-language"
+}
+
+fn osk_position_measured_face(section: usize, key: &str, desktop: bool, listed: bool) -> bool {
+    section == KEYBOARD && ((desktop && key == osk_position_dropdown::ROW_KEY)
+        || (listed && key == osk_position_dropdown::OVERLAY_ROW_KEY))
+}
+
+fn osk_position_closed_font_scope(scope: Id, font_size: f32) -> Id {
+    scope.with(("osk-position-closed-font", font_size.to_bits()))
 }
 
 fn launcher_compatibility_selector(section: usize, key: &str, listed: bool, launcher: bool) -> bool {
@@ -3430,12 +3445,25 @@ struct MeasuredDropdownFace {
     height: f32,
     margin: f32,
     stacked: bool,
+    compact_position: bool,
 }
 
 impl MeasuredDropdownFace {
-    fn new(p: &Painter, mut layout: SettingsDropdownLayout, value: &str,
+    fn new(p: &Painter, layout: SettingsDropdownLayout, value: &str,
         label_width: f32) -> Self
     {
+        Self::measured(p, layout, value, label_width, false)
+    }
+
+    fn for_osk_position(p: &Painter, layout: SettingsDropdownLayout, value: &str,
+        label_width: f32,
+    ) -> Self {
+        Self::measured(p, layout, value, label_width, true)
+    }
+
+    fn measured(p: &Painter, mut layout: SettingsDropdownLayout, value: &str,
+        label_width: f32, break_wide_words: bool,
+    ) -> Self {
         let s = layout.paint_scale;
         let standard_height = steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s;
         let margin = 1.0 / p.ctx().pixels_per_point().max(1.0);
@@ -3444,16 +3472,52 @@ impl MeasuredDropdownFace {
         let need = measured_dropdown_ink(&natural).width() + 2.0 * margin;
         let (columns, stacked) = measured_dropdown_columns(layout.columns, need, label_width, margin, s);
         layout.columns = columns;
-        let available = measured_dropdown_text_room(columns.selector_right - columns.selector_left, s);
+        let width = columns.selector_right - columns.selector_left;
+        let compact_position = break_wide_words && stacked;
+        // A stacked, narrow position readback gains real text width by
+        // using the same compact padding for measurement and painting.
+        let available = if compact_position {
+            selector_value_bounds_with_inset(
+                Rect::from_min_size(egui::Pos2::ZERO, vec2(width, standard_height)), s, 8.0, 6.0,
+            ).0.width()
+        } else {
+            measured_dropdown_text_room(width, s)
+        };
         let galley = if need <= available {
             natural
         } else {
             // No max-rows/ellipsis: enlarge the same field for every retained row.
-            p.layout(value.to_owned(), font, Color32::PLACEHOLDER, (available - 2.0 * margin).max(1.0))
+            let room = (available - 2.0 * margin).max(1.0);
+            let wrapped = p.layout(value.to_owned(), font.clone(), Color32::PLACEHOLDER, room);
+            if break_wide_words && measured_dropdown_ink(&wrapped).width() > room {
+                // egui may let a word at the start of a row overflow the
+                // wrap width. Keep the full OSK readback inside the caret
+                // reserve by breaking only once normal wrapping cannot fit.
+                let mut job = egui::text::LayoutJob::simple(
+                    value.to_owned(), font, Color32::PLACEHOLDER, room,
+                );
+                job.wrap.break_anywhere = true;
+                let broken = p.layout_job(job.clone());
+                let excess = measured_dropdown_ink(&broken).width() - room;
+                if excess > 0.0 {
+                    // Reserve the observed overhang rather than assuming
+                    // advances bound the actual fallback-font mesh.
+                    job.wrap.max_width = (room - excess - margin).max(1.0);
+                    p.layout_job(job)
+                } else {
+                    broken
+                }
+            } else {
+                wrapped
+            }
         };
         let ink = measured_dropdown_ink(&galley);
         let height = standard_height.max(ink.height() + 8.0 * s + 2.0 * margin);
-        Self { layout, galley, ink, height, margin, stacked }
+        Self { layout, galley, ink, height, margin, stacked, compact_position }
+    }
+
+    fn value_font_size(&self) -> f32 {
+        self.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size)
     }
 
     fn padding(&self) -> f32 {
@@ -3491,7 +3555,11 @@ impl MeasuredDropdownFace {
         };
         let p = p.with_clip_rect(clip);
         p.rect_filled(face, paint::radius(2.0 * s), fill);
-        let (bounds, caret, half) = selector_value_bounds(face, s);
+        let (bounds, caret, half) = if self.compact_position {
+            selector_value_bounds_with_inset(face, s, 8.0, 6.0)
+        } else {
+            selector_value_bounds(face, s)
+        };
         let text_clip = clip.intersect(bounds);
         if text_clip.is_positive() {
             let at = pos2(bounds.left() + self.margin - self.ink.left(),
@@ -3711,6 +3779,135 @@ fn w53_compatibility_selector_keeps_short_geometry_and_reflows_long_ink() {
         assert!(!launcher_compatibility_selector(COMPATIBILITY, "compat-tool", true, false));
     }
     assert!(!launcher_compatibility_selector(SYSTEM, "compat-tool", true, true));
+}
+
+#[test]
+fn m34p_osk_position_closed_value_keeps_real_ink_and_caret_at_independent_zoom() {
+    use crate::bigpicture::steam_ui::settings_paint;
+
+    assert!(osk_position_measured_face(KEYBOARD, osk_position_dropdown::ROW_KEY, true, false));
+    assert!(osk_position_measured_face(KEYBOARD, osk_position_dropdown::OVERLAY_ROW_KEY, false, true));
+    assert!(!osk_position_measured_face(KEYBOARD, osk_position_dropdown::ROW_KEY, false, true));
+    assert!(!osk_position_measured_face(KEYBOARD, osk_position_dropdown::OVERLAY_ROW_KEY, false, false));
+    assert!(!osk_position_measured_face(KEYBOARD, osk_position_dropdown::THEME_ROW_KEY, false, true));
+    assert!(!osk_position_measured_face(DISPLAY, osk_position_dropdown::OVERLAY_ROW_KEY, false, true));
+
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1000.0, 660.0));
+    let mut stacked = false;
+    for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese,
+        i18n::Lang::French, i18n::Lang::Russian]
+    {
+        crate::builtin::with_language(language, || {
+            let value = t!("Auto (Avoid Focus)");
+            for title in [t!("Initial Location (Desktop)"), t!("Initial Location (Overlay)")] {
+                // Logical Auto-like density and manual UI size, separately
+                // combined with the saved and previewed Settings text sizes.
+                for (view, dpr) in [(1.42, 1.42), (1.0, 1.0), (1.5, 1.0)] {
+                    for (native, preview) in [(100, None), (100, Some(150)), (150, None)] {
+                        for width in [212.0, 780.0] {
+                            let mut geometry = None;
+                            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                            let mut out = ctx.run_ui(raw, |ui| {
+                                settings_paint::publish_native_text_scale(ui.ctx(), native);
+                                settings_paint::publish_settings_text_preview(ui.ctx(), preview);
+                                let p = ui.painter().with_clip_rect(screen);
+                                let layout = settings_dropdown_layout(width, view, steam_skin_settings::SETTINGS_SELECTOR_WIDTH);
+                                let font = settings_dropdown_value_font(&p, layout.paint_scale);
+                                let label = p.layout_no_wrap(title.to_owned(), font, Color32::PLACEHOLDER);
+                                let face = MeasuredDropdownFace::for_osk_position(&p, layout, value, measured_dropdown_ink(&label).width());
+                                let row = Rect::from_min_size(pos2(24.0, 38.0),
+                                    vec2(width, face.card_height(64.0 * layout.paint_scale, label.size().y)));
+                                let selector = face.selector(row);
+                                face.paint(&p, selector, screen, true);
+                                geometry = Some((row, selector, face.stacked, face.padding() + face.gap(),
+                                    label.size().y, layout.paint_scale, face.value_font_size()));
+                            });
+                            textures.finish(&mut out);
+                            let (row, selector, is_stacked, top_pad, label_height, scale, font_size) = geometry.unwrap();
+                            assert!(row.contains_rect(selector) && screen.contains_rect(selector),
+                                "{language:?} {title:?} {view}/{native}/{preview:?} {width}: row {row:?}, selector {selector:?}");
+                            let expected = 16.0 * scale * f32::from(preview.unwrap_or(native)) / 100.0;
+                            assert!((font_size - expected).abs() < 0.01);
+                            stacked |= is_stacked;
+                            if is_stacked {
+                                assert!(selector.top() >= row.top() + top_pad + label_height - 0.01);
+                            }
+                            let shape = out.shapes.iter().find(|s| matches!(&s.shape,
+                                egui::Shape::Text(t) if t.galley.text() == value)).expect("complete real value shape");
+                            let egui::Shape::Text(rendered) = &shape.shape else { unreachable!() };
+                            let caret = out.shapes.iter().find_map(|shape| match &shape.shape {
+                                egui::Shape::Path(path) if shape.clip_rect == selector
+                                    && path.closed && path.points.len() == 3 => Some(path),
+                                _ => None,
+                            }).expect("actual disclosure triangle remains separate from the value");
+                            assert!(!rendered.galley.elided && shape.clip_rect.right() < caret.points[0].x);
+                            let ink = rendered.galley.mesh_bounds.translate(rendered.pos.to_vec2());
+                            assert!(ink.is_positive() && shape.clip_rect.expand(0.5).contains_rect(ink),
+                                "{language:?}, {value:?}, view {view}, text {native}/{preview:?}, width {width}: ink {ink:?} clip {:?}", shape.clip_rect);
+                            assert!(ctx.tessellate(vec![shape.clone()], out.pixels_per_point).iter().any(|p|
+                                matches!(&p.primitive, egui::epaint::Primitive::Mesh(mesh) if !mesh.indices.is_empty())));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    assert!(stacked, "large localized values must exercise reflow, not just the inline case");
+}
+
+#[test]
+fn m34p_osk_position_closed_face_retires_old_press_and_rejects_label_press() {
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 300.0));
+    let row = Rect::from_min_size(pos2(20.0, 42.0), vec2(320.0, 100.0));
+    let face = Rect::from_min_size(pos2(142.0, 58.0), vec2(180.0, 66.0));
+    for key in [osk_position_dropdown::ROW_KEY, osk_position_dropdown::OVERLAY_ROW_KEY] {
+        for scenario in 0..6 {
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let id = Id::unique(("bp-set-row", KEYBOARD, key));
+            let live = face.center();
+            let initial = if scenario == 1 { pos2(70.0, 86.0) } else { live };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            };
+            let mut activated = Vec::new();
+            for (phase, events) in [
+                vec![egui::Event::PointerMoved(initial)], vec![button(initial, true)],
+                vec![button(initial, false)], vec![egui::Event::PointerMoved(live)],
+                vec![button(live, true)], vec![button(live, false)],
+            ].into_iter().enumerate() {
+                let release = phase == 2;
+                let selector = if release && scenario == 3 { face.translate(vec2(2.0, 0.0)) } else { face };
+                let clip = if release && scenario == 4 {
+                    Rect::from_min_max(screen.min, pos2(face.right() - 1.0, screen.bottom()))
+                } else { screen };
+                let font_size = if release && scenario == 2 { 24.0_f32 } else { 16.0_f32 };
+                let mut out = ctx.run_ui(egui::RawInput {
+                    focused: true, screen_rect: Some(screen), time: Some(phase as f64 * 0.1),
+                    events, ..Default::default()
+                }, |ui| {
+                    let body = W21BodyInput {
+                        native: true, active: !(release && scenario == 5), scrolling: false,
+                        direction: None, clip, reveal: std::cell::Cell::new(None),
+                    };
+                    let hit = Hit { focused: true, activated: false, glow: 0.0,
+                        response: Some(ui.interact(row, id, egui::Sense::click())) };
+                    let scope = id.with("same-root-wake-value");
+                    let scope = osk_position_closed_font_scope(scope, font_size);
+                    activated.push(body.activate_scoped_with_face(ui, id, &hit, row, Some(selector),
+                        clip, Some(scope), Some(selector)) == W21BodyActivation::Pointer);
+                });
+                textures.finish(&mut out);
+            }
+            assert_eq!(activated, [false, false, scenario == 0, false, false, true],
+                "{key}, scenario {scenario}: old press, clipped, covered or label click must leave only the fresh face");
+        }
+    }
 }
 
 #[test]
@@ -5019,16 +5216,31 @@ impl W21BodyInput {
     pub(super) fn activate_scoped(&self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>,
         clip: Rect, scope: Option<Id>) -> W21BodyActivation
     {
+        self.activate_scoped_with_face(ui, id, hit, row, control, clip, scope, None)
+    }
+
+    /// The position selector permits pointer activation only on its painted
+    /// face, while A/Enter and reveal retain the original logical row.
+    fn activate_scoped_with_face(
+        &self, ui: &Ui, id: Id, hit: &Hit, row: Rect, control: Option<Rect>,
+        clip: Rect, scope: Option<Id>, pointer_face: Option<Rect>,
+    ) -> W21BodyActivation {
         let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         if !self.native {
+            if clicked && pointer_face.is_some_and(|face| {
+                !clip.contains_rect(face)
+                    || !ui.input(|input| input.pointer.interact_pos().is_some_and(|p| face.contains(p)))
+            }) {
+                return W21BodyActivation::None;
+            }
             return if !hit.activated { W21BodyActivation::None }
                 else if clicked { W21BodyActivation::Pointer } else { W21BodyActivation::Confirm };
         }
         let target = w21_body_target(row, control, clip);
         let visible = target.is_some_and(|rect| clip.contains_rect(rect));
         // Visit the pointer lease on press/down as well, not only on release.
-        let pointer = self.pointer_scoped(ui, id, target.unwrap_or(Rect::NOTHING),
-            hit.response.as_ref(), clicked && visible, clip, scope);
+        let pointer = self.pointer_scoped(ui, id, pointer_face.or(target).unwrap_or(Rect::NOTHING),
+            hit.response.as_ref(), clicked && (pointer_face.is_some() || visible), clip, scope);
         if clicked {
             return if pointer { W21BodyActivation::Pointer } else { W21BodyActivation::None };
         }
@@ -6665,14 +6877,19 @@ pub(super) fn draw_choice(
         settings_keyboard_theme_layout_measured(q, layout, &value, &label, &note, field_label_font, field_note_font)
     });
     let compatibility_face = launcher_compatibility_selector(section, &key, listed_row, steam_launcher);
-    let measured_face = if reader_language_selector(section, &key, listed_row) || compatibility_face {
+    let position_face = osk_position_measured_face(section, &key, position_row, listed_row);
+    let measured_face = if position_face || reader_language_selector(section, &key, listed_row) || compatibility_face {
         dropdown_layout.map(|layout| {
             let measure = |text: &str, font: &egui::FontId| {
                 let g = q.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
                 measured_dropdown_ink(&g).width()
             };
             let label_width = measure(&label, field_label_font).max(measure(&note, field_note_font));
-            MeasuredDropdownFace::new(q, layout, &value, label_width)
+            if position_face {
+                MeasuredDropdownFace::for_osk_position(q, layout, &value, label_width)
+            } else {
+                MeasuredDropdownFace::new(q, layout, &value, label_width)
+            }
         })
     } else { None };
     let dropdown_layout = measured_face.as_ref().map(|face| face.layout).or(dropdown_layout);
@@ -6846,12 +7063,20 @@ pub(super) fn draw_choice(
         } else if let Some(visit) = position_visit {
             let clip = row_clip.intersect(child.clip_rect()).intersect(q.clip_rect()).intersect(body_input.clip);
             let scope = visit.pointer_id(id, child.ctx(), selector, clip, &value);
-            let edge = body_input.activate_scoped(child, id, &hit, r, Some(selector), clip, Some(scope));
+            let edge = if let Some(face) = measured_face.as_ref().filter(|_| position_face) {
+                // Even if the outer face fits at both text sizes, a press
+                // cannot follow new glyphs on a fresh Settings text scale.
+                let scope = osk_position_closed_font_scope(scope, face.value_font_size());
+                body_input.activate_scoped_with_face(child, id, &hit, r, Some(selector), clip,
+                    Some(scope), Some(selector))
+            } else {
+                body_input.activate_scoped(child, id, &hit, r, Some(selector), clip, Some(scope))
+            };
             if selector.is_finite() && selector.is_positive() && clip.contains_rect(selector)
                 && !child.ctx().will_discard() && child.ctx().current_pass_index() == 0
             { edge } else { Activation::None }
         } else if let Some((face, clip)) = measured_face.as_ref().zip(measured_clip) {
-            let font_size = face.galley.job.sections.first().map_or(0.0, |section| section.format.font_id.size);
+            let font_size = face.value_font_size();
             let scope = reader_language_pointer_scope(bp.page_focus_epoch, &value, selector, clip,
                 font_size, child.ctx().pixels_per_point());
             // A pointer that started before a compatibility name/scale/reflow
