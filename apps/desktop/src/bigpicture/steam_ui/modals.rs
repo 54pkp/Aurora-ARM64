@@ -466,6 +466,10 @@ fn draw_context_menu_modal(
         return (None, false);
     }
     let active = active && ui.is_enabled() && extent.is_finite() && extent > 0.0;
+    // The input gate may close before the last visible frame. Keep its
+    // disabled painter separate from the explicit appearance of the list.
+    let foreground_extent = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 0.0 };
+    let foreground_opacity = ui.opacity() * foreground_extent;
     let mut disabled;
     let ui = if !active {
         focus.take_press();
@@ -568,20 +572,35 @@ fn draw_context_menu_modal(
     } else { header_h };
     let content_h = if pin_back { total_content_h - row_h } else { total_content_h };
 
-    let chrome = if external_title {
-        let high_contrast = ui.ctx().data(|d| {
-            d.get_temp::<bool>(Id::unique("aurora_decky_live_high_contrast")).unwrap_or(false)
-        });
-        if high_contrast {
-            flat_context_shell(ui, screen, flat_bounds, card, extent)
+    // Backdrop keeps its own original extent and paint path, not the
+    // foreground's alpha. In particular the composited launcher blur must
+    // be submitted before the list, never captured with that list's opacity.
+    let backdrop_opacity = ui.opacity();
+    let backdrop = ui.painter().with_clip_rect(screen);
+    if external_title {
+        if contrast_buttons(ui) {
+            let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+            backdrop.rect_filled(flat_bounds, CornerRadius::ZERO,
+                Color32::from_black_alpha((188.0 * opacity).round() as u8));
         } else {
             // This D01 viewport is independent of ModalPosition and its hit
             // strips. Draw one veil before the sharp card; do not reuse for Gear.
             super::modal_backdrop_gl::paint_power_backdrop(ui.painter(), screen, s, extent, active);
-            flat_context_shell_with_scrim(ui, screen, screen, card, extent, 0.0)
         }
     } else {
-        primitives::sp_modal_shell(ui, screen, card, extent, None, s)
+        let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
+        let scrim = SpPalette::MODAL_SCRIM_40.gamma_multiply(opacity);
+        if scrim.a() > 0 {
+            backdrop.rect_filled(screen, CornerRadius::ZERO, scrim);
+        }
+    }
+    // Only the card, caption, notes, rows and dividers receive this shared
+    // visual extent. Restoring the opacity below does not re-enable input.
+    ui.set_opacity(foreground_opacity);
+    let chrome = if external_title {
+        flat_context_shell_with_scrim(ui, screen, screen, card, extent, 0.0)
+    } else {
+        primitives::sp_modal_shell_without_scrim(ui, screen, card, None, s)
     };
     let p = ui.painter().with_clip_rect(screen);
     if external_title {
@@ -675,6 +694,7 @@ fn draw_context_menu_modal(
             ui.ctx().request_repaint();
         }
     }
+    ui.set_opacity(backdrop_opacity);
     let dismissed = active && !drag_blocked && chrome.dismissed_outside;
     (if dismissed || reading { None } else { action }, dismissed)
 }
@@ -6117,6 +6137,155 @@ mod tests {
         let status = which("Unavail");
         assert!(status.left() > label.right());
         assert!(row_rect.contains_rect(status));
+    }
+
+    #[test]
+    fn w53_power_context_list_retires_complete_foreground_without_arming_controls() {
+        use crate::bigpicture::paint::set_reduced_motion_ctx;
+        // Both true production entries, launcher / in-game / SystemPower,
+        // in the two supported motion modes, text sizes and languages.
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for text_pct in [100, 150] {
+                    for mode in 0..4 {
+                        for reduced in [false, true] {
+                            let ctx = egui::Context::default();
+                            let mut textures = crate::test_textures::FrameTextures::default();
+                            ui::install_fonts(&ctx);
+                            set_reduced_motion_ctx(&ctx, reduced);
+                            let full = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+                            let screen = Rect::from_min_max(full.min, pos2(1920.0, 1021.0));
+                            let high_contrast = mode == 3;
+                            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), high_contrast));
+                            let selected = match mode {
+                                0 | 3 => power_row_id(PowerAction::Sleep),
+                                1 => menu_id("leave"),
+                                _ => menu_id("back"),
+                            };
+                            let title = if mode == 2 { t!("System power") } else { t!("Power") };
+                            let label = match mode {
+                                0 | 3 => t!("Sleep"),
+                                1 => t!("Return to game"),
+                                _ => t!("Back"),
+                            };
+                            let mut focus = Focus::default();
+                            let mut scroll = Scroller::default();
+                            let mut row_rect = Rect::NOTHING;
+                            let mut card_rect = Rect::NOTHING;
+                            let mut title_color = Color32::TRANSPARENT;
+                            let mut label_color = Color32::TRANSPARENT;
+                            let frames: &[(f32, bool, bool)] = if reduced {
+                                &[(1.0, true, false), (0.0, false, false), (1.0, true, true)]
+                            } else {
+                                &[(1.0, true, false), (1.0, false, false),
+                                  (0.75, false, false), (0.3, false, false),
+                                  (0.05, false, false), (0.0, false, false), (1.0, true, true)]
+                            };
+                            for (index, &(extent, active, reopened)) in frames.iter().enumerate() {
+                                let note = if reopened { "New visit" } else { "Old visit" };
+                                let power = PowerModalModel {
+                                    in_game: mode == 1, power_supported: true, sleep_available: true,
+                                    shutdown_available: true, restart_available: true,
+                                    show_exit_big_picture: true, show_unavailable_client_lifecycle: true,
+                                    desktop_switch_available: true, status_notes: vec![note.into()],
+                                };
+                                let system = SystemPowerModalModel {
+                                    available_actions: vec![(power_row_id(PowerAction::Restart),
+                                        icons::REFRESH, "Synthetic restart".into(), true, PowerAction::Restart)],
+                                    pending_focus_id: None, notes: vec![note.into()],
+                                };
+                                // Press and release on the old selected row while
+                                // retiring; a separate outside click is not Back.
+                                let events = match (active, extent) {
+                                    (false, 0.75) => vec![w18_touch(1, egui::TouchPhase::Start, row_rect.center()),
+                                        w18_primary(true, row_rect.center())],
+                                    (false, 0.3) => vec![w18_touch(1, egui::TouchPhase::End, row_rect.center()),
+                                        w18_primary(false, row_rect.center())],
+                                    (false, 0.05) => vec![w18_primary(true, pos2(3.0, 3.0)),
+                                        w18_primary(false, pos2(3.0, 3.0)),
+                                        egui::Event::Key { key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+                                            pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+                                        egui::Event::Key { key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+                                            pressed: false, repeat: false, modifiers: egui::Modifiers::NONE }],
+                                    _ => Vec::new(),
+                                };
+                                let mut result = (None, false);
+                                let mut registered = false;
+                                let mut press_left = false;
+                                let mut out = ctx.run_ui(egui::RawInput {
+                                    screen_rect: Some(full), focused: true, events, ..Default::default()
+                                }, |ui| {
+                                    super::super::settings_paint::publish_native_text_scale(ui.ctx(), text_pct);
+                                    if index == 0 || reopened { focus.current = Some(selected); }
+                                    focus.begin(ui, None, !active);
+                                    if mode == 2 {
+                                        result = draw_system_power_modal(ui, &mut focus, &mut scroll,
+                                            screen, 1.42, extent, 0.0, active, &system);
+                                    } else {
+                                        let root = (mode == 0 && text_pct == 100).then_some(
+                                            PowerRootGeometry { scale: 1.42, header_h: 56.8 });
+                                        result = draw_power_modal_for_client_root(ui, &mut focus, &mut scroll,
+                                            screen, 1.42, 1.42, extent, 0.0, active, &power, [false; 2], root);
+                                    }
+                                    registered = focus.exists(selected);
+                                    press_left = focus.take_press();
+                                    if index == 0 {
+                                        row_rect = ui.ctx().read_response(selected).map_or(Rect::NOTHING, |r| r.rect);
+                                    }
+                                });
+                                textures.finish(&mut out);
+                                assert_eq!(result, (None, false), "mode {mode}, extent {extent}");
+                                assert_eq!(registered, active);
+                                assert!(!press_left, "retired A must not replay");
+                                assert!(row_rect.is_positive());
+                                let shapes = flat_shapes(&out);
+                                let text_ink = |value: &str| shapes.iter().find_map(|shape| match shape {
+                                    egui::Shape::Text(t) if t.galley.job.text == value => Some(t.fallback_color),
+                                    _ => None,
+                                });
+                                if index == 0 {
+                                    card_rect = shapes.iter().find_map(|shape| match shape {
+                                        egui::Shape::Rect(r) if r.fill == SpPalette::GREYNEUTRAL_6
+                                            && r.rect.contains_rect(row_rect) => Some(r.rect),
+                                        _ => None,
+                                    }).expect("actual foreground card");
+                                    title_color = text_ink(title).expect("actual title");
+                                    label_color = text_ink(label).expect("actual selected label");
+                                }
+                                if extent == 0.0 {
+                                    assert!(text_ink(title).is_none() && text_ink(label).is_none()
+                                        && text_ink(note).is_none(), "zero extent has no foreground text");
+                                    assert!(!shapes.iter().any(|shape| matches!(shape,
+                                        egui::Shape::Rect(r) if r.rect == card_rect || r.rect == row_rect)),
+                                        "zero extent has no foreground material");
+                                    continue;
+                                }
+                                assert_eq!(text_ink(title), Some(title_color.gamma_multiply(extent)));
+                                assert_eq!(text_ink(label), Some(label_color.gamma_multiply(extent)));
+                                assert!(text_ink(note).is_some());
+                                assert_eq!(text_ink("Old visit").is_some(), !reopened);
+                                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                                    if r.rect == card_rect && r.fill == SpPalette::GREYNEUTRAL_6.gamma_multiply(extent))));
+                                let selected_fill = if high_contrast { Color32::WHITE } else { SpPalette::FOCUS_BG };
+                                assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                                    if r.rect == row_rect && r.fill == selected_fill.gamma_multiply(extent))));
+                                if mode == 0 || mode == 3 {
+                                    assert!(shapes.iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
+                                        if (r.rect.width() - card_rect.width()).abs() < 0.1
+                                            && r.rect.height() <= 4.0
+                                            && r.fill == Color32::BLACK.gamma_multiply(extent))));
+                                } else {
+                                    assert!(shapes.iter().any(|shape| matches!(shape,
+                                        egui::Shape::LineSegment { points, stroke }
+                                            if (points[1].x - points[0].x - card_rect.width()).abs() < 0.1
+                                                && stroke.color == SpPalette::FIELD_SEPARATOR.gamma_multiply(extent))));
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]

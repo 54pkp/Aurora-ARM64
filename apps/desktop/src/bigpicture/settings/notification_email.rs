@@ -132,12 +132,187 @@ fn book_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-painted
 fn handle_key(ctx: &egui::Context) -> egui::Id { egui::Id::new(("w52-email-watch", ctx.viewport_id())) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ReturnAfter { Write, Reload }
+enum ReturnAfter { Write, Reload, Reopen }
 #[derive(Clone, Copy)]
 struct FocusReturn { scope: Scope, row: OptionRow, after: ReturnAfter }
 fn return_key(ctx:&egui::Context)->Id {Id::new(("w52-email-return-focus",ctx.viewport_id()))}
 fn return_owned(intent:FocusReturn, stamp:Stamp, current:Option<Id>)->bool {
     intent.scope==stamp.scope && current==Some(Id::unique(("bp-set-row",NOTIFICATIONS,OPEN)))
+}
+
+#[derive(Clone, Copy)]
+struct ReentryBookmark { scope: Scope, row: OptionRow, departed: bool }
+#[derive(Clone, Copy)]
+struct ReentryArm { scope: Scope, row: OptionRow }
+#[derive(Clone, Copy)]
+struct ReentryLanding { arm: ReentryArm, waiting_at: Option<Id> }
+
+#[derive(Clone, Copy)]
+pub(in crate::bigpicture::settings) enum ReentryAnchor {
+    Focus(Id),
+    Reveal(Id),
+}
+
+fn bookmark_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-bookmark", ctx.viewport_id())) }
+fn arm_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-arm", ctx.viewport_id())) }
+fn landing_key(ctx: &egui::Context) -> Id { Id::new(("w53-email-reentry-landing", ctx.viewport_id())) }
+fn row_id(key: &str) -> Id { Id::unique(("bp-set-row", NOTIFICATIONS, key)) }
+
+impl ReentryBookmark {
+    fn returns_to(self, scope: Scope) -> bool {
+        (self.departed || self.scope.visit != scope.visit)
+            && (self.scope.owner, self.scope.login, self.scope.connection, self.scope.viewport)
+                == (scope.owner, scope.login, scope.connection, scope.viewport)
+    }
+}
+
+fn current_hit(ctx: &egui::Context, stamp: Stamp, key: &str) -> Option<HitProof> {
+    let book = book_key(ctx);
+    ctx.data(|data| {
+        let current = data.get_temp::<PaintBook>(book)?.current?;
+        (current.stamp == stamp).then(|| current.hits.into_iter().find(|hit| hit.key == key)).flatten()
+    })
+}
+
+fn row_is_enabled(hit: Option<HitProof>) -> bool {
+    matches!(hit.map(|hit| hit.face), Some(Face::Toggle { value: Some(_), enabled: true }))
+}
+
+pub(in crate::bigpicture::settings) fn is_email_bookmark(id: Id) -> bool {
+    OPTIONS.iter().any(|row| row_id(row.key) == id)
+}
+
+pub(in crate::bigpicture::settings) fn record_reentry_cell(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, key: &str,
+) {
+    let Some(stamp) = scope_for(bp, f, ctx) else { return; };
+    let Some(row) = OPTIONS.into_iter().find(|row| row.key == key) else { return; };
+    if ctx.will_discard() || ctx.current_pass_index() != 0 || !row_is_enabled(current_hit(ctx, stamp, key)) {
+        return;
+    }
+    let id = bookmark_key(ctx);
+    ctx.data_mut(|data| data.insert_temp(id, ReentryBookmark { scope: stamp.scope, row, departed: false }));
+}
+
+pub(in crate::bigpicture::settings) fn clear_reentry_bookmark(ctx: &egui::Context) {
+    let id = bookmark_key(ctx);
+    let arm = arm_key(ctx);
+    let landing = landing_key(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<ReentryBookmark>(id);
+        data.remove::<ReentryArm>(arm);
+        data.remove::<ReentryLanding>(landing);
+    });
+}
+
+// Rail entry may only select the current pass's painted Open. It never opens
+// anything, and the bookmark is consumed before a later explicit activation.
+pub(in crate::bigpicture::settings) fn email_reentry_anchor(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, entering: bool, deliberate: bool,
+) -> Option<ReentryAnchor> {
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return None; }
+    let key = landing_key(ctx);
+    let Some(stamp) = scope_for(bp, f, ctx) else {
+        ctx.data_mut(|data| data.remove::<ReentryLanding>(key));
+        return None;
+    };
+    arm_reentry_bookmark(ctx, stamp, bp.focus.current, entering, deliberate)
+}
+
+fn arm_reentry_bookmark(
+    ctx: &egui::Context, stamp: Stamp, current: Option<Id>, entering: bool, deliberate: bool,
+) -> Option<ReentryAnchor> {
+    let open = current_hit(ctx, stamp, OPEN).is_some_and(|hit| hit.face == Face::Open);
+    let planned = face(ctx, OPEN) == Some(Face::Open);
+    let (bookmark, arm, landing) = (bookmark_key(ctx), arm_key(ctx), landing_key(ctx));
+    ctx.data_mut(|data| {
+        let attempt = if entering {
+            let saved = data.get_temp::<ReentryBookmark>(bookmark);
+            data.remove::<ReentryBookmark>(bookmark);
+            saved.filter(|bookmark| bookmark.returns_to(stamp.scope)).map(|bookmark|
+                ReentryLanding { arm: ReentryArm { scope: stamp.scope, row: bookmark.row }, waiting_at: current })
+        } else if deliberate {
+            None
+        } else {
+            data.get_temp::<ReentryLanding>(landing).filter(|attempt|
+                attempt.arm.scope == stamp.scope && attempt.waiting_at == current)
+        };
+        data.remove::<ReentryLanding>(landing);
+        let attempt = attempt?;
+        if open {
+            data.insert_temp(arm, attempt.arm);
+            Some(ReentryAnchor::Focus(row_id(OPEN)))
+        } else if planned {
+            // Keep the rail selected while revealing the measured real button.
+            // Never assign focus or create a watch from unpainted geometry.
+            data.insert_temp(landing, attempt);
+            Some(ReentryAnchor::Reveal(row_id(OPEN)))
+        } else { None }
+    })
+}
+
+fn take_reentry_arm(ctx: &egui::Context, stamp: Stamp, current: Option<Id>) -> Option<ReentryArm> {
+    let id = arm_key(ctx);
+    ctx.data_mut(|data| {
+        let arm = data.get_temp::<ReentryArm>(id);
+        data.remove::<ReentryArm>(id);
+        arm.filter(|arm| arm.scope == stamp.scope && current == Some(row_id(OPEN)))
+    })
+}
+
+pub(in crate::bigpicture::settings) fn retire_moved_reentry_anchor(
+    bp: &BigPicture, f: &Frame, ctx: &egui::Context, navigation: bool,
+) {
+    let id = arm_key(ctx);
+    let Some(arm) = ctx.data(|data| data.get_temp::<ReentryArm>(id)) else { return; };
+    if ctx.will_discard() || ctx.current_pass_index() != 0 { return; }
+    let open = scope_for(bp, f, ctx).filter(|stamp| stamp.scope == arm.scope)
+        .and_then(|stamp| current_hit(ctx, stamp, OPEN)).filter(|hit| hit.face == Face::Open);
+    let other_pointer = ctx.input(|input| {
+        let pointer = &input.pointer;
+        (pointer.primary_pressed() || pointer.primary_down() || pointer.primary_released())
+            && !open.is_some_and(|hit| pointer.interact_pos().is_some_and(|pos| hit.rect.contains(pos)))
+    });
+    if navigation || other_pointer || bp.focus.current != Some(row_id(OPEN)) || open.is_none() {
+        ctx.data_mut(|data| data.remove::<ReentryArm>(id));
+    }
+}
+
+// Reentry uses a different authorization from same-visit confirmation/Retry.
+// Resolve after the actual body paint; a disabled or clipped target ends it.
+pub(in crate::bigpicture::settings) fn finish_reentry_focus(
+    bp: &mut BigPicture, f: &Frame, ctx: &egui::Context, deliberate: bool,
+) -> Option<Id> {
+    let id = return_key(ctx);
+    let intent = ctx.data(|data| data.get_temp::<FocusReturn>(id))?;
+    if intent.after != ReturnAfter::Reopen || ctx.will_discard() || ctx.current_pass_index() != 0 {
+        return None;
+    }
+    let destination = scope_for(bp, f, ctx).filter(|stamp| return_owned(intent, *stamp, bp.focus.current))
+        .map_or(ReturnDestination::Stay, |stamp| {
+            let key = plan_key(ctx);
+            let read = ctx.data(|data| data.get_temp::<Plan>(key))
+                .filter(|plan| plan.stamp == stamp).and_then(|plan| plan.read);
+            reentry_destination(intent, read, current_hit(ctx, stamp, intent.row.key), deliberate)
+        });
+    if destination == ReturnDestination::Wait { return None; }
+    ctx.data_mut(|data| data.remove::<FocusReturn>(id));
+    if let ReturnDestination::Focus(key) = destination {
+        focus_row(bp, key);
+        Some(row_id(key))
+    } else { None }
+}
+
+fn reentry_destination(intent: FocusReturn, read: Option<ReadFace>, hit: Option<HitProof>, deliberate: bool)
+    -> ReturnDestination
+{
+    if deliberate || intent.after != ReturnAfter::Reopen { return ReturnDestination::Stay; }
+    match read {
+        Some(ReadFace::Waiting) => ReturnDestination::Wait,
+        Some(ReadFace::Ready) if hit.is_some_and(|hit| hit.key == intent.row.key)
+            && row_is_enabled(hit) => ReturnDestination::Focus(intent.row.key),
+        _ => ReturnDestination::Stay,
+    }
 }
 
 fn current_handle(ctx: &egui::Context) -> Option<Handle> {
@@ -220,9 +395,13 @@ pub(in crate::bigpicture::settings) fn painted(
     let plan_id = plan_key(ctx);
     let Some(plan) = ctx.data(|d| d.get_temp::<Plan>(plan_id)).filter(|p| p.stamp == stamp) else { return false };
     let Some((key, face)) = plan.rows.into_iter().find(|(k, _)| *k == key) else { return false };
-    let (visible, full) = geometry(rect, clip);
+    record_painted(stamp, ctx, HitProof { key, face, rect }, clip, gesture_body)
+}
+
+fn record_painted(stamp: Stamp, ctx: &egui::Context, proof: HitProof, clip: egui::Rect, gesture_body: bool) -> bool {
+    let key = proof.key;
+    let (visible, full) = geometry(proof.rect, clip);
     if !visible { return false; }
-    let proof = HitProof { key, face, rect };
     let id = book_key(ctx);
     let first_pass = ctx.current_pass_index() == 0;
     let stable = ctx.data_mut(|d| {
@@ -283,6 +462,20 @@ fn register_retirement(ctx: &egui::Context) {
             Some(())
         }).is_some();
         if !live { retire(ctx); }
+        if presented.is_none() {
+            let bookmark = bookmark_key(ctx);
+            let arm = arm_key(ctx);
+            let landing = landing_key(ctx);
+            let still_planned = face(ctx, OPEN) == Some(Face::Open);
+            ctx.data_mut(|data| {
+                if let Some(mut saved) = data.get_temp::<ReentryBookmark>(bookmark) {
+                    saved.departed = true;
+                    data.insert_temp(bookmark, saved);
+                }
+                data.remove::<ReentryArm>(arm);
+                if !still_planned { data.remove::<ReentryLanding>(landing); }
+            });
+        }
     }));
 }
 
@@ -333,6 +526,7 @@ fn focus_row(bp: &mut BigPicture, key: &str) {
 pub(in crate::bigpicture::settings) fn restore_matrix_focus(bp:&mut BigPicture,f:&Frame,ctx:&egui::Context) {
     let id=return_key(ctx);
     let Some(intent)=ctx.data(|d|d.get_temp::<FocusReturn>(id)) else{return;};
+    if intent.after == ReturnAfter::Reopen { return; }
     let Some(stamp)=scope_for(bp,f,ctx).filter(|stamp|return_owned(intent,*stamp,bp.focus.current)) else{
         ctx.data_mut(|d|d.remove::<FocusReturn>(id));return;
     };
@@ -378,6 +572,7 @@ fn return_destination(
     let same_ready = match intent.after {
         ReturnAfter::Write => same_write,
         ReturnAfter::Reload => same_recovery,
+        ReturnAfter::Reopen => return ReturnDestination::Stay,
     };
     match read {
         Some(ReadFace::Waiting) => ReturnDestination::Wait,
@@ -521,10 +716,17 @@ fn push_button(rows: &mut Vec<Row>, plan: &mut Plan, key: &'static str, label: S
 fn open_action(stamp: Stamp) -> Act {
     act(move |bp,f,ctx| {
         if !action_current(bp,f,ctx,stamp,OPEN,Face::Open) || current_handle(ctx).is_some() { return; }
+        let reentry = take_reentry_arm(ctx, stamp, bp.focus.current);
         let watch = f.app.client.try_watch_account_email_options(&f.app.state);
         let handle = Arc::new(Mutex::new(Some(View { seen:stamp,watch,review:None,pending:None,notice:None,recovery_row:None,failed:None,confirmed:None,last_confirmed:None })));
         let key = handle_key(ctx);
-        ctx.data_mut(|d| d.insert_temp(key,handle));
+        let return_id = return_key(ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(key,handle);
+            if let Some(arm) = reentry {
+                d.insert_temp(return_id, FocusReturn { scope: arm.scope, row: arm.row, after: ReturnAfter::Reopen });
+            }
+        });
         focus_row(bp, OPEN);
         ctx.request_repaint();
     })
@@ -967,6 +1169,131 @@ mod tests {
         assert_eq!(return_destination(retry, ready, false, true, enabled, None), Focus(row.key));
         assert_eq!(return_destination(retry, ready, false, true, unknown, None), Stay);
         assert_eq!(return_destination(retry, None, false, true, enabled, None), Stay);
+        let reopen = FocusReturn { after: ReturnAfter::Reopen, ..write };
+        let hit = HitProof { key: row.key, face: enabled.unwrap(), rect: egui::Rect::ZERO };
+        assert_eq!(return_destination(reopen, ready, true, true, enabled, None), Stay);
+        assert_eq!(reentry_destination(reopen, Some(ReadFace::Waiting), None, false), Wait);
+        assert_eq!(reentry_destination(reopen, ready, Some(hit), false), Focus(row.key));
+        assert_eq!(reentry_destination(reopen, ready, Some(hit), true), Stay);
+        assert_eq!(reentry_destination(reopen, ready, None, false), Stay);
+        assert_eq!(reentry_destination(reopen, unavailable, Some(hit), false), Stay);
+        assert_eq!(reentry_destination(reopen, ready, Some(HitProof { face: unknown.unwrap(), ..hit }), false), Stay);
+        assert_eq!(reentry_destination(retry, ready, Some(hit), false), Stay);
+    }
+
+    #[test]
+    fn w53_native_email_lane_reentry_requires_explicit_open_and_restores_same_cell() {
+        use crate::bigpicture::steam_ui::settings_paint;
+        use egui::{Color32, FontId, Pos2, Rect, Vec2};
+        let row = OPTIONS.into_iter().find(|row| row.option == EmailOption::WishlistSales).unwrap();
+        let enabled = Face::Toggle { value: Some(true), enabled: true };
+        let label_pairs = [
+            ("Préférences e-mail", "Réductions sur les articles de ma liste de souhaits"),
+            ("电子邮件偏好", "愿望单中的游戏打折时"),
+        ];
+        for (open_label, label) in label_pairs {
+            for scale in [1.0, 1.5] {
+                for wide in [true, false] {
+                    for scenario in ["restore", "clipped", "account-change", "moved"] {
+                        let ctx = egui::Context::default();
+                        let mut textures = FrameTextures::default();
+                        let root = Rect::from_min_size(Pos2::ZERO, Vec2::new(1400.0, 600.0));
+                        let start = stamp().scope;
+                        let mut frame = |paint: &mut dyn FnMut(&mut egui::Ui)| {
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(root), ..egui::RawInput::default()
+                            }, |ui| paint(ui));
+                            textures.finish(&mut out);
+                        };
+                        let make_stamp = |ui: &egui::Ui, scope: Scope| Stamp {
+                            scope,
+                            frame: ui.ctx().cumulative_frame_nr(),
+                            pass: ui.ctx().cumulative_pass_nr(),
+                        };
+                        let r = Rect::from_min_size(Pos2::new(24.0, 92.0),
+                            Vec2::new(if wide { 1080.0 } else { 169.0 }, 90.0 * scale));
+                        let mut actual_matrix = None;
+                        let mut original_visible = false;
+                        frame(&mut |ui| {
+                            register_retirement(ui.ctx());
+                            let stamp = make_stamp(ui, start);
+                            let matrix = settings_paint::account_email_matrix_geometry(r, scale);
+                            actual_matrix = Some(matrix.is_some());
+                            let control = matrix.map_or(r, |matrix| matrix.cells[0]);
+                            let label_rect = matrix.map_or(r, |matrix| matrix.label);
+                            let font = FontId::proportional(16.0 * scale);
+                            let galley = ui.painter().layout(label.to_owned(), font, Color32::WHITE, label_rect.width());
+                            ui.painter().galley(label_rect.min, galley, Color32::WHITE);
+                            settings_paint::paint_account_notification_checkbox(ui.painter(), control, true, true, scale);
+                            record_painted(stamp, ui.ctx(), HitProof { key: row.key, face: enabled, rect: control }, root, true);
+                            original_visible = row_is_enabled(current_hit(ui.ctx(), stamp, row.key));
+                            if original_visible {
+                                let id = bookmark_key(ui.ctx());
+                                ui.ctx().data_mut(|data| data.insert_temp(id, ReentryBookmark {
+                                    scope: stamp.scope, row, departed: false,
+                                }));
+                            }
+                        });
+                        assert_eq!(actual_matrix, Some(wide));
+                        assert!(original_visible);
+                        // The intervening screen paints neither an Open action
+                        // nor a cell; the real end-pass hook marks departure.
+                        frame(&mut |ui| { ui.label("Settings"); });
+                        let id = bookmark_key(&ctx);
+                        assert!(ctx.data(|data| data.get_temp::<ReentryBookmark>(id)).is_some_and(|bookmark| bookmark.departed));
+
+                        let next_scope = Scope {
+                            owner: if scenario == "account-change" { start.owner + 1 } else { start.owner },
+                            visit: start.visit + 1,
+                            ..start
+                        };
+                        let mut anchor = None;
+                        let mut ready_before_open = None;
+                        frame(&mut |ui| {
+                            let stamp = make_stamp(ui, next_scope);
+                            let (inset, galley) = button_layout(ui.painter(), open_label,
+                                FontId::proportional(16.0 * scale), Color32::WHITE, r.width(), scale);
+                            ui.painter().galley(r.min + Vec2::new(inset, 0.0), galley, Color32::WHITE);
+                            record_painted(stamp, ui.ctx(), HitProof { key: OPEN, face: Face::Open, rect: r }, root, true);
+                            anchor = match arm_reentry_bookmark(ui.ctx(), stamp, None, true, false) {
+                                Some(ReentryAnchor::Focus(id)) => Some(id),
+                                _ => None,
+                            };
+                            ready_before_open = current_hit(ui.ctx(), stamp, row.key);
+                        });
+                        assert!(ready_before_open.is_none());
+                        assert_eq!(anchor, (scenario != "account-change").then_some(row_id(OPEN)));
+                        let hint = return_key(&ctx);
+                        assert!(ctx.data(|data| data.get_temp::<FocusReturn>(hint)).is_none(),
+                            "entry alone does not create a watch or return hint");
+
+                        let mut opened = false;
+                        let mut returned = ReturnDestination::Stay;
+                        frame(&mut |ui| {
+                            let stamp = make_stamp(ui, next_scope);
+                            // Inject an explicit activation at the native Open
+                            // boundary. The actor fixture verifies wire-call counts.
+                            let current = if scenario == "moved" { Some(row_id("delivery")) } else { anchor };
+                            let Some(arm) = take_reentry_arm(ui.ctx(), stamp, current) else { return; };
+                            opened = true;
+                            let pending = FocusReturn { scope: arm.scope, row: arm.row, after: ReturnAfter::Reopen };
+                            let control = settings_paint::account_email_matrix_geometry(r, scale)
+                                .map_or(r, |matrix| matrix.cells[0]);
+                            let clip = if scenario == "clipped" { root.intersect(Rect::from_min_max(
+                                Pos2::new(0.0, control.top() + 5.0), root.max)) } else { root };
+                            let painter = ui.painter().with_clip_rect(clip);
+                            settings_paint::paint_account_notification_checkbox(&painter, control, true, true, scale);
+                            record_painted(stamp, ui.ctx(), HitProof { key: row.key, face: enabled, rect: control }, clip, true);
+                            returned = reentry_destination(pending, Some(ReadFace::Ready),
+                                current_hit(ui.ctx(), stamp, row.key), false);
+                        });
+                        assert_eq!(opened, matches!(scenario, "restore" | "clipped"));
+                        assert_eq!(returned, if scenario == "restore" { ReturnDestination::Focus(row.key) }
+                            else { ReturnDestination::Stay });
+                    }
+                }
+            }
+        }
     }
 
     #[test]

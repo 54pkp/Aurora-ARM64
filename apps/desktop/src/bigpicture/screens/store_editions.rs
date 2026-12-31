@@ -263,13 +263,59 @@ fn observation_copy(observation: &PackageObservation) -> Option<EditionCopy> {
     })
 }
 
+// Borrow only the display fields from the already-verified Store observation.
+// This projection does not participate in admission, deadlines, or requests.
+#[derive(Clone, Copy)]
+struct DisplayTerms<'a> {
+    initial: u64,
+    discount: u8,
+    apps: &'a [(AppId, String)],
+    complete: bool,
+}
+
+impl<'a> From<&'a PackagePrice> for DisplayTerms<'a> {
+    fn from(price: &'a PackagePrice) -> Self {
+        Self { initial: price.initial(), discount: price.discount_percent(),
+            apps: price.included_apps(), complete: price.membership_complete() }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DisplayReceipt<'a> {
+    Ready(DisplayTerms<'a>),
+    Status(EditionCopy),
+}
+
+fn display_receipt(observation: &PackageObservation) -> Option<DisplayReceipt<'_>> {
+    match observation {
+        PackageObservation::Ready(price) => Some(DisplayReceipt::Ready(price.into())),
+        _ => observation_copy(observation).map(DisplayReceipt::Status),
+    }
+}
+
 const MEMBERS_PER_PAGE: usize = 3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemberCursor { row: Id, offer: Id, page: usize }
 
-fn member_offer(row: Id, price: &PackagePrice) -> Id {
-    row.with((price.included_apps(), price.membership_complete()))
+/// What a fresh confirm on this painted row can attempt, not a receipt or a grant.
+/// The row ID already binds package, product, account, locale and visit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresentedAction {
+    Read,
+    Members { offer: Id, next: Option<MemberCursor> },
+    NoTermsAction,
+    Unavailable,
+}
+
+impl PresentedAction {
+    fn quoted(self) -> bool {
+        self != Self::Unavailable
+    }
+}
+
+fn member_offer(row: Id, terms: DisplayTerms<'_>) -> Id {
+    row.with((terms.apps, terms.complete))
 }
 
 fn member_page<'a>(rows: &'a [(AppId, String)], page: usize) -> &'a [(AppId, String)] {
@@ -366,8 +412,8 @@ struct FocusMemo {
     app: AppId,
     visit: u64,
     ids: Vec<Id>,
-    // Only the eligibility bit, never money, names or package terms.
-    known: Vec<bool>,
+    // Only the displayed input meaning, never money, names or package terms.
+    actions: Vec<PresentedAction>,
     rects: Vec<Rect>,
     clip: Rect,
     height: f32,
@@ -433,23 +479,40 @@ pub(super) fn pointer_fence(retired: bool, changed: bool, down: bool, pressed: b
     (blocked, (changed && down) || (old && (!released || down)))
 }
 
-fn projection_changed(old: &FocusMemo, ids: &[Id], known: &[bool], rects: &[Rect], clip: Rect) -> bool {
-    old.ids != ids || old.known != known || old.rects != rects || (!rects.is_empty() && old.clip != clip)
+fn projection_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction], rects: &[Rect], clip: Rect) -> bool {
+    old.ids != ids || old.rects != rects || (!rects.is_empty() && old.clip != clip)
+        || rects.iter().zip(old.actions.iter().zip(actions)).any(|(r, (before, after))|
+            before != after && r.intersect(clip).is_positive())
 }
 
-fn focused_quote_changed(old: &FocusMemo, ids: &[Id], known: &[bool], focus: Option<Id>) -> bool {
+fn visible_action_at(actions: &[PresentedAction], rects: &[Rect], clip: Rect, index: usize)
+    -> Option<PresentedAction>
+{
+    rects.get(index).filter(|r| r.intersect(clip).is_positive())?;
+    actions.get(index).copied()
+}
+
+fn focused_action_changed(old: &FocusMemo, ids: &[Id], actions: &[PresentedAction],
+    rects: &[Rect], clip: Rect, focus: Option<Id>) -> bool
+{
     let Some(focus) = focus else { return false; };
-    let prior = old.ids.iter().position(|id| *id == focus).and_then(|i| old.known.get(i));
-    let current = ids.iter().position(|id| *id == focus).and_then(|i| known.get(i));
-    matches!((prior, current), (Some(prior), Some(current)) if prior != current)
+    let Some(prior) = old.ids.iter().position(|id| *id == focus) else { return false; };
+    let Some(current) = ids.iter().position(|id| *id == focus) else { return false; };
+    let before = visible_action_at(&old.actions, &old.rects, old.clip, prior);
+    let after = visible_action_at(actions, rects, clip, current);
+    after.is_some() && before != after
 }
 
 fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
-    ids: Vec<Id>, known: Vec<bool>, rects: Vec<Rect>, clip: Rect, app: AppId, height: f32, fallback: Id)
+    ids: Vec<Id>, actions: Vec<PresentedAction>, rects: Vec<Rect>, clip: Rect, app: AppId,
+    height: f32, fallback: Id)
 {
-    if previous.is_some_and(|old| focused_quote_changed(old, &ids, &known, bp.focus.current)) {
-        // A was pressed against the old availability, even when the row has
-        // not moved. A fresh input edge is required before requesting terms.
+    if previous.is_some_and(|old|
+        focused_action_changed(old, &ids, &actions, &rects, clip, bp.focus.current))
+    {
+        // Discard the old A/Enter before any hit is registered. A neighboring
+        // row, unchanged read mode, or unchanged member cursor keeps its edge.
+        // The row remains focused; this is not a return or a scroll command.
         let _ = bp.focus.take_press();
     }
     reconcile_focus(bp, ui, previous, &ids, app, fallback);
@@ -468,7 +531,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         retire_strip_input(bp, fallback);
     }
     let changed = route_changed || strip_moved || interrupted
-        || previous.is_some_and(|old| projection_changed(old, &ids, &known, &rects, clip));
+        || previous.is_some_and(|old| projection_changed(old, &ids, &actions, &rects, clip));
     let (blocked, retired_contact) = ui.input(|i| pointer_fence(
         previous.is_some_and(|o| o.retired_contact), changed, i.pointer.primary_down(),
         i.pointer.primary_pressed(), i.pointer.primary_released()));
@@ -476,7 +539,7 @@ fn remember_layout(bp: &mut BigPicture, ui: &Ui, previous: Option<&FocusMemo>,
         bp.focus.retire_drawer_pointer_for_repaint();
     }
     ui.ctx().data_mut(|d| d.insert_temp(focus_memo_key(), FocusMemo {
-        app, visit: bp.page_focus_epoch, ids, known, rects, clip, height, retired_contact, interrupted: false,
+        app, visit: bp.page_focus_epoch, ids, actions, rects, clip, height, retired_contact, interrupted: false,
     }));
 }
 
@@ -565,11 +628,21 @@ fn recover_edition(bp:&mut BigPicture,ui:&Ui,scope:Option<&Scope>,choices:&[(u32
     next
 }
 
-type EditionRow<'a> = (Id, u32, card::Layout, &'a str, bool);
+type EditionRow<'a> = (Id, u32, card::Layout, &'a str, PresentedAction);
 
+#[cfg(test)]
 fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
     unavailable_notice: Option<Id>, left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32,
     members: Option<(MemberCursor, &client::State)>) -> (Vec<EditionRow<'a>>, Option<Id>)
+{
+    layout_rows_with_evidence(p, comparison, selected, unavailable_notice, left, width, s, text_factor, y,
+        members, |package| comparison.evidence.get(&package).and_then(display_receipt))
+}
+
+fn layout_rows_with_evidence<'a, 'r>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Option<Id>,
+    unavailable_notice: Option<Id>, left: f32, width: f32, s: f32, text_factor: f32, y: &mut f32,
+    members: Option<(MemberCursor, &client::State)>,
+    evidence: impl Fn(u32) -> Option<DisplayReceipt<'r>>) -> (Vec<EditionRow<'a>>, Option<Id>)
 {
     let mut rows = Vec::new();
     let mut shown = None;
@@ -609,15 +682,15 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
             );
             let lang = i18n::language();
             let id = comparison.scope.row_id(package.package_id);
-            let observation = comparison.evidence.get(&package.package_id).filter(|_| known);
+            let observation = known.then(|| evidence(package.package_id)).flatten();
             let mut amount = base.clone();
             if let Some((minor_units, _)) = quote {
-                if let Some(PackageObservation::Ready(terms)) = observation {
-                    amount = comparison_amount(&base, &comparison.scope.currency, terms.initial(), terms.discount_percent());
+                if let Some(DisplayReceipt::Ready(terms)) = observation {
+                    amount = comparison_amount(&base, &comparison.scope.currency, terms.initial, terms.discount);
                     if comparison.is_free && minor_units == 0 {
                         amount.push_str(&format!("\n{}", EditionCopy::FreeReadOnly.text(lang)));
                     }
-                    let copy = if terms.included_apps().is_empty() {
+                    let copy = if terms.apps.is_empty() {
                         EditionCopy::MembersUnknown
                     } else {
                         EditionCopy::Next
@@ -627,7 +700,7 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
                     if comparison.is_free && minor_units == 0 {
                         amount.push_str(&format!("\n{}", EditionCopy::FreeReadOnly.text(lang)));
                     }
-                    if let Some(copy) = observation.and_then(observation_copy) {
+                    if let Some(DisplayReceipt::Status(copy)) = observation {
                         amount.push_str(&format!("\n{}", copy.text(lang)));
                     }
                 }
@@ -642,10 +715,10 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
                 }
             }
             let membership = match (members, observation) {
-                (Some((cursor, state)), Some(PackageObservation::Ready(terms)))
+                (Some((cursor, state)), Some(DisplayReceipt::Ready(terms)))
                     if cursor.row == id && cursor.offer == member_offer(id, terms) =>
                 {
-                    build_membership(cursor, id, terms.included_apps(), terms.membership_complete(), state, lang)
+                    build_membership(cursor, id, terms.apps, terms.complete, state, lang)
                 }
                 _ => None,
             };
@@ -653,7 +726,21 @@ fn layout_rows<'a>(p: &egui::Painter, comparison: &Comparison<'a>, selected: Opt
                 name, &amount, selected == Some(id), membership.as_ref()) {
                 *y = row.rect.bottom() + 5.0 * s;
                 if row.is_disclosed() { shown = Some(id); }
-                rows.push((id, package.package_id, row, name, known));
+                let action = match observation {
+                    Some(DisplayReceipt::Ready(terms)) if !terms.apps.is_empty() => {
+                        let offer = member_offer(id, terms);
+                        let shown_cursor = members.map(|(cursor, _)| cursor).filter(|_| membership.is_some());
+                        PresentedAction::Members {
+                            offer,
+                            next: advance_members(shown_cursor, id, offer, terms.apps.len()),
+                        }
+                    }
+                    Some(DisplayReceipt::Ready(_) | DisplayReceipt::Status(EditionCopy::TermsUnknown)) =>
+                        PresentedAction::NoTermsAction,
+                    _ if known => PresentedAction::Read,
+                    _ => PresentedAction::Unavailable,
+                };
+                rows.push((id, package.package_id, row, name, action));
             }
         }
         *y += 10.0 * s;
@@ -838,48 +925,15 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         return;
     }
 
-    let s = card::view_scale(f.s);
     let text_factor = bp.settings.ensure_accessibility_loaded().ui_text_scale_factor();
-    let text_scale = s * text_factor;
-    let left = f.view.left() + f.pad;
-    let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
     let clip = ui.clip_rect().intersect(f.view);
-    let disclosure_key = focus_memo_key().with("disclosed-name");
-    let member_key = focus_memo_key().with("included-members");
-    let unavailable_key = focus_memo_key().with("unavailable-notice");
-    let reveal_key = focus_memo_key().with("reveal-expanded");
-    let input_owner = owns_input(bp, ui, app);
-    let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
-    let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
-    let previous_unavailable = ui.ctx().data(|d| d.get_temp::<Id>(unavailable_key));
-    let previous_reveal = ui.ctx().data(|d| d.get_temp::<Id>(reveal_key));
-
     let (mut comparison, scope, fallback_reason) = match plan {
         SectionPlan::Hidden => {
-            if input_owner {
-                recover_edition(bp, ui, None, &[]);
-                remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
-                ui.ctx().data_mut(|d| {
-                    if stored.is_some() { d.remove::<Id>(disclosure_key); }
-                    d.remove::<MemberCursor>(member_key);
-                    d.remove::<Id>(unavailable_key);
-                    d.remove::<Id>(reveal_key);
-                });
-            }
+            hide_comparison(bp, ui, None, clip, app, fallback);
             return;
         }
         SectionPlan::FreeWithoutComparison { scope } => {
-            if input_owner {
-                recover_edition(bp, ui, scope.as_ref(), &[]);
-                remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
-                ui.ctx().data_mut(|d| {
-                    if stored.is_some() { d.remove::<Id>(disclosure_key); }
-                    d.remove::<MemberCursor>(member_key);
-                    d.remove::<Id>(unavailable_key);
-                    d.remove::<Id>(reveal_key);
-                });
-            }
+            hide_comparison(bp, ui, scope.as_ref(), clip, app, fallback);
             return;
         }
         SectionPlan::Rows { comparison, scope } => (Some(comparison), Some(scope), EditionCopy::PriceMissing),
@@ -893,39 +947,96 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             store.package_price_observations(cx, details, scope.login, scope.visit, None))
             .unwrap_or_default();
     }
-    let mut member_choice = previous_members.filter(|x| Some(x.row) == bp.focus.current)
-        .filter(|x| comparison.as_ref().is_some_and(|c| c.evidence.iter().any(|(package, result)|
-            c.scope.row_id(*package) == x.row && matches!(result, PackageObservation::Ready(price)
-                if member_offer(x.row, price) == x.offer))));
-    let selected = stored.filter(|id| Some(*id) == bp.focus.current);
-    let mut unavailable_notice = previous_unavailable.filter(|id| Some(*id) == bp.focus.current);
-    let mut shown = None;
-    let mut rows = Vec::new();
     let start = *y;
     heading(ui, f, y, &format!("{} · {}", t!("VERSIONS"), t!("Read-only")));
-    let p = ui.painter().with_clip_rect(clip);
-    if let Some(comparison) = comparison.as_ref() {
-        (rows, shown) = layout_rows(&p, comparison, selected, unavailable_notice, left, width, s, text_factor, y,
-            member_choice.map(|cursor| (cursor, &f.app.state)));
-    } else {
-        paint_fallback(&p, left, width, s, text_scale, fallback_reason, i18n::language(), y);
+    let paint = ComparisonPaint {
+        start, left: f.view.left() + f.pad, width: (f.view.width() - 2.0 * f.pad).max(1.0),
+        s: card::view_scale(f.s), text_factor, clip,
+    };
+    let inspect = show_comparison(bp, ui, y, &f.app.state, app, fallback,
+        comparison.as_ref(), scope.as_ref(), fallback_reason, paint, |package|
+            comparison.as_ref()?.evidence.get(&package).and_then(display_receipt));
+    if let (Some(package), Some(comparison)) = (inspect, comparison.as_ref()) {
+        let scope = &comparison.scope;
+        with_store(f.app, f.actions, |store, cx|
+            store.package_price_observations(cx, details, scope.login, scope.visit, Some(package)));
     }
+}
+
+fn hide_comparison(bp: &mut BigPicture, ui: &Ui, scope: Option<&Scope>, clip: Rect,
+    app: AppId, fallback: Id)
+{
+    if !owns_input(bp, ui, app) { return; }
+    let key = focus_memo_key();
+    let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(key));
+    recover_edition(bp, ui, scope, &[]);
+    remember_layout(bp, ui, previous.as_ref(), Vec::new(), Vec::new(), Vec::new(), clip, app, 0.0, fallback);
+    ui.ctx().data_mut(|d| {
+        d.remove::<Id>(key.with("disclosed-name"));
+        d.remove::<MemberCursor>(key.with("included-members"));
+        d.remove::<Id>(key.with("unavailable-notice"));
+        d.remove::<Id>(key.with("reveal-expanded"));
+    });
+}
+
+struct ComparisonPaint {
+    start: f32,
+    left: f32,
+    width: f32,
+    s: f32,
+    text_factor: f32,
+    clip: Rect,
+}
+
+/// The actual StoreApp row paint and confirm consumer. The only output is a
+/// request to inspect an independently quoted package; the Store still checks it.
+fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client::State,
+    app: AppId, fallback: Id, comparison: Option<&Comparison<'_>>, scope: Option<&Scope>,
+    fallback_reason: EditionCopy, paint: ComparisonPaint,
+    evidence: impl Fn(u32) -> Option<DisplayReceipt<'r>>,
+) -> Option<u32> {
+    let ComparisonPaint { start, left, width, s, text_factor, clip } = paint;
+    let input_owner = owns_input(bp, ui, app);
+    let key = focus_memo_key();
+    let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(key));
+    let disclosure_key = key.with("disclosed-name");
+    let member_key = key.with("included-members");
+    let unavailable_key = key.with("unavailable-notice");
+    let reveal_key = key.with("reveal-expanded");
+    let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
+    let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
+    let previous_unavailable = ui.ctx().data(|d| d.get_temp::<Id>(unavailable_key));
+    let previous_reveal = ui.ctx().data(|d| d.get_temp::<Id>(reveal_key));
+    let mut member_choice = previous_members.filter(|x| Some(x.row) == bp.focus.current);
+    let selected = stored.filter(|id| Some(*id) == bp.focus.current);
+    let mut unavailable_notice = previous_unavailable.filter(|id| Some(*id) == bp.focus.current);
+    let p = ui.painter().with_clip_rect(clip);
+    let (rows, shown) = if let Some(comparison) = comparison {
+        layout_rows_with_evidence(&p, comparison, selected, unavailable_notice, left, width, s, text_factor, y,
+            member_choice.map(|cursor| (cursor, state)), evidence)
+    } else {
+        paint_fallback(&p, left, width, s, s * text_factor, fallback_reason, i18n::language(), y);
+        (Vec::new(), None)
+    };
+    member_choice = member_choice.filter(|cursor| rows.iter().any(|(id, _, _, _, action)|
+        *id == cursor.row && matches!(action, PresentedAction::Members { offer, .. } if *offer == cursor.offer)));
     *y += 12.0 * s;
     // Use the identity of the measured rows, not their index or a second
     // catalogue traversal. Focus, return and the painted projection agree.
     let choices: Vec<_> = rows.iter().map(|(id, package, _, _, _)| (*package, *id)).collect();
     let mut anchor = None;
     if input_owner {
-        anchor = recover_edition(bp, ui, scope.as_ref(), &choices);
+        anchor = recover_edition(bp, ui, scope, &choices);
         let ids = rows.iter().map(|(id, _, _, _, _)| *id).collect();
         let rects = rows.iter().map(|(_, _, row, _, _)| row.rect).collect();
-        let known = rows.iter().map(|(_, _, _, _, known)| *known).collect();
-        remember_layout(bp, ui, previous.as_ref(), ids, known, rects, clip, app, *y - start, fallback);
+        let actions = rows.iter().map(|(_, _, _, _, action)| *action).collect();
+        remember_layout(bp, ui, previous.as_ref(), ids, actions, rects, clip, app, *y - start, fallback);
     }
     let mut toggled = None;
     let mut inspect = None;
     let mut keep_unavailable = false;
-    for (id, package, row, name, known) in rows {
+    for (id, package, row, name, action) in rows {
+        let known = action.quoted();
         let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
         if hit.focused {
             bp.focus.hide_ring();
@@ -934,24 +1045,18 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             bp.focus.moved = true;
             ui.ctx().request_repaint();
         }
-        let has_member_pages = known && matches!(
-            comparison.as_ref().and_then(|c| c.evidence.get(&package)),
-            Some(PackageObservation::Ready(price)) if !price.included_apps().is_empty()
-        );
         if input_owner && hit.activated && row.rect.intersect(clip).is_positive() {
-            if known {
-                match comparison.as_ref().and_then(|c| c.evidence.get(&package)) {
-                    Some(PackageObservation::Ready(price)) => {
-                        member_choice = advance_members(member_choice, id, member_offer(id, price),
-                            price.included_apps().len());
-                    }
-                    _ => { inspect.get_or_insert(package); }
-                }
-            } else {
-                unavailable_notice = Some(id);
+            // Dispatch the meaning used for this card, never a second lookup
+            // in the cache. Only the existing Store gate can start a read.
+            match action {
+                PresentedAction::Read => { inspect.get_or_insert(package); }
+                PresentedAction::Members { next, .. } => { member_choice = next; }
+                PresentedAction::NoTermsAction => {}
+                PresentedAction::Unavailable => { unavailable_notice = Some(id); }
             }
             if row.name_elided() {
-                toggled = disclosure_toggle_for_activation(id, shown, member_choice, has_member_pages);
+                toggled = disclosure_toggle_for_activation(id, shown, member_choice,
+                    matches!(action, PresentedAction::Members { .. }));
             }
         }
         if unavailable_notice == Some(id) && !known && hit.focused {
@@ -965,14 +1070,9 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
         card::paint(&p, &row, hit.focused, known, s);
     }
     if input_owner && !anchor.is_some_and(|a| a.waiting)
-        && let Some(scope) = scope.as_ref()
+        && let Some(scope) = scope
         && let Some((package, row)) = choices.iter().find(|(_, row)| Some(*row) == bp.focus.current) {
         save_edition_return(ui, Some(EditionReturn::focused(scope, *package, *row)));
-    }
-    if let (Some(package), Some(comparison)) = (inspect, comparison.as_ref()) {
-        let scope = &comparison.scope;
-        with_store(f.app, f.actions, |store, cx|
-            store.package_price_observations(cx, details, scope.login, scope.visit, Some(package)));
     }
     member_choice = member_choice.filter(|x| Some(x.row) == bp.focus.current);
     if input_owner && member_choice != previous_members {
@@ -1011,6 +1111,7 @@ pub(super) fn show(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, y: &mut f32,
             None => d.remove::<Id>(reveal_key),
         });
     }
+    inspect
 }
 
 #[cfg(test)]
@@ -1085,7 +1186,7 @@ mod tests {
                 let mut y=12.0;
                 let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 0.0, 480.0, 1.0, 1.5, &mut y, None);
                 assert_eq!(rows.len(),4);
-                for (_,_,row,_,known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
+                for (_,_,row,_,action) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
             });
             textures.with_frame(&mut out, |_, output| {
                 let amounts: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -1105,6 +1206,167 @@ mod tests {
         for lang in [i18n::Lang::French, i18n::Lang::SimplifiedChinese] {
             assert_ne!(EditionCopy::Busy.text(lang), EditionCopy::Retry.text(lang));
             assert_ne!(EditionCopy::Retry.text(lang), EditionCopy::TermsUnknown.text(lang));
+        }
+    }
+
+    #[test]
+    fn w53_edition_refresh_changes_action_without_spending_old_confirm() {
+        use crate::bigpicture::Page;
+        fn painted(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text == label && !text.galley.elided,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| painted(shape, label)),
+                _ => false,
+            }
+        }
+
+        for (lang, names, members) in [
+            (i18n::Lang::English, ["Field edition", "Adjacent edition"],
+                ["Game", "Art pack", "Music pack", "Two new quests"]),
+            (i18n::Lang::SimplifiedChinese, ["原野版本", "相邻版本"],
+                ["本体游戏", "美术包", "音乐包", "两项新任务"]),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.42, 1.50] {
+                    for width in [1000.0, 420.0] {
+                        let ctx = egui::Context::default();
+                        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                        ui::install_fonts(&ctx);
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 1260.0));
+                        let mut bp = BigPicture { active: true, ..Default::default() };
+                        bp.open(Page::StoreApp(42), 0.0);
+                        let state = state();
+                        let details = details(42, "USD");
+                        let scope = Scope::current(&state, &details, 42, false, 9,
+                            bp.page_focus_epoch, lang.steam_name()).unwrap();
+                        let editions = [EditionGroup { key: None, title: None, packages: vec![
+                            package(7, Some(names[0]), Some((2399, "USD"))),
+                            package(8, Some(names[1]), Some((2399, "USD"))),
+                        ] }];
+                        let comparison = Comparison::from_scoped_reader(scope.clone(), |app, market, currency|
+                            (app == 42 && market == "US" && currency == "USD").then_some(editions.as_slice())
+                        ).unwrap();
+                        let ids = [scope.row_id(7), scope.row_id(8)];
+                        let fallback = Id::unique("edition replay main action, never invoked");
+                        let member_key = focus_memo_key().with("included-members");
+                        let member_page1 = format!("{} · 1/2", EditionCopy::Members.text(lang));
+                        let member_page2 = format!("{} · 2/2", EditionCopy::Members.text(lang));
+                        let apps = members.into_iter().enumerate()
+                            .map(|(i, name)| (42 + i as AppId, name.to_owned())).collect::<Vec<_>>();
+                        let terms = DisplayTerms { initial: 2399, discount: 0, apps: &apps, complete: true };
+                        let offer = member_offer(ids[0], terms);
+                        let cursor = |page| MemberCursor { row: ids[0], offer, page };
+                        let mut reads = Vec::<(u64, u32)>::new();
+                        bp.focus.current = Some(ids[0]);
+
+                        let mut frame = |bp: &mut BigPicture, tick: u64, confirm: bool| {
+                            // Synthetic reader at the existing Store boundary: the recorded
+                            // first read precedes Loading and verified Ready; expiry is
+                            // represented by the same absent observation the live Store emits.
+                            let started = |wanted| reads.iter().rev().find(|(_, package)| *package == wanted)
+                                .map(|&(at, _)| at);
+                            let edition_start = started(7);
+                            let neighbor_start = started(8);
+                            let mut activation = None;
+                            let mut fallback_activated = false;
+                            let mut reassigned = false;
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                                time: Some(tick as f64 + 1.0), focused: true, ..Default::default() }, |ui| {
+                                bp.focus.begin(ui, None, confirm);
+                                let mut y = 52.0;
+                                let clip = ui.clip_rect().intersect(screen);
+                                // This is the exact row painter and input consumer called by
+                                // StoreApp show(), including real scope, clipping and focus.
+                                activation = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                                    Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                                    ComparisonPaint { start: 8.0, left: 20.0, width: width - 40.0,
+                                        s: scale, text_factor: scale, clip },
+                                    |package| {
+                                        let start = match package {
+                                            7 => edition_start,
+                                            8 => neighbor_start,
+                                            _ => None,
+                                        };
+                                        match (package, tick - start?) {
+                                            (_, 0..2) => Some(DisplayReceipt::Status(EditionCopy::Loading)),
+                                            (7, 2..60) => Some(DisplayReceipt::Ready(terms)),
+                                            (8, 2..60) => Some(DisplayReceipt::Status(EditionCopy::TermsUnknown)),
+                                            _ => None,
+                                        }
+                                    });
+                                let button = Rect::from_min_size(pos2(20.0, y + 8.0), egui::vec2(260.0, 50.0));
+                                fallback_activated = bp.focus.item(ui, fallback, button, clip, Place::Page).activated;
+                                reassigned = bp.focus.end(&ids, fallback);
+                            });
+                            let pages = textures.with_frame(&mut out, |_, output| {
+                                [member_page1.as_str(), member_page2.as_str()].map(|label|
+                                    output.shapes.iter().any(|clipped| painted(&clipped.shape, label)))
+                            });
+
+                            assert!(!fallback_activated && !reassigned && bp.store_handoff.is_none());
+                            assert!(tick == 0 || !bp.focus.moved, "an evidence-only refresh cannot redirect/reveal focus");
+                            let focus = bp.focus.current.unwrap();
+                            let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                            let i = memo.ids.iter().position(|id| *id == focus).unwrap();
+                            let shown = visible_action_at(&memo.actions, &memo.rects, memo.clip, i).unwrap();
+                            let anchor = ctx.data(|d| d.get_temp::<EditionReturn>(edition_return_key())).unwrap();
+                            assert_eq!(anchor.row, focus);
+                            assert_eq!(anchor.domain, scope.return_domain());
+                            if let Some(package) = activation { reads.push((tick, package)); }
+                            let selected = ctx.data(|d| d.get_temp::<MemberCursor>(member_key));
+                            (activation, selected, shown, pages, memo.rects[i])
+                        };
+
+                        assert_eq!(frame(&mut bp, 0, false).2, PresentedAction::Read);
+                        assert_eq!(frame(&mut bp, 1, true).0, Some(7));
+                        assert_eq!(frame(&mut bp, 2, false).2, PresentedAction::Read);
+
+                        let stale_ready = frame(&mut bp, 3, true);
+                        let open = PresentedAction::Members { offer, next: Some(cursor(0)) };
+                        assert_eq!((stale_ready.0, stale_ready.1, stale_ready.2, stale_ready.3),
+                            (None, None, open, [false, false]));
+                        let settled = frame(&mut bp, 4, false);
+                        let fresh_ready = frame(&mut bp, 5, true);
+                        assert_eq!(settled.4, fresh_ready.4, "identical projection");
+                        assert_eq!((fresh_ready.0, fresh_ready.1, fresh_ready.2),
+                            (None, Some(cursor(0)), open));
+
+                        let page0 = frame(&mut bp, 6, false);
+                        let step = PresentedAction::Members { offer, next: Some(cursor(1)) };
+                        assert_eq!((page0.2, page0.3), (step, [true, false]));
+                        assert_eq!(frame(&mut bp, 7, true).1, Some(cursor(1)));
+                        assert_eq!(frame(&mut bp, 8, false).3, [false, true]);
+                        assert!(frame(&mut bp, 9, true).1.is_none());
+                        frame(&mut bp, 10, false);
+                        assert_eq!(frame(&mut bp, 11, true).1, Some(cursor(0)));
+                        assert_eq!(frame(&mut bp, 12, false).2, step);
+
+                        let stale_expired = frame(&mut bp, 61, true);
+                        assert_eq!((stale_expired.0, stale_expired.1, stale_expired.2, stale_expired.3),
+                            (None, None, PresentedAction::Read, [false, false]));
+                        assert_eq!(bp.focus.current, Some(ids[0]));
+                        assert!(frame(&mut bp, 62, false).0.is_none());
+                        assert_eq!(frame(&mut bp, 63, true).0, Some(7));
+                        assert!(frame(&mut bp, 64, false).0.is_none());
+
+                        // Row 7 becomes Ready again this frame; row 8 is still
+                        // a visible Read and must not lose its independent A.
+                        bp.focus.current = Some(ids[1]);
+                        let neighbor = frame(&mut bp, 65, true);
+                        assert_eq!((neighbor.0, neighbor.1, neighbor.2),
+                            (Some(8), None, PresentedAction::Read));
+                        assert!(frame(&mut bp, 66, false).0.is_none());
+                        assert_eq!(frame(&mut bp, 67, false).2, PresentedAction::NoTermsAction);
+                        assert!(frame(&mut bp, 68, true).0.is_none());
+                        let expired_unknown = frame(&mut bp, 125, true);
+                        assert_eq!((expired_unknown.0, expired_unknown.2), (None, PresentedAction::Read));
+                        assert_eq!(frame(&mut bp, 126, true).0, Some(8));
+                        assert_eq!(bp.focus.current, Some(ids[1]));
+                        assert_eq!(reads, [(1, 7), (63, 7), (65, 8), (126, 8)]);
+                    }
+                }
+            });
         }
     }
 
@@ -1211,9 +1473,9 @@ mod tests {
                 assert!(rows[0].2.name_elided());
                 assert_eq!(shown,selected);
                 assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
-                assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(),[true,true,false]);
-                for (row_id,_,row,_,known) in rows {
-                    card::paint(&p,&row,row_id==id,known,1.0);
+                assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(),[true,true,false]);
+                for (row_id,_,row,_,action) in rows {
+                    card::paint(&p,&row,row_id==id,action.quoted(),1.0);
                 }
             });
             textures.finish(&mut output);
@@ -1270,9 +1532,9 @@ mod tests {
                     groups[0].packages.iter().map(|pkg| pkg.package_id).collect::<Vec<_>>());
                 assert_eq!(shown, Some(wanted));
                 assert!(rows.windows(2).all(|pair| pair[0].2.rect.bottom() < pair[1].2.rect.top()));
-                assert!(!rows.iter().find(|row| row.1 == 3).unwrap().4);
-                for (id, _, row, _, known) in rows {
-                    card::paint(&p, &row, id == wanted, known, view);
+                assert!(!rows.iter().find(|row| row.1 == 3).unwrap().4.quoted());
+                for (id, _, row, _, action) in rows {
+                    card::paint(&p, &row, id == wanted, action.quoted(), view);
                 }
             });
             textures.finish(&mut output);
@@ -1296,7 +1558,7 @@ mod tests {
         let fallback = Id::unique("new app action strip");
         bp.focus.current = Some(fallback);
         let clip = Rect::from_min_max(pos2(0.0,0.0),pos2(600.0,400.0));
-        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], known: vec![],
+        let before = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![], actions: vec![],
             rects: vec![], clip, height: 0.0, retired_contact: false, interrupted: false };
         for (first,activated) in [(true,false),(false,true)] {
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
@@ -1351,7 +1613,7 @@ mod tests {
         let fallback = Id::unique("purchase strip fixture");
         let moved = Id::unique("new edition fixture");
         bp.focus.current = Some(old);
-        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], known: vec![true], rects: vec![],
+        let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch, ids: vec![old], actions: vec![PresentedAction::Read], rects: vec![],
             clip: Rect::NOTHING, height: 52.0, retired_contact: false, interrupted: false };
         let mut out = ctx.run_ui(Default::default(), |ui| {
             bp.focus.begin(ui, None, true);
@@ -1368,14 +1630,14 @@ mod tests {
         let ids = [Id::unique("standard"), Id::unique("deluxe")];
         let row = |top, bottom| Rect::from_min_max(pos2(12.0, top), pos2(402.0, bottom));
         let clip = row(80.0, 450.0);
-        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(), known: vec![true, true],
+        let before = FocusMemo { app: 42, visit: 7, ids: ids.to_vec(), actions: vec![PresentedAction::Read; 2],
             rects: vec![row(96.0, 192.0), row(200.0, 264.0)], clip,
             height: 176.0, retired_contact: false, interrupted: false };
         let after = [row(96.0, 160.0), row(168.0, 264.0)];
-        assert!(!projection_changed(&before, &ids, &[true, true], &before.rects, clip));
-        assert!(projection_changed(&before, &ids, &[true, true], &after, clip));
-        assert!(projection_changed(&before, &ids, &[true, true], &before.rects, row(96.0, 450.0)));
-        assert!(projection_changed(&before, &[ids[1], ids[0]], &[true, true], &before.rects, clip));
+        assert!(!projection_changed(&before, &ids, &[PresentedAction::Read; 2], &before.rects, clip));
+        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &after, clip));
+        assert!(projection_changed(&before, &ids, &[PresentedAction::Read; 2], &before.rects, row(96.0, 450.0)));
+        assert!(projection_changed(&before, &[ids[1], ids[0]], &[PresentedAction::Read; 2], &before.rects, clip));
         assert_eq!(pointer_fence(false, true, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, true, false, false), (true, true));
         assert_eq!(pointer_fence(true, false, false, false, true), (true, false));
@@ -1422,7 +1684,7 @@ mod tests {
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui,None,press);
                 let previous = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),vec![true, true],rects.to_vec(),
+                remember_layout(&mut bp,ui,previous.as_ref(),ids.to_vec(),vec![PresentedAction::Read; 2],rects.to_vec(),
                     clip,42,200.0,fallback);
                 let mut fired = None;
                 for (id,rect) in ids.iter().zip(rects) {
@@ -1459,7 +1721,7 @@ mod tests {
         let clip = Rect::from_min_max(pos2(0.0, 0.0), pos2(600.0, 450.0));
         let row = |n: usize| Rect::from_min_size(pos2(20.0, 20.0 + n as f32 * 64.0), egui::vec2(260.0, 56.0));
         let previous = FocusMemo { app: 42, visit: bp.page_focus_epoch,
-            ids: vec![a, b, delisted, c], known: vec![true; 4], rects: (0..4).map(row).collect(),
+            ids: vec![a, b, delisted, c], actions: vec![PresentedAction::Read; 4], rects: (0..4).map(row).collect(),
             clip, height: 256.0, retired_contact: false, interrupted: false };
         let now = vec![newcomer, c, a, b]; // same height, different ordering, no old SKU
         bp.focus.current = Some(delisted);
@@ -1469,7 +1731,7 @@ mod tests {
                 let old = if first { previous.clone() } else {
                     ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap()
                 };
-                remember_layout(&mut bp, ui, Some(&old), now.clone(), vec![true; 4],
+                remember_layout(&mut bp, ui, Some(&old), now.clone(), vec![PresentedAction::Read; 4],
                     (0..4).map(row).collect(), clip, 42, 256.0, buy);
                 assert_eq!(bp.focus.current, Some(b));
                 for (n, &id) in now.iter().enumerate() {
@@ -1504,7 +1766,8 @@ mod tests {
                 ..Default::default() }, |ui| {
                 bp.focus.begin(ui, None, a);
                 let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![known],
+                let action = if known { PresentedAction::Read } else { PresentedAction::Unavailable };
+                remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![action],
                     vec![row], clip, 42, 64.0, buy);
                 assert_eq!(bp.focus.item(ui, sku, row, clip, Place::Page).activated, activate);
                 assert!(!bp.focus.item(ui, buy, row.translate(egui::vec2(0.0, 80.0)),
@@ -1610,11 +1873,11 @@ mod tests {
             assert_eq!(choices, [(1, scope.row_id(1)), (2, sku), (3, scope.row_id(3))]);
             assert_eq!(recover_edition(&mut bp, ui, Some(&scope), &choices), Some(anchor));
             assert_eq!(bp.focus.current, Some(sku));
-            for (id, _, row, _, known) in rows {
+            for (id, _, row, _, action) in rows {
                 let hit = bp.focus.item(ui, id, row.rect, clip, Place::Page);
                 assert!(!hit.activated);
                 assert_eq!(hit.focused, id == sku);
-                card::paint(&p, &row, hit.focused, known, 1.0);
+                card::paint(&p, &row, hit.focused, action.quoted(), 1.0);
             }
         });
         crate::test_textures::finish_frame(&ctx, &mut output);
@@ -1660,7 +1923,7 @@ mod tests {
                     interrupt_layout(&mut bp, ui, 42);
                 } else {
                     let old = ui.ctx().data(|d| d.get_temp::<FocusMemo>(focus_memo_key()));
-                    remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![true], vec![edition], clip, 42,
+                    remember_layout(&mut bp, ui, old.as_ref(), vec![sku], vec![PresentedAction::Read], vec![edition], clip, 42,
                         120.0, fallback);
                     assert!(!bp.focus.item(ui, sku, edition, clip, Place::Page).activated);
                 }
@@ -1734,8 +1997,8 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 let mut y = 22.0;
                 let (rows, _) = layout_rows(ui.painter(), &comparison, None, None, 20.0, 540.0, 1.0, 1.5, &mut y, None);
-                assert_eq!(rows.iter().map(|row| row.4).collect::<Vec<_>>(), [true, false, false]);
-                for (_, _, row, _, known) in rows { card::paint(ui.painter(), &row, false, known, 1.0); }
+                assert_eq!(rows.iter().map(|row| row.4.quoted()).collect::<Vec<_>>(), [true, false, false]);
+                for (_, _, row, _, action) in rows { card::paint(ui.painter(), &row, false, action.quoted(), 1.0); }
             });
             textures.with_frame(&mut out, |_, output| {
                 let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
@@ -2015,9 +2278,9 @@ mod tests {
                                 ui.painter(), &uninspectable, None, notice,
                                 20.0, 620.0, 1.0, 1.5, &mut y, None,
                             );
-                            assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(), [false, false]);
-                            for (_, _, row, _, known) in rows {
-                                card::paint(ui.painter(), &row, false, known, 1.0);
+                            assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(), [false, false]);
+                            for (_, _, row, _, action) in rows {
+                                card::paint(ui.painter(), &row, false, action.quoted(), 1.0);
                             }
                         },
                     );
@@ -2059,9 +2322,9 @@ mod tests {
                                 ui.painter(), &cmp, None, None,
                                 20.0, 620.0, 1.0, 1.5, &mut y, None,
                             );
-                            assert_eq!(rows.iter().map(|r| r.4).collect::<Vec<_>>(), [true, true]);
-                            for (_, _, row, _, known) in rows {
-                                card::paint(ui.painter(), &row, false, known, 1.0);
+                            assert_eq!(rows.iter().map(|r| r.4.quoted()).collect::<Vec<_>>(), [true, true]);
+                            for (_, _, row, _, action) in rows {
+                                card::paint(ui.painter(), &row, false, action.quoted(), 1.0);
                             }
                         },
                     );

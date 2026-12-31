@@ -294,6 +294,28 @@ fn row(bp:&mut BigPicture,ui:&Ui,s:f32,dim:Color32,proof:Id,choice:Choice,enable
     (rect.bottom()+6.0*s,witnessed&&hit.activated&&!bp.focus.moved&&bp.focus.last_dir.is_none())
 }
 
+// The gear never asks for the global passive route: it has an already
+// revalidated, mandatory endpoint ticket.
+pub(super) fn open_calibration<E: Clone + Send + Sync + 'static>(
+    bp: &mut BigPicture, ui: &Ui, now: f64, owner: model::SteamId, app: AppId,
+    target: super::controller_layout::ReadOnlyStickTarget<E>,
+    context: impl FnOnce(&BigPicture) -> Option<ControllerCalibrationVisit>,
+) {
+    super::open_controller_calibration(bp, ui, now, owner, app, Some(target), context);
+}
+
+#[cfg(test)]
+pub(super) fn draw_calibration_choice_for_test(bp: &mut BigPicture, ui: &Ui, scale: f32, view: Rect) -> bool {
+    let proof = Id::new("fixture-device-gear");
+    let id = row_id(proof, Choice::Calibration);
+    bp.focus.current = Some(id);
+    bp.focus.begin(ui, None, false);
+    let (_, accepted) = row(bp, ui, scale, Color32::GRAY, proof, Choice::Calibration,
+        true, 24.0, 12.0, 350.0, view);
+    bp.focus.end(&[id], id);
+    accepted
+}
+
 pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId,
     current:Option<&Origin>)->Option<f32>
 {
@@ -372,16 +394,11 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
                     crate::bigpicture::steam_ui::game_menus::GamePropertiesTab::Controller,f.now);
             }
             Choice::Calibration=>{
-                // Existing scoped, read-only calibration route; no test,
-                // sampling, preference write or new physical capability.
-                super::clear_controller_calibration(&ctx);
-                bp.open(Page::ControllerCalibration(origin.visit.owner,game),f.now);
-                if bp.page()==Page::ControllerCalibration(origin.visit.owner,game)
-                    && bp.stack.iter().rev().nth(1)==Some(&Page::Controller(game))
-                    && let Some(visit)=super::controller_calibration_context(bp,ui,f.app,game)
-                {
-                    ctx.data_mut(|d|d.insert_temp(Id::unique(super::CONTROLLER_CALIBRATION_VISIT_ID),visit));
-                }
+                // Carry the already revalidated native proof, not a new lookup or
+                // floating roster selection. This remains a passive read-only route.
+                let target = super::controller_layout::ReadOnlyStickTarget::from_native(origin.endpoint);
+                open_calibration(bp, ui, f.now, origin.visit.owner, game, target,
+                    |bp| super::controller_calibration_context(bp, ui, f.app, game));
             }
             _=>{}
         }

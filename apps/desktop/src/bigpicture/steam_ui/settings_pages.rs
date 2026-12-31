@@ -5451,6 +5451,7 @@ mod row_renderer {
                                         if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
                                             let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                             child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                            notification_provider::notification_email::record_reentry_cell(bp,f,child.ctx(),&cell.key);
                                         }
                                     }
                                     if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
@@ -5506,6 +5507,7 @@ mod row_renderer {
                                 if let Some(scope)=account_scope && account_body.active && !child.ctx().will_discard(){
                                     let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                     child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                    notification_provider::notification_email::clear_reentry_bookmark(child.ctx());
                                 }
                             }
                             if !cell.note.is_empty() && let Some(response)=hit.response.as_ref(){
@@ -6722,6 +6724,7 @@ mod row_renderer {
                                     && let Some(scope)=account_scope {
                                     let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                     child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                    notification_provider::notification_email::record_reentry_cell(bp,f,child.ctx(),&key);
                                 }
                             }
                             if enabled && hit.focused&&!stable {child.ctx().request_repaint();}
@@ -6741,6 +6744,7 @@ mod row_renderer {
                             if let Some(scope)=account_scope && body_input.active && hit.focused && !child.ctx().will_discard(){
                                 let bookmark=AccountNoticeBookmark{owner:scope.0,login:scope.1,viewport:scope.3,cell:id};
                                 child.ctx().data_mut(|d|d.insert_temp(bookmark_key,bookmark));
+                                notification_provider::notification_email::clear_reentry_bookmark(child.ctx());
                             }
                             let contact=account_pointer_scope(on);
                             let activation=if enabled {body_input.activate_scoped(&child,id,&hit,r,primary,row_clip,contact)}
@@ -10547,11 +10551,38 @@ mod columns {
             let bookmark_key=account_matrix_bookmark_key(ctx.viewport_id());
             let scope=notification_provider::matrix_scope(bp,f,ctx);
             let pending=ctx.data(|d|d.get_temp::<AccountNoticeRestore>(restore_key));
-            if let Some(scope)=scope {
+            use notification_provider::notification_email as mail_focus;
+            let mail_navigation = dir.is_some() || bp.focus.moved || wheel!=0.0 || f.stick_scroll!=0.0
+                || f.lt || f.rt || f.lb || f.rb || f.start || mixed_section || !body_input.active || skin_overlay;
+            let selected = picked.is_some() || picked_step.is_some();
+            let pointer = ui.input(|i| i.pointer.primary_pressed() || i.pointer.primary_down() || i.pointer.primary_released());
+            let mail_deliberate = mail_navigation || selected || pointer;
+            mail_focus::retire_moved_reentry_anchor(bp,f,ctx,mail_navigation);
+            let mail_return = mail_focus::finish_reentry_focus(bp,f,ctx,mail_deliberate);
+            let mail_anchor = mail_focus::email_reentry_anchor(bp,f,ctx,entry.is_some(),mail_deliberate);
+            let bounds = |target| rendered_rows.iter().find(|(id,_,_)| *id == target).copied();
+            let mut mail_anchor_reveal = false;
+            if let Some(found) = mail_return.and_then(bounds) {
+                entry = Some(found);
+            } else if let Some(mail_focus::ReentryAnchor::Focus(anchor)) = mail_anchor
+                && let Some(found) = bounds(anchor)
+            {
+                entry = Some(found);
+                bp.focus.take_press();
+                ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+            } else if let Some(mail_focus::ReentryAnchor::Reveal(anchor)) = mail_anchor
+                && let Some(found) = bounds(anchor)
+            {
+                entry = None;
+                reveal = Some(found);
+                mail_anchor_reveal = true;
+                bp.focus.take_press();
+                ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
+            } else if let Some(scope)=scope {
                 if let Some((first,_,_))=entry {
                     ctx.data_mut(|d|d.remove::<AccountNoticeRestore>(restore_key));
                     if let Some(bookmark)=ctx.data(|d|d.get_temp::<AccountNoticeBookmark>(bookmark_key))
-                        .filter(|bookmark|bookmark.matches(scope))
+                        .filter(|bookmark|bookmark.matches(scope) && !mail_focus::is_email_bookmark(bookmark.cell))
                     {
                         if let Some(found)=rendered_rows.iter().find(|(id,_,_)|*id==bookmark.cell).copied() {
                             entry=Some(found);
@@ -10589,11 +10620,12 @@ mod columns {
                 &mut bp.settings.rows_paused,
                 entry.or(reveal),
                 entry.is_none() && !activated_row && reveal_only.is_none() && manual,
-                entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block || hotkey_route_block
+                entry.is_some() || storage_retargeted || queue_focus_retargeted || movie_return_block
+                    || hotkey_route_block || mail_anchor_reveal
                     || (body_direction.is_some() && !controller_block_input)
                     || activated_row || reveal_only.is_some(),
             );
-            let reveal = if reveal_only.is_some() { reveal }
+            let reveal = if reveal_only.is_some() || mail_anchor_reveal { reveal }
                 else { Self::adjust_first_row_reveal(reveal, bp.focus.current, first_row, view) };
             let final_section = bp.settings.section;
             let sc = bp.scroller("rows");
