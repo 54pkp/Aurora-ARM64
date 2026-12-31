@@ -5773,89 +5773,129 @@ fn w53_move_final_preflight_blocked_frame_keeps_cancel_live() {
 #[cfg(test)]
 #[test]
 fn w53_m30w_compact_move_target_reveals_inline_margin_and_missing_source_full_path() {
-    use super::super::focus::Place;
+    use super::super::focus::{Place, Scroller};
     use crate::bigpicture::steam_ui::game_menus::general_reveal_margin;
 
+    struct Row {
+        rect: Rect,
+        response: Option<Rect>,
+        focused: bool,
+        activated: bool,
+        note: Option<Rect>,
+        after: f32,
+    }
+
     let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
     let mut textures = crate::test_textures::FrameTextures::default();
-    let app_id: AppId = 4201;
-    let missing_app_id: AppId = 4202;
     let long_dest = PathBuf::from(format!(
         "/run/media/deck/{}/SteamLibrary",
         "long_synthetic_external_volume_label_".repeat(8)
     ));
     let other_dest = PathBuf::from("/run/media/deck/second_volume/SteamLibrary");
+    let clip = Rect::from_min_size(pos2(16.0, 24.0), vec2(280.0, 180.0));
 
     for scale in [1.0f32, 1.5f32] {
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0 / scale, 720.0 / scale));
-        let mut bp = BigPicture::default();
-        let row_id = Id::unique(("bp-manage-move", app_id, &long_dest));
-        let next_row_id = Id::unique(("bp-manage-move", app_id, &other_dest));
-        let missing_row_id = Id::unique(("bp-manage-move", missing_app_id, &long_dest));
-        bp.focus.current = Some(row_id);
+        let (h, gap) = move_row_metrics(true, scale);
+        let mut sc = Scroller::default();
+        let mut content_top = 0.0;
+        for (app, other_app, selectable, status) in [
+            (4201 as AppId, 4202 as AppId, true, t!("Ready")),
+            (4202, 4201, false, t!("Original game library unavailable")),
+        ] {
+            let row_id = Id::unique(("bp-manage-move", app, &long_dest));
+            let next_id = Id::unique(("bp-manage-move", app, &other_dest));
+            let full = format!("{}\n{status}", t!("Move to {path}", path = long_dest.display()));
+            let mut bp = BigPicture::default();
+            bp.focus.current = Some(row_id);
 
-        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
-            let clip = Rect::from_min_size(pos2(16.0, 24.0), vec2(280.0, 180.0));
-            let left = clip.left();
-            let width = clip.width();
-            let (move_h, move_gap) = move_row_metrics(true, scale);
-            let status = t!("Ready");
-            let unavailable = t!("Original game library unavailable");
+            // Return to the top on the other app's visit. Its missing-source row
+            // begins at the measured end of the original ready + adjacent rows.
+            sc.reveal(0.0, h, clip.height(), 0.0);
+            sc.pos = sc.target;
+            let mut draw = |offset: f32, events: Vec<egui::Event>, announce: bool| {
+                let mut sample = None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |ui| {
+                    ui.shrink_clip_rect(clip);
+                    bp.focus.begin(ui, None, false);
+                    let mut y = clip.top() + content_top - offset;
+                    let mut row = |id, dest: &Path, first: bool| {
+                        let rect = Rect::from_min_size(pos2(clip.left(), y), vec2(clip.width(), h));
+                        let mut hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                        if first && announce && let Some(r) = &hit.response {
+                            // A real FocusGained event exposes the decorator's WidgetInfo.
+                            r.request_focus();
+                        }
+                        y = rect.bottom() + gap;
+                        let note = decorate_compact_move_target_row(
+                            ui, true, egui::Color32::GRAY, scale, app, &mut hit, rect,
+                            dest, status, selectable, clip.left(), clip.width(), &mut y,
+                        );
+                        Row { rect, response: hit.response.as_ref().map(|r| r.rect),
+                            focused: hit.focused, activated: hit.activated, note, after: y }
+                    };
+                    sample = Some((row(row_id, &long_dest, true), row(next_id, &other_dest, false),
+                        general_reveal_margin(ui.ctx(), &Page::GameManage(app)),
+                        general_reveal_margin(ui.ctx(), &Page::GameManage(other_app))));
+                });
+                textures.finish(&mut out);
+                let (first, next, margin, foreign) = sample.expect("rendered compact rows");
+                let note = first.note.expect("focused row must lay out its full path and reason");
+                assert!(first.focused && !first.activated);
+                assert!(note.top() >= first.rect.bottom() && note.height() > 0.0);
+                assert!(first.after > note.bottom());
+                assert_eq!(next.rect.top(), first.after, "note must precede the subsequent row");
+                assert!(!next.focused && next.note.is_none());
+                assert_eq!(next.after, next.rect.bottom() + gap, "unfocused row must not expand");
+                let margin = margin.expect("current app/frame must publish the full note margin");
+                assert!(margin >= note.bottom() - first.rect.bottom());
+                assert!(foreign.is_none(), "do not reuse another app's or frame's margin");
+                if announce {
+                    assert_eq!(first.response, Some(first.rect));
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if shape.clip_rect == clip && t.galley.job.text == full && t.galley.rows.len() > 1)));
+                    assert!(out.platform_output.events.iter().any(|event| matches!(event,
+                        egui::output::OutputEvent::FocusGained(info) if info.role == egui::Role::Button
+                            && info.label.as_deref() == Some(full.as_str()) && info.enabled == selectable)));
+                }
+                (first, next, margin)
+            };
 
-            bp.focus.begin(ui, None, false);
-
-            // Focused compact target row: full path/status must paint immediately
-            // below the focused row (before the next row) and record an action margin
-            // covering its full height so the parent scroller reveals it at 1.5x.
-            let mut y = clip.top();
-            let row_rect = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
-            let mut hit = bp.focus.item(ui, row_id, row_rect, clip, Place::Page);
-            assert!(hit.focused);
-            y = row_rect.bottom() + move_gap;
-            let painted = decorate_compact_move_target_row(
-                ui, true, egui::Color32::GRAY, scale, app_id, &mut hit, row_rect,
-                &long_dest, status, true, left, width, &mut y,
-            ).expect("focused compact row must paint full path adjacent to row");
-            assert!(hit.response.is_some());
-            assert!(painted.top() >= row_rect.bottom());
-            assert!(y > painted.bottom());
-
-            let next_rect = Rect::from_min_size(pos2(left, y), vec2(width, move_h));
-            let mut next_hit = bp.focus.item(ui, next_row_id, next_rect, clip, Place::Page);
-            assert!(!next_hit.focused);
-            assert!(next_rect.top() >= painted.bottom(), "full path must sit above subsequent rows");
-            let mut after_next = next_rect.bottom() + move_gap;
-            assert!(decorate_compact_move_target_row(
-                ui, true, egui::Color32::GRAY, scale, app_id, &mut next_hit, next_rect,
-                &other_dest, status, true, left, width, &mut after_next,
-            ).is_none());
-            assert!(next_hit.response.is_some());
-            assert_eq!(after_next, next_rect.bottom() + move_gap);
-
-            let margin = general_reveal_margin(ui.ctx(), &Page::GameManage(app_id))
-                .expect("focused compact row must publish installed-action-margin");
-            assert!(margin >= painted.bottom() - row_rect.bottom());
-
-            // Missing-source compact row: non-selectable, but still exposes full path,
-            // hover/WidgetInfo, and reveal margin when focused.
-            bp.focus.current = Some(missing_row_id);
-            let mut missing_y = next_rect.bottom() + move_gap;
-            let missing_rect = Rect::from_min_size(pos2(left, missing_y), vec2(width, move_h));
-            let mut missing_hit = bp.focus.item(ui, missing_row_id, missing_rect, clip, Place::Page);
-            assert!(missing_hit.focused);
-            missing_y = missing_rect.bottom() + move_gap;
-            let missing_painted = decorate_compact_move_target_row(
-                ui, true, egui::Color32::GRAY, scale, missing_app_id, &mut missing_hit,
-                missing_rect, &long_dest, unavailable, false, left, width, &mut missing_y,
-            ).expect("focused compact missing-source row must paint full path");
-            assert!(missing_hit.response.is_some());
-            assert!(missing_painted.height() > 0.0);
-            assert!(missing_y > missing_painted.bottom());
-            let missing_margin = general_reveal_margin(ui.ctx(), &Page::GameManage(missing_app_id))
-                .expect("focused compact missing-source row must publish installed-action-margin");
-            assert!(missing_margin >= missing_painted.bottom() - missing_rect.bottom());
-        });
-        textures.finish(&mut out);
+            let (first, next, margin) = draw(sc.pos, vec![], selectable);
+            let target = if selectable {
+                // Keep the first row focused and the same inline note expanded while
+                // bringing the *unfocused* adjacent row into the fixed viewport.
+                next.rect
+            } else {
+                // A complete layout still publishes its margin off screen. Even a
+                // real pointer down/up at its logical center is not a clickable row.
+                assert!(first.rect.top() >= clip.bottom() && first.response.is_none());
+                for pressed in [true, false] {
+                    let pos = first.rect.center();
+                    let (clipped, _, _) = draw(sc.pos, vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                            pressed, modifiers: egui::Modifiers::NONE },
+                    ], false);
+                    assert!(clipped.focused && clipped.response.is_none() && !clipped.activated);
+                }
+                first.rect
+            };
+            let start = target.top() - clip.top() + sc.pos;
+            let content_end = next.after - clip.top() + sc.pos;
+            sc.reveal(start, start + target.height(), clip.height(), if selectable { gap } else { margin });
+            sc.clamp(content_end, clip.height());
+            assert!(sc.target > sc.pos, "fixture must require an actual scroll at {scale}x");
+            sc.pos = sc.target; // Paint the calculated endpoint, not an arbitrary animation frame.
+            let (shown, adjacent, _) = draw(sc.pos, vec![], !selectable);
+            let revealed = if selectable { &adjacent } else { &shown };
+            assert!(clip.contains_rect(revealed.rect));
+            assert_eq!(revealed.response, Some(revealed.rect));
+            content_top = content_end;
+        }
     }
 }
 
