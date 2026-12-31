@@ -222,6 +222,7 @@ impl Arbiter {
         scope: Option<Scope>,
         logical: Option<Id>,
         visible: Option<Id>,
+        provisional: bool,
     ) -> Effect {
         if self.revoked_frame == Some(stamp.frame) { return Effect::None; }
         let Some((scope, row)) = scope.zip(logical) else {
@@ -236,9 +237,20 @@ impl Arbiter {
         // announcement for a disappeared/replaced selection or a visible,
         // unoffered target. It requires the same public logical row; its
         // text can only come from a new, fully visible retained offer.
+        // egui's Painter::is_visible is false once this pass will be
+        // discarded. Following a retained clipping gap, last has already
+        // been canceled and only pickup remains. A provisional pass with
+        // the same exact live owner and logical row may wait for its
+        // retained repaint, but cannot issue even the pickup's old text.
+        // A retained unoffered row, a different logical row/owner, any
+        // offered ambiguity, or explicit frame revocation still fails closed.
+        let exact_pickup_wait = provisional && self.pickup.as_ref().is_some_and(|pickup|
+            pickup.gap_frame.checked_add(1) == Some(stamp.frame)
+                && pickup.previous.scope == scope && pickup.previous.id == row);
         if pass.final_label.is_none()
             && !(visible.is_none() && pass.offers.rows.is_empty() && !pass.offers.ambiguous
-                && self.last.as_ref().is_some_and(|last| last.scope == scope && last.id == row))
+                && (self.last.as_ref().is_some_and(|last| last.scope == scope && last.id == row)
+                    || exact_pickup_wait))
         {
             return self.revoke_frame(stamp);
         }
@@ -246,21 +258,22 @@ impl Arbiter {
     }
     fn select_settings_choice(
         &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
-        visible: Option<(Id, SettingsChoice)>, locale: i18n::Lang,
+        visible: Option<(Id, SettingsChoice)>, locale: i18n::Lang, provisional: bool,
     ) -> Effect {
         self.layer(stamp, Some(scope));
         if let Some((id, choice)) = visible.filter(|(id, _)| Some(*id) == logical) {
             self.offer(stamp, id, true, &choice.label(locale));
         }
-        self.select_public(stamp, Some(scope), logical, visible.map(|(id, _)| id))
+        self.select_public(stamp, Some(scope), logical, visible.map(|(id, _)| id), provisional)
     }
 
     fn select_settings_language(
         &mut self, stamp: Stamp, scope: Scope, logical: Option<Id>,
         visible: Option<(Id, super::super::system::accessibility::ReaderLanguage)>,
+        provisional: bool,
     ) -> Effect {
         self.select_settings_choice(stamp, scope, logical,
-            visible.map(|(id, language)| (id, SettingsChoice::Language(language))), i18n::language())
+            visible.map(|(id, language)| (id, SettingsChoice::Language(language))), i18n::language(), provisional)
     }
 
     fn end(&mut self, stamp: Stamp, retained: bool, focused: bool) -> Effect {
@@ -451,7 +464,8 @@ pub(crate) fn select_public(
 ) -> Effect {
     if !root(ctx) { return Effect::None; }
     let stamp = Stamp::now(ctx);
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select_public(stamp, scope, logical, visible))
+    let provisional = ctx.will_discard();
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).select_public(stamp, scope, logical, visible, provisional))
 }
 
 // Explicitly enumerated public foreground choices only: no arbitrary text
@@ -475,8 +489,9 @@ pub(crate) fn select_settings_choice(
 ) -> Effect {
     if !root(ctx) { return Effect::None; }
     let stamp = Stamp::now(ctx);
+    let provisional = ctx.will_discard();
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key())
-        .select_settings_choice(stamp, scope, logical, visible, i18n::language()))
+        .select_settings_choice(stamp, scope, logical, visible, i18n::language(), provisional))
 }
 
 pub(crate) fn select_settings_language(
@@ -485,8 +500,9 @@ pub(crate) fn select_settings_language(
 ) -> Effect {
     if !root(ctx) { return Effect::None; }
     let stamp = Stamp::now(ctx);
+    let provisional = ctx.will_discard();
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key())
-        .select_settings_language(stamp, scope, logical, visible))
+        .select_settings_language(stamp, scope, logical, visible, provisional))
 }
 
 /// Privacy or real owner loss must outlive any later pass of this frame.
@@ -584,7 +600,7 @@ mod tests {
             a.layer(t, Some(s));
             a.offer(t, parent, true, "Underlying");
             assert_eq!(a.select_settings_language(
-                t, s, Some(id), visible.then_some((id, ReaderLanguage::French))), Effect::None);
+                t, s, Some(id), visible.then_some((id, ReaderLanguage::French)), !retained), Effect::None);
             a.end(t, retained, true)
         };
         assert_eq!(settle(&mut a, 1, true, false), Effect::None);
@@ -601,7 +617,7 @@ mod tests {
         let t = stamp(6, 6);
         a.begin(t, true);
         assert_eq!(a.revoke_frame(t), Effect::Cancel);
-        assert_eq!(a.select_settings_language(t, s, Some(id), Some((id, ReaderLanguage::French))),
+        assert_eq!(a.select_settings_language(t, s, Some(id), Some((id, ReaderLanguage::French)), false),
             Effect::None);
         assert_eq!(a.end(t, true, true), Effect::None);
         // The next clear base paint alone may announce the restored row.
@@ -634,16 +650,100 @@ mod tests {
                 a.begin(t, true);
                 a.layer(t, Some(s));
                 a.offer(t, row, true, "underlying/private label");
-                if cover { let _ = a.revoke_frame(t); }
+                if cover {
+                    assert_eq!(a.revoke_frame(t), if frame == 5 { Effect::Cancel } else { Effect::None });
+                }
+                // A change to another logical row without a visible proof is
+                // an immediate revocation, not a deferred layout pickup.
+                // Production dispatches this select effect before end().
                 assert_eq!(a.select_settings_choice(t, s, logical,
-                    visible.map(|(id, mode)| (id, SettingsChoice::ColorFilter(mode))), locale), Effect::None);
-                if let Effect::Speak(label) = a.end(t,retained,true) {
+                    visible.map(|(id, mode)| (id, SettingsChoice::ColorFilter(mode))), locale, !retained),
+                    if frame == 3 { Effect::Cancel } else { Effect::None });
+                let effect = a.end(t,retained,true);
+                match frame {
+                    2 => assert_eq!(effect, Effect::Speak(Mode::Protanopia.label(locale).to_owned())),
+                    4 => assert_eq!(effect, Effect::Speak(Mode::Deuteranopia.label(locale).to_owned())),
+                    _ => assert_eq!(effect, Effect::None),
+                }
+                if let Effect::Speak(label) = effect {
                     assert!(!cover && retained);
                     sink.push(label);
                 }
             }
             assert_eq!(sink, vec![Mode::Protanopia.label(locale).to_owned(),
                 Mode::Deuteranopia.label(locale).to_owned()]);
+        }
+    }
+
+    #[test]
+    fn w53_m34y_clipped_pickup_waits_only_for_exact_provisional_repaint() {
+        let page = scope(Layer::Page);
+        let row = Id::new("public-settings-row");
+        let other = row.with("different-row");
+        let label = "Current public row";
+        // Every case starts with a genuine spoken paint followed by a
+        // retained exact-row clipping gap. No text source except final paint.
+        for fault in [None, Some("fresh-label"), Some("owner"), Some("login"), Some("visit"),
+            Some("layer"), Some("other-row"), Some("no-scope"), Some("no-row"),
+            Some("visible-unoffered"), Some("ambiguous"), Some("explicit-cover"),
+            Some("lost-window"), Some("disabled"), Some("expired"), Some("retained-gap")]
+        {
+            let mut a = Arbiter::default();
+            paint(&mut a, stamp(1,1), page, row, label, true);
+            assert_eq!(a.end(stamp(1,1), true, true), Effect::Speak(label.into()));
+            let gap = stamp(2,2);
+            a.begin(gap, true);
+            a.layer(gap, Some(page));
+            assert_eq!(a.select_public(gap, Some(page), Some(row), None, false), Effect::None);
+            assert_eq!(a.end(gap, true, true), Effect::CancelClipped);
+            assert!(a.last.is_none() && a.pickup.is_some());
+            let frame = if fault == Some("expired") { 4 } else { 3 };
+            let provisional = fault != Some("retained-gap");
+            let p = stamp(frame,3);
+            a.begin(p, fault != Some("disabled"));
+            a.layer(p, Some(page));
+            if fault == Some("ambiguous") {
+                a.offer(p, row, true, label);
+                a.offer(p, row, true, "replacement");
+            }
+            if fault == Some("explicit-cover") {
+                assert_eq!(a.revoke_frame(p), Effect::None);
+            }
+            let final_scope = match fault {
+                Some("owner") => Some(Scope { owner: page.owner + 1, ..page }),
+                Some("login") => Some(Scope { login: page.login + 1, ..page }),
+                Some("visit") => Some(Scope { visit: page.visit + 1, ..page }),
+                Some("layer") => Some(Scope { layer: Layer::Menu, ..page }),
+                Some("no-scope") => None,
+                _ => Some(page),
+            };
+            let logical = match fault {
+                Some("other-row") => Some(other),
+                Some("no-row") => None,
+                _ => Some(row),
+            };
+            let visible = (fault == Some("visible-unoffered")).then_some(row);
+            // No immediate output from empty provisional geometry.
+            assert_eq!(a.select_public(p, final_scope, logical, visible, provisional), Effect::None);
+            assert_eq!(a.end(p, !provisional, fault != Some("lost-window")), Effect::None);
+            let allowed = fault.is_none() || fault == Some("fresh-label");
+            assert_eq!(a.pickup.is_some(), allowed, "{fault:?}");
+
+            // A later pass of the same frame must freshly prove the exact
+            // localized public label, and cannot reopen any revoked frame.
+            let retained = stamp(frame,4);
+            a.begin(retained, true);
+            a.layer(retained, Some(page));
+            let painted_label = if fault == Some("fresh-label") { "New public value" } else { label };
+            a.offer(retained, row, true, painted_label);
+            assert_eq!(a.select_public(retained, Some(page), Some(row), Some(row), false), Effect::None);
+            let expected = match fault {
+                None => Effect::RecoverClipped(label.into()),
+                Some("fresh-label") => Effect::Speak(painted_label.into()),
+                _ => Effect::None,
+            };
+            assert_eq!(a.end(retained, true, true), expected, "{fault:?}");
+            assert_eq!(a.end(retained, true, true), Effect::None);
         }
     }
 
@@ -707,7 +807,7 @@ mod tests {
         let t=stamp(7,7);let menu=scope(Layer::Menu);let row=Id::new("actual-menu-row");
         a.begin(t,true);a.layer(t,None);a.detail_layer(t,Some(page));
         a.layer(t,Some(menu));a.offer(t,row,true,"Public menu");
-        assert_eq!(a.select_public(t,Some(menu),Some(row),Some(row)),Effect::None);
+        assert_eq!(a.select_public(t,Some(menu),Some(row),Some(row),false),Effect::None);
         assert_eq!(a.select_detail(t,Some(page),visit,P::Painted(T::Activity)),Effect::None);
         assert_eq!(a.end(t,true,true),Effect::Speak("Public menu".into()));
         assert_eq!(detail_frame(&mut a,8,visit,P::Painted(T::Activity),true),Effect::Cancel);
