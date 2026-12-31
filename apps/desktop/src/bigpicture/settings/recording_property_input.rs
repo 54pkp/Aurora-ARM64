@@ -754,6 +754,38 @@ pub(in crate::bigpicture) fn recording_property_stack(
     label > label_lane || description > label_lane || value > value_lane
 }
 
+/// Paint Existing-profile policy readback below the original focusable face.
+/// The passive area is measured even when scrolled out, and never owns input.
+pub(in crate::bigpicture) fn paint_recording_property_existing_cue(
+    painter: &egui::Painter,
+    face: egui::Rect,
+    clip: egui::Rect,
+    cue: &str,
+    font: egui::FontId,
+    scale: f32,
+    ink: egui::Color32,
+) -> f32 {
+    let pad = (14.0 * scale).min((face.width() - 1.0).max(0.0) * 0.5);
+    let galley = super::property_input::recording_wrapped_galley(
+        painter, cue, font, face.width() - 2.0 * pad,
+    );
+    let text_top = face.bottom() + 4.0 * scale;
+    let bottom = text_top + galley.size().y + 6.0 * scale;
+    let passive = egui::Rect::from_min_max(
+        egui::pos2(face.left(), face.bottom()),
+        egui::pos2(face.right(), bottom),
+    );
+    let visible = passive.intersect(clip).intersect(painter.clip_rect());
+    if visible.is_positive() {
+        let p = painter.with_clip_rect(visible);
+        crate::bigpicture::paint::line_galley(
+            &p, egui::pos2(face.left() + pad, text_top),
+            egui::Align2::LEFT_TOP, cue, galley, ink,
+        );
+    }
+    bottom
+}
+
 /// Instructions and failure reasons must fit the actual native card.
 pub(in crate::bigpicture) struct RecordingPropertyInfoLayout {
     pub label: std::sync::Arc<egui::Galley>,
@@ -2276,6 +2308,73 @@ mod tests {
         assert!(!Rows::None.should_retire(focus, 43, old, None));
         assert!(Rows::Confirm { audio_available: false, audio: false }
             .should_retire(Some(Row::Audio.id(42)), 42, new, new));
+    }
+
+    #[test]
+    fn w53_recording_existing_policy_paints_current_cue_without_moving_the_target() {
+        use super::{
+            GameRecordingPolicy as P, RecordingMode as M, RecordingPropertyPresentation as Pres,
+            paint_recording_property_existing_cue as paint_cue, recording_property_card_cue,
+            recording_property_policy_detail as detail, recording_mode_short_label as mode_name,
+        };
+        use egui::{Color32, FontId, Pos2, RawInput, Rect, Shape, pos2, vec2};
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 560.0));
+                for (s, width) in [(1.0, 560.0), (1.42, 295.0), (1.5, 248.0)] {
+                    let face = Rect::from_min_size(pos2(12.0, 16.0), vec2(width, 60.0 * s));
+                    let unavailable = i18n::t!("Capture settings unavailable");
+                    let busy = i18n::t!("Changing recording mode ends the current authorization.");
+                    for (pres, mode, saved, base, tail) in [
+                        (Pres::GamePolicy, M::Manual, Some(Ok(P::Inherit)), busy,
+                            Some(format!("{} · {}", i18n::t!("Default"), mode_name(M::Manual)))),
+                        (Pres::GamePolicy, M::Background, Some(Ok(P::Inherit)), busy,
+                            Some(format!("{} · {}", i18n::t!("Default"), mode_name(M::Background)))),
+                        (Pres::GamePolicy, M::Background, Some(Ok(P::RequestManual)), busy,
+                            Some(format!("{} · {}", i18n::t!("Custom"), mode_name(M::Manual)))),
+                        (Pres::Unavailable, M::Off, Some(Err("unavailable")), unavailable, None),
+                    ] {
+                        let observed = detail(pres, mode, saved);
+                        let cue = recording_property_card_cue(
+                            base, observed.as_ref().map(|(l, v)| (*l, v.as_str())),
+                        );
+                        for covered in [false, true] {
+                            let mut next_y = face.bottom();
+                            let clip = if covered { face } else { screen };
+                            let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen),
+                                ..Default::default() }, |ui| {
+                                next_y = paint_cue(ui.painter(), face, clip, &cue,
+                                    FontId::proportional(15.0 * s), s, Color32::WHITE);
+                            });
+                            textures.finish(&mut output);
+                            let draws: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                                Shape::Text(text) if text.galley.job.text == cue => Some((shape, text)),
+                                _ => None,
+                            }).collect();
+                            assert!(next_y > face.bottom());
+                            if covered {
+                                assert!(draws.is_empty());
+                            } else {
+                                assert_eq!(draws.len(), 1);
+                                let (shape, text) = draws[0];
+                                assert!(!text.galley.elided);
+                                assert!(shape.clip_rect.top() >= face.bottom());
+                                assert!(text.galley.size().x <= face.width() + 0.5);
+                                assert!(text.pos.y + text.galley.size().y <= next_y + 0.5);
+                                assert!(text.galley.job.text.starts_with(base));
+                                match &tail {
+                                    Some(tail) => assert!(text.galley.job.text.ends_with(tail)),
+                                    None => assert_eq!(text.galley.job.text, base),
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]

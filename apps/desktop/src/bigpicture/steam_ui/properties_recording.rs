@@ -14,7 +14,7 @@
                 try_recording_property_config, try_recording_property_snapshot,
                 recording_property_unknown, RecordingPropertyAvailability,
                 recording_property_presentation, RecordingPropertyPresentation,
-                recording_property_off_feedback, recording_property_card_cue,
+                recording_property_off_feedback, recording_property_card_cue, paint_recording_property_existing_cue,
                 try_recording_property_policy, RecordingPolicyWarmKey, poll_recording_policy_warm,
                 start_recording_policy_warm, PropertyManualAction, PropertyDiscardReview,
                 PropertyDiscardReturn, property_discard_review_key, property_discard_key,
@@ -626,22 +626,22 @@
                 global_mode,
                 observed_policy.or_else(|| master_off.then(|| try_recording_property_policy(owner, id)).flatten()),
             );
+            // The readback and the lock reason do not depend on rail profile.
+            let cue_base = if master_off { t!("This game will not be recorded.") }
+            else if !property_available { t!("Capture settings unavailable") }
+            else if mode_hold.is_some() || policy_ready { policy_cue }
+            else if policy.is_err() { t!("Capture settings unavailable") }
+            else { t!("Unavailable") };
+            let cue = recording_property_card_cue(
+                cue_base,
+                policy_detail.as_ref().map(|(label, detail)| (*label, detail.as_str())),
+            );
+            let cue_font = w::font(SpTypography::FIELD_DESC * s);
             let policy_act = if odin_body || master_off {
                 let p = ui.painter();
                 let pad = (12.0 * s).min(width * 0.08);
                 let inner = (width - 2.0 * pad).max(1.0);
                 let title_font = w::font(SpTypography::FIELD_LABEL * s);
-                let cue_font = w::font(SpTypography::FIELD_DESC * s);
-                let cue_base = if master_off { t!("This game will not be recorded.") }
-                else if !property_available { t!("Capture settings unavailable") }
-                else if mode_hold.is_some() || policy_ready { policy_cue }
-                else if policy.is_err() {
-                    t!("Capture settings unavailable")
-                } else { t!("Unavailable") };
-                let cue = recording_property_card_cue(
-                    cue_base,
-                    policy_detail.as_ref().map(|(label, detail)| (*label, detail.as_str())),
-                );
                 let value_w = paint::text_width(p, policy_value, title_font.clone());
                 let well_w = (if policy_ready { (value_w + 48.0 * s).clamp(250.0 * s, 290.0 * s) }
                     else { 250.0 * s }).min(inner * 0.5);
@@ -711,16 +711,22 @@
                 guarded_complete_property_row(ui,&mut bp.focus,policy_id,hit_rect,clip,policy_input_scope,draw)
             } else {
                 let row = Rect::from_min_size(pos2(left, y), vec2(width, row_h));
-                y = row.bottom();
-                if !policy_ready {
+                let activated = if !policy_ready {
                     ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(policy_id.with("complete-row-input")));
-                    paint_locked_property(ui, &mut bp.focus, policy_id, row, clip, title, policy_value, odin_body, s);
+                    paint_locked_property(ui, &mut bp.focus, policy_id, row, clip, title, policy_value, false, s);
                     false
                 } else {
                     guarded_complete_property_row(ui,&mut bp.focus,policy_id,row,clip,policy_input_scope,|ui,focus|
                         primitives::sp_row_action(ui,focus,policy_id,row,clip,title,
-                            Some(policy_cue),Some(policy_value),false,s).activated)
-                }
+                            None,Some(policy_value),false,s).activated)
+                };
+                // The existing policy face is still the only focus/hit target;
+                // the wrapping readback below it contributes only scroll extent.
+                y = paint_recording_property_existing_cue(
+                    ui.painter(), row, clip, &cue, cue_font, s,
+                    if policy_ready { SpPalette::GREYNEUTRAL_12 } else { SpPalette::GREYNEUTRAL_10 },
+                );
+                activated
             };
             let prior_parent = ui.ctx().data(|d| d.get_temp::<RecordingPropertyPickerParent>(body_layout_key))
                 .and_then(|parent| parent.reobserve(parent_geometry, frame));
