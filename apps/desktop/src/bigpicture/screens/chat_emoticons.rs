@@ -615,19 +615,44 @@ enum TapSource {
     Touch(egui::TouchDeviceId, egui::TouchId),
 }
 
+// Logical points, independent of the card's text/paint scale.
+const NATIVE_TAP_SLOP: f32 = 12.0;
+const NATIVE_PAGE_SLOP: f32 = 18.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TouchMotion {
+    start: Pos2,
+    max_distance_sq: f32,
+    max_horizontal: f32,
+    left_cell: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PopupTouch {
+    Exact,
+    Tap,
+    Page(Rect),
+}
+
+#[derive(Default)]
+struct PopupGesture {
+    released: Option<Id>,
+    next_page: Option<bool>,
+    retired_native: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct VisibleTap {
     armed: Option<(Id, Rect, TapSource)>,
     last_frame: Option<(egui::ViewportId, egui::LayerId, u64)>,
+    motion: Option<TouchMotion>,
 }
 
 impl VisibleTap {
     fn admit_frame(&mut self, viewport: egui::ViewportId, layer: egui::LayerId, frame: u64) -> bool {
         if let Some((old_viewport, old_layer, old_frame)) = self.last_frame {
             if old_frame == frame {
-                // Raw events can be reused by egui's multipass layout. Once
-                // read, they cannot arm/confirm another target in this frame,
-                // including after its layer or viewport has changed.
+                // egui reuses raw events across passes.
                 if old_viewport != viewport || old_layer != layer { self.armed = None; }
                 return false;
             }
@@ -640,71 +665,140 @@ impl VisibleTap {
     }
 
     pub(super) fn release(&mut self, ui: &Ui, targets: &[(Id, Rect)]) -> Option<Id> {
+        self.gesture(ui, targets, PopupTouch::Exact).released
+    }
+
+    pub(super) fn cell_gesture(&mut self, ui: &Ui, targets: &[(Id, Rect)]) -> (Option<Id>, bool) {
+        let gesture = self.gesture(ui, targets, PopupTouch::Tap);
+        (gesture.released, gesture.retired_native)
+    }
+
+    fn gesture(&mut self, ui: &Ui, targets: &[(Id, Rect)], touch: PopupTouch) -> PopupGesture {
         if !self.admit_frame(ui.ctx().viewport_id(), ui.layer_id(), ui.ctx().cumulative_frame_nr()) {
-            return None;
+            return PopupGesture::default();
         }
         let to_local = ui.ctx().layer_transform_from_global(ui.layer_id());
         let local = |pos| to_local.map_or(pos, |tr| tr * pos);
-        ui.input(|input| self.events(
+        ui.input(|input| self.events_with_touch(
             targets, &input.raw.events, local,
-            input.pointer.primary_down(), input.pointer.interact_pos(),
+            input.pointer.primary_down(), input.pointer.interact_pos(), touch,
         ))
     }
 
+    #[cfg(test)]
     fn events(
         &mut self, targets: &[(Id, Rect)], events: &[egui::Event],
         local: impl Fn(Pos2) -> Pos2, down: bool, pointer: Option<Pos2>,
     ) -> Option<Id> {
+        self.events_with_touch(targets, events, local, down, pointer, PopupTouch::Exact).released
+    }
+
+    fn events_with_touch(
+        &mut self, targets: &[(Id, Rect)], events: &[egui::Event],
+        local: impl Fn(Pos2) -> Pos2, down: bool, pointer: Option<Pos2>, touch: PopupTouch,
+    ) -> PopupGesture {
         use egui::{Event, TouchPhase};
         if self.armed.is_some_and(|(id, rect, _)| !targets.contains(&(id, rect))) {
             self.armed = None;
         }
-        // The native touch stream and its projected PointerButton events are
-        // not two independent confirmations. Prefer physical identity whenever
-        // present, including later passes of a held contact. Mouse-only input
-        // remains supported on platforms that deliver no native Touch events.
+        // Native contact and its projected pointer events are not two
+        // confirmations. Keep native identity through a retired tap's End.
         let native_touch = self.armed.is_some_and(|(_, _, source)| matches!(source, TapSource::Touch(..)))
             || events.iter().any(|event| matches!(event, Event::Touch { .. }));
         if native_touch && self.armed.is_some_and(|(_, _, source)| source == TapSource::Pointer) {
             self.armed = None;
-            return None;
+            return PopupGesture::default();
         }
         let target_at = |pos: Pos2, source| {
             let mut matches = targets.iter().copied().filter(|(_, rect)| rect.contains(pos));
             let (id, rect) = matches.next()?;
             matches.next().is_none().then_some((id, rect, source))
         };
-        let mut released = None;
+        let mut result = PopupGesture {
+            retired_native: !matches!(touch, PopupTouch::Exact)
+                && self.armed.is_some_and(|(_, _, source)| matches!(source, TapSource::Touch(..)))
+                && self.motion.is_some_and(|m| m.left_cell || m.max_distance_sq >= NATIVE_TAP_SLOP.powi(2)),
+            ..PopupGesture::default()
+        };
+        let mut ended = false;
         for event in events {
             match event {
                 Event::Touch { device_id, id, phase, pos, .. } => {
                     let source = TapSource::Touch(*device_id, *id);
                     let pos = local(*pos);
-                    let same = self.armed.is_some_and(|(_, rect, owner)| owner == source && rect.contains(pos));
-                    match phase {
-                        TouchPhase::Start if self.armed.is_none() && released.is_none() => {
+                    let owned = self.armed.filter(|(_, _, owner)| *owner == source);
+                    match (*phase, owned) {
+                        (TouchPhase::Start, _) if self.armed.is_none() && !ended =>
+                        {
                             self.armed = target_at(pos, source);
-                            if self.armed.is_none() { return None; }
+                            if self.armed.is_none() { return PopupGesture::default(); }
+                            self.motion = Some(TouchMotion {
+                                start: pos, max_distance_sq: 0.0, max_horizontal: 0.0, left_cell: false,
+                            });
                         }
-                        TouchPhase::Move if same => {}
-                        TouchPhase::End if same => {
-                            released = self.armed.take().map(|(id, _, _)| id);
+                        (TouchPhase::Move | TouchPhase::End, Some((id, rect, _))) => {
+                            ended |= *phase == TouchPhase::End;
+                            if matches!(touch, PopupTouch::Exact) {
+                                if !rect.contains(pos) {
+                                    self.armed = None;
+                                    return PopupGesture::default();
+                                }
+                                if *phase == TouchPhase::End {
+                                    self.armed = None;
+                                    result.released = Some(id);
+                                }
+                                continue;
+                            }
+                            let Some(motion) = self.motion.as_mut() else {
+                                self.armed = None;
+                                return PopupGesture::default();
+                            };
+                            // End can be the first sample after Start. Excursion
+                            // or leaving the cell permanently retires this tap.
+                            let delta = pos - motion.start;
+                            motion.max_distance_sq = motion.max_distance_sq.max(delta.length_sq());
+                            motion.max_horizontal = motion.max_horizontal.max(delta.x.abs());
+                            motion.left_cell |= !rect.contains(pos);
+                            result.retired_native = motion.left_cell
+                                || motion.max_distance_sq >= NATIVE_TAP_SLOP.powi(2);
+                            if *phase == TouchPhase::End {
+                                self.armed = None;
+                                if !result.retired_native {
+                                    result.released = Some(id);
+                                } else if let PopupTouch::Page(grid) = touch
+                                    // The prior control is already fully
+                                    // painted; use its center to distinguish
+                                    // grid rows from header controls despite
+                                    // fractional edge rounding at scale.
+                                    && grid.contains(rect.center())
+                                    && delta.y.abs() >= NATIVE_PAGE_SLOP
+                                    && delta.y.abs() > motion.max_horizontal
+                                {
+                                    result.next_page = Some(delta.y < 0.0);
+                                }
+                            }
                         }
-                        // A second finger/device, an out-of-bounds movement,
-                        // cancel or an unrelated release retires the gesture.
-                        _ => { self.armed = None; return None; }
+                        // A second finger, cancel or unrelated End invalidates
+                        // both interpretations of the contact.
+                        _ => {
+                            self.armed = None;
+                            return PopupGesture {
+                                retired_native: !matches!(touch, PopupTouch::Exact),
+                                ..PopupGesture::default()
+                            };
+                        }
                     }
                 }
                 Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } if !native_touch => {
                     let pos = local(*pos);
                     if *pressed {
-                        if self.armed.is_some() || released.is_some() {
+                        if self.armed.is_some() || result.released.is_some() {
                             self.armed = None;
-                            return None;
+                            return PopupGesture::default();
                         }
                         self.armed = target_at(pos, TapSource::Pointer);
                     } else {
-                        released = self.armed.take().filter(|(_, rect, _)| rect.contains(pos)).map(|(id, _, _)| id);
+                        result.released = self.armed.take().filter(|(_, rect, _)| rect.contains(pos)).map(|(id, _, _)| id);
                     }
                 }
                 Event::PointerMoved(pos) if !native_touch
@@ -712,7 +806,7 @@ impl VisibleTap {
                     self.armed = None;
                 }
                 Event::PointerGone if !native_touch => self.armed = None,
-                Event::WindowFocused(false) => { self.armed = None; return None; }
+                Event::WindowFocused(false) => { self.armed = None; return PopupGesture::default(); }
                 _ => {}
             }
         }
@@ -720,7 +814,7 @@ impl VisibleTap {
             self.armed.is_some_and(|(_, rect, _)| rect.contains(local(pos))))) {
             self.armed = None;
         }
-        released
+        result
     }
 }
 
@@ -1406,27 +1500,41 @@ pub(super) fn draw_tray(
     let grid_bottom = bottom - pad_y;
     let grid = Rect::from_min_max(pos2(left + pad_x, grid_bottom - grid_h),
         pos2(right - pad_x, grid_bottom));
-    let wheel = if neutral_pass && !shoulder && fresh && bp.focus.last_dir.is_none()
-        && items.len() > capacity
-    {
-        tray_wheel_on_grid(ui, grid).filter(|_| {
-            prior.as_ref().is_some_and(|old| old.layout == (layout, s) && old.tab == tab
-                && selected.as_ref().is_some_and(|item| {
-                    let id = cell_id(cell_scope, tab, item);
-                    old.painted.iter().any(|(key, _)| *key == id)
-                }))
-        })
-    } else { None };
-    let wheel_target = wheel.and_then(|next| tray_wheel_index(index, items.len(), capacity, next))
+    // Read once against the preceding exact paint. A surviving projection
+    // may page, while a tap is still revalidated against current geometry.
+    let gesture_owner = prior.as_ref().filter(|old| neutral_pass && !shoulder && fresh
+        && bp.focus.last_dir.is_none() && old.layout == (layout, s) && old.tab == tab);
+    let mut tap = gesture_owner.map_or_else(VisibleTap::default, |old| old.tap);
+    let gesture = gesture_owner.map_or_else(PopupGesture::default, |old| {
+        let mode = if variants.is_none() && items.len() > capacity && grid.is_positive() {
+            PopupTouch::Page(grid)
+        } else { PopupTouch::Tap };
+        tap.gesture(ui, &old.painted, mode)
+    });
+    let wheel = gesture_owner.filter(|old| items.len() > capacity
+        && selected.as_ref().is_some_and(|item| {
+            let id = cell_id(cell_scope, tab, item);
+            old.painted.iter().any(|(key, _)| *key == id)
+        })).and_then(|_| tray_wheel_on_grid(ui, grid));
+    let page = gesture.next_page.or(wheel);
+    let page_target = page.and_then(|next| tray_wheel_index(index, items.len(), capacity, next))
         .and_then(|next| {
             index = next;
             selected = items.get(next).cloned();
             selected.as_ref().map(|item| cell_id(cell_scope, tab, item))
         });
-    if wheel.is_some() {
-        let _ = bp.focus.take_press();
+    if gesture.retired_native {
+        // Do not let the projected pointer move focus to a neighboring cell
+        // mid-swipe or click its replacement. Keep an independent new pad edge.
+        bp.focus.retire_drawer_pointer_for_repaint();
     }
-    let direction = if neutral_pass && !shoulder && wheel.is_none() && !bp.focus.by_pointer {
+    if page.is_some() {
+        let _ = bp.focus.take_press();
+        if gesture.next_page.is_some() {
+            ui.ctx().request_repaint();
+        }
+    }
+    let direction = if neutral_pass && !shoulder && page.is_none() && !bp.focus.by_pointer {
         tray_direction_origin(prior.as_ref(), frame, bp.focus.direction_source())
             .zip(bp.focus.last_dir)
     } else { None };
@@ -1532,7 +1640,7 @@ pub(super) fn draw_tray(
     paint::line(&p, pos2(left + pad_x, header_y), Align2::LEFT_CENTER, title,
         w::font_semibold(17.0 * s), title_col, (grid_w * 0.42).max(1.0));
 
-    let activation_ok = neutral_pass && !shoulder && wheel.is_none() && bp.focus.last_dir.is_none();
+    let activation_ok = neutral_pass && !shoulder && page.is_none() && bp.focus.last_dir.is_none();
     let header_action = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
         vec2(grid_w * 0.48, header_h));
     let variant_back_rect = variants.is_some().then_some(header_action);
@@ -1586,13 +1694,13 @@ pub(super) fn draw_tray(
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)));
     }
     let selected_cell = selected.as_ref().map(|item| cell_id(cell_scope, tab, item));
-    let directed = wheel_target.filter(|id| controls.iter().any(|(key, _)| key == id))
+    let directed = page_target.filter(|id| controls.iter().any(|(key, _)| key == id))
         .or_else(|| direction.zip(destination).and_then(|((origin, _), intended)|
             tray_direction_target(&controls, scope, origin, intended, selected_cell, tab)));
     if let Some(id) = directed {
         let _ = bp.focus.take_press();
         bp.focus.redirect_direction(id);
-        if wheel_target == Some(id) { bp.preferred = Some(id); }
+        if page_target == Some(id) { bp.preferred = Some(id); }
     }
     let stable = prior.as_ref().filter(|p| p.frame.checked_add(1) == Some(frame)
         && p.layout == (layout, s) && p.tab == tab && p.draft == draft && p.painted == controls);
@@ -1612,9 +1720,8 @@ pub(super) fn draw_tray(
         bp.focus.redirect_direction(id);
         bp.preferred = Some(id);
     }
-    let mut tap = stable.map_or_else(VisibleTap::default, |p| p.tap);
     let released = if activation_ok && stable.is_some() {
-        tap.release(ui, &controls)
+        gesture.released
     } else {
         tap = VisibleTap::default();
         None
@@ -2859,12 +2966,15 @@ mod tests {
             (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
             (vec![touch(TouchPhase::End, br.center()), projected], exact.as_slice(), None),
             (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::Move, br.center() - vec2(0.0, 20.0)),
+                touch(TouchPhase::End, br.center())], exact.as_slice(), None),
+            (vec![touch(TouchPhase::Start, br.center())], exact.as_slice(), None),
             (vec![touch(TouchPhase::End, br.center())], exact.as_slice(), Some(b)),
         ] {
             let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(screen), events, ..Default::default()
             }, |ui| {
-                let release = tap.release(ui, targets);
+                let release = tap.cell_gesture(ui, targets).0;
                 let native = ui.input(|input| native_popup_release(release, &input.raw.events));
                 assert_eq!(native, expected);
                 if let Some(id) = native {
@@ -2900,6 +3010,218 @@ mod tests {
     }
 
     #[test]
+    fn w53_native_emote_drag_pages_the_live_tray_without_inserting() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, TouchPhase::*};
+        use super::super::super::Page;
+
+        // Use the real painter and draft route in an isolated offline-preview
+        // process. Its image loader and demo client cannot use real services.
+        const CHILD: &str = "AURORA_W53_EMOTE_TOUCH_FRAMES_CHILD";
+        const DONE: &str = "W53_EMOTE_TOUCH_FRAMES_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_native_emote_drag_pages_the_live_tray_without_inserting");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
+            {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let app_ctx = egui::Context::default();
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(app_ctx), None);
+        assert!(app.demo);
+        app.state = client::State::default();
+        app.state.steam_id = 41;
+        app.state.launch_epoch = 17;
+        let collection = collect_items(&app.state);
+        for (lang, scale, target) in [
+            (i18n::Lang::English, 1.0, ChatTarget::Friend(42)),
+            (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
+            (i18n::Lang::SimplifiedChinese, 1.5, ChatTarget::Friend(42)),
+        ] {
+            i18n::set_language(Some(lang));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            // These text-only fixture Contexts do not install a network image loader.
+            ui::install_fonts_with(&ctx, false);
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Chat(target), 1.0);
+            bp.chat_for = Some(target);
+            bp.drafts.bind(41);
+            bp.drafts.select(Some(target));
+            bp.drafts.text = "fixture ".into();
+            bp.osk.caret = bp.drafts.text.chars().count();
+            bp.chat_emoticon_picker = true;
+            bp.focus.current = Some(first_item_id());
+            let original = bp.drafts.text.clone();
+            let view = Rect::from_min_size(pos2(20.0, 12.0), vec2(510.0, 325.0));
+            let screen = Rect::from_min_max(Pos2::ZERO, pos2(560.0, 360.0));
+            let cache = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT));
+            let history = Id::unique(("bp-chat-picker-history", egui::ViewportId::ROOT));
+            let mut paint = |bp: &mut BigPicture, events: Vec<Event>| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut actions = Vec::new();
+                let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, focused: true, ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        s: scale, view, pad: 0.0, now, x: false, y: false,
+                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    draw_tray(bp, ui, &f, view.left(), view.right(), view.bottom(), view.top(), true);
+                });
+                textures.finish(&mut out);
+                assert!(actions.is_empty());
+                let (cursor, recent) = ctx.data(|d| (d.get_temp::<TrayCursor>(cache),
+                    d.get_temp::<TrayHistory>(history).unwrap_or_default().recent));
+                (cursor, recent)
+            };
+            let touch = |phase, pos| Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+            };
+            let project = |pressed, pos| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let first = paint(&mut bp, vec![]).0.unwrap();
+            let capacity = first.layout.0.cols * first.layout.0.max_rows;
+            let key = |i: usize| cell_id(first.scope, TrayTab::All, &collection[i]);
+            let rect = first.painted.iter().find(|(id, _)| *id == key(0)).unwrap().1;
+            let start = pos2(rect.center().x, rect.bottom() - 4.0);
+            let up = start - vec2(0.0, 24.0);
+            assert!(rect.contains(up));
+            let unchanged = |bp: &BigPicture, cursor: &TrayCursor, recent: &[PickerItem], idx| {
+                assert_eq!(bp.drafts.text, original);
+                assert!(bp.chat_emoticon_picker && recent.is_empty());
+                assert_eq!(cursor.item.as_ref(), Some(&collection[idx]));
+                assert_eq!(cursor.focus, Some(key(idx)));
+            };
+            // Same-cell movement including End without intervening Move.
+            paint(&mut bp, vec![touch(Start, start)]);
+            let (page, recent) = paint(&mut bp, vec![touch(End, up)]);
+            unchanged(&bp, &page.unwrap(), &recent, capacity);
+            // A cross-cell foldback cancels, even with the projected click.
+            let second = paint(&mut bp, vec![]).0.unwrap();
+            let next_rect = second.painted.iter().find(|(id, _)| *id == key(capacity)).unwrap().1;
+            let low = pos2(next_rect.center().x, next_rect.bottom() - 4.0);
+            paint(&mut bp, vec![touch(Start, low), project(true, low)]);
+            let (page, recent) = paint(&mut bp, vec![touch(Move, low + vec2(next_rect.width() + 10.0, 0.0)),
+                touch(Move, low), touch(End, low), project(false, low)]);
+            unchanged(&bp, &page.unwrap(), &recent, capacity);
+            // A vertical crossing turns exactly one page, and a projected release
+            // at the top edge cannot activate the newly painted layout.
+            let high = pos2(next_rect.center().x, next_rect.top() + 4.0);
+            let end = high + vec2(0.0, next_rect.height() + 12.0);
+            paint(&mut bp, vec![touch(Start, high), project(true, high)]);
+            let (page, recent) = paint(&mut bp, vec![touch(Move, end), touch(End, end), project(false, end)]);
+            unchanged(&bp, &page.unwrap(), &recent, 0);
+            // New light taps may select once, and never produce a Send.
+            paint(&mut bp, vec![]);
+            let tap = rect.center();
+            paint(&mut bp, vec![touch(Start, tap)]);
+            let (_, recent) = paint(&mut bp, vec![touch(End, tap + vec2(0.0, 2.0))]);
+            assert_eq!(bp.drafts.text, format!("{original}{}", collection[0].token()));
+            assert_eq!(recent, vec![collection[0].clone()]);
+            assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
+            assert!(!bp.chat_emoticon_picker);
+            assert!(bp.drafts.take_send(41, target, true, false).is_none());
+        }
+        // Switch only the UI fixture flag, not the offline demo client. Drive
+        // the sibling's real Quick Chat painter with the synthetic reader.
+        app.demo = false;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.friends.insert(42, model::Relationship::Friend);
+        let target = ChatTarget::Friend(42);
+        let set = crate::bigpicture::osk_prefs::quick_chat::synthetic_snapshot(41, 1, "fixture phrase");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(540.0, 300.0));
+        let view = Rect::from_min_max(pos2(20.0, 15.0), pos2(520.0, 280.0));
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts_with(&ctx, false);
+        let mut textures = FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.active = true;
+        bp.open(Page::Chat(target), 1.0);
+        bp.chat_for = Some(target);
+        bp.drafts.bind(41);
+        bp.drafts.select(Some(target));
+        bp.drafts.text = "fixture ".into();
+        bp.osk.caret = bp.drafts.text.chars().count();
+        let base = bp.drafts.text.clone();
+        let slot = super::super::quick_chat::slot_id(target, 0);
+        let mut quick_frame = |bp: &mut BigPicture, events: Vec<Event>, open: bool| {
+            let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+            let mut actions = Vec::new();
+            let mut opened = false;
+            let mut drawn = false;
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                events, focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                bp.drafts.observe_reader(ui.ctx(), &app.state, 1, bp.page_focus_epoch, target, true);
+                if open {
+                    let cursor = osk::ActivityCursor::capture(&bp.drafts.text, bp.osk.caret, None, false);
+                    opened = bp.drafts.begin_quick_chat(ui.ctx(), &app.state, target, set.clone(), cursor, false);
+                    bp.chat_emoticon_picker = opened;
+                    bp.focus.redirect_direction(slot);
+                }
+                if bp.drafts.quick_chat_open() {
+                    let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                        s: 1.5, view, pad: 0.0, now, x: false, y: false,
+                        lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    drawn = super::super::quick_chat::draw(bp, ui, &f, target, &set,
+                        view.left(), view.right(), view.bottom(), view.top()).is_some();
+                }
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty());
+            assert!(!open || opened);
+            (drawn, bp.focus.focused().map(|(rect, _)| rect))
+        };
+        quick_frame(&mut bp, vec![], false);
+        quick_frame(&mut bp, vec![], true);
+        let second_slot = super::super::quick_chat::slot_id(target, 1);
+        bp.focus.redirect_direction(second_slot);
+        let (drawn, rect) = quick_frame(&mut bp, vec![], false);
+        assert!(drawn);
+        let rect = rect.unwrap();
+        bp.focus.redirect_direction(slot);
+        quick_frame(&mut bp, vec![], false);
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None,
+        };
+        let start = rect.center();
+        let drag = start + vec2(24.0, 0.0);
+        assert!(rect.contains(drag));
+        quick_frame(&mut bp, vec![touch(Start, start)], false);
+        quick_frame(&mut bp, vec![touch(Move, drag), touch(End, start)], false);
+        assert!(bp.drafts.quick_chat_open());
+        assert_eq!(bp.drafts.text, base);
+        assert_eq!(bp.focus.current, Some(slot));
+        quick_frame(&mut bp, vec![touch(Start, start)], false);
+        quick_frame(&mut bp, vec![touch(End, start)], false);
+        // The real chooser focuses the exact second cell only for the
+        // fresh tap. The test profile deliberately has no writable QuickSet
+        // snapshot; the existing isolated draft test covers insertion/undo.
+        assert_eq!(bp.focus.current, Some(second_slot));
+        assert_eq!(bp.drafts.text, base);
+        assert!(bp.drafts.quick_chat_open());
+        assert!(bp.drafts.take_send(41, target, true, false).is_none());
+        println!("{DONE}");
+    }
+
+    #[test]
     fn w52_picker_wheel_visits_long_collection_by_finite_pages() {
         use egui::{Event, Modifiers, MouseWheelSource as Source, MouseWheelUnit, TouchPhase};
         let ctx = egui::Context::default();
@@ -2928,12 +3250,22 @@ mod tests {
             steps.push((vec![plain(-1.0)], next));
         }
         steps.push((vec![plain(1.0)], 48));
+        let contact = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(2), phase, pos, force: None,
+        };
+        let at = grid.center();
+        steps.push((vec![contact(TouchPhase::Start, at)], 48));
+        steps.push((vec![contact(TouchPhase::Move, at + vec2(0.0, 35.0)),
+            contact(TouchPhase::End, at + vec2(0.0, 35.0))], 42));
+        let mut tap = VisibleTap::default();
+        let target = [(Id::new("paging-aperture-cell"), grid.shrink(15.0))];
         for (mut events, expected) in steps {
             if !matches!(events.first(), Some(Event::PointerMoved(_))) {
                 events.insert(0, Event::PointerMoved(grid.center()));
             }
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
-                if let Some(next) = tray_wheel_on_grid(ui, grid)
+                let gesture = tap.gesture(ui, &target, PopupTouch::Page(grid));
+                if let Some(next) = gesture.next_page.or_else(|| tray_wheel_on_grid(ui, grid))
                     && let Some(dest) = tray_wheel_index(index, count, capacity, next)
                 { index = dest; }
                 assert_eq!(index, expected);
