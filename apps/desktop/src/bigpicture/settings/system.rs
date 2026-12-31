@@ -2743,6 +2743,59 @@ fn audio_route_display(label: &str, ordinal: Option<usize>) -> String {
     ordinal.map_or_else(|| label.to_owned(), |n| format!("{n} · {label}"))
 }
 
+// Compare the complete caption the existing guarded picker paints, including its
+// independent denial explanation. Use the same normalized comparisons for
+// both base captions and rendered captions; never expose an endpoint key.
+fn audio_output_visible_caption(label: &str, denial: Option<&Option<String>>) -> String {
+    match denial {
+        Some(Some(reason)) if !reason.is_empty() => format!("{label} · {reason}"),
+        Some(_) => label.to_owned(),
+        None => format!("{label} · {}", t!("Unavailable")),
+    }
+}
+
+fn audio_caption_key(label: &str) -> String {
+    label.trim().to_lowercase()
+}
+
+/// The caller has already chosen the real, same-direction roster and
+/// calculated its admission. Keep ordinary labels unchanged. For a conflict,
+/// produce a unique ordinal before the full original caption (even when a
+/// device description itself starts with an ordinal). Reserve all original
+/// captions before minting new ones so they cannot steal a later row's name.
+fn disambiguate_output_captions(
+    entries: &mut [(String, String)], denied: &[Option<String>], reserved: &[&str],
+) {
+    use std::collections::BTreeSet;
+    let forms = |i: usize, label: &str| {
+        [audio_caption_key(label),
+            audio_caption_key(&audio_output_visible_caption(label, denied.get(i)))]
+    };
+    let mut used: BTreeSet<String> = reserved.iter().map(|label| audio_caption_key(label)).collect();
+    let originals: BTreeSet<String> = entries.iter().enumerate()
+        .flat_map(|(i, (_, label))| forms(i, label)).collect();
+    // Order the tie break by opaque identity, not enumeration or selection.
+    // This order is only for choosing labels; the actual rows never move.
+    let mut order: Vec<_> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| entries[a].0.cmp(&entries[b].0));
+    for i in order {
+        let original = entries[i].1.clone();
+        if forms(i, &original).iter().any(|form| used.contains(form)) {
+            for ordinal in 1.. {
+                let candidate = audio_route_display(&original, Some(ordinal));
+                if forms(i, &candidate).iter().all(|form|
+                    !used.contains(form) && !originals.contains(form))
+                {
+                    entries[i].1 = candidate;
+                    break;
+                }
+            }
+        }
+        used.extend(forms(i, &entries[i].1));
+    }
+}
+
+
 fn native_audio_route_admits(request: &SettingsAudioRequest, snap: &SettingsAudioSnapshot) -> bool {
     #[cfg(any(target_os = "linux", test))]
     {
@@ -2806,34 +2859,12 @@ fn audio_device_row(
     let selected = policy_option(configured, choices.iter().map(|(t,_,_)| t.name.as_str()));
     let physical = current.map(|r| r.label.as_str()).filter(|s| !s.is_empty()).unwrap_or(t!("Unavailable"));
     let current_ordinal = current.and_then(|node| audio_duplicate_ordinal(snapshot, &node.target, physical));
-    let full_physical = audio_route_display(physical, current_ordinal);
-    let automatic = format!("{} ({full_physical})", t!("Default"));
+    let legacy_physical = audio_route_display(physical, current_ordinal);
     let reset_unavailable = steam_system_text("Reset to Default is unavailable.", "Le retour au périphérique par défaut est indisponible.",
         "No se puede restablecer el dispositivo predeterminado.", "Сброс на устройство по умолчанию недоступен.", "无法恢复跟随默认设备。");
-    let full_value = match configured {
-        Some(None) => automatic.clone(),
-        Some(Some(name)) => {
-            let pin = choices.iter().find(|(t,_,_)| t.name == name)
-                .map(|(target, label, _)| audio_route_display(label,
-                    audio_duplicate_ordinal(snapshot, target, label))).unwrap_or_else(|| t!("Unavailable").into());
-            if current_target.as_ref().is_some_and(|t| t.name == name) { pin } else {
-                let active = steam_system_text("Current", "Actuel", "Actual", "Сейчас", "当前");
-                format!("{pin} ({active}: {full_physical})")
-            }
-        }
-        _ => full_physical.clone(),
-    };
-    let caption = default_audio_card_label(physical, snapshot, kind);
-    let current_caption = audio_route_display(caption, current_ordinal);
     let pinned_mismatch = matches!(configured, Some(Some(name))
         if !current_target.as_ref().is_some_and(|target| target.name == name));
-    let value = if matches!(configured, Some(None)) {
-        format!("{} ({current_caption})", t!("Default"))
-    } else if matches!(configured, Some(Some(_))) && !pinned_mismatch && caption != "Built-in Audio" {
-        current_caption.clone()
-    } else {
-        full_value.clone()
-    };
+
     let current_in_policy = current_target.as_ref().is_some_and(|target|
         policy.as_ref().is_some_and(|p| p.includes(target)));
     let can_route = ready && !choices.is_empty()
@@ -2857,13 +2888,65 @@ fn audio_device_row(
         }
     }
     let can_follow = matches!(denied.first(), Some(None));
+    let mut physical_menu: Vec<_> = choices.iter().map(|(id, label, _)| (id.menu_key(),
+        audio_route_display(if label.is_empty() { t!("Unknown") } else { label.as_str() },
+            audio_duplicate_ordinal(snapshot, id, label)))).collect();
+    let current_key = current_target.as_ref().map(|target| target.menu_key());
+    let output_labels = can_route && kind == SettingsAudioKind::Output;
+    let physical_label = |entries: &[(String, String)]| current_key.as_ref().and_then(|key|
+        entries.iter().find(|(id, _)| id == key).map(|(_, title)| title.clone()))
+        .unwrap_or_else(|| legacy_physical.clone());
+    let caption = default_audio_card_label(physical, snapshot, kind);
+    let compact = |full: &str| {
+        if full != legacy_physical { full.to_owned() }
+        else { audio_route_display(caption, current_ordinal) }
+    };
+    if output_labels {
+        disambiguate_output_captions(&mut physical_menu, &denied[1..], &[t!("Cancel")]);
+    }
+    // The automatic strategy retains its established localized caption. The
+    // current physical description was resolved first so its ordinal names
+    // the same route here. A physical alias of the policy must yield.
+    let first_physical = if output_labels { physical_label(&physical_menu) } else { legacy_physical.clone() };
+    let automatic = format!("{} ({first_physical})", t!("Default"));
     let follow_label = if matches!(configured, Some(Some(_))) && !can_follow {
         format!("{automatic} · {}", t!("Unavailable"))
-    } else { automatic };
+    } else { automatic.clone() };
+    if output_labels {
+        let actual_follow = audio_output_visible_caption(&follow_label, denied.first());
+        let compact_default = format!("{} ({})", t!("Default"), compact(&first_physical));
+        disambiguate_output_captions(&mut physical_menu, &denied[1..], &[
+            t!("Cancel"), &automatic, &follow_label, &actual_follow, &compact_default,
+        ]);
+    }
+    let full_physical = if output_labels { physical_label(&physical_menu) } else { legacy_physical.clone() };
+    let full_value = match configured {
+        Some(None) => automatic.clone(),
+        Some(Some(name)) => {
+            let pin = choices.iter().enumerate().find(|(_, (target, _, _))| target.name == name)
+                .map(|(i, (target, label, _))| {
+                    if output_labels { physical_menu[i].1.clone() } else {
+                        audio_route_display(label, audio_duplicate_ordinal(snapshot, target, label))
+                    }
+                }).unwrap_or_else(|| t!("Unavailable").into());
+            if !pinned_mismatch { pin } else {
+                let active = steam_system_text("Current", "Actuel", "Actual", "Сейчас", "当前");
+                format!("{pin} ({active}: {full_physical})")
+            }
+        }
+        _ => full_physical.clone(),
+    };
+    let current_caption = compact(&full_physical);
+    let value = if matches!(configured, Some(None)) {
+        format!("{} ({current_caption})", t!("Default"))
+    } else if matches!(configured, Some(Some(_))) && !pinned_mismatch && caption != "Built-in Audio" {
+        current_caption.clone()
+    } else {
+        full_value.clone()
+    };
     let menu = can_route.then(|| std::iter::once(("route:default".to_owned(), follow_label))
-        .chain(choices.iter().map(|(id, label, _)| (id.menu_key(),
-            audio_route_display(if label.is_empty() { t!("Unknown") } else { label.as_str() },
-                audio_duplicate_ordinal(snapshot, id, label))))).collect::<Vec<_>>()).unwrap_or_default();
+        .chain(physical_menu).collect::<Vec<_>>()).unwrap_or_default();
+
     let note = if !why.is_empty() { why } else if kind == SettingsAudioKind::Input
         && snapshot.is_some_and(|s| s.captures_idle != Some(true)) { t!("Input selection is unavailable while capture is active or unverified.") }
         else if !can_route && current.is_none() { t!("No verified audio device") }
@@ -2999,6 +3082,170 @@ mod w50_audio_node_and_mixer_readback {
         assert!(snapshot.policy.is_some());
         snapshot
     }
+
+    fn output_caption_graph(labels: &[String], generation: u64) -> SettingsAudioSnapshot {
+        use serde_json::json;
+        let mut snap = graph();
+        snap.nodes[0].label = labels[0].clone();
+        let template = snap.nodes[0].clone();
+        for (i, label) in labels.iter().enumerate().skip(1) {
+            let mut node = template.clone();
+            node.target.index += i as u32 + 50;
+            node.target.serial += i as u64 + 100 + generation;
+            node.target.name = format!("fixture-sink-{i}-{generation}");
+            node.label = label.clone();
+            node.is_default = false;
+            snap.nodes.push(node);
+        }
+        let mut raw = json!([
+            {"type":"PipeWire:Interface:Core","id":0,"info":{"cookie":501}},
+            {"type":"PipeWire:Interface:Client","id":8,"info":{"props":{"object.serial":30,"application.process.binary":"wireplumber"}}},
+            {"type":"PipeWire:Interface:Metadata","props":{"metadata.name":"default","object.serial":31,"client.id":"8"},
+                "metadata":[{"subject":0,"key":"default.audio.source","value":{"name":"fixture-in"}},
+                    {"subject":0,"key":"default.audio.sink","value":{"name":"fixture-out"}}]}
+        ]);
+        for node in &snap.nodes {
+            let class = if node.target.kind == SettingsAudioKind::Output {"Audio/Sink"} else {"Audio/Source"};
+            raw.as_array_mut().unwrap().push(json!({"id":node.target.index,
+                "type":"PipeWire:Interface:Node","info":{"props":{
+                    "node.name":node.target.name,"object.serial":node.target.serial,"media.class":class
+                }}}));
+        }
+        snap.policy = audio_mixer::settings_route_policy(raw.to_string().as_bytes(),
+            "Settings\n └─ Default Configured Devices:", (2,3), &snap);
+        assert!(snap.policy.is_some());
+        snap
+    }
+
+    #[test]
+    fn w53_output_caption_collisions_reserve_automatic_and_guarded_final_labels() {
+        use std::collections::{BTreeMap, BTreeSet};
+        use SettingsAudioKind::Output;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let device = if lang == i18n::Lang::English { "USB DAC" } else { "USB 解码器" };
+                let ordinary = "A long external endpoint with a different ordinary description".to_owned();
+                let alias = format!("{} ({device})", t!("Default"));
+                let labels = vec![device.into(), alias.clone(), ordinary.clone()];
+                let mut snap = output_caption_graph(&labels, 0);
+                let row = |g: &SettingsAudioSnapshot| audio_device_row("audio-output-device","Output",
+                    Output, Some(g), true,"","",None,80);
+                let project = |g: &SettingsAudioSnapshot| {
+                    let Row::Choice {value,step,..} = row(g) else {panic!("output choice")};
+                    let menu = step.menu.unwrap();
+                    let guards = menu.denied.as_ref().unwrap();
+                    let mut base = BTreeSet::new();
+                    let mut visible = BTreeSet::new();
+                    for (i,(key,caption)) in menu.entries.iter().enumerate() {
+                        assert!(base.insert(audio_caption_key(caption)), "duplicate public label: {caption}");
+                        let shown = audio_output_visible_caption(caption,guards.get(i));
+                        assert!(visible.insert(audio_caption_key(&shown)), "duplicate visible label: {shown}");
+                        assert!(!caption.contains("fixture-sink"));
+                        assert!(!caption.contains(key.as_str()));
+                    }
+                    (value, menu)
+                };
+                let (value, menu) = project(&snap);
+                assert_eq!(value, alias);
+                assert_eq!(menu.entries[0], ("route:default".to_owned(), alias.clone()));
+                assert_eq!(menu.selected, Some(0));
+                let alias_target = snap.nodes[2].target.clone();
+                let alias_index = menu.entries.iter().position(|(key,_)| key == &alias_target.menu_key()).unwrap();
+                assert_ne!(menu.entries[alias_index].1, alias);
+                assert!(menu.entries.iter().any(|(_,caption)| caption == &ordinary));
+                snap.policy.as_mut().unwrap().configured[SettingsRoutePolicy::index(Output).unwrap()] = Some(alias_target.name.clone());
+                let (pin_value, pinned) = project(&snap);
+                let pinned_caption = &pinned.entries[pinned.selected.unwrap()].1;
+                assert_eq!(pinned.entries[pinned.selected.unwrap()].0, alias_target.menu_key());
+                assert!(pin_value.starts_with(pinned_caption.as_str()) && pinned_caption != &alias);
+                // The original reported collision plus a same-name literal
+                // and guard-generated alias. Exercise the actual policy and
+                // production row, not an independent copy of the allocator.
+                let guarded = "Guarded physical".to_owned();
+                let labels = vec![device.into(), device.into(),format!("1 · {device}"),
+                    ordinary.clone(),guarded.clone(),"temporary".into(),
+                    format!("{} (1 · {device})", t!("Default")),
+                    format!("{} (2 · {device})", t!("Default"))];
+                let mut snap = output_caption_graph(&labels, 0);
+                snap.nodes[5].volume = Some(81);
+                let (_, initial) = project(&snap);
+                let guarded_key = snap.nodes[5].target.menu_key();
+                let guard_index = initial.entries.iter().position(|(key,_)| key == &guarded_key).unwrap();
+                let reason = initial.denied.as_ref().unwrap()[guard_index].as_ref().unwrap();
+                assert!(!reason.is_empty());
+                snap.nodes[6].label = format!("{guarded} · {reason}");
+                let (_, menu) = project(&snap);
+                let captions = menu.entries.iter().cloned().collect::<BTreeMap<_,_>>();
+                assert!(captions.values().any(|label| label == &ordinary));
+                snap.nodes.swap(2,3);
+                let (_, reordered) = project(&snap);
+                assert_eq!(captions, reordered.entries.iter().cloned().collect::<BTreeMap<_,_>>(), "opaque-key tie-break must not depend on roster order");
+            });
+        }
+    }
+
+    #[test]
+    fn w53_output_collision_picker_replacement_and_back_stay_keyed_at_scale() {
+        use crate::bigpicture::Press;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || for (width,scale,pct) in [(416.0,1.0,100_u8),(720.0,1.42,150),(880.0,1.5,150)] {
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(AUDIO,0.0);
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let owner = Id::unique(("bp-set-row",AUDIO,"audio-output-device"));
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![owner];
+                let screen = Rect::from_min_size(egui::Pos2::ZERO,vec2(width,720.0));
+                let device = if lang == i18n::Lang::English {
+                    "External output with a deliberately long measured name"
+                } else {"具有非常长的实际说明文字的外置音频输出设备"};
+                let labels = vec![device.into(), device.into(), format!("1 · {device}")];
+                let first = output_caption_graph(&labels,0);
+                let replacement = output_caption_graph(&labels,500);
+                let mut drive = |bp: &mut BigPicture, g: &SettingsAudioSnapshot, open,
+                    press: Option<Press>, aim: bool| {
+                    let mut pressed: Vec<_> = press.map(|p|(p,false)).into_iter().collect();
+                    let mut picked = None;
+                    let mut raw = egui::RawInput {screen_rect:Some(screen),focused:true,..Default::default()};
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,pct);
+                        let input = capture_settings_dropdown(bp,&ctx,&mut pressed,true,true);
+                        let Row::Choice {value,step,..} = audio_device_row("audio-output-device","Output",
+                            SettingsAudioKind::Output,Some(g),true,"","",None,100) else {unreachable!()};
+                        route_listed_setting_row(bp,&ctx,owner,"Output",&value,true,open,step);
+                        if aim && let Some((origin, opened)) = &bp.settings.listed_dropdown.opened {
+                            bp.settings.listed_dropdown.focus.current = Some(origin.row.with(("listed-options",AUDIO,*opened)).with(2_usize));
+                        }
+                        if let Some((section,row,choice)) = bp.settings.listed_dropdown.draw(ui,screen,scale,&input,None) {
+                            restore_listed_choice(bp,section,row);
+                            picked = choice.map(|(step,i)| step.menu.unwrap().entries[i].0.clone());
+                        }
+                    });
+                    textures.finish(&mut out);
+                    picked
+                };
+                drive(&mut bp,&first,true,None,false);
+                drive(&mut bp,&first,false,None,true);
+                assert!(drive(&mut bp,&replacement,false,Some(Press::A),true).is_none(),
+                    "same visible text must not give an old action to a replacement key");
+                assert!(!bp.settings.listed_dropdown.is_open());
+                drive(&mut bp,&replacement,true,None,false);
+                drive(&mut bp,&replacement,false,None,true);
+                assert!(drive(&mut bp,&replacement,false,Some(Press::B),true).is_none());
+                assert_eq!(bp.settings.last_focus,Some(owner));
+                drive(&mut bp,&replacement,true,None,false);
+                drive(&mut bp,&replacement,false,None,true);
+                assert_eq!(drive(&mut bp,&replacement,false,Some(Press::A),true),
+                    Some(replacement.nodes[2].target.menu_key()));
+            });
+        }
+    }
+
 
     #[test]
     fn settings_audio_picker_marks_guarded_input_and_unsafe_output_unavailable() {
