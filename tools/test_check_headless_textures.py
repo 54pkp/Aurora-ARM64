@@ -1820,6 +1820,104 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
                 self.assertEqual(codes(src), [])
 
 
+    def test_m32xd_exact_synthetic_delta_replay(self):
+        for label, src, expected in (
+            ("set", "#[test] fn damage(){ let mut d=egui::TexturesDelta::default(); d.push(id, image()); assert!(damage.prepare(&d)); d.set.clear(); }", ["synthetic-delta-escape", "synthetic-delta-clear"]),
+            ("frees", "#[test] fn bounded(){ let mut frees=TexturesDelta::default(); frees.free(id); let seen=comparable(&frees); frees.clear(); assert!(seen);}", ["synthetic-delta-clear"]),
+            ("detached", "#[test] fn damage(){ let mut d=TexturesDelta::default(); d.free(id);if skip {return;} send(d);}", ["synthetic-delta-escape"]),
+            ("wrapped", "#[test] fn damage(){let mut out=egui::FullOutput::default();out.textures_delta.push(id, input);assert!(damage.prepare(&out.textures_delta));out.textures_delta.set.clear();}", ["bare-clear", "synthetic-delta-escape"]),
+            ("safe", "#[test] fn damage(){let mut tex=crate::test_textures::FrameTextures::default();let mut out=egui::FullOutput::default();out.textures_delta.push(id,input);tex.with_frame(&mut out,|cache,raw|{assert!(damage.prepare(&raw.textures_delta));});}", []),
+            ("close", "#[test] fn retire(){let mut d=TexturesDelta::default();d.free(id);assert!(!damage.discard_unsubmitted_close(&mut d));assert!(d.is_empty());}", []),
+            ("empty", "#[test] fn sample(){let clean=TexturesDelta::default();assert!(comparable(&clean));}", []),
+            ("real", "#[test] fn atlas(){let mut d=TexturesDelta::default();d.push(id,image);assert!(TexturePixels::from_delta(&mut d).is_err());}", []),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(codes(src), expected)
+
+    def test_m32xd_synthetic_delta_branch_scope_and_ownership(self):
+        for body, expected in (
+            ("let mut d: egui::TexturesDelta = Default::default();"
+             "d.free(id); if done { return; } send(d);", ["synthetic-delta-escape"]),
+            ("let mut d = TexturesDelta::default();"
+             "d.free(id); if ready { upload(&mut d); } else if skip { return; } "
+             "else { upload(&mut d); }", ["synthetic-delta-escape"]),
+            ("let mut d = TexturesDelta::default();"
+             "if make { d.free(id); assert!(inspect(&d)); d.clear(); }",
+             ["synthetic-delta-escape", "synthetic-delta-clear"]),
+            ("let mut d = egui::TexturesDelta::default();"
+             "d.free(id); { let mut d = Fake::default(); d.clear(); } d.clear();",
+             ["synthetic-delta-clear"]),
+            ("let mut d = TexturesDelta::default();"
+             "d.free.push(id); let read = &d; assert!(inspect(read)); d.clear();",
+             ["synthetic-delta-escape", "synthetic-delta-clear"]),
+            ("let mut d = TexturesDelta::default();"
+             "d.push(id, image); d.free(id); d.set.clear(); assert!(inspect(&d)); d.free.clear();",
+             ["synthetic-delta-clear", "synthetic-delta-escape", "synthetic-delta-clear"]),
+            ("let mut out = egui::FullOutput::default(); out.textures_delta.free(id);"
+             "assert!((ready && renderer.ingest(&mut out)));", ["synthetic-delta-escape"]),
+            ("let mut d = TexturesDelta::default();"
+             "d.free(id); return forward(d);", []),
+            ("let mut d = TexturesDelta::default();"
+             "d.free(id); if ready { upload(&mut d); } else { upload(&mut d); } assert!(ready);", []),
+            ("let mut d = TexturesDelta::default();"
+             "d.free(id); let alias = &mut d; decode(alias); assert!(d.is_empty());", []),
+            ("let mut d = TexturesDelta::default();"
+             "d.free(id); let f = || { assert!(ready); }; renderer.submit(d);", []),
+            ("let mut d = TexturesDelta::default(); d.free(id); if d.is_empty() { d.clear(); } upload(&mut d);", []),
+            ("let mut d = TexturesDelta::default(); d.free.reserve(32); assert!(inspect(&d)); d.clear();", []),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(codes("#[test] fn f() {" + body + "}"), expected)
+
+    def test_m32xd_synthetic_real_unwind_guard_not_deferred_alias(self):
+        # Actual guard structures in test_textures.rs: the invalid delta
+        # origin and assertion remain observable after cleanup on unwind.
+        source = ("use std::panic::{AssertUnwindSafe, catch_unwind}; "
+                  "#[test] fn fixture() { let mut out = FullOutput::default();"
+                  "out.textures_delta.push(id,image);"
+                  "let error = catch_unwind(AssertUnwindSafe(|| {"
+                  "cache.with_frame(&mut out, |_, _| panic!(\"actual failure\"));"
+                  "})).expect_err(\"must fail\"); assert!(out.textures_delta.is_empty()); }")
+        self.assertEqual(codes(source), [])
+        self.assertEqual(codes(source.replace("cache.with_frame", "let mut out = out; cache.with_frame")), [])
+        self.assertEqual(codes(source.replace(
+            "let error = catch_unwind(AssertUnwindSafe(|| {",
+            "let error = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {",
+        )), [])
+        self.assertIn("synthetic-delta-escape", codes(source.replace(
+            "use std::panic::{AssertUnwindSafe, catch_unwind};", "use custom::{AssertUnwindSafe, catch_unwind};",
+        )))
+        self.assertIn("synthetic-delta-escape", codes(source.replace(
+            "cache.with_frame", "assert!(wrong_order); cache.with_frame",
+        )))
+        literal = ("#[test] fn example() { let mut out = egui::FullOutput { ..Default::default() };"
+                   "out.textures_delta.free(id); if skip { return; } renderer.submit(out); }")
+        self.assertEqual(codes(literal), ["synthetic-delta-escape"])
+
+    def test_m32xd_synthetic_delta_distinguishes_type_and_test_scope(self):
+        for src in (
+            "struct TexturesDelta; #[test] fn same() { let mut d = TexturesDelta::default();"
+            "d.free(id); assert!(ok); d.clear(); }",
+            "use other::{Nested, TexturesDelta}; #[test] fn same() { let mut d = TexturesDelta::default();"
+            "d.free(id); assert!(ok); d.clear(); }",
+            "use other::Fake as TexturesDelta; #[test] fn same() {"
+            "let mut d = TexturesDelta::default(); d.free(id); assert!(ok); d.clear(); }",
+            "#[test] fn qualified() { let mut d = other::TexturesDelta::default();"
+            "d.free(id); assert!(ok); d.clear(); }",
+            "fn production() { let mut d = egui::TexturesDelta::default();"
+            "d.free(id); assert!(ok); d.clear(); }",
+            "mod egui { pub struct TexturesDelta; } #[test] fn local_module() {"
+            "let mut d = egui::TexturesDelta::default(); d.free(id); assert!(ok); d.clear(); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), [])
+        src = ("use other::TexturesDelta; #[test] fn real() {"
+               "let mut d = egui::TexturesDelta::default(); d.free(id); d.clear(); }")
+        self.assertEqual(codes(src), ["synthetic-delta-clear"])
+        src = ("#[cfg(test)] mod tests { use egui::{TexturesDelta, Color32}; fn helper() {"
+               "let mut d = TexturesDelta::default(); d.free(id); d.clear(); } }")
+        self.assertEqual(codes(src), ["synthetic-delta-clear"])
+
     def test_m29ry_cli_base_delta_and_fingerprint_stability(self):
         old = (
             "fn base_case() {\n"
