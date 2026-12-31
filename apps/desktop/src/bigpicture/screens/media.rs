@@ -364,6 +364,27 @@ fn storage_media_readout(ctx:&egui::Context,scope:&StorageMediaScope)->(StorageM
     }
 }
 
+/// Passive validity only: no worker, refresh, readout cloning, file access,
+/// or consumption of the active probe's pending completion. A pending mount
+/// check (including an unseen negative result) is not a positive witness.
+pub(in crate::bigpicture) fn cached_storage_media_verified(
+    ctx: &egui::Context, scope: &StorageMediaScope, now: Instant,
+) -> bool {
+    if !scope.valid() { return false; }
+    let key = storage_media_cache_key(ctx);
+    let cache = ctx.data(|data| data.get_temp::<StorageMediaCache>(key));
+    let Some(cache) = cache else { return false; };
+    let Ok(probe) = cache.try_lock() else { return false; };
+    if probe.scope != *scope || probe.cancel.load(Ordering::Acquire) || probe.mount_check.is_some()
+        || !probe.verified.and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age <= Duration::from_secs(2))
+    { return false; }
+    let StorageMediaProbePhase::Ready(at, Some(readout)) = &probe.phase else { return false; };
+    now.checked_duration_since(*at).is_some_and(|age| age < STORAGE_MEDIA_RECHECK)
+        && [StorageMediaKind::Screenshots, StorageMediaKind::Recordings].into_iter()
+            .all(|kind| matches!(readout.get(kind), Some(StorageMediaRead::Ready(..) | StorageMediaRead::NoAuthorizedContent)))
+}
+
 pub(in crate::bigpicture) fn storage_media_snapshot(ctx:&egui::Context,scope:&StorageMediaScope)
     ->Option<Vec<(StorageMediaKind,u64,u64)>> {
     let (_,readout)=storage_media_readout(ctx,scope);
@@ -13164,6 +13185,77 @@ mod tests {
         let absent=StorageMediaReadout{screenshots:StorageMediaRead::NoAuthorizedContent,recordings:StorageMediaRead::Unavailable,recording_volume:Some(false)};
         assert!(storage_media_counts(&absent).is_empty());
         assert_eq!(absent.screenshots.state(),StorageMediaState::NoAuthorizedContent);
+    }
+
+    #[test]
+    fn storage_copy_cached_media_validity_is_passive_exact_and_expires() {
+        use super::*;
+        let ctx = egui::Context::default();
+        let now = Instant::now();
+        let scope = StorageMediaScope {
+            owner: 7, login: 4, root: "/fixture/volume".into(), steam_root: "/fixture/steam".into(),
+            dev: 1, inode: 2, mount: "synthetic".into(), receipt: now,
+        };
+        let key = storage_media_cache_key(&ctx);
+        assert!(!cached_storage_media_verified(&ctx, &scope, now));
+        assert!(ctx.data(|data| data.get_temp::<StorageMediaCache>(key)).is_none());
+        let readout = StorageMediaReadout {
+            screenshots: StorageMediaRead::Ready(Arc::new(Vec::new()), 0),
+            recordings: StorageMediaRead::NoAuthorizedContent, recording_volume: Some(false),
+        };
+        let cache = Arc::new(std::sync::Mutex::new(StorageMediaProbe {
+            scope: scope.clone(), cancel: Arc::new(AtomicBool::new(false)), started: now,
+            phase: StorageMediaProbePhase::Ready(now, Some(readout.clone())),
+            verified: Some(now), mount_check: None,
+        }));
+        ctx.data_mut(|data| data.insert_temp(key, Arc::clone(&cache)));
+        assert!(cached_storage_media_verified(&ctx, &scope, now));
+        for wrong in [
+            StorageMediaScope { owner: 8, ..scope.clone() },
+            StorageMediaScope { login: 5, ..scope.clone() },
+            StorageMediaScope { inode: 3, ..scope.clone() },
+            StorageMediaScope { receipt: now - Duration::from_millis(1), ..scope.clone() },
+            StorageMediaScope { root: "/fixture/other".into(), ..scope.clone() },
+        ] {
+            assert!(!cached_storage_media_verified(&ctx, &wrong, now));
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now + Duration::from_secs(3)));
+        {
+            let mut probe = cache.lock().unwrap();
+            let (tx, rx) = oneshot::channel();
+            tx.send(false).unwrap();
+            probe.mount_check = Some(rx);
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now));
+        {
+            let mut probe = cache.lock().unwrap();
+            assert_eq!(probe.mount_check.take().unwrap().try_recv().unwrap(), false);
+            let (tx, rx) = oneshot::channel();
+            tx.send(Some(readout.clone())).ok().expect("synthetic receiver remains live");
+            probe.phase = StorageMediaProbePhase::Pending(rx);
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now));
+        {
+            let mut probe = cache.lock().unwrap();
+            let StorageMediaProbePhase::Pending(rx) = &mut probe.phase else { panic!("passive read consumed the pending reply"); };
+            assert!(rx.try_recv().unwrap().is_some());
+            let mut denied = readout.clone();
+            denied.recordings = StorageMediaRead::Unavailable;
+            probe.phase = StorageMediaProbePhase::Ready(now, Some(denied));
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now));
+        {
+            let mut probe = cache.lock().unwrap();
+            probe.phase = StorageMediaProbePhase::Ready(now, Some(readout.clone()));
+            probe.verified = Some(now + STORAGE_MEDIA_RECHECK);
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now + STORAGE_MEDIA_RECHECK));
+        {
+            let mut probe = cache.lock().unwrap();
+            probe.verified = Some(now);
+            probe.cancel.store(true, Ordering::Release);
+        }
+        assert!(!cached_storage_media_verified(&ctx, &scope, now));
     }
 
     fn recording_status_fixture(mode: super::recording::RecordingMode, state: Option<super::recording::RecordingState>, app_id: u32)
