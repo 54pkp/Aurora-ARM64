@@ -251,10 +251,30 @@ fn paint_scope_note(painter: &egui::Painter, pos: egui::Pos2, width: f32, scale:
     bounds.bottom() + 10.0 * scale
 }
 
-pub(super) fn paint_target(ui: &Ui, f: &Frame, y: &mut f32, op: &Operation, doc: &LayoutDocument) {
+fn paint_target_caption(ui: &Ui, f: &Frame, y: &mut f32, caption: &str) {
     let pos = pos2(f.view.left() + f.pad, *y);
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
-    *y = paint_scope_note(ui.painter(), pos, width, f.s, &op.target_label(doc), f.t.text_dim);
+    *y = paint_scope_note(ui.painter(), pos, width, f.s, caption, f.t.text_dim);
+}
+
+pub(super) fn paint_target(ui: &Ui, f: &Frame, y: &mut f32, op: &Operation, doc: &LayoutDocument) {
+    paint_target_caption(ui, f, y, &op.target_label(doc));
+}
+
+fn base_rename_target_caption(doc: &LayoutDocument, key: &str, label: &str) -> Option<String> {
+    let rows = doc.editable_action_sets().ok()?;
+    let mut matching = rows.iter().filter(|(id, _)| id == key);
+    let (_, title) = matching.next()?;
+    if matching.next().is_some() { return None; }
+    Some(format!("{label}: {}", base_set_caption(&rows, key, title)))
+}
+
+pub(super) fn paint_base_rename_target(ui: &Ui, f: &Frame, y: &mut f32, doc: &LayoutDocument, key: &str) {
+    // The caller already validated the exact edit proof. Use its immutable
+    // source, not the editable draft, saved selection or any second read.
+    if let Some(caption) = base_rename_target_caption(doc, key, t!("Action Set")) {
+        paint_target_caption(ui, f, y, &caption);
+    }
 }
 
 fn chosen_output(value:&str)->Option<Option<client::Output>>{
@@ -512,6 +532,72 @@ mod tests{
             _ => None,
         }).unwrap();
         assert!(text.1.contains_rect(text.0.galley.rect.translate(text.0.pos.to_vec2())));
+    }
+
+    #[test]
+    fn w53_base_rename_keeps_original_scope_caption_visible_as_draft_changes() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let title = if lang == i18n::Lang::SimplifiedChinese {
+                format!("{}原目标", "接近的合成动作集名称".repeat(10))
+            } else {
+                format!("{}original", "Close synthetic action set name ".repeat(3))
+            };
+            let peer = if lang == i18n::Lang::SimplifiedChinese { "接近的另一目标" } else { "Close synthetic action set peer" };
+            let mut doc = LayoutDocument::parse(r#""controller_mappings" {
+                "preset" { "id" "0" "name" "Patrol" }
+                "preset" { "id" "1" "name" "PatrolPeer" }
+            }"#).unwrap();
+            doc.rename_action_set("Patrol", &title).unwrap();
+            doc.rename_action_set("PatrolPeer", peer).unwrap();
+            let rows = doc.editable_action_sets().unwrap();
+            let op = PrivateSetOperation::Rename("Patrol".into());
+            assert!(!private_set_title_ok(&rows, &op, peer), "duplicate draft must remain invalid");
+            let original = doc.write();
+            let label = t!("Action Set", @lang lang);
+            let caption = base_rename_target_caption(&doc, "Patrol", label).unwrap();
+            assert_eq!(caption, format!("{label}: {title}"));
+            assert_eq!(base_rename_target_caption(&doc, "PatrolPeer", label).unwrap(), format!("{label}: {peer}"));
+            assert!(base_rename_target_caption(&doc, "retired-key", label).is_none());
+            let ambiguous = LayoutDocument::parse(r#""controller_mappings" {
+                "preset" { "id" "0" "name" "Patrol" }
+                "preset" { "id" "1" "name" "Patrol" }
+            }"#).unwrap();
+            assert!(base_rename_target_caption(&ambiguous, "Patrol", label).is_none());
+
+            for scale in [1.0, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                for (frame, draft) in [title.as_str(), peer, "New unsaved draft", ""].into_iter().enumerate() {
+                    let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(365.0, 1100.0));
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(area), time: Some(1.0 + frame as f64 * 0.1), ..Default::default()
+                    }, |ui| {
+                        let pos = pos2(12.0, 16.0);
+                        let after_original = paint_scope_note(ui.painter(), pos, 320.0, scale, &caption, egui::Color32::WHITE);
+                        if !draft.is_empty() {
+                            paint_scope_note(ui.painter(), pos2(pos.x, after_original), 320.0, scale, draft, egui::Color32::WHITE);
+                        }
+                    });
+                    textures.finish(&mut out);
+                    let original_scope = out.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == caption.as_str() => Some((t, s.clip_rect)),
+                        _ => None,
+                    }).expect("wrapped immutable original rename target");
+                    assert!(!original_scope.0.galley.elided);
+                    assert!(original_scope.0.galley.rows.len() > 1);
+                    assert!(original_scope.1.expand(1.0).contains_rect(
+                        original_scope.0.galley.rect.translate(original_scope.0.pos.to_vec2())));
+                    if !draft.is_empty() {
+                        let draft = out.shapes.iter().find_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == draft => Some(t),
+                            _ => None,
+                        }).expect("separate volatile draft");
+                        assert!(draft.pos.y >= original_scope.1.bottom());
+                    }
+                    assert_eq!(doc.write(), original);
+                }
+            }
+        }
     }
 
     #[test]
