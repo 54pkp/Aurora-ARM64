@@ -3476,6 +3476,14 @@ fn w36b_visible_toast_timer_chooses_one_deadline_and_clamps() {
     assert_eq!(toast_expiry_delay([101.].into_iter(), 1.0), Some(Duration::from_secs(60)));
 }
 
+fn toast_is_current(toast: &crate::app::Toast, now: f64, steam_motion: bool) -> bool {
+    if steam_motion {
+        steam_notice_elapsed_ms(toast, now).is_some()
+    } else {
+        toast.until.is_finite() && toast.until > now
+    }
+}
+
 /// Preserve existing newest-first order within the chosen slots. During a
 /// mixed burst with at least two slots, reserve one receipt per competing
 /// download/screenshot/friend source before filling spare slots by recency.
@@ -3483,11 +3491,7 @@ pub(crate) fn select_visible_toasts(
     toasts: &[crate::app::Toast], now: f64, count: usize, steam_motion: bool,
 ) -> Vec<&crate::app::Toast> {
     let current = || toasts.iter().enumerate().rev()
-        .filter(move |(_, toast)| if steam_motion {
-            steam_notice_elapsed_ms(toast, now).is_some()
-        } else {
-            toast.until.is_finite() && toast.until > now
-        });
+        .filter(move |(_, toast)| toast_is_current(toast, now, steam_motion));
     let newest: Vec<_> = current().take(count.saturating_add(1)).collect();
     if count < 2 || newest.len() <= count {
         return newest.into_iter().take(count).map(|(_, toast)| toast).collect();
@@ -3716,11 +3720,7 @@ fn render_toasts(
     });
     let scoped_slot = base_scoped || row_collision || storage_collision || desktop_collision || left_collision;
     let mut count = if scoped_slot { 1 } else { 4 };
-    // Solve the animated position once for all visible paint constraints.
     let scoped_motion = scoped_slot && steam_skin;
-    let scoped_pose = scoped_motion.then(|| selection(1).into_iter().next()).flatten().and_then(notice_pose);
-    let offset = vec2(if desktop_collision { 0.0 }
-        else { scoped_pose.as_ref().map_or(0.0, |pose| pose.dx) }, 0.0);
     let leading_floor = (viewport.top() + header_inset.unwrap_or(4.0)).max(keyboard_top_floor);
     let blocked: Vec<_> = hud.into_iter().chain(notice).chain(focused).chain(settings_popup).chain(keyboard)
         .chain(qam).chain(left_drawer).chain(controller).chain(controller_top.iter().copied().flatten())
@@ -3732,71 +3732,88 @@ fn render_toasts(
         None => Some(viewport),
     };
     let mut moved = None;
+    let mut scoped_toast = None;
+    let mut scoped_pose = None;
     if scoped_slot {
         if let Some(slot_viewport) = slot_viewport {
-            let fit = |visual: &ToastVisuals, required_side| {
-                let preferred = preferred_stack(visual, count).translate(offset);
-                protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
-                    preferred, &blocked, visual.card_gap, required_side)
-            };
-            let side = Some(v.anchor.y());
-            moved = fit(&v, side);
-            // A nearer opposite-half slot must not prevent a same-half full
-            // card, including a genuinely remeasured narrower version.
-            let mut fallback = moved.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
-            if moved.is_none() && (!storage.is_empty() || protected || left_drawer.is_some() || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
-                || controller_top.iter().any(Option::is_some)||controller_view_tabs.is_some()
-                || controller_view_empty.iter().any(Option::is_some)) {
-                // Preserve the complete label/body and font sizes: try a
-                // bounded set of narrower cards, re-measuring at each width.
-                let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
-                let min_width = (120.0 * v.scale).min(v.width);
-                let left = storage.iter().map(|r| r.left()).fold(slot_viewport.right(), f32::min)
-                    - slot_viewport.left() - v.card_gap - 4.0 - padding;
-                let right = slot_viewport.right()
-                    - storage.iter().map(|r| r.right()).fold(slot_viewport.left(), f32::max)
-                    - v.card_gap - 4.0 - padding;
-                // The actual edge of a first row, switch or help button
-                // can leave almost a full-width column. Measure that width
-                // instead of jumping directly to the generic half-width.
-                let mut edges = blocked.iter().flat_map(|r| [
-                    r.left() - slot_viewport.left() - v.card_gap - 4.0 - padding,
-                    slot_viewport.right() - r.right() - v.card_gap - 4.0 - padding,
-                ]).filter(|w| w.is_finite() && *w >= min_width && *w < v.width).collect::<Vec<_>>();
-                if let Some(tabs)=controller_view_tabs {
-                    // At 150% the real gap between the tab union and an
-                    // independently painted shoulder can be narrower than
-                    // the viewport-side width. Try that complete-card width
-                    // before dropping to the generic half-width candidate.
-                    let pad=2.0*v.card_gap+4.0+padding;
-                    edges.extend(blocked.iter().flat_map(|r|[
-                        tabs.left()-r.right()-pad,r.left()-tabs.right()-pad,
-                    ]).filter(|w|w.is_finite()&&*w>=min_width&&*w<v.width));
-                }
-                edges.sort_by(|a,b| b.total_cmp(a));
-                edges.dedup();
-                edges.truncate(12);
-                let mut widths = vec![left, right, v.width * 0.75, v.width * 0.5, min_width];
-                widths.extend(edges);
-                widths.sort_by(|a, b| b.total_cmp(a));
-                widths.dedup();
-                for width in widths {
-                    if width < min_width || width >= v.width { continue; }
-                    let mut trial = v;
-                    trial.width = width;
-                    if let Some(clear) = fit(&trial, side) {
-                        v = trial;
-                        moved = Some(clear);
-                        break;
+            let can_narrow = !storage.is_empty() || protected || left_drawer.is_some()
+                || keyboard_modal || settings_popup.is_some() || settings_target.is_some_and(|r| r.is_positive())
+                || controller_top.iter().any(Option::is_some) || controller_view_tabs.is_some()
+                || controller_view_empty.iter().any(Option::is_some);
+            let mut narrower_widths = None;
+            let side = Some(anchor.y());
+            // Protected Settings/Properties have one slot, not a queue of
+            // deferred notices. Try the newest *complete* fit in the current
+            // pass, without changing any candidate's age or admission.
+            let candidates = toasts.iter().rev()
+                .filter(|toast| toast_is_current(toast, now, steam_skin))
+                .take(if protected { usize::MAX } else { 1 });
+            for toast in candidates {
+                let pose = scoped_motion.then(|| notice_pose(toast)).flatten();
+                let offset = vec2(if desktop_collision { 0.0 }
+                    else { pose.as_ref().map_or(0.0, |pose| pose.dx) }, 0.0);
+                let fit = |visual: &ToastVisuals, required_side| {
+                    let preferred = measured_toast_stack(ctx, viewport, visual, &[toast], hide_chat_previews)
+                        .expand(area_rounding).translate(offset);
+                    protected_notice_slot(slot_viewport, limit_bottom, leading_floor,
+                        preferred, &blocked, visual.card_gap, required_side)
+                };
+                // Exhaust the same-half widths, then the opposite half for
+                // this candidate before trying an older notice.
+                let mut chosen = fit(&v, side).map(|slot| (v, slot));
+                let mut fallback = chosen.is_none().then(|| fit(&v, None).map(|slot| (v, slot))).flatten();
+                if chosen.is_none() && can_narrow {
+                    let widths = narrower_widths.get_or_insert_with(|| {
+                        // Same geometry for every candidate; still remeasure
+                        // the selected notice's complete copy at each width.
+                        let padding = f32::from(v.margin.left) + f32::from(v.margin.right) + 4.0;
+                        let min_width = (120.0 * v.scale).min(v.width);
+                        let left = storage.iter().map(|r| r.left()).fold(slot_viewport.right(), f32::min)
+                            - slot_viewport.left() - v.card_gap - 4.0 - padding;
+                        let right = slot_viewport.right()
+                            - storage.iter().map(|r| r.right()).fold(slot_viewport.left(), f32::max)
+                            - v.card_gap - 4.0 - padding;
+                        let mut edges = blocked.iter().flat_map(|r| [
+                            r.left() - slot_viewport.left() - v.card_gap - 4.0 - padding,
+                            slot_viewport.right() - r.right() - v.card_gap - 4.0 - padding,
+                        ]).filter(|w| w.is_finite() && *w >= min_width && *w < v.width).collect::<Vec<_>>();
+                        if let Some(tabs) = controller_view_tabs {
+                            // At 150% the gap between the tab union and a
+                            // shoulder can be narrower than the side width.
+                            let pad = 2.0 * v.card_gap + 4.0 + padding;
+                            edges.extend(blocked.iter().flat_map(|r| [
+                                tabs.left() - r.right() - pad, r.left() - tabs.right() - pad,
+                            ]).filter(|w| w.is_finite() && *w >= min_width && *w < v.width));
+                        }
+                        edges.sort_by(|a,b| b.total_cmp(a));
+                        edges.dedup();
+                        edges.truncate(12);
+                        let mut widths = vec![left, right, v.width * 0.75, v.width * 0.5, min_width];
+                        widths.extend(edges);
+                        widths.retain(|width| width.is_finite() && *width >= min_width && *width < v.width);
+                        widths.sort_by(|a,b| b.total_cmp(a));
+                        widths.dedup();
+                        widths
+                    });
+                    for &width in widths.iter() {
+                        let mut trial = v;
+                        trial.width = width;
+                        if let Some(clear) = fit(&trial, side) {
+                            chosen = Some((trial, clear));
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = fit(&trial, None).map(|slot| (trial, slot));
+                        }
                     }
-                    if fallback.is_none() {
-                        fallback = fit(&trial, None).map(|slot| (trial, slot));
-                    }
                 }
-            }
-            if moved.is_none() && let Some((visual, clear)) = fallback {
-                v = visual;
-                moved = Some(clear);
+                if let Some((visual, clear)) = chosen.or(fallback) {
+                    v = visual;
+                    moved = Some(clear);
+                    scoped_toast = Some(toast);
+                    scoped_pose = pose;
+                    break;
+                }
             }
         }
     } else if hud.is_some() {
@@ -3843,7 +3860,7 @@ fn render_toasts(
         }
         area.anchor(v.anchor, offset)
     };
-    let visible = selection(count);
+    let visible = scoped_toast.map_or_else(|| selection(count), |toast| vec![toast]);
     let mut drawn = 0usize;
     let mut painted = Rect::NOTHING;
     area.show(ctx, |ui| {
@@ -3930,6 +3947,108 @@ fn render_toasts(
     if let Some(delay) = delay {
         crate::perf_trace::wake(crate::perf_trace::Wake::Toast);
         ctx.request_repaint_after(delay);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_protected_toast_uses_newest_complete_fit_without_restarting_deadlines() {
+    use crate::app::Toast;
+    use crate::bigpicture::system::notif_rules::ToastCorner;
+
+    fn framed_card(shape: &egui::Shape, ink: Rect) -> Option<Rect> {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| framed_card(shape, ink)),
+            egui::Shape::Rect(rect) if rect.stroke.width > 0.0 && rect.fill.a() > 0
+                && rect.rect.expand(0.01).contains_rect(ink) => Some(rect.rect),
+            _ => None,
+        }
+    }
+
+    let theme = Theme::default();
+    for (scale, width, reduced, short, recent, line) in [
+        (1.0, 1280.0, true, ("Ready", "Saved"), "Friend now playing", "A long status update"),
+        (1.42, 620.0, false, ("设置就绪", "已保存"), "好友正在游戏", "这是完整的长状态说明"),
+        (1.5, 560.0, false, ("Ready", "Saved"), "New status update", "The current setting was saved"),
+    ] {
+        let long = [line; 16].join("\n");
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 980.0));
+        let header = Rect::from_min_max(screen.min, egui::pos2(width, 48.0));
+        let footer = Rect::from_min_max(egui::pos2(0.0, 940.0), screen.max);
+        let form = Rect::from_min_max(egui::pos2(0.0, 224.0), egui::pos2(width, 820.0));
+        let focus_id = egui::Id::unique("w53-protected-fit-focus");
+        let mut editor = String::new();
+        let mut toasts = vec![
+            Toast::feedback_for_test(short.0, short.1, 5.0),
+            Toast::feedback_for_test(recent, long.as_str(), 6.0),
+            Toast::feedback_for_test("Not started yet", "Do not paint", 12.0),
+        ];
+        let mut paint = |now, obstacle: Option<Rect>, editor_open| {
+            let mut focus_ok = false;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| {
+                let focus = ui.add(egui::TextEdit::singleline(&mut editor).id(focus_id));
+                focus.request_focus();
+                let ctx = ui.ctx();
+                set_toast_top_inset(ctx, Some(48.0));
+                set_launcher_notice_header(ctx, header);
+                set_steam_chrome_footprint(ctx, footer, 1.0, Some(focus.rect), editor_open);
+                if let Some(rect) = obstacle {
+                    ui.painter().rect_filled(rect, 0.0, theme.raised);
+                    protect_visible_form_field(ctx, Some(rect), None);
+                }
+                render_toasts(&mut toasts, ctx, &theme, 40.0, scale, true, reduced,
+                    true, ToastCorner::TopRight, now, None);
+                focus_ok = ctx.memory(|mem| mem.focused()) == Some(focus_id);
+            });
+            textures.finish(&mut out);
+            assert!(focus_ok, "passive toast must keep focus at {scale} / {now}");
+            for &excluded in &["Not started yet", "Do not paint"] {
+                assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Text(t) if t.galley.job.text == excluded)));
+            }
+            let find = |title, body| {
+                let ink = |copy: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == copy => {
+                        let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                        assert!(!text.galley.elided && shape.clip_rect.expand(0.01).contains_rect(ink));
+                        assert!(!obstacle.is_some_and(|rect| ink.intersects(rect)));
+                        Some(ink)
+                    }
+                    _ => None,
+                });
+                match (ink(title), ink(body)) {
+                    (Some(title_ink), Some(body_ink)) => {
+                        let (card, clip) = out.shapes.iter().find_map(|shape|
+                            framed_card(&shape.shape, title_ink.union(body_ink))
+                                .map(|rect| (rect, shape.clip_rect))).expect("complete actual toast card");
+                        assert!(clip.expand(0.01).contains_rect(card));
+                        assert!(card.top() >= header.bottom() && card.bottom() <= footer.top());
+                        assert!(!obstacle.is_some_and(|rect| card.intersects(rect)));
+                        true
+                    }
+                    (None, None) => false,
+                    _ => panic!("partial toast at {scale} / {now}"),
+                }
+            };
+            (find(short.0, short.1), find(recent, long.as_str()))
+        };
+        // Warm the real Area before requiring visible paint.
+        let _ = paint(1.02, Some(form), false);
+        assert_eq!(paint(1.10, Some(form), false), (true, false), "short fits; long does not");
+        assert_eq!(paint(2.0, None, false), (false, true), "newest still wins when it fits");
+        assert_eq!(paint(2.2, Some(screen), false), (false, false), "no complete slot");
+        assert_eq!(paint(2.4, Some(form), true), (false, false), "editor occlusion wins");
+        assert_eq!(paint(3.0, Some(form), false), (true, false), "unexpired short can reappear");
+        assert_eq!(paint(5.0, Some(form), false), (false, false), "expired short cannot return");
+        assert_eq!(paint(5.3, None, false), (false, true), "long retains its original deadline");
+        assert_eq!(paint(6.0, None, false), (false, false), "both original deadlines passed");
+        drop(paint);
+        assert_eq!(toasts.iter().map(|toast| toast.until).collect::<Vec<_>>(), [12.0]);
     }
 }
 
