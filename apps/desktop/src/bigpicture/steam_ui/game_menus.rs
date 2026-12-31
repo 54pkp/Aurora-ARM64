@@ -7880,6 +7880,20 @@ fn dlc_row_layout(
     odin_body: bool,
     s: f32,
 ) -> DlcRowLayout {
+    dlc_row_layout_with_limits(p, width, base_h, label, sub, odin_body, s, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dlc_row_layout_with_limits(
+    p: &egui::Painter,
+    width: f32,
+    base_h: f32,
+    label: &str,
+    sub: Option<&str>,
+    odin_body: bool,
+    s: f32,
+    limits: Option<(usize, usize)>,
+) -> DlcRowLayout {
     let pad = if odin_body { (12.0 * s).min(width * 0.08) } else { 14.0 * s };
     let track_w = if odin_body {
         (SpMetrics::TOGGLE_WIDTH * s).min(width * 0.25)
@@ -7895,8 +7909,9 @@ fn dlc_row_layout(
         text_w,
     );
     title_job.wrap.break_anywhere = true;
+    if let Some((title_rows, _)) = limits { title_job.wrap.max_rows = title_rows; }
     let title_galley = p.layout_job(title_job);
-    let sub_galley = sub.map(|text| {
+    let sub_galley = sub.filter(|_| !matches!(limits, Some((_, 0)))).map(|text| {
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
             w::font(SpTypography::FIELD_DESC * s),
@@ -7904,9 +7919,10 @@ fn dlc_row_layout(
             text_w,
         );
         job.wrap.break_anywhere = true;
+        if let Some((_, sub_rows)) = limits { job.wrap.max_rows = sub_rows; }
         p.layout_job(job)
     });
-    let pad_y = (10.0 * s).max(6.0);
+    let pad_y = if limits.is_some() { (4.0 * s).max(2.0) } else { (10.0 * s).max(6.0) };
     let sub_gap = 4.0 * s;
     let content_h = title_galley.size().y
         + sub_galley.as_ref().map_or(0.0, |g| sub_gap + g.size().y);
@@ -7924,6 +7940,30 @@ fn dlc_row_layout(
         content_top_offset,
         sub_gap,
     }
+}
+
+// Keep the ordinary wrapping and full content when it can be revealed. In a
+// shorter native aperture, bound only the actual card, never loosen its input
+// witness. The full title/description remain available on the compact row.
+#[allow(clippy::too_many_arguments)]
+fn dlc_fitting_row_layout(
+    p: &egui::Painter, width: f32, base_h: f32, label: &str, sub: Option<&str>,
+    odin_body: bool, s: f32, aperture: f32,
+) -> DlcRowLayout {
+    let full = dlc_row_layout(p, width, base_h, label, sub, odin_body, s);
+    if full.height <= aperture || aperture < paint::MIN_HIT_TARGET_PX {
+        return full;
+    }
+    let compact_h = base_h.min(aperture);
+    for limits in [(2, 1), (1, 1), (1, 0)] {
+        let candidate = dlc_row_layout_with_limits(
+            p, width, compact_h, label, sub, odin_body, s, Some(limits),
+        );
+        if candidate.height <= aperture || limits == (1, 0) {
+            return candidate;
+        }
+    }
+    full
 }
 
 fn dlc_row_track_rect(rect: Rect, layout: &DlcRowLayout, has_sub: bool, s: f32) -> Rect {
@@ -7972,7 +8012,10 @@ fn paint_dlc_toggle_row(
         focus.hide_ring();
     }
     if let Some(resp) = hit.response {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if layout.title_galley.elided || sub.is_some() && layout.sub_galley.as_ref().is_none_or(|g| g.elided) {
+            resp.on_hover_text(sub.map_or_else(|| label.to_owned(), |sub| format!("{label}\n{sub}")));
+        }
     }
     let visible = rect.intersect(clip);
     if visible.is_positive() {
@@ -12981,12 +13024,32 @@ fn draw_properties_inner(
             let review=bp.manage.dlc_plan.is_some();
             // At extreme text scaling, the flat primitive must not expand
             // its hit area outside the same card used by the input witness.
-            let row_fits = width >= paint::MIN_HIT_TARGET_PX;
+            let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
+            let row_fits = width >= paint::MIN_HIT_TARGET_PX
+                && row_clip.height() >= paint::MIN_HIT_TARGET_PX;
             let transient_lock = dlc_busy && owner.is_some()
                 && edit_copy == DlcEditCopy::Verified && catalog_loaded;
-            let projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&payload_table.sizes,
+            let mut projection=dlc_view::draw(bp,ui,f,id,owner,catalog_loaded,&dlcs,&payload_table.sizes,
                 review,view_clear,!rows_read_only&&row_fits,transient_lock,
                 clip,left,&mut y,width,s);
+            let focus_copy = bp.manage.dlc_draft.as_ref()
+                .filter(|_| !rows_read_only && row_fits && view_clear && !review)
+                .map(|d| Id::new((&d.scope.source, bp.manage.installed_build.0)));
+            let projection_uncovered = !projection.blocked;
+            let (wheel, pointer_gesture) = ui.input(|i| (
+                i.smooth_scroll_delta != Vec2::ZERO
+                    || i.raw.events.iter().any(|event| matches!(event,
+                        egui::Event::MouseWheel { delta, .. } if *delta != Vec2::ZERO)),
+                i.pointer.primary_down() || i.pointer.primary_released()
+                    || i.raw.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })),
+            ));
+            let manual_scroll = wheel || f.stick_scroll != 0.0;
+            let reflow_copy = focus_copy.filter(|_| projection_uncovered && !manual_scroll && !pointer_gesture);
+            if dlc_view::reveal_reordered_child(
+                ui.ctx(), bp, id, reflow_copy, &dlcs, &projection.indices,
+            ) {
+                projection.blocked = true;
+            }
             let presentation=content.with((bp.page_focus_epoch,ui.ctx().viewport_id(),
                 i18n::language().code(),online,dlc_busy,edit_copy as u8,projection.identity));
 
@@ -13028,7 +13091,6 @@ fn draw_properties_inner(
                 }
                 let base_item_h = if odin_body { card_detail_h } else { row_h.max(paint::MIN_HIT_TARGET_PX) };
                 let row_gap = if odin_body { card_gap } else { 0.0 };
-                let row_clip = clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect());
                 for &index in projection.indices.iter() {
                     let (dlc_id,dlc_name)=&dlcs[index];
                     let dlc_id = *dlc_id;
@@ -13079,8 +13141,9 @@ fn draw_properties_inner(
                         y += row_layout.height + row_gap;
                         continue;
                     }
-                    let row_layout = dlc_row_layout(
+                    let row_layout = dlc_fitting_row_layout(
                         ui.painter(), width, base_item_h, dlc_name, sub.as_deref(), odin_body, s,
+                        row_clip.height(),
                     );
                     let rect = Rect::from_min_size(pos2(left, y), vec2(width, row_layout.height));
                     if !row_clip.intersects(rect) {
@@ -13091,7 +13154,18 @@ fn draw_properties_inner(
                     }
                     let on = bp.manage.dlc_draft.as_ref().map_or(readout.saved_enabled,
                         |d| d.desired(dlc_id, readout.installed, has_content, installed.is_some()));
-                    let row_scope = owner.filter(|_| !detail_dlc_handoff && !copy_reset
+                    // An aperture shorter than even the compact, readable
+                    // row cannot expose a real action. Leave its status visible.
+                    if rect.height() > row_clip.height() {
+                        retire_dlc_payload_input(ui.ctx(), target);
+                        paint_dlc_toggle_row(
+                            ui, &mut bp.focus, target, rect, row_clip,
+                            dlc_name, sub.as_deref(), &row_layout, Some(on), false, odin_body, s,
+                        );
+                        y += row_layout.height + row_gap;
+                        continue;
+                    }
+                    let row_scope = owner.filter(|_| !detail_dlc_handoff && !copy_reset && !manual_scroll
                         && !projection.blocked && property_view_clear(bp, ui, id, false))
                         .map(|owner| presentation.with((owner, f.app.state.launch_epoch, id,
                             bp.page_since.to_bits(), dlc_id, on)));
@@ -13108,7 +13182,10 @@ fn draw_properties_inner(
                 }
 
                 if !rows_read_only && row_fits {
-                    dlc_view::remember_painted_child(ui.ctx(),bp,id,owner,f.app.state.launch_epoch,&dlcs,&projection.indices);
+                    dlc_view::remember_painted_child(
+                        ui.ctx(), bp, id, owner, f.app.state.launch_epoch, &dlcs,
+                        &projection.indices, reflow_copy, row_clip,
+                    );
                 }
                 if let Some(g) = installed.as_ref().filter(|_| edit_copy == DlcEditCopy::Verified) {
                     let dlc_apply_id = Id::unique(("bp-manage-dlc-apply", id));
@@ -14334,21 +14411,32 @@ mod tests {
     // transport in a child instead of mutating process-wide config in other tests.
     #[test]
     fn wave7_draw_properties_multiframe() {
-        run_properties_frames_fixture(false);
+        run_properties_frames_fixture(false, false);
     }
 
     #[test]
     fn w105_general_cloud_real_multiframe() {
-        run_properties_frames_fixture(true);
+        run_properties_frames_fixture(true, false);
     }
 
-    fn run_properties_frames_fixture(cloud_only: bool) {
+    #[test]
+    fn w53_dlc_oversize_and_passive_reflow_keep_exact_child_action() {
+        run_properties_frames_fixture(false, true);
+    }
+
+    fn run_properties_frames_fixture(cloud_only: bool, dlc_reflow: bool) {
         const CHILD: &str = "AURORA_WAVE7_PROPERTIES_TEST_CHILD";
         const DONE: &str = "WAVE7_REAL_PROPERTIES_FRAMES_OK";
         if std::env::var_os(CHILD).is_none() {
             let home = tempfile::tempdir().unwrap();
             let module = module_path!().split_once("::").unwrap().1;
-            let fixture = if cloud_only { "w105_general_cloud_real_multiframe" } else { "wave7_draw_properties_multiframe" };
+            let fixture = if dlc_reflow {
+                "w53_dlc_oversize_and_passive_reflow_keep_exact_child_action"
+            } else if cloud_only {
+                "w105_general_cloud_real_multiframe"
+            } else {
+                "wave7_draw_properties_multiframe"
+            };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
             // libtest accepts the preview flags as --skip operands. SteamApp
@@ -14480,6 +14568,11 @@ mod tests {
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             { app.local.installations = app.local.games.clone(); }
+            if dlc_reflow && installed {
+                exercise_dlc_oversize_and_passive_reflow(&mut app, id);
+                println!("{DONE}");
+                return;
+            }
             if installed && !cloud_only { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
@@ -14692,6 +14785,232 @@ mod tests {
 
     // Exercise the same manage::page entry as the launcher in the existing isolated demo process.
     // Only Cancel / Back is ever sent to a review, never Accept on the destructive row.
+    // Same dedicated demo transport and temp install as wave7; feed actual
+    // manifest changes and drive the existing Properties painter and Scroller.
+    fn exercise_dlc_oversize_and_passive_reflow(app: &mut crate::app::SteamApp, id: AppId) {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+
+        let children = 100..130;
+        let first = children.start;
+        let first_key = dlc_payload_row_id(id, first);
+        let copy = app.local.games.iter().find(|copy| copy.app_id == id).unwrap().clone();
+        let manifest = copy.library.join("steamapps").join(format!("appmanifest_{id}.acf"));
+        let publish_sizes = |first_size: u64| {
+            let mut depots = String::new();
+            for child in children.clone() {
+                use std::fmt::Write;
+                let size = if child == first { first_size } else { u64::from(500 - child) };
+                write!(depots, r#""{}" {{ "manifest" "803" "size" "{size}" "dlcappid" "{child}" }} "#,
+                    1000 + child).unwrap();
+            }
+            std::fs::write(&manifest, format!(
+                r#""AppState" {{ "appid" "{id}" "name" "{}" "installdir" "{}" "StateFlags" "4" "SizeOnDisk" "64" "buildid" "17" "InstalledDepots" {{ {depots} }} }}"#,
+                copy.name, copy.install_dir.file_name().unwrap().to_string_lossy(),
+            )).unwrap();
+        };
+        for child in children.clone() {
+            app.state.apps.as_mut().unwrap().insert(child, model::OwnedApp {
+                app_id: child, parent: Some(id), kind: "dlc".into(),
+                name: format!("DLC {child}"), ..Default::default()
+            });
+        }
+        let owner = app.state.steam_id;
+        let epoch = app.state.launch_epoch;
+        let catalog = |apps| client::Event::CurrentCatalogLicense(
+            client::CurrentCatalogLicense { owner, epoch, turn: 1, apps },
+        );
+        app.state.catalog_license_epoch = epoch;
+        app.state.catalog_license_retired_turn = 0;
+        app.state.current_catalog_license = None;
+        app.state.apply(&catalog(None));
+        app.state.apply(&catalog(Some(std::sync::Arc::new(
+            std::iter::once(id).chain(children.clone()).collect(),
+        ))));
+        assert!(app.state.has_current_catalog_license(first));
+
+        for (lang, word) in [
+            (i18n::Lang::SimplifiedChinese, "\u{957f}\u{6d4b}\u{8bd5}\u{540d}"),
+            (i18n::Lang::Russian, "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{43e}\u{435}"),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let title = word.repeat(110);
+                app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name = title.clone();
+                publish_sizes(900);
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(620.0, 388.0));
+                let view = screen.shrink2(vec2(0.0, 32.0));
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.open(Page::GameManage(id), 0.0);
+                bp.settings.ensure_accessibility_loaded();
+                bp.settings.accessibility_cfg.set_ui_text_scale_pct(150);
+                let mut scroll = Scroller::default();
+                let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                                scroll: &mut Scroller, accept, stick, events: Vec<egui::Event>| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut result = (Rect::NOTHING, false, false, true);
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen), time: Some(now), focused: true,
+                        events, ..Default::default()
+                    }, |ui| {
+                        bp.focus.begin(ui, None, accept);
+                        let mut actions = Vec::new();
+                        let pos = scroll.pos;
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false,
+                            rb: false, lt: false, rt: false, start: false, stick_scroll: stick };
+                        let height = manage::page(bp, ui, &mut f, view.top() - pos, id);
+                        let pref = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
+                        bp.focus.end(&[pref], pref);
+                        let focused = bp.focus.focused().filter(|(_, place)| *place == Place::Page);
+                        let rect = focused.map_or(Rect::NOTHING, |(r, _)| r);
+                        let moved = bp.focus.moved && focused.is_some();
+                        scroll.target += stick;
+                        if moved {
+                            let y = rect.top() - view.top() + pos;
+                            scroll.reveal(y, y + rect.height(), view.height(), view.height() * 0.2);
+                        }
+                        scroll.clamp(height, view.height());
+                        scroll.pos = scroll.target;
+                        let legacy_overflows = rect.is_positive() && bp.focus.current == Some(first_key)
+                            && dlc_row_layout(ui.painter(), rect.width(), 64.0, &title, None, true, 1.5)
+                                .height > view.height();
+                        result = (rect, moved, legacy_overflows, actions.is_empty());
+                    });
+                    textures.finish(&mut out);
+                    assert!(result.3, "fixture must not dispatch real work");
+                    (result.0, result.1, result.2)
+                };
+
+                tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert_eq!(bp.manage.installed_build.0, 17);
+                assert_eq!(bp.manage.installed_depots.len(), 30);
+                bp.manage.property_tab = GamePropertiesTab::Dlc;
+                tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                dlc_view::set_disk_sort_for_fixture(&ctx);
+                bp.focus.current = Some(first_key);
+                let (row, _, overflow) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert!(overflow && row.height() <= view.height(), "{lang:?}: real long card needs fitting");
+                scroll.pos = (scroll.pos + row.top() - view.top() - 12.0).max(0.0);
+                scroll.target = scroll.pos;
+                let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert!(view.contains_rect(row) && row.height() >= paint::MIN_HIT_TARGET_PX);
+                let snapshot = |bp: &BigPicture| {
+                    let d = bp.manage.dlc_draft.as_ref().expect("same verified copy draft");
+                    (d.enabled.clone(), d.disabled.clone())
+                };
+                let before = snapshot(&bp);
+                // A press/release across this visible card and its neighbor
+                // must not turn either on/off or open a review.
+                let a = row.center();
+                let b = pos2(a.x, row.bottom() + 18.0);
+                assert!(view.contains(b) && !row.contains(b));
+                let touch = |phase,pos| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(7), id: egui::TouchId(8),
+                    phase, pos, force: None,
+                };
+                let button = |pressed,pos| egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                };
+                tick(app, &mut bp, &mut scroll, false, 0.0,
+                    vec![egui::Event::PointerMoved(a), touch(egui::TouchPhase::Start,a), button(true,a)]);
+                tick(app, &mut bp, &mut scroll, false, 0.0,
+                    vec![egui::Event::PointerMoved(b), touch(egui::TouchPhase::End,b), button(false,b)]);
+                assert_eq!(snapshot(&bp), before);
+                tick(app, &mut bp, &mut scroll, false, 0.0,
+                    vec![egui::Event::PointerMoved(b), touch(egui::TouchPhase::Start,b), button(true,b)]);
+                tick(app, &mut bp, &mut scroll, false, 0.0,
+                    vec![egui::Event::PointerMoved(a), touch(egui::TouchPhase::End,a), button(false,a)]);
+                assert_eq!(snapshot(&bp), before, "the reverse cross-row release must not toggle");
+
+                bp.focus.current = Some(first_key);
+                bp.focus.by_pointer = false;
+                let before_clip = scroll.pos;
+                scroll.pos += (row.top() - view.top()).max(0.0) + 8.0;
+                scroll.target = scroll.pos;
+                let (partial, _, _) = tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                assert!(partial.intersects(view) && !view.contains_rect(partial));
+                assert_eq!(snapshot(&bp), before, "a clipped card cannot accept A");
+                scroll.pos = before_clip;
+                scroll.target = before_clip;
+                tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                let checked = snapshot(&bp);
+                assert_eq!(checked.0, before.0);
+                assert_eq!(checked.1.iter().copied().collect::<Vec<_>>(), vec![first]);
+                tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert_eq!(snapshot(&bp), checked);
+
+                // New sizes, same verified copy, same visit, same query and
+                // selected child. It leaves the old aperture before ROOT moves.
+                let top_scroll = scroll.pos;
+                publish_sizes(1);
+                bp.manage.invalidate_probe_cache(Some(id));
+                let (offscreen, moved, _) = tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                assert!(offscreen.top() > view.bottom() && moved);
+                assert_eq!(bp.focus.current, Some(first_key));
+                assert!(scroll.pos > top_scroll + view.height());
+                assert_eq!(snapshot(&bp), checked, "reorder frame must not replay A");
+                let (revealed, again, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert!(view.contains_rect(revealed) && !again);
+                assert!(bp.manage.dlc_plan.is_none());
+                let bottom_scroll = scroll.pos;
+
+                // The same passive size update while the user scrolls should
+                // not steal ROOT's target or acquire another reveal next tick.
+                publish_sizes(900);
+                bp.manage.invalidate_probe_cache(Some(id));
+                let (_, moved, _) = tick(app, &mut bp, &mut scroll, true, -8.0, vec![]);
+                assert!(!moved && scroll.pos > bottom_scroll - view.height());
+                assert_eq!(snapshot(&bp), checked);
+                let (_, again, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert!(!again);
+                assert_eq!(bp.focus.current, Some(first_key));
+
+                app.state.download_queue.push(id);
+                tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                assert!(!bp.focus.exists(first_key), "busy controls must remain read-only");
+                assert_eq!(snapshot(&bp), checked);
+                app.state.download_queue.retain(|&queued| queued != id);
+
+                if lang == i18n::Lang::Russian {
+                    // A new login may display the same synthetic catalog,
+                    // but its first paint may not inherit the old ROOT reveal.
+                    scroll = Scroller::default();
+                    bp.focus.current = Some(first_key);
+                    bp.focus.by_pointer = false;
+                    let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                    scroll.pos = (first_row.top() - view.top() - 12.0).max(0.0);
+                    scroll.target = scroll.pos;
+                    let (first_row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                    assert!(view.contains_rect(first_row));
+                    let old_pos = scroll.pos;
+                    app.state.apply(&client::Event::LaunchEpoch { owner, epoch: epoch + 1 });
+                    assert_eq!(app.state.launch_epoch, epoch + 1);
+                    let new_catalog = |apps| client::Event::CurrentCatalogLicense(
+                        client::CurrentCatalogLicense { owner, epoch: epoch + 1, turn: 1, apps },
+                    );
+                    app.state.apply(&new_catalog(None));
+                    app.state.apply(&new_catalog(Some(std::sync::Arc::new(
+                        std::iter::once(id).chain(children.clone()).collect(),
+                    ))));
+                    assert!(app.state.has_current_catalog_license(first));
+                    publish_sizes(1);
+                    bp.manage.invalidate_probe_cache(Some(id));
+                    tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
+                    assert!(scroll.pos < old_pos + view.height(), "old login must not reveal moved child");
+                    assert!(bp.manage.dlc_plan.is_none());
+                }
+            });
+        }
+    }
+
     // Uses the existing isolated demo transport of wave7_draw_properties_multiframe.
     fn w52_dlc_payload_busy_fixture(app: &mut crate::app::SteamApp, id: AppId, first: AppId, second: AppId) {
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
