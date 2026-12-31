@@ -1333,6 +1333,36 @@ pub(super) fn transfer_activation(stable: bool, controller: bool, fresh: bool,
     proven_pointer || (stable && controller && fresh && !pointer_busy && activated)
 }
 
+#[derive(Clone, Copy)]
+struct CancelModalFooterState {
+    frame: u64,
+    buttons_visible: bool,
+}
+
+fn cancel_modal_footer_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-download-cancel-footer-buttons", ctx.viewport_id()))
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+pub(in crate::bigpicture) fn publish_cancel_modal_buttons_visible(
+    ctx: &egui::Context,
+    buttons_visible: bool,
+) {
+    let key = cancel_modal_footer_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        d.insert_temp(key, CancelModalFooterState { frame, buttons_visible });
+    });
+}
+
+pub(in crate::bigpicture) fn cancel_modal_buttons_visible(ctx: &egui::Context) -> Option<bool> {
+    let key = cancel_modal_footer_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data(|d| d.get_temp::<CancelModalFooterState>(key))
+        .filter(|state| state.frame == frame)
+        .map(|state| state.buttons_visible)
+}
+
 native_download_items! {
 #[derive(Clone)]
 struct CancelFocus {
@@ -1461,6 +1491,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
     use super::super::steam_ui::primitives::{
         SpButtonKind, sp_button, sp_modal_dialog_shell, sp_warning_callout,
     };
+    publish_cancel_modal_buttons_visible(ui.ctx(), false);
     let input = input(ui);
     if !available(bp, ui, f) || Review::current(&f.app.state, review.id, input.as_ref()) != Some(review) {
         bp.back(f.now);
@@ -1651,6 +1682,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         // Do not register even a partially clipped destructive button. The
         // focus primitive permits A on a sliver; the full review does not.
         if cancel_buttons_visible(back_rect, accept_rect, clip) {
+            publish_cancel_modal_buttons_visible(ui.ctx(), true);
             super::super::qa_state::record_focus_label(back, back_rect, t!("Cancel"));
             let keep = sp_button(ui, &mut bp.focus, back, back_rect, clip, None, t!("Cancel"), SpButtonKind::Neutral, None, s);
             let controller = full_warning && bp.focus.controller_press_on(accept);
@@ -1759,6 +1791,7 @@ pub(super) fn confirm(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, rev
         .max(layout.button_min_w)
         .min(width);
     let (back_rect, keep) = button(bp, ui, f, back, pos2(left, y), btn_w, None, back_label, Kind::Primary, None);
+    publish_cancel_modal_buttons_visible(ui.ctx(), true);
     super::super::qa_state::record_focus_label(back, back_rect, back_label);
     y += layout.button_step;
     let controller = bp.focus.controller_press_on(accept);

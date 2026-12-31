@@ -1753,6 +1753,18 @@ fn is_media_page(page: &Page) -> bool {
     }
 }
 
+fn is_cancel_download_page(page: &Page) -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        matches!(page, Page::CancelDownload(..))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    {
+        let _ = page;
+        false
+    }
+}
+
 fn steam_media_footer_prompts_inner(
     drawer_open: bool,
     modal_open: bool,
@@ -3877,6 +3889,15 @@ fn apply_detail_row_footer_select(hints: &mut Vec<(Press, String)>, select: Opti
     }
 }
 
+fn apply_cancel_download_footer_select(
+    hints: &mut Vec<(Press, String)>,
+    buttons_visible: Option<bool>,
+) {
+    if buttons_visible != Some(true) {
+        hints.retain(|(press, _)| *press != Press::A);
+    }
+}
+
 #[test]
 fn w52_detail_footer_changes_only_select_at_a_retired_action_row() {
     let original = vec![(Press::Guide, "menu".to_owned()), (Press::Start, "options".to_owned()),
@@ -4312,8 +4333,10 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     let pin_open = bp.pin_modal_open();
     let gear_open = bp.game_gear_menu.is_some();
     let page = bp.page();
-    let modal_open = conflict_open || activate_open || pin_open || gear_open
+    let cancel_download_open = is_cancel_download_page(&page);
+    let other_modal_open = conflict_open || activate_open || pin_open || gear_open
         || properties_subsheet_open(bp, ui.ctx(), &page);
+    let modal_open = other_modal_open || cancel_download_open;
     let osk_open = bp.osk_open();
     if inferred_footer_covered(bp, ui, &page) {
         let pad_mode = bp.effective_pad_mode(hints_mode);
@@ -4341,6 +4364,8 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
         menu.back_label()
     } else if drawer_open || osk_open {
         t!("Close")
+    } else if cancel_download_open {
+        t!("Cancel")
     } else {
         t!("Back")
     };
@@ -4386,6 +4411,12 @@ pub(crate) fn draw_footer_bar(bp: &mut BigPicture, ui: &mut Ui, f: &Frame<'_>, s
     );
     let mut hints = hints;
     apply_detail_row_footer_select(&mut hints, detail_row_footer_select(bp, ui, &page));
+    if cancel_download_open && !drawer_open && !other_modal_open && !osk_open {
+        apply_cancel_download_footer_select(
+            &mut hints,
+            screens::download_queue::cancel_modal_buttons_visible(ui.ctx()),
+        );
+    }
     if matches!(page, Page::Settings) && !drawer_open && !modal_open && !osk_open
         && !footer_cover_owns_input(bp, ui.ctx()) && !bp.launch_dialog && bp.shortcut_picker.is_none()
     {
@@ -7610,6 +7641,166 @@ mod tests {
             primary: None, options: true, menu: true, remote_clients: Some(2),
         });
         assert!(!covered.iter().any(|(p, _)| matches!(p, Press::Y | Press::Start)));
+    }
+
+    #[test]
+    fn m31w_cancel_download_modal_footer_hides_drawers_and_dead_select() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(super::super::super::steam_skin_switch::ActiveSkin::SteamGameMode);
+        assert!(!is_cancel_download_page(&Page::Tab(Tab::Downloads)));
+
+        for lang in [
+            i18n::Lang::SimplifiedChinese,
+            i18n::Lang::English,
+            i18n::Lang::French,
+            i18n::Lang::Russian,
+            i18n::Lang::Spanish,
+        ] {
+            crate::builtin::with_language(lang, || {
+                let menu_label = t!("Menu").to_uppercase();
+                let qam_label = t!("Quick Access").to_uppercase();
+                let select_label = t!("Select").to_uppercase();
+                let cancel_label = t!("Cancel").to_uppercase();
+
+                // Normal viewports across 100% / 142% / 150%: modal hides Guide Menu
+                // and Quick Access, labels B as Cancel, and keeps A Select when buttons
+                // are registered this frame.
+                let normal_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    let mut published = None;
+                    let mut hints = Vec::new();
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            focused: true,
+                            screen_rect: Some(normal_screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            screens::download_queue::publish_cancel_modal_buttons_visible(ui.ctx(), true);
+                            published = screens::download_queue::cancel_modal_buttons_visible(ui.ctx());
+                            hints = steam_page_footer_prompts(
+                                &Page::Tab(Tab::Downloads),
+                                false,
+                                true,
+                                false,
+                                (Some("X".into()), Some("Y".into())),
+                                t!("Cancel"),
+                                None,
+                            );
+                            apply_cancel_download_footer_select(&mut hints, published);
+                            draw_footer_items(&mut bp, ui, scale, normal_screen, true, 1.0, &hints);
+                        },
+                    );
+                    textures.finish(&mut out);
+
+                    assert_eq!(published, Some(true));
+                    assert_eq!(
+                        hints,
+                        vec![
+                            (Press::A, t!("Select").into()),
+                            (Press::B, t!("Cancel").into()),
+                        ]
+                    );
+                    let shapes = collect_shapes(&out.shapes);
+                    for forbidden in [&menu_label, &qam_label] {
+                        assert!(
+                            !shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                                if text.galley.job.text == *forbidden)),
+                            "cancel modal footer must hide {forbidden} ({lang:?} @ {scale}x)"
+                        );
+                    }
+                    assert!(
+                        shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                            if text.galley.job.text == select_label)),
+                        "visible cancel modal buttons must show Select ({lang:?} @ {scale}x)"
+                    );
+                    assert!(
+                        shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                            if text.galley.job.text == cancel_label)),
+                        "cancel modal footer must label B as Cancel ({lang:?} @ {scale}x)"
+                    );
+                }
+
+                // Constrained viewport / high scale where no buttons are registered:
+                // omits dead Press::A Select while keeping Cancel on B.
+                let constrained_screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 160.0));
+                let mut constrained_published = None;
+                let mut constrained_hints = Vec::new();
+                let mut constrained_out = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        screen_rect: Some(constrained_screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        screens::download_queue::publish_cancel_modal_buttons_visible(ui.ctx(), false);
+                        constrained_published =
+                            screens::download_queue::cancel_modal_buttons_visible(ui.ctx());
+                        constrained_hints = steam_page_footer_prompts(
+                            &Page::Tab(Tab::Downloads),
+                            false,
+                            true,
+                            false,
+                            (Some("X".into()), Some("Y".into())),
+                            t!("Cancel"),
+                            None,
+                        );
+                        apply_cancel_download_footer_select(&mut constrained_hints, constrained_published);
+                        draw_footer_items(
+                            &mut bp,
+                            ui,
+                            1.5,
+                            constrained_screen,
+                            true,
+                            2.0,
+                            &constrained_hints,
+                        );
+                    },
+                );
+                textures.finish(&mut constrained_out);
+
+                assert_eq!(constrained_published, Some(false));
+                assert_eq!(constrained_hints, vec![(Press::B, t!("Cancel").into())]);
+                let constrained_shapes = collect_shapes(&constrained_out.shapes);
+                assert!(
+                    !constrained_shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(text)
+                        if text.galley.job.text == select_label)),
+                    "constrained cancel modal must not paint dead Select ({lang:?})"
+                );
+
+                // Subsequent frame without a fresh publish expires prior frame's true flag.
+                let mut stale_published = Some(true);
+                let mut stale_hints = Vec::new();
+                let mut stale_out = ctx.run_ui(
+                    egui::RawInput {
+                        focused: true,
+                        screen_rect: Some(normal_screen),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        stale_published =
+                            screens::download_queue::cancel_modal_buttons_visible(ui.ctx());
+                        stale_hints = steam_page_footer_prompts(
+                            &Page::Tab(Tab::Downloads),
+                            false,
+                            true,
+                            false,
+                            (None, None),
+                            t!("Cancel"),
+                            None,
+                        );
+                        apply_cancel_download_footer_select(&mut stale_hints, stale_published);
+                        draw_footer_items(&mut bp, ui, 1.0, normal_screen, true, 3.0, &stale_hints);
+                    },
+                );
+                textures.finish(&mut stale_out);
+
+                assert_eq!(stale_published, None);
+                assert_eq!(stale_hints, vec![(Press::B, t!("Cancel").into())]);
+            });
+        }
     }
 
     #[test]
