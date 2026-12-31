@@ -1611,6 +1611,10 @@ struct PowerReturnScroll {
     opener: Id,
     pos: f32,
     target: f32,
+    // Visual continuity only. Never a host power review or permission.
+    sleep_availability: Option<Availability>,
+    valid: bool,
+    entered: bool,
 }
 
 #[derive(Clone,Copy)]
@@ -1919,6 +1923,11 @@ impl Menu {
         }) {
             self.power_return_scroll = None;
         }
+        if let Some(saved) = self.power_return_scroll.as_mut() {
+            if self.view == View::Power && view == saved.child {
+                saved.entered = true;
+            }
+        }
         // Internal child actions only borrow the running-pane scroll. Preserve
         // it for the same account/login/app/playing revision and exact child;
         // never use it after a new game or an unrelated parent takes ownership.
@@ -2082,13 +2091,23 @@ impl Menu {
         true
     }
 
-    fn capture_power_return(&mut self, scope: PowerReturnScope, child: View, opener: Id) {
+    fn power_return_opener(child: View) -> Option<Id> {
+        match child {
+            View::ConfirmSignOut => Some(menu_id("signout")),
+            View::ConfirmLeave { from_power: true } => Some(menu_id("exit-big-picture")),
+            View::ConfirmSystem(PowerAction::Sleep) => Some(power_row_id(PowerAction::Sleep)),
+            _ => None,
+        }
+    }
+
+    fn capture_power_return(&mut self, scope: PowerReturnScope, child: View, opener: Id,
+        sleep_availability: Option<Availability>) {
         self.power_return_scroll = None;
-        let exact = match child {
-            View::ConfirmSignOut => opener == menu_id("signout"),
-            View::ConfirmLeave { from_power: true } => opener == menu_id("exit-big-picture"),
-            _ => false,
-        };
+        let sleep = child == View::ConfirmSystem(PowerAction::Sleep);
+        let exact = Self::power_return_opener(child) == Some(opener)
+            && (!sleep || (sleep_availability.is_some_and(Availability::is_available)
+                && scope.parent.surface == super::PictureSurface::Launcher
+                && scope.parent.viewport == egui::ViewportId::ROOT));
         if self.view == View::Power && self.closing.is_none() && exact
             && self.guide_power_scope == Some(scope.parent.menu)
             && scope.identity.account != 0 && scope.identity.login != 0 && scope.identity.logged_in
@@ -2100,25 +2119,46 @@ impl Menu {
         {
             self.power_return_scroll = Some(PowerReturnScroll {
                 scope, child, opener, pos: self.scroll.pos,
-                target: self.scroll.root_drawer_bookmark_target(),
+                // The whole Sleep row was admitted by the real painter at pos.
+                // Do not inherit a pending reveal/wheel target into the first
+                // inactive return paint; the painter clamps this position.
+                target: if sleep { self.scroll.pos } else { self.scroll.root_drawer_bookmark_target() },
+                sleep_availability: if sleep { sleep_availability } else { None },
+                valid: true,
+                entered: false,
             });
         }
     }
 
     fn invalidate_power_return(&mut self) {
-        if self.power_return_scroll.take().is_some() {
+        if let Some(mut saved) = self.power_return_scroll.take() {
             self.power_opener = None;
             if self.view == View::Power {
                 self.scroll = Scroller::default();
                 self.focus.current = Some(menu_id("power-cancel"));
                 self.power_focus_touched = true;
+            } else if saved.child == View::ConfirmSystem(PowerAction::Sleep) && self.view == saved.child {
+                // The child can still leave through its ordinary Cancel path.
+                // Keep only an invalid return witness through that exact edge:
+                // do not let leave_to_parent restore the old Sleep focus.
+                saved.valid = false;
+                saved.pos = 0.0;
+                saved.target = 0.0;
+                saved.sleep_availability = None;
+                self.power_return_scroll = Some(saved);
             }
         }
     }
 
-    fn restore_power_return(&mut self, live: &PowerReturnScope) {
+    fn restore_power_return(&mut self, live: &PowerReturnScope, sleep_availability: Option<Availability>) {
         let Some(saved) = self.power_return_scroll.take() else { return; };
-        if self.view == View::Power && self.closing.is_none()
+        let sleep = saved.child == View::ConfirmSystem(PowerAction::Sleep);
+        // A painter intent that never actually opened its child supplies no
+        // return edge. Drop it, leaving the live parent entirely unchanged.
+        if sleep && !saved.entered { return; }
+        if saved.valid && (!sleep || (saved.sleep_availability == sleep_availability
+                && sleep_availability.is_some_and(Availability::is_available)))
+            && self.view == View::Power && self.closing.is_none()
             && self.guide_power_scope == Some(live.parent.menu)
             && saved.scope == *live && self.focus.current == Some(saved.opener)
             && live.rows.iter().any(|r| r.id == saved.opener && r.enabled)
@@ -4645,6 +4685,8 @@ pub(super) fn show_with_picture_scale(
     if menu.power_return_scroll.as_ref().is_some_and(|b| {
         b.scope.identity != live_identity || !steam_skin || !focused
             || b.scope.parent != parent_scope
+            || (b.child == View::ConfirmSystem(PowerAction::Sleep)
+                && b.sleep_availability != power.confirm_availability(PowerAction::Sleep))
     }) {
         menu.invalidate_power_return();
     }
@@ -6998,6 +7040,14 @@ fn show_steam_modal(
     };
 
     let (s, now) = (page_scale, f.now);
+    if menu.power_return_scroll.as_ref().is_some_and(|b|
+        b.valid && b.child == View::ConfirmSystem(PowerAction::Sleep) && menu.view == b.child
+            && (b.scope.geometry != [screen, ui.clip_rect(), f.view]
+                || b.scope.scales != [s, picture_scale, ui.ctx().pixels_per_point()]
+                || b.scope.text_pct != steam_ui::settings_paint::native_text_scale_pct(ui.ctx())))
+    {
+        menu.invalidate_power_return();
+    }
     ui.input(|i| menu.keyboard(now, &i.raw.events));
     let (dir, press) = menu.take_navigation(active);
     let previous = menu.focus.current;
@@ -7042,7 +7092,7 @@ fn show_steam_modal(
                 rows: steam_ui::modals::build_power_modal_rows(&model),
                 notes: model.status_notes.clone(), client_ready,
             };
-            menu.restore_power_return(&return_scope);
+            menu.restore_power_return(&return_scope, power.confirm_availability(PowerAction::Sleep));
             let (item, dismissed) = steam_ui::modals::draw_power_modal_for_client_root(
                 ui,
                 &mut menu.focus,
@@ -7109,13 +7159,9 @@ fn show_steam_modal(
                 && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
                 && let Some(MenuAction::View(child)) = action.as_ref()
             {
-                let opener = match child {
-                    View::ConfirmSignOut => Some(menu_id("signout")),
-                    View::ConfirmLeave { from_power: true } => Some(menu_id("exit-big-picture")),
-                    _ => None,
-                };
-                if let Some(opener) = opener {
-                    menu.capture_power_return(return_scope, *child, opener);
+                if let Some(opener) = Menu::power_return_opener(*child) {
+                    menu.capture_power_return(return_scope, *child, opener,
+                        power.confirm_availability(PowerAction::Sleep));
                 }
             }
             (action, dismissed)
@@ -9857,7 +9903,7 @@ mod power_tests {
                         assert!(screen.contains_rect(rect), "{scale} / {text_pct}");
                         let offset = menu.scroll.pos;
                         if text_pct == 150 { assert!(offset > 0., "narrow parent really scrolled"); }
-                        menu.capture_power_return(scope.clone(), child, opener);
+                        menu.capture_power_return(scope.clone(), child, opener, None);
                         assert!(menu.power_return_scroll.is_some());
                         menu.open_action_view(child, true);
                         assert_eq!(menu.scroll.pos, 0.);
@@ -9867,7 +9913,7 @@ mod power_tests {
                             assert!(menu.leave_to_parent()); // actual MenuAction::Cancel reducer
                         }
                         assert!(menu.running_back_wait_for_draw);
-                        menu.restore_power_return(&scope);
+                        menu.restore_power_return(&scope, None);
                         assert!(menu.power_return_scroll.is_none());
                         let (_, first) = frame(&mut menu, false);
                         assert_eq!(menu.focus.current, Some(opener));
@@ -9877,7 +9923,7 @@ mod power_tests {
                                 && shape.clip_rect.contains_rect(rect) && r.fill.a() > 0)),
                             "first inactive return retains a complete painted row");
                         menu.scroll.pos = 0.; menu.scroll.target = 0.;
-                        menu.restore_power_return(&scope);
+                        menu.restore_power_return(&scope, None);
                         assert_eq!(menu.scroll.pos, 0., "bookmark cannot replay");
 
                         // Changed owner, geometry, capability and disabled target
@@ -9885,7 +9931,7 @@ mod power_tests {
                         for stale in 0..4 {
                             menu.focus.current = Some(opener);
                             menu.scroll.pos = offset; menu.scroll.target = offset;
-                            menu.capture_power_return(scope.clone(), child, opener);
+                            menu.capture_power_return(scope.clone(), child, opener, None);
                             menu.open_action_view(child, true);
                             assert!(menu.leave_to_parent());
                             let mut live = scope.clone();
@@ -9895,7 +9941,7 @@ mod power_tests {
                                 2 => live.client_ready[0] = true,
                                 _ => live.rows.iter_mut().find(|r| r.id == opener).unwrap().enabled = false,
                             }
-                            menu.restore_power_return(&live);
+                            menu.restore_power_return(&live, None);
                             assert_eq!(menu.scroll.pos, 0.);
                             assert_eq!(menu.focus.current, Some(menu_id("power-cancel")));
                             assert!(menu.power_return_scroll.is_none());
@@ -9905,6 +9951,190 @@ mod power_tests {
             });
         }
     }
+    #[test]
+    fn m35c_sleep_cancel_first_parent_paint_keeps_only_current_displayed_anchor() {
+        use steam_ui::main_menu::MainMenuScope;
+        use steam_ui::modals::{PowerModalModel, PowerModalItemAction, SpConfirmModalSpec};
+        use super::super::system::power::Capabilities;
+        let opener = power_row_id(PowerAction::Sleep);
+        let child = View::ConfirmSystem(PowerAction::Sleep);
+        assert_eq!(Menu::power_return_opener(child), Some(opener));
+        for other in [PowerAction::Lock, PowerAction::Restart, PowerAction::ShutDown] {
+            assert!(Menu::power_return_opener(View::ConfirmSystem(other)).is_none());
+        }
+        let main = MainMenuScope { owner: 12, login: 3, page: 9, playing_revision: 4, account: None };
+        let identity = MenuReviewIdentity { account: 12, login: 3, instance: None, playing: None,
+            revision: 4, download_revision: 0, visit: 9, online: true, logged_in: true, launching: false };
+        let mut status = PowerStatus { supported: true, capabilities: Some(Capabilities {
+            actions: [Availability::Ready; POWER_ACTIONS.len()],
+        }), ..Default::default() };
+        let capabilities = status.capabilities.as_mut().unwrap();
+        capabilities.actions[PowerAction::Restart.index()] = Availability::Blocked(Blocked::Inhibited);
+        capabilities.actions[PowerAction::ShutDown.index()] = Availability::Blocked(Blocked::NotPermitted);
+        let available = status.confirm_availability(PowerAction::Sleep);
+
+        fn parent_frame(ctx: &egui::Context, textures: &mut FrameTextures, menu: &mut Menu,
+            screen: Rect, scale: f32, model: &PowerModalModel, enable: bool, events: Vec<egui::Event>)
+            -> (Option<PowerModalItemAction>, Option<Rect>, egui::FullOutput) {
+            let mut item = None;
+            let mut rect = None;
+            let mut dismissed = false;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                focused: true, events, ..Default::default() }, |ui| {
+                let cancelled = menu.take_frame_cancellation();
+                let (down, released) = ui.input(|i| (i.pointer.primary_down(),
+                    i.pointer.button_released(egui::PointerButton::Primary)));
+                let pointer_blocked = menu.pointer_quarantined(down, released);
+                let active = enable && !cancelled && !pointer_blocked;
+                let (dir, press) = menu.take_navigation(active);
+                menu.focus.begin_drawer(ui, dir, press, |_| false, false);
+                (item, dismissed) = steam_ui::modals::draw_power_modal(ui, &mut menu.focus,
+                    &mut menu.scroll, screen, scale, scale, 1., 0., active, model);
+                rect = menu.focus.focused().map(|(r, _)| r);
+            });
+            textures.finish(&mut out);
+            assert!(!dismissed, "synthetic frame does not dismiss outside");
+            (item, rect, out)
+        }
+
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || {
+                let model = steam_power_model(false, &status, true, false);
+                assert!(model.sleep_available && !model.restart_available && !model.shutdown_available);
+                assert!(model.status_notes.len() >= 3 && !model.desktop_switch_available);
+                for (size, scale, text_pct) in [(vec2(1920.,1080.), 1.,100), (vec2(640.,240.),1.5,150)] {
+                    let screen = Rect::from_min_size(pos2(0.,0.), size);
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                    let scope = PowerReturnScope {
+                        parent: MenuParentScope { menu: main, surface: super::super::PictureSurface::Launcher,
+                            viewport: egui::ViewportId::ROOT }, identity, geometry: [screen;3],
+                        scales: [scale, scale, 1.], text_pct, appearance: (false,false,None),
+                        rows: steam_ui::modals::build_power_modal_rows(&model),
+                        notes: model.status_notes.clone(), client_ready: [false;2],
+                    };
+                    for cancel_button in [false,true] {
+                        let mut menu = Menu::new(0.);
+                        menu.nav_sounds = false;
+                        menu.open_action_view(View::Power,true);
+                        menu.guide_power_scope = Some(main);
+                        menu.focus.current = Some(opener);
+                        for _ in 0..5 {
+                            assert!(parent_frame(&ctx,&mut textures,&mut menu,screen,scale,&model,true,vec![]).0.is_none());
+                        }
+                        let (_, rect, visible) = parent_frame(&ctx,&mut textures,&mut menu,screen,scale,&model,true,vec![]);
+                        let rect = rect.expect("actual Sleep row registered");
+                        assert!(visible.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                            if r.rect == rect && shape.clip_rect.contains_rect(rect) && r.fill.a() > 0)),
+                            "the whole focus row is actually visible");
+                        let displayed = menu.scroll.pos;
+                        if text_pct == 150 { assert!(displayed > 0., "the long notes require scrolling"); }
+                        else { assert_eq!(displayed, 0., "roomy stock-text control does not scroll"); }
+                        // Real parent painter must admit exactly Sleep (not a
+                        // simulated host command) before saving its position.
+                        menu.input_steam_launcher(&[(Press::A,false)], 1.);
+                        let (item, admitted_rect, admitted) = parent_frame(&ctx,&mut textures,&mut menu,screen,scale,&model,true,vec![]);
+                        assert_eq!(item, Some(PowerModalItemAction::ConfirmSystem(PowerAction::Sleep)));
+                        let rect = admitted_rect.expect("admitted row registered");
+                        assert!(admitted.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                            if r.rect == rect && shape.clip_rect.contains_rect(rect) && r.fill.a()>0)));
+                        let displayed = menu.scroll.pos;
+                        menu.scroll.target = displayed + 20.;
+                        menu.capture_power_return(scope.clone(), child, opener, available);
+                        assert_eq!(menu.power_return_scroll.as_ref().map(|b| (b.pos,b.target)),
+                            Some((displayed,displayed)), "pending target is not displayed ink");
+                        menu.open_action_view(child,true);
+                        assert_eq!((menu.scroll.pos, menu.focus.current), (0.,Some(menu_id("cancel"))));
+                        if cancel_button {
+                            let spec = SpConfirmModalSpec { title: power_question(PowerAction::Sleep).to_owned(),
+                                body_lines: vec![power_consequence(PowerAction::Sleep).to_owned()],
+                                warning_callout: None, cancel_id: menu_id("cancel"), cancel_label: t!("Cancel").to_owned(),
+                                confirm_id: child.confirm_id().unwrap(), confirm_icon: Some(icons::CLOCK),
+                                confirm_label: t!("Sleep").to_owned(), destructive: true };
+                            for press in [false,false,true] {
+                                let mut outcome = None;
+                                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                                    focused: true, ..Default::default() }, |ui| {
+                                    menu.focus.begin_drawer(ui,None,press, |_| false, false);
+                                    outcome = Some(steam_ui::modals::draw_confirm_modal(ui,&mut menu.focus,
+                                        &mut menu.scroll,screen,scale,1.,0.,true,&spec));
+                                });
+                                textures.finish(&mut out);
+                                let outcome = outcome.unwrap();
+                                assert!(!outcome.confirm_activated && !outcome.dismissed_outside);
+                                assert_eq!(outcome.cancel_activated,press);
+                            }
+                            assert!(menu.leave_to_parent()); // actual Cancel result reducer
+                        } else {
+                            menu.input_steam_launcher(&[(Press::B,false)],2.);
+                        }
+                        assert_eq!((menu.view,menu.focus.current),(View::Power,Some(opener)));
+                        for press in [Press::B,Press::A,Press::Guide,Press::Move(Dir::Down),Press::Scroll(1)] {
+                            menu.input_steam_launcher(&[(press,false)],2.);
+                        }
+                        assert!(menu.running_back_wait_for_draw && menu.cancelled && !menu.press);
+                        menu.restore_power_return(&scope,available);
+                        assert!(menu.power_return_scroll.is_none());
+                        // First parent paint is still quarantined: restore only
+                        // visual focus and position; no synthetic old edge acts.
+                        let (item,_, first) = parent_frame(&ctx,&mut textures,&mut menu,screen,scale,&model,false,vec![]);
+                        assert!(item.is_none());
+                        assert_eq!(menu.focus.current,Some(opener));
+                        assert!((menu.scroll.pos-displayed).abs()<0.01);
+                        assert!(first.shapes.iter().any(|shape| matches!(&shape.shape,egui::Shape::Rect(r)
+                            if r.rect == rect && shape.clip_rect.contains_rect(rect) && r.fill.a()>0)));
+                        parent_frame(&ctx,&mut textures,&mut menu,screen,scale,&model,true,vec![]);
+                        menu.input_steam_launcher(&[(Press::B,false)],3.);
+                        assert_eq!((menu.view,menu.focus.current),(View::Main,Some(menu_id("power"))));
+
+                        // A capture whose child did not actually open cannot
+                        // overwrite a later parent offset or focus.
+                        menu.open_action_view(View::Power,true);
+                        menu.guide_power_scope=Some(main);
+                        menu.focus.current=Some(opener);
+                        menu.scroll.pos=displayed;
+                        menu.scroll.target=displayed;
+                        menu.capture_power_return(scope.clone(),child,opener,available);
+                        menu.scroll.pos=displayed+7.;
+                        menu.scroll.target=displayed+7.;
+                        menu.restore_power_return(&scope,available);
+                        assert_eq!(menu.scroll.pos,displayed+7.);
+                        assert!(menu.power_return_scroll.is_none());
+                        menu.set_view(View::Main);
+                        for stale in 0..6 {
+                            menu.open_action_view(View::Power,true);
+                            menu.guide_power_scope = Some(main);
+                            menu.focus.current=Some(opener);
+                            menu.scroll.pos=displayed;
+                            menu.scroll.target=displayed;
+                            menu.capture_power_return(scope.clone(),child,opener,available);
+                            menu.open_action_view(child,true);
+                            if stale==5 { menu.invalidate_power_return(); } // invalid even if evidence recovers
+                            assert!(menu.leave_to_parent());
+                            let mut live=scope.clone();
+                            let mut live_available=available;
+                            match stale {
+                                0 => live.identity.login+=1,
+                                1 => live.geometry[0]=screen.shrink(1.),
+                                2 => live_available=Some(Availability::Blocked(Blocked::NotPermitted)),
+                                3 => live_available=Some(Availability::Challenge),
+                                4 => live.rows.iter_mut().find(|row| row.id==opener).unwrap().enabled=false,
+                                _ => (),
+                            }
+                            menu.restore_power_return(&live,live_available);
+                            assert_eq!(menu.scroll.pos,0.);
+                            assert_eq!(menu.focus.current,Some(menu_id("power-cancel")));
+                            assert!(menu.power_return_scroll.is_none());
+                            menu.set_view(View::Main);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     #[test]
     fn w53_power_back_fences_each_native_edge_until_actual_parent_paint() {
         use steam_ui::main_menu::MainMenuScope;
@@ -9926,7 +10156,7 @@ mod power_tests {
                     pending_focus_id: None, notes: Vec::new(),
                 };
                 for (scale, high_contrast, text_pct) in [(1.0, false, 100), (1.42, true, 150)] {
-                    for launcher in [true, false] {
+                    for (launcher, action) in [(true, PowerAction::Restart), (false, PowerAction::Restart), (true, PowerAction::Sleep)] {
                         let ctx = egui::Context::default();
                         let mut textures = FrameTextures::default();
                         ui::install_fonts(&ctx);
@@ -9937,7 +10167,7 @@ mod power_tests {
                         menu.open_action_view(View::Power, true);
                         menu.guide_power_scope = Some(scope);
                         if !launcher { menu.set_view(View::SystemPower); }
-                        menu.open_action_view(View::ConfirmSystem(PowerAction::Restart), launcher);
+                        menu.open_action_view(View::ConfirmSystem(action), launcher);
                         let press = |menu: &mut Menu, key: Press, now| {
                             if launcher {
                                 menu.input_steam_launcher(&[(key, false)], now);
@@ -9996,7 +10226,7 @@ mod power_tests {
                         // confirmation, including native Guide aliases.
                         press(&mut menu, Press::B, 1.);
                         let first_parent = if launcher { View::Power } else { View::SystemPower };
-                        let first_row = power_row_id(PowerAction::Restart);
+                        let first_row = power_row_id(action);
                         assert_eq!((menu.view, menu.focus.current), (first_parent, Some(first_row)));
                         for key in [Press::B, Press::Guide, Press::Start, Press::A,
                             Press::Move(Dir::Down), Press::Scroll(1)] {
