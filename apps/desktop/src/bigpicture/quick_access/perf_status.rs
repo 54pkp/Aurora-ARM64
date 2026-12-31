@@ -2987,14 +2987,11 @@ impl Panel {
             if !isolated && output_allowed {
                 let report = scope.and_then(|(launch, since)|
                     snap.framegen.take_qam_readout(launch, since, std::time::SystemTime::now()));
-                let previous = previous_planes.map(|(_, _, plane_layer)| TelemetrySnapshot {
-                    plane_layer,
-                    ..Default::default()
-                });
+                let previous_layer = previous_planes.and_then(|(_, _, plane_layer)| plane_layer);
                 // A route edge can occur without a connector change or a
                 // second increment sample. Probe before pairing either readback.
                 if plan_framegen_planes(force_planes || needs_fresh_output,
-                    last_planes_topology.as_ref(), previous.as_ref(), &mut snap, evidence, report)
+                    last_planes_topology.as_ref(), previous_layer, &mut snap, evidence, report)
                 {
                     let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
                     let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;

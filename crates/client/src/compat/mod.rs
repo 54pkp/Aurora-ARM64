@@ -1994,12 +1994,10 @@ mod tests {
         let apply = |action| {
             let plan = CompatWritePlan { action, confined_path: None, fallback_notice: None };
             let root = home.join(".local/share/Steam");
-            let registered = match &plan.action {
-                CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(name), .. } =>
-                    crate::runtime_config::wine_cellar_current_catalog(Some(&root))
-                        .and_then(|catalog| catalog.wine_cellar_registration(name)),
-                _ => None,
-            };
+            let registered = plan.action.named_selection().and_then(|name| {
+                crate::runtime_config::wine_cellar_current_catalog(Some(&root))
+                    .and_then(|catalog| catalog.wine_cellar_registration(name))
+            });
             apply_local_selection(&plan, &WriteApproval::for_plan(&plan), &ActiveSession::idle(),
                 Some(&root), registered.as_ref())
         };
