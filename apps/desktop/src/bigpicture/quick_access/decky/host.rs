@@ -80,6 +80,12 @@ enum Action {
     Decide(u64, bool),
     Remember(u64),
     TrustSession(u64),
+    SyncLiveTheme,
+}
+
+fn read_live_theme_css(ctx: &egui::Context) -> String {
+    let prefs = super::theme_bridge::DeckyVisualPrefs::from_ctx(ctx, false, 100);
+    prefs.css_for_ctx(ctx, egui::Id::unique(super::native_modal::LIVE_THEME_CTX_KEY))
 }
 #[derive(Clone, Copy)]
 enum ReviewDecision {
@@ -991,10 +997,7 @@ impl Host {
             ctx: rows.ui.ctx().clone(),
         };
         let hooks = runtime::RuntimeHooks {
-            live_theme_css: Some(|ctx| {
-                let prefs = super::theme_bridge::DeckyVisualPrefs::from_ctx(ctx, false, 100);
-                prefs.css_for_ctx(ctx, egui::Id::unique(super::native_modal::LIVE_THEME_CTX_KEY))
-            }),
+            live_theme_css: Some(read_live_theme_css),
             consent,
             service_dispatch: Some(Arc::new(move |method: &str, args: &Value| {
                 match super::services::parse_host_action(method, args) {
@@ -1238,6 +1241,18 @@ impl Host {
             Err(mpsc::error::TrySendError::Full(_)) => {}
             Err(mpsc::error::TrySendError::Closed(_)) => self.fail(Fault::Renderer),
         }
+    }
+    pub(super) fn sync_live_theme(&mut self) {
+        if self.failure.is_some() || self.paused || self.hide_pending {
+            return;
+        }
+        let Some(actions) = &self.actions else {
+            return;
+        };
+        // Non-blocking nudge: on backpressure the 500ms runtime tick catches
+        // up without stalling the UI thread or displacing visible/input edges;
+        // on Closed let prepare_show drain any queued Back/Failure notice.
+        let _ = actions.try_send(Action::SyncLiveTheme);
     }
     pub(super) fn is_terminated(&self) -> bool {
         self.failure.is_some() || self.actions.is_none()
@@ -6054,6 +6069,304 @@ mod tests {
                 crate::bigpicture::qa_state::begin_explicit_labels(false);
             });
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn m31l_host_panel_live_theme_sync_end_to_end_across_scales_and_locales() {
+        use super::super::{
+            Panel,
+            inventory::Status,
+            native_modal::{LIVE_THEME_CTX_KEY, NativeModalHub},
+            renderer,
+            theme_bridge::{DeckySkinTheme, DeckyVisualPrefs},
+        };
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
+        let plugin = Plugin {
+            name: "M31lHostThemeFixture".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut fonts = egui::FontDefinitions::default();
+            let fallback = fonts.families[&egui::FontFamily::Proportional].clone();
+            for font in [
+                w::font(18.0),
+                w::font_medium(13.5),
+                w::font_medium(18.0),
+                w::font_semibold(18.0),
+                w::font_semibold(20.5),
+                w::font_bold(20.0),
+            ] {
+                fonts.families.insert(font.family, fallback.clone());
+            }
+            ctx.set_fonts(fonts);
+            ctx.data_mut(|d| {
+                d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+            });
+
+            let mut panel = Panel::default();
+            let boot_prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, false, false, 100);
+            panel.publish_live_visual_state(&ctx, boot_prefs, false);
+            let boot_css = read_live_theme_css(&ctx);
+
+            let (mut host, events_tx, mut actions_rx) = harness();
+            host.fixture = false;
+            host.ctx = ctx.clone();
+            host.language = lang.steam_name().into();
+            host.plugin_name.clone_from(&plugin.name);
+            host.plugin_version.clone_from(&plugin.version);
+            host.size = [420, 658];
+            host.image = Some(ctx.load_texture(
+                "m31l-host-theme-fixture",
+                ColorImage::filled([4, 4], Color32::from_rgb(20, 24, 30)),
+                TextureOptions::LINEAR,
+            ));
+            let client = runtime::Client {
+                modal_hub: Some(NativeModalHub::default()),
+                view_read_only: Arc::clone(&host.view_read_only),
+                events: events_tx,
+                ctx: ctx.clone(),
+                frames: Arc::clone(&host.frames),
+            };
+            panel.host = Some(host);
+
+            let (write_tx, mut write_rx) = mpsc::channel(16);
+            let (recv_tx, mut recv_rx) = mpsc::channel(16);
+            let info = json!({
+                "themeCss": boot_css,
+                "lockScreenActive": false,
+                "language": lang.steam_name(),
+            });
+            let plugin_task = plugin.clone();
+            let hooks = runtime::RuntimeHooks {
+                live_theme_css: Some(read_live_theme_css),
+                ..Default::default()
+            };
+            let task = tokio::spawn(async move {
+                runtime::serve_fixture_for_test(
+                    &plugin_task,
+                    info,
+                    &client,
+                    &mut actions_rx,
+                    &write_tx,
+                    &mut recv_rx,
+                    hooks,
+                )
+                .await
+            });
+
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(write_rx.try_recv().is_err());
+
+            // Startup window visual_prefs change -> mounted immediately emits update(themeCss).
+            let mount_prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, true, true, 125);
+            panel.publish_live_visual_state(&ctx, mount_prefs, false);
+            let mount_css = read_live_theme_css(&ctx);
+            assert!(mount_css.contains("--aurora-ui-scale-pct: 125%;"));
+            assert!(mount_css.contains("--decky-contrast: more;"));
+            assert!(mount_css.contains("transition-duration: 0ms !important;"));
+
+            recv_tx
+                .send(renderer::Event::Message(json!({"type": "mounted", "alwaysRender": true})))
+                .await
+                .unwrap();
+            recv_tx
+                .send(renderer::Event::Frame(ColorImage::filled(
+                    [4, 4],
+                    Color32::from_rgb(20, 24, 30),
+                )))
+                .await
+                .unwrap();
+            let mount_update = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("mount themeCss update")
+                .expect("write open");
+            assert_eq!(
+                mount_update,
+                json!({"action": "update", "data": {"themeCss": mount_css}}),
+                "{lang:?}: mounted must push startup themeCss immediately"
+            );
+            assert!(panel.host.as_mut().unwrap().update(&ctx).is_none());
+            assert!(panel.host.as_ref().unwrap().always_render());
+
+            let mut focus = Focus::default();
+            focus.current = Some(qa_id("decky-back"));
+            let draw = |panel: &mut Panel,
+                        focus: &mut Focus,
+                        tex: &mut crate::test_textures::FrameTextures,
+                        scale: f32| {
+                let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0 * scale, 720.0 * scale));
+                let mut nav = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        focused: true,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        crate::builtin::with_language(lang, || {
+                            ui.set_clip_rect(viewport);
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &Theme::default(),
+                                focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0 * scale),
+                                y: 6.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            if let Some(h) = panel.host.as_mut() {
+                                nav = h.show(&mut rows, &plugin);
+                            }
+                        });
+                    },
+                );
+                tex.finish(&mut out);
+                assert!(nav.is_none());
+            };
+            draw(&mut panel, &mut focus, &mut textures, 1.25);
+
+            // Pause always_render host, change theme while hidden (150% + high contrast,
+            // reduced motion off), then resume: update(themeCss) must strictly precede visible(true).
+            panel.host.as_mut().unwrap().pause();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false})
+            );
+            let resume_prefs = DeckyVisualPrefs::new(DeckySkinTheme::SteamGameMode, false, true, 150);
+            panel.publish_live_visual_state(&ctx, resume_prefs, false);
+            let resume_css = read_live_theme_css(&ctx);
+            assert!(resume_css.contains("--aurora-ui-scale-pct: 150%;"));
+            assert!(resume_css.contains("--decky-contrast: more;"));
+            assert!(!resume_css.contains("transition-duration: 0ms !important;"));
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(panel.host.as_ref().unwrap().paused);
+            assert!(write_rx.try_recv().is_err());
+
+            panel.host.as_mut().unwrap().resume();
+            let pre_show = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("pre-resume themeCss update")
+                .expect("write open");
+            let show = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("visible true")
+                .expect("write open");
+            assert_eq!(pre_show, json!({"action": "update", "data": {"themeCss": resume_css}}));
+            assert_eq!(show, json!({"action": "visible", "data": true}));
+            assert!(!panel.host.as_ref().unwrap().paused);
+            assert!(write_rx.try_recv().is_err());
+            draw(&mut panel, &mut focus, &mut textures, 1.50);
+
+            // Running visual_prefs restore (100%, normal contrast, motion restored) pushes
+            // immediately before a subsequent gamepad key, and steady-state emits nothing.
+            panel.publish_live_visual_state(&ctx, boot_prefs, false);
+            let restored_css = read_live_theme_css(&ctx);
+            assert_eq!(restored_css, boot_css);
+            assert!(panel.host.as_mut().unwrap().input(Press::A));
+            let live_update = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("running visual_prefs update")
+                .expect("write open");
+            let key_accept = tokio::time::timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("accept key")
+                .expect("write open");
+            assert_eq!(live_update, json!({"action": "update", "data": {"themeCss": restored_css}}));
+            assert_eq!(key_accept, json!({"action": "key", "data": "accept"}));
+
+            // Unchanged visual_prefs emits no duplicate update.
+            panel.publish_live_visual_state(&ctx, boot_prefs, false);
+            assert!(panel.host.as_mut().unwrap().input(Press::Move(Dir::Down)));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "key", "data": "down"})
+            );
+            assert!(write_rx.try_recv().is_err());
+
+            // External CSS cache invalidation with unchanged prefs still refreshes cache
+            // without sending a duplicate themeCss packet when CSS bytes are identical.
+            ctx.data_mut(|d| {
+                let _ = d.remove_temp::<String>(egui::Id::unique(LIVE_THEME_CTX_KEY));
+            });
+            panel.publish_live_visual_state(&ctx, boot_prefs, false);
+            assert!(panel.host.as_mut().unwrap().input(Press::Move(Dir::Up)));
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "key", "data": "up"})
+            );
+            assert!(write_rx.try_recv().is_err());
+            draw(&mut panel, &mut focus, &mut textures, 1.0);
+
+            panel.host = None;
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), task).await.unwrap().unwrap(),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn m31l_host_sync_live_theme_nonblocking_under_backpressure_pause_and_close() {
+        let (mut host, events, mut actions) = harness();
+        host.fixture = false;
+
+        // Active host queues lightweight SyncLiveTheme immediately.
+        host.sync_live_theme();
+        assert!(matches!(actions.try_recv(), Ok(Action::SyncLiveTheme)));
+        assert!(actions.try_recv().is_err());
+
+        // Paused host skips SyncLiveTheme and never disrupts visible(false)->visible(true)
+        // ordering even under tight queue capacity.
+        let (tx, mut tight) = mpsc::channel(2);
+        host.actions = Some(tx);
+        host.page("update", json!({"fixture": 1}));
+        host.page("update", json!({"fixture": 2}));
+        host.pause();
+        assert!(host.paused && host.hide_pending && host.failure.is_none());
+        host.sync_live_theme();
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 1));
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 2));
+        host.resume();
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v == json!({"action": "visible", "data": false})));
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v == json!({"action": "visible", "data": true})));
+        assert!(!host.paused && !host.hide_pending && host.failure.is_none());
+
+        // Full queue: sync_live_theme never blocks and never marks the host failed.
+        host.page("update", json!({"fixture": 3}));
+        host.page("update", json!({"fixture": 4}));
+        host.sync_live_theme();
+        assert!(host.failure.is_none());
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 3));
+        assert!(matches!(tight.try_recv(), Ok(Action::Page(v)) if v["data"]["fixture"] == 4));
+        assert!(tight.try_recv().is_err());
+
+        // Closed actions channel with pending Notice::Back: sync_live_theme does not
+        // clobber clean Back termination with Fault::Renderer.
+        drop(tight);
+        assert!(events.try_send(Notice::Back).is_ok());
+        host.sync_live_theme();
+        assert!(host.failure.is_none());
+        let ctx = host.ctx.clone();
+        assert!(matches!(host.update(&ctx), Some(Navigation::Back)));
     }
 }
 
