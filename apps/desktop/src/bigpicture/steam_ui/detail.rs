@@ -301,6 +301,29 @@ pub(crate) enum PrimaryCtaKind {
     SoundtrackBrowse { downloaded: bool },
 }
 
+/// Display-only admission for the installed-copy Game Info launch preview.
+/// The real CTA and selected manifest are already projected together; do not
+/// reconstruct action legality from a launch-mode string or another copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LaunchPreviewAction {
+    Play,
+    UpdateRequired,
+    Unavailable,
+}
+
+impl PrimaryCtaKind {
+    pub(crate) fn launch_preview_action(&self, copy_requires_update: bool) -> LaunchPreviewAction {
+        if copy_requires_update || matches!(self, Self::Update) {
+            LaunchPreviewAction::UpdateRequired
+        } else if matches!(self, Self::Play) {
+            LaunchPreviewAction::Play
+        } else {
+            LaunchPreviewAction::Unavailable
+        }
+    }
+}
+
+
 /// Compatibility badge summary attached to the `Game Info` tab.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DetailCompatBadge {
@@ -3882,6 +3905,33 @@ fn w52_detail_footer_select_uses_only_current_focus_and_painted_action() {
     frame(&mut bp, detached, true, true);
     frame(&mut bp, root, false, true);
     frame(&mut bp, root, false, false);
+}
+
+#[test]
+fn m35t_current_cta_launch_preview_admission_preserves_update_play_boundary() {
+    use LaunchPreviewAction::{Play, UpdateRequired, Unavailable};
+    assert_eq!(PrimaryCtaKind::Play.launch_preview_action(false), Play);
+    assert_eq!(PrimaryCtaKind::Play.launch_preview_action(true), UpdateRequired);
+    assert_eq!(PrimaryCtaKind::Update.launch_preview_action(false), UpdateRequired);
+    for face in [
+        PrimaryCtaKind::Queued,
+        PrimaryCtaKind::Status { label: "Synthetic offline".into(), icon: icons::LOCK },
+        PrimaryCtaKind::Downloading { progress: 0.4, label: "Synthetic download".into() },
+        PrimaryCtaKind::Launching { label: "Synthetic launch".into(), cancelable: true },
+    ] {
+        assert_eq!(face.launch_preview_action(false), Unavailable);
+        assert_eq!(face.launch_preview_action(true), UpdateRequired);
+    }
+    // Same control location but new action generation: the actual primary
+    // gesture reducer must retire the Update contact/release before Play.
+    let mut gesture = DetailPrimaryGesture::default();
+    let update = Id::new((10_u32, "update-scope"));
+    let play = Id::new((10_u32, "play-scope"));
+    assert!(!gesture.observe_presented(1, Some(update), false,false,false,false,false,false,false));
+    assert!(!gesture.observe_presented(2, Some(update), true,true,true,false,false,false,false));
+    assert!(!gesture.observe_presented(3, Some(play), false,true,false,true,true,true,false));
+    assert!(!gesture.observe_presented(4, Some(play), false,false,false,false,false,true,true));
+    assert!(gesture.observe_presented(5, Some(play), false,false,false,false,false,true,false));
 }
 
 #[test]
