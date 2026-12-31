@@ -425,7 +425,17 @@ impl ReviewWindow {
                 if !self.matches_request(request, *deleted) {
                     // A second view can share a read, never a completion.
                     if self.pending.is_none() && result.is_ok() {
+                        // The actor publishes the write terminal before releasing its
+                        // coalesced own-review read. A reopened view may already have
+                        // sent that read in this exact visit. Keep only its wait, not
+                        // any prior authorization or cached public review list.
+                        let keep_waiting = self.loaded && self.waiting && self.owned
+                            && self.can_read_own(self.scope(ctx), ctx.state.online());
                         self.disconnect();
+                        if keep_waiting {
+                            self.loaded = true;
+                            self.waiting = true;
+                        }
                     }
                     return;
                 }
@@ -1775,6 +1785,254 @@ mod review_editor_tests {
         assert!(!show_once(
             &mut window, &state, vec![review_key(egui::Key::Escape, true)], &mut registry, &mut actions,
         ), "Back must still close the review modal after disconnect");
+    }
+
+    // The client is an isolated sender: no Steam session or network is created.
+    // Count real show-path commands, and fail if any write is ever replayed.
+    fn reopen_review_commands(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+        expected_app: AppId,
+    ) -> (usize, Vec<Weak<()>>) {
+        let mut own = 0;
+        let mut public = Vec::new();
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Command::LoadMyReview { app_id } => {
+                    assert_eq!(app_id, expected_app);
+                    own += 1;
+                }
+                Command::LoadAppReviewsScoped { app_id, request, cursor, .. } => {
+                    assert_eq!(app_id, expected_app);
+                    assert!(cursor.is_none());
+                    public.push(request);
+                }
+                Command::PostReview { .. } | Command::DeleteReview { .. } => {
+                    panic!("a reopen/read frame must not replay a write");
+                }
+                _ => panic!("unexpected review fixture command"),
+            }
+        }
+        (own, public)
+    }
+
+    #[test]
+    fn w53_m36z_review_reopen_accepts_deferred_read_without_second_load_or_write() {
+        for (deleted, write_on_reopen) in [(false, false), (false, true), (true, false), (true, true)] {
+            let egui = egui::Context::default();
+            ui::install_fonts(&egui);
+            let theme = Theme::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 520.0));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = client::Client::from_sender(tx);
+            let me = 76561198000000017;
+            let mut state = client::State::default();
+            state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+            state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
+            state.apply(&client::Event::Link(client::Link::Online));
+            let local = local::LocalState::default();
+            let mut registry = extensions::Registry::default();
+            let mut actions = Vec::new();
+            let show = |window: &mut ReviewWindow, state: &client::State, events: Vec<egui::Event>,
+                        registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+                let mut open = false;
+                review_frame(&egui, screen, events, |ui| {
+                    let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, registry, actions);
+                    open = window.show(ui, &theme, &mut ctx);
+                });
+                open
+            };
+            let deliver = |window: &mut ReviewWindow, state: &mut client::State, event: &client::Event,
+                           registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+                state.apply(event);
+                let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, registry, actions);
+                window.on_event(event, &mut ctx);
+            };
+
+            let mut old = ReviewWindow::new(17, "Fixture", true, false);
+            assert!(show(&mut old, &state, vec![], &mut registry, &mut actions));
+            let (loads, public) = reopen_review_commands(&mut rx, 17);
+            assert_eq!((loads, public.len()), (1, 1));
+            let retired_ticket = Arc::new(());
+            deliver(&mut old, &mut state, &client::Event::MyReview {
+                app_id: 17, ticket: retired_ticket.clone(),
+                result: Ok(Some(model::UserReview {
+                    app_id: 17, text: "old confirmed fixture".into(), ..Default::default()
+                })),
+            }, &mut registry, &mut actions);
+            old.editing = !deleted;
+            old.text = "old submitted draft".into();
+            old.recommended = Some(true);
+            old.public = Some(false);
+            old.allow_comments = Some(false);
+            old.confirm_delete = deleted;
+            let (consumed_ticket, old_request) = old.begin(deleted).expect("synthetic old write admission");
+            assert!(Arc::ptr_eq(&consumed_ticket, &retired_ticket));
+            assert!(old.matches_request(&old_request, deleted));
+            // A matching delete admission would close its confirmation dialog
+            // immediately in the production path; the write remains pending.
+            old.confirm_delete = false;
+            assert!(show(&mut old, &state, vec![], &mut registry, &mut actions));
+            assert!(!show(&mut old, &state, vec![review_key(egui::Key::Escape, true)], &mut registry, &mut actions));
+            let old_view = old.view_id;
+            drop(old);
+            assert_eq!(reopen_review_commands(&mut rx, 17).0, 0);
+
+            let mut reopened = ReviewWindow::new(17, "Fixture", true, write_on_reopen);
+            assert!(show(&mut reopened, &state, vec![review_key(egui::Key::Escape, false)], &mut registry, &mut actions));
+            assert_ne!(reopened.view_id, old_view);
+            let (loads, mut public) = reopen_review_commands(&mut rx, 17);
+            assert_eq!((loads, public.len()), (1, 1), "reopen really sends one own read");
+            let old_public = public.pop().unwrap();
+            assert!(old_public.upgrade().is_some());
+            assert!(reopened.loaded && reopened.waiting && reopened.ticket.is_none());
+            assert!(reopened.pending.is_none() && !reopened.confirm_delete);
+
+            // Original actor FIFO: old successful write, then the deferred
+            // read in the same event drain, before another call to show.
+            let fresh = Arc::new(());
+            deliver(&mut reopened, &mut state, &client::Event::ReviewSaved {
+                app_id: 17, request: old_request.clone(), deleted, result: Ok(()),
+            }, &mut registry, &mut actions);
+            assert!(reopened.loaded && reopened.waiting, "the accepted current read must survive");
+            assert!(reopened.own_read.is_none() && reopened.ticket.is_none());
+            assert!(reopened.pending.is_none() && !reopened.confirm_delete);
+            assert!(reopened.posting_options().is_none() && reopened.text.is_empty());
+            assert!(old_public.upgrade().is_none(), "independent public list refresh must survive too");
+            deliver(&mut reopened, &mut state, &client::Event::MyReview {
+                app_id: 17, ticket: fresh.clone(),
+                result: Ok((!deleted).then(|| model::UserReview {
+                    app_id: 17, text: "fresh deferred result".into(), ..Default::default()
+                })),
+            }, &mut registry, &mut actions);
+            assert!(reopened.loaded && !reopened.waiting);
+            assert!(reopened.ticket.as_ref().is_some_and(|t| Arc::ptr_eq(t, &fresh)));
+            assert!(!reopened.ticket.as_ref().is_some_and(|t| Arc::ptr_eq(t, &retired_ticket)));
+            let observed = reopened.own_read.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(observed.as_ref().map(|r| r.text.as_str()),
+                (!deleted).then_some("fresh deferred result"));
+            assert_eq!(reopened.text, if write_on_reopen && !deleted { "fresh deferred result" } else { "" });
+            assert!(reopened.public.is_none() && reopened.allow_comments.is_none());
+            deliver(&mut reopened, &mut state, &client::Event::AppReviewsScoped {
+                request: old_public, result: page(&["stale-public"], 1, None),
+            }, &mut registry, &mut actions);
+            assert!(reopened.history.current.is_none());
+
+            assert!(show(&mut reopened, &state, vec![], &mut registry, &mut actions));
+            let (loads, mut public) = reopen_review_commands(&mut rx, 17);
+            assert_eq!((loads, public.len()), (0, 1), "no second own load, but public feed refreshes");
+            deliver(&mut reopened, &mut state, &client::Event::AppReviewsScoped {
+                request: public.pop().unwrap(), result: page(&["current-public"], 1, None),
+            }, &mut registry, &mut actions);
+            assert_eq!(reopened.history.current.as_ref().unwrap().items[0].id, "current-public");
+            assert!(show(&mut reopened, &state, vec![], &mut registry, &mut actions));
+            let (loads, public) = reopen_review_commands(&mut rx, 17);
+            assert_eq!((loads, public.len()), (0, 0));
+            assert!(reopened.ticket.as_ref().is_some_and(|t| Arc::ptr_eq(t, &fresh)));
+            assert!(reopened.pending.is_none() && !reopened.confirm_delete);
+            assert!(!reopened.matches_request(&old_request, deleted));
+        }
+    }
+
+    #[test]
+    fn w53_m36z_review_reopen_invalidates_idle_read_but_not_other_scope_or_pending_write() {
+        let egui = egui::Context::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 520.0));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let me = 76561198000000017;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
+        state.apply(&client::Event::Link(client::Link::Online));
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let show = |window: &mut ReviewWindow, state: &client::State,
+                    registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+            let mut open = false;
+            review_frame(&egui, screen, vec![], |ui| {
+                let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, registry, actions);
+                open = window.show(ui, &theme, &mut ctx);
+            });
+            open
+        };
+        let deliver = |window: &mut ReviewWindow, state: &mut client::State, event: &client::Event,
+                       registry: &mut extensions::Registry, actions: &mut Vec<extensions::Action>| {
+            state.apply(event);
+            let mut ctx = extensions::Ctx::new(state, &local, &theme, 1.0, &client, registry, actions);
+            window.on_event(event, &mut ctx);
+        };
+        let mut window = ReviewWindow::new(17, "Fixture", true, false);
+        assert!(show(&mut window, &state, &mut registry, &mut actions));
+        let (loads, mut public) = reopen_review_commands(&mut rx, 17);
+        assert_eq!((loads, public.len()), (1, 1));
+        let original_public = public.pop().unwrap();
+        let unrelated = Arc::new(());
+        let unrelated_success = client::Event::ReviewSaved {
+            app_id: 17, request: unrelated.clone(), deleted: false, result: Ok(()),
+        };
+        // Different App and another request's failure must not clear an actual wait.
+        for event in [
+            client::Event::ReviewSaved { app_id: 18, request: unrelated.clone(), deleted: false, result: Ok(()) },
+            client::Event::ReviewSaved { app_id: 17, request: unrelated.clone(), deleted: false, result: Err("other write failed".into()) },
+        ] {
+            deliver(&mut window, &mut state, &event, &mut registry, &mut actions);
+            assert!(window.loaded && window.waiting && original_public.upgrade().is_some());
+        }
+        let initial_ticket = Arc::new(());
+        deliver(&mut window, &mut state, &client::Event::MyReview {
+            app_id: 17, ticket: initial_ticket.clone(), result: Ok(None),
+        }, &mut registry, &mut actions);
+        assert!(window.loaded && !window.waiting && window.own_read.is_some());
+        // No read was pending: retain existing invalidation/reload semantics.
+        deliver(&mut window, &mut state, &unrelated_success, &mut registry, &mut actions);
+        assert!(!window.loaded && !window.waiting && window.ticket.is_none() && window.own_read.is_none());
+        assert!(original_public.upgrade().is_none());
+        assert!(show(&mut window, &state, &mut registry, &mut actions));
+        let (loads, public) = reopen_review_commands(&mut rx, 17);
+        assert_eq!((loads, public.len()), (1, 1));
+
+        let fresh_ticket = Arc::new(());
+        deliver(&mut window, &mut state, &client::Event::MyReview {
+            app_id: 17, ticket: fresh_ticket.clone(), result: Ok(None),
+        }, &mut registry, &mut actions);
+        window.editing = true;
+        window.text = "retryable fixture draft".into();
+        window.recommended = Some(true);
+        window.public = Some(false);
+        window.allow_comments = Some(true);
+        let (_, current_request) = window.begin(false).unwrap();
+        deliver(&mut window, &mut state, &unrelated_success, &mut registry, &mut actions);
+        assert!(window.matches_request(&current_request, false));
+        assert!(window.loaded && !window.waiting);
+        deliver(&mut window, &mut state, &client::Event::ReviewSaved {
+            app_id: 17, request: current_request, deleted: false, result: Err("current write failed".into()),
+        }, &mut registry, &mut actions);
+        assert!(window.pending.is_none() && window.ticket.is_none());
+        assert!(!window.loaded && !window.waiting && window.own_read.is_none());
+        assert_eq!(window.text, "retryable fixture draft");
+        assert!(window.draft_needs_resume && window.posting_options().is_none());
+        assert!(show(&mut window, &state, &mut registry, &mut actions));
+        let (loads, mut public) = reopen_review_commands(&mut rx, 17);
+        assert_eq!((loads, public.len()), (1, 1));
+
+        // A write event has no separate login in its UI payload. Exercise the
+        // real bound-visit guard with a different current login before a new
+        // view is bound; transport's old-login fencing remains unchanged.
+        let old_scope = window.visit;
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 2 });
+        assert_ne!(state.launch_epoch, old_scope.unwrap().login);
+        let pre_login_public = public.pop().unwrap();
+        let editor_id = window.editor_id;
+        deliver(&mut window, &mut state, &unrelated_success, &mut registry, &mut actions);
+        assert_eq!(window.visit, old_scope);
+        assert_eq!(window.editor_id, editor_id);
+        assert!(window.loaded && window.waiting && pre_login_public.upgrade().is_some());
+        assert!(window.ticket.is_none() && window.pending.is_none());
+        let (loads, public) = reopen_review_commands(&mut rx, 17);
+        assert_eq!((loads, public.len()), (0, 0));
     }
 
     #[test]
