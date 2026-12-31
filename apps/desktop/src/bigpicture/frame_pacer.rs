@@ -356,13 +356,20 @@ impl RepaintPlan {
 
     /// Apply this repaint plan to an `egui::Context`.
     pub fn apply(self, ctx: &egui::Context) {
+        self.apply_root_backdrop_at(ctx, Instant::now(), false);
+    }
+
+    pub(super) fn apply_root_backdrop_at(self, ctx: &egui::Context, now: Instant, backdrop_only: bool) {
         // Rendering time counts towards the current frame's cap. After a
         // late finish yield to the compositor callback immediately; never
         // append a full wait or wake a parked root to maintain a phase.
         let remaining = if self == Self::ImmediateNextFrame {
-            FRAME_CAP_WAIT.get().and_then(|budget| budget.remaining_at(Instant::now()))
+            FRAME_CAP_WAIT.get().and_then(|budget| budget.remaining_at(now))
         } else { None };
         match self.effective_delay(remaining) {
+            // A background-only continuation has one more sample to paint, not two.
+            // A positive due-now delay avoids egui's automatic extra zero-delay pass.
+            Some(d) if d.is_zero() && backdrop_only => ctx.request_repaint_after(Duration::from_nanos(1)),
             Some(d) if d.is_zero() => ctx.request_repaint(),
             Some(d) => ctx.request_repaint_after(d),
             None => {}
@@ -514,6 +521,14 @@ impl FramePacerState {
     /// Record a repaint reason observed during the current frame.
     pub fn mark_reason(&mut self, reason: RepaintReason) {
         self.active_reasons.insert(reason);
+    }
+
+    /// Merge a visible ROOT backdrop into this frame; preserve any foreground
+    /// input/animation owner's ordinary immediate callback semantics.
+    pub(super) fn mark_root_backdrop_animation(&mut self) -> bool {
+        let sole_immediate_reason = !self.active_reasons.has_immediate();
+        self.mark_reason(RepaintReason::ActiveAnimation);
+        sole_immediate_reason
     }
 
     /// Schedule a top-bar clock rollover wakeup at the next minute boundary
