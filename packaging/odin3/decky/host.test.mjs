@@ -529,6 +529,192 @@ test("DKY-06 applies bounded themeCss into #aurora-theme on boot and live update
   assert.equal(styleEl.textContent.length, 32768, "non-string themeCss must be ignored");
 });
 
+test("DKY-06 style.css uses rem font sizes and scales cleanly across 100%/125%/150%/100% in zh/en pages", async t => {
+  const makeThemeCss = pct => {
+    const scale = (pct / 100).toFixed(2);
+    return `:root { --aurora-ui-scale-pct: ${pct}%; --aurora-ui-scale: ${scale}; }\n`
+      + `html { font-size: ${pct}%; }\n`
+      + "body { font-size: inherit; }\n";
+  };
+
+  const expectedRemRules = [
+    {
+      name: "root containers",
+      selector: ".plugin-content, .dfl-layer, #toast, .aurora-toast, #root > [role=alert]",
+      declPattern: /\bfont:\s*([0-9.]+)rem\/1\.42\b/,
+      rem: 1,
+    },
+    {
+      name: "hints",
+      selector: ":is(.plugin-content, .dfl-layer) :where(.dfl-hints)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 0.875,
+    },
+    {
+      name: "section title",
+      selector: ":is(.plugin-content, .dfl-layer) :where(.dfl-section-title)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 1,
+    },
+    {
+      name: "header",
+      selector: ":is(.plugin-content, .dfl-layer) :where(.dfl-header)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 1.3125,
+    },
+    {
+      name: "description",
+      selector: ":is(.plugin-content, .dfl-layer) :where(.dfl-description)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 0.9375,
+    },
+    {
+      name: "slider notches",
+      selector: ":is(.plugin-content, .dfl-layer) :where(.dfl-notches)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 0.875,
+    },
+    {
+      name: "toast body",
+      selector: ".aurora-toast :where(.aurora-toast-body)",
+      declPattern: /\bfont-size:\s*([0-9.]+)rem\b/,
+      rem: 0.9375,
+    },
+  ];
+
+  const extractRuleBody = (css, selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const match = css.match(new RegExp(`(?:^|\\n)${escaped}\\s*\\{([^}]*)\\}`));
+    assert.ok(match, `missing CSS rule block for selector: ${selector}`);
+    return match[1];
+  };
+
+  const locales = [
+    {
+      language: "schinese",
+      sectionTitle: "显示与无障碍",
+      label: "界面文字缩放",
+      description: "调整全局字体缩放比例时，插件正文、描述、弹窗与提示应同步缩放并保持自动换行。",
+      button: "打开校准弹窗",
+      modalHeader: "缩放预览弹窗",
+      toastTitle: "文字缩放已更新",
+      toastBody: "当前插件面板与提示已同步缩放",
+    },
+    {
+      language: "english",
+      sectionTitle: "Display & Accessibility",
+      label: "UI Text Scale",
+      description: "Plugin body copy, descriptions, modals, and toasts must scale together with overflow wrapping.",
+      button: "Open Preview Modal",
+      modalHeader: "Scale Preview Modal",
+      toastTitle: "Text Scale Updated",
+      toastBody: "Active plugin panel and toast scaled together",
+    },
+  ];
+
+  for (const locale of locales) {
+    await t.test(`scale chain (${locale.language})`, async st => {
+      const {bridge, api, document, rootEl} = await bootHost(st, {
+        bootExtra: {
+          language: locale.language,
+          themeCss: makeThemeCss(100),
+        },
+        pluginFactory: env => () => ({
+          content: env.SP_REACT.createElement(
+            env.DFL.PanelSection,
+            {title: locale.sectionTitle},
+            env.SP_REACT.createElement(
+              env.DFL.ButtonItem,
+              {
+                label: locale.label,
+                description: locale.description,
+                onClick: () => env.DFL.showModal(
+                  env.SP_REACT.createElement(
+                    env.DFL.ModalRoot,
+                    null,
+                    env.SP_REACT.createElement(env.DFL.DialogHeader, null, locale.modalHeader),
+                    env.SP_REACT.createElement(env.DFL.DialogBody, null, locale.description),
+                  ),
+                ),
+              },
+              locale.button,
+            ),
+          ),
+        }),
+      });
+
+      const styleNodes = document.head.querySelectorAll("style");
+      assert.equal(styleNodes.length, 2, "head must contain base style.css followed by #aurora-theme");
+      const baseCss = styleNodes[0].textContent;
+      const themeStyle = styleNodes[1];
+      assert.equal(themeStyle.id, "aurora-theme");
+
+      // No hardcoded px font/font-size declarations anywhere in host style.css.
+      assert.equal(
+        /\bfont(?:-size)?\s*:[^;]*\b\d+(?:\.\d+)?px\b/i.test(baseCss),
+        false,
+        "style.css must not hardcode px font sizes",
+      );
+
+      // Verify all 7 typography rules use exact rem values and preserve wrap/scroll layout.
+      const parsedRems = new Map();
+      for (const rule of expectedRemRules) {
+        const body = extractRuleBody(baseCss, rule.selector);
+        assert.equal(/\bfont(?:-size)?\s*:[^;]*\b\d+(?:\.\d+)?px\b/i.test(body), false, `${rule.name} must not use px`);
+        const match = body.match(rule.declPattern);
+        assert.ok(match, `${rule.name} must declare rem font size`);
+        const remValue = Number(match[1]);
+        assert.equal(remValue, rule.rem, `${rule.name} rem value mismatch`);
+        parsedRems.set(rule.name, remValue);
+      }
+
+      const rootRuleBody = extractRuleBody(baseCss, expectedRemRules[0].selector);
+      assert.match(rootRuleBody, /\boverflow-wrap:\s*anywhere\b/);
+      assert.match(extractRuleBody(baseCss, ":is(.plugin-content, .dfl-layer) :where(.dfl-button, .dfl-input)"), /\bfont:\s*inherit\b/);
+      assert.match(extractRuleBody(baseCss, ".aurora-toast-clickable"), /\bfont:\s*inherit\b/);
+      assert.match(extractRuleBody(baseCss, ".plugin-content"), /\boverflow:\s*hidden auto\b/);
+      assert.match(extractRuleBody(baseCss, ".dfl-layer .dfl-card"), /\boverflow:\s*hidden auto\b/);
+
+      // Render modal (.dfl-layer/.dfl-header) and toast (.aurora-toast/.aurora-toast-body) in active DOM.
+      const openBtn = rootEl.querySelector("button.dfl-button");
+      assert.ok(openBtn, "plugin button must render");
+      openBtn.click();
+      api.toaster.toast({title: locale.toastTitle, body: locale.toastBody, duration: 5000});
+      await settle();
+
+      assert.ok(rootEl.querySelector(".plugin-content"), "plugin container must be mounted");
+      assert.ok(rootEl.querySelector(".dfl-section-title")?.textContent.includes(locale.sectionTitle));
+      assert.ok(rootEl.querySelector(".dfl-description")?.textContent.includes(locale.description));
+      assert.ok(document.querySelector(".dfl-layer")?.querySelector(".dfl-header")?.textContent.includes(locale.modalHeader));
+      assert.ok(rootEl.querySelector(".aurora-toast")?.querySelector(".aurora-toast-body")?.textContent.includes(locale.toastBody));
+
+      // Drive root html font-size across 100% -> 125% -> 150% -> 100% and check effective px sizes.
+      for (const pct of [100, 125, 150, 100]) {
+        bridge.update({themeCss: makeThemeCss(pct)});
+        assert.equal(document.querySelectorAll("#aurora-theme").length, 1);
+        const htmlFontMatch = themeStyle.textContent.match(/html\s*\{\s*font-size:\s*(\d+)%;\s*\}/);
+        assert.ok(htmlFontMatch, `themeCss must set html font-size for ${pct}%`);
+        const activePct = Number(htmlFontMatch[1]);
+        assert.equal(activePct, pct);
+
+        const rootPx = 16 * (activePct / 100);
+        const expectedPx = {
+          "root containers": 16 * (pct / 100),
+          "hints": 14 * (pct / 100),
+          "section title": 16 * (pct / 100),
+          "header": 21 * (pct / 100),
+          "description": 15 * (pct / 100),
+          "slider notches": 14 * (pct / 100),
+          "toast body": 15 * (pct / 100),
+        };
+        for (const [name, rem] of parsedRems.entries()) {
+          assert.equal(rootPx * rem, expectedPx[name], `${name} computed px at ${pct}%`);
+        }
+      }
+    });
+  }
+});
+
 test("DKY-02 wires installLoopbackFetch, forwards http_chunk/http_close bridge frames, and disposes cleanly", async t => {
   const mockTransportPlugin = {
     name: "mock-loopback-transport",

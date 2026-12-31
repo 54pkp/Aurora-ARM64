@@ -74,7 +74,7 @@ html, body, #root {
 .plugin-content, .dfl-layer, #toast, .aurora-toast, #root > [role=alert] {
   color: var(--decky-text, var(--gpSystemLightestGrey, #dcdedf));
   color-scheme: dark;
-  font: 16px/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
+  font: 1rem/1.42 "Noto Sans CJK SC", "Noto Sans", "Microsoft YaHei", sans-serif;
   overflow-wrap: anywhere;
   box-sizing: border-box;
   -webkit-user-select: none;
@@ -114,19 +114,19 @@ html, body, #root {
   flex-wrap: wrap;
   gap: 10px;
   color: var(--dfl-muted);
-  font-size: 14px;
+  font-size: 0.875rem;
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-hints b) { color: var(--dfl-accent); }
 :is(.plugin-content, .dfl-layer) :where(.dfl-section-title) {
   padding: 9px 0 6px;
   color: var(--dfl-accent);
   font-weight: 650;
-  font-size: 16px;
+  font-size: 1rem;
   letter-spacing: .03em;
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-header) {
   margin-block: 0 12px;
-  font-size: 21px;
+  font-size: 1.3125rem;
   font-weight: 650;
 }
 .plugin-title-view {
@@ -164,7 +164,7 @@ html, body, #root {
 :is(.plugin-content, .dfl-layer) :where(.dfl-field[data-spacing=none]) { gap: 0; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-copy) { flex: 1 1 auto; }
 :is(.plugin-content, .dfl-layer) :where(.dfl-description) {
-  font-size: 15px;
+  font-size: 0.9375rem;
   color: var(--dfl-muted);
   margin-block-start: 3px;
 }
@@ -259,7 +259,7 @@ html, body, #root {
 :is(.plugin-content, .dfl-layer) :where(.dfl-notches) {
   display: flex;
   justify-content: space-between;
-  font-size: 14px;
+  font-size: 0.875rem;
   color: var(--dfl-muted);
 }
 :is(.plugin-content, .dfl-layer) :where(.dfl-notches i) {
@@ -416,6 +416,6 @@ html, body, #root {
   font-weight: 650;
 }
 .aurora-toast :where(.aurora-toast-body) {
-  font-size: 15px;
+  font-size: 0.9375rem;
   color: var(--dfl-muted, var(--gpSystemLightGrey, #8b929a));
 }
