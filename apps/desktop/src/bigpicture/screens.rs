@@ -4254,6 +4254,9 @@ pub(super) fn current_home_shared_post<'a>(state:&'a client::State,owner:model::
     login:u64,language:&str,event:Id)->Option<&'a client::feed::Post>{
     if login==0||state.launch_epoch!=login||!state.online()
         ||!crate::offline_ui::matches_session(state,Some(owner)){return None;}
+    // The hub's current exact answer has already retired any independently
+    // confirmed withdrawn status; no old preview or object anchor may use a
+    // remembered clone, neighboring post, or earlier Home answer.
     let feed=state.hub.home_activity(owner,language)?.as_ref().ok()?;
     let mut matches=feed.posts.iter().filter(|post|post.author!=0&&post.author!=owner
         &&state.friends.get(&post.author)==Some(&model::Relationship::Friend)
@@ -4541,6 +4544,20 @@ fn w52_shared_post_reader_revalidates_exact_unique_current_event() {
     assert!(current_home_shared_post(&duplicate,41,3,"english",event).is_none());
     let deleted=load(vec![]);
     assert!(current_home_shared_post(&deleted,41,3,"english",event).is_none());
+    // The real projection and opener see the same current answer after a
+    // single row is retired; keep an unrelated surviving source and never
+    // reuse the old card, preview, read/object focus or neighboring row.
+    let peer=Post{time:post.time+1,text:"Synthetic survivor".into(),..post.clone()};
+    let peer_event=home_activity_event_id(41,"english",&peer);
+    let retained=load(vec![peer.clone()]);
+    let super::steam_ui::home::HomeFriendActivity::Ready(retained_rows)=
+        home_friends_activity(&retained,Some(41),"english") else{panic!("retired projection")};
+    assert_eq!(retained_rows.len(),1);
+    assert_eq!(retained_rows[0].focus_id,peer_event);
+    assert!(retained_rows[0].objects.iter().all(|object|object.focus_id!=target.focus_id));
+    assert!(current_home_shared_post(&retained,41,3,"english",event).is_none());
+    assert!(home_readonly_shared_post_page(&retained,41,event,target.focus_id,3,9,"english").is_none());
+    assert!(current_home_shared_post(&retained,41,3,"english",peer_event).is_some());
     let super::steam_ui::home::HomeFriendActivity::Ready(rows)=home_friends_activity(&duplicate,Some(41),"english")
         else{panic!("duplicate fixture feed")};
     assert!(rows[0].objects.iter().all(|o|o.target!=super::steam_ui::home::HomeActivityTarget::Post));

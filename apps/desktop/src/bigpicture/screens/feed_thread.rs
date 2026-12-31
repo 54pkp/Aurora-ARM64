@@ -147,6 +147,7 @@ struct Reader {
     rows: Vec<FriendThreadComment>,
     cursor: Option<FriendThreadCursor>,
     pending: Option<HomeFriendThreadPending>,
+    pending_home_snapshot: Option<client::hub::HomeStatusSnapshot>,
     history_reveal: HistoryReveal,
     access: Option<HomeFriendThreadAccess>,
     revision: u64,
@@ -298,6 +299,29 @@ type Stored = Arc<Mutex<Reader>>;
 
 // Context::viewport_id takes the context lock; never call it from data/data_mut.
 fn key(viewport: egui::ViewportId) -> Id { Id::new(("native-home-status-reader", viewport)) }
+
+
+fn retire_withdrawn_route(bp:&mut BigPicture,ctx:&Context,origin:Origin,screen:Id,was_editing:bool) {
+    origin.back_witness(ctx,false);
+    let parked=park_key(ctx);
+    let stored=key(ctx.viewport_id());
+    ctx.data_mut(|d|{
+        if d.get_temp::<Arc<ParkedReply>>(parked).is_some_and(|p|
+            p.origin.owner==origin.owner && p.origin.event==origin.event
+            && p.origin.launch==origin.launch && p.origin.login==origin.login
+            && p.origin.language==origin.language){
+            d.remove::<Arc<ParkedReply>>(parked);
+        }
+        d.remove::<Stored>(stored);
+    });
+    if was_editing {
+        ctx.input_mut(|i|i.events.retain(|e|!matches!(e,
+            egui::Event::Text(_)|egui::Event::Ime(_)|egui::Event::Paste(_)
+            |egui::Event::Copy|egui::Event::Cut)));
+    }
+    focus_reading_heading(bp,screen);
+    ctx.request_repaint();
+}
 
 fn saved(ctx:&Context)->Option<Stored> {
     let slot=key(ctx.viewport_id());
@@ -479,7 +503,7 @@ pub(super) fn open(
     let key = key(ui.ctx().viewport_id());
     ui.ctx().data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
-        history_reveal: HistoryReveal::default(),
+        pending_home_snapshot:None, history_reveal: HistoryReveal::default(),
         access: None, revision: 0, actions:Actions::default(), intent:None,
         resume, suspended:None, editor_scroll:None, scale:f.s,
     }))));
@@ -536,6 +560,7 @@ impl Reader {
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
+        self.pending_home_snapshot=None;
         self.history_reveal = HistoryReveal::default();
         self.access = None;
         self.stage = stage;
@@ -560,6 +585,11 @@ impl Reader {
         self.intent=None;
         let wake = ctx.clone();
         self.pending = f.app.client.try_read_home_friend_thread(&self.visit, cursor, move || wake.request_repaint());
+        // Same synchronous UI admission; bind the actual returned attempt
+        // and current answer, rather than a guessed ordinal or a later feed.
+        self.pending_home_snapshot=self.pending.as_ref().and_then(|pending|
+            f.app.state.hub.home_status_snapshot(self.origin.owner,self.origin.launch,self.origin.language,
+                self.visit.target(),pending.attempt()));
         if self.pending.is_none() {
             self.set_failed(Stage::Unknown);
         } else {
@@ -569,14 +599,21 @@ impl Reader {
         ctx.request_repaint();
     }
 
-    fn poll(&mut self) -> Option<HistoryReveal> {
+    fn poll(&mut self, f:&mut Frame) -> Option<(HistoryReveal,bool)> {
         let reply = self.pending.as_mut().and_then(HomeFriendThreadPending::poll)?;
         let ticket = self.pending.take()?;
+        let snapshot=self.pending_home_snapshot.take();
+        let mut withdrawn=false;
         let reveal = std::mem::take(&mut self.history_reveal);
         let older = self.stage == Stage::LoadingOlder;
         self.revision = self.revision.saturating_add(1);
         match reply {
             HomeFriendThreadReply::Receipt(receipt, access) if access.is_current() => {
+                // The caller just revalidated current visible source/family
+                // and visit. Only an exact parent negative receipt may retire
+                // the exact Home snapshot captured with this pending attempt.
+                withdrawn=snapshot.as_ref().is_some_and(|snapshot|
+                    f.app.state.hub.retire_home_status(snapshot,&receipt,self.visit.target(),ticket.attempt()));
                 match receipt.into_current(Some((self.visit.target(), ticket.attempt()))) {
                     Some(Ok(page)) if (!page.confirmed_empty || (!older && page.comments.is_empty() && page.next.is_none()))
                         && can_append(&self.rows, &page.comments) =>
@@ -623,7 +660,7 @@ impl Reader {
             }
             _ => self.set_failed(Stage::Unknown),
         }
-        Some(reveal)
+        Some((reveal,withdrawn))
     }
 
     fn cancel_action(&mut self,ctx:&Context)->Id {
@@ -755,7 +792,7 @@ impl Reader {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn page(
-    bp: &mut BigPicture, ui: &mut Ui, f: &Frame, top: f32, owner: model::SteamId,
+    bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: model::SteamId,
     event: Id, object: Id, launch: u64, login: u64, language: &'static str,
 ) -> f32 {
     let origin = Origin { owner, event, object, launch, login, language, reader_epoch: bp.page_focus_epoch };
@@ -842,13 +879,22 @@ pub(super) fn page(
         if previous == Stage::LoadingOlder {
             reader.history_reveal.observe(history_anchor_focused(bp, screen), manual_scroll);
         }
-        let receipt_reveal = reader.poll();
+        let was_editing=reader.actions.editor.is_some();
+        let receipt_reveal = reader.poll(f);
+        if receipt_reveal.as_ref().is_some_and(|(_,withdrawn)|*withdrawn) {
+            // The old card, all of its object routes, and the reader's return
+            // anchor have lost their exact source. Do not paint its prefix or
+            // replay input/parked draft on the replacement frame.
+            reader.set_failed(Stage::Unavailable);
+            retire_withdrawn_route(bp,ui.ctx(),origin,screen,was_editing);
+            return status_thread::draw(bp,ui,f,top,screen,reader.revision,Stage::Unavailable,&[],false,false).0;
+        }
         if could_post && reader.actions.availability.0 != Some(true)
             && revoked_reply_focus(screen, bp.focus.current)
         {
             focus_reading_heading(bp, screen);
         }
-        if let Some(reveal) = receipt_reveal {
+        if let Some((reveal,_)) = receipt_reveal {
             keep_reading_position = apply_history_receipt_focus(bp, ui.ctx(), screen,
                 (previous, previous_count), reader.stage, &reader.rows, reveal);
         }
@@ -1044,6 +1090,38 @@ mod tests {
         }
         assert_eq!(ctx.data(|data| data.get_temp::<u32>(root_key)), Some(1));
         assert_eq!(ctx.data(|data| data.get_temp::<u32>(secondary_key)), Some(2));
+    }
+
+
+    #[test]
+    fn w53_m35k_withdrawn_home_route_retires_old_focus_and_exact_parked_draft() {
+        let ctx=Context::default();
+        let mut bp=BigPicture::default();
+        let event=Id::new("synthetic status");
+        let origin=Origin{owner:7,event,object:home::status_thread_object(event),launch:2,login:3,
+            language:"english",reader_epoch:4};
+        let peer=Origin{event:event.with("other"),object:Id::new("peer"),..origin};
+        let parked=|origin|Arc::new(ParkedReply{origin,home_epoch:3,family:9,
+            text:"synthetic draft".into(),cursor:None,scroll:ThreadScroll{pos:0.0,target:0.0,scale:1.0}});
+        let mut checked=None;
+        let mut out=ctx.run_ui(Default::default(),|ui|{
+            let ctx=ui.ctx();
+            let screen=origin.screen(ctx.viewport_id());
+            let key=park_key(ctx);
+            bp.focus.current=Some(screen.with(("thread-action-card","confirm")));
+            bp.recording_fresh_a=true;
+            ctx.data_mut(|d|d.insert_temp(key,parked(origin)));
+            retire_withdrawn_route(&mut bp,ctx,origin,screen,false);
+            let own_retired=ctx.data(|d|d.get_temp::<Arc<ParkedReply>>(key)).is_none();
+            let focused=bp.focus.current==Some(screen.with("heading"))&&!bp.recording_fresh_a;
+            ctx.data_mut(|d|d.insert_temp(key,parked(peer)));
+            retire_withdrawn_route(&mut bp,ctx,origin,screen,false);
+            let peer_preserved=ctx.data(|d|d.get_temp::<Arc<ParkedReply>>(key))
+                .is_some_and(|p|p.origin==peer);
+            checked=Some((own_retired,focused,peer_preserved));
+        });
+        crate::test_textures::finish_frame(&ctx,&mut out);
+        assert_eq!(checked,Some((true,true,true)));
     }
 
     #[test]

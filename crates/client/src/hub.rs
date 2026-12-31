@@ -870,6 +870,15 @@ impl HomeActivityAnswer {
     fn revoke(&self){self.live.store(false,Ordering::Release);}
 }
 
+/// Opaque identity of a successful exact live Home answer. The reader
+/// captures it when its existing attempt is admitted; it cannot create a
+/// command or revive a newer/retired answer.
+#[derive(Clone)]
+pub struct HomeStatusSnapshot {
+    owner:SteamId,login:u64,language:String,live:Arc<AtomicBool>,
+    target:crate::feed::FriendStatusThread,attempt:u64,
+}
+
 /// At most one live language/read for the current Home presentation. The
 /// legacy fixture cache is separate and never a live account fallback.
 #[derive(Debug,Clone,Default)]
@@ -947,6 +956,36 @@ impl HomeActivityBook {
         // A success, including an empty feed, replaces the whole prior answer;
         // errors replace it too rather than keeping revoked or expired text.
         self.replace_answer(result.clone(),now);
+    }
+    fn status_snapshot(&self,owner:SteamId,login:u64,language:&str,
+        target:&crate::feed::FriendStatusThread,attempt:u64,now:Instant)->Option<HomeStatusSnapshot>{
+        if attempt==0 || !self.matches(owner,login) || self.language.as_deref()!=Some(language){return None;}
+        let answer=self.answer.as_ref()?;
+        if answer.remaining(now).is_none() || answer.result.is_err(){return None;}
+        Some(HomeStatusSnapshot{owner,login,language:language.to_owned(),live:answer.live.clone(),
+            target:target.clone(),attempt})
+    }
+    fn retire_status(&mut self,source:&HomeStatusSnapshot,receipt:&crate::feed::FriendThreadReceipt,
+        target:&crate::feed::FriendStatusThread,attempt:u64,now:Instant)->bool{
+        if source.attempt!=attempt || &source.target!=target || !self.matches(source.owner,source.login)
+            || self.language.as_deref()!=Some(source.language.as_str()){return false;}
+        let Some(answer)=self.answer.as_mut().filter(|a|a.remaining(now).is_some()
+            && Arc::ptr_eq(&a.live,&source.live)) else{return false;};
+        let Ok(feed)=&mut answer.result else{return false;};
+        let mut matches=feed.posts.iter().enumerate().filter(|(_,post)|
+            receipt.matches_current_home_withdrawal(target,attempt,source.owner,source.login,&source.language,post));
+        let Some((index,_))=matches.next() else{return false;};
+        if matches.next().is_some(){return false;} // ambiguity is not a retirement proof
+        drop(matches);
+        feed.posts.remove(index);
+        // Revoke previous cloned read witnesses without refreshing the TTL or
+        // changing its surviving rows/order/next cursor. An older in-flight
+        // refresh cannot restore the withdrawn row. Only a later genuinely
+        // admitted, verified feed read may do that; no new request is sent.
+        answer.revoke();
+        answer.live=Arc::new(AtomicBool::new(true));
+        if let Some(pending)=self.pending.take(){pending.cancel();}
+        true
     }
     fn read(&self,owner:SteamId,language:&str,now:Instant)->Option<&HomeActivityResult>{
         let a=self.authority.as_ref()?;
@@ -1147,8 +1186,22 @@ impl Cache {
         self.fixture_home_activity.get(&(owner,language.to_owned()))
             .filter(|a|a.remaining(now).is_some()).map(|a|&a.result)
     }
+    pub fn home_status_snapshot(&self,owner:SteamId,login:u64,language:&str,
+        target:&crate::feed::FriendStatusThread,attempt:u64)->Option<HomeStatusSnapshot>{
+        self.home_activity.status_snapshot(owner,login,language,target,attempt,Instant::now())
+    }
+    /// Consume only an exact, currently admitted reader's negative receipt.
+    /// This is local projection retirement; never sends a CM mutation.
+    pub fn retire_home_status(&mut self,source:&HomeStatusSnapshot,receipt:&crate::feed::FriendThreadReceipt,
+        target:&crate::feed::FriendStatusThread,attempt:u64)->bool{
+        self.home_activity.retire_status(source,receipt,target,attempt,Instant::now())
+    }
     pub fn begin_home_activity(&mut self,owner:u64,login:u64,language:&str,explicit:bool)->Option<Request>{
         self.home_activity.begin(owner,login,language,explicit,Instant::now()).map(Request::ScopedHomeActivity)
+    }
+    #[cfg(test)]
+    pub(crate) fn begin_home_activity_fixture_at(&mut self,owner:u64,login:u64,language:&str,now:Instant)->Option<Request>{
+        self.home_activity.begin(owner,login,language,true,now).map(Request::ScopedHomeActivity)
     }
     pub fn home_activity_wake(&self,owner:u64,language:&str)->Option<Duration>{
         self.home_activity.wake(owner,language,Instant::now())

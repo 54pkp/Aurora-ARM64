@@ -279,6 +279,9 @@ pub struct FriendThreadReceipt {
     owner: FriendStatusThread,
     attempt: u64,
     result: Result<FriendThreadPage, FriendThreadReadError>,
+    // Proven only by the exact successful parent status response, not by
+    // request failure or any comment/permission result. Never a write grant.
+    confirmed_withdrawal: bool,
 }
 
 impl FriendThreadReceipt {
@@ -292,6 +295,24 @@ impl FriendThreadReceipt {
             return None;
         }
         Some(self.result)
+    }
+
+    /// A semantic negative receipt, deliberately separate from Unavailable
+    /// (which remains the same reader-facing error for all other consumers).
+    /// Only the signed Home cache can apply it to a currently verified row.
+    pub(crate) fn matches_current_home_withdrawal(&self, current:&FriendStatusThread,
+        attempt:u64, viewer:SteamId, login:u64, language:&str, post:&super::Post) -> bool {
+        let target=&self.owner;
+        self.confirmed_withdrawal && matches!(&self.result,Err(FriendThreadReadError::Unavailable))
+            && attempt!=0 && self.attempt==attempt && target==current
+            && target.view.viewer==viewer && target.view.login_generation==login
+            && target.view.link_generation==login && target.view.language==language
+            && post.kind==super::PostKind::Status && post.author==target.actor && post.app_id==target.app
+            && post.status_thread_source.as_ref().is_some_and(|source| source.actor==target.actor
+                && source.app==target.app && source.post_id==target.post_id
+                && matches!(&source.feed,Some((owner,lang)) if *owner==viewer && lang==language))
+            && StatusThreadSource::from_control(post.author,post.app_id,&post.url)
+                .is_some_and(|source|source.post_id==target.post_id)
     }
 }
 
@@ -374,6 +395,14 @@ fn thread_request(target: &FriendStatusThread, start: i32) -> GetThread {
         include_deleted: Some(false),
         oldest_first: Some(false),
     }
+}
+
+fn exact_withdrawn_status(post:&CPlayerGetPostedStatusResponse,target:&FriendStatusThread)->bool {
+    post.deleted==Some(true)
+        && post.accountid==Some(model::steam_id_to_account(target.actor))
+        && post.postid==Some(u64::from(target.post_id))
+        // Unlike an ordinary zero-app locator, absence is not deletion proof.
+        && post.appid==Some(target.app)
 }
 
 fn verify_visible_status(
@@ -545,12 +574,13 @@ fn checked_page(
     Ok(FriendThreadPage { comments, confirmed_empty: cursor.is_none() && total == 0, next, action_state })
 }
 
-async fn read_scoped<Check, Status, StatusFut, Thread, ThreadFut>(
+async fn read_scoped_with_withdrawal<Check, Status, StatusFut, Thread, ThreadFut>(
     target: &FriendStatusThread,
     cursor: Option<&FriendThreadCursor>,
     live: Check,
     read_status: Status,
     read_thread: Thread,
+    withdrawn: impl FnOnce(),
 ) -> Result<FriendThreadPage, Failure>
 where
     Check: Fn() -> bool,
@@ -574,7 +604,11 @@ where
     if !live() {
         return Err(Failure::Retired);
     }
-    verify_visible_status(post?, target)?;
+    let post=post?;
+    if exact_withdrawn_status(&post,target) {
+        withdrawn();
+    }
+    verify_visible_status(post, target)?;
     let start = cursor.map_or(0, |page| page.start);
     if !live() {
         return Err(Failure::Retired);
@@ -595,6 +629,18 @@ where
     result
 }
 
+#[cfg(test)]
+async fn read_scoped<Check, Status, StatusFut, Thread, ThreadFut>(
+    target:&FriendStatusThread,cursor:Option<&FriendThreadCursor>,live:Check,
+    read_status:Status,read_thread:Thread,
+)->Result<FriendThreadPage,Failure>
+where Check:Fn()->bool, Status:FnOnce(CPlayerGetPostedStatusRequest)->StatusFut,
+    StatusFut:Future<Output=Result<CPlayerGetPostedStatusResponse,Failure>>,
+    Thread:FnOnce(GetThread)->ThreadFut,ThreadFut:Future<Output=Result<WirePage,Failure>>,
+{
+    read_scoped_with_withdrawal(target,cursor,live,read_status,read_thread,||{}).await
+}
+
 /// Read one page over the actor's existing connection, off the paint path.
 /// The callback samples the current visible/authorized target and the active
 /// page attempt. Rotate the attempt for each new load. No retry or caching.
@@ -608,14 +654,15 @@ pub async fn read_friend_status_thread(
     let viewer = target.view.viewer;
     let live = || attempt != 0 && !conn.is_closed() && conn.is_logged_on() && conn.steam_id() == viewer
         && current().is_some_and(|(owner, id)| owner == *target && id == attempt);
-    let result = read_scoped(target, cursor, live,
+    let mut confirmed_withdrawal=false;
+    let result = read_scoped_with_withdrawal(target, cursor, live,
         |req| async move { cm_read(conn, viewer, POST_METHOD, &req).await },
         |req| async move {
             let on_timeout = if cursor.is_some() { Failure::OlderPageTimeout } else { Failure::Unverified };
             cm_read_with_timeout(conn, viewer, THREAD_METHOD, &req, on_timeout).await
-        },
+        }, || confirmed_withdrawal=true,
     ).await;
-    FriendThreadReceipt { owner: target.clone(), attempt, result }
+    FriendThreadReceipt { owner: target.clone(), attempt, result, confirmed_withdrawal }
 }
 
 #[cfg(test)]
@@ -981,11 +1028,99 @@ mod tests {
         assert_eq!(count.get(), 0);
     }
 
+
+    async fn scoped_withdrawal_fixture(exact:&FriendStatusThread, attempt:u64,
+        status_reply:Result<CPlayerGetPostedStatusResponse,Failure>,
+        comment_reply:Result<WirePage,Failure>,
+    )->FriendThreadReceipt {
+        let mut confirmed_withdrawal=false;
+        let result=read_scoped_with_withdrawal(exact,None,||true,|_|ready(status_reply),
+            |_|ready(comment_reply),||confirmed_withdrawal=true).await;
+        FriendThreadReceipt{owner:exact.clone(),attempt,result,confirmed_withdrawal}
+    }
+
+    #[tokio::test]
+    async fn w53_m35k_exact_parent_withdrawal_retires_only_current_home_row(){
+        let other_friend=model::account_to_steam_id(24);
+        let selected=home_status(101,"synthetic target");
+        let other=home_status(102,"synthetic same friend");
+        let peer=super::super::Post{author:other_friend,kind:super::super::PostKind::Status,
+            text:"synthetic peer".into(),..Default::default()};
+        let original=super::super::Feed {posts:vec![selected.clone(),other.clone(),peer.clone()],next:17};
+        let mut state=current_home_with(original.posts.clone());
+        let login=view().login_generation;
+        let exact=FriendStatusThread::from_current_home_activity(view(),&state,
+            &state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap().posts[0]).unwrap();
+        let attempt=71;
+        let snapshot=state.hub.home_status_snapshot(viewer(),login,"english",&exact,attempt).unwrap();
+        assert!(state.hub.home_status_snapshot(viewer(),login,"french",&exact,attempt).is_none());
+        assert!(state.hub.home_status_snapshot(actor(),login,"english",&exact,attempt).is_none());
+        assert!(state.hub.home_status_snapshot(viewer(),login+1,"english",&exact,attempt).is_none());
+        // Identical generic reader-facing Unavailable or malformed parent
+        // cannot be reinterpreted as withdrawal across the cache boundary.
+        for status_reply in [
+            Err(Failure::Unavailable),
+            Err(Failure::Unverified),
+            Ok(status()), // comment-only unavailable
+            Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),postid:Some(102),..status()}),
+            Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),appid:Some(43),..status()}),
+            Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),appid:None,..status()}),
+            Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),accountid:Some(0),..status()}),
+        ] {
+            let receipt=scoped_withdrawal_fixture(&exact,attempt,status_reply,Err(Failure::Unavailable)).await;
+            assert!(!receipt.confirmed_withdrawal);
+            assert!(!state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt));
+            assert_eq!(state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap().posts.len(),3);
+        }
+        let live=Cell::new(true);
+        let mut late=false;
+        let retired=read_scoped_with_withdrawal(&exact,None,||live.get(),|_|{
+            live.set(false);ready(Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),..status()}))
+        },|_|ready(Err(Failure::Unavailable)),||late=true).await;
+        assert!(matches!(retired,Err(Failure::Retired)) && !late);
+
+        let mut confirmed_withdrawal=false;
+        let result=read_scoped_with_withdrawal(&exact,None,||true,
+            |_|ready(Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),..status()})),
+            |_| -> std::future::Ready<Result<WirePage,Failure>>{panic!("a withdrawn parent must not read comments")},
+            ||confirmed_withdrawal=true).await;
+        let receipt=FriendThreadReceipt{owner:exact.clone(),attempt,result,confirmed_withdrawal};
+        assert!(confirmed_withdrawal && matches!(&receipt.result,Err(Failure::Unavailable)));
+        assert!(!state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt+1));
+        let mut wrong=exact.clone();wrong.view.reader_visit+=1;
+        assert!(!state.hub.retire_home_status(&snapshot,&receipt,&wrong,attempt));
+        // The already-admitted old refresh must not revive the withdrawn
+        // item after this negative proof. Synthetic time avoids waiting.
+        let t=std::time::Instant::now();
+        let crate::hub::Request::ScopedHomeActivity(old_refresh)=state.hub
+            .begin_home_activity_fixture_at(viewer(),login,"english",t+Duration::from_secs(6)).unwrap()
+            else{panic!("expected exact synthetic refresh")};
+        assert!(state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt));
+        let feed=state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap();
+        assert_eq!(feed.posts.iter().map(|post|post.text.as_str()).collect::<Vec<_>>(),
+            vec!["synthetic same friend","synthetic peer"]);
+        assert!(FriendStatusThread::from_current_home_activity(view(),&state,&selected).is_none());
+        assert!(!state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt));
+        state.apply(&crate::Event::Hub(crate::hub::Response::ScopedHomeActivity{
+            ticket:old_refresh,result:Ok(original.clone())}));
+        assert_eq!(state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap().posts.len(),2);
+        // Only a later actually admitted same-owner/language feed can restore.
+        let crate::hub::Request::ScopedHomeActivity(new_refresh)=state.hub
+            .begin_home_activity_fixture_at(viewer(),login,"english",t+Duration::from_secs(12)).unwrap()
+            else{panic!("expected later synthetic refresh")};
+        state.apply(&crate::Event::Hub(crate::hub::Response::ScopedHomeActivity{
+            ticket:new_refresh,result:Ok(original)}));
+        assert_eq!(state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap().posts.len(),3);
+        assert!(!state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt),
+            "an older verified deletion cannot overwrite a newer validated answer");
+    }
+
     #[test]
     fn w52_home_thread_receipt_matches_actual_viewer_friend_post_language_and_link() {
         let exact = target();
         let receipt = || FriendThreadReceipt {
             owner: exact.clone(), attempt: 13, result: checked_page(&exact, None, page(0, 0, vec![])),
+            confirmed_withdrawal:false,
         };
         for altered in [
             FriendStatusThread { view: FriendThreadView { viewer: actor(), ..exact.view.clone() }, ..exact.clone() },
@@ -1004,7 +1139,7 @@ mod tests {
         let exact = target();
         let receipt = || FriendThreadReceipt {
             owner: exact.clone(), attempt: 7,
-            result: checked_page(&exact, None, page(0, 1, vec![row(1)])),
+            result: checked_page(&exact, None, page(0, 1, vec![row(1)])),confirmed_withdrawal:false,
         };
         let mut other = exact.clone();
         other.view.reader_visit += 1;
