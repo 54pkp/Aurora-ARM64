@@ -3709,6 +3709,35 @@ mod row_renderer {
         }
     }
 
+    // Only a verified provider projection for the exact Feed cell carries
+    // this reason. Pending/unreadable rows use a different note; never
+    // infer a link from a disabled checkbox or a missing value.
+    fn linked_feed_matrix_reason(cells: &[Option<notifications::NotificationMatrixCell>; 3]) -> Option<&str> {
+        let feed = cells[2].as_ref()?;
+        let (category, column) = notification_provider::matrix_position(&feed.key)?;
+        (column == 2 && !feed.enabled
+            && cells.iter().enumerate().all(|(col, cell)| cell.as_ref().is_some_and(|cell|
+                notification_provider::matrix_position(&cell.key) == Some((category, col))))
+            && feed.note == t!("The Steam feed is required while pop-ups or mobile app notifications are on."))
+            .then_some(feed.note.as_str())
+    }
+
+    // Passive text below the unchanged control row. The band is deliberately
+    // not a new row ID or touch target and never expands any checkbox rect.
+    fn linked_feed_reason_height(note: Option<&egui::Galley>, scale: f32) -> f32 {
+        note.map_or(0.0, |g| g.size().y + 9.0 * scale)
+    }
+
+    fn paint_linked_feed_reason(p: &egui::Painter, row: Rect, card: Rect, label: Rect,
+        clip: Rect, note: std::sync::Arc<egui::Galley>, ink: Color32, scale: f32) {
+        let band = Rect::from_min_max(pos2(label.left(), row.bottom()),
+            pos2(label.right(), card.bottom()));
+        let clip = p.clip_rect().intersect(band).intersect(clip);
+        if clip.is_positive() {
+            p.with_clip_rect(clip).galley(pos2(band.left(), band.top() + 3.0 * scale), note, ink);
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum AudioBodyGroup { Output, Voice, General, Advanced }
 
@@ -3935,6 +3964,141 @@ mod row_renderer {
             }
         });
         crate::test_textures::finish_frame(&ctx, &mut frame);
+    }
+
+    #[test]
+    fn w53_m34u_linked_feed_reason_is_wrapped_passive_and_contact_safe() {
+        use notifications::NotificationLayoutRow as NoticeLayout;
+        use client::NotificationDelivery as Delivery;
+        use egui::{Event, Modifiers, PointerButton, Sense};
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.25, 1.42] {
+                    for text in [1.0, 1.5] {
+                        let ctx=egui::Context::default();
+                        ui::install_fonts(&ctx);
+                        let mut textures=crate::test_textures::FrameTextures::default();
+                        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1280.0,900.0));
+                        let whole=Rect::from_min_max(pos2(20.0,10.0),pos2(1240.0,880.0));
+                        let category=notification_provider::matrix_position("notif-account-2-1").unwrap().0;
+                        let id=Id::unique(("m34u-feed-contact",category));
+                        let scope=(7,9,4,egui::ViewportId::ROOT);
+                        let label="Gifts received / long localized category label ".repeat(2);
+                        let mut now=0.0;
+                        let mut point=pos2(0.0,0.0);
+                        let mut frame=|mask:Option<u32>,pending:bool,event:Option<bool>,active:bool,crop:bool,shift:f32| {
+                            now+=1.0/60.0;
+                            let events=event.map(|pressed|vec![Event::PointerMoved(point),Event::PointerButton {
+                                pos:point,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE,
+                            }]).unwrap_or_default();
+                            let source=[Delivery::Popup,Delivery::Mobile,Delivery::Feed];
+                            let mut rows=vec![NoticeLayout::Ordinary(Row::Info {
+                                label:notification_provider::matrix_labels(category).unwrap().1.into(),value:String::new(),
+                            })];
+                            for (col,channel) in source.into_iter().enumerate() {
+                                let on=mask.is_some_and(|mask|channel.enabled(mask));
+                                let linked=mask.is_some_and(|mask|channel.linked_feed(mask));
+                                let note=if pending {t!("Waiting for Steam to confirm this change.")}
+                                    else if mask.is_none(){t!("Unavailable")}
+                                    else if linked {t!("The Steam feed is required while pop-ups or mobile app notifications are on.")}
+                                    else {""};
+                                rows.push(NoticeLayout::Ordinary(toggle_enabled(
+                                    notification_provider::matrix_key(category,col).unwrap(),"Synthetic channel",note,on,
+                                    mask.is_some()&&!pending&&!linked,act(|_,_,_| panic!("no real write in fixture")))));
+                            }
+                            let projection=notifications::account_notification_layout(rows,true);
+                            let cells=projection.into_iter().find_map(|row|match row {
+                                NoticeLayout::Account{cells,..}=>Some(cells.map(Some)),_=>None,
+                            }).expect("exact current triple survives production projection");
+                            let expected=mask.is_some_and(|m|Delivery::Feed.linked_feed(m))&&!pending;
+                            let mut accepted=false;
+                            let mut note_span=None;
+                            let mut check_area=None;
+                            let mut out=ctx.run_ui(egui::RawInput {screen_rect:Some(screen),focused:true,
+                                time:Some(now),events,..Default::default()}, |ui| {
+                                let p=ui.painter();
+                                let probe=Rect::from_min_size(pos2(40.0,80.0+shift),vec2(550.0,44.0));
+                                let initial=settings_paint::account_email_matrix_geometry(probe,scale).unwrap();
+                                let title=layout_wrapped(p,&label,w::font(16.0*scale*text),
+                                    Color32::WHITE,initial.label.width(),usize::MAX);
+                                assert!(!title.elided && title.rows.len()>1);
+                                let row=Rect::from_min_size(probe.min,vec2(probe.width(),
+                                    (title.size().y+18.0*scale).max((46.0*scale).max(44.0))));
+                                let geometry=settings_paint::account_email_matrix_geometry(row,scale).unwrap();
+                                let reason=linked_feed_matrix_reason(&cells);
+                                assert_eq!(reason.is_some(),expected);
+                                let note=reason.map(|reason|layout_wrapped(p,reason,w::font(12.0*scale*text),
+                                    SpPalette::HIGH_EMPHASIS,geometry.label.width(),usize::MAX));
+                                let card=Rect::from_min_size(row.min,vec2(row.width(),row.height()
+                                    + linked_feed_reason_height(note.as_deref(),scale)));
+                                let clip=if crop {
+                                    whole.intersect(Rect::from_min_max(pos2(row.left(),row.bottom()+6.0*scale),
+                                        pos2(row.right(),card.bottom())))
+                                } else {whole};
+                                steam_skin_settings::paint_settings_field_card(p,card,false,scale);
+                                p.with_clip_rect(geometry.label.intersect(clip)).galley(geometry.label.min,
+                                    title,Color32::WHITE);
+                                if let Some(note)=note {
+                                    assert!(!note.elided);
+                                    note_span=Some(Rect::from_min_max(pos2(geometry.label.left(),row.bottom()),
+                                        pos2(geometry.label.right(),card.bottom())).intersect(clip));
+                                    paint_linked_feed_reason(p,row,card,geometry.label,clip,note,SpPalette::HIGH_EMPHASIS,scale);
+                                } else { assert_eq!(card,row); }
+                                let feed=geometry.cells[3];
+                                let cell=cells[2].as_ref().unwrap();
+                                let control=settings_paint::paint_account_notification_checkbox(p,feed,cell.on,cell.enabled,scale);
+                                check_area=Some(feed);
+                                assert!(feed.contains_rect(control));
+                                assert!(note_span.is_none_or(|band|!band.intersect(feed).is_positive()));
+                                if event.is_none() && shift==0.0 {point=feed.center();}
+                                let body=dropdowns::W21BodyInput {native:true,active,scrolling:false,
+                                    direction:None,clip,reveal:std::cell::Cell::new(None)};
+                                if cell.enabled && active && clip.contains_rect(feed) {
+                                    let response=ui.interact(feed,id,Sense::click());
+                                    let hit=Hit{focused:true,activated:response.clicked(),response:Some(response),glow:0.0};
+                                    let contact=notifications::account_matrix_contact(Some(scope),cell.on);
+                                    accepted=body.activate_scoped(ui,id,&hit,feed,Some(control),clip,contact)
+                                        ==dropdowns::W21BodyActivation::Pointer;
+                                } else {
+                                    let inactive=dropdowns::W21BodyInput {native:true,active:false,scrolling:false,
+                                        direction:None,clip,reveal:std::cell::Cell::new(None)};
+                                    let empty=Hit{focused:false,activated:false,response:None,glow:0.0};
+                                    inactive.activate_scoped(ui,id,&empty,feed,Some(control),clip,None);
+                                }
+                            });
+                            textures.finish(&mut out);
+                            let reason=t!("The Steam feed is required while pop-ups or mobile app notifications are on.");
+                            let actual=out.shapes.iter().find(|shape|matches!(&shape.shape,
+                                egui::Shape::Text(t) if t.galley.text()==reason && shape.clip_rect.is_positive()));
+                            assert_eq!(actual.is_some(),expected&&note_span.is_some_and(|r|r.is_positive()));
+                            if let Some(shape)=actual {
+                                let span=note_span.unwrap();
+                                assert!(span.contains_rect(shape.clip_rect));
+                                assert!(!shape.clip_rect.intersect(check_area.unwrap()).is_positive());
+                            }
+                            accepted
+                        };
+                        assert!(!frame(Some(0x01),false,None,true,false,0.0));
+                        assert!(!frame(Some(0x01),false,Some(true),true,false,0.0));
+                        assert!(!frame(Some(0x09),false,None,true,false,0.0));
+                        assert!(!frame(Some(0x09),false,Some(false),true,false,0.0));
+                        assert!(!frame(Some(0x03),false,None,true,true,0.0));
+                        assert!(!frame(None,false,None,true,false,0.0));
+                        assert!(!frame(Some(0x09),true,None,true,false,0.0));
+                        assert!(!frame(Some(0x01),false,None,true,false,0.0));
+                        assert!(!frame(Some(0x01),false,Some(true),true,false,0.0));
+                        assert!(!frame(Some(0x01),false,Some(false),true,false,150.0));
+                        assert!(!frame(Some(0x01),false,None,true,false,0.0));
+                        assert!(!frame(Some(0x01),false,Some(true),true,false,0.0));
+                        assert!(!frame(Some(0x01),false,None,false,true,0.0));
+                        assert!(!frame(Some(0x01),false,Some(false),true,false,0.0));
+                        assert!(!frame(Some(0x01),false,None,true,false,0.0));
+                        assert!(!frame(Some(0x01),false,Some(true),true,false,0.0));
+                        assert!(frame(Some(0x01),false,Some(false),true,false,0.0));
+                    }
+                }
+            });
+        }
     }
 
     #[test]
@@ -6201,8 +6365,13 @@ mod row_renderer {
                         let note_g=passive_note.map(|reason|layout_wrapped(&q,reason,field_note_font.clone(),
                             note_ink,geometry.label.width(),usize::MAX));
                         let note_h=note_g.as_ref().map_or(0.0,|g|g.size().y);
+                        let feed_note=linked_feed_matrix_reason(&cells).map(|reason|
+                            layout_wrapped(&q,reason,field_note_font.clone(),note_ink,
+                                geometry.label.width(),usize::MAX));
                         let h=field_height(label_g.size().y,note_h,note_g.is_some()).max((44.0*control_scale).max(44.0));
-                        let row=column.next(&mut y,h,row_gap);
+                        let extra=linked_feed_reason_height(feed_note.as_deref(),control_scale);
+                        let card=column.next(&mut y,h+extra,row_gap);
+                        let row=Rect::from_min_size(card.min,vec2(card.width(),h));
                         let Some(geometry)=settings_paint::account_email_matrix_geometry(row,control_scale)
                             else{continue;};
                         let mut cell_clip=row_clip;
@@ -6215,11 +6384,14 @@ mod row_renderer {
                             reserve=rect.height();
                             cell_clip=cell_clip.intersect(Rect::from_min_max(
                                 pos2(cell_clip.left(),rect.bottom()),cell_clip.max));
-                            if row.intersect(row_clip).is_positive(){
+                            if card.intersect(row_clip).is_positive(){
                                 sticky_header=Some((rect,headings.clone()));
                             }
                         }
-                        steam_skin_settings::paint_settings_field_card(&q,row,false,row_scale);
+                        steam_skin_settings::paint_settings_field_card(&q,card,false,row_scale);
+                        if let Some(note)=feed_note {
+                            paint_linked_feed_reason(&q,row,card,geometry.label,cell_clip,note,note_ink,control_scale);
+                        }
                         let gap=if note_g.is_some(){3.0*control_scale}else{0.0};
                         let top=geometry.label.center().y-(label_g.size().y+gap+note_h)*0.5;
                         let label_h=label_g.size().y;
