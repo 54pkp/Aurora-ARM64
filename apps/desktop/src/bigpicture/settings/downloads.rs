@@ -172,7 +172,8 @@ impl DownloadScope {
         }
         Self {
             owner, online, login_epoch,
-            epoch: previous.map_or(0, |old| old.epoch.wrapping_add(1)), expanded: false,
+            // Zero is never a live region request scope, including on first visit or wrap.
+            epoch: previous.map_or(1, |old| old.epoch.wrapping_add(1).max(1)), expanded: false,
             queue_origin: None, queue_epoch: 0, preference_origin: None, preference_epoch: 0,
         }
     }
@@ -2172,6 +2173,22 @@ mod extension_availability_tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn m36t_region_first_scope_and_rollover_keep_the_request_key_live() {
+        let first = DownloadScope::next(None, 17, true, 1);
+        assert_ne!(first.epoch, 0);
+        let key = "region-request:91:41";
+        assert_eq!(DownloadScope::next(Some(first), 17, true, 1).key(key), first.key(key));
+        let next_login = DownloadScope::next(Some(first), 17, true, 2);
+        assert_ne!(next_login.key(key), first.key(key));
+        let last = DownloadScope { epoch: u64::MAX, ..next_login };
+        let next = DownloadScope::next(Some(last), 18, true, 3);
+        assert_ne!(next.epoch, 0);
+        assert_ne!(next.key(key), last.key(key));
+        assert!(!DownloadScope::next(Some(next), 0, true, 0).region_ready());
+        assert!(!DownloadScope::next(Some(next), 18, false, 3).region_ready());
     }
 
     #[test]
