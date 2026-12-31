@@ -14801,22 +14801,23 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!cache.poll_checked(ui.ctx(), |key| key == &new));
         });
-        let id = cache.get_or_request(&new, |_| panic!("decoded again")).texture().unwrap().0;
-        assert!(out.textures_delta.set.iter().any(|(updated, _)| *updated == id));
-        textures.with_frame(&mut out, |frame, _| {
+        let id = textures.with_frame(&mut out, |frame, output| {
+            let id = cache.get_or_request(&new, |_| panic!("decoded again")).texture().unwrap().0;
+            assert!(output.textures_delta.set.iter().any(|(updated, _)| *updated == id));
             let image = frame.image(id).expect("authoritative thumbnail was uploaded");
             assert_eq!(image.pixels[0], Color32::BLUE);
+            id
         });
 
         late.unwrap().send(Ok(egui::ColorImage::filled([2, 2], Color32::RED))).unwrap();
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(!cache.poll_checked(ui.ctx(), |_| panic!("offscreen result admitted")));
         });
-        assert_eq!(cache.ready.len(), 1);
-        assert_eq!(cache.get_or_request(&new, |_| panic!()).texture().unwrap().0, id);
-        assert!(out.textures_delta.set.iter().all(|(updated, _)| *updated == egui::TextureId::default())
-            && !out.textures_delta.free.contains(&id));
-        textures.with_frame(&mut out, |frame, _| {
+        textures.with_frame(&mut out, |frame, output| {
+            assert_eq!(cache.ready.len(), 1);
+            assert_eq!(cache.get_or_request(&new, |_| panic!()).texture().unwrap().0, id);
+            assert!(output.textures_delta.set.iter().all(|(updated, _)| *updated == egui::TextureId::default())
+                && !output.textures_delta.free.contains(&id));
             let image = frame.image(id).expect("authoritative thumbnail remains resident");
             assert_eq!(image.pixels[0], Color32::BLUE);
         });

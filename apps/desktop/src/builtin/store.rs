@@ -5094,9 +5094,9 @@ fn w53_desktop_article_images_keep_height_and_stop_repainting_after_http_4xx() {
                 blocks(ui, &theme, &[Block::Image(URL.into())], 420.0);
                 measured=(middle-start,ui.cursor().min.y-middle);
             });
-            assert_eq!(*heights.get_or_insert(measured), measured);
-            assert_eq!(loader.calls.load(Ordering::Relaxed), 2);
             textures.with_frame(&mut out, |frame, output| {
+                assert_eq!(*heights.get_or_insert(measured), measured);
+                assert_eq!(loader.calls.load(Ordering::Relaxed), 2);
                 let unavailable = output.shapes.iter().filter(|shape| matches!(&shape.shape, egui::Shape::Text(text)
                     if text.galley.job.text == t!("Image unavailable"))).count();
                 assert_eq!(unavailable, if phase >= 2 { 2 } else { 0 });
