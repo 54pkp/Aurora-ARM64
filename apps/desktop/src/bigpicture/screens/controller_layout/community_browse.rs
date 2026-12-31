@@ -69,6 +69,39 @@ pub(super) fn catalog_empty_query_notice(query: &str, matched_rows: usize) -> bo
     query.split_whitespace().next().is_some() && matched_rows == 0
 }
 
+pub(super) fn community_empty_notice(
+    page: Option<&NativeCommunityPage>, failed_request: Option<bool>, query: &str,
+    matched_rows: usize, show_all: bool,
+) -> bool {
+    use crate::builtin::settings::NativeCommunityStatus as Status;
+    // Only a completed read establishes a result set. An unsearched, truly
+    // empty catalog already has its own message; only report a filtered-out
+    // subset if a nonempty remote page was actually hidden.
+    let Some(page) = page.filter(|p| p.status == Status::Ready && !p.more) else { return false; };
+    failed_request.is_none() && (catalog_empty_query_notice(query, matched_rows)
+        || (matched_rows == 0 && !show_all && !page.rows.is_empty()))
+}
+
+pub(super) fn declared_author_line(doc: &client::LayoutDocument) -> Option<String> {
+    // These are claims in the verified document, not account identity. Never
+    // project the remote catalog's numerical creator field into this line.
+    ["author_name", "author", "creator_name"].into_iter()
+        .filter_map(|key| doc.mappings().str(key))
+        .find_map(|raw| {
+            const MAX_AUTHOR_CHARS: usize = 256;
+            let mut chars = raw.chars();
+            let bounded: String = chars.by_ref().take(MAX_AUTHOR_CHARS).collect();
+            let cleaned = super::summary_caption(&bounded);
+            let author = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+            if author.is_empty() || author.starts_with('#')
+                || author.chars().filter(|c| !c.is_whitespace()).all(char::is_numeric) {
+                return None;
+            }
+            let tail = if chars.next().is_some() { "…" } else { "" };
+            Some(format!("{} · {author}{tail}", t!("Author")))
+        })
+}
+
 impl super::CatalogOpener {
     pub(super) fn return_position_filtered(&self, rows: &[super::Item], query: &str,
         evidence: &super::ChooserEvidence) -> (Option<usize>, f32) {
@@ -468,16 +501,60 @@ mod tests {
     }
 
     #[test]
+    fn m34e_community_empty_notice_requires_complete_filtered_results() {
+        use crate::builtin::settings::NativeCommunityStatus as Status;
+        let page = NativeCommunityPage {
+            rows: Arc::new(vec![client::CommunityLayout {
+                id: 1, author: 2, title: "Different type".into(), description: String::new(),
+                controller_type: "controller_ps5".into(), votes_up: 0, votes_down: 0, sessions: 0,
+                content_handle: Some(3), updated_at: Some(4),
+            }]), status: Status::Ready, more: false, retry_first: true,
+        };
+        for terms in ["", " \u{3000} "] {
+            assert!(community_empty_notice(Some(&page), None, terms, 0, false));
+            assert!(!community_empty_notice(Some(&page), None, terms, 1, false));
+            assert!(!community_empty_notice(Some(&page), None, terms, 0, true));
+            assert!(!community_empty_notice(None, None, terms, 0, false));
+            assert!(!community_empty_notice(Some(&page), Some(false), terms, 0, false));
+            assert!(!community_empty_notice(Some(&NativeCommunityPage { more: true, ..page.clone() }),
+                None, terms, 0, false));
+            for status in [Status::Idle, Status::Loading, Status::Failed, Status::Partial] {
+                assert!(!community_empty_notice(Some(&NativeCommunityPage { status, ..page.clone() }),
+                    None, terms, 0, false));
+            }
+        }
+        let empty = NativeCommunityPage { rows: Arc::new(Vec::new()), ..page };
+        assert!(!community_empty_notice(Some(&empty), None, "", 0, false));
+        assert!(community_empty_notice(Some(&empty), None, "search terms", 0, true));
+    }
+
+    #[test]
+    fn m34e_community_author_uses_only_drawable_document_declarations() {
+        let declared = |fields: &str| {
+            let doc = client::LayoutDocument::parse(&format!(r#""controller_mappings" {{ {fields} }}"#)).unwrap();
+            declared_author_line(&doc)
+        };
+        for absent in [r#""title" "Twin""#, r#""author" "76561198000000000""#,
+            r#""author_name" "１２３ ４""#, r##""creator_name" "#1234""##, r#""author_name" "   ""#] {
+            assert_eq!(declared(absent), None);
+        }
+        let exact = format!("{} · 作者 Example", t!("Author"));
+        assert_eq!(declared(r#""author_name" "作者 Example" "author" "123""#), Some(exact.clone()));
+        assert_eq!(declared(&format!("\"author\" \"123\" \"creator_name\" \"\u{202e}作者  Example\u{2069}\"")), Some(exact));
+    }
+
+    #[test]
     fn m29p_live_community_preview_is_read_only_and_returns_exact_card() {
         let row = client::CommunityLayout { id: 42, author: 10, title: "Twin".into(), description: "fixture".into(),
             controller_type: "controller_neptune".into(), votes_up: 0, votes_down: 0, sessions: 0,
             content_handle: Some(55), updated_at: Some(70) };
-        let twin = client::CommunityLayout { id: 43, ..row.clone() };
+        let twin = client::CommunityLayout { id: 43, author: 11, ..row.clone() };
         let next_version = client::CommunityLayout { updated_at: Some(71), ..row.clone() };
         assert!(reviewable(&row));
         assert!(!reviewable(&client::CommunityLayout { updated_at: None, ..row.clone() }));
         assert!(exact_row(&[twin.clone(),row.clone()], &row));
         assert!(!exact_row(&[twin.clone(),next_version], &row));
+        assert!(!exact_row(&[client::CommunityLayout { author: twin.author, ..row.clone() }], &row));
         assert!(!exact_row(&[row.clone(),row.clone()], &row));
         assert!(!exact_row(&[twin], &row));
     }
