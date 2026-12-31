@@ -4056,11 +4056,11 @@ mod w40_library_filter_tests {
                     y += h + 4.0;
                 }
             });
+            textures.finish(&mut out);
             for row in [first, second] {
                 assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.job.text == row.label)));
             }
-            textures.finish(&mut out);
             assert_eq!(drawer.focus.current, Some(first.id));
         }
         drawer.stage_filter(LibraryAction::SetFacetLanguage(Some("custom__lang".into())));

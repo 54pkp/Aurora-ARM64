@@ -19130,9 +19130,9 @@ mod layout_tests {
                         steam_ui::chrome::draw_footer_items(&mut bp, ui, scale, screen, pad_mode,
                             stage as f64, &[(Press::A, labels.0.into()), (Press::B, labels.1.into())]);
                     });
+                    textures.finish(&mut frame);
                     assert_eq!(frame.shapes.iter().any(|shape| has_text(&shape.shape, "Enter")), expect_keyboard);
                     assert_eq!(frame.shapes.iter().any(|shape| has_text(&shape.shape, "Esc")), expect_keyboard);
-                    textures.finish(&mut frame);
                 }
             }
         }
