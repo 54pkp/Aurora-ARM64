@@ -2342,6 +2342,7 @@ enum HomeBackdropStyle {
 enum HomeCaptionStyle {
     Legacy,
     Odin,
+    OdinCalibrated,
     OdinFeatured(Rect),
     OdinPortrait(Rect),
     OdinCalibratedFeatured(Rect),
@@ -3446,6 +3447,10 @@ fn draw_inner_with_open_scope(
                 } else {
                     HomeCaptionStyle::OdinPortrait(shown)
                 }
+            } else if calibrated_layout.is_some() {
+                // Scrolling reveals the heading, but the band still measures
+                // 45.5 CSS pixels. Keep that typography at the unzoomed anchor.
+                HomeCaptionStyle::OdinCalibrated
             } else if input.odin_recents {
                 HomeCaptionStyle::Odin
             } else {
@@ -5189,7 +5194,9 @@ fn paint_focused_carousel_label(
     let odin_recents = !matches!(style, HomeCaptionStyle::Legacy);
     let calibrated = matches!(
         style,
-        HomeCaptionStyle::OdinCalibratedFeatured(_) | HomeCaptionStyle::OdinCalibratedPortrait(_)
+        HomeCaptionStyle::OdinCalibrated
+            | HomeCaptionStyle::OdinCalibratedFeatured(_)
+            | HomeCaptionStyle::OdinCalibratedPortrait(_)
     );
     let featured = match style {
         HomeCaptionStyle::OdinFeatured(shown) | HomeCaptionStyle::OdinCalibratedFeatured(shown) =>
@@ -5218,6 +5225,13 @@ fn paint_focused_carousel_label(
     let caption_clip = clip.intersect(Rect::from_min_max(pos2(x, clip.top()), pos2(x + max_w, clip.bottom())));
     if !caption_clip.is_positive() { return; }
     let clipped = p.with_clip_rect(caption_clip);
+    // The final ellipsis is rasterized on a physical pixel boundary. Keep
+    // its ink inside the original, often fractional, CSS gutter.
+    let text_width = if calibrated {
+        caption_clip.width() - 1.0 / p.ctx().pixels_per_point()
+    } else {
+        max_w
+    };
 
     // Row 1 is the media title, independent of install/playback status.
     // Calibrated 1.42x matches `home.topbar.default.layout.json` node 24
@@ -5300,7 +5314,7 @@ fn paint_focused_carousel_label(
             w::font_medium(SpTypography::MENU_ITEM * s)
         },
         SpPalette::HIGH_EMPHASIS.gamma_multiply(alpha),
-        (max_w - inset).max(1.0),
+        (text_width - inset).max(1.0),
     );
 
     // Row 2 uses the existing install, play, soundtrack and friends state.
@@ -5324,7 +5338,7 @@ fn paint_focused_carousel_label(
         0.0
     };
     let meta_x = x + meta_inset;
-    let meta_w = (max_w - meta_inset).max(1.0);
+    let meta_w = (text_width - meta_inset).max(1.0);
     if (featured.is_some() || portrait.is_some()) && lead_icon == icons::PLAY {
         // A real playable/running game uses the solid compact play mark
         // on the status line. Download and soundtrack glyphs stay truthful.
@@ -9463,6 +9477,61 @@ mod tests {
         assert!(carousel_social_caption(true, "运行中", &social).starts_with("运行中 · "));
         assert!(carousel_social_caption(false, "已安装", &social).ends_with(" · 已安装"));
         assert!(!carousel_social_caption(true, "", &social).contains('·'));
+    }
+
+    #[test]
+    fn scrolled_calibrated_home_keeps_both_rows_of_transfer_ink_inside_the_gutter() {
+        use crate::builtin::library::MainAction;
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut model = sample_home_model(HomeTab::WhatsNew);
+        let card = &mut model.carousel[0];
+        card.title = "Synthetic transfer title with long caption".into();
+        card.friends_playing = 12;
+        card.running = false;
+        card.soundtrack = false;
+        card.action = Some(MainAction::Busy { fraction: 0.5, verifying: false, paused: false });
+
+        for size in [vec2(1920., 1080.), vec2(1280., 720.)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
+            let view = Rect::from_min_max(pos2(0., 60.), screen.max - vec2(0., 60.));
+            let css = home_calibrated_css_unit(screen, view, 1.42, 1., 100).unwrap();
+            let top = view.top() - 8. * 1.42;
+            assert!(show_recents_heading(true, true, view.top() - top));
+            let layout = compute_home_carousel_layout_calibrated(screen, view, top, 12, 196. * 1.42, css);
+            let rect = layout.cards[1].rect;
+            let band = layout.label_band_rect;
+            for status in ["Downloading", "Downloading 50%", "下载中 50%"] {
+                card.status_label = status.to_owned();
+                for style in [HomeCaptionStyle::OdinCalibrated, HomeCaptionStyle::OdinCalibratedPortrait(rect)] {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        ui.set_clip_rect(view);
+                        paint_focused_carousel_label(ui.painter(), band, rect, card, 1., css, style);
+                    });
+                    textures.finish(&mut out);
+                    let row = |prefix: &str| {
+                        out.shapes.iter().find_map(|item| {
+                            let Shape::Text(text) = &item.shape else { return None };
+                            let glyphs: String = text.galley.rows.iter()
+                                .flat_map(|r| r.row.glyphs.iter().map(|g| g.chr)).collect();
+                            if !glyphs.starts_with(prefix) { return None; }
+                            let ink = text.visual_bounding_rect();
+                            let clip = item.clip_rect;
+                            assert!(ink.is_positive() && text.fallback_color.a() != 0);
+                            assert!(view.intersect(band).contains_rect(clip) && clip.contains_rect(ink),
+                                "clipped {glyphs} at {size:?} ink={ink:?} clip={clip:?}");
+                            Some((clip, ink))
+                        }).expect("visible shaped caption row")
+                    };
+                    let (title_clip, title) = row("Synthetic transfer");
+                    let (status_clip, meta) = row(status);
+                    assert_eq!(title_clip, status_clip);
+                    assert!(rect.bottom() <= title.top() && title.bottom() <= meta.top());
+                }
+            }
+        }
     }
 
     #[test]
