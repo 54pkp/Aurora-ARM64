@@ -1452,6 +1452,9 @@ mod tests {
             let mut drawer = QuickAccess::new(1.0, Section::System);
             drawer.steam_mode = true;
             drawer.help_active = true;
+            // The reader is a real discussion subpage, not the Help root.
+            // Exercise the production footer's current-pass widget path.
+            drawer.group_visit.open(origin());
             Self { ctx, drawer, textures: Default::default(), theme: Theme::daylight(),
                 clip: Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, height)), scale, scroll: 0.0 }
         }
@@ -1501,9 +1504,11 @@ mod tests {
                 let back = view.action_id(Action::Back);
                 rows.focus.end(&[back], back);
                 result.focus = rows.focus.current.zip(rows.focus.focused().map(|(rect, _)| rect));
-                result.has_response = result.focus.is_some_and(|(id, _)| ctx.read_response(id).is_some());
+                result.has_response = result.focus.is_some_and(|(id, _)| {
+                    ctx.viewport(|viewport| viewport.this_pass.widgets.get(id).is_some())
+                });
                 result.moved = rows.focus.moved;
-                self.drawer.record_footer_focus(&body, clip, clip, true);
+                self.drawer.record_footer_focus(&body, clip, clip, foreground);
                 result.footer_select = self.drawer.footer_witness.is_some();
             });
             self.textures.finish(&mut output);
@@ -1657,13 +1662,29 @@ mod tests {
             let mut frames = NativeReaderFrames::new(scale, 220.0);
             frames.clip.max.x = 175.0;
             frames.apply(view.complete(ticket, Ok(&page)).unwrap());
+            let top = frames.frame(&mut view, Some(&page), None, false, vec![]);
+            let (id, back_rect) = top.focus.expect("Back remains in the narrow reading order");
+            assert_eq!(id, view.action_id(Action::Back));
+            let top_scroll = frames.scroll;
+            // The wrapped header can leave Back outside the short clip. Reveal
+            // it through the same scroller before demanding a positive witness.
+            if !frames.clip.contains_rect(back_rect) {
+                assert!(!top.footer_select);
+                frames.reveal(&top);
+            }
             let first = frames.frame(&mut view, Some(&page), None, false, vec![]);
+            let (id, back_rect) = first.focus.expect("current Back geometry after reveal");
+            assert_eq!(id, view.action_id(Action::Back));
+            assert!(frames.clip.contains_rect(back_rect) && first.has_response);
             assert!(first.footer_select);
+
+            // Still sample the entire title and body, starting at scroll zero.
+            frames.scroll = top_scroll;
             let post = view.post_id(1);
             frames.focus(post);
             let mut ink = [Vec::new(), Vec::new(), Vec::new()];
             let mut read_only_checked = false;
-            while frames.scroll <= first.end {
+            while frames.scroll <= top.end {
                 let step = frames.frame(&mut view, Some(&page), None, false, vec![]);
                 assert!(step.intent.is_none());
                 assert!(step.shapes.iter().all(|shape| !matches!(&shape.shape,
@@ -1846,6 +1867,10 @@ mod tests {
                 let scroll = frames.scroll;
                 frames.scroll += rect.center().y - frames.clip.top();
                 let clipped = frames.frame(&mut view, Some(&page), None, false, vec![]);
+                let (focused, clipped_rect) = clipped.focus.expect("clipped Fold stays in reading order");
+                assert_eq!(focused, id);
+                assert!(frames.clip.intersects(clipped_rect) && !frames.clip.contains_rect(clipped_rect));
+                assert!(!clipped.has_response);
                 assert!(!clipped.footer_select);
                 assert!(frames.frame(&mut view, Some(&page), None, true, vec![]).intent.is_none());
                 frames.scroll = scroll;
