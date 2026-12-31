@@ -7580,7 +7580,15 @@ mod row_renderer {
                             usize::MAX
                         } else { settings_text_rows(steam_skin, 3) };
                         let mut note_g = show_note.then(|| layout_wrapped(&q, &note, field_note_font.clone(), note_col, room,note_rows));
-                        let base_h = field_height(label_g.size().y, note_g.as_ref().map_or(0.0, |g| g.size().y), note_g.is_some());
+                        let mut note_height = note_g.as_ref().map_or(0.0, |g| g.size().y);
+                        if show_note && section == APPEARANCE && key.ends_with("-resume")
+                            && super::startup_movie_cards::fixed_toggle_key(&key)
+                        {
+                            note_height = SettingsPageLayout::startup_movie_wake_note_height(note_height, |alt| {
+                                layout_wrapped(&q, alt, field_note_font.clone(), note_col, room, note_rows).size().y
+                            });
+                        }
+                        let base_h = field_height(label_g.size().y, note_height, note_g.is_some());
                         let reader_hint=(steam_skin&&steam_launcher&&section==ACCESSIBILITY&&key=="disp-reader-enabled"
                             &&enabled&&reader_view_hint_allowed(bp,f,child.ctx()))
                             .then(||layout_reader_view_hint(&q,room,control_scale,field_note_font.clone())).flatten();
