@@ -12200,9 +12200,12 @@ mod ui_w09_k3_scope_tests{
         let pending_finished = Arc::new(AtomicBool::new(true));
         mgr.background_armed = false;
         mgr.pending_ring = Some(PendingRing {
+            scope: game_b.clone(),
+            deadline: Instant::now() + RING_START_TIMEOUT,
             cancelled: Arc::clone(&pending_cancelled),
             finished: pending_finished,
             result: Arc::new(Mutex::new(None)),
+            worker: None,
         });
         mgr.observe_running_scope(Some(game_a.clone()));
         assert!(mgr.pending_ring.is_none());
