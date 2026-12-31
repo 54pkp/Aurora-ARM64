@@ -26,7 +26,7 @@ PRODUCERS = {"run_ui", "end_pass"}
 CONTEXT_WRITERS = {"data_mut", "memory_mut", "input", "input_mut", "output", "output_mut", "graphics", "graphics_mut"}
 CONTEXT_READERS = {"data", "memory", "options"}
 CONTEXT_GETTERS = {"viewport_id", "cumulative_frame_nr", "cumulative_pass_nr"}
-HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|TexturesDelta|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
 DISCARD_CALLS = {"drop", "mem::forget"}
 PRE_FINISH_PANIC_MACROS = {
     "assert",
@@ -61,6 +61,8 @@ REASONS = {
     "unconsumed-clone": "FullOutput/TexturesDelta is cloned before the original frame is consumed, leaving an unconsumed texture delta",
     "unguarded-frame-path": "one reachable arm can leave the frame without a texture consumer; finish it on both paths or before branching",
     "panic-before-finish": "may panic or exit before FullOutput's TexturesDelta is guarded (epaint Drop double-panics and aborts); finish the frame first or move raw texture assertions into with_frame",
+    "private-delta-clear": "borrowed TexturesDelta is cleared without any evident data consumption; preserve the real decode/upload or use the shared guard",
+    "manual-test-delta": "test manually extracts both set and free instead of using the shared persistent FrameTextures consumer; keep pixel sampling in with_frame",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
@@ -766,7 +768,7 @@ class Syntax:
     def _first_guard_consumer(
         self, name: str, start: int, scan_start: int, depth: int = 0
     ) -> tuple[int, str, set[str]] | None:
-        """Return (call_op, consumer_label, tracked_names) if the first consumer is a guard."""
+        """Return (call_op, consumer_label, tracked_names) for the first evident ownership handoff."""
         scope = self.parent[start]
         limit = self.scope_end(start)
         parts: set[str] = set()
@@ -814,23 +816,37 @@ class Syntax:
                             if parens is not None and self.take_result_consumed(parens[1], parens[2])[0]:
                                 parts.add(part)
                                 if parts == {"set", "free"}:
-                                    return None
+                                    return parens[1], "complete set/free ownership transfer", {name}
                         elif (self.seq(j - 2, "&", "mut") and call in {"swap", "append"}) or (
                             self.at(j + 5) == "." and method in {"drain", "into_iter"}
                         ):
                             parts.add(part)
                             if parts == {"set", "free"}:
-                                return None
+                                op = self.call_parens(j)
+                                if op is not None and method not in {"drain", "into_iter"}:
+                                    return op[1], "complete set/free ownership transfer", {name}
+                                return j + 7, "complete set/free ownership transfer", {name}
                 elif self.seq(j - 2, "&", "mut"):
-                    return None  # real mutable delta consumer or mem::take
+                    parens = self.call_parens(j)
+                    if parens is not None and not call.endswith("!"):
+                        return parens[1], f"{call}(..., &mut {name}.textures_delta)", {name}
+                    return None
                 elif self.at(j - 1) != "&":
-                    return None  # by-value delta transfer
+                    parens = self.call_parens(j)
+                    if parens is not None and not call.endswith("!"):
+                        return parens[1], f"{call}(..., {name}.textures_delta)", {name}
+                    return j, f"whole delta transfer of {name}.textures_delta", {name}
                 continue
             if self.at(j + 1) == ".":
                 continue
             if self.seq(j - 2, "&", "mut"):
                 guard = self._guard_consumer_at(j)
-                return (guard[0], guard[1], {name}) if guard is not None else None
+                if guard is not None:
+                    return guard[0], guard[1], {name}
+                parens = self.call_parens(j)
+                if parens is not None and not call.endswith("!"):
+                    return parens[1], f"{call}(..., &mut {name})", {name}
+                return None
             if self.at(j - 1) != "&" and not call.endswith("!"):
                 if (
                     depth < 16
@@ -845,7 +861,10 @@ class Syntax:
                         return None
                     res = self._first_guard_consumer(alias, j, j + 2, depth + 1)
                     return (res[0], res[1], {name} | res[2]) if res is not None else None
-                return None  # whole-output transfer or return
+                parens = self.call_parens(j)
+                if parens is not None and not call.endswith("!"):
+                    return parens[1], f"{call}(..., {name})", {name}
+                return j, f"whole output transfer of {name}", {name}
         return None
 
     def _is_closure_brace(self, blk: int) -> bool:
@@ -903,9 +922,22 @@ class Syntax:
         folding, irrefutable patterns, or proofs based on prior delta inspection.
         Neither a guard on the other arm nor a later fallback is lost.
         """
-        for arm in self.ancestors(call_op):
+        # The last half of a split set/free handoff may be outside a branch,
+        # while the first half is conditional. Recheck each partial extraction
+        # as well as the final owner, using the same omit-arm path analysis.
+        boundaries = [call_op]
+        for j in range(scan_start, call_op):
+            if self.at(j) not in names or not self.seq(j + 1, ".", "textures_delta", "."):
+                continue
+            if self.at(j + 4) not in {"set", "free"}:
+                continue
+            if (self.seq(j - 2, "&", "mut") and self.call_name(j) in {"take", "replace", "swap", "append"}
+                    or self.at(j + 5) == "." and self.at(j + 6) in {"drain", "into_iter"}):
+                boundaries.append(j)
+        arms = dict.fromkeys(arm for boundary in boundaries for arm in self.ancestors(boundary))
+        for arm in arms:
             if arm < scan_start:
-                break  # The frame itself was produced inside this block.
+                continue  # The frame itself was produced inside this block.
             if self.at(arm) != "{":
                 continue
             other = self.at(arm - 1) == "else" and self.at(arm - 2) == "}"
@@ -939,7 +971,7 @@ class Syntax:
             if not (handled or cleared):
                 f = self.evidence(head, then, "unguarded-frame-path", path, head)
                 missing = "true" if other else "false"
-                guard = self.evidence(call_op - 1, self.pair[call_op] + 1, f.code, path)
+                guard = self.evidence(call_op - 1, self.pair.get(call_op, call_op) + 1, f.code, path)
                 sig = hashlib.sha256(f"{f.signature}:{guard.signature}:{missing}".encode("ascii")).hexdigest()
                 return Finding(f.path, f.line, f.code, sig,
                                f"`{name}` has no evident consumer on the {missing} path")
@@ -1005,6 +1037,8 @@ class Syntax:
             elif key[:1] != ["&"] or not self.simple_path(key[1:]):
                 return None  # a concrete borrowed viewport ID, e.g. &egui::ViewportId::ROOT
             lhs = self.t[self.statement_start(k):k]
+            if lhs in (["if"], ["if", "!"], ["while"], ["match"]):
+                return (field, close) if not self.rebound(name, scan_start, k) else None
             if "=" not in lhs:
                 return None
             eq = lhs.index("=")
@@ -2691,8 +2725,143 @@ class Syntax:
                     )
                     break
 
+    def in_test_context(self, pos: int, path: str) -> bool:
+        """Explicit Rust test attributes or a test target, not function names."""
+        if "tests" in path.split("/"):
+            return True
+        for blk in self.ancestors(pos):
+            if self.at(blk) != "{":
+                continue
+            head = self.t[self.statement_start(blk):blk]
+            for j in range(len(head)):
+                if head[j:j + 4] == ["#", "[", "test", "]"]:
+                    return True
+                if head[j:j + 7] == ["#", "[", "cfg", "(", "test", ")", "]"]:
+                    return True
+        return False
+
+    def manual_test_delta(self, name: str, start: int, end: int, path: str) -> Finding | None:
+        """A fixture itself dismantles both command lists rather than a single guard.
+
+        Whole-delta or whole-output transfers are not diagnosed here. Production
+        renderers and their genuine decode/validation code stay independent.
+        """
+        if not self.in_test_context(start, path):
+            return None
+        fields = {}
+        scope = self.parent[start]
+        limit = self.scope_end(start)
+        shadow_end = -1
+        for j in range(end, limit):
+            if j in self.unused_closures:
+                shadow_end = self.unused_closures[j]
+            if j < shadow_end or self.at(j) != name or self.at(j - 1) in {".", "::"}:
+                continue
+            if self.declaration(j):
+                if self.parent[j] == scope:
+                    break
+                shadow_end = self.scope_end(j)
+                continue
+            if self.at(j + 1) == "=" and self.parent[j] == scope:
+                break
+            if not self.seq(j + 1, ".", "textures_delta", "."):
+                continue
+            field = self.at(j + 4)
+            if field not in {"set", "free"}:
+                continue
+            call = self.call_name(j)
+            part_take = self.seq(j - 2, "&", "mut") and call in {"take", "replace"}
+            part_drain = self.at(j + 5) == "." and self.at(j + 6) in {"drain", "into_iter"}
+            if part_take or part_drain:
+                fields.setdefault(field, j)
+            if fields.keys() == {"set", "free"}:
+                # Both parts handed straight to another owner in one call
+                # (rather than a copied local uploader) remain legitimate.
+                first, last = sorted(fields.values())
+                if part_take and all(
+                    self.seq(k - 2, "&", "mut") and self.call_name(k) in {"take", "replace"}
+                    for k in fields.values()
+                ):
+                    calls = [self.call_parens(k) for k in fields.values()]
+                    if all(c is not None for c in calls):
+                        containers = [self.call_parens(c[1]) for c in calls]
+                        if containers[0] is not None and containers[0] == containers[1]:
+                            return None
+                        aliases = []
+                        for c in calls:
+                            binding = c[1] - 1
+                            stmt = self.t[self.statement_start(binding):binding]
+                            aliases.append(stmt[1] if len(stmt) >= 3 and stmt[0] == "let"
+                                           and IDENT.fullmatch(stmt[1]) and stmt[2] == "=" else "")
+                        if all(aliases):
+                            owners = []
+                            for a in aliases:
+                                occurrences = [k for k in range(last + 5, limit)
+                                               if self.at(k) == a and self.at(k - 1) not in {".", "::"}]
+                                owners.append(self.call_parens(occurrences[0]) if len(occurrences) == 1 else None)
+                            if owners[0] is not None and owners[0] == owners[1]:
+                                return None
+                return self.evidence(first, last + 5, "manual-test-delta", path, first)
+        return None
+
+    def private_delta_clears(self, path: str):
+        """Direct typed borrowed delta adapters that only inspect metadata then clear.
+
+        This is deliberately a high-confidence lexical check: a real data
+        iteration, decode, transfer or validation of entries is not a bare
+        discard, and must not be blocked just because it ends in clear.
+        """
+        if "TexturesDelta" not in self.t:
+            return
+        for i, word in enumerate(self.t):
+            if word != "TexturesDelta" or self.at(i + 1) not in {",", ")"}:
+                continue
+            arg = self.parent[i]
+            if self.at(arg) != "(":
+                continue
+            # Restrict to a direct &mut typed parameter of an actual function.
+            fn = arg - 2
+            if self.at(fn) != "fn" or not IDENT.fullmatch(self.at(fn + 1)):
+                continue
+            # Public (including restricted visibility) production interfaces
+            # can explicitly retire a renderer/context pair. Their caller's
+            # lifetime contract is outside this private-adapter heuristic.
+            if "pub" in self.t[self.statement_start(fn):fn] and not self.in_test_context(fn, path):
+                continue
+            p = i
+            while self.at(p - 1) == "::" and IDENT.fullmatch(self.at(p - 2)):
+                p -= 2
+            if not self.seq(p - 3, ":", "&", "mut") or not IDENT.fullmatch(self.at(p - 4)):
+                continue
+            name = self.at(p - 4)
+            end = self.pair[arg]
+            body = next((k for k in self.siblings(end + 1, self.scope_end(arg))
+                         if self.at(k) in {"{", ";"}), -1)
+            if self.at(body) != "{":
+                continue
+            limit = self.pair[body]
+            substantive = False
+            for j in range(body + 1, limit):
+                if self.at(j) != name or self.at(j - 1) in {".", "::"}:
+                    continue
+                if self.declaration(j):
+                    break  # do not confuse a shadow with the typed argument
+                if self.seq(j + 1, ".", "clear", "(", ")"):
+                    # A direct end-of-body clear without any real data use.
+                    if not substantive and self.parent[j] == body:
+                        yield self.evidence(j, j + 6, "private-delta-clear", path, j)
+                    continue
+                if self.at(j + 1) == "." and self.at(j + 2) in {"set", "free"}:
+                    if self.at(j + 3) == "." and self.at(j + 4) in {"len", "is_empty", "clear", "capacity"}:
+                        continue
+                    substantive = True
+                elif self.at(j + 1) == "." and self.at(j + 2) in {"len", "is_empty"}:
+                    continue
+                elif self.call_parens(j) is not None and not self.call_name(j).endswith("!"):
+                    substantive = True
+
     def scan(self, path: str) -> list[Finding]:
-        findings = []
+        findings = list(self.private_delta_clears(path))
         reported_forgets = set()
         reported_pre_finish: set[int] = set()
         clone_findings: list[Finding] = []
@@ -2761,6 +2930,9 @@ class Syntax:
                     clone_findings=clone_findings, path=path,
                     reported_forgets=reported_forgets, seen_clones=seen_clones,
                 )
+                manual = self.manual_test_delta(name, i - 1, close + 2, path)
+                if manual is not None:
+                    findings.append(manual)
                 if cleared or handled:
                     if handled and not cleared:
                         findings.extend(
