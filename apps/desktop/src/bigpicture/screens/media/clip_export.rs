@@ -1503,6 +1503,19 @@ mod tests {
         assert!(!COPY_BUSY.load(Ordering::Acquire));
     }
 
+    // SteamApp already embeds a BigPicture. Keep its construction frame and
+    // the fresh per-case view's construction frame out of the nested replay,
+    // which otherwise keeps both full-size fixtures on the libtest stack.
+    #[inline(never)]
+    fn boxed_clip_app(ctx: &egui::Context) -> Box<SteamApp> {
+        Box::new(SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
+    }
+
+    #[inline(never)]
+    fn boxed_clip_view() -> Box<BigPicture> {
+        Box::default()
+    }
+
     #[test]
     fn w53_m30ze_clip_export_same_path_replacement_after_claim_reports_unconfirmed_and_restores_focus() {
         let ctx = egui::Context::default();
@@ -1518,7 +1531,7 @@ mod tests {
         let orig_stamp = FileStamp(1, 2, 1024, 4, 5, (6, 7));
         let replaced_stamp = FileStamp(1, 2, 2048, 4, 6, (6, 8));
         let other_stamp = FileStamp(1, 3, 4096, 4, 7, (6, 9));
-        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        let mut app = boxed_clip_app(&ctx);
         app.demo = false;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = owner;
@@ -1530,7 +1543,7 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             for text_scale_pct in [100_u8, 150_u8] {
                 crate::builtin::with_language(lang, || {
-                    let mut bp = BigPicture::default();
+                    let mut bp = boxed_clip_view();
                     let mut acc = crate::bigpicture::system::accessibility::AccessibilityConfig::default();
                     acc.ui_text_scale_pct = text_scale_pct;
                     bp.settings.set_accessibility_for_test(acc);
@@ -1781,7 +1794,7 @@ mod tests {
         let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
         let orig_stamp = FileStamp(1, 2, 1024, 4, 5, (6, 7));
         let other_stamp = FileStamp(1, 3, 4096, 4, 7, (6, 9));
-        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        let mut app = boxed_clip_app(&ctx);
         app.demo = false;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = owner;
@@ -1794,7 +1807,7 @@ mod tests {
             i18n::Lang::French, i18n::Lang::Spanish] {
             for text_scale_pct in [100_u8, 150_u8] {
                 crate::builtin::with_language(lang, || {
-                    let mut bp = BigPicture::default();
+                    let mut bp = boxed_clip_view();
                     let mut acc = crate::bigpicture::system::accessibility::AccessibilityConfig::default();
                     acc.ui_text_scale_pct = text_scale_pct;
                     bp.settings.set_accessibility_for_test(acc);
