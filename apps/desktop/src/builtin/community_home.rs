@@ -649,11 +649,26 @@ impl Extension for CommunityHome {
                 self.asked.remove(&format!("activity:{start}"));
                 if *start == 0
                     && let Some(ticket) = self.status.refresh_ticket.as_ref()
-                    && current_status_scope(ctx.state,ticket,i18n::language().steam_name())
+                    && current_status_scope(ctx.state, ticket, i18n::language().steam_name())
                     && let Ok(feed) = result {
                     // A generic activity read is not the status receipt.
                     // Retire only confirmed preview rows actually seen in
                     // this current owner's feed, never the draft.
+                    self.status.posted.retain(|p| !feed.posts.iter().any(|actual|
+                        actual.kind == PostKind::Status && actual.author == p.author
+                        && actual.app_id == p.app_id && actual.text.trim() == p.text.trim()
+                        && actual.time >= p.time.saturating_sub(5)));
+                    if self.status.posted.is_empty() { self.status.refresh_ticket = None; }
+                }
+            }
+            Event::Hub(client::hub::Response::ScopedActivity { start, language, result }) => {
+                self.asked.remove(&format!("activity:{language}:{start}"));
+                self.asked.remove(&format!("activity:{start}"));
+                if *start == 0
+                    && language == i18n::language().steam_name()
+                    && let Some(ticket) = self.status.refresh_ticket.as_ref()
+                    && current_status_scope(ctx.state, ticket, language)
+                    && let Ok(feed) = result {
                     self.status.posted.retain(|p| !feed.posts.iter().any(|actual|
                         actual.kind == PostKind::Status && actual.author == p.author
                         && actual.app_id == p.app_id && actual.text.trim() == p.text.trim()
@@ -1210,6 +1225,10 @@ impl CommunityHome {
         let mine: Vec<Post> = self.status.posted.iter().rev().filter(|p| self.friend_filter.keeps(p)).cloned().collect();
         // Day pages, newest first, until we have the days asked for.
         let lang = i18n::language().steam_name().to_string();
+        let live_activity = ctx.state.account != "demo";
+        if live_activity {
+            ctx.state.hub.bind_activity_language(&lang);
+        }
         let mut posts: Vec<&Post> = mine.iter().collect();
         // The parser already removes exact records inside each page.
         // Across historical pages, only the same proven source event can
@@ -1223,10 +1242,15 @@ impl CommunityHome {
         let mut shown_days = 0;
         let state = ctx.state;
         while shown_days < self.days {
-            match state.hub.activity.get(&start) {
+            let cached = if live_activity {
+                state.hub.activity_page(start, &lang)
+            } else {
+                state.hub.activity.get(&start)
+            };
+            match cached {
                 None => {
                     let l = lang.clone();
-                    self.send(ctx, format!("activity:{start}"), || Command::Hub(Request::Activity { start, language: l }));
+                    self.send(ctx, format!("activity:{lang}:{start}"), || Command::Hub(Request::Activity { start, language: l }));
                     loading = true;
                     break;
                 }
@@ -1254,15 +1278,18 @@ impl CommunityHome {
         // A quiet week: keep reading back a little further on its own.
         if !loading && failed.is_none() && more && posts.len() < 6 && self.days < 30 && shown_days >= self.days {
             self.days += FIRST_DAYS;
+            loading = true;
             ui.ctx().request_repaint();
         }
         if posts.is_empty() && failed.is_none() {
             if loading {
                 skeletons(ui, t);
-            } else {
-                w::empty(ui, t, icons::USERS, t!("Nothing new from your friends"), t!("When your friends share screenshots, write reviews or unlock achievements, it shows here."));
+                return;
             }
-            return;
+            w::empty(ui, t, icons::USERS, t!("Nothing new from your friends"), t!("When your friends share screenshots, write reviews or unlock achievements, it shows here."));
+            if !more {
+                return;
+            }
         }
         if !posts.is_empty() && let Some(c) = post::masonry(ui, t, state, &posts, "friends", true) {
             self.open(ui, ctx, c);
@@ -1270,7 +1297,7 @@ impl CommunityHome {
         if loading {
             w::loading(ui, t, t!("Loading…"));
         } else if let Some(e) = failed {
-            self.feed_error(ui, t, ctx, &e, format!("activity:{start}"), Request::Activity { start, language: lang });
+            self.feed_error(ui, t, ctx, &e, format!("activity:{lang}:{start}"), Request::Activity { start, language: lang });
         } else if more {
             ui.vertical_centered(|ui| {
                 if w::button(ui, t, Some(icons::CARET_DOWN), t!("Show older activity"), w::Kind::Secondary, w::Size::Md).clicked() {
@@ -1653,9 +1680,19 @@ impl CommunityHome {
         if self.dev_filter != DevFilter::Played {
             // Announcements of games you follow come in your activity feed.
             let lang = i18n::language().steam_name().to_string();
-            match state.hub.activity.get(&0) {
+            let live_activity = state.account != "demo";
+            if live_activity {
+                state.hub.bind_activity_language(&lang);
+            }
+            let page0 = if live_activity {
+                state.hub.activity_page(0, &lang)
+            } else {
+                state.hub.activity.get(&0)
+            };
+            match page0 {
                 None => {
-                    self.send(ctx, "activity:0".into(), || Command::Hub(Request::Activity { start: 0, language: lang }));
+                    let l = lang.clone();
+                    self.send(ctx, format!("activity:{lang}:0"), || Command::Hub(Request::Activity { start: 0, language: l }));
                     loading = true;
                 }
                 Some(Ok(_)) => {
@@ -1666,7 +1703,12 @@ impl CommunityHome {
                     // its current-language title/body.
                     let mut cursor = 0;
                     for _ in 0..64 {
-                        match state.hub.activity.get(&cursor) {
+                        let page = if live_activity {
+                            state.hub.activity_page(cursor, &lang)
+                        } else {
+                            state.hub.activity.get(&cursor)
+                        };
+                        match page {
                             Some(Ok(feed)) => {
                                 for p in feed.posts.iter().filter(|p| p.kind == PostKind::Announcement) {
                                     if keep_feed_resource(&mut seen_resources, p) {
@@ -2325,5 +2367,202 @@ mod tests {
         assert_eq!(broadcast_steam_id("http://steamcommunity.com/broadcast/watch/76561198000000001"), None);
         assert_eq!(broadcast_steam_id("https://evil.example/broadcast/watch/76561198000000001"), None);
         assert_eq!(broadcast_steam_id("https://steamcommunity.com.evil.example/broadcast/watch/76561198000000001"), None);
+    }
+
+    #[test]
+    fn w53_friends_auto_expand_no_empty_flicker_and_older_button_clickable_across_locales_and_scales() {
+        struct LangGuard(i18n::Lang);
+        impl Drop for LangGuard {
+            fn drop(&mut self) {
+                i18n::set_language(self.0);
+            }
+        }
+        let _guard = LangGuard(i18n::language());
+
+        fn collect_texts(shape: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_owned(), t.galley.rect.translate(t.pos.to_vec2())));
+                }
+                egui::Shape::Vec(list) => {
+                    for s in list {
+                        collect_texts(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn run_friends_frame(
+            egui_ctx: &egui::Context,
+            textures: &mut crate::test_textures::FrameTextures,
+            scale: f32,
+            click: Option<egui::Pos2>,
+            home: &mut CommunityHome,
+            state: &State,
+            theme: &Theme,
+            local: &local::LocalState,
+            client: &client::Client,
+            registry: &mut extensions::Registry,
+            actions: &mut Vec<extensions::Action>,
+        ) -> Vec<(String, Rect)> {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1400.0)));
+            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+            if let Some(pos) = click {
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                raw.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = egui_ctx.run_ui(raw, |ui| {
+                let mut ctx = Ctx::new(state, local, theme, 1.0, client, registry, actions);
+                home.friends(ui, theme, &mut ctx);
+            });
+            textures.finish(&mut out);
+            let mut texts = Vec::new();
+            for clipped in &out.shapes {
+                collect_texts(&clipped.shape, &mut texts);
+            }
+            texts
+        }
+
+        let seed_status_pages = |state: &mut State, steam_lang: &str, count: usize, tail_next: u64| {
+            state.hub.set_activity_language(steam_lang);
+            let mut start = 0u64;
+            for idx in 0..count {
+                let next = if idx + 1 < count {
+                    ((count - idx) as u64) * 100
+                } else {
+                    tail_next
+                };
+                state.apply(&Event::Hub(client::hub::Response::ScopedActivity {
+                    start,
+                    language: steam_lang.to_owned(),
+                    result: Ok(client::feed::Feed {
+                        posts: vec![Post {
+                            kind: PostKind::Status,
+                            author: 76561198000000002,
+                            text: format!("status-{idx}"),
+                            ..Default::default()
+                        }],
+                        next,
+                    }),
+                }));
+                start = next;
+            }
+        };
+
+        let egui_ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+
+        for (lang, other_lang) in [
+            (i18n::Lang::English, i18n::Lang::SimplifiedChinese),
+            (i18n::Lang::SimplifiedChinese, i18n::Lang::English),
+        ] {
+            for scale in [1.0f32, 1.5f32] {
+                i18n::set_language(lang);
+                let steam_lang = lang.steam_name();
+                let empty_title = t!("Nothing new from your friends").to_string();
+                let older_label = t!("Show older activity").to_string();
+
+                // 1) Auto-expand frame (< 30 days, filtered empty, more == true):
+                //    must show skeletons without flashing empty state or the older button.
+                let (send, mut cmds) = tokio::sync::mpsc::unbounded_channel();
+                let client = client::Client::from_sender(send);
+                let mut state = signed_in();
+                seed_status_pages(&mut state, steam_lang, FIRST_DAYS, 50);
+                let mut home = CommunityHome::default();
+                home.days = FIRST_DAYS;
+                home.friend_filter = FriendFilter::Reviews;
+
+                let texts = run_friends_frame(
+                    &egui_ctx, &mut textures, scale, None, &mut home, &state, &theme, &local, &client, &mut registry, &mut actions,
+                );
+                assert_eq!(home.days, FIRST_DAYS * 2, "auto-expand should advance days ({lang:?} @{scale}x)");
+                assert!(
+                    !texts.iter().any(|(s, _)| s == &empty_title),
+                    "auto-expand frame must not flicker empty state ({lang:?} @{scale}x)"
+                );
+                assert!(
+                    !texts.iter().any(|(s, _)| s.contains(&older_label)),
+                    "auto-expand frame should show skeletons instead of older button ({lang:?} @{scale}x)"
+                );
+
+                // 2) After 30 days with 0 matching posts and feed.next != 0:
+                //    renders empty state AND keeps 'Show older activity' visible and clickable.
+                let mut state30 = signed_in();
+                seed_status_pages(&mut state30, steam_lang, 30, 50);
+                let mut home30 = CommunityHome::default();
+                home30.days = 30;
+                home30.friend_filter = FriendFilter::Reviews;
+
+                let texts30 = run_friends_frame(
+                    &egui_ctx, &mut textures, scale, None, &mut home30, &state30, &theme, &local, &client, &mut registry, &mut actions,
+                );
+                assert_eq!(home30.days, 30);
+                assert!(
+                    texts30.iter().any(|(s, _)| s == &empty_title),
+                    "30-day filtered empty state should render empty copy ({lang:?} @{scale}x)"
+                );
+                let older_rect = texts30
+                    .iter()
+                    .find(|(s, _)| s.contains(&older_label))
+                    .map(|(_, r)| *r)
+                    .expect("Show older activity button must remain rendered when feed.next != 0");
+
+                let _ = run_friends_frame(
+                    &egui_ctx, &mut textures, scale, Some(older_rect.center()), &mut home30, &state30, &theme, &local, &client, &mut registry, &mut actions,
+                );
+                assert_eq!(
+                    home30.days,
+                    30 + FIRST_DAYS,
+                    "clicking Show older activity must expand days ({lang:?} @{scale}x)"
+                );
+
+                let _ = run_friends_frame(
+                    &egui_ctx, &mut textures, scale, None, &mut home30, &state30, &theme, &local, &client, &mut registry, &mut actions,
+                );
+                let mut requested_next = false;
+                while let Ok(cmd) = cmds.try_recv() {
+                    if let Command::Hub(Request::Activity { start: 50, language }) = cmd && language == steam_lang {
+                        requested_next = true;
+                    }
+                }
+                assert!(requested_next, "expanding past 30 days should request next cursor 50 in {steam_lang}");
+
+                // 3) Switching UI language must not reuse old-language cached pages and must request start=0 in new language.
+                i18n::set_language(other_lang);
+                let other_steam = other_lang.steam_name();
+                let other_empty = t!("Nothing new from your friends").to_string();
+                let switched_texts = run_friends_frame(
+                    &egui_ctx, &mut textures, scale, None, &mut home30, &state30, &theme, &local, &client, &mut registry, &mut actions,
+                );
+                assert!(
+                    !switched_texts.iter().any(|(s, _)| s == &other_empty),
+                    "language switch should show loading skeletons instead of empty state ({other_lang:?} @{scale}x)"
+                );
+                let mut requested_new_lang = false;
+                while let Ok(cmd) = cmds.try_recv() {
+                    if let Command::Hub(Request::Activity { start: 0, language }) = cmd && language == other_steam {
+                        requested_new_lang = true;
+                    }
+                }
+                assert!(requested_new_lang, "language switch should request activity start=0 for {other_steam}");
+            }
+        }
     }
 }
