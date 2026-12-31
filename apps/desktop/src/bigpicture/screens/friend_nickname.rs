@@ -706,6 +706,13 @@ mod tests {
                 bp.focus.current = Some(opener);
                 nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
                 nickname_frame(ctx, &mut textures, &mut bp, app, scale, true, vec![]);
+                // The arrival restores logical focus before it has a live row
+                // witness. That first A cannot authorize opening the editor.
+                assert!(bp.friend_nickname.is_none(), "unwitnessed entry A");
+                let (labels, focused) = nickname_frame(ctx, &mut textures, &mut bp, app, scale, false, vec![]);
+                assert!(labels.iter().any(|label| label == t!("Add nickname…")));
+                assert!(focused.is_some_and(|rect| rect.is_positive()) && bp.focus.current == Some(opener));
+                nickname_frame(ctx, &mut textures, &mut bp, app, scale, true, vec![]);
                 let edit = bp.friend_nickname.as_mut().expect("real launcher Add nickname");
                 assert_eq!(edit.scope.friend.recipient, recipient);
                 assert!(edit.original.is_none() && edit.text.is_empty());
@@ -808,13 +815,20 @@ mod tests {
                 let draft = bp.friend_nickname.as_ref().unwrap().text.clone();
                 let target = bp.friend_nickname.as_ref().unwrap().id("field");
 
-                for (step, top, scale_pct) in [(0, first_top, 85), (1, !first_top, 125)] {
-                    osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
-                        position: if top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
-                        scale_pct,
-                        ..Default::default()
-                    });
-                    let now = 1.0 + f64::from(step);
+                // This real foreground Area has one invisible measurement pass
+                // on a fresh Context. Publish each changed preference only
+                // after that, and require its *first* paint to use the new dock.
+                for (step, preference) in [None, Some((first_top, 85)), Some((!first_top, 125))]
+                    .into_iter().enumerate()
+                {
+                    if let Some((top, scale_pct)) = preference {
+                        osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
+                            position: if top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
+                            scale_pct,
+                            ..Default::default()
+                        });
+                    }
+                    let now = 1.0 + step as f64;
                     let mut input = egui::RawInput {
                         screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
                     };
@@ -833,6 +847,10 @@ mod tests {
                     textures.finish(&mut out);
 
                     assert!(ops.is_empty());
+                    let Some((top, _)) = preference else {
+                        assert!(dock.is_none(), "sizing-only Area must not reserve keyboard space");
+                        continue;
+                    };
                     let dock = dock.expect("actual same-frame nickname keyboard");
                     let field = out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(27, 31, 40) => Some(rect.rect),
