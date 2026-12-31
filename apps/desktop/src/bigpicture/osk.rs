@@ -446,9 +446,9 @@ struct HoldState {
     symbol_pointer: Option<SymbolPointerWitness>,
 }
 
-// The normal Steam number/symbol face has no accent popup. A late
-// release must be authorized by the original still-live contact, not by
-// egui's short-click classification (which can expire during a dropped frame).
+// A fixed-key Steam long hold (dual-character or emoji tint) cannot
+// borrow egui's short-click classification on a dropped threshold frame.
+// Both the held edge and a first late release need the original live contact.
 #[derive(Clone, Copy)]
 struct SymbolPointerWitness {
     view: NativeExtendedView,
@@ -1464,6 +1464,9 @@ pub struct OskState {
     last_hovered_key: [Option<Id>; 2],
     pad_holds: [Option<PadPress<HoldState>>; 2],
     pointer_hold: Option<HoldState>,
+    // A retired owner-bound tint contact may still deliver a late release.
+    // Keep only this transient fence, never any editable text or history.
+    emoji_tint_contact_pending: bool,
     native_extended_touch: Option<NativeExtendedTouch>,
     native_candidate_press: Option<NativeCandidatePress>,
     emoji_pointer_nav: Option<(Id, Rect)>,
@@ -1591,6 +1594,7 @@ impl Default for OskState {
             last_hovered_key: [None; 2],
             pad_holds: [None; 2],
             pointer_hold: None,
+            emoji_tint_contact_pending: false,
             native_extended_touch: None,
             native_candidate_press: None,
             emoji_pointer_nav: None,
@@ -8364,23 +8368,44 @@ fn draw_panel(
 
     // Pointer / touch long-press state machine.
     let mut suppress_pointer_click = native_extended_rejected;
-    // Restrict the new late-release behavior to the ordinary, owner-bound
-    // Steam dual-character face; leave accent/emoji/controller/pad holds alone.
+    // Fixed-key holds share the exact physical pointer witness. Tint is
+    // ordinary, owner-bound Steam Emoji only; bind its semantic page and
+    // scale in addition to the actual cap, owner and viewport geometry.
     let symbol_scope = native_view.filter(|_| !state.preview_only
         && !state.symbols && !emoji_mode && !in_steam_extra);
-    let symbol_view = symbol_scope.filter(|_| native_armed && !stale_pointer
-        && !popup_at_start && !modifier_transition);
-    let mut symbol_release = false;
+    let emoji_scope = native_view.filter(|_| !state.preview_only && steam_extra_pages
+        && extra_page == SteamExtraPage::Emoji).map(|view| NativeExtendedView {
+            layout: Id::new((view.layout, emoji_category, state.steam_emoji_page, emoji_page, s.to_bits())),
+            ..view
+        });
+    let witness_live = native_armed && !stale_pointer && !popup_at_start && !modifier_transition;
+    let symbol_view = symbol_scope.filter(|_| witness_live);
+    let emoji_view = emoji_scope.filter(|_| witness_live);
+    let mut witnessed_release = false;
+    // An unambiguous new press, not an idle/lost-focus frame, can retire the
+    // previous contact's outstanding release. Mixed edges cannot do so.
+    if pressed && down && !released && !state.pointer_hold.is_some_and(|h|
+        h.symbol_pointer.is_some() && matches!(h.secondary, KeyOp::EmojiTint(_))) {
+        state.emoji_tint_contact_pending = false;
+    }
     if let Some(hold) = state.pointer_hold.as_mut()
         && let Some(witness) = hold.symbol_pointer.as_mut()
     {
+        let tint_hold = matches!((hold.primary, hold.secondary),
+            (KeyOp::EmojiItem(a), KeyOp::EmojiTint(b)) if a == b);
         let current = caps.iter().find(|cap| cap.id == hold.id
             && cap.extended_base.is_none()
-            && matches!((cap.op, cap.secondary_op, hold.primary, hold.secondary),
+            && match (cap.op, cap.secondary_op, hold.primary, hold.secondary) {
                 (KeyOp::Action(OverlayAction::Char(a)), Some(KeyOp::Action(OverlayAction::Char(b))),
-                 KeyOp::Action(OverlayAction::Char(c)), KeyOp::Action(OverlayAction::Char(d)))
-                 if a == c && b == d));
-        let live = symbol_view.zip(current).is_some_and(|(view, cap)| {
+                 KeyOp::Action(OverlayAction::Char(c)), KeyOp::Action(OverlayAction::Char(d))) =>
+                    a == c && b == d,
+                (KeyOp::EmojiItem(a), Some(KeyOp::EmojiTint(b)),
+                 KeyOp::EmojiItem(c), KeyOp::EmojiTint(d)) =>
+                    a == b && a == c && c == d,
+                _ => false,
+            });
+        let view = if tint_hold { emoji_view } else { symbol_view };
+        let live = view.zip(current).is_some_and(|(view, cap)| {
             cap_scope.live(cap.rect)
                 && (released || pointer_down_cap == Some(hold.id))
                 && witness.advance(view, &panel_ui, cap.rect, native_frame, pressed, down, released)
@@ -8391,28 +8416,43 @@ fn draw_panel(
             pointer_down_cap = None;
             suppress_pointer_click = true;
             retired_hold = true;
+            // An invalid tint contact cannot edit another emoji or lend its
+            // release to RT/Done. The ordinary symbol policy is unchanged.
+            if tint_hold { retired_extra_touch |= down || released; }
             if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
         } else {
-            symbol_release = released;
+            witnessed_release = released;
+            if tint_hold && released && op_triggered.is_some_and(|(id, _)| id != hold.id) {
+                suppress_pointer_click = true;
+            }
         }
     }
     if let Some(down_id) = pointer_down_cap {
         let same = state.pointer_hold.as_ref().is_some_and(|h| h.id == down_id);
         if !same {
             let mut rejected_symbol = false;
+            let mut rejected_tint = false;
+            let mut captured_tint = false;
             state.pointer_hold = caps
                 .iter()
                 .find(|c| c.id == down_id)
                 .and_then(|c| {
                     let sec = c.secondary_op.or_else(|| c.extended_base.map(|_| c.op))?;
-                    let symbol_pointer = if symbol_scope.is_some()
-                        && c.extended_base.is_none()
+                    let symbol_key = symbol_scope.is_some() && c.extended_base.is_none()
                         && matches!((c.op, sec), (KeyOp::Action(OverlayAction::Char(_)),
-                            KeyOp::Action(OverlayAction::Char(_))))
-                    {
-                        let capture = symbol_view.filter(|_| pressed && !released && down)
+                            KeyOp::Action(OverlayAction::Char(_))));
+                    let tint_key = emoji_scope.is_some() && c.extended_base.is_none()
+                        && matches!((c.op, sec), (KeyOp::EmojiItem(a), KeyOp::EmojiTint(b)) if a == b);
+                    let symbol_pointer = if symbol_key || tint_key {
+                        let view = if tint_key { emoji_view } else { symbol_view };
+                        let capture = view.filter(|_| pressed && !released && down && (!tint_key || cap_scope.live(c.rect)))
                             .and_then(|view| SymbolPointerWitness::begin(view, &panel_ui, c.rect, native_frame));
-                        if capture.is_none() { rejected_symbol = true; return None; }
+                        if capture.is_none() {
+                            rejected_symbol = symbol_key;
+                            rejected_tint = tint_key;
+                            return None;
+                        }
+                        captured_tint = tint_key;
                         capture
                     } else { None };
                     Some(HoldState {
@@ -8425,7 +8465,9 @@ fn draw_panel(
                         symbol_pointer,
                     })
                 });
-            if rejected_symbol {
+            if captured_tint { state.emoji_tint_contact_pending = true; }
+            if rejected_symbol || rejected_tint {
+                if rejected_tint { retired_extra_touch |= down || released; }
                 state.ignore_pointer_release |= down;
                 pointer_down_cap = None;
                 suppress_pointer_click = true;
@@ -8462,7 +8504,7 @@ fn draw_panel(
     } else if let Some(hold) = state.pointer_hold.take() {
         if hold.long_fired {
             suppress_pointer_click = true;
-        } else if symbol_release && now.is_finite()
+        } else if witnessed_release && now.is_finite()
             && now >= hold.started_at + LONG_PRESS_SECS {
             // The original press is still proven on this exact current face.
             // Dispatch the same secondary op as a retained threshold frame;
@@ -8470,6 +8512,42 @@ fn draw_panel(
             operations.push((hold.id, hold.secondary));
             suppress_pointer_click = true;
             feedback(client::HapticSide::Both, client::TouchpadHaptic::LongPress);
+        }
+    }
+
+    // A dropped/disabled/owner-changed frame may already have discarded
+    // the HoldState and cleared its generic down fence. The original tint
+    // contact still owns the eventual release; do not let it submit another
+    // draft (including one on a different keyboard page).
+    if state.emoji_tint_contact_pending && released {
+        state.emoji_tint_contact_pending = down;
+        if !witnessed_release {
+            retired_extra_touch = true;
+            suppress_pointer_click = true;
+            if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
+        }
+    }
+
+    // A retained egui primary response alone is not an owner-bound tint
+    // tap. Permit a complete fresh short press+release batched in one frame,
+    // but never a bare or mixed stale release after the witness was retired.
+    if emoji_scope.is_some() && released && !witnessed_release && !input.confirm
+        && let Some((id, KeyOp::EmojiItem(base))) = op_triggered
+        && base.tint_variants().is_some()
+    {
+        let fresh_batch = pressed && !down && !suppress_pointer_click && emoji_view.is_some()
+            && caps.iter().find(|cap| cap.id == id && cap_scope.live(cap.rect)
+                && matches!(cap.op, KeyOp::EmojiItem(item) if item == base))
+                .is_some_and(|cap| {
+                    emoji_contact_within(&panel_ui, cap.rect, true) && panel_ui.input(|i| {
+                        let native = i.raw.events.iter().any(|event| matches!(event, egui::Event::Touch { .. }));
+                        !native || NativeExtendedTouch::same_batch_short_tap(cap, &i.raw.events)
+                    })
+                });
+        if !fresh_batch {
+            suppress_pointer_click = true;
+            retired_extra_touch = true;
+            if shortcut == Some(OverlayAction::Submit) { shortcut = None; }
         }
     }
 
@@ -16235,6 +16313,195 @@ mod tests {
         assert!(run(&mut state,3.9,vec![egui::Event::PointerMoved(screen.left_top()),
             egui::Event::PointerMoved(pos)],idle()).is_empty());
         assert!(run(&mut state,4.0,edge(pos,false),OskInput{rt:true,..idle()}).is_empty());
+    }
+
+    // The real ordinary owner-bound Steam overlay, with one texture consumer
+    // per Context. Native edges are paired with the projected primary pointer.
+    fn w53_emoji_release_frame(
+        ctx: &egui::Context, state: &mut OskState, screen: Rect, scale: f32,
+        at: f64, events: Vec<egui::Event>, input: OskInput, enabled: bool,
+    ) -> Vec<OverlayAction> {
+        let mut pending = Some(input);
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), time: Some(at), focused: true, events, ..Default::default()
+        }, |ui| {
+            if !enabled { ui.disable(); }
+            if let Some(input) = pending.take() {
+                actions = draw_overlay(state, ui, &Theme::default(), scale, screen, at, "Done", input);
+            }
+        });
+        crate::test_textures::finish_frame(ctx, &mut out);
+        actions
+    }
+
+    fn w53_emoji_release_state(scale: f32) -> OskState {
+        let mut state = w41_steam_fixture();
+        state.apply_preferences(OskPreferences {
+            enabled_languages: vec![OskInputLanguage::EnUsQwerty],
+            scale_pct: (scale * 100.0).round() as u8,
+            ..Default::default()
+        });
+        state.allow_pinyin(false);
+        state.sync_target(Id::unique("w53-emoji-release-synthetic-owner"), "");
+        state.set_emoji_learning(true);
+        state.select_emoji_category(5);
+        state
+    }
+
+    #[test]
+    fn w53_emoji_tint_first_release_matches_held_threshold_without_primary_or_submit() {
+        use egui::TouchPhase;
+        let base = EMOJI_FACES.iter().copied().find(|item| item.0 == "\u{1f44b}").unwrap();
+        let chosen = base.tint_variants().unwrap()[3];
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    for screen in [
+                        Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0)),
+                        Rect::from_min_size(pos2(18.0, 14.0), vec2(940.0, 540.0)),
+                    ] {
+                        // Short tap, boundary release, late release with no
+                        // intervening render, and release after retained hold.
+                        for mode in 0..4 {
+                            let ctx = m5_steam_context();
+                            let mut state = w53_emoji_release_state(scale);
+                            let mut draft = String::new();
+                            let run = |state: &mut OskState, at, events, input| {
+                                w53_emoji_release_frame(&ctx, state, screen, scale, at, events, input, true)
+                            };
+                            let idle = OskInput::default();
+                            assert!(run(&mut state, 1.0, vec![], idle).is_empty());
+                            assert!(run(&mut state, 1.1, vec![], idle).is_empty());
+                            let anchor = w41_cap_rect(&state, base.id());
+                            assert!(complete_cap(anchor, screen));
+                            let pos = anchor.center();
+                            let at = 1.2;
+                            assert!(run(&mut state, at, w52_native_extended_edge(pos, 7, TouchPhase::Start), idle).is_empty());
+                            assert!(state.pointer_hold.is_some_and(|h| h.symbol_pointer.is_some()),
+                                "current Wave cap must capture the exact contact");
+                            if mode == 3 {
+                                assert!(run(&mut state, at+LONG_PRESS_SECS, vec![], idle).is_empty());
+                                assert!(state.emoji_tint_popup.is_some());
+                                assert!(run(&mut state, at+0.6, vec![], idle).is_empty());
+                            }
+                            let released_at = match mode { 0 => at+0.12, 1 => at+LONG_PRESS_SECS, _ => at+0.8 };
+                            let actions = run(&mut state, released_at,
+                                w52_native_extended_edge(pos, 7, TouchPhase::End), idle);
+                            if mode == 0 {
+                                assert_eq!(actions, base.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+                                assert!(state.emoji_tint_popup.is_none());
+                                for action in actions {
+                                    apply_overlay_action(&mut state, &mut draft, action, None, false);
+                                }
+                                assert_eq!(draft, base.0);
+                                assert_eq!(state.steam_emoji_recent, [base]);
+                                continue;
+                            }
+                            assert!(actions.is_empty(), "selector opening/release must not edit or Submit: mode={mode}, scale={scale}");
+                            assert!(draft.is_empty() && state.steam_emoji_recent.is_empty()
+                                && state.pending_emoji_edit.is_none());
+                            let tint = state.emoji_tint_popup.as_ref().expect("live Wave tint choices");
+                            assert_eq!((tint.anchor_id, tint.base, tint.anchor_rect), (base.id(), base, anchor));
+                            assert!(tint.pointer_capture.is_none());
+                            // A neutral pass displays its real selectable pills.
+                            // RT cannot convert the opening into an edit or Submit.
+                            assert!(run(&mut state, released_at+0.1, vec![], OskInput {rt:true,..idle}).is_empty());
+                            assert!(state.emoji_tint_popup.is_some());
+                            assert!(run(&mut state, released_at+0.2, vec![], idle).is_empty());
+                            let tint = state.emoji_tint_popup.as_ref().unwrap();
+                            let actual_scale = effective_steam_osk_scale(&ctx, screen, scale, &state);
+                            let layout = steam_osk::layout_emoji_tint_popup(tint.anchor_rect, screen, actual_scale).unwrap();
+                            assert!(complete_cap(layout.pills[3], screen));
+                            let choice = layout.pills[3].center();
+                            assert!(run(&mut state, released_at+0.3,
+                                w52_native_extended_edge(choice, 8, TouchPhase::Start), idle).is_empty());
+                            let actions = run(&mut state, released_at+0.4,
+                                w52_native_extended_edge(choice, 8, TouchPhase::End), idle);
+                            assert_eq!(actions, chosen.0.chars().map(OverlayAction::Char).collect::<Vec<_>>());
+                            for action in actions {
+                                apply_overlay_action(&mut state, &mut draft, action, None, false);
+                            }
+                            assert_eq!(draft, chosen.0);
+                            assert_eq!(state.steam_emoji_recent, [chosen]);
+                            assert!(state.emoji_tint_popup.is_none());
+                            assert!(run(&mut state, released_at+0.5, vec![], idle).is_empty());
+                            apply_overlay_action(&mut state, &mut draft, OverlayAction::Backspace, None, false);
+                            assert!(draft.is_empty(), "delete the entire confirmed tint cluster");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_emoji_tint_late_release_rejects_stale_contact_owner_and_geometry() {
+        use egui::{Event, TouchPhase};
+        let base = EMOJI_FACES.iter().copied().find(|item| item.0 == "\u{1f44b}").unwrap();
+        for revoke in 0..10 {
+            let ctx = m5_steam_context();
+            let mut state = w53_emoji_release_state(1.0);
+            let mut screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let mut scale = 1.0;
+            let idle = OskInput::default();
+            let run = |state: &mut OskState, screen, scale, at, events, input, enabled| {
+                w53_emoji_release_frame(&ctx, state, screen, scale, at, events, input, enabled)
+            };
+            assert!(run(&mut state, screen, scale, 1.0, vec![], idle, true).is_empty());
+            assert!(run(&mut state, screen, scale, 1.1, vec![], idle, true).is_empty());
+            let pos = w41_cap_rect(&state, base.id()).center();
+            assert!(run(&mut state, screen, scale, 1.2, w52_native_extended_edge(pos, 7, TouchPhase::Start), idle, true).is_empty());
+            assert!(state.pointer_hold.is_some_and(|h| h.symbol_pointer.is_some()));
+            let mut finger = 7;
+            match revoke {
+                0 => finger = 8, // wrong native finger at release
+                1 => {
+                    assert!(run(&mut state, screen, scale, 1.3, vec![
+                        Event::PointerMoved(screen.left_top()), Event::PointerMoved(pos),
+                    ], idle, true).is_empty());
+                }
+                2 => {state.steam_emoji_page = 1;}
+                3 => {
+                    state.sync_target(Id::unique("w53-emoji-replacement-owner"), "");
+                    state.select_emoji_category(5);
+                }
+                4 => {
+                    scale = 1.5;
+                    screen = Rect::from_min_size(pos2(18.0,14.0), vec2(940.0,540.0));
+                    assert!(run(&mut state, screen, scale, 1.3, vec![], idle, true).is_empty());
+                    assert_ne!(w41_cap_rect(&state, base.id()).center(), pos);
+                }
+                5 => {
+                    assert!(run(&mut state, screen, scale, 1.3, vec![], idle, false).is_empty());
+                }
+                6 => {
+                    let mut out = ctx.run_ui(egui::RawInput {screen_rect: Some(screen), time: Some(1.3), ..Default::default()}, |_| {});
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                }
+                7 => {
+                    let mut mixed = w52_native_extended_edge(pos, 7, TouchPhase::End);
+                    mixed.extend(w52_native_extended_edge(pos, 8, TouchPhase::Start));
+                    assert!(run(&mut state, screen, scale, 1.7, mixed, idle, true).is_empty());
+                    finger = 8;
+                }
+                8 => {
+                    assert!(run(&mut state, screen, scale, 1.3, vec![Event::WindowFocused(false)], idle, true).is_empty());
+                    // A neutral repaint cannot lend an outstanding release
+                    // to a fresh draft/Submit once the hold itself is gone.
+                    assert!(run(&mut state, screen, scale, 1.4, vec![], idle, true).is_empty());
+                }
+                _ => state.select_emoji_category(6),
+            }
+            // The wrong-finger case uses no other input so native identity is
+            // decisive. Other stale releases must also fence concurrent RT.
+            let input = if revoke == 0 { idle } else { OskInput {rt:true,..idle} };
+            let actions = run(&mut state, screen, scale, 2.0, w52_native_extended_edge(pos, finger, TouchPhase::End), input, true);
+            assert!(actions.is_empty(), "stale contact {revoke} produced edit/Submit: {actions:?}");
+            assert!(state.emoji_tint_popup.is_none() && state.pending_emoji_edit.is_none()
+                && state.steam_emoji_recent.is_empty());
+            assert!(run(&mut state, screen, scale, 2.1, vec![], idle, true).is_empty());
+        }
     }
 
     #[test]
