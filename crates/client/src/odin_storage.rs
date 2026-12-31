@@ -81,12 +81,55 @@ impl MoveTicket {
         self.app == source.app_id && self.source == MoveSource::from_game(source)
     }
 
+    fn destination_folder(&self, library: &Path) -> Option<PathBuf> {
+        Some(library.join("steamapps/common").join(self.source_path().file_name()?))
+    }
+
+    /// The moved installation retains the original copy fingerprint. A
+    /// duplicate or another manifest at the same destination is not proof.
+    pub fn matches_destination(&self, game: &model::InstalledGame) -> bool {
+        let library = self.selection.destination_requested();
+        if game.app_id != self.app || game.library.as_path() != library
+            || self.destination_folder(library).as_ref() != Some(&game.install_dir) { return false; }
+        let mut original = game.clone();
+        original.library = self.source_library().to_path_buf();
+        original.install_dir = self.source_path().to_path_buf();
+        self.matches_source(&original)
+    }
+
+    pub fn scanned_destination<'a>(&self, installations: &'a [model::InstalledGame]) -> Option<&'a model::InstalledGame> {
+        let target = self.destination_folder(self.selection.destination_requested())?;
+        let mut rows = installations.iter().filter(|game| game.install_dir == target);
+        let game = rows.next()?;
+        (rows.next().is_none() && self.matches_destination(game)).then_some(game)
+    }
+
+    /// A terminal result describes the originating move, never an arbitrary
+    /// path from the AppID-only compatibility notification. The captured
+    /// requested and canonical destination are the only valid report paths.
+    pub fn matches_report(&self, report: &local::manage::MoveReport) -> bool {
+        let dest = report.to_library.as_path();
+        report.app_id == self.app && report.from_library.as_path() == self.source_library()
+            && (dest == self.selection.destination_requested() || dest == self.selection.destination())
+            && self.destination_folder(dest).as_ref() == Some(&report.new_install_dir)
+    }
+
+    /// Completion is an inventory claim, so compare both original volumes
+    /// against the exact published inventory and the current discovery cache.
+    /// No filesystem probe is performed here.
+    pub fn observed_mounts_for_local(&self, local: &local::LocalState) -> MoveMountProofs {
+        self.observed_mounts_with(&local.libraries, &local.incomplete_scans, |root| local.scanned_library(root))
+    }
+
     /// Read both endpoints independently from discovery, without probing disk.
     pub fn observed_mounts(&self, roots: &[PathBuf], incomplete: &[PathBuf]) -> MoveMountProofs {
         self.observed_mounts_with(roots, incomplete, odin_storage::scanned_library)
     }
 
-    fn observed_mounts_with(
+    /// Read-only projection using a supplied already-discovered volume lookup.
+    /// The actor/worker still must independently check the live mounts; this
+    /// value never authorizes file operations.
+    pub fn observed_mounts_with(
         &self,
         roots: &[PathBuf],
         incomplete: &[PathBuf],
@@ -577,6 +620,40 @@ mod move_stop_ticket_tests {
         assert_eq!(observe(&roots, &[], 11, Some(20)), MoveMountProofs { source: false, destination: true });
         assert_eq!(observe(&roots, &[from.into()], 10, Some(20)), MoveMountProofs { source: false, destination: true });
         assert!(ticket.matches_source(&source)); // The manifest is identical across these scans.
+    }
+
+    #[test]
+    fn w53_move_completion_copy_and_report_keep_exact_requested_destination() {
+        let source = model::InstalledGame {
+            app_id: 42, name: "Fixture".into(), library: "/fixture/source".into(),
+            install_dir: "/fixture/source/steamapps/common/Title".into(),
+            size_on_disk: 32, last_updated: Some(1), last_update_bytes: None,
+            last_played: None, playtime_minutes: None, state: model::InstallState::Installed,
+        };
+        let ticket = MoveTicket::new(10, 3, 42, 9,
+            Selection::selected(volume("/fixture/source",10),volume("/fixture/target",20)).unwrap(), &source);
+        let target = model::InstalledGame { library: "/fixture/target".into(),
+            install_dir: "/fixture/target/steamapps/common/Title".into(), ..source.clone() };
+        let other = model::InstalledGame { library: "/fixture/other".into(),
+            install_dir: "/fixture/other/steamapps/common/Title".into(), ..source.clone() };
+        let changed = model::InstalledGame { last_updated: Some(2), ..target.clone() };
+        let wrong_app = model::InstalledGame { app_id: 43, ..target.clone() };
+        assert!(ticket.matches_destination(&target));
+        assert!(!ticket.matches_destination(&other) && !ticket.matches_destination(&changed));
+        assert!(ticket.scanned_destination(&[target.clone(), other.clone()]).is_some());
+        assert!(ticket.scanned_destination(&[target.clone(), target.clone()]).is_none());
+        assert!(ticket.scanned_destination(&[target.clone(), wrong_app]).is_none());
+        assert!(ticket.scanned_destination(&[changed, other]).is_none());
+        let mut report = local::manage::MoveReport { app_id: 42, from_library: source.library.clone(),
+            to_library: target.library.clone(), new_install_dir: target.install_dir.clone(),
+            bytes_moved: 32, files_moved: 1, workshop_moved: false, used_rename: false };
+        assert!(ticket.matches_report(&report));
+        report.app_id = 43;
+        assert!(!ticket.matches_report(&report));
+        report.app_id = 42; report.new_install_dir = source.install_dir.clone();
+        assert!(!ticket.matches_report(&report));
+        report.new_install_dir = target.install_dir.clone(); report.to_library = "/fixture/elsewhere".into();
+        assert!(!ticket.matches_report(&report));
     }
 
     #[test]

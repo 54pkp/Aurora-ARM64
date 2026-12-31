@@ -992,21 +992,8 @@ fn move_terminal_text(
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 fn move_selected_destination(ticket: &client::odin_storage::MoveTicket,
     selected: Option<&model::InstalledGame>, installations: &[model::InstalledGame]) -> bool {
-    let Some(folder) = ticket.source_path().file_name() else { return false };
-    let library = ticket.selection().destination_requested();
-    let target = library.join("steamapps/common").join(folder);
-    let matches = |game: &model::InstalledGame| {
-        if game.app_id != ticket.app() || game.library.as_path() != library
-            || game.install_dir != target { return false; }
-        // Moving does not create a different installation identity. Compare the
-        // remaining original fingerprint without relaxing the selected path.
-        let mut original = game.clone();
-        original.library = ticket.source_library().to_path_buf();
-        original.install_dir = ticket.source_path().to_path_buf();
-        ticket.matches_source(&original)
-    };
-    let mut at_target = installations.iter().filter(|game| game.install_dir == target);
-    selected.is_some_and(matches) && at_target.next().is_some_and(matches) && at_target.next().is_none()
+    selected.is_some_and(|game| ticket.matches_destination(game))
+        && ticket.scanned_destination(installations).is_some()
 }
 
 #[cfg(test)]
@@ -1310,9 +1297,15 @@ pub(super) fn show(
             state.held.worker(), native.as_ref(), state.online(), pause)).flatten();
     let selected_copy = bp.installation(f.app, id);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    let move_mounts = scoped_move.map(|snapshot| snapshot.ticket.observed_mounts(
-        &f.app.local.libraries, &f.app.local.incomplete_scans,
-    )).unwrap_or_default();
+    let move_mounts = scoped_move.map(|snapshot| {
+        if snapshot.phase == local::manage::MovePhase::Completed {
+            // As with the global notice, successful current installation
+            // presentation needs the volume identities paired with inventory.
+            snapshot.ticket.observed_mounts_for_local(&f.app.local)
+        } else {
+            snapshot.ticket.observed_mounts(&f.app.local.libraries, &f.app.local.incomplete_scans)
+        }
+    }).unwrap_or_default();
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let selected_move_source = scoped_move.is_some_and(|snapshot|
         move_selected_source(&snapshot.ticket, selected_copy, &f.app.local.installations));
