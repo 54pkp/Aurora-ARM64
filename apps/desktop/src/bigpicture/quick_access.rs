@@ -2422,7 +2422,18 @@ impl SectionState {
         let top = row.top() - viewport.top() + self.scroll.pos;
         let bottom = footer.filter(|(anchor, _)| *anchor == id)
             .map_or(row.bottom(), |(_, y)| y.max(row.bottom()));
-        self.scroll.reveal(top, top + bottom - row.top(), viewport.height(), margin);
+        // Reconstruct both edges in the same coordinate space. After an
+        // explicit reveal, round-tripping a screen rect can move a settled
+        // target by an ulp and invalidate the next press's exact paint proof.
+        let end = bottom - viewport.top() + self.scroll.pos;
+        let settled = self.scroll.pos == self.scroll.target;
+        self.scroll.reveal(top, end, viewport.height(), margin);
+        let rounding = (4.0 * f32::EPSILON * end.abs().max(viewport.height())).min(0.01);
+        if settled && row.top() >= viewport.top() && bottom <= viewport.bottom()
+            && (self.scroll.target - self.scroll.pos).abs() <= rounding
+        {
+            self.scroll.target = self.scroll.pos;
+        }
         self.scroll.clamp(content_height, viewport.height());
     }
 }
@@ -22881,6 +22892,7 @@ fn w53_qam_help_support_recovery_updates_actual_body_and_retires_old_input() {
             assert!(drawer.pending.help_back && drawer.pending.help_back_silent);
         });
     }
+    println!("W53_QAM_PAINTER_OK:{NAME}");
 }
 
 #[test]
@@ -26169,7 +26181,9 @@ fn m31n_clipped_perf_manual_gpu_click_step_touch_and_150_reveal() {
             assert!(fully_revealed(settled.row), "whole row and footer fade clearance");
             assert_eq!(settled.edit, None, "the original click was not replayed");
             let point = settled.row.center();
-            assert_eq!(frame(vec![Event::PointerMoved(point), button(point, true)], None).edit, None);
+            let down = frame(vec![Event::PointerMoved(point), button(point, true)], None);
+            assert_eq!(down.row, settled.row, "a neutral frame must not nudge a revealed row: {label} at {s}");
+            assert_eq!(down.edit, None);
             let fresh = frame(vec![button(point, false)], None);
             assert_eq!(fresh.edit, (item == tearing).then_some(true),
                 "only a fresh stable eligible click may edit; GPU without proof stays read-only");

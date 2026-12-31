@@ -9811,11 +9811,12 @@ mod tests {
         }
     }
 
-    fn guarded_menu_for_replacement(main: &Context) -> (BigPicture, Drawer, CaptureEpoch) {
+    #[inline(never)]
+    fn guarded_menu_for_replacement(main: &Context) -> (Box<BigPicture>, Drawer, CaptureEpoch) {
         use super::super::focus_arbitrator::FocusEvent;
 
         let capture = CaptureEpoch::new();
-        let mut root = BigPicture::default();
+        let mut root = Box::new(BigPicture::default());
         root.apply_focus_event(FocusEvent::GameStarted { app_id: 70300 });
         root.apply_focus_event(FocusEvent::OpenLeftMenu);
         let mut left = test_drawer(None);
@@ -10069,6 +10070,11 @@ mod tests {
 
     #[test]
     fn unmapped_replacement_worker_exit_drains_chord_without_changing_normal_crash_policy() {
+        // Keep the independent crash control out of the replacement's stack frame.
+        #[inline(never)]
+        fn ordinary_crash_drains_chord() -> bool {
+            test_drawer(None).drain_chord_on_finish(false)
+        }
         let main = Context::default();
         let (mut root, mut left, _) = guarded_menu_for_replacement(&main);
         let mut next = left.finish(&mut root, true, |_, owned| {
@@ -10079,7 +10085,7 @@ mod tests {
         }).unwrap().unwrap();
         assert!(next.drain_chord_on_finish(false));
         assert!(!next.drain_chord_on_finish(true), "an already-retiring worker does not send RETIRE twice");
-        assert!(!test_drawer(None).drain_chord_on_finish(false), "ordinary crashes still reset immediately");
+        assert!(!ordinary_crash_drains_chord(), "ordinary crashes still reset immediately");
         next.replacement_capture = None; // first MAPPED consumes the marker
         assert!(!next.drain_chord_on_finish(false));
     }

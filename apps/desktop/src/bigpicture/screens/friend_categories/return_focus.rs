@@ -246,7 +246,11 @@ impl ReorderFrame {
         let sc=bp.scroller("page");
         if !settled((sc.pos,sc.target)) || (sc.pos-self.scroll.0).abs()>=0.5 { return; }
         let start=rect.top()-clip.top()+sc.pos;
-        sc.reveal(start,start+rect.height(),clip.height(),0.);
+        // Invert the paint transform with a few ulps of headroom. A row
+        // snapped exactly to the edge can round outside it on the next paint.
+        // Scroller limits this inset to half the actual spare height.
+        let inset=(4. * f32::EPSILON * start.abs().max(clip.height())).min(0.01);
+        sc.reveal(start,start+rect.height(),clip.height(),inset);
         // Do not set Focus::moved: ROOT would add its general margin/snap.
         ui.ctx().request_repaint();
     }
@@ -530,7 +534,9 @@ fn m35g_friend_preceding_collapsed_visibility_reveals_same_index_once() {
                 assert_eq!(bp.focus.current,Some(destination));assert!(!bp.focus.moved);
                 bp.scroller("page").pos=scroll;
                 let (again,old_action,second,_,shown)=draw(&mut bp,&next,live_scope,true,0.,true,false,vec![]);
-                assert!(!again&&old_action.is_none()&&shown);assert!((second-scroll).abs()<0.5);
+                assert!(!again&&old_action.is_none()&&shown,
+                    "case={case} scale={scale} shown={shown} again={again} action={old_action:?} scroll={scroll} needed={needed}");
+                assert!((second-scroll).abs()<0.5);
                 let _=draw(&mut bp,&next,live_scope,true,0.,false,false,vec![]);
                 let (_,fresh,_,_,_)=draw(&mut bp,&next,live_scope,true,0.,true,false,vec![]);
                 assert_eq!(fresh,Some(destination));

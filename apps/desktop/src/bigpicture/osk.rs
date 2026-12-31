@@ -4967,9 +4967,10 @@ impl SteamOskGeometry {
     fn measure(s: f32, state: &OskState) -> Self {
         let k = (if s.is_finite() && s > 0.0 { s } else { 1.0 }) * state.prefs.scale_factor();
         let exact = state.theme_preset == OskThemePreset::SteamDeckDefault;
+        let composing = state.pinyin_enabled && !state.pinyin.is_empty() && !state.emoji_mode;
         if exact && state.steam_extra_page != SteamExtraPage::Emoji {
             let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
-            let candidate = if state.pinyin_enabled && !state.pinyin.is_empty() { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
+            let candidate = if composing { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
             let candidate_hit = if candidate > 0.0 { candidate.max(paint::MIN_HIT_TARGET_PX) } else { 0.0 };
             let row_gap = OSK_ROW_GAP_CSS * k;
             let top = OSK_FIRST_FACE_TOP_CSS * k;
@@ -4979,7 +4980,6 @@ impl SteamOskGeometry {
                 candidate_ink: candidate, candidate_hit, scale: k };
         }
         let key = (OSK_KEY_HEIGHT_CSS * k).max(paint::MIN_HIT_TARGET_PX);
-        let composing = state.pinyin_enabled && !state.pinyin.is_empty() && !state.emoji_mode;
         let candidate_ink = if composing { CANDIDATE_BAR_HEIGHT_CSS * k } else { 0.0 };
         let candidate_hit = if composing { key } else { 0.0 };
         // Buy 16 additional hit points out of the ordinary 19 points of
@@ -20578,6 +20578,7 @@ mod w53_m30zd_keyboard_layers_tests {
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
 
                 preedit(&mut state, "ni");
+                assert!(SteamOskGeometry::measure(scale, &state).candidate_hit > 0.0);
                 assert!(step(&mut state, scale, vec![], OskInput::default(), false).0.is_empty());
                 assert!(!state.ignore_pointer_release);
                 let emoji_pos = w41_cap_rect(&state, emoji_btn_id).center();
