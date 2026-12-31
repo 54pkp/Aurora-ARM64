@@ -4321,6 +4321,7 @@ fn m29l_left_drawer_toasts_replay_real_paint_and_keep_deadline() {
                 render_toasts(&mut cards, ui.ctx(), &theme, 48.0, scale, true,
                     reduced, true, corner, now, None);
             });
+            crate::test_textures::finish_frame(&ctx, &mut out);
             let painted = |label: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(text) if text.galley.job.text == label => {
                     let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
@@ -4338,7 +4339,6 @@ fn m29l_left_drawer_toasts_replay_real_paint_and_keep_deadline() {
             for (_, clip, ink) in [toast, details].into_iter().flatten() {
                 assert!(ink.is_positive() && clip.expand(0.01).contains_rect(ink), "complete text ink");
             }
-            crate::test_textures::finish_frame(&ctx, &mut out);
             (drawer, toast)
         };
         let _ = frame(0.1, None, true); // Let the toast Area measure once.
