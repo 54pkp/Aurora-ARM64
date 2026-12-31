@@ -140,11 +140,23 @@ impl Store {
         Some(self.discovery_visible.as_deref().unwrap_or(raw))
     }
 
+    pub(super) fn discovery_published_app(&self, position: usize) -> Option<AppId> {
+        if self.discovery_wait || self.discovery_late || self.discovery_projection_pending {
+            return None;
+        }
+        let app_id = *self.discovery_active_ids()?.get(position)?;
+        (app_id != 0).then_some(app_id)
+    }
+
     fn project_discovery_ids(&mut self, ctx: &Ctx, raw: Vec<AppId>) -> Option<Result<Vec<AppId>, String>> {
         // The queue already came from the current account; keep the existing
         // descriptor gate/explicit View Page action on each admitted card.
         // Excluded tags, by contrast, remove a card from the projected queue.
         self.prepare_recommendation_view(ctx);
+        if ctx.state.account != "demo" && !self.sync_locale(ctx) {
+            self.invalidate_discovery_projection();
+            return None;
+        }
         // A failed tag lookup can otherwise enqueue again on every repaint.
         // The queue transport is no longer waiting here; reuse its deadline
         // clock for this separate, bounded projection phase.
@@ -415,12 +427,9 @@ impl Store {
     }
 
     pub(crate) fn bp_discovery_card(&self, position: usize) -> Option<BpDiscoveryCard> {
-        if self.discovery_wait || self.discovery_late || self.discovery_projection_pending {
-            return None;
-        }
         let visit = self.discovery_bp_visit?;
-        let app_id = *self.discovery_active_ids()?.get(position)?;
-        (app_id != 0).then_some(BpDiscoveryCard {
+        let app_id = self.discovery_published_app(position)?;
+        Some(BpDiscoveryCard {
             visit,
             lease: self.discovery_bp_lease,
             instance: self.discovery_bp_instance,
@@ -991,5 +1000,97 @@ fn discovery_next_label_switches_to_finish_on_last_item() {
         assert_eq!(Store::discovery_next_label(0, 1), t!("Finish queue"));
         assert!(Store::discovery_next_label(0, 6).contains("下一个"));
         assert!(Store::discovery_next_label(5, 6).contains("完成"));
+    });
+}
+
+#[test]
+fn discovery_locale_switch_invalidates_projection_and_preserves_reprojected_card_tags() {
+    fn with_ctx<R>(
+        state: &client::State,
+        tx: &tokio::sync::mpsc::UnboundedSender<client::Command>,
+        run: impl FnOnce(&mut Ctx<'_>) -> R,
+    ) -> R {
+        let local = local::LocalState::default();
+        let theme = ui::Theme::default();
+        let client = client::Client::from_sender(tx.clone());
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        run(&mut Ctx::new(state, &local, &theme, 1.0, &client, &mut registry, &mut actions))
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut store = Store::new(rt.handle().clone(), egui::Context::default());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id: 7, account: "fixture".into() });
+    state.apply(&client::Event::Link(client::Link::Online));
+    state.apply(&client::Event::LaunchEpoch { owner: 7, epoch: 11 });
+    state.country = "us".into();
+    state.connection_attempt = Some(1);
+    store.bp_discovery_enter_visit(70);
+
+    let old_card = crate::builtin::with_language(i18n::Lang::English, || {
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        let req = match rx.try_recv().unwrap() {
+            client::Command::LoadDiscoveryQueueScoped {
+                country, rebuild: false, owner: 7, launch_epoch: 11, request,
+            } if country == "us" => request,
+            _ => panic!("expected scoped discovery queue read"),
+        };
+        assert!(with_ctx(&state, &tx, |ctx| store.finish_queue_read(ctx, 7, 11, &req, &Ok(vec![91, 92]))));
+        with_ctx(&state, &tx, |ctx| store.prepare_recommendation_view(ctx));
+        store.recommendation_preference =
+            super::RecommendationPreference::Known(std::sync::Arc::from([17u32]));
+        store.recommendation_item_tags.lock().unwrap().extend([(91, vec![1u32]), (92, vec![2u32])]);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
+        store.bp_discovery_card(0).expect("published card in English")
+    });
+
+    crate::builtin::with_language(i18n::Lang::SimplifiedChinese, || {
+        // Switching UI language immediately invalidates the old projection and
+        // revokes the prior card lease in the same frame, instead of waiting for
+        // big_picture_access() to wipe recommendation_item_tags mid-frame.
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), None);
+        assert!(store.discovery_projection_pending);
+        assert!(store.recommendation_item_tags.lock().unwrap().is_empty());
+        assert!(store.bp_discovery_card(0).is_none());
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, old_card)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_toggle_follow(ctx, 91)), None);
+        assert_eq!(
+            with_ctx(&state, &tx, |ctx| store.bp_discovery_ignore_and_advance(ctx, old_card)),
+            None
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Once the new locale's tag lookup finishes, re-projection publishes a
+        // fresh card and same-frame big_picture_access() keeps its tag evidence.
+        *store.ratings_busy.lock().unwrap() = false;
+        store.ratings_pending.clear();
+        store.recommendation_item_tags.lock().unwrap().extend([(91, vec![1u32]), (92, vec![2u32])]);
+        store.ratings.lock().unwrap().extend([(91, vec![]), (92, vec![])]);
+        store.frames += 1;
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_state(ctx)), Some(Ok(vec![91, 92])));
+        assert!(!store.discovery_projection_pending);
+        let new_card = store.bp_discovery_card(0).expect("reprojected card in SimplifiedChinese");
+        assert_ne!(new_card, old_card);
+
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.big_picture_access(ctx, 91)), Some(Ok(true)));
+        assert!(!store.recommendation_item_tags.lock().unwrap().is_empty());
+        assert!(!store.discovery_projection_pending);
+        assert_eq!(store.bp_discovery_card(0), Some(new_card));
+
+        // Stale card remains rejected while actions on the fresh card succeed.
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, old_card)), None);
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_toggle_follow(ctx, 91)), Some(true));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::FollowApp { app_id: 91, follow: true })
+        ));
+        assert_eq!(with_ctx(&state, &tx, |ctx| store.bp_discovery_advance(ctx, new_card)), None);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(client::Command::SkipDiscoveryQueueItem { app_id: 91, owner: 7, .. })
+        ));
+        assert!(store.bp_discovery_advancing());
     });
 }

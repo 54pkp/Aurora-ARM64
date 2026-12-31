@@ -1522,6 +1522,7 @@ impl Store {
         self.recommendation_item_tags = Default::default();
         self.ratings_busy = Default::default();
         self.ratings_pending.clear();
+        self.invalidate_discovery_projection();
     }
 
     fn cancel_on_page_exit(&mut self) {
@@ -1792,11 +1793,35 @@ impl Store {
             View::Creator(kind, name) => crate::links::with_query(&format!("{STORE}/search/"), &[(if kind == "publisher" { "publisher" } else { "developer" }, name)]),
             View::App(id) => app(*id),
             View::Browse => format!("{STORE}/search/"),
-            View::Discovery(pos) => self.discovery.as_ref().and_then(|r| r.as_ref().ok()).and_then(|q| q.get(*pos).copied()).map(app).unwrap_or_else(|| format!("{STORE}/explore/")),
+            View::Discovery(pos) => self.discovery_published_app(*pos).map(app).unwrap_or_else(|| format!("{STORE}/explore/")),
             View::Points => format!("{STORE}/points/shop"),
             View::Wishlist => format!("{STORE}/wishlist/profiles/{me}/"),
             View::Cart => format!("{STORE}/cart/"),
         }
+    }
+
+    /// Background art URL for the active desktop Store page, honoring
+    /// discovery projection state and the session's mature-content gate.
+    fn page_background_url(&mut self) -> Option<String> {
+        let id = match &self.view {
+            View::App(id) => *id,
+            View::Discovery(pos) => self.discovery_published_app(*pos)?,
+            _ => return None,
+        };
+        let bg_url = self.details.get(&id).and_then(|s| match &*s.lock().unwrap() {
+            Load::Ready(d) if detail_payload_matches(id, d) => Some(d.background.clone()),
+            _ => None,
+        })?;
+        // Keep the existing App/Discovery age/content gate on its own art too.
+        // The gated foreground is rendered below; do not display the cached
+        // background before the current session's gate permits it.
+        if matches!(&self.view, View::App(_) | View::Discovery(_))
+            && !self.allowed.contains(&id)
+            && self.details_mature(id)
+        {
+            return None;
+        }
+        Some(bg_url)
     }
 
     pub(super) fn wishlist_entries(&self, ctx: &Ctx) -> Option<Vec<(AppId, u64)>> {
@@ -2899,30 +2924,13 @@ impl Extension for Store {
         scroll.auto_shrink([false, false]).show(ui, |ui| {
             // Paint game background art from the very top of the page so the
             // Store sub-bar and Discovery Queue bar merge seamlessly into it.
-            let bg_app = match &self.view {
-                View::App(id) => Some(*id),
-                View::Discovery(pos) => self.discovery.as_ref().and_then(|r| r.as_ref().ok()).and_then(|q| q.get(*pos).copied()),
-                _ => None,
-            };
-            if let Some(id) = bg_app {
-                let bg_url = self.details.get(&id).and_then(|s| match &*s.lock().unwrap() {
-                    Load::Ready(d) if detail_payload_matches(id, d) => Some(d.background.clone()),
-                    _ => None,
-                });
-                // Keep the existing App age/content gate on its own art too.
-                // The gated foreground is rendered below; do not display the
-                // cached background before the current session's gate permits it.
-                if let Some(url) = bg_url
-                    && (!matches!(&self.view, View::App(_))
-                        || self.allowed.contains(&id) || !self.details_mature(id))
-                {
-                    let full = ui.max_rect();
-                    let bg = Rect::from_min_size(full.min, vec2(full.width(), 580.0));
-                    if w::paint_cover(ui, bg, &url, CornerRadius::ZERO) {
-                        ui.painter().rect_filled(bg, CornerRadius::ZERO, t.bg.gamma_multiply(0.55));
-                    }
-                    w::fade_down(ui, bg, t.bg, 0.0);
+            if let Some(url) = self.page_background_url() {
+                let full = ui.max_rect();
+                let bg = Rect::from_min_size(full.min, vec2(full.width(), 580.0));
+                if w::paint_cover(ui, bg, &url, CornerRadius::ZERO) {
+                    ui.painter().rect_filled(bg, CornerRadius::ZERO, t.bg.gamma_multiply(0.55));
                 }
+                w::fade_down(ui, bg, t.bg, 0.0);
             }
             ui.add_space(6.0);
             w::centered(ui, 1200.0, 28.0, |ui| {
@@ -7455,6 +7463,73 @@ mod tests {
         let demo_queue = with_ctx(&demo_state, &tx, |ctx| demo_store.bp_discovery_state(ctx));
         assert!(matches!(demo_queue, Some(Ok(q)) if !q.is_empty()));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn desktop_discovery_page_url_and_background_respect_projection_and_mature_gate() {
+        let (_rt, mut store) = offline_store();
+        let seed_details = |store: &mut super::Store, id: model::AppId, descriptors: Vec<u32>| {
+            store.set_details_slot(
+                id,
+                std::sync::Arc::new(std::sync::Mutex::new(super::Load::Ready(
+                    std::sync::Arc::new(super::Details {
+                        app_id: id,
+                        name: format!("Synthetic App {id}"),
+                        background: format!("https://example.invalid/bg/{id}.jpg"),
+                        content_descriptors: descriptors.clone(),
+                        ..Default::default()
+                    }),
+                ))),
+            );
+            store.ratings.lock().unwrap().insert(id, descriptors);
+        };
+        seed_details(&mut store, 91, vec![]);
+        seed_details(&mut store, 92, vec![3]);
+
+        store.view = super::View::Discovery(0);
+        store.discovery = Some(Ok(vec![91, 92]));
+        store.discovery_visible = Some(vec![92]);
+
+        // Pending, waiting, or timed-out queues never leak excluded or stale cards.
+        store.discovery_projection_pending = true;
+        assert_eq!(store.page_url(7), "https://store.steampowered.com/explore/");
+        assert_eq!(store.page_background_url(), None);
+        store.discovery_projection_pending = false;
+        store.discovery_wait = true;
+        assert_eq!(store.page_url(7), "https://store.steampowered.com/explore/");
+        assert_eq!(store.page_background_url(), None);
+        store.discovery_wait = false;
+        store.discovery_late = true;
+        assert_eq!(store.page_url(7), "https://store.steampowered.com/explore/");
+        assert_eq!(store.page_background_url(), None);
+        store.discovery_late = false;
+
+        // Filtered queue exposes the projected card's URL, but hides background
+        // art while the mature content gate is active.
+        assert_eq!(store.page_url(7), "https://store.steampowered.com/app/92/");
+        assert_eq!(store.page_background_url(), None);
+
+        // Once explicitly allowed in this session, background art belongs to 92.
+        store.allowed.insert(92);
+        assert_eq!(
+            store.page_background_url().as_deref(),
+            Some("https://example.invalid/bg/92.jpg")
+        );
+
+        // Empty projected queue falls back to /explore/ with no background art.
+        store.discovery_visible = Some(vec![]);
+        assert_eq!(store.page_url(7), "https://store.steampowered.com/explore/");
+        assert_eq!(store.page_background_url(), None);
+
+        // App view keeps the same mature-content background gate.
+        store.view = super::View::App(92);
+        store.allowed.remove(&92);
+        assert_eq!(store.page_background_url(), None);
+        store.allowed.insert(92);
+        assert_eq!(
+            store.page_background_url().as_deref(),
+            Some("https://example.invalid/bg/92.jpg")
+        );
     }
 
     #[test]
