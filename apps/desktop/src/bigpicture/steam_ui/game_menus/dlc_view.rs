@@ -204,13 +204,16 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
     }
     v.drawn_frame = Some(frame);
     let mut blocked=private_beta_input_fenced(&ctx);
-    let mut changed=false;
+    let mut reanchor=false;
+    let mut sort_activated=false;
     let l=controls_measured(ui.painter(),left,*y,width,lang,s);
     let controls_visible=loaded&&!rows.is_empty()&&!review;
     let interactive=controls_visible&&clear;
     let visible=complete_row_clip(l.field,clip.intersect(ui.clip_rect()).intersect(ui.painter().clip_rect()));
     let stable=ctx.current_pass_index()==0&&!ctx.will_discard();
     let field=field_id(scope);
+    let clear_id=field.with("clear");
+    let sort_id=field.with("sort");
     let fallback=if controls_visible{field}else{GamePropertiesTab::Dlc.id()};
     if v.editor_closed_frame.take().is_some_and(|closed|closed==frame){
         let _=take_enter(&ctx);
@@ -280,7 +283,6 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
         let search_label=t!("Search",@lang lang);
         osk::paint_single_line_field(&p,inner,text,search_label,w::font_semibold(18.0*s),
             &theme,now,editing,caret,selected);
-        let clear_id=field.with("clear");let sort_id=field.with("sort");
         let clear_label=t!("Clear",@lang lang);
         let sort_label=sort_label_for(v.sort,lang);
         if !editing && interactive {
@@ -294,11 +296,18 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             if clear_hit {
                 if !v.query.is_empty() {
                     v.query.clear();
-                    changed=true;
+                    reanchor=true;
                 }
             }
-            else if sort_hit {v.sort=v.sort.next();changed=true;}
+            else if sort_hit {
+                v.sort=v.sort.next();
+                sort_activated=true;
+                blocked=true;
+                restore_focus(bp,&ctx,sort_id);
+            }
         }else{
+            retire_dlc_payload_input(&ctx,clear_id);
+            retire_dlc_payload_input(&ctx,sort_id);
             // No underlying control is registered as clickable under the keyboard or unfocused cover.
             for (rect,label) in [(l.clear,clear_label),(l.sort,sort_label.as_str())]{
                 let p=ui.painter().with_clip_rect(rect.intersect(clip));
@@ -370,18 +379,23 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
             }
         }
         if cancel||submit.is_some(){
-            if !cancel{if let Some(text)=submit{v.query=text;changed=true;}}
+            if !cancel{if let Some(text)=submit{v.query=text;reanchor=true;}}
             v.editor=None;finish_private_beta_editor_back(bp,&ctx,field);
             bp.focus.retire_drawer_pointer_for_repaint();blocked=true;
         }else if let Some(ed)=v.editor.as_ref(){publish(&ctx,&h,scope,ed);blocked=true;}
         *y=l.bottom;
     }
+    if !controls_visible {
+        retire_dlc_payload_input(&ctx,clear_id);
+        retire_dlc_payload_input(&ctx,sort_id);
+    }
     let indices=v.cache.project(rows,sizes,&v.query,v.sort);
     let status=dlc_filter::status(loaded,rows.len(),indices.len());
     let mut next_focus = None;
-    if changed {
-        // A deliberate filter/sort command owns this transition over any
-        // suspended selection. Display-only changes never edit the draft.
+    if sort_activated {
+        // Sorting does not transfer either the current focus or the remembered selection.
+    } else if reanchor {
+        // A committed search or clear explicitly returns to the retained child.
         let anchor_target = dlc_filter::restore_anchor(v.anchor, rows, &indices);
         if rows_actionable {
             v.suspended_child = None;
@@ -436,7 +450,8 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
 // Observe the actual row after painting: a touch can change focus during
 // registration, after the projection was built.
 pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId,
-    owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize]){
+    owner:Option<model::SteamId>,epoch:u64,rows:&[(AppId,String)],indices:&[usize],blocked:bool){
+    if blocked || ctx.current_pass_index()!=0 || ctx.will_discard() { return; }
     let Some(scope) = binding(bp,owner,epoch) else { return; };
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
@@ -527,6 +542,21 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         assert_eq!(bp.focus.current,Some(field));
         assert_eq!(handle(&ctx).lock().unwrap().query,child.to_string());
         assert!(handle(&ctx).lock().unwrap().editor.is_none());
+        // The production controls must keep Sort focused through all three modes.
+        let sort=field.with("sort");
+        bp.focus.current=Some(sort);
+        for expected in [Sort::NameDesc,Sort::DiskDesc,Sort::NameAsc] {
+            tick(app,&mut bp,false,false,vec![]);
+            tick(app,&mut bp,false,false,vec![]);
+            tick(app,&mut bp,true,false,vec![]);
+            let h=handle(&ctx);
+            let v=h.lock().unwrap();
+            assert_eq!(v.sort,expected);
+            assert_eq!(v.anchor,Some(child));
+            assert!(v.editor.is_none()&&!bp.osk_open());
+            assert_eq!(bp.focus.current,Some(sort));
+            assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
+        }
         // Actual touch down/release in the visible Clear row is display only.
         let clear=field.with("clear");bp.focus.current=Some(clear);
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
@@ -538,7 +568,8 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,false,false,vec![]);
         assert!(handle(&ctx).lock().unwrap().query.is_empty());
         assert!(bp.focus.exists(dlc_payload_row_id(parent,sibling)));
-        let sort=field.with("sort");bp.focus.current=Some(sort);
+        assert_eq!(bp.focus.current,Some(dlc_payload_row_id(parent,child)));
+        bp.focus.current=Some(sort);
         tick(app,&mut bp,false,false,vec![]);tick(app,&mut bp,false,false,vec![]);
         tick(app,&mut bp,true,false,vec![]);
         assert_eq!(handle(&ctx).lock().unwrap().sort,Sort::NameDesc);
@@ -658,16 +689,25 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
         tick(app,&mut bp,true,false,vec![]);
         tick(app,&mut bp,false,false,vec![]);
 
-        // A real owned-row refresh can remove the focused child. Current
-        // corpus membership alone cannot identify the previous focus.
+        // The child disappears while the host owns focus and Properties cannot
+        // register input. The host then returns the saved row ID, with a fresh A.
         let old_row = dlc_payload_row_id(parent, child);
         bp.focus.current = Some(old_row);
         tick(app,&mut bp,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().focused_child,Some(child));
+        bp.focus.current=Some(chrome::top_search_id());
+        tick_full(app,&mut bp,base_scale,false,false,false,vec![]);
         let removed = app.state.apps.as_mut().unwrap().remove(&child).unwrap();
+        tick_full(app,&mut bp,base_scale,false,false,false,vec![]);
+        assert_eq!(handle(&ctx).lock().unwrap().focused_child,Some(child));
+        bp.focus.current=Some(old_row);
         tick(app,&mut bp,true,false,vec![]);
         assert!(!bp.focus.exists(old_row));
         assert_eq!(bp.focus.current,Some(field));
         assert!(bp.focus.exists(dlc_payload_row_id(parent,sibling)));
+        assert!(handle(&ctx).lock().unwrap().editor.is_none());
+        assert!(!bp.osk_open());
+        assert_eq!(bp.manage.dlc_draft.as_ref().map(|d|(d.enabled.clone(),d.disabled.clone())),before);
         assert!(bp.manage.dlc_plan.is_none());
         app.state.apps.as_mut().unwrap().insert(child,removed);
         tick(app,&mut bp,false,false,vec![]);
@@ -701,6 +741,87 @@ pub(super) fn exercise_fixture(app:&mut crate::app::SteamApp,parent:AppId,child:
 #[cfg(test)]
 mod tests{
     use super::*;
+
+    #[test]
+    fn w53_dlc_sort_cycles_without_a_child_or_during_download_lock() {
+        let app=100;
+        let rows=[(101,"Alpha".into()),(102,"Beta".into())];
+        let sizes=[Some(100),Some(400)];
+        for (lang,scale,actionable,locked) in [
+            (i18n::Lang::English,1.0,true,false),
+            (i18n::Lang::SimplifiedChinese,1.5,false,false),
+            (i18n::Lang::English,1.5,false,true),
+        ] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut bp=BigPicture::default();
+            bp.open(Page::GameManage(app),0.0);
+            bp.manage.property_tab=GamePropertiesTab::Dlc;
+            let sort_id=field_id(binding(&bp,Some(7),2).unwrap()).with("sort");
+            bp.focus.current=Some(sort_id);
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0));
+            for expected in [Sort::NameDesc,Sort::DiskDesc,Sort::NameAsc] {
+                for activate in [false,false,true] {
+                    let now=1.0+ctx.cumulative_frame_nr() as f64/60.0;
+                    let mut projection_blocked=false;
+                    let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),
+                        focused:true,..Default::default()},|ui| {
+                        bp.focus.begin(ui,None,activate);
+                        let mut y=30.0;
+                        let result=draw_inner(&mut bp,ui,2,&ui::Theme::default(),now,lang,app,Some(7),
+                            true,&rows,&sizes,false,true,actionable,locked,screen,20.0,&mut y,1000.0,scale);
+                        projection_blocked=result.blocked;
+                        bp.focus.end(&[sort_id],sort_id);
+                    });
+                    textures.finish(&mut out);
+                    if activate { assert!(projection_blocked); }
+                }
+                let h=handle(&ctx);
+                let state=h.lock().unwrap();
+                assert_eq!(state.sort,expected);
+                assert_eq!(state.anchor,None);
+                assert!(state.editor.is_none()&&!bp.osk_open());
+                assert_eq!(bp.focus.current,Some(sort_id));
+                assert!(bp.manage.dlc_draft.is_none()&&bp.manage.dlc_plan.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_dlc_child_witness_survives_blocked_and_discarded_draws() {
+        let app=100;
+        let rows=[(101,"Alpha".to_string())];
+        for scale in [1.0,1.5] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|o|o.max_passes=2.try_into().unwrap());
+            let mut bp=BigPicture::default();
+            bp.open(Page::GameManage(app),0.0);
+            bp.manage.property_tab=GamePropertiesTab::Dlc;
+            let scope=binding(&bp,Some(7),2);
+            let h=handle(&ctx);
+            h.lock().unwrap().scope=scope;
+            bp.focus.current=Some(dlc_payload_row_id(app,rows[0].0));
+            let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.0,800.0)*scale);
+            for (frame,pass_discard,blocked) in [(1,false,false),(2,false,true),(3,true,false)] {
+                if frame>1 { bp.focus.current=Some(chrome::top_search_id()); }
+                let mut pass_count=0;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(frame as f64),
+                    focused:true,..Default::default()},|ui| {
+                    pass_count+=1;
+                    if pass_discard&&ui.ctx().current_pass_index()==0 {
+                        ui.ctx().request_discard("DLC child witness in discarded layout");
+                    }
+                    remember_painted_child(ui.ctx(),&bp,app,Some(7),2,&rows,&[0],blocked);
+                });
+                textures.finish(&mut out);
+                assert_eq!(pass_count,if pass_discard {2} else {1});
+                let state=h.lock().unwrap();
+                assert_eq!(state.focused_child,Some(rows[0].0));
+                assert_eq!(state.anchor,Some(rows[0].0));
+            }
+        }
+    }
 
     #[test]
     fn m25f_dlc_controls_reflow_without_colliding_at_150pct(){
