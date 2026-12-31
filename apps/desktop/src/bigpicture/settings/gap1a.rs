@@ -1667,11 +1667,83 @@ pub(super) mod rail {
         }
     }
 
+    // Egui resolves a primary down against the previous paint. Keep only
+    // actually whole live rows; a recycled ID alone cannot authorize an up.
+    #[derive(Clone, Default)]
+    struct AutoRailContact {
+        frame: Option<u64>,
+        visit: Option<u64>,
+        clip: Option<Rect>,
+        whole: Vec<(Id, Rect)>,
+        armed: Option<(Id, Rect)>,
+        retired: bool,
+        blocked_frame: Option<u64>,
+    }
+
+    impl AutoRailContact {
+        fn update(&mut self, frame: u64, visit: Option<u64>, clip: Rect,
+            down: Option<egui::Pos2>, up: Option<egui::Pos2>, held: bool, released_id: Option<Id>,
+            rows: impl Iterator<Item = (Id, Rect)>,
+        ) -> bool {
+            let fresh = self.frame != Some(frame);
+            let adjacent = self.frame.is_some_and(|last| last == frame || last.checked_add(1) == Some(frame));
+            if fresh && adjacent && !self.retired && self.armed.is_none()
+                && let Some(point) = down
+            {
+                let mut hits = self.whole.iter().copied().filter(|(_, r)| r.contains(point));
+                self.armed = hits.next();
+                self.retired = hits.next().is_some(); // a shared edge has no unique owner
+            }
+            self.whole.clear();
+            if visit.is_some() { self.whole.extend(rows); }
+            if let Some((id, row)) = self.armed {
+                self.retired |= !adjacent || self.visit != visit || self.clip != Some(clip)
+                    || !self.whole.contains(&(id, row)) || up.is_some_and(|p| !row.contains(p));
+            }
+            // If egui still credits a current rail ID, require its actual
+            // matching down witness. An up inherited from a covered/foreign
+            // surface must not gain authority just by landing on a whole row.
+            if let Some(id) = released_id && self.whole.iter().any(|&(row, _)| row == id) {
+                self.retired |= self.armed.is_none_or(|(owner, _)| owner != id);
+            }
+            if self.retired && (held || down.is_some() || up.is_some()) { self.blocked_frame = Some(frame); }
+            if !held {
+                self.armed = None;
+                self.retired = false;
+            }
+            self.frame = Some(frame);
+            self.visit = visit;
+            self.clip = Some(clip);
+            self.blocked_frame == Some(frame)
+        }
+    }
+
+    fn auto_rail_contact_blocked(ui: &Ui, visit: Option<u64>, clip: Rect,
+        whole_rows: impl Iterator<Item = (Id, Rect)>,
+    ) -> bool {
+        // Read all Context/input state before borrowing the Context data map.
+        let ctx = ui.ctx();
+        let key = Id::unique(("ordinary-settings-auto-rail-contact", ctx.viewport_id()));
+        let frame = ctx.cumulative_frame_nr();
+        let (down, up, held) = ui.input(|input| {
+            let (mut down, mut up) = (None, None);
+            for event in &input.raw.events {
+                if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } = event {
+                    if *pressed { down = Some(*pos); } else { up = Some(*pos); }
+                }
+            }
+            (down, up, input.pointer.primary_down())
+        });
+        let released_id = up.and_then(|_| ctx.interaction_snapshot(|s| s.clicked));
+        ctx.data_mut(|d| d.get_temp_mut_or_default::<AutoRailContact>(key)
+            .update(frame, visit, clip, down, up, held, released_id, whole_rows))
+    }
+
     /// Return the detail column and whether the selected rail row requested entry.
     pub(in crate::bigpicture::settings) fn draw(
         bp: &mut BigPicture, ui: &mut Ui, f: &Frame, steam_layout: Option<SteamSettingsLayout>,
         body_top: f32, list: &[(&str, &str)], semantic_rows: bool, skin_overlay: bool,
-        require_whole_entry: bool, right_source: Option<Id>,
+        require_whole_entry: bool, ordinary_auto_rail: bool, right_source: Option<Id>,
     ) -> (f32, f32, bool, bool) {
         let s = f.s;
         let steam_skin = steam_layout.is_some();
@@ -1765,6 +1837,21 @@ pub(super) mod rail {
         let mut nav_child = ui.new_child(egui::UiBuilder::new().max_rect(nav_area));
         nav_child.set_clip_rect(nav_clip);
         let np = nav_child.painter().clone();
+        let auto_live = ordinary_auto_rail && reference_rail_icons && nav_active
+            && nav_child.is_enabled() && nav_child.is_visible()
+            && crate::bigpicture::handoff::focused(nav_child.ctx());
+        let blocked = auto_rail_contact_blocked(&nav_child, auto_live.then_some(bp.page_focus_epoch),
+            nav_clip, nav_slots.iter().filter_map(|slot| {
+                let id = nav_id(slot.entry.section()?);
+                let row = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                    rail, nav_top + (slot.top - nav_pos), slot.height);
+                launcher_hit_clip(row, nav_clip).is_positive().then_some((id, row))
+            }));
+        if blocked && reference_rail_icons && require_whole_entry {
+            // Only a contact captured by this rail can reach here. Preserve
+            // real hit registration and the independent controller modality.
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
         let rail_reader_allowed = reference_rail_icons
             && nav_active
             && rail_reader_host_allowed(
@@ -1800,7 +1887,7 @@ pub(super) mod rail {
             } else {
                 nav_clip
             };
-            let (hit, changed) = bp.hit_settings_category(&nav_child, id, r, hit_clip, i);
+            let (hit, changed) = bp.hit_settings_category_at(&nav_child, id, r, hit_clip, i, auto_live);
             if changed {
                 bp.settings.reset_themes_navigation();
                 bp.settings.confirm_until = 0.0;
