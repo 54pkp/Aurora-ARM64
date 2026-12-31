@@ -1822,6 +1822,12 @@ mod tests {
         assert_eq!(choose(&rows,selected,Cause::Preview(second.id),0, |_| false).unwrap().id,second.id);
         selected.shuffle=true;
         assert_eq!(choose(&rows,selected,Cause::Launch,1, |_| false).unwrap().id,second.id);
+        // The same admitted A/B set can pick B on wake even though A is
+        // remembered. Turning shuffle off still restores A without playback.
+        let waking = Prefs { resume: true, ..selected };
+        assert_eq!(choose(&rows, waking, Cause::Wake, 1, |_| false).unwrap().id, second.id);
+        let fixed = Prefs { shuffle: false, ..waking };
+        assert_eq!(choose(&rows, fixed, Cause::Wake, 1, |_| false).unwrap().id, item.id);
         let mut revoked=item.clone();revoked.movie="items/10/changed.mp4".into();
         assert!(!choice_still_owned(&[revoked],&first));
         assert!(choose(&[item.clone(),item.clone()],p,Cause::Preview(item.id),0, |_| false).is_none());
