@@ -779,16 +779,20 @@ mod tests {
     }
 
     fn current_home_with(posts: Vec<super::super::Post>) -> crate::State {
+        current_home_feed_with_friends(super::super::Feed { posts, next: 0 }, &[actor()])
+    }
+
+    fn current_home_feed_with_friends(feed: super::super::Feed, friends: &[SteamId]) -> crate::State {
         let mut state = crate::State::default();
         state.apply(&crate::Event::LoggedIn { steam_id: viewer(), account: "fixture".into() });
         state.apply(&crate::Event::Link(crate::Link::Online));
         state.apply(&crate::Event::LaunchEpoch { owner: viewer(), epoch: view().login_generation });
-        state.apply(&crate::Event::Friends(vec![(actor(), model::Relationship::Friend)]));
+        state.apply(&crate::Event::Friends(friends.iter().map(|&id| (id, model::Relationship::Friend)).collect()));
         let crate::hub::Request::ScopedHomeActivity(ticket) = state.hub
             .begin_home_activity(viewer(), view().login_generation, "english", false)
             .expect("signed Home fixture scope") else { panic!("wrong request kind") };
         state.apply(&crate::Event::Hub(crate::hub::Response::ScopedHomeActivity {
-            ticket, result: Ok(super::super::Feed { posts, next: 0 }),
+            ticket, result: Ok(feed),
         }));
         state
     }
@@ -1039,6 +1043,20 @@ mod tests {
         FriendThreadReceipt{owner:exact.clone(),attempt,result,confirmed_withdrawal}
     }
 
+    #[test]
+    fn w53_m36t_home_feed_does_not_admit_an_unlisted_peer() {
+        let unlisted = super::super::Post {
+            author: model::account_to_steam_id(24), kind: super::super::PostKind::Status,
+            text: "synthetic peer".into(), ..Default::default()
+        };
+        let state = current_home_with(vec![
+            home_status(101, "synthetic target"), unlisted, home_status(102, "synthetic same friend"),
+        ]);
+        let visible = state.hub.home_activity(viewer(), "english").unwrap().as_ref().unwrap();
+        assert_eq!(visible.posts.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(),
+            ["synthetic target", "synthetic same friend"]);
+    }
+
     #[tokio::test]
     async fn w53_m35k_exact_parent_withdrawal_retires_only_current_home_row(){
         let other_friend=model::account_to_steam_id(24);
@@ -1047,9 +1065,11 @@ mod tests {
         let peer=super::super::Post{author:other_friend,kind:super::super::PostKind::Status,
             text:"synthetic peer".into(),..Default::default()};
         let original=super::super::Feed {posts:vec![selected.clone(),other.clone(),peer.clone()],next:17};
-        let mut state=current_home_with(original.posts.clone());
-        let login=view().login_generation;
-        let exact=FriendStatusThread::from_current_home_activity(view(),&state,
+        let mut state=current_home_feed_with_friends(original.clone(), &[actor(),other_friend]);
+        // The live Home reader binds both login and link to the launch epoch.
+        let login=state.launch_epoch;
+        let home_view=FriendThreadView{login_generation:login,link_generation:login,..view()};
+        let exact=FriendStatusThread::from_current_home_activity(home_view.clone(),&state,
             &state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap().posts[0]).unwrap();
         let attempt=71;
         let snapshot=state.hub.home_status_snapshot(viewer(),login,"english",&exact,attempt).unwrap();
@@ -1079,6 +1099,13 @@ mod tests {
         },|_|ready(Err(Failure::Unavailable)),||late=true).await;
         assert!(matches!(retired,Err(Failure::Retired)) && !late);
 
+        // A valid withdrawal for the same parent on another link cannot remove this row.
+        let old_link=FriendStatusThread{view:FriendThreadView{link_generation:login+1,..home_view.clone()},..exact.clone()};
+        let old_snapshot=state.hub.home_status_snapshot(viewer(),login,"english",&old_link,attempt).unwrap();
+        let old_receipt=scoped_withdrawal_fixture(&old_link,attempt,
+            Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),..status()}),Err(Failure::Unavailable)).await;
+        assert!(old_receipt.confirmed_withdrawal);
+        assert!(!state.hub.retire_home_status(&old_snapshot,&old_receipt,&old_link,attempt));
         let mut confirmed_withdrawal=false;
         let result=read_scoped_with_withdrawal(&exact,None,||true,
             |_|ready(Ok(CPlayerGetPostedStatusResponse{deleted:Some(true),..status()})),
@@ -1099,7 +1126,8 @@ mod tests {
         let feed=state.hub.home_activity(viewer(),"english").unwrap().as_ref().unwrap();
         assert_eq!(feed.posts.iter().map(|post|post.text.as_str()).collect::<Vec<_>>(),
             vec!["synthetic same friend","synthetic peer"]);
-        assert!(FriendStatusThread::from_current_home_activity(view(),&state,&selected).is_none());
+        assert_eq!(feed.next,original.next);
+        assert!(FriendStatusThread::from_current_home_activity(home_view,&state,&selected).is_none());
         assert!(!state.hub.retire_home_status(&snapshot,&receipt,&exact,attempt));
         state.apply(&crate::Event::Hub(crate::hub::Response::ScopedHomeActivity{
             ticket:old_refresh,result:Ok(original.clone())}));
