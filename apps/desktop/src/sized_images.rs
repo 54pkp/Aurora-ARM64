@@ -378,16 +378,104 @@ struct DecodeRequest {
     w: u32,
     h: u32,
 }
-struct SizedWake {
+/// Home owns permission to wake its viewport, not the canonical bytes/decode job.
+#[derive(Clone, Default)]
+pub(crate) struct HomeStockVisit(Arc<std::sync::atomic::AtomicBool>);
+
+impl HomeStockVisit {
+    pub(crate) fn retire(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn poll<T>(&self, ctx: &egui::Context, uri: &str, f: impl FnOnce() -> T) -> T {
+        // Only the exact synchronous stock texture / nested source lookup is scoped.
+        // Other callers on the same ROOT may independently own completion wakes.
+        let scope = StockDemand {
+            ctx: ctx.clone(), view: ctx.viewport_id(), texture: uri.to_owned(), visit: Arc::downgrade(&self.0),
+            #[cfg(test)]
+            pass: ctx.cumulative_pass_nr(),
+        };
+        STOCK_DEMAND.with(|stack| stack.borrow_mut().push(scope));
+        let _guard = StockPollGuard;
+        f()
+    }
+}
+
+type VisitFlag = std::sync::Weak<std::sync::atomic::AtomicBool>;
+struct StockDemand {
     ctx: egui::Context,
     view: egui::ViewportId,
+    texture: String,
+    visit: VisitFlag,
+    #[cfg(test)]
+    pass: u64,
 }
-impl SizedWake {
-    fn new(ctx: &egui::Context) -> Self { Self { ctx: ctx.clone(), view: ctx.viewport_id() } }
-    fn same(&self, other: &Self) -> bool { self.ctx == other.ctx && self.view == other.view }
-    fn repaint(&self) { self.ctx.request_repaint_of(self.view); }
-    fn repaint_after(&self, delay: Duration) { self.ctx.request_repaint_after_for(delay, self.view); }
+
+#[cfg(test)]
+impl HomeStockVisit {
+    // Snapshot the actual synchronous source of an egui repaint callback;
+    // never consult Context inside its callback (its lock may still be held).
+    pub(crate) fn test_repaint_source() -> Option<(Self, egui::ViewportId, u64, String)> {
+        STOCK_DEMAND.with(|stack| {
+            let stack = stack.borrow();
+            let s = stack.last()?;
+            Some((Self(s.visit.upgrade()?), s.view, s.pass, s.texture.clone()))
+        })
+    }
+    pub(crate) fn same(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
 }
+thread_local! {
+    static STOCK_DEMAND: std::cell::RefCell<Vec<StockDemand>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+struct StockPollGuard;
+impl Drop for StockPollGuard {
+    fn drop(&mut self) { STOCK_DEMAND.with(|stack| { stack.borrow_mut().pop(); }); }
+}
+
+#[derive(Clone)]
+pub(crate) struct CompletionWake {
+    ctx: egui::Context,
+    view: egui::ViewportId,
+    home: Option<VisitFlag>,
+}
+impl CompletionWake {
+    pub(crate) fn new(ctx: &egui::Context, uri: &str) -> Self {
+        let view = ctx.viewport_id();
+        let home = STOCK_DEMAND.with(|stack| {
+            let stack = stack.borrow();
+            let s = stack.last()?;
+            (s.ctx == *ctx && s.view == view && (uri == s.texture.as_str() || uri == plain_source_uri(&s.texture)))
+                .then(|| s.visit.clone())
+        });
+        Self { ctx: ctx.clone(), view, home }
+    }
+    fn live(&self) -> bool {
+        self.home.as_ref().is_none_or(|h| h.upgrade().is_some_and(|flag|
+            !flag.load(std::sync::atomic::Ordering::Acquire)))
+    }
+    #[cfg(test)]
+    pub(crate) fn live_home(&self, ctx: &egui::Context, view: egui::ViewportId, visit: &HomeStockVisit) -> bool {
+        self.ctx == *ctx && self.view == view && self.live()
+            && self.home.as_ref().is_some_and(|h| h.ptr_eq(&Arc::downgrade(&visit.0)))
+    }
+    pub(crate) fn join(self, waiters: &mut Vec<Self>, cap: usize) {
+        if !self.live() { return; }
+        waiters.retain(Self::live);
+        if let Some(previous) = waiters.iter_mut().find(|w| w.ctx == self.ctx && w.view == self.view) {
+            // At most one Home Scene per context. An ordinary same-viewport poll
+            // always survives leaving Home, regardless of registration order.
+            if self.home.is_none() { *previous = self; }
+        } else if waiters.len() < cap { waiters.push(self); }
+    }
+    pub(crate) fn repaint(&self) {
+        if self.live() { self.ctx.request_repaint_of(self.view); }
+    }
+    fn repaint_after(&self, delay: Duration) {
+        if self.live() { self.ctx.request_repaint_after_for(delay, self.view); }
+    }
+}
+
+type SizedWake = CompletionWake;
 struct Job {
     uri: String,
     request: std::sync::Weak<DecodeRequest>,
@@ -986,14 +1074,8 @@ fn blur_all_with(image: &mut ColorImage, resizer: &mut fast_image_resize::Resize
 
 const MAX_PENDING_WAITERS: usize = 4;
 
-fn push_unique_waiter(waiters: &mut Vec<SizedWake>, ctx: &egui::Context) {
-    if waiters.len() >= MAX_PENDING_WAITERS {
-        return;
-    }
-    let wake = SizedWake::new(ctx);
-    if !waiters.iter().any(|previous| previous.same(&wake)) {
-        waiters.push(wake);
-    }
+fn push_unique_waiter(waiters: &mut Vec<SizedWake>, ctx: &egui::Context, uri: &str) {
+    SizedWake::new(ctx, uri).join(waiters, MAX_PENDING_WAITERS);
 }
 
 fn preempt_warm_pending(map: &mut CoverEntries<Entry>) -> bool {
@@ -1046,7 +1128,7 @@ impl ImageLoader for SizedLoader {
                 {
                     if visible {
                         *last_demand = now;
-                        push_unique_waiter(waiters, ctx);
+                        push_unique_waiter(waiters, ctx, uri);
                         drop(map);
                         ctx.request_repaint_after(PENDING_REPAINT);
                     } else if waiters.is_empty() {
@@ -1147,7 +1229,7 @@ impl ImageLoader for SizedLoader {
                     reservation: Mutex::new(reservation), source: url.to_owned(), bytes, cover, blur, w, h,
                 });
                 let job = Job { uri: uri.to_owned(), request: Arc::downgrade(&request), bytes_ctx: ctx.clone() };
-                let waiters = if visible { vec![SizedWake::new(ctx)] } else { Vec::new() };
+                let waiters = if visible { vec![SizedWake::new(ctx, uri)] } else { Vec::new() };
                 map.insert(uri.to_owned(), Entry::Pending {
                     job: request, waiters, last_demand: Instant::now(),
                 });
@@ -1255,6 +1337,11 @@ impl SizedLoader {
         *self.swept.lock().unwrap() = now;
         let mut map = self.entries.lock().unwrap();
         evict_sized_entries(&mut map, None, now, MAX_READY_BYTES, MAX_READY_ENTRIES, MAX_FAILED_ENTRIES);
+    }
+
+    pub(crate) fn test_home_waiter(&self, uri: &str, ctx: &egui::Context, view: egui::ViewportId, visit: &HomeStockVisit) -> bool {
+        matches!(self.entries.lock().unwrap().get(uri), Some(Entry::Pending { waiters, .. })
+            if waiters.iter().any(|w| w.live_home(ctx, view, visit)))
     }
 
     pub(crate) fn test_pending_waiters(&self, uri: &str) -> Option<usize> {
@@ -1716,18 +1803,18 @@ mod tests {
 
         // Repeated polls from the root context must occupy only a single slot.
         for _ in 0..8 {
-            push_unique_waiter(&mut waiters, &root);
+            push_unique_waiter(&mut waiters, &root, "test:ordinary");
         }
         assert_eq!(waiters.len(), 1);
 
         // An overlay context arriving later must still register cleanly.
-        push_unique_waiter(&mut waiters, &overlay);
-        push_unique_waiter(&mut waiters, &overlay);
+        push_unique_waiter(&mut waiters, &overlay, "test:ordinary");
+        push_unique_waiter(&mut waiters, &overlay, "test:ordinary");
         assert_eq!(waiters.len(), 2);
 
         // Distinct contexts remain bounded at MAX_PENDING_WAITERS (4).
         for _ in 0..4 {
-            push_unique_waiter(&mut waiters, &egui::Context::default());
+            push_unique_waiter(&mut waiters, &egui::Context::default(), "test:ordinary");
         }
         assert_eq!(waiters.len(), MAX_PENDING_WAITERS);
     }
