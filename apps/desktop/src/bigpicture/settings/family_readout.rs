@@ -329,7 +329,7 @@ impl FamilyReadout {
         // retire an already displayed, contradicted fact. Do it at delivery:
         // two passive changes may occur before the next paint.
         if self.scoped_mode && matches!(event, Event::Family { steam_id, .. } if Some(*steam_id) == me)
-            && self.receipt.as_ref().is_some_and(|r| matches!(r.snapshot, Snapshot::NoFamily { .. }))
+            && self.receipt.is_some()
         {
             self.current(state, now);
         }
@@ -512,6 +512,16 @@ fn caption(text: &str) -> String {
     value
 }
 
+// The exact receipt and its passive consistency check share the same
+// adult-only proof. A child's unavailable count is never inferred as zero.
+fn outgoing_invitation_count(role: FamilyRole, group: &Family, members: &BTreeSet<SteamId>) -> Option<usize> {
+    if role != FamilyRole::Adult { return None; }
+    let mut invitees = BTreeSet::new();
+    let valid = group.invites.iter().all(|(id, role)| *id != 0 && *role != FamilyRole::Unknown
+        && !members.contains(id) && invitees.insert(*id));
+    valid.then_some(invitees.len())
+}
+
 impl Snapshot {
     fn verified(me: SteamId, status: &FamilyStatus) -> Option<Self> {
         if !status_matches_viewer(me, status) {
@@ -533,13 +543,7 @@ impl Snapshot {
             roles,
             personas: BTreeMap::new(),
             incoming,
-            // Steam does not promise a child viewer the adult invitation list.
-            outgoing: (status.role == FamilyRole::Adult).then(|| {
-                let mut invitees = BTreeSet::new();
-                let valid = group.invites.iter().all(|(id, role)| *id != 0 && *role != FamilyRole::Unknown
-                    && !seen.contains(id) && invitees.insert(*id));
-                valid.then_some(invitees.len())
-            }).flatten(),
+            outgoing: outgoing_invitation_count(status.role, group, &seen),
             shared: group.shared_available.then(|| Catalog::verified(group, &seen)),
         })
     }
@@ -549,13 +553,18 @@ impl Snapshot {
     fn matches_roster(&self, me: SteamId, live: &FamilyStatus) -> bool {
         match (self, &live.family) {
             (Self::NoFamily { incoming }, None) => live.role == FamilyRole::Unknown && *incoming == live.invites.len(),
-            (Self::Family { id, roles, .. }, Some(group)) => {
+            (Self::Family { id, roles, incoming, outgoing, .. }, Some(group)) => {
                 *id == group.id
                     && roles.len() == group.members.len()
                     && roles.iter().all(|(member, role, joined)| group.members.iter().any(|m| {
                         m.steam_id == *member && m.role == *role && m.joined == *joined
                     }))
                     && roles.iter().any(|(member, role, _)| *member == me && *role == live.role)
+                    && *incoming == live.invites.len()
+                    // Compare only the displayed aggregate; passive replies cannot
+                    // publish invitation identities or replace the exact receipt.
+                    && *outgoing == outgoing_invitation_count(live.role, group,
+                        &roles.iter().map(|(member, _, _)| *member).collect())
             }
             _ => false,
         }
@@ -1812,6 +1821,162 @@ mod tests {
             apply(&mut page, &mut state, passive(changed), Some(after), after);
             apply(&mut page, &mut state, exact(next, changed), Some(after), after);
             assert!(page.current(&state, after).is_none());
+        }
+    }
+
+    #[test]
+    fn m34p_family_member_invite_summary_retires_before_paint_without_passive_promotion() {
+        let start = FamilyReceiptStamp::now();
+        let ctx = egui::Context::default();
+        // All identities and invitations below are synthetic. The actual UI
+        // receipt path remains the sole producer of a visible count.
+        let status = |adult: bool, incoming: &[u64], outgoing: &[(u64, FamilyRole)]| {
+            let mut status = fixture("Synthetic", 7);
+            status.invites = incoming.iter().map(|id| model::FamilyInvite {
+                family_id: *id, inviter: 42, role: FamilyRole::Adult, ..Default::default()
+            }).collect();
+            let group = status.family.as_mut().unwrap();
+            group.invites = outgoing.to_vec();
+            if !adult {
+                status.role = FamilyRole::Child;
+                group.members[0].role = FamilyRole::Child;
+                group.members[1].role = FamilyRole::Adult;
+            }
+            status
+        };
+        let one = [(19, FamilyRole::Adult)];
+        let another = [(20, FamilyRole::Child)];
+        let duplicate = [one[0], one[0]];
+        let member = [(9, FamilyRole::Adult)];
+        let unknown_role = [(20, FamilyRole::Unknown)];
+        use FamilyRole::Adult;
+        let cases = [
+            (status(true, &[], &one), status(true, &[], &[]), true),
+            (status(true, &[], &[]), status(true, &[], &one), true),
+            (status(true, &[31], &one), status(true, &[], &one), true),
+            (status(true, &[], &one), status(true, &[32], &one), true),
+            (status(true, &[31], &one), status(true, &[32], &another), false),
+            (status(true, &[], &one), status(true, &[], &duplicate), true),
+            (status(true, &[], &one), status(true, &[], &member), true),
+            (status(true, &[], &one), status(true, &[], &unknown_role), true),
+            (status(true, &[], &one), status(true, &[], &[(0, Adult)]), true),
+            // Neither a valid nor a malformed hidden adult list is authority
+            // for a child viewer's outgoing row.
+            (status(false, &[], &one), status(false, &[], &[]), false),
+            (status(false, &[31], &one), status(false, &[31], &duplicate), false),
+            (status(false, &[31], &one), status(false, &[], &[]), true),
+        ];
+        for (first, changed, revoke) in cases {
+            let mut state = State::default();
+            let mut page = FamilyReadout::default();
+            apply(&mut page, &mut state, login(7), None, start);
+            apply(&mut page, &mut state, Event::Link(Link::Online), None, start);
+            apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 }, None, start);
+            apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, start);
+            let mut request = None;
+            assert!(page.submit_refresh(&state, start, false, |r| { request = Some(r); true }));
+            let request = request.unwrap();
+            let now = advance(start, Duration::from_secs(1));
+            let passive = |s: &FamilyStatus| Event::Family { steam_id: 7, result: Ok(s.clone()) };
+            let exact = |r, s: &FamilyStatus| Event::SettingsFamilyReadback { request: r, result: Ok(s.clone()) };
+            apply(&mut page, &mut state, passive(&first), Some(now), now);
+            apply(&mut page, &mut state, exact(request.clone(), &first), Some(now), now);
+            let original = english(|| page.rows(&ctx, &state, now));
+            let expected = english(|| Snapshot::verified(7, &first).unwrap().rows());
+            for (label, value) in expected.iter().filter(|(label, _)| label.ends_with("invitations")) {
+                assert!(original.contains(&(label.clone(), value.clone())));
+            }
+            if first.role == FamilyRole::Child {
+                assert!(original.contains(&("Outgoing invitations".into(), "Unavailable".into())));
+            }
+            let change_at = advance(now, Duration::from_millis(1));
+            apply(&mut page, &mut state, passive(&changed), Some(change_at), change_at);
+            if !revoke {
+                let receipt = page.receipt.as_ref().expect("unchanged displayed summary");
+                assert_eq!(receipt.received.monotonic, now.monotonic, "passive reply must not replace exact receipt");
+                assert_eq!(english(|| page.rows(&ctx, &state, change_at)), original);
+                continue;
+            }
+            assert!(page.receipt.is_none(), "retired on delivery, not deferred until paint");
+            apply(&mut page, &mut state, passive(&first), Some(change_at), change_at);
+            apply(&mut page, &mut state, exact(request.clone(), &first), Some(change_at), change_at);
+            assert!(page.current(&state, change_at).is_none(), "rollback and duplicate exact A cannot revive it");
+            assert!(!english(|| page.rows(&ctx, &state, change_at)).iter().any(|(label, _)| label.ends_with("invitations")));
+            let later = advance(change_at, MANUAL_RETRY);
+            let mut next = None;
+            assert!(page.submit_refresh(&state, later, true, |r| { next = Some(r); true }));
+            let next = next.unwrap();
+            let after = advance(later, Duration::from_secs(1));
+            apply(&mut page, &mut state, passive(&changed), Some(after), after);
+            apply(&mut page, &mut state, exact(request, &first), Some(after), after);
+            assert!(page.receipt.is_none() && page.retry.is_some());
+            apply(&mut page, &mut state, exact(next, &changed), Some(after), after);
+            let actual = english(|| page.rows(&ctx, &state, after));
+            let expected = english(|| Snapshot::verified(7, &changed).unwrap().rows());
+            for (label, value) in expected.iter().filter(|(label, _)| label.ends_with("invitations")) {
+                assert!(actual.contains(&(label.clone(), value.clone())));
+            }
+        }
+    }
+
+    #[test]
+    fn m34p_family_invite_summary_real_readout_at_measured_scales() {
+        let start = FamilyReceiptStamp::now();
+        let now = advance(start, Duration::from_secs(1));
+        let mut state = State::default();
+        let mut page = FamilyReadout::default();
+        let ctx = egui::Context::default();
+        apply(&mut page, &mut state, login(7), None, start);
+        apply(&mut page, &mut state, Event::Link(Link::Online), None, start);
+        apply(&mut page, &mut state, Event::LaunchEpoch { owner: 7, epoch: 9 }, None, start);
+        apply(&mut page, &mut state, Event::InventoryAccess { owner: 7, key: std::sync::Arc::new(()) }, None, start);
+        let mut request = None;
+        assert!(page.submit_refresh(&state, start, false, |r| { request = Some(r); true }));
+        let mut status = fixture("Synthetic", 7);
+        status.family.as_mut().unwrap().invites.push((19, FamilyRole::Adult));
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status.clone()) }, Some(now), now);
+        apply(&mut page, &mut state, Event::SettingsFamilyReadback { request: request.unwrap(), result: Ok(status.clone()) }, Some(now), now);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500.0, 800.0));
+        let paint_count = |entries: &[(String, String)], scale: f32| {
+            let mut frames = Vec::new();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let renderer = super::super::gap1a::Reference { unit: scale };
+                let mut y = 20.0;
+                for (label, value) in entries {
+                    let row = renderer.family_readout(ui.painter(), egui::pos2(10.0, y), 450.0,
+                        label, value, false, false);
+                    frames.push((row, label.clone(), value.clone()));
+                    y = row.bottom() + 8.0;
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            for (rect, label, value) in frames {
+                for expected in [label, value] {
+                    let text = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == expected.as_str() => Some(text),
+                        _ => None,
+                    }).expect("actual invitation/status readout");
+                    assert!(!text.galley.elided);
+                    assert!(text.pos.x + text.galley.size().x <= rect.right() + 0.01);
+                    assert!(text.pos.y + text.galley.size().y <= rect.bottom() + 0.01);
+                }
+            }
+            out.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == "Outgoing invitations"))
+        };
+        let rows: Vec<_> = english(|| page.rows(&ctx, &state, now)).into_iter()
+            .filter(|(label, _)| label.ends_with("invitations")).collect();
+        assert!(rows.contains(&("Outgoing invitations".into(), "1".into())));
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            assert!(paint_count(&rows, scale));
+        }
+        status.family.as_mut().unwrap().invites.clear();
+        apply(&mut page, &mut state, Event::Family { steam_id: 7, result: Ok(status) }, Some(now), now);
+        let rows = english(|| page.rows(&ctx, &state, now));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "Family data");
+        for scale in [1.0, 1.25, 1.42, 1.5] {
+            assert!(!paint_count(&rows, scale));
         }
     }
 
