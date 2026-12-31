@@ -9533,8 +9533,20 @@ mod columns {
                 SettingsPageLayout::draw_columns(bp, ui, &mut f, true, s);
                 result = ScaleFrame {
                     readback: super::settings_paint::settings_scale_readback(&ctx),
-                    ruler: ctx.data_mut(|d| d.remove_temp(super::scale_fixture_probe().with("ruler"))),
-                    control: ctx.data_mut(|d| d.remove_temp(super::scale_fixture_probe().with("track"))),
+                    // Rect has no Default. Preserve None for an absent paint
+                    // and take the real recorded geometry, including empty clips.
+                    ruler: ctx.data_mut(|d| {
+                        let key = super::scale_fixture_probe().with("ruler");
+                        let value = d.get_temp::<(Rect, Rect, Rect, bool, bool)>(key);
+                        d.remove::<(Rect, Rect, Rect, bool, bool)>(key);
+                        value
+                    }),
+                    control: ctx.data_mut(|d| {
+                        let key = super::scale_fixture_probe().with("track");
+                        let value = d.get_temp::<(Rect, Rect, Rect, f32)>(key);
+                        d.remove::<(Rect, Rect, Rect, f32)>(key);
+                        value
+                    }),
                     footer: bp.settings_scale_footer_adjust(&ctx),
                     focus: bp.focus.current,
                     target: bp.scroller("rows").target,
