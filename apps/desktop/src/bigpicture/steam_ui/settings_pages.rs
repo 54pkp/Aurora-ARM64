@@ -5670,6 +5670,14 @@ mod row_renderer {
         security: WifiSecurity,
         strength: settings_paint::PeerSignal,
         connected: bool,
+        band_label: Option<&'static str>,
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn valid_internet_bssid(bssid: &str) -> bool {
+        crate::bigpicture::system::bluez_manager::is_valid_mac(bssid)
+            && bssid != "00:00:00:00:00:00"
+            && u8::from_str_radix(&bssid[..2], 16).is_ok_and(|first| first & 1 == 0)
     }
 
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -5679,16 +5687,14 @@ mod row_renderer {
         scan_current: bool,
         association_current: bool,
         checked: bool,
+        band_current: bool,
     ) -> Option<InternetPeer> {
         if !scan_current {
             return None;
         }
         let (index, bssid) = key.strip_prefix(INTERNET_AP_PREFIX)?.split_once('-')?;
         let index = index.parse::<usize>().ok()?;
-        if !crate::bigpicture::system::bluez_manager::is_valid_mac(bssid)
-            || bssid == "00:00:00:00:00:00"
-            || !u8::from_str_radix(&bssid[..2], 16).is_ok_and(|first| first & 1 == 0)
-        {
+        if !valid_internet_bssid(bssid) {
             return None;
         }
         let net = scan.get(index).filter(|net| net.bssid == bssid)?;
@@ -5701,10 +5707,21 @@ mod row_renderer {
         }
         let connected = association_current && checked && net.in_use
             && !scan.iter().enumerate().any(|(i, other)| i != index && other.in_use);
+        // Only another distinct, unambiguous, valid AP with exactly the same
+        // raw SSID makes this presentation ambiguous. Read this row's own
+        // current band, never a sibling's or an earlier scan's value.
+        let duplicate_name = band_current && association_current && !net.ssid.is_empty() && scan.iter().enumerate().any(|(i, other)| {
+            i != index && other.ssid == net.ssid && valid_internet_bssid(&other.bssid)
+                && !other.bssid.eq_ignore_ascii_case(bssid)
+                && !scan.iter().enumerate().any(|(j, candidate)|
+                    j != i && candidate.bssid.eq_ignore_ascii_case(&other.bssid))
+        });
+        let band = net.band.clone().label();
         Some(InternetPeer {
             security: net.security,
             strength: settings_paint::PeerSignal::from_scan_percent(net.signal),
             connected,
+            band_label: (duplicate_name && !band.is_empty()).then_some(band),
         })
     }
 
@@ -5713,6 +5730,31 @@ mod row_renderer {
         // Compress only the icon rail under narrow panes. Keep accessible text
         // at the existing text scale and let the measured row grow as it wraps.
         preferred.min(width.max(0.0) / 144.0)
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn internet_peer_label<'a>(label: &'a str, peer: Option<InternetPeer>) -> std::borrow::Cow<'a,str> {
+        match peer.and_then(|p|p.band_label) {
+            Some(band) => std::borrow::Cow::Owned(format!("{label}\n{band}")),
+            None => std::borrow::Cow::Borrowed(label),
+        }
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn internet_peer_text_room(width:f32,u:f32,peer:Option<InternetPeer>)->(f32,f32,f32) {
+        let inset=12.0*u;
+        let reserve=peer.map_or(0.0,|p|if p.security==WifiSecurity::Open{24.0*u}else{56.0*u});
+        let check_slot=if peer.is_some_and(|p|p.connected){24.0*u}else{0.0};
+        (inset,check_slot,(width-3.0*inset-reserve-check_slot).max(1.0))
+    }
+
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn internet_peer_text(
+        p:&egui::Painter, label:&str, peer:Option<InternetPeer>, font:egui::FontId, ink:Color32, room:f32,
+    )->std::sync::Arc<egui::Galley>{
+        // A separate measured line keeps the original SSID intact and lets
+        // normal row sizing grow, even in the accessible/narrow layout.
+        layout_wrapped(p,&internet_peer_label(label,peer),font,ink,room,usize::MAX)
     }
 
     #[cfg(test)]
@@ -5740,30 +5782,133 @@ mod row_renderer {
             let mut scan = vec![secure.clone(), open.clone()];
             let a = "net-wifi-ap-0-02:00:00:00:00:01";
             let b = "net-wifi-ap-1-02:00:00:00:00:02";
-            assert_eq!(internet_peer(a, &scan, true, true, true), Some(InternetPeer {
-                security: WifiSecurity::Wpa3, strength: PeerSignal::Zero, connected: true,
+            assert_eq!(internet_peer(a, &scan, true, true, true, true), Some(InternetPeer {
+                security: WifiSecurity::Wpa3, strength: PeerSignal::Zero, connected: true, band_label: None,
             }));
-            assert_eq!(internet_peer(b, &scan, true, true, false), Some(InternetPeer {
-                security: WifiSecurity::Open, strength: PeerSignal::Unknown, connected: false,
+            assert_eq!(internet_peer(b, &scan, true, true, false, true), Some(InternetPeer {
+                security: WifiSecurity::Open, strength: PeerSignal::Unknown, connected: false, band_label: None,
             }));
-            assert!(!internet_peer(a, &scan, true, false, true).unwrap().connected);
-            assert_eq!(internet_peer(a, &scan, false, true, true), None);
+            assert!(!internet_peer(a, &scan, true, false, true, false).unwrap().connected);
+            assert_eq!(internet_peer(a, &scan, false, true, true, false), None);
             scan.swap(0, 1);
-            assert_eq!(internet_peer(a, &scan, true, true, true), None);
+            assert_eq!(internet_peer(a, &scan, true, true, true, true), None);
             scan.swap(0, 1);
             scan[1].in_use = true;
-            assert!(!internet_peer(a, &scan, true, true, true).unwrap().connected);
+            assert!(!internet_peer(a, &scan, true, true, true, true).unwrap().connected);
             scan[1] = secure;
-            assert_eq!(internet_peer(a, &scan, true, true, true), None);
+            assert_eq!(internet_peer(a, &scan, true, true, true, true), None);
+        }
+
+        #[test]
+        fn m35c_internet_duplicate_ssid_band_is_owned_by_exact_current_row() {
+            use crate::bigpicture::system::net_diag::WifiBand;
+            let mut a=ap("02:00:00:00:00:01",WifiSecurity::Wpa2,Some(42),false);
+            a.band=WifiBand::Ghz24;
+            let mut b=ap("02:00:00:00:00:02",WifiSecurity::Wpa2,Some(66),true);
+            b.band=WifiBand::Ghz5;
+            let mut scan=vec![a.clone(),b.clone()];
+            let key_a="net-wifi-ap-0-02:00:00:00:00:01";
+            let key_b="net-wifi-ap-1-02:00:00:00:00:02";
+            let left=internet_peer(key_a,&scan,true,true,false,true).unwrap();
+            let right=internet_peer(key_b,&scan,true,true,true,true).unwrap();
+            assert_eq!(left.strength,right.strength);
+            assert_eq!(left.security,right.security);
+            assert!(!left.connected && right.connected);
+            assert_eq!(left.band_label,Some("2.4 GHz"));
+            assert_eq!(right.band_label,Some("5 GHz"));
+            assert_eq!(internet_peer_label(&a.ssid,Some(left)),format!("{}\n2.4 GHz",a.ssid));
+            assert_eq!(internet_peer_label(&b.ssid,Some(right)),format!("{}\n5 GHz",b.ssid));
+
+            // Move indices: stale key cannot borrow another row's band;
+            // freshly issued exact key keeps the original AP identity.
+            scan.swap(0,1);
+            assert!(internet_peer(key_a,&scan,true,true,false,true).is_none());
+            assert!(internet_peer(key_b,&scan,true,true,true,true).is_none());
+            let moved_a="net-wifi-ap-1-02:00:00:00:00:01";
+            let moved_b="net-wifi-ap-0-02:00:00:00:00:02";
+            assert_eq!(internet_peer(moved_a,&scan,true,true,false,true).unwrap().band_label,Some("2.4 GHz"));
+            assert_eq!(internet_peer(moved_b,&scan,true,true,true,true).unwrap().band_label,Some("5 GHz"));
+            scan[1].band=WifiBand::Ghz6;
+            assert_eq!(internet_peer(moved_a,&scan,true,true,false,true).unwrap().band_label,Some("6 GHz"));
+            scan[1].band=WifiBand::Unknown;
+            assert_eq!(internet_peer(moved_a,&scan,true,true,false,true).unwrap().band_label,None);
+            assert_eq!(internet_peer(moved_b,&scan,true,true,true,true).unwrap().band_label,Some("5 GHz"));
+            assert_eq!(internet_peer(moved_b,&scan,true,true,true,false).unwrap().band_label,None);
+            assert_eq!(internet_peer(moved_b,&scan,true,false,true,true).unwrap().band_label,None);
+            assert!(internet_peer(moved_b,&scan,false,true,true,true).is_none());
+
+            // Same BSSID duplicate is ambiguous. No sibling can donate a
+            // frequency, and a distinct sole AP has no extra annotation.
+            scan[1]=b.clone();
+            assert!(internet_peer(moved_b,&scan,true,true,true,true).is_none());
+            scan[1]=a.clone();
+            scan.push(a.clone());
+            assert!(internet_peer(moved_a,&scan,true,true,false,true).is_none());
+            assert_eq!(internet_peer(moved_b,&scan,true,true,true,true).unwrap().band_label,None);
+            let sole=[b.clone()];
+            let only=internet_peer(moved_b,&sole,true,true,true,true).unwrap();
+            assert_eq!(only.band_label,None);
+            assert_eq!(internet_peer_label(&b.ssid,Some(only)),b.ssid.as_str());
+            let mut different=a.clone();different.ssid.push(' ');
+            assert_eq!(internet_peer(moved_b,&[b.clone(),different],true,true,true,true).unwrap().band_label,None);
+            let mut invalid=a;invalid.bssid="01:00:00:00:00:01".into();
+            assert_eq!(internet_peer(moved_b,&[b,invalid],true,true,true,true).unwrap().band_label,None);
+        }
+
+        #[test]
+        fn m35c_internet_band_uses_measured_text_lane_at_accessible_scale() {
+            use crate::bigpicture::system::net_diag::WifiBand;
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(960.0,1080.0));
+            for name in ["Synthetic very long wireless network name for narrow rail","\u{5408}\u{6210}\u{957f}\u{65e0}\u{7ebf}\u{7f51}\u{7edc}\u{540d}\u{79f0}\u{4ec5}\u{7528}\u{4e8e}\u{6d4b}\u{8bd5}"] {
+                let mut a=ap("02:00:00:00:00:01",WifiSecurity::Wpa2,Some(42),true);
+                a.ssid=name.into();a.band=WifiBand::Ghz24;
+                let mut b=ap("02:00:00:00:00:02",WifiSecurity::Wpa2,Some(66),false);
+                b.ssid=name.into();b.band=WifiBand::Ghz5;
+                let peer=internet_peer("net-wifi-ap-0-02:00:00:00:00:01",&[a,b],true,true,true,true).unwrap();
+                for scale in [1.0_f32,1.42,1.5] {
+                    for text_factor in [1.0_f32,1.5] {
+                        for width in [240.0_f32,420.0] {
+                            let u=internet_peer_scale(width,scale);
+                            let (inset,check,room)=internet_peer_text_room(width,u,Some(peer));
+                            let mut observed=None;
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                                let p=ui.painter();
+                                let font=w::font(16.0*scale*text_factor);
+                                let g=internet_peer_text(p,name,Some(peer),font.clone(),Color32::WHITE,room);
+                                let plain=internet_peer_text(p,name,None,font,Color32::WHITE,room);
+                                let height=g.size().y+18.0*scale;
+                                let row=Rect::from_min_size(pos2(4.0,4.0),vec2(width,height));
+                                let text_left=row.left()+inset+check;
+                                let clip=Rect::from_min_size(pos2(text_left,row.top()),vec2(room,row.height()));
+                                let origin=pos2(text_left,row.center().y-g.size().y*0.5);
+                                p.with_clip_rect(clip.intersect(p.clip_rect())).galley(origin,g.clone(),Color32::WHITE);
+                                observed=Some((g.job.text.clone(),g.elided,g.size(),plain.size(),clip,row,
+                                    g.rect.translate(origin.to_vec2())));
+                            });
+                            textures.finish(&mut out);
+                            let (text,elided,measured,plain,clip,row,bounds)=observed.unwrap();
+                            assert_eq!(text,format!("{name}\n2.4 GHz"));
+                            assert!(!elided && measured.y>plain.y);
+                            assert!(row.contains_rect(clip) && clip.expand(0.1).contains_rect(bounds));
+                            // Right edge of text stays clear of the reserved
+                            // lock/signal rail; the left check is untouched.
+                            assert!(clip.right() <= row.right()-56.0*u);
+                            assert!(clip.left() >= row.left()+24.0*u);
+                        }
+                    }
+                }
+            }
         }
 
         #[test]
         fn w47_internet_peer_distinguishes_unknown_security_and_fits_a_narrow_rail() {
             let scan = [ap("02:00:00:00:00:01", WifiSecurity::Unknown, Some(101), false)];
             assert_eq!(
-                internet_peer("net-wifi-ap-0-02:00:00:00:00:01", &scan, true, false, false),
+                internet_peer("net-wifi-ap-0-02:00:00:00:00:01", &scan, true, false, false, false),
                 Some(InternetPeer { security: WifiSecurity::Unknown,
-                    strength: settings_paint::PeerSignal::Unknown, connected: false }),
+                    strength: settings_paint::PeerSignal::Unknown, connected: false, band_label: None }),
             );
             assert_eq!(internet_peer_scale(1400.0, 1.42), 1.42);
             let width = 118.0;
@@ -6033,17 +6178,17 @@ mod row_renderer {
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let internet_launcher = steam_skin && steam_launcher && section == INTERNET;
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let (internet_scan_current, internet_association_current, internet_scan_empty) = {
+            let (internet_scan_current, internet_association_current, internet_band_current, internet_scan_empty) = {
                 let controls = &bp.sys_status.controls;
                 let scan = internet_launcher && !f.app.demo && !f.app.exiting
                     && !controls.unavailable && !controls.loading
                     && controls.radios.wifi == crate::bigpicture::system::RadioState::On
                     && controls.wifi_scan_device_ready;
                 let association = scan && !controls.wifi_read_pending();
-                let empty = association && controls.wifi_scan_epoch != 0 && !controls.wifi_busy
-                    && !controls.pending_radio && controls.wifi_status.is_none()
-                    && controls.wifi_networks.is_empty();
-                (scan, association, empty)
+                let band_current = association && controls.wifi_scan_epoch != 0 && !controls.wifi_busy
+                    && !controls.pending_radio && controls.wifi_status.is_none();
+                let empty = band_current && controls.wifi_networks.is_empty();
+                (scan, association, band_current, empty)
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let (mut internet_connected_heading, mut internet_found_heading) = (false, false);
@@ -9008,7 +9153,7 @@ mod row_renderer {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         if internet_launcher && key.starts_with(INTERNET_AP_PREFIX) {
                             let peer = internet_peer(&key, &bp.sys_status.controls.wifi_networks,
-                                internet_scan_current, internet_association_current, checked);
+                                internet_scan_current, internet_association_current, checked, internet_band_current);
                             let connected = peer.is_some_and(|p| p.connected);
                             if peer.is_some() {
                                 let (painted, title) = if connected {
@@ -9025,18 +9170,14 @@ mod row_renderer {
                             // capability gate. Do not replace a real AP with a
                             // generic action row at narrow widths or 150% text.
                             let u = internet_peer_scale(width, control_scale);
-                            let inset = 12.0 * u;
-                            let reserve = peer.map_or(0.0, |p|
-                                if p.security == WifiSecurity::Open { 24.0 * u } else { 56.0 * u });
-                            let check_slot = if connected { 24.0 * u } else { 0.0 };
-                            let label_room = (width - 3.0 * inset - reserve - check_slot).max(1.0);
-                            let mut galley = layout_wrapped(&q, &label, field_label_font.clone(), c, label_room, usize::MAX);
+                            let (inset,check_slot,label_room) = internet_peer_text_room(width,u,peer);
+                            let mut galley = internet_peer_text(&q,&label,peer,field_label_font.clone(),c,label_room);
                             let h = field_height(galley.size().y, 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
                             let (id, hit, shown) = register_row(bp, &child, &mut rendered_rows, &mut first_row, &mut reveal, &key, r, &label);
                             let peer_ink = if hit.focused {
-                                galley = layout_wrapped(&q, &label, field_label_font.clone(),
-                                    SpPalette::HIGH_EMPHASIS, label_room, usize::MAX);
+                                galley = internet_peer_text(&q,&label,peer,field_label_font.clone(),
+                                    SpPalette::HIGH_EMPHASIS,label_room);
                                 SpPalette::HIGH_EMPHASIS
                             } else {
                                 c
