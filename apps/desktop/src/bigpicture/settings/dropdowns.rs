@@ -3171,6 +3171,10 @@ pub(super) fn settings_compact_display_refresh(launcher_display: bool, listed_ro
     launcher_display && listed_row && key == "disp-refresh-rate"
 }
 
+pub(super) fn complete_locked_display_note(unavailable_mode: bool, key: &str) -> bool {
+    unavailable_mode && matches!(key, "disp-auto-resolution" | "disp-refresh-rate")
+}
+
 /// The launcher reserves a compact first Display field after Brightness.
 /// Keep Aurora's real refresh selector and detail text in that footprint when
 /// they fit; wrapping still expands the card and its original hit target.
@@ -3601,6 +3605,23 @@ impl MeasuredDropdownFace {
     }
 }
 
+fn paint_external_auto_unknown(p: &egui::Painter, rect: Rect, value: &str, s: f32) {
+    if !rect.is_positive() { return; }
+    let p = p.with_clip_rect(rect.intersect(p.clip_rect()));
+    // No caret, thumb, fill state or enabled look. This is a locked readout
+    // at the original row id, not a new control.
+    p.rect_filled(rect, paint::radius(2.0 * s), Color32::from_rgb(28, 30, 36));
+    let pad = (8.0 * s).min(rect.width() * 0.12);
+    let room = (rect.width() - 2.0 * pad).max(1.0);
+    let ink = SpPalette::GREYNEUTRAL_12;
+    let mut font = settings_dropdown_value_font(&p, s);
+    let natural = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
+    if natural.size().x > room {
+        font.size *= (room - 0.5).max(1.0) / natural.size().x;
+    }
+    paint::line(&p, rect.center(), Align2::CENTER_CENTER, value, font, ink, room);
+}
+
 pub(super) fn paint_settings_dropdown_box(p: &egui::Painter, rect: Rect, value: &str, focused: bool, s: f32) {
     paint_settings_dropdown_box_impl(p,rect,value,focused,s,false,None,false);
 }
@@ -3640,6 +3661,90 @@ fn paint_settings_dropdown_box_impl(p: &egui::Painter, rect: Rect, value: &str,
     }
     if half > 0.0 {
         p.add(egui::Shape::convex_polygon(glyph.to_vec(), ink, egui::Stroke::NONE));
+    }
+}
+
+#[test]
+fn m35g_locked_display_contact_cannot_release_into_restored_row() {
+    let ctx = egui::Context::default();
+    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0));
+    let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 60.0));
+    let pos = row.center();
+    for key in ["disp-auto-resolution", "disp-refresh-rate"] {
+        let id = Id::unique(("bp-set-row", DISPLAY, key));
+        let mut observed = Vec::new();
+        for down in [true, false] {
+            let events = vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                    pressed: down, modifiers: egui::Modifiers::NONE }];
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let body = W21BodyInput { native: true, active: true, scrolling: false, direction: None,
+                    clip: screen, reveal: std::cell::Cell::new(None) };
+                let lease_key = Id::unique(("w21-settings-body-pointer", ui.ctx().viewport_id()));
+                if down {
+                    let frame = ui.ctx().cumulative_frame_nr();
+                    ui.ctx().data_mut(|d| d.insert_temp(lease_key, W21BodyPointer { id, rect: row, frame, scope: None }));
+                    // Same empty aperture used by the production locked row.
+                    let accepted = body.pointer(ui, id, Rect::NOTHING, None, false);
+                    observed.push((accepted, ui.ctx().data(|d| d.get_temp::<W21BodyPointer>(lease_key)).is_some()));
+                } else {
+                    // Same key and geometry have become live again: old
+                    // release without a fresh press is not an action.
+                    let accepted = body.pointer(ui, id, row, None, true);
+                    observed.push((accepted, ui.ctx().data(|d| d.get_temp::<W21BodyPointer>(lease_key)).is_some()));
+                }
+            });
+            textures.finish(&mut output);
+        }
+        assert_eq!(observed, [(false, false), (false, false)]);
+    }
+}
+
+#[test]
+fn m35g_external_auto_unknown_paints_readout_and_locked_panel_reason_wraps() {
+    use crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale;
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || for pct in [100, 150] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            publish_native_text_scale(&ctx, pct);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 900.0));
+            for width in [500.0, 290.0] {
+                let mut layout_result = None;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter();
+                    let field = settings_dropdown_layout(width, 1.42,
+                        settings_dropdown_preferred_width("disp-auto-resolution", 0.0, 1.42));
+                    let row = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 80.0));
+                    let selector = settings_dropdown_box(row, field.paint_scale, field.columns);
+                    paint_external_auto_unknown(p, selector, t!("Unknown"), field.paint_scale);
+                    // Render confirmed Manual Off independently. It has the
+                    // actual locked toggle thumb and no Unknown readout.
+                    let known = row.translate(vec2(0.0, 100.0));
+                    let geom = steam_skin_settings::settings_toggle_geometry(known, 1.42, true);
+                    steam_skin_settings::paint_locked_settings_toggle(p, geom.track, false);
+                    let refresh = settings_dropdown_layout(width, 1.42,
+                        settings_dropdown_preferred_width("disp-refresh-rate", 0.0, 1.42));
+                    let room = refresh.columns.label_right - refresh.columns.label_left;
+                    let note = format!("{} / {}\n{}: {}\n{}", t!("Saved settings"), t!("Factory default"),
+                        t!("Current"), t!("Unknown"), t!("Display update in progress; try again."));
+                    let note_rows = if complete_locked_display_note(true, "disp-refresh-rate") { usize::MAX } else { 3 };
+                    let laid = layout_wrapped(p, &note, w::font(12.0 * 1.42 * pct as f32 / 100.0),
+                        Color32::WHITE, room, note_rows);
+                    layout_result = Some((selector, laid.elided, laid.size().x, room));
+                });
+                textures.finish(&mut output);
+                let (selector, elided, ink, room) = layout_result.expect("actual layout");
+                assert!(selector.is_positive() && !elided && ink <= room + 1.0);
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                    if t.galley.text() == t!("Unknown") && !t.galley.elided && selector.expand(0.5).contains_rect(Rect::from_min_size(t.pos, t.galley.size())))));
+                assert!(!complete_locked_display_note(false, "disp-refresh-rate"));
+                assert!(!complete_locked_display_note(true, "disp-resolution"));
+            }
+        });
     }
 }
 
@@ -6855,7 +6960,7 @@ pub(super) fn draw_choice(
     let position_row = steam_skin && key == osk_position_dropdown::ROW_KEY && osk_position_dropdown_root(bp);
     let theme_row = steam_skin && key == osk_position_dropdown::THEME_ROW_KEY && osk_position_dropdown_root(bp);
     let listed_row = steam_skin && step.menu.is_some() && listed_dropdown_root(bp);
-    let unavailable_mode = section==DISPLAY && (matches!(key.as_str(),"disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
+    let unavailable_mode = section==DISPLAY && (matches!(key.as_str(),"disp-auto-resolution" | "disp-resolution" | "disp-dock-mode" | "disp-refresh-rate")
         || key.starts_with("disp-rotation-")) && at_start && at_end && step.menu.is_none();
     let audio_route = steam_launcher && listed_row && audio_route_selector_key(section,&key);
     // Only an exact current option supplies a full name. This is paint
@@ -6937,8 +7042,11 @@ pub(super) fn draw_choice(
         paint::text_width(q,full,w::font_medium(SpTypography::FIELD_LABEL*s)) > popup_width.max(1.0)
     });
     let note = if audio_focus_full {audio_full.as_deref().unwrap_or(&note).to_owned()} else {note};
-    let label_rows = if measured_face.is_some() { usize::MAX } else { 2 };
-    let note_rows = if audio_focus_full || measured_face.is_some() {usize::MAX} else {3};
+    let label_rows = if measured_face.is_some() || (unavailable_mode && key == "disp-auto-resolution") {
+        usize::MAX
+    } else { 2 };
+    let note_rows = if audio_focus_full || measured_face.is_some()
+        || complete_locked_display_note(unavailable_mode, &key) {usize::MAX} else {3};
     let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, label_rows);
     let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
     let note_height = note_g.as_ref().map(|g| g.size().y);
@@ -7035,6 +7143,8 @@ pub(super) fn draw_choice(
             face.paint(q, selector, clip, hit.focused);
         } else if blocked_download_region {
             paint_settings_dropdown_box_impl(q,selector,&value,false,layout.paint_scale,false,None,true);
+        } else if unavailable_mode && key == "disp-auto-resolution" {
+            paint_external_auto_unknown(q, selector, &value, layout.paint_scale);
         } else if unavailable_mode || unavailable_appearance_filter {
             let mut faded = q.clone();
             faded.multiply_opacity(0.45);
@@ -7085,7 +7195,14 @@ pub(super) fn draw_choice(
             y = band.bottom() + row_gap;
         }
         let visible = r.intersect(measured_clip.unwrap_or(row_clip)).is_positive();
-        let activation = if blocked_download_region {
+        let activation = if unavailable_mode && matches!(key.as_str(), "disp-auto-resolution" | "disp-refresh-rate") {
+            // Still visit the old same-id pointer lease with an empty
+            // aperture. A touch made on the locked row cannot become a
+            // release when the confirmed selector or switch reappears.
+            let _ = body_input.pointer(child, id, Rect::NOTHING, None, false);
+            if hit.focused || hit.activated { bp.focus.take_press(); }
+            Activation::None
+        } else if blocked_download_region {
             Activation::None
         } else if download_region {
             download_region_activation(body_input,child,id,&hit,r,selector,bp.page_focus_epoch,step.menu.as_ref())
@@ -7119,7 +7236,8 @@ pub(super) fn draw_choice(
         let activated = activation != Activation::None;
         let was_open = settings_dropdown_open(bp);
         if blocked_download_region || unavailable_appearance_filter
-            || (unavailable_mode && (key == "disp-refresh-rate" || key.starts_with("disp-rotation-"))) {
+            || (unavailable_mode && (matches!(key.as_str(), "disp-auto-resolution" | "disp-refresh-rate")
+                || key.starts_with("disp-rotation-"))) {
             // Pending/readback-invalid can arrive on a second pass of this same
             // frame. Retire the exact old source before it can consume A/touch.
             bp.settings.listed_dropdown.retire_row(section, id);

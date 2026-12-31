@@ -448,7 +448,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     };
     #[cfg(not(target_os = "linux"))]
     let dock_summary = t!("Unknown").to_owned();
-    let (live_mhz, reviewed_panel) = panel_mode_review(ctx, request.is_none(), readback_after);
+    let (live_mhz, reviewed_panel, refresh_lock_reason) = panel_mode_review(ctx, request.is_none(), readback_after);
     let live_mode = live_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
     let cal_status_text = refresh_calibration_subtitle(
         bp.settings.panel_cal_cache.as_ref().and_then(|(_, status)| status.as_ref()),
@@ -467,8 +467,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         panel_refresh_note(cal_status_text, request, live_mode.as_deref())
     };
     if !refresh_ready {
-        refresh_note.push_str("\n");
-        refresh_note.push_str(t!("Display update in progress; try again."));
+        append_panel_refresh_lock_reason(&mut refresh_note, refresh_lock_reason);
     }
     let refresh_wake = current_wake_epoch();
     let refresh_visit = refresh_gesture_visit(ctx, bp.page_focus_epoch, bp.page_since.to_bits());
@@ -502,7 +501,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     || f.app.state.playing.is_some() != refresh_playing { return; }
                 let (pending, latest_after) = panel_change_snapshot();
                 let managed = panel_refresh_readback_managed();
-                let (latest_mhz, latest_panel) = panel_mode_review(ctx, pending.is_none(), latest_after);
+                let (latest_mhz, latest_panel, _) = panel_mode_review(ctx, pending.is_none(), latest_after);
                 let latest_mode = latest_mhz.map(|mhz| format!("{:.3} Hz", f64::from(mhz) / 1000.0));
                 if current_wake_epoch() != refresh_wake || latest_after != readback_after
                     || managed != refresh_managed || latest_panel != reviewed_panel || latest_mhz != live_mhz
@@ -756,7 +755,7 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
         if !mode_visible || mode_scope.is_none() {
             // A retained guardian result is not a current mode readout.
             saved_view.current = None;
-            saved_view.automatic = false;
+            saved_view.automatic = false; // inert sentinel; missing current paints Unknown, never Off
         }
         out.splice(0..0, display_resolution_rows_scoped(
             f.app.prefs.display_resolution, &saved_view, editable && mode_scope.is_some(), cap_context, mode_scope));
@@ -1615,8 +1614,14 @@ fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
     let note = if available { t!("Choose an advertised external mode and keep or restore it after preview.") }
         else if matches!(snap.phase,dock_profile::ModePhase::Applying | dock_profile::ModePhase::Preview) { t!("External display preview in progress.") }
         else { t!("Managed external output is unavailable or read-only.") };
-    let automatic = snap.automatic && observed_external_mode(snap);
-    let auto = toggle_enabled("disp-auto-resolution", t!("Automatically Set Resolution"), note, automatic,
+    // A stale or missing current mode is not evidence that Automatic is
+    // Off. Keep the same keyed row in the same group, but represent it as an
+    // inert Unknown readout rather than any binary switch thumb.
+    let auto = if !observed_external_mode(snap) {
+        choice("disp-auto-resolution", t!("Automatically Set Resolution"), note,
+            t!("Unknown").into(), true, true, step_act(|_,_,_,_| {}))
+    } else {
+        toggle_enabled("disp-auto-resolution", t!("Automatically Set Resolution"), note, snap.automatic,
         available, act(move |bp, f, ctx| {
             if !eligible_for_display_mode_action(bp, f, ctx) { return; }
             let current = dock_profile::mode_snapshot();
@@ -1634,7 +1639,8 @@ fn display_resolution_rows_scoped(prefs: crate::app::DisplayResolutionPrefs,
             } else {
                 begin_display_mode_preview(bp, f, ctx, &source, None);
             }
-        }));
+        }))
+    };
     let step = if available { physical_mode_step(snap, mode_scope) } else { step_act(|_,_,_,_| {}) };
     let mode = choice("disp-resolution", t!("Resolution"), note, physical_resolution_value(snap),
         !available, !available, step);
@@ -1934,7 +1940,7 @@ fn steam_launcher_display_rows(rows: Vec<Row>, scale: Row, expanded: bool, sdr_e
             Row::Toggle { key, .. } if key == "disp-adaptive-brightness" => adaptive_brightness = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-ui-scale" => auto_ui = Some(row),
             Row::Toggle { key, .. } if key == "disp-auto-image-scale" => auto_image = Some(row),
-            Row::Toggle { key, .. } if key == "disp-auto-resolution" => {
+            Row::Toggle { key, .. } | Row::Choice { key, .. } if key == "disp-auto-resolution" => {
                 if scope == LauncherOutputScope::External { resolution.push(row); }
             }
             Row::Choice { key, .. } if key == "disp-resolution" => {
@@ -3235,6 +3241,27 @@ mod resolution_contract_tests {
     }
 
     #[test]
+    fn m35g_external_auto_unknown_is_not_confirmed_manual_off() {
+        use dock_profile::{ModePhase, OutputMode};
+        let mode = OutputMode { width: 1920, height: 1080, mhz: 60000 };
+        let mut snap = dock_profile::ModeSnapshot { generation: 8, connector: "DP-1".into(),
+            current: Some(mode), modes: vec![mode], automatic: true, ticket: None,
+            phase: ModePhase::Idle, remaining_ms: 0, detail: String::new() };
+        for automatic in [true, false] {
+            snap.automatic = automatic;
+            let [read_only, _, _] = display_resolution_rows(Default::default(), &snap, false);
+            assert!(matches!(read_only, Row::Toggle { on, enabled: false, .. } if on == automatic));
+            let mut replaced = snap.clone();
+            replaced.current = None; // A's guardian mode cannot match B's new output scan
+            let [unknown, resolution, _] = display_resolution_rows(Default::default(), &replaced, false);
+            assert!(matches!(unknown, Row::Choice { key, value, at_start: true, at_end: true, step, .. }
+                if key == "disp-auto-resolution" && value == t!("Unknown") && step.menu.is_none()));
+            assert!(matches!(resolution, Row::Choice { value, step, .. }
+                if value == t!("Unavailable") && step.menu.is_none()));
+        }
+    }
+
+    #[test]
     fn m27u_display_mode_readout_rejects_retired_or_unadvertised_snapshot() {
         use dock_profile::{ModePhase,OutputMode};
         let current=OutputMode { width:1280,height:720,mhz:59940 };
@@ -3247,8 +3274,13 @@ mod resolution_contract_tests {
         for (snap,confirmed) in [(&valid,true),(&unadvertised,false),(&stale,false),
             (&unknown,false),(&internal,false),(&valid,true)] {
             let [auto,row,_]=display_resolution_rows(Default::default(),snap,true);
-            let Row::Toggle { on,enabled,.. }=auto else { panic!("expected automatic toggle"); };
-            assert_eq!((on,enabled),(confirmed,confirmed));
+            if confirmed {
+                assert!(matches!(auto, Row::Toggle { on: true, enabled: true, .. }));
+            } else {
+                // A locked False toggle is not an acceptable unknown value.
+                assert!(matches!(auto, Row::Choice { key, value, at_start: true, at_end: true, step, .. }
+                    if key == "disp-auto-resolution" && value == t!("Unknown") && step.menu.is_none()));
+            }
             let Row::Choice { value,step,.. }=row else { panic!("expected mode row"); };
             assert_eq!(step.menu.is_some(),confirmed);
             if confirmed { assert!(value.contains("1280 × 720 @ 59.940 Hz")); }
@@ -4762,6 +4794,31 @@ fn panel_change_snapshot() -> (Option<panel_refresh::OdinRefreshRate>, Option<In
     (change.requested, readback_after)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelRefreshLockReason {
+    Pending,
+    Unavailable,
+    Unverified,
+}
+
+fn append_panel_refresh_lock_reason(note: &mut String, reason: PanelRefreshLockReason) {
+    // This row is the DSI panel setting. An external mode has its own row
+    // and neither its timing nor the saved baseline proves panel Current.
+    let panel = match i18n::language() {
+        i18n::Lang::English => "Built-in panel",
+        i18n::Lang::SimplifiedChinese => "\u{5185}\u{7f6e}\u{5c4f}\u{5e55}",
+        i18n::Lang::French => "\u{00c9}cran int\u{00e9}gr\u{00e9}",
+        i18n::Lang::Spanish => "Pantalla integrada",
+        i18n::Lang::Russian => "\u{0412}\u{0441}\u{0442}\u{0440}\u{043e}\u{0435}\u{043d}\u{043d}\u{044b}\u{0439} \u{044d}\u{043a}\u{0440}\u{0430}\u{043d}",
+    };
+    let status = match reason {
+        PanelRefreshLockReason::Pending => t!("Display update in progress; try again."),
+        PanelRefreshLockReason::Unavailable => t!("Unavailable"),
+        PanelRefreshLockReason::Unverified => t!("Not verified"),
+    };
+    note.push_str(&format!("\n{panel}: {status}"));
+}
+
 fn panel_refresh_note(calibration: &str, request: Option<panel_refresh::OdinRefreshRate>, live: Option<&str>) -> String {
     let saved = t!("Saved settings");
     let current = t!("Current");
@@ -4874,26 +4931,34 @@ fn refresh_option_key(rate: panel_refresh::OdinRefreshRate, visit: RefreshGestur
 }
 
 fn panel_mode_review(ctx: &egui::Context, no_request: bool, readback_after: Option<Instant>)
-    -> (Option<u32>, Option<PanelRateReview>) {
+    -> (Option<u32>, Option<PanelRateReview>, PanelRefreshLockReason) {
+    if !no_request { return (None, None, PanelRefreshLockReason::Pending); }
     #[cfg(target_os = "linux")]
-    if no_request && dock_profile::live_dock_session() {
+    if dock_profile::live_dock_session() {
         let key = Id::unique("display-live-output-snapshot");
         let now = Instant::now();
         let wake = current_wake_epoch();
-        let (mhz, review) = ctx.data(|d| {
-            if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) { return None; }
-            let cache = d.get_temp::<OutputCache>(key)?;
-            let mhz = cache.panel_mhz(now, wake, readback_after)?;
+        let (mhz, review, reason) = ctx.data(|d| {
+            if d.get_temp::<bool>(Id::unique(IMAGE_POLICY_BUSY)) == Some(true) {
+                return (None, None, PanelRefreshLockReason::Pending);
+            }
+            let Some(cache) = d.get_temp::<OutputCache>(key) else {
+                return (None, None, PanelRefreshLockReason::Unverified);
+            };
+            let reason = cache.panel_lock_reason(now, wake, readback_after);
+            let Some(mhz) = cache.panel_mhz(now, wake, readback_after) else {
+                return (None, None, reason);
+            };
             let review = cache.panel_ticket.clone().filter(|ticket| ticket.mhz() == mhz)
                 .zip(cache.route).map(|(ticket, route)| PanelRateReview {
                     ticket, route, guardian_generation: cache.guardian_generation,
                 });
-            Some((Some(mhz), review))
-        }).unwrap_or_default();
-        return (mhz, review.filter(|r| r.ticket.generation_current()));
+            (Some(mhz), review, reason)
+        });
+        return (mhz, review.filter(|r| r.ticket.generation_current()), reason);
     }
     let _ = (ctx, no_request, readback_after);
-    (None, None)
+    (None, None, PanelRefreshLockReason::Unverified)
 }
 
 // Applying and then saving is a transaction. Do not change the saved baseline
@@ -4941,6 +5006,9 @@ struct OutputCache {
     route: Option<(Id, Instant)>,
     guardian_generation: u64,
     panel_ticket: Option<panel_refresh::SettingsPanelTicket>,
+    // A successful reply can positively exclude an active built-in panel.
+    // Missing/failed/malformed evidence must never count as absence.
+    panel_absent: bool,
     // The first confirmed scan binds the guardian generation to the actual
     // compositor identity. Missing scans revoke availability, not that binding.
     external_identity: Option<(u64, display_ergonomics::live_output::Identity)>,
@@ -4969,6 +5037,20 @@ fn output_route_key(generation: u64, connector: &str, unavailable: bool, mode: O
 }
 
 #[cfg(any(test, target_os = "linux"))]
+fn raw_panel_absent(raw: Option<&serde_json::Value>) -> bool {
+    let Some(rows) = raw.and_then(|raw| raw.as_array()).filter(|rows| !rows.is_empty()) else {
+        return false;
+    };
+    if rows.iter().any(|row| row.get("name").and_then(|v| v.as_str()).is_none_or(str::is_empty)) {
+        return false;
+    }
+    let mut panels = rows.iter().filter(|row| row.get("name").and_then(|v| v.as_str()) == Some("DSI-1"));
+    let Some(panel) = panels.next() else { return true; };
+    panels.next().is_none() && (panel.get("active").and_then(|v| v.as_bool()) == Some(false)
+        || panel.get("power").and_then(|v| v.as_bool()) == Some(false))
+}
+
+#[cfg(any(test, target_os = "linux"))]
 impl OutputCache {
     fn observe_route(&mut self, mode: &dock_profile::ModeSnapshot, now: Instant, wake: u64, after: Option<Instant>) {
         // Ignore countdown and detail text. A replacement can have exactly
@@ -4980,6 +5062,7 @@ impl OutputCache {
             self.route = Some((route, now));
             self.guardian_generation = mode.generation;
             self.panel_ticket = None;
+            self.panel_absent = false;
             self.at = None;
             self.outputs.clear();
             self.confirmed_modes.clear();
@@ -5032,7 +5115,17 @@ impl OutputCache {
                 &id.0, &id.1, output.mode)))
     }
 
+    fn panel_lock_reason(&self, now: Instant, wake: u64, after: Option<Instant>) -> PanelRefreshLockReason {
+        if self.pending { PanelRefreshLockReason::Pending }
+        else if self.panel_absent && self.observation(now, wake, after).is_some() {
+            PanelRefreshLockReason::Unavailable
+        } else {
+            PanelRefreshLockReason::Unverified
+        }
+    }
+
     fn panel_mhz(&self, now: Instant, wake: u64, after: Option<Instant>) -> Option<u32> {
+        if self.panel_absent { return None; }
         self.observation(now, wake, after)?;
         let panel = self.confirmed_modes.iter().find(|id| id.0 == "DSI-1")?;
         let (_, _, mhz) = self.matching_output(panel)?.mode?;
@@ -5137,6 +5230,7 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
         let raw = dock_profile::sway_outputs().ok();
         panel_refresh::observe_panel_outputs_background(raw.as_ref());
         let panel_ticket = raw.as_ref().and_then(|rows| panel_refresh::capture_settings_panel(rows, socket));
+        let panel_absent = raw_panel_absent(raw.as_ref());
         let (outputs, confirmed_modes) = raw.as_ref().map(live_output::settings_outputs).unwrap_or_default();
         ctx.data_mut(|d| {
             let cache = d.get_temp_mut_or_default::<OutputCache>(key);
@@ -5148,6 +5242,7 @@ fn sample_outputs(f: &Frame, ctx: &egui::Context, change: Option<OutputPropertyE
             cache.began = Some(began);
             cache.wake_epoch = wake_epoch;
             cache.panel_ticket = panel_ticket;
+            cache.panel_absent = panel_absent;
             cache.outputs = outputs;
             cache.confirmed_modes = confirmed_modes;
         });
@@ -9002,6 +9097,58 @@ mod refresh_subtitle_tests {
         cache.outputs[0].rotation=Some("normal");
         cache.outputs.push(output("A123",mode));
         assert!(!cache.accepts(&new,fresh,2,None),"duplicate connector is not a unique target");
+    }
+
+    #[test]
+    fn m35g_panel_refresh_reason_tracks_existing_probe_without_external_hz() {
+        use display_ergonomics::live_output::settings_outputs;
+        use PanelRefreshLockReason::*;
+        use serde_json::json;
+        let now = Instant::now();
+        let external = json!({"name":"DP-1","active":true,"power":true,
+            "current_mode":{"width":3840,"height":2160,"refresh":144000}});
+        let panel = json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":60090},
+            "modes":[{"width":1080,"height":1920,"refresh":60090}]});
+        let inactive = json!({"name":"DSI-1","active":false,"power":false});
+        let malformed = json!({"name":"DSI-1","active":true,"power":true,
+            "current_mode":{"width":1080,"height":1920,"refresh":0}});
+        let cache = |raw: Option<&serde_json::Value>| {
+            let (outputs, confirmed_modes) = raw.map(settings_outputs).unwrap_or_default();
+            OutputCache { outputs, confirmed_modes, panel_absent: raw_panel_absent(raw),
+                at: Some(now), began: Some(now), wake_epoch: 3, ..Default::default() }
+        };
+        let ext_only = json!([external.clone()]);
+        let inactive_panel = json!([external.clone(), inactive]);
+        let bad_panel = json!([external.clone(), malformed]);
+        let duplicate = json!([external.clone(), panel.clone(), panel.clone()]);
+        let good = json!([external, panel]);
+        for (raw, reason) in [(None, Unverified), (Some(&ext_only), Unavailable),
+            (Some(&inactive_panel), Unavailable), (Some(&bad_panel), Unverified),
+            (Some(&duplicate), Unverified)] {
+            let mut state = cache(raw);
+            assert_eq!(state.panel_lock_reason(now, 3, None), reason);
+            assert_eq!(state.panel_mhz(now, 3, None), None);
+            assert_eq!(state.panel_lock_reason(now, 4, None), Unverified);
+            assert_eq!(state.panel_lock_reason(now + Duration::from_secs(7), 3, None), Unverified);
+            state.pending = true;
+            assert_eq!(state.panel_lock_reason(now, 3, None), Pending);
+            assert_eq!(state.panel_mhz(now, 3, None), None);
+        }
+        assert!(!raw_panel_absent(Some(&json!([]))));
+        assert!(!raw_panel_absent(Some(&json!([{"name":null}]))));
+        let current = cache(Some(&good));
+        assert_eq!(current.panel_mhz(now, 3, None), Some(60090), "never external 144000");
+        assert!(current.panel_mhz(now, 3, Some(now + Duration::from_millis(1))).is_none());
+        for reason in [Pending, Unavailable, Unverified] {
+            let mut text = panel_refresh_note(t!("Factory default"), None, None);
+            append_panel_refresh_lock_reason(&mut text, reason);
+            assert!(text.contains(t!("Saved settings")) && text.contains(t!("Current")) && text.contains(t!("Unknown")));
+            assert_eq!(text.contains(t!("Display update in progress; try again.")), reason == Pending);
+            assert_eq!(text.contains(t!("Not verified")), reason == Unverified);
+            assert_eq!(text.contains(t!("Unavailable")), reason == Unavailable);
+            assert!(!text.contains("144") && !text.contains("60.090"));
+        }
     }
 
     #[test]
