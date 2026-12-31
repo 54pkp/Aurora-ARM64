@@ -2026,6 +2026,11 @@ struct HeldDirections {
     blocked_magnifier: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     blocked_quick: QuickAlias,
+    // Physical RB/View partners, not their remapped standalone actions.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    live_capture_partners: u16,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    retired_capture_partners: u16,
     // One physical Quick Access gesture may migrate between Misc and
     // Guide+South reports. Keep ownership until their joint neutral.
     quick_latched: QuickAlias,
@@ -2119,6 +2124,16 @@ struct Navigation {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 impl Navigation {
     fn update(&mut self, pad: &mut HeldDirections, sample: &client::LauncherPadSample, out: &mut Vec<Press>) {
+        self.update_with(pad, sample, out, HeldDirections::update_sample);
+    }
+
+    fn update_with(
+        &mut self,
+        pad: &mut HeldDirections,
+        sample: &client::LauncherPadSample,
+        out: &mut Vec<Press>,
+        update: impl FnOnce(&mut HeldDirections, &client::LauncherPadSample, &mut Vec<Press>),
+    ) {
         let previous = pad.prev_buttons;
         let stick_was_idle = !pad.stick.contains(&true);
         let was_vertical = pad.stick[..2].contains(&true);
@@ -2131,7 +2146,7 @@ impl Navigation {
             pad.repeat_count = [0; 4];
         }
         let previous_scroll = pad.scroll_dir;
-        pad.update_sample(sample, out);
+        update(pad, sample, out);
         // Rolling a D-pad across a repeat deadline must not let the old
         // axis overwrite the new direction. For simultaneous edges keep
         // the shell's existing last-direction priority.
@@ -2222,6 +2237,15 @@ impl Navigation {
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 const DPAD_BITS: u16 = BTN_DPAD_UP | BTN_DPAD_DOWN | BTN_DPAD_LEFT | BTN_DPAD_RIGHT;
 
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const CAPTURE_PARTNERS: u16 = BTN_RB | BTN_BACK;
+
+// Guide is common to both pairs, but each partner can reach neutral independently.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn capture_partners_still_held(partners: u16, buttons: u16) -> u16 {
+    if buttons & BTN_GUIDE != 0 { partners } else { partners & buttons }
+}
+
 impl HeldDirections {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn park_stick(&mut self) {
@@ -2239,15 +2263,23 @@ impl HeldDirections {
         if sample.misc || sample.buttons & BTN_GUIDE != 0 && sample.buttons & quick != 0 {
             blocked_quick.claim(quick);
         }
-        Self { last_raw: sample, blocked: sample, fps_raw, blocked_quick, ..Default::default() }
+        let retired_capture_partners = if sample.buttons & BTN_GUIDE != 0 {
+            sample.buttons & CAPTURE_PARTNERS
+        } else {
+            0
+        };
+        Self { last_raw: sample, blocked: sample, fps_raw, blocked_quick,
+            retired_capture_partners, ..Default::default() }
     }
 
-    // Keep the same already observed alias transaction on an input/focus
-    // epoch change. Its raw tail alone may no longer expose a complete chord.
+    // Keep already observed transactions across an input/focus epoch change.
+    // The raw tail alone may no longer expose a complete chord.
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn rebaseline(&mut self, sample: client::LauncherPadSample) {
         let retired_quick = self.quick_latched.partners | self.blocked_quick.partners;
+        let retired_capture = self.live_capture_partners | self.retired_capture_partners;
         *self = Self::baseline(sample);
+        self.retired_capture_partners |= capture_partners_still_held(retired_capture, sample.buttons);
         if retired_quick != 0 {
             self.blocked_quick.claim(retired_quick);
             self.blocked_quick.retain_until_neutral(quick_partner_mask(swapped_ab()), sample.buttons, sample.misc);
@@ -2260,6 +2292,29 @@ impl HeldDirections {
     fn suppress_held(&mut self, sample: &mut client::LauncherPadSample) {
         self.last_raw = *sample;
         let blocked = &mut self.blocked;
+        // A live chord uses the normal Guide hold and its edge deduplication.
+        // Once Guide lifts, its remaining physical partner is a retired tail,
+        // not a new modifier or standalone edge. Rebaseline can retire it earlier.
+        let raw_guide = sample.buttons & BTN_GUIDE != 0;
+        if !raw_guide {
+            self.retired_capture_partners |= std::mem::take(&mut self.live_capture_partners);
+        }
+        self.retired_capture_partners =
+            capture_partners_still_held(self.retired_capture_partners, sample.buttons);
+        let down = sample.buttons & CAPTURE_PARTNERS;
+        if raw_guide && (self.retired_capture_partners != 0
+            || blocked.buttons & (BTN_GUIDE | down) != 0)
+        {
+            // Either half may have been blocked first. Remember the actual
+            // overlapping partners, even across alternating reports.
+            self.retired_capture_partners |= down;
+        }
+        if self.retired_capture_partners != 0 {
+            blocked.buttons |= sample.buttons & (BTN_GUIDE | self.retired_capture_partners);
+            // A concurrently live Guide may now get a filtered release.
+            self.guide_chorded |= self.guide_down;
+        }
+
         // Hotplug can expose the same held shortcut first as Misc and
         // then as Guide+South (or vice versa). Carry the block across
         // overlapping reports on this pad only, before clearing old bits.
@@ -2315,6 +2370,14 @@ impl HeldDirections {
         }
         self.blocked_magnifier = sample.buttons & MAGNIFIER != 0
             && (self.blocked_magnifier || blocked.buttons & MAGNIFIER == MAGNIFIER);
+
+        // Another retired shortcut above may also have masked Guide in
+        // this sample. A simultaneous RB/View must not become a bare edge.
+        if raw_guide && blocked.buttons & BTN_GUIDE != 0 {
+            self.retired_capture_partners |= down;
+            blocked.buttons |= down;
+        }
+
         blocked.buttons &= sample.buttons;
         sample.buttons &= !blocked.buttons;
         blocked.misc &= sample.misc;
@@ -2671,6 +2734,10 @@ impl HeldDirections {
                     self.guide_chorded = true;
                     self.guide_sheet_deadline = None;
                     self.guide_sheet_shown = false;
+                    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                    {
+                        self.live_capture_partners |= bit & CAPTURE_PARTNERS;
+                    }
                     return Some(if physical_quick || mapped == Some(Press::A) {
                         Press::QuickAccess
                     } else if bit == BTN_RB {
@@ -6091,6 +6158,122 @@ mod tests {
             pad.update_sample_with_swap_at(&neutral, &mut out, false, fresh_at + Duration::from_millis(75));
             assert_eq!(out, [Press::Guide]);
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_retired_guide_rb_view_never_leaks_bare_action() {
+        let raw = |id, buttons| client::LauncherPadSample { id, buttons, ..Default::default() };
+        let start = Instant::now();
+        let step = |pad: &mut HeldDirections, id, buttons, millis| {
+            let mut sample = raw(id, buttons);
+            let mut out = Vec::new();
+            pad.suppress_held(&mut sample);
+            Navigation::default().update_with(pad, &sample, &mut out, |pad, sample, out| {
+                pad.update_sample_with_swap_at(sample, out, false, start + Duration::from_millis(millis));
+            });
+            out
+        };
+
+        for (partner, standalone, capture) in [
+            (BTN_RB, Press::Rb, Press::Screenshot),
+            (BTN_BACK, Press::Select, Press::SaveClip),
+        ] {
+            let pair = BTN_GUIDE | partner;
+            for first in [BTN_GUIDE, partner, pair] {
+                for replacement in [false, true] {
+                    // The production source map drops a disappeared pad; a
+                    // replacement sharing its numeric ID starts from its own raw baseline.
+                    let mut pad = HeldDirections::default();
+                    if replacement {
+                        assert_eq!(step(&mut pad, 1, pair, 0), [capture]);
+                        pad = HeldDirections::baseline(raw(1, first));
+                    } else {
+                        step(&mut pad, 1, first, 0);
+                        pad.rebaseline(raw(1, first));
+                    }
+                    let mut peer = HeldDirections::baseline(raw(2, 0));
+                    for (buttons, millis) in [
+                        (first, 1), (pair, 5), (pair, 20), (partner, 40), (BTN_GUIDE, 50),
+                        (partner, 60), (pair, 549), (partner, 550), (BTN_GUIDE, 551), (0, 552),
+                    ] {
+                        assert!(step(&mut pad, 1, buttons, millis).is_empty());
+                        assert!(pad.due_chords(start + Duration::from_millis(millis)).is_empty());
+                        assert!(!pad.guide_down && !pad.guide_sheet_shown);
+                        assert_eq!(pad.guide_tap_until, None);
+                        if millis == 20 {
+                            assert_eq!(step(&mut peer, 2, partner, millis), [standalone]);
+                            assert!(step(&mut peer, 2, 0, millis + 1).is_empty());
+                            assert_eq!(step(&mut peer, 2, pair, millis + 2), [capture]);
+                        }
+                        if millis == 40 && !replacement {
+                            pad.rebaseline(raw(1, partner));
+                        }
+                    }
+                    assert!(step(&mut pad, 1, BTN_GUIDE, 600).is_empty());
+                    assert_eq!(step(&mut pad, 1, 0, 1149), [Press::Guide]);
+                    assert!(step(&mut pad, 1, BTN_GUIDE, 1200).is_empty());
+                    assert!(step(&mut pad, 1, 0, 1750).is_empty());
+                    assert_eq!(step(&mut pad, 1, partner, 1751), [standalone]);
+                    assert!(step(&mut pad, 1, 0, 1752).is_empty());
+                    assert_eq!(step(&mut pad, 1, pair, 1800), [capture]);
+                    assert!(step(&mut pad, 1, pair, 1801).is_empty());
+                    assert!(step(&mut pad, 1, 0, 1802).is_empty());
+                }
+            }
+            let mut pad = HeldDirections::baseline(raw(1, 0));
+            assert_eq!(step(&mut pad, 1, pair, 0), [capture]);
+            for (buttons, millis) in [
+                (pair, 5), (partner, 10), (pair, 15), (partner, 40), (BTN_GUIDE | BTN_X, 50),
+                (BTN_GUIDE, 549), (partner, 550), (pair, 551), (0, 552),
+            ] {
+                assert!(step(&mut pad, 1, buttons, millis).is_empty());
+                assert!(pad.due_chords(start + Duration::from_millis(millis)).is_empty());
+                assert!(!pad.guide_sheet_shown);
+            }
+            assert_eq!(step(&mut pad, 1, pair, 600), [capture]);
+
+            let mut held = HashMap::from([(1, HeldDirections::baseline(raw(1, 0))),
+                (2, HeldDirections::baseline(raw(2, 0)))]);
+            let mut actual = Vec::new();
+            for (one, two) in [
+                (Some(0), 0), (Some(pair), 0), (None, 0), (Some(partner), partner),
+                (Some(pair), 0), (Some(partner), 0), (Some(0), 0), (Some(pair), 0), (Some(0), 0),
+            ] {
+                let mut pads = vec![raw(2, two)];
+                pads.extend(one.map(|buttons| raw(1, buttons)));
+                held.retain(|id, _| pads.iter().any(|sample| sample.id == *id));
+                let mut navigation = Navigation::default();
+                for mut sample in pads {
+                    let pad = held.entry(sample.id).or_insert_with(|| HeldDirections::baseline(sample));
+                    pad.suppress_held(&mut sample);
+                    navigation.update(pad, &sample, &mut actual);
+                }
+            }
+            assert_eq!(actual, [capture, standalone, capture]);
+        }
+
+        let mut pad = HeldDirections::baseline(raw(1, 0));
+        let mut reader = ReaderViewChord::default();
+        let offer = ReaderViewTicket::fixture();
+        let pair = BTN_GUIDE | BTN_BACK;
+        let mut tickets = 0;
+        for (millis, buttons) in [0, BTN_GUIDE, pair, BTN_BACK, pair, BTN_BACK, 0, pair, 0]
+            .into_iter().enumerate()
+        {
+            let sample = raw(1, buttons);
+            let frame = LauncherPadFrame { connected: 1, pads: vec![sample] };
+            let claim = reader.observe(&frame, Some(offer), true);
+            let mut out = step(&mut pad, 1, buttons, millis as u64);
+            if let Some(claim) = ReaderViewClaim::for_sample(claim, &sample, true)
+                && let Some(ticket) = claim.take_save_clip(1, 0, &mut out)
+            {
+                assert_eq!(ticket, offer);
+                tickets += 1;
+            }
+            assert!(out.is_empty());
+        }
+        assert_eq!(tickets, 2);
     }
 
     #[test]
