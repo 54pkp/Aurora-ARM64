@@ -3099,6 +3099,54 @@ impl PresetPresented {
     }
 }
 
+/// A concrete pass, not merely a logical focus or an accessibility offer.
+#[derive(Clone)]
+struct PresetPaintPass {
+    context: egui::Context,
+    viewport: egui::ViewportId,
+    frame: u64,
+    pass: u64,
+}
+
+impl PresetPaintPass {
+    fn current(ctx: &egui::Context) -> Self {
+        Self {
+            context: ctx.clone(),
+            viewport: ctx.viewport_id(),
+            frame: ctx.cumulative_frame_nr(),
+            pass: ctx.cumulative_pass_nr(),
+        }
+    }
+
+    fn immediately_before(&self, ctx: &egui::Context) -> bool {
+        self.context == *ctx
+            && self.viewport == ctx.viewport_id()
+            && self.frame.checked_add(1) == Some(ctx.cumulative_frame_nr())
+            && self.pass.checked_add(1) == Some(ctx.cumulative_pass_nr())
+            && !ctx.will_discard()
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct PresetConfirmLayout {
+    parent_generation: u64,
+    owner: Option<PresetOwner>,
+    ui: egui::Id,
+    layer: egui::LayerId,
+    screen: Rect,
+    clip: Rect,
+    scale: u32,
+    pixels_per_point: u32,
+    text_pct: u8,
+    labels: egui::Id,
+}
+
+struct PresetConfirmPaint {
+    pass: PresetPaintPass,
+    layout: PresetConfirmLayout,
+    row: egui::Id,
+}
+
 #[derive(Default)]
 pub(super) struct PresetDropdown {
     checked: Option<usize>,
@@ -3109,6 +3157,10 @@ pub(super) struct PresetDropdown {
     focus: Focus,
     unpresented_focus: Focus,
     presented: Option<PresetPresented>,
+    // Only the actual picker output can authorize controller confirmation.
+    // The reader witness is deliberately independent and may settle later.
+    confirm_paint: Option<PresetConfirmPaint>,
+    controller_selection_pass: Option<PresetPaintPass>,
     // The unscrolled row origin from actual registered geometry. A changed
     // origin (wheel/drag/reveal/enter motion) must settle before offering it.
     last_layout: Option<(Rect, f64)>,
@@ -3165,7 +3217,10 @@ impl PresetDropdown {
         }
     }
 
-    pub(super) fn clear_presentation(&mut self) { self.presented=None; }
+    pub(super) fn clear_presentation(&mut self) {
+        self.presented = None;
+        self.confirm_paint = None;
+    }
 
     pub(super) fn presented(&self)->Option<&PresetPresented> {
         let proof=self.presented.as_ref()?;
@@ -3189,12 +3244,17 @@ impl PresetDropdown {
     }
 
     #[cfg(test)]
+    pub(super) fn selected_index_for_confirm_fixture(&self) -> Option<usize> {
+        self.selection.map(|(_, index)| index)
+    }
+
+    #[cfg(test)]
     pub(super) fn draw(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32, presets: [&str; 3]) -> bool {
-        self.draw_with_backdrop(ui, screen, scale, presets, false)
+        self.draw_with_backdrop(ui, screen, scale, presets, false, Some(0))
     }
 
     pub(super) fn draw_with_backdrop(&mut self, ui: &egui::Ui, screen: egui::Rect, scale: f32,
-        presets: [&str; 3], backdrop_painted: bool) -> bool {
+        presets: [&str; 3], backdrop_painted: bool, parent_generation: Option<u64>) -> bool {
         self.presented=None;
         let Some(checked) = self.checked else { return false; };
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
@@ -3221,13 +3281,50 @@ impl PresetDropdown {
         let scrolling=ui.input(|input|input.raw.events.iter().any(|event|matches!(event,
             egui::Event::MouseWheel{delta,phase:egui::TouchPhase::Move,modifiers,..}
                 if !modifiers.command && delta.y.is_finite() && delta.y!=0.0)));
-        self.focus.begin(ui, self.dir.take(), std::mem::take(&mut self.confirm));
+        let ctx = ui.ctx();
+        let painter = ui.painter();
+        let clip = screen.intersect(ui.clip_rect()).intersect(painter.clip_rect());
+        let layout = parent_generation.filter(|_| {
+            super::super::handoff::focused(ctx) && !ctx.will_discard()
+                && !ui.is_sizing_pass() && ui.is_visible() && ui.is_enabled()
+                && ui.opacity() >= 0.99 && clip.is_finite() && clip.is_positive()
+        }).map(|parent_generation| PresetConfirmLayout {
+            parent_generation,
+            owner: self.owner,
+            ui: ui.id(),
+            layer: painter.layer_id(),
+            screen,
+            clip,
+            scale: scale.to_bits(),
+            pixels_per_point: ctx.pixels_per_point().to_bits(),
+            text_pct: super::super::steam_ui::settings_paint::native_text_scale_pct(ctx),
+            labels: egui::Id::new(options),
+        });
+        let direction = self.dir.take();
+        let repeated_key = ui.input(|input| input.raw.events.iter().any(|event| matches!(event,
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. })));
+        let pressed = std::mem::take(&mut self.confirm) && !repeated_key;
+        let previous = self.confirm_paint.take();
+        // Consume a premature A now; drawing a row in this pass can only
+        // admit a different, fresh A in the next eligible frame.
+        let confirm = pressed && direction.is_none()
+            && previous.is_some_and(|proof| {
+                layout == Some(proof.layout) && self.focus.current == Some(proof.row)
+                    && proof.pass.immediately_before(ctx)
+            });
+        let painter_start = layout.map(|layout| {
+            ctx.graphics(|graphics| graphics.get(layout.layer).map_or(0, |list| list.next_idx().0))
+        });
+        self.focus.begin(ui, direction, confirm);
         let outcome = sp_dropdown_overlay_with_backdrop(
             ui, &mut self.focus, screen, "", &options, checked, scale, backdrop_painted,
         );
         if self.retire_if_woke(super::current_wake_epoch()) { return true; }
         match outcome {
             SpDropdownOutcome::Open => {
+                if !scrolling && let Some((layout, start)) = layout.zip(painter_start) {
+                    self.capture_confirm_paint(ui, layout, start, &options);
+                }
                 self.capture_presentation(ui,screen,checked,scrolling);
                 false
             }
@@ -3240,10 +3337,61 @@ impl PresetDropdown {
                 let wake = self.wake;
                 self.dismiss();
                 self.selection = selection;
+                // A future replay must not turn a subsequently discarded
+                // acceptance pass into a persisted performance intent.
+                self.controller_selection_pass = (confirm && selection.is_some())
+                    .then(|| PresetPaintPass::current(ctx));
                 self.expires_at = selection.and(deadline);
                 self.wake = selection.and(wake);
                 true
             }
+        }
+    }
+
+    fn capture_confirm_paint(&mut self, ui: &egui::Ui, layout: PresetConfirmLayout,
+        start: usize, options: &[&str; 4]) {
+        let ctx = ui.ctx();
+        let Some(id) = self.focus.current else { return; };
+        let Some(index) = (0..options.len()).find(|&i| id == egui::Id::unique(("sp-dropdown-opt", "", i)))
+        else { return; };
+        let Some((row, super::super::focus::Place::Page)) = self.focus.focused()
+        else { return; };
+        if ctx.will_discard() || !row.is_finite() || !row.is_positive() || !layout.clip.contains_rect(row) {
+            return;
+        }
+        // The legacy picker emits its real focus fill and label via this
+        // painter. Inspect only its own new commands, not previous passes,
+        // the shell, the parent, or a logical option rectangle alone.
+        let painted = ctx.graphics(|graphics| {
+            let Some(list) = graphics.get(layout.layer) else { return false; };
+            let mut focus_fill = false;
+            let mut label = false;
+            for entry in list.all_entries().skip(start) {
+                if entry.clip_rect.contains_rect(row) {
+                    match &entry.shape {
+                        egui::Shape::Rect(fill) => {
+                            let rect = fill.rect;
+                            focus_fill |= fill.fill.a() > 0 && rect.is_positive()
+                                && row.contains_rect(rect) && rect.top() == row.top()
+                                && rect.bottom() == row.bottom()
+                                && (rect.center().x - row.center().x).abs() <= 0.01;
+                        }
+                        egui::Shape::Text(text) => {
+                            let ink = text.override_text_color.unwrap_or(text.fallback_color);
+                            label |= ink.a() > 0 && text.opacity_factor > 0.0
+                                && text.galley.num_vertices > 0
+                                && text.galley.job.text == options[index]
+                                && row.contains(text.pos + text.galley.size() * 0.5);
+                        }
+                        _ => {}
+                    }
+                }
+                if focus_fill && label { return true; }
+            }
+            false
+        });
+        if painted {
+            self.confirm_paint = Some(PresetConfirmPaint { pass: PresetPaintPass::current(ctx), layout, row: id });
         }
     }
 
@@ -3279,6 +3427,17 @@ impl PresetDropdown {
             owner,deadline,wake});
     }
 
+    fn take_selection_after_paint(&mut self, owner: PresetOwner, ctx: &egui::Context) -> Option<ArmadaPowerProfile> {
+        if let Some(pass) = self.controller_selection_pass.take()
+            && !pass.immediately_before(ctx)
+        {
+            self.dismiss();
+            return None;
+        }
+        self.take_selection_at(owner, Instant::now(), super::current_wake_epoch())
+    }
+
+    #[cfg(test)]
     fn take_selection(&mut self, owner: PresetOwner) -> Option<ArmadaPowerProfile> {
         self.take_selection_at(owner, Instant::now(), super::current_wake_epoch())
     }
@@ -3286,6 +3445,7 @@ impl PresetDropdown {
     fn take_selection_at(&mut self, owner: PresetOwner, now: Instant, wake: u64) -> Option<ArmadaPowerProfile> {
         if self.retire_if_woke(wake) { return None; }
         let (origin, index) = self.selection.take()?;
+        self.controller_selection_pass = None;
         let fresh = self.expires_at.take().is_none_or(|deadline| now < deadline);
         self.wake = None;
         (origin == owner && fresh).then(|| ArmadaPowerProfile::ALL.get(index).copied()).flatten()
@@ -5332,7 +5492,7 @@ impl Panel {
             projected_armada
         };
         let owner = self.armada_owner(state, active_app);
-        let pending = self.preset_preview.take_selection(owner);
+        let pending = self.preset_preview.take_selection_after_paint(owner, rows.ui.ctx());
         let usable = self.armada.current_for(owner, Instant::now())
             .filter(|sample| sample.preset().is_some())
             .map(|sample| (sample.ticket.view, sample.read_at + ARMADA_VALID));
@@ -7605,6 +7765,29 @@ fn armada_fixture_panel_sample(panel: &mut Panel, owner: PresetOwner, telem: Arm
     let at = Instant::now();
     let ticket = panel.armada.ticket(at).unwrap();
     assert!(panel.armada.accept(ticket, Some(armada_fixture_sample(ticket, at, at, telem)), at));
+}
+
+// Isolate the profile header's real input and in-memory save intent from
+// Panel::show's device/daemon dispatch and disk persistence.
+#[cfg(test)]
+pub(super) fn seed_preset_confirm_header(panel: &mut Panel, state: &client::State) {
+    let game = state.playing;
+    panel.steam_basic_view = false;
+    panel.store.global.armada_power_profile = Some(PowerProfilePreset::Balanced);
+    panel.store.set_per_game_enabled(game.unwrap(), true);
+    panel.store.update_active(game, |profile| profile.armada_power_profile = None);
+    let owner = panel.armada_owner(state, game);
+    armada_fixture_panel_sample(panel, owner, ArmadaPowerTelemetry {
+        profile: Some(ArmadaPowerProfile::Balanced), ..Default::default()
+    });
+}
+
+#[cfg(test)]
+pub(super) fn paint_preset_confirm_header(panel: &mut Panel, rows: &mut DrawerRows<'_>,
+    state: &client::State) -> (Option<PowerProfilePreset>, bool, bool, bool) {
+    let edit = panel.profile_header(rows, Step { item: None, delta: 0 }, state.playing, state, true, false);
+    (panel.store.active_profile(state.playing).armada_power_profile,
+        edit.changed, edit.live_edit, edit.apply.is_some())
 }
 
 #[cfg(test)]
@@ -11076,6 +11259,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
         let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
             revision: 4, scope: ProfileScope::PerGame(70) };
@@ -11100,6 +11284,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
         ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
         let screen = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 180.0));
         let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
             revision: 4, scope: ProfileScope::PerGame(70) };
@@ -11149,6 +11334,46 @@ mod tests {
         menu.open_for(owner, 1);
         assert!(frame(&mut menu, too_narrow, Some(Press::A)));
         assert!(menu.take_selection(owner).is_none());
+    }
+
+    #[test]
+    fn w53_preset_completed_option_rejects_repeat_and_discarded_confirmation() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 640.0));
+        let owner = PresetOwner { user: 3, active_app: Some(70), running: Some(70),
+            revision: 4, scope: ProfileScope::PerGame(70) };
+        let mut menu = PresetDropdown::default();
+        menu.open_for(owner, 1);
+        let labels = ["Eco", "Balanced", "Performance"];
+        let input = |events| egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+        let mut out = ctx.run_ui(input(vec![]), |ui| { menu.draw(ui, screen, 1.0, labels); });
+        textures.finish(&mut out);
+        assert!(menu.confirm_paint.is_some());
+        menu.input(Press::A);
+        let mut out = ctx.run_ui(input(vec![egui::Event::Key { key: egui::Key::Enter,
+            physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE }]),
+            |ui| { menu.draw(ui, screen, 1.0, labels); });
+        textures.finish(&mut out);
+        assert!(menu.is_open() && menu.selection.is_none(), "a held key is not a new confirm");
+
+        menu.input(Press::A);
+        let mut out = ctx.run_ui(input(vec![]), |ui| {
+            if ui.ctx().current_pass_index() == 0 {
+                menu.draw(ui, screen, 1.0, labels);
+                ui.ctx().request_discard("discard a provisionally accepted preset frame");
+            }
+        });
+        textures.finish(&mut out);
+        assert_eq!(menu.selection, Some((owner, 1)), "exercise the provisional successful legacy outcome");
+        let mut actual = None;
+        let mut out = ctx.run_ui(input(vec![]), |ui| { actual = menu.take_selection_after_paint(owner, ui.ctx()); });
+        textures.finish(&mut out);
+        assert_eq!(actual, None, "late pass replay cannot authorize the in-memory profile intent");
+        assert!(menu.selection.is_none());
     }
 
     #[test]

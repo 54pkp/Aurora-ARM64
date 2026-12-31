@@ -6122,7 +6122,14 @@ impl QuickAccess {
         self.pending = PendingInput::default();
         self.tab_motion = QamTabMotion::default();
         self.stop.0 = None;
-        if self.perf_profile.preset_preview.draw_with_backdrop(ui, screen, s, labels, backdrop_painted) {
+        let confirm_generation = if presentation_allowed && self.preset_parent_current() {
+            self.preset_parent.map(|parent| parent.generation)
+        } else {
+            None
+        };
+        if self.perf_profile.preset_preview.draw_with_backdrop(
+            ui, screen, s, labels, backdrop_painted, confirm_generation,
+        ) {
             self.preset_retired_frame = Some(frame);
             self.preset_parent=None;
             self.block_navigation_activation();
@@ -7379,6 +7386,170 @@ fn w52_preset_paint(
     });
     crate::test_textures::finish_frame(ctx, &mut out);
     (final_focus,effects)
+}
+
+#[cfg(test)]
+fn w53_perf_choice_frame(
+    drawer: &mut QuickAccess, ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+    screen: Rect, scale: f32, time: f64, edges: &[(Press, bool)],
+    visible: bool, discard: Option<bool>,
+) -> (usize, bool) {
+    let labels = super::system::armada_power::ArmadaPowerProfile::ALL.map(|preset| preset.label(i18n::language()));
+    drawer.input(edges, time);
+    let mut passes = 0;
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+        focused: true, ..Default::default() }, |ui| {
+        passes += 1;
+        if discard.is_some() && passes > 1 { return; }
+        if !visible {
+            ui.set_clip_rect(Rect::from_min_max(screen.min, pos2(screen.left() + 1.0, screen.bottom())));
+        }
+        if discard == Some(false) { ui.ctx().request_discard("discard before preset paint"); }
+        drawer.paint_preset_frame_scoped(ui, screen, scale, labels, true);
+        if discard == Some(true) { ui.ctx().request_discard("discard after preset paint"); }
+    });
+    textures.finish(&mut out);
+    let balanced_painted = out.shapes.iter().any(|entry| matches!(&entry.shape,
+        egui::Shape::Text(text) if text.galley.job.text == labels[1]
+            && text.galley.num_vertices > 0 && text.opacity_factor > 0.0));
+    (passes, balanced_painted)
+}
+
+#[test]
+fn w53_real_qam_performance_header_waits_for_first_painted_option() {
+    use client::perf_profile::PowerProfilePreset;
+    let ctx = egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx, true);
+    ctx.data_mut(|data| data.insert_temp(Id::unique("aurora_active_skin"),
+        super::steam_skin_switch::ActiveSkin::SteamGameMode));
+    let mut textures = crate::test_textures::FrameTextures::default();
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    let mut state = client::State::default();
+    state.steam_id = 7;
+    state.playing = Some(42);
+    let scope = QamPresetFrameScope { owner: state.steam_id, launch_epoch: state.launch_epoch,
+        playing: state.playing, revision: state.playing_revision, page_epoch: 1,
+        wake_epoch: current_wake_epoch(), viewport: egui::ViewportId::ROOT };
+    let mut drawer = QuickAccess::new(0.0, Section::Performance);
+    drawer.steam_mode = true;
+    let item = qa_id("perf-armada-profile");
+    drawer.sections[Section::Performance.index()].focus.current = Some(item);
+    perf_profile::seed_preset_confirm_header(&mut drawer.perf_profile, &state);
+    let theme = Theme::daylight();
+    let render_header = |drawer: &mut QuickAccess, textures: &mut crate::test_textures::FrameTextures,
+        time: f64, opening_a: bool| {
+        let mut edit = (None, false, false, false);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+            focused: true, ..Default::default() }, |ui| {
+            if !opening_a {
+                let labels = super::system::armada_power::ArmadaPowerProfile::ALL
+                    .map(|preset| preset.label(i18n::language()));
+                if drawer.preset_owns_input() && drawer.paint_preset_frame(ui, screen, 1.0, labels) {
+                    return;
+                }
+            }
+            let section = &mut drawer.sections[Section::Performance.index()];
+            section.focus.begin(ui, None, opening_a);
+            let mut rows = DrawerRows { ui, theme: &theme, focus: &mut section.focus, clip: screen,
+                span: Rangef::new(30.0, 800.0), y: 20.0, s: 1.0, active: true,
+                place: Place::Page, open_style: true };
+            edit = perf_profile::paint_preset_confirm_header(&mut drawer.perf_profile, &mut rows, &state);
+            // Same end-of-opening-frame registration as show_with_native_paint:
+            // capture the actual focused header and leave child painting to the next frame.
+            drawer.preset_frame_scope = drawer.perf_profile.preset_preview.is_open().then_some(scope);
+            drawer.remember_preset_parent(scope);
+        });
+        textures.finish(&mut out);
+        edit
+    };
+
+    assert_eq!(render_header(&mut drawer, &mut textures, 1.0, true), (None, false, false, false));
+    assert!(drawer.preset_parent_current(), "real header queued the child without a choice intent");
+    assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None);
+
+    let (_, painted) = w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, screen, 1.0, 2.0,
+        &[(Press::A, false), (Press::A, false)], true, None);
+    assert!(painted && drawer.perf_profile.preset_preview.is_open());
+    assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None);
+    assert!(drawer.preset_presented().is_none(), "the reader's settled witness is not required for A");
+
+    w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, screen, 1.0, 3.0,
+        &[(Press::A, false)], true, None);
+    assert!(!drawer.perf_profile.preset_preview.is_open());
+    assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), Some(1));
+    assert_eq!(render_header(&mut drawer, &mut textures, 4.0, false),
+        (Some(PowerProfilePreset::Balanced), true, true, false),
+        "one deliberate fresh A records an explicit intent for the inherited value");
+    assert_eq!(render_header(&mut drawer, &mut textures, 5.0, false),
+        (Some(PowerProfilePreset::Balanced), false, false, false), "the intent is one shot");
+}
+
+#[test]
+fn w53_qam_preset_confirm_rejects_hidden_discarded_reflow_or_changed_scope() {
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    for case in 0..7 {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut drawer = w52_preset_presentation_fixture(Instant::now() + Duration::from_secs(60));
+        let discard = match case { 1 => Some(false), 2 => Some(true), _ => None };
+        let (passes, painted) = w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, full, 1.0, 1.0,
+            &[], case != 0, discard);
+        assert_eq!(passes, if discard.is_some() { 2 } else { 1 });
+        assert_eq!(painted, case >= 3, "missing/hidden output differs from a real completed option");
+        let screen = if case == 3 { full.shrink(20.0) } else { full };
+        let scale = if case == 4 { 1.5 } else { 1.0 };
+        if case == 5 { drawer.preset_frame_scope.as_mut().unwrap().launch_epoch += 1; }
+        if case == 6 { drawer.preset_parent.as_mut().unwrap().generation += 1; }
+        w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, screen, scale, 2.0,
+            &[(Press::A, false)], true, None);
+        assert!(drawer.perf_profile.preset_preview.is_open(), "case {case}: invalid A must not close");
+        assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None,
+            "case {case}: no stale intent");
+        if case != 5 {
+            w53_perf_choice_frame(&mut drawer, &ctx, &mut textures, screen, scale, 3.0,
+                &[(Press::A, false)], true, None);
+            assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), Some(1),
+                "case {case}: a fresh A after the new actual paint still works");
+        }
+    }
+}
+
+#[test]
+fn w53_qam_preset_confirm_preserves_move_cancel_and_buffered_back() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 720.0));
+    for cancel in [false, true] {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut drawer = w52_preset_presentation_fixture(Instant::now() + Duration::from_secs(60));
+        let mut frame = |drawer: &mut QuickAccess, time, edges: &[(Press, bool)]| {
+            w53_perf_choice_frame(drawer, &ctx, &mut textures, screen, 1.0, time, edges, true, None);
+        };
+        frame(&mut drawer, 1.0, &[]);
+        frame(&mut drawer, 2.0, &[(Press::Move(Dir::Down), false), (Press::A, false)]);
+        assert!(drawer.perf_profile.preset_preview.is_open());
+        assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None);
+        if cancel { frame(&mut drawer, 3.0, &[(Press::Move(Dir::Down), false)]); }
+        frame(&mut drawer, 4.0, &[(Press::A, false)]);
+        assert!(!drawer.perf_profile.preset_preview.is_open());
+        assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(),
+            if cancel { None } else { Some(2) });
+    }
+
+    for split in [false, true] {
+        let mut drawer = w52_preset_presentation_fixture(Instant::now() + Duration::from_secs(60));
+        let edges = [(Press::B, false), (Press::A, false)];
+        if split { for edge in edges { drawer.input(&[edge], 1.0); } }
+        else { drawer.input(&edges, 1.0); }
+        assert!(!drawer.perf_profile.preset_preview.is_open());
+        assert_eq!(drawer.perf_profile.preset_preview.selected_index_for_confirm_fixture(), None);
+        assert!(drawer.pending.preset_back && !drawer.pending.press && drawer.closing.is_none());
+    }
 }
 
 #[test]
