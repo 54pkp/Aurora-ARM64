@@ -104,13 +104,154 @@ fn phrase_galley(p: &egui::Painter, rect: Rect, phrase: &str, font: egui::FontId
     p.layout_job(job)
 }
 
-fn paint_phrase(p: &egui::Painter, rect: Rect, phrase: &str, font: egui::FontId, color: egui::Color32) {
-    if !rect.is_positive() { return; }
+fn paint_phrase(p: &egui::Painter, rect: Rect, phrase: &str, font: egui::FontId, color: egui::Color32) -> bool {
+    if !rect.is_positive() { return false; }
     // Configured phrases are private text, even if they happen to equal a
     // public control label accepted by the generic QA paint recorder.
     let galley = phrase_galley(p, rect, phrase, font, color);
     let origin = pos2(rect.left(), rect.center().y - galley.size().y * 0.5) - galley.rect.min.to_vec2();
+    let elided = galley.elided;
     p.with_clip_rect(rect).galley(origin, galley, color);
+    elided
+}
+
+#[derive(Clone)]
+struct PhrasePreview {
+    owner: Id,
+    scope: Id,
+    frame: u64,
+    rect: Rect,
+    scale: f32,
+    pixels_per_point: f32,
+    pages: usize,
+    page: usize,
+    tap: VisibleTap,
+}
+
+impl PhrasePreview {
+    fn follows(&self, earlier: &Self) -> bool {
+        self.owner == earlier.owner && self.scope == earlier.scope
+            && earlier.frame.checked_add(1) == Some(self.frame)
+            && self.rect == earlier.rect && self.scale == earlier.scale
+            && self.pixels_per_point == earlier.pixels_per_point
+            && self.pages == earlier.pages
+    }
+}
+
+fn preview_apertures(rect: Rect) -> (Rect, Rect, Rect, Rect) {
+    let edge = paint::MIN_HIT_TARGET_PX;
+    let prev = Rect::from_min_size(rect.min, vec2(edge, rect.height()));
+    let next = Rect::from_min_size(pos2(rect.right() - edge, rect.top()), vec2(edge, rect.height()));
+    let count = Rect::from_min_max(pos2(next.left() - edge, rect.top()), next.left_bottom());
+    let text = Rect::from_min_max(prev.right_top(), count.left_bottom()).shrink2(vec2(4.0, 0.0));
+    (prev, text, count, next)
+}
+
+fn preview_galley(p: &egui::Painter, text: &str, rect: Rect, s: f32,
+    fg: egui::Color32) -> std::sync::Arc<egui::Galley>
+{
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), w::font_semibold(15.0 * s),
+        fg, rect.width());
+    job.wrap.break_anywhere = true;
+    job.wrap.max_rows = usize::MAX;
+    job.wrap.overflow_character = None;
+    p.layout_job(job)
+}
+
+fn paint_preview_row(p: &egui::Painter, rect: Rect, galley: std::sync::Arc<egui::Galley>,
+    page: usize, fg: egui::Color32)
+{
+    let row = galley.rows[page].rect();
+    let top = rect.center().y - row.height() * 0.5;
+    let origin = pos2(rect.left() - row.left(), top - row.top());
+    let aperture = Rect::from_min_max(pos2(rect.left(), top),
+        pos2(rect.right(), top + row.height())).intersect(rect);
+    // As with the ordinary phrase paint, metadata/QA/reader never sees it.
+    p.with_clip_rect(aperture).galley(origin, galley, fg);
+}
+
+fn preview_page(page: usize, pages: usize, previous: bool, next: bool) -> usize {
+    match (previous, next) {
+        (true, false) => page.saturating_sub(1),
+        (false, true) => page.saturating_add(1).min(pages.saturating_sub(1)),
+        _ => page,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_phrase_preview(ui: &Ui, p: &egui::Painter, f: &Frame, key: Id,
+    old: Option<&PhrasePreview>, stable: bool, scope: Id, frame: u64, owner: Id,
+    rect: Rect, s: f32, label: &str) -> Option<(PhrasePreview, bool, bool)>
+{
+    let (prev_rect, mut text_rect, count_rect, next_rect) = preview_apertures(rect);
+    let compact = text_rect.width() < 70.0;
+    if compact {
+        text_rect = Rect::from_min_max(rect.min + vec2(4.0, 0.0),
+            rect.right_bottom() - vec2(24.0, 0.0));
+    }
+    if !text_rect.is_positive() { return None; }
+    use super::super::steam_skin::SpPalette;
+    let fg = SpPalette::HIGH_EMPHASIS;
+    let galley = preview_galley(p, label, text_rect, s, fg);
+    let pages = galley.rows.len();
+    if pages == 0 || galley.elided || galley.rows.iter().any(|row|
+        row.rect().height() > text_rect.height() || row.rect().width() > text_rect.width() + 1.0)
+    {
+        return None;
+    }
+    let mut state = PhrasePreview {
+        owner, scope, frame, rect, scale: s, pixels_per_point: ui.ctx().pixels_per_point(),
+        pages, page: pages - 1, tap: VisibleTap::default(),
+    };
+    // Default to the distinguishing tail on every newly focused phrase.
+    // Read earlier/later rows with LB/RB, Page Up/Down or the arrow targets.
+    let prior = old.filter(|old| state.follows(old));
+    let mut browsing = false;
+    if let Some(old) = prior {
+        state.page = old.page;
+        if stable && pages > 1 {
+            let prev = key.with((owner, false));
+            let next = key.with((owner, true));
+            state.tap = old.tap;
+            let targets = [(prev, prev_rect), (next, next_rect)];
+            let compact_target = [(prev, rect)];
+            let (released, _) = state.tap.cell_gesture(ui,
+                if compact { &compact_target } else { &targets });
+            let (page_up, page_down) = ui.input(|input| {
+                let pressed = |key| input.raw.events.iter().any(|event| matches!(event,
+                    egui::Event::Key { key: k, pressed: true, repeat: false, modifiers, .. }
+                        if *k == key && modifiers.is_none()));
+                (pressed(egui::Key::PageUp), pressed(egui::Key::PageDown))
+            });
+            let previous = f.lb || page_up || released == Some(prev);
+            let following = f.rb || page_down || released == Some(next);
+            browsing = previous || following;
+            state.page = if compact && released == Some(prev) && state.page == 0 && !following {
+                pages - 1
+            } else {
+                preview_page(state.page, pages, previous, following)
+            };
+            if browsing {
+                state.tap = VisibleTap::default();
+            }
+        }
+    }
+    let arrow = |rect: Rect, glyph: &str, enabled| {
+        paint::line(p, rect.center(), Align2::CENTER_CENTER, glyph, w::font_semibold(19.0 * s),
+            if enabled { fg } else { fg.gamma_multiply(0.48) }, rect.width());
+    };
+    p.rect_filled(rect, paint::radius(2.0 * s), SpPalette::GREYNEUTRAL_7);
+    if compact {
+        let compact_arrow = Rect::from_min_max(text_rect.right_top(), rect.right_bottom());
+        arrow(compact_arrow, "‹", pages > 1);
+    } else {
+        arrow(prev_rect, "‹", state.page > 0);
+        arrow(next_rect, "›", state.page + 1 < pages);
+        paint::line(p, count_rect.center(), Align2::CENTER_CENTER, &format!("{}/{}", state.page + 1, pages),
+            w::font(11.0 * s), fg, count_rect.width());
+    }
+    paint_preview_row(p, text_rect, galley, state.page, fg);
+    Some((state, prior.is_some(), browsing))
 }
 
 #[derive(Clone)]
@@ -227,7 +368,11 @@ pub(super) fn draw(
         && !bp.chat_keys && !bp.osk.composing() && !BigPicture::chat_back_frame(&ctx)
         && bp.drafts.quick_chat_owner(&f.app.state, target);
     let key = Id::unique(("bp-chat-quick-controls", bp.in_game(), ctx.viewport_id()));
-    let forget = || ctx.data_mut(|d| { d.remove::<PaintedSlots>(key); });
+    let preview_key = key.with("private-phrase-preview");
+    let forget = || ctx.data_mut(|d| {
+        d.remove::<PaintedSlots>(key);
+        d.remove::<PhrasePreview>(preview_key);
+    });
     if !active || (first && !bp.drafts.observe_quick_chat(&ctx, &f.app.state, target, set)) {
         if first { forget(); }
         return None;
@@ -249,11 +394,7 @@ pub(super) fn draw(
     // The picker readback above is authoritative. An absent/invalid picker
     // returns without painting, not a misleading capacity message.
     let fits: [bool; 8] = std::array::from_fn(|i| bp.drafts.quick_chat_fits(i));
-    let heading = if fits.contains(&true) { t!("Quick Chat") } else { t!("Character limit") };
-    paint::line(&p, pos2(header.left() + 12.0 * s, header.center().y), Align2::LEFT_CENTER,
-        heading, w::font_bold(17.0 * s),
-        super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
-        (header.width() - undo_width - 24.0 * s).max(1.0));
+
     let undo_rect = Rect::from_min_size(pos2(header.right() - undo_width, header.top()),
         vec2(undo_width, header.height()));
     let controls: Vec<_> = slots.into_iter().enumerate()
@@ -333,6 +474,7 @@ pub(super) fn draw(
     }
     let current = bp.focus.current;
     let mut selected = None;
+    let mut long_focus = None;
     for (index, id, rect, label, enabled, activated) in registered {
         let (bg, fg) = if current == Some(id) {
             (super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
@@ -348,7 +490,10 @@ pub(super) fn draw(
             // The ordinal and the private phrase have disjoint paint bounds.
             paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
                 &(index + 1).to_string(), w::font_bold(13.0 * s), fg, 24.0 * s);
-            paint_phrase(&p, phrase_rect(rect, s), label, w::font_semibold(15.0 * s), fg);
+            let elided = paint_phrase(&p, phrase_rect(rect, s), label, w::font_semibold(15.0 * s), fg);
+            if elided && enabled && current == Some(id) {
+                long_focus = Some((id, label));
+            }
         } else {
             paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(15.0 * s),
                 fg, (rect.width() - 16.0 * s).max(1.0));
@@ -357,7 +502,23 @@ pub(super) fn draw(
             selected = Some(index);
         }
     }
-    if let Some(index) = selected {
+    let old_preview = ctx.data(|d| d.get_temp::<PhrasePreview>(preview_key));
+    let preview_rect = Rect::from_min_max(header.min,
+        pos2(header.right() - undo_width, header.bottom()));
+    let preview = long_focus.and_then(|(id, phrase)| draw_phrase_preview(
+        ui, &p, f, preview_key, old_preview.as_ref(), stable, scope, frame, id, preview_rect, s, phrase,
+    ));
+    if preview.is_none() {
+        let heading = if fits.contains(&true) { t!("Quick Chat") } else { t!("Character limit") };
+        paint::line(&p, pos2(header.left() + 12.0 * s, header.center().y), Align2::LEFT_CENTER,
+            heading, w::font_bold(17.0 * s), super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
+            (header.width() - undo_width - 24.0 * s).max(1.0));
+    }
+    // A long phrase must already have a matching private paint. The edge
+    // that first focuses it, or that changes/repages the preview, never inserts.
+    if let Some(index) = selected.filter(|_| long_focus.is_none()
+        || preview.as_ref().is_some_and(|(_, same_preview, browsing)| *same_preview && !*browsing))
+    {
         if bp.drafts.apply_quick_chat(&ctx, &f.app.state, target, set, index, &mut bp.osk) {
             bp.chat_emoticon_picker = false;
             super::chat_emoticons::return_to_composer(bp);
@@ -368,7 +529,14 @@ pub(super) fn draw(
     }
     if first {
         let focus = current.filter(|id| targets.iter().any(|(key, _)| key == id));
-        ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap }));
+        ctx.data_mut(|d| {
+            d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap });
+            if let Some((state, _, _)) = preview {
+                d.insert_temp(preview_key, state);
+            } else {
+                d.remove::<PhrasePreview>(preview_key);
+            }
+        });
     }
     Some(bottom - header.top() + 6.0 * s)
 }
@@ -732,6 +900,203 @@ mod tests {
             }
         });
         textures.finish(&mut output);
+    }
+
+    #[test]
+    fn w53_quick_chat_private_preview_tail_and_all_pages_fit() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        ui::install_fonts_with(&ctx, false);
+        for (width, height, requested) in [(430.0, 150.0, 1.0), (430.0, 150.0, 1.5),
+            (360.0, 300.0, 1.5), (740.0, 420.0, 1.5)] {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let mut tails = Vec::new();
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let ((header, slots, _), s) = fit_slot_layout(screen, requested).unwrap();
+                let header = Rect::from_min_max(header.min,
+                    pos2(header.right() - (100.0 * s).min(header.width() * 0.4), header.bottom()));
+                let (_, rect, _, _) = preview_apertures(header);
+                for (front, tail) in [("同前缀长短语".repeat(35), '甲'), ("同前缀长短语".repeat(35), '乙'),
+                    ("A long shared prefix ".repeat(10), 'X'), ("A long shared prefix ".repeat(10), 'Y')] {
+                    let label = format!("{front}{tail}");
+                    let p = ui.painter();
+                    let fg = egui::Color32::WHITE;
+                    let row = phrase_galley(p, phrase_rect(slots[0], s), &label,
+                        w::font_semibold(15.0 * s), fg);
+                    let galley = preview_galley(p, &label, rect, s, fg);
+                    let represented: String = galley.rows.iter().map(|r| r.text()).collect();
+                    let pages = galley.rows.len();
+                    let tail_text = galley.rows.last().map(|r| r.text()).unwrap_or_default();
+                    let fits = galley.rows.iter().all(|r| r.rect().width() <= rect.width() + 1.0
+                        && r.rect().height() <= rect.height());
+                    let mut page = pages.saturating_sub(1);
+                    for _ in 1..pages { page = preview_page(page, pages, true, false); }
+                    let reached_front = page == 0 && preview_page(0, pages, true, false) == 0;
+                    paint_preview_row(p, rect, galley.clone(), pages.saturating_sub(1), fg);
+                    tails.push((row.elided, !galley.elided && pages > 1 && fits, represented == label,
+                        tail_text.ends_with(tail), reached_front));
+                }
+            });
+            textures.with_frame(&mut output, |_, out| {
+                assert_eq!(tails, vec![(true, true, true, true, true); 4]);
+                let preview_shapes = out.shapes.iter().filter(|shape|
+                    matches!(&shape.shape, egui::Shape::Text(text) if !text.galley.elided
+                        && text.galley.rows.len() > 1 && shape.clip_rect.height() < 48.0)).count();
+                assert_eq!(preview_shapes, 4);
+            });
+        }
+    }
+
+    #[test]
+    fn w53_quick_chat_preview_pages_retire_on_owner_or_projection_change() {
+        let target = ChatTarget::Friend(101);
+        let before = PhrasePreview {
+            owner: slot_id(target, 0), scope: Id::new("quick-preview"), frame: 31,
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(320.0, 44.0)),
+            scale: 1.0, pixels_per_point: 1.42, pages: 9, page: 8, tap: VisibleTap::default(),
+        };
+        let mut after = PhrasePreview { frame: 32, ..before.clone() };
+        assert!(after.follows(&before));
+        assert_eq!(preview_page(8, 9, true, false), 7);
+        assert_eq!(preview_page(8, 9, false, true), 8);
+        assert_eq!(preview_page(7, 9, true, true), 7);
+        after.owner = slot_id(target, 1);
+        assert!(!after.follows(&before));
+        after.owner = before.owner;
+        after.scope = Id::new("different-reader");
+        assert!(!after.follows(&before));
+        after.scope = before.scope;
+        after.pixels_per_point = 1.5;
+        assert!(!after.follows(&before));
+        after.pixels_per_point = before.pixels_per_point;
+        after.frame = 33;
+        assert!(!after.follows(&before));
+    }
+
+    #[test]
+    fn w53_quick_chat_real_tray_previews_focused_tail_without_edit_or_send() {
+        use crate::bigpicture::{Page, osk::ActivityCursor, osk_prefs::quick_chat::synthetic_snapshot};
+        use egui::{Event, RawInput};
+
+        // Follow the native emote/Quick Chat fixture: one offline demo app
+        // per child and an isolated temporary profile, never real settings.
+        const CHILD: &str = "AURORA_W53_QUICK_PHRASE_CHILD";
+        const DONE: &str = "W53_QUICK_PHRASE_TRAY_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::w53_quick_chat_real_tray_previews_focused_tail_without_edit_or_send");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &test, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"]
+            {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let app_ctx = egui::Context::default();
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(app_ctx), None);
+        assert!(app.demo);
+        app.demo = false;
+        app.state = client::State::default();
+        app.state.steam_id = 41;
+        app.state.launch_epoch = 17;
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.link = client::Link::Online;
+        app.state.friends.insert(42, model::Relationship::Friend);
+
+        let target = ChatTarget::Friend(42);
+        for (scale, lang, prefix, first_tail, second_tail) in [
+            (1.0, i18n::Lang::English, "Shared long prefix ".repeat(11), 'X', 'Y'),
+            (1.5, i18n::Lang::SimplifiedChinese, "同前缀长短语".repeat(35), '甲', '乙'),
+        ] {
+            i18n::set_language(lang);
+            let mut set = synthetic_snapshot(41, 1, "short");
+            set.slots[0] = format!("{prefix}{first_tail}");
+            set.slots[1] = format!("{prefix}{second_tail}");
+            let view = Rect::from_min_size(pos2(20.0, 20.0), vec2(430.0, 150.0));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(470.0, 190.0));
+            let ctx = egui::Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts_with(&ctx, false);
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Chat(target), 1.0);
+            bp.chat_for = Some(target);
+            bp.drafts.bind(41);
+            bp.drafts.select(Some(target));
+            let original = "fixture draft";
+            bp.drafts.text = original.into();
+            bp.osk.caret = 4;
+            bp.osk.selected_all = true;
+            let page_up = Event::Key { key: egui::Key::PageUp, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE };
+            let mut paint = |bp: &mut BigPicture, index, open, events: Vec<Event>, expect_preview, tail| {
+                let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                let mut actions = Vec::new();
+                let mut drawn = false;
+                let mut output = ctx.run_ui(RawInput { screen_rect: Some(screen), time: Some(now),
+                    events, focused: true, ..Default::default() }, |ui| {
+                    bp.focus.begin(ui, None, false);
+                    bp.drafts.observe_reader(ui.ctx(), &app.state, 1, bp.page_focus_epoch, target, true);
+                    if open {
+                        let cursor = ActivityCursor::capture(&bp.drafts.text, bp.osk.caret, None, bp.osk.selected_all);
+                        bp.chat_emoticon_picker = bp.drafts.begin_quick_chat(ui.ctx(), &app.state,
+                            target, set.clone(), cursor, false);
+                    }
+                    if let Some(index) = index {
+                        bp.focus.redirect_direction(slot_id(target, index));
+                        let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view, pad: 0.0, now, x: false, y: false,
+                            lt: false, rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        drawn = draw(bp, ui, &f, target, &set,
+                            view.left(), view.right(), view.bottom(), view.top()).is_some();
+                    }
+                });
+                textures.with_frame(&mut output, |_, out| {
+                    let previews: Vec<_> = out.shapes.iter().filter_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else { return None; };
+                        (!text.galley.elided && text.galley.rows.len() > 1)
+                            .then_some((text, shape.clip_rect))
+                    }).collect();
+                    assert_eq!(previews.len(), if expect_preview { 1 } else { 0 });
+                    if let Some((text, clip)) = previews.first() {
+                        let expect = &set.slots[index.unwrap()];
+                        assert_eq!(&text.galley.job.text, expect);
+                        let row = text.galley.rows.last().unwrap();
+                        assert!(row.text().ends_with(expect.chars().last().unwrap()));
+                        let ink_row = row.rect().translate(text.pos.to_vec2());
+                        assert_eq!(clip.contains(ink_row.center()), tail);
+                    }
+                });
+                assert!(actions.is_empty());
+                assert_eq!(drawn, index.is_some());
+                assert_eq!(bp.drafts.text, original);
+                assert_eq!(bp.osk.caret, 4);
+                assert!(bp.osk.selected_all);
+                assert!(bp.drafts.take_send(41, target, true, false).is_none());
+            };
+            paint(&mut bp, None, false, vec![], false, false);
+            paint(&mut bp, Some(0), true, vec![], true, true);
+            paint(&mut bp, Some(0), false, vec![], true, true);
+            paint(&mut bp, Some(0), false, vec![page_up], true, false);
+            paint(&mut bp, Some(1), false, vec![], true, true);
+            paint(&mut bp, Some(2), false, vec![], false, false);
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Chat(target));
+            assert!(!bp.chat_emoticon_picker);
+            assert_eq!(bp.drafts.text, original);
+        }
+        println!("{DONE}");
     }
 
     #[test]
