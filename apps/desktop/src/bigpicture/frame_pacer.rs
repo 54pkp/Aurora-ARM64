@@ -275,6 +275,31 @@ impl FrameCapBudget {
 
 type RootScrollOwner = (u64, egui::ViewportId, u64);
 
+// Separate from the per-pass TLS budget: the backdrop-only producer has
+// neither a second animation sample nor a second frame interval when egui
+// discards a sizing pass and paints the same native ROOT frame again.
+#[derive(Clone, Copy)]
+struct RootBackdropAnchor {
+    owner: RootScrollOwner,
+    started: Instant,
+}
+
+fn root_backdrop_anchor_key() -> egui::Id {
+    egui::Id::unique("w53-root-backdrop-first-paint-budget")
+}
+
+fn remember_root_backdrop_start(ctx: &egui::Context, owner: RootScrollOwner, started: Instant) {
+    let key = root_backdrop_anchor_key();
+    // Context/frame/viewport identity has already been read outside the
+    // data lock. Never access the Context from inside this callback.
+    ctx.data_mut(|data| {
+        let anchor = data.get_temp_mut_or_insert_with(key, || RootBackdropAnchor { owner, started });
+        if anchor.owner != owner {
+            *anchor = RootBackdropAnchor { owner, started };
+        }
+    });
+}
+
 std::thread_local! {
     static FRAME_CAP_WAIT: std::cell::Cell<Option<FrameCapBudget>> = const { std::cell::Cell::new(None) };
     static ROOT_SCROLL_OWNER: std::cell::Cell<Option<RootScrollOwner>> = const { std::cell::Cell::new(None) };
@@ -308,6 +333,11 @@ pub(super) fn enter_frame_cap_wait_at(
     ctx: Option<&egui::Context>, wait: Option<Duration>, started: Instant,
 ) -> FrameCapGuard {
     let owner = ctx.filter(|ctx| ctx.viewport_id() == egui::ViewportId::ROOT).map(root_scroll_owner);
+    if let (Some(ctx), Some(owner)) = (ctx, owner) {
+        // Record entry even on a discarded sizing pass, but publish no
+        // repaint here. A later uncapped pass still gets no local delay.
+        remember_root_backdrop_start(ctx, owner, started);
+    }
     FrameCapGuard(
         FRAME_CAP_WAIT.replace(wait.filter(|d| !d.is_zero())
             .map(|interval| FrameCapBudget { started, interval })),
@@ -331,6 +361,19 @@ fn root_scroll_owner(ctx: &egui::Context) -> RootScrollOwner {
 
 pub(super) fn owns_root_scroll(ctx: &egui::Context) -> bool {
     ROOT_SCROLL_OWNER.get().is_some_and(|owner| owner == root_scroll_owner(ctx))
+}
+
+fn root_backdrop_remaining_at(ctx: &egui::Context, now: Instant) -> Option<Duration> {
+    let budget = FRAME_CAP_WAIT.get()?;
+    if ctx.viewport_id() != egui::ViewportId::ROOT { return None; }
+    let owner = root_scroll_owner(ctx);
+    if ROOT_SCROLL_OWNER.get() != Some(owner) { return None; }
+    let key = root_backdrop_anchor_key();
+    let anchor = ctx.data(|data| data.get_temp::<RootBackdropAnchor>(key))?;
+    if anchor.owner != owner { return None; }
+    // Only the start is shared; the active pass's cap policy and fixed
+    // interval remain authoritative. No previous-frame or child deadline.
+    FrameCapBudget { started: anchor.started, interval: budget.interval }.remaining_at(now)
 }
 
 /// Schedule a continuation for the already admitted ROOT scroller. Only
@@ -364,7 +407,13 @@ impl RepaintPlan {
         // late finish yield to the compositor callback immediately; never
         // append a full wait or wake a parked root to maintain a phase.
         let remaining = if self == Self::ImmediateNextFrame {
-            FRAME_CAP_WAIT.get().and_then(|budget| budget.remaining_at(now))
+            if backdrop_only {
+                root_backdrop_remaining_at(ctx, now)
+            } else {
+                // Foreground and raw-input owners keep the original per-pass
+                // budget; they never borrow the backdrop-only anchor.
+                FRAME_CAP_WAIT.get().and_then(|budget| budget.remaining_at(now))
+            }
         } else { None };
         match self.effective_delay(remaining) {
             // A background-only continuation has one more sample to paint, not two.
@@ -719,6 +768,62 @@ mod tests {
         assert!(owner_guard.is_some());
         drop(owner_guard);
         assert!(!owns_root_scroll(&ctx));
+    }
+
+    #[test]
+    fn w53_m36m_root_backdrop_anchor_is_context_frame_only() {
+        let ctx = egui::Context::default();
+        let independent = egui::Context::default();
+        let clone = ctx.clone();
+        let mut frames = crate::test_textures::FrameTextures::default();
+        let start = Instant::now();
+        let late = start + Duration::from_millis(8);
+        let finish = start + Duration::from_millis(10);
+        let cap = Some(CAP_60FPS_INTERVAL);
+        let mut old_owner = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let current = ui.ctx();
+            old_owner = Some(root_scroll_owner(current));
+            {
+                let _first = enter_frame_cap_wait_at(Some(current), cap, start);
+                assert_eq!(root_backdrop_remaining_at(current, finish), Some(Duration::from_nanos(6_666_667)));
+            }
+            {
+                let _retained = enter_frame_cap_wait_at(Some(current), cap, late);
+                assert_eq!(root_backdrop_remaining_at(&clone, finish), Some(Duration::from_nanos(6_666_667)));
+                assert_eq!(FRAME_CAP_WAIT.get().unwrap().remaining_at(finish), Some(Duration::from_nanos(14_666_667)));
+                assert!(root_backdrop_remaining_at(&independent, finish).is_none());
+                {
+                    let _other = enter_frame_cap_wait_at(Some(&independent), cap, late);
+                    assert_eq!(root_backdrop_remaining_at(&independent, finish), Some(Duration::from_nanos(14_666_667)));
+                    assert!(root_backdrop_remaining_at(current, finish).is_none());
+                }
+                assert_eq!(root_backdrop_remaining_at(current, finish), Some(Duration::from_nanos(6_666_667)));
+                assert!(root_backdrop_remaining_at(current, start + Duration::from_millis(18)).is_none());
+            }
+            let _off = enter_frame_cap_wait_at(Some(current), None, late);
+            assert!(root_backdrop_remaining_at(current, finish).is_none());
+        });
+        frames.finish(&mut out);
+        let child = egui::ViewportId::from_hash_of("m36m-independent-child");
+        let mut raw = egui::RawInput { viewport_id: child, ..Default::default() };
+        raw.viewports.entry(child).or_default().parent = Some(egui::ViewportId::ROOT);
+        let mut out = ctx.run_ui(raw, |ui| {
+            let _child = enter_frame_cap_wait_at(Some(ui.ctx()), cap, late);
+            assert!(root_backdrop_remaining_at(ui.ctx(), finish).is_none());
+            assert_eq!(FRAME_CAP_WAIT.get().unwrap().remaining_at(finish), Some(Duration::from_nanos(14_666_667)));
+        });
+        frames.finish(&mut out);
+        let next = start + Duration::from_secs(1);
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let _next = enter_frame_cap_wait_at(Some(ui.ctx()), cap, next);
+            assert_ne!(Some(root_scroll_owner(ui.ctx())), old_owner);
+            assert_eq!(root_backdrop_remaining_at(ui.ctx(), next + Duration::from_millis(2)),
+                Some(Duration::from_nanos(14_666_667)));
+        });
+        frames.finish(&mut out);
+        assert!(root_backdrop_remaining_at(&ctx, next).is_none());
+        assert_eq!(FRAME_CAP_WAIT.get(), None);
     }
 
     #[test]
