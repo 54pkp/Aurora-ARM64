@@ -315,6 +315,18 @@ pub(crate) async fn read_current_controller(conn: &Connection, lookup: CurrentCo
     Ok(CurrentControllerPreview { target: lookup.target, source, document })
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CommunitySort { #[default] Votes, Recent }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommunityQuery { search: String, sort: CommunitySort }
+impl CommunityQuery {
+    pub fn new(text: &str, sort: CommunitySort) -> Self {
+        Self { search: text.chars().filter(|c| !c.is_control()).take(96)
+            .collect::<String>().trim().to_owned(), sort }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QueryMode {
     /// Live Steam CM query: `appid = 241100`, `filetype = 15`, `required_kv_tags = [app = <game>]`.
@@ -334,8 +346,13 @@ impl QueryMode {
     }
 
     fn build_request(self, app_id: AppId, page: u32) -> CPublishedFileQueryFilesRequest {
+        self.build_scoped_request(app_id, page, &CommunityQuery::default())
+    }
+
+    fn build_scoped_request(self, app_id: AppId, page: u32, query: &CommunityQuery) -> CPublishedFileQueryFilesRequest {
         CPublishedFileQueryFilesRequest {
-            query_type: Some(0), // RankedByVote
+            query_type: Some(match query.sort { CommunitySort::Votes => 0, CommunitySort::Recent => 1 }),
+            search_text: (!query.search.is_empty()).then(|| query.search.clone()),
             page: Some(page.max(1)),
             numperpage: Some(PAGE_SIZE),
             // Steam indexes controller configs under consumer appid 241100, NOT creator_appid.
@@ -363,9 +380,10 @@ pub struct CommunityCursor {
     app_id: AppId,
     page: u32,
     mode: QueryMode,
+    query: CommunityQuery,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityLayout {
     pub id: u64,
     pub author: u64,
@@ -551,7 +569,7 @@ fn next_cursor(app_id: AppId, page: u32, mode: QueryMode, raw_count: usize, tota
     if app_id == 0 || raw_count == 0 || u64::from(page) * u64::from(PAGE_SIZE) >= total {
         return None;
     }
-    Some(CommunityCursor { app_id, page: page.checked_add(1)?, mode })
+    Some(CommunityCursor { app_id, page: page.checked_add(1)?, mode, query: CommunityQuery::default() })
 }
 
 fn response_page(
@@ -592,12 +610,24 @@ const EMPTY_PAGE_LOOKAHEAD: usize = 2;
 async fn query_pages<F>(
     app_id: AppId,
     cursor: Option<CommunityCursor>,
+    fetch: impl FnMut(QueryMode, u32) -> F,
+) -> Result<CommunityPage, String>
+where
+    F: std::future::Future<Output = Result<CPublishedFileQueryFilesResponse, String>>,
+{
+    query_pages_scoped(app_id, cursor, &CommunityQuery::default(), fetch).await
+}
+
+async fn query_pages_scoped<F>(
+    app_id: AppId,
+    cursor: Option<CommunityCursor>,
+    query: &CommunityQuery,
     mut fetch: impl FnMut(QueryMode, u32) -> F,
 ) -> Result<CommunityPage, String>
 where
     F: std::future::Future<Output = Result<CPublishedFileQueryFilesResponse, String>>,
 {
-    if app_id == 0 || cursor.as_ref().is_some_and(|c| c.app_id != app_id) {
+    if app_id == 0 || cursor.as_ref().is_some_and(|c| c.app_id != app_id || &c.query != query) {
         return Err("Community layout page belongs to a different game".into());
     }
     let (single_mode, page) = match cursor {
@@ -611,7 +641,8 @@ where
     let mut next = None;
 
     for &mode in modes {
-        let result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        let mut result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        if let Some(next) = &mut result.next { next.query = query.clone(); }
         if !result.items.is_empty() {
             return Ok(result);
         }
@@ -626,7 +657,8 @@ where
     for _ in 0..EMPTY_PAGE_LOOKAHEAD {
         let Some(resume) = next.take() else { break };
         let (mode, page) = (resume.mode, resume.page);
-        let result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        let mut result = response_page(app_id, page, mode, fetch(mode, page).await?);
+        if let Some(next) = &mut result.next { next.query = query.clone(); }
         if !result.items.is_empty() {
             return Ok(result);
         }
@@ -643,6 +675,59 @@ pub(crate) async fn query(conn: &Connection, app_id: AppId, cursor: Option<Commu
             .await
             .map_err(|err| err.to_string())
     }).await
+}
+
+pub(crate) async fn query_scoped(conn: &Connection, app_id: AppId, cursor: Option<CommunityCursor>,
+    query: &CommunityQuery, current: impl Fn() -> bool + Sync) -> Result<CommunityPage, String> {
+    let current = &current;
+    query_pages_scoped(app_id, cursor, query, |mode, page| async move {
+        if !current() { return Err("Community layout query revoked".into()); }
+        let req = mode.build_scoped_request(app_id, page, query);
+        let result = conn.call::<_, CPublishedFileQueryFilesResponse>("PublishedFile.QueryFiles#1", &req)
+            .await.map_err(|err| err.to_string());
+        if !current() { return Err("Community layout query revoked".into()); }
+        result
+    }).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m29p_community_committed_query_sort_are_scoped() {
+    let q = CommunityQuery::new("  query  ", CommunitySort::Recent);
+    let req = QueryMode::KvApp.build_scoped_request(42, 3, &q);
+    assert_eq!(req.search_text.as_deref(), Some("query"));
+    assert_eq!(req.query_type, Some(1));
+    let mut cursor = next_cursor(42, 1, QueryMode::KvApp, 1, 999).unwrap();
+    cursor.query = q.clone();
+    for (app, other) in [(43, q.clone()), (42, CommunityQuery::new("other", CommunitySort::Recent)),
+        (42, CommunityQuery::new("query", CommunitySort::Votes))] {
+        assert!(query_pages_scoped(app, Some(cursor.clone()), &other, |_, _| async {
+            panic!("stale cursor performed RPC");
+            #[allow(unreachable_code)] Ok(CPublishedFileQueryFilesResponse::default())
+        }).await.is_err());
+    }
+    assert_eq!(CommunityQuery::new(&"x".repeat(110), CommunitySort::Votes).search.chars().count(), 96);
+    let fixture = |page| CPublishedFileQueryFilesResponse {
+        total: Some(PAGE_SIZE*2), publishedfiledetails: vec![PublishedFileDetails {
+            publishedfileid: Some(100+u64::from(page)), consumer_appid: Some(CONTROLLER_CONFIGS_APP),
+            file_type: Some(DETAIL_CONTROLLER_BINDING), file_url: Some("https://steamusercontent.example/synthetic".into()),
+            kvtags: vec![published_file_details::KvTag { key: Some("app".into()), value: Some("42".into()) }],
+            ..Default::default()
+        }], ..Default::default()
+    };
+    let first = query_pages_scoped(42,None,&q, |mode,page| {
+        assert_eq!((mode,page),(QueryMode::KvApp,1));
+        std::future::ready(Ok(fixture(page)))
+    }).await.unwrap();
+    let cursor = first.next.unwrap();
+    assert_eq!(cursor.query, q);
+    let second = query_pages_scoped(42,Some(cursor),&q, |mode,page| {
+        assert_eq!((mode,page),(QueryMode::KvApp,2));
+        assert_eq!(mode.build_scoped_request(42,page,&q).query_type,Some(1));
+        std::future::ready(Ok(fixture(page)))
+    }).await.unwrap();
+    assert_eq!(second.items[0].id,102);
+    assert!(second.next.is_none());
 }
 
 fn trusted(url: &reqwest::Url) -> bool {
@@ -694,6 +779,54 @@ async fn fetch_download_detail(conn: &Connection, id: u64, app_id: Option<AppId>
         "Steam did not return a matching controller layout".to_string()
     })?;
     Ok(detail.clone())
+}
+
+fn review_version_matches(row: &CommunityLayout, detail: &PublishedFileDetails) -> bool {
+    row.id != 0 && row.download_version().is_some_and(|(creator, handle, updated)|
+        updated.is_some_and(|v| v != 0) && detail.publishedfileid == Some(row.id)
+            && detail.creator == Some(creator) && detail.hcontent_file == Some(handle)
+            && detail.time_updated == updated)
+}
+
+#[test]
+fn m29p_memory_review_refuses_changed_id_creator_handle_or_timestamp() {
+    let row = CommunityLayout { id: 42, author: 9, title: "Fixture".into(), description: String::new(),
+        controller_type: "controller_xboxone".into(), votes_up: 0, votes_down: 0, sessions: 0,
+        content_handle: Some(7), updated_at: Some(11) };
+    let detail = PublishedFileDetails { publishedfileid: Some(42), creator: Some(9), hcontent_file: Some(7),
+        time_updated: Some(11), ..Default::default() };
+    assert!(review_version_matches(&row,&detail));
+    for changed in [
+        PublishedFileDetails { publishedfileid: Some(43), ..detail.clone() },
+        PublishedFileDetails { creator: Some(10), ..detail.clone() },
+        PublishedFileDetails { hcontent_file: Some(8), ..detail.clone() },
+        PublishedFileDetails { time_updated: Some(12), ..detail.clone() },
+    ] { assert!(!review_version_matches(&row,&changed)); }
+    assert!(!review_version_matches(&CommunityLayout { updated_at: None, ..row },&detail));
+}
+
+// The review has no cache lease, path, selection or writer. The exact
+// version must survive both metadata checks and the guarded body read.
+pub(crate) async fn review_memory(conn: &Connection, app_id: AppId, row: &CommunityLayout,
+    current: impl Fn() -> bool) -> Result<LayoutDocument, String> {
+    let check = || if current() { Ok(()) } else { Err(CurrentReadError::Revoked) };
+    if row.id == 0 || !row.download_version().is_some_and(|(_, _, time)| time.is_some_and(|v| v != 0)) {
+        return Err("Community layout version unavailable".into());
+    }
+    let detail = fetch_download_detail(conn, row.id, Some(app_id), &check).await?;
+    if !review_version_matches(row, &detail) { return Err("Community layout version changed".into()); }
+    let (text, doc) = read_layout_body(detail.file_url(), &check).await.map_err(|e| e.reason().to_owned())?;
+    if detail.file_size.is_some_and(|size| size != text.len() as u64) {
+        return Err("Community layout body size differs from the reviewed version".into());
+    }
+    // Recheck the same exact version after reading; never substitute a new
+    // revision under a stable Workshop ID.
+    let after = fetch_download_detail(conn, row.id, Some(app_id), &check).await?;
+    if !review_version_matches(row, &after) || after.file_size != detail.file_size
+        || after.file_url() != detail.file_url() || !current() {
+        return Err("Community layout version changed".into());
+    }
+    Ok(doc)
 }
 
 pub(super) async fn download_text(conn: &Connection, id: u64, app_id: Option<AppId>) -> Result<String, String> {
