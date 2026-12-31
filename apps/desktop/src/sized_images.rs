@@ -380,11 +380,58 @@ struct DecodeRequest {
 }
 /// Home owns permission to wake its viewport, not the canonical bytes/decode job.
 #[derive(Clone, Default)]
-pub(crate) struct HomeStockVisit(Arc<std::sync::atomic::AtomicBool>);
+pub(crate) struct HomeStockVisit(Arc<VisitGate>);
+
+#[derive(Default)]
+struct VisitGate {
+    // join() can prune dead waiters under a cache lock; it must never wait for a delivery.
+    retired: std::sync::atomic::AtomicBool,
+    delivering: Mutex<Option<std::thread::ThreadId>>,
+    changed: std::sync::Condvar,
+}
+
+impl VisitGate {
+    fn live(&self) -> bool { !self.retired.load(std::sync::atomic::Ordering::Acquire) }
+
+    // Admission and closing are serialized. Unlike a second live() load, a permit
+    // lasts until the real Context request has returned, including an unwind.
+    fn enter(&self) -> Option<Delivery<'_>> {
+        let current = std::thread::current().id();
+        let mut owner = self.delivering.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if !self.live() || *owner == Some(current) { return None; }
+            if owner.is_none() { break; }
+            owner = self.changed.wait(owner).unwrap_or_else(|e| e.into_inner());
+        }
+        *owner = Some(current);
+        Some(Delivery(self))
+    }
+
+    // Home closes its visit outside Context callbacks/locks and cache locks. No
+    // gate mutex is held across egui, nor by a retiring thread while it waits.
+    fn retire(&self) {
+        let current = std::thread::current().id();
+        let owner = self.delivering.lock().unwrap_or_else(|e| e.into_inner());
+        self.retired.store(true, std::sync::atomic::Ordering::Release);
+        self.changed.notify_all();
+        // Reentry from this delivery's native repaint callback means the actual
+        // request is already committed. No other delivery can have a permit.
+        drop(self.changed.wait_while(owner, |who| who.is_some() && *who != Some(current))
+            .unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+struct Delivery<'a>(&'a VisitGate);
+impl Drop for Delivery<'_> {
+    fn drop(&mut self) {
+        *self.0.delivering.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.changed.notify_all();
+    }
+}
 
 impl HomeStockVisit {
     pub(crate) fn retire(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Release);
+        self.0.retire();
     }
 
     pub(crate) fn poll<T>(&self, ctx: &egui::Context, uri: &str, f: impl FnOnce() -> T) -> T {
@@ -401,7 +448,7 @@ impl HomeStockVisit {
     }
 }
 
-type VisitFlag = std::sync::Weak<std::sync::atomic::AtomicBool>;
+type VisitFlag = std::sync::Weak<VisitGate>;
 struct StockDemand {
     ctx: egui::Context,
     view: egui::ViewportId,
@@ -450,8 +497,7 @@ impl CompletionWake {
         Self { ctx: ctx.clone(), view, home }
     }
     fn live(&self) -> bool {
-        self.home.as_ref().is_none_or(|h| h.upgrade().is_some_and(|flag|
-            !flag.load(std::sync::atomic::Ordering::Acquire)))
+        self.home.as_ref().is_none_or(|h| h.upgrade().is_some_and(|gate| gate.live()))
     }
     #[cfg(test)]
     pub(crate) fn live_home(&self, ctx: &egui::Context, view: egui::ViewportId, visit: &HomeStockVisit) -> bool {
@@ -468,10 +514,189 @@ impl CompletionWake {
         } else if waiters.len() < cap { waiters.push(self); }
     }
     pub(crate) fn repaint(&self) {
-        if self.live() { self.ctx.request_repaint_of(self.view); }
+        self.repaint_after(Duration::ZERO);
     }
     fn repaint_after(&self, delay: Duration) {
-        if self.live() { self.ctx.request_repaint_after_for(delay, self.view); }
+        let visit;
+        let _delivery = if let Some(witness) = &self.home {
+            let Some(gate) = witness.upgrade() else { return };
+            visit = gate;
+            if !visit.live() { return; }
+            #[cfg(test)]
+            completion_delivery_tests::at_stage(false);
+            let Some(permit) = visit.enter() else { return };
+            #[cfg(test)]
+            completion_delivery_tests::at_stage(true);
+            Some(permit)
+        } else { None };
+        self.ctx.request_repaint_after_for(delay, self.view);
+    }
+}
+
+#[cfg(test)]
+mod completion_delivery_tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Sender, Receiver};
+
+    // Per-worker one-shot scheduling point, never shared with another parallel test.
+    thread_local! {
+        static PAUSE: std::cell::RefCell<Option<(bool, Sender<()>, Receiver<()>)>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(super) fn at_stage(admitted: bool) {
+        let pause = PAUSE.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.as_ref().is_some_and(|s| s.0 == admitted) { slot.take() } else { None }
+        });
+        if let Some((_, reached, resume)) = pause {
+            reached.send(()).unwrap();
+            resume.recv().unwrap();
+        }
+    }
+    const SRC: &str = "https://m36m.invalid/stock.png";
+    const URI: &str = "https://m36m.invalid/stock.png#sir-fit=cover,64x64";
+    fn home(ctx: &egui::Context, visit: &HomeStockVisit) -> CompletionWake {
+        visit.poll(ctx, URI, || CompletionWake::new(ctx, URI))
+    }
+    fn deliver(wake: &CompletionWake, delay: Duration) {
+        if delay.is_zero() { wake.repaint(); } else { wake.repaint_after(delay); }
+    }
+    fn observe(ctx: &egui::Context) -> Arc<Mutex<Vec<(egui::ViewportId, Duration)>>> {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let log = requests.clone();
+        ctx.set_repaint_observer(move |r| log.lock().unwrap().push((r.viewport_id, r.delay)));
+        requests
+    }
+    #[test]
+    fn m36m_retire_between_live_probe_and_native_submission_only_wakes_child() {
+        for (producer, delay) in [(SRC, Duration::ZERO), (URI, Duration::ZERO), (URI, Duration::from_millis(96))] {
+            let ctx = egui::Context::default();
+            let old = HomeStockVisit::default();
+            let child = egui::ViewportId::from_hash_of("m36m-child");
+            let mut waiters = Vec::new();
+            old.poll(&ctx, URI, || CompletionWake::new(&ctx, producer)).join(&mut waiters, 4);
+            ctx.set_embed_viewports(false);
+            let mut raw = egui::RawInput { viewport_id: child, ..Default::default() };
+            raw.viewports.entry(child).or_default().parent = Some(egui::ViewportId::ROOT);
+            // Consume the viewport's startup tick before recording: an already
+            // scheduled ZERO would coalesce a valid child scheduler callback.
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(raw.clone(), |_| {});
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            let mut out = ctx.run_ui(raw, |ui| CompletionWake::new(ui.ctx(), producer).join(&mut waiters, 4));
+            crate::test_textures::finish_frame(&ctx, &mut out);
+            assert_eq!(waiters.len(), 2);
+            let requests = observe(&ctx);
+            let (notify, scheduled) = channel();
+            ctx.set_request_repaint_callback(move |r| notify.send((r.viewport_id, r.delay)).unwrap());
+            let (tx, reached) = channel();
+            let (resume, rx) = channel();
+            std::thread::scope(|s| {
+                let worker = s.spawn(move || {
+                    PAUSE.with(|p| p.replace(Some((false, tx, rx))));
+                    for wake in waiters { deliver(&wake, delay); }
+                });
+                reached.recv().unwrap(); // worker has already observed this Home as live
+                old.retire();           // unmount fully returns before we resume it
+                resume.send(()).unwrap();
+                worker.join().unwrap();
+            });
+            assert_eq!(*requests.lock().unwrap(), vec![(child, delay)]);
+            assert_eq!(scheduled.try_iter().collect::<Vec<_>>(), vec![(child, delay)]);
+        }
+    }
+    #[test]
+    fn m36m_admitted_delivery_finishes_before_retire_returns() {
+        for delay in [Duration::ZERO, Duration::from_millis(96)] {
+            let ctx = egui::Context::default();
+            let old = HomeStockVisit::default();
+            let wake = home(&ctx, &old);
+            let requests = observe(&ctx);
+            let (tx, reached) = channel();
+            let (resume, rx) = channel();
+            std::thread::scope(|s| {
+                let worker = s.spawn(move || {
+                    PAUSE.with(|p| p.replace(Some((true, tx, rx))));
+                    deliver(&wake, delay);
+                });
+                reached.recv().unwrap(); // admitted, but egui has not yet seen the request
+                let retirement = s.spawn(|| {
+                    old.retire();
+                    assert_eq!(*requests.lock().unwrap(), vec![(egui::ViewportId::ROOT, delay)]);
+                });
+                let gate = &old.0;
+                let guard = gate.delivering.lock().unwrap();
+                drop(gate.changed.wait_while(guard, |_| gate.live()).unwrap());
+                assert!(!retirement.is_finished()); // closing denies new requests while draining
+                resume.send(()).unwrap();
+                worker.join().unwrap();
+                retirement.join().unwrap();
+            });
+            deliver(&home(&ctx, &old), delay);
+            assert_eq!(requests.lock().unwrap().len(), 1);
+        }
+    }
+    #[test]
+    fn m36m_independent_root_new_visit_and_missing_owner() {
+        for ordinary_first in [true, false] {
+            let ctx = egui::Context::default();
+            let old = HomeStockVisit::default();
+            let requests = observe(&ctx);
+            let mut waiters = Vec::new();
+            let (notify, scheduled) = channel();
+            ctx.set_request_repaint_callback(move |r| notify.send((r.viewport_id, r.delay)).unwrap());
+            let ordinary = CompletionWake::new(&ctx, URI);
+            if ordinary_first { ordinary.clone().join(&mut waiters, 4); }
+            home(&ctx, &old).join(&mut waiters, 4);
+            if !ordinary_first { ordinary.join(&mut waiters, 4); }
+            old.retire();
+            assert_eq!(waiters.len(), 1);
+            waiters.pop().unwrap().repaint();
+            home(&ctx, &old).repaint();
+            let dead = home(&ctx, &HomeStockVisit::default());
+            dead.repaint();
+            let root = egui::ViewportId::ROOT;
+            assert_eq!(*requests.lock().unwrap(), vec![(root, Duration::ZERO)]);
+            assert_eq!(scheduled.try_iter().collect::<Vec<_>>(), vec![(root, Duration::ZERO)]);
+            // Consume the ordinary ROOT tick first: its shorter deadline must not
+            // obscure whether a later independent Home can actually wake the host.
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(Default::default(), |_| {});
+                crate::test_textures::finish_frame(&ctx, &mut out);
+            }
+            for _ in scheduled.try_iter() {}
+            requests.lock().unwrap().clear();
+            let new = HomeStockVisit::default();
+            home(&ctx, &new).repaint_after(PENDING_REPAINT);
+            assert_eq!(*requests.lock().unwrap(), vec![(root, PENDING_REPAINT)]);
+            assert_eq!(scheduled.try_iter().collect::<Vec<_>>(), vec![(root, PENDING_REPAINT)]);
+        }
+    }
+    #[test]
+    fn m36m_already_submitted_repaint_survives_callback_retirement() {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(Default::default(), |_| {});
+            crate::test_textures::finish_frame(&ctx, &mut out);
+        }
+        let visit = HomeStockVisit::default();
+        let wake = home(&ctx, &visit);
+        let (tx, rx) = channel();
+        let gate = visit.clone();
+        ctx.set_request_repaint_callback(move |r| {
+            gate.retire(); // already inside the actual callback; must not self-deadlock
+            tx.send((r.viewport_id, r.delay)).unwrap();
+        });
+        wake.repaint();
+        let root = egui::ViewportId::ROOT;
+        assert_eq!(rx.try_recv(), Ok((root, Duration::ZERO)));
+        assert!(!wake.live());
+        wake.repaint();
+        assert!(rx.try_recv().is_err());
+        let mut out = ctx.run_ui(Default::default(), |_| {});
+        crate::test_textures::finish_frame(&ctx, &mut out);
+        assert_eq!(out.viewport_output[&root].repaint_delay, Duration::ZERO);
+        assert_eq!(rx.try_recv(), Ok((root, Duration::ZERO))); // egui consumed the prior submission
     }
 }
 
