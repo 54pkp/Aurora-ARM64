@@ -1042,13 +1042,17 @@ pub(super) fn gap4_menu(section: usize, id: Id) -> Option<crate::bigpicture::ste
 /// The reference's color launcher precedes the resolution group; move the actual
 /// action, not a synthetic lookalike. Expanded color controls travel together.
 pub(super) fn gap4_display_order(rows: &mut Vec<Row>) {
-    if !rows.iter().any(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution"))
+    // An unobserved mode is an inert Unknown choice, with the same
+    // row identity and group position as the observed Automatic toggle.
+    let is_auto_resolution = |row: &Row| matches!(row,
+        Row::Toggle { key, .. } | Row::Choice { key, .. } if key == "disp-auto-resolution");
+    if !rows.iter().any(is_auto_resolution)
         || !rows.iter().any(|r| matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE)) {
         return;
     }
     let (colors, mut rest): (Vec<_>, _) = std::mem::take(rows).into_iter().partition(|r|
         matches!(r, Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE) || display_color_group_member(r));
-    let at = rest.iter().position(|r| matches!(r, Row::Toggle { key, .. } if key == "disp-auto-resolution")).unwrap();
+    let at = rest.iter().position(is_auto_resolution).unwrap();
     rest.splice(at..at, colors);
     *rows = rest;
 }

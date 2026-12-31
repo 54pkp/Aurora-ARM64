@@ -5407,18 +5407,54 @@ mod w195_gap4_settings {
 
     #[test]
     fn w195_gap4_color_moves_as_a_group_without_unlocking_manual_resolution() {
-        let mut rows: Vec<_> = display_resolution_rows(crate::app::DisplayResolutionPrefs {
-            automatic:true,..Default::default()
-        },&display::unavailable_display_modes(),false).into_iter().collect();
-        rows.push(hub_button(DISPLAY_COLOR_DISCLOSURE,"Color",act(|_,_,_| {})));
-        rows.push(hub_button("disp-color-reset","Reset",act(|_,_,_| {})));
-        gap4_display_order(&mut rows);
-        assert_eq!(rows.len(),5);
-        assert!(matches!(&rows[0],Row::Button{key,..} if key==DISPLAY_COLOR_DISCLOSURE));
-        assert!(matches!(&rows[1],Row::Button{key,..} if key=="disp-color-reset"));
-        assert!(matches!(&rows[2],Row::Toggle{key,..} if key=="disp-auto-resolution"));
-        assert!(matches!(&rows[3],Row::Choice{key,at_start:true,at_end:true,..} if key=="disp-resolution"));
-        assert!(matches!(&rows[4],Row::Choice{key,..} if key=="disp-max-game-resolution"));
+        let current = dock_profile::OutputMode { width: 1920, height: 1080, mhz: 60000 };
+        let observed = w24_mode_snapshot(7, current, true);
+        let unavailable = display::unavailable_display_modes();
+        for (snap, known) in [(&observed, true), (&unavailable, false)] {
+            let mut rows = Vec::from(display_resolution_rows(crate::app::DisplayResolutionPrefs {
+                automatic: true, ..Default::default()
+            }, snap, false));
+            rows.push(hub_button(DISPLAY_COLOR_DISCLOSURE, "Color", act(|_,_,_| {})));
+            rows.push(hub_button("disp-color-reset", "Reset", act(|_,_,_| {})));
+            // Re-projecting an already ordered list must preserve all five keys.
+            for _ in 0..2 {
+                gap4_display_order(&mut rows);
+                assert_eq!(rows.len(), 5);
+                assert!(matches!(&rows[0], Row::Button { key, .. } if key == DISPLAY_COLOR_DISCLOSURE));
+                assert!(matches!(&rows[1], Row::Button { key, .. } if key == "disp-color-reset"));
+                if known {
+                    assert!(matches!(&rows[2], Row::Toggle { key, on: true, enabled: false, .. }
+                        if key == "disp-auto-resolution"));
+                } else {
+                    assert!(matches!(&rows[2], Row::Choice { key, value, at_start: true, at_end: true, step, .. }
+                        if key == "disp-auto-resolution" && value == t!("Unknown") && step.menu.is_none()));
+                }
+                assert!(matches!(&rows[3], Row::Choice { key, at_start: true, at_end: true, step, .. }
+                    if key == "disp-resolution" && step.menu.is_none()));
+                assert!(matches!(&rows[4], Row::Choice { key, step, .. }
+                    if key == "disp-max-game-resolution" && step.menu.as_ref().is_some_and(|m| m.denied.is_none())));
+            }
+        }
+    }
+
+    #[test]
+    fn w195_gap4_color_needs_the_real_disclosure_and_resolution_anchor() {
+        // Labels and keys on the wrong widget kind are not evidence of either row.
+        let button = |key: &'static str| hub_button(key, "Color", act(|_,_,_| {}));
+        let automatic = |key: &'static str| toggle_enabled(key, t!("Automatically Set Resolution"),
+            "", true, false, act(|_,_,_| {}));
+        let gap = "disp-auto-resolution";
+        for (anchor, disclosure) in [
+            (automatic("different-key"), button(DISPLAY_COLOR_DISCLOSURE)),
+            (button(gap), button(DISPLAY_COLOR_DISCLOSURE)),
+            (automatic(gap), button("different-key")),
+            (automatic(gap), automatic(DISPLAY_COLOR_DISCLOSURE)),
+        ] {
+            let mut rows = vec![anchor, disclosure, button("disp-color-reset")];
+            gap4_display_order(&mut rows);
+            assert_eq!(rows.len(), 3);
+            assert!(matches!(&rows[2], Row::Button { key, .. } if key == "disp-color-reset"));
+        }
     }
 
     #[test]
