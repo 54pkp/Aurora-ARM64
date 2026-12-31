@@ -728,7 +728,13 @@ fn chat_attachment_menu(ui: &mut Ui, t: &Theme, state: &State, client: &impl Sen
     }
     let Some((attachment, selected_frame)) = ctx.data(|d| d.get_temp::<ChatAttachment>(draft_id).zip(d.get_temp::<u64>(selected_id))) else { return false };
     let offline = attachment_offline_reason(state);
-    let old = ctx.data_mut(|d| d.remove_temp::<LocalImageReview>(image_review_id));
+    // Take the visit-owned review as-is; there is no valid default review.
+    let old = ctx.data_mut(|d| {
+        let key = egui::util::id_type_map::RawKey::new::<LocalImageReview>(image_review_id);
+        d.remove_temp_raw(key)
+            .and_then(|value| value.downcast::<LocalImageReview>().ok())
+            .map(|value| *value)
+    });
     let mut image = match &attachment {
         ChatAttachment::Image(path) => old.filter(|image|
             image.matches(&ctx, state.steam_id, state.launch_epoch, recipient, path))
@@ -1943,6 +1949,7 @@ mod tests {
                     let mut texture = None;
                     let mut unavailable = false;
                     let mut open = false;
+                    let mut has_review = false;
                     let mut out = ctx.run_ui(raw, |ui| {
                         let id = direct_attachment_id(ui, state, ChatRecipient::Friend(friend));
                         if let Some(path) = selected {
@@ -1952,6 +1959,7 @@ mod tests {
                         let _ = chat_body_visible(ui, &t, state, &commands, friend, input, 300.0, true);
                         open = direct_attachment_open(ui, id);
                         if let Some(review) = ui.data(|d| d.get_temp::<LocalImageReview>(id.with("local-image-review"))) {
+                            has_review = true;
                             texture = review.texture().map(egui::TextureHandle::id);
                             unavailable = review.unavailable();
                         }
@@ -1962,6 +1970,7 @@ mod tests {
                             Some(id)
                         } else { None }
                     });
+                    assert!(open || !has_review, "a closed attachment must retire its local review");
                     (rendered, unavailable, open, review_send_center(&out))
                 };
                 let color_a = egui::Color32::from_rgb(70, 40, 20);
