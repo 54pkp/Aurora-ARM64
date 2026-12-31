@@ -954,6 +954,59 @@ struct PrivateSetEdit {
     failure: Option<&'static str>,
 }
 
+// Cancel is a focus-only witness from the original displayed document. A
+// confirmed-save receipt has different revision semantics and stays separate.
+enum PrivateCancelOrigin {
+    Scoped { op: PrivateSetOperation, proof: DisplayKey, source: ActionSetContext },
+    Neutral,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PrivateCancelDecision { Pending, Exact, Neutral }
+
+impl PrivateCancelOrigin {
+    fn op(&self) -> Option<&PrivateSetOperation> {
+        match self { Self::Scoped { op, .. } => Some(op), Self::Neutral => None }
+    }
+
+    fn decide(&self, tab: cfg_paint::ConfiguratorNavTab, current: Option<&DisplayKey>,
+        exposed: bool, display: Option<&DisplayState>) -> PrivateCancelDecision {
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        use PrivateCancelDecision as Decision;
+        let Self::Scoped { op, proof, source } = self else { return Decision::Neutral; };
+        let original_tab = if matches!(op,
+            PrivateSetOperation::Author(action_set_editor::Operation::Ordinary { layer: None, .. })) {
+            Tab::Buttons
+        } else { Tab::ActionSets };
+        // Do not use private_set_same_domain: that predicate intentionally
+        // admits changed revisions/preferences for a confirmed save receipt.
+        if !exposed || tab != original_tab || current != Some(proof) { return Decision::Neutral; }
+        match display {
+            None | Some(DisplayState::Checking) => Decision::Pending,
+            Some(DisplayState::Ready(next)) if private_set_same_source(source, &next.context)
+                => Decision::Exact,
+            _ => Decision::Neutral,
+        }
+    }
+}
+
+// A cancelled edit has no receipt and may restore only the original enabled,
+// unique operation. Never use after-save or Add/Rename fallback for Cancel.
+fn exact_private_cancel_row<T: PartialEq + Clone>(op: &T, rows: &[(T, String, bool)]) -> Option<T> {
+    let mut found = rows.iter().filter(|(actual, _, _)| actual == op);
+    (found.next().is_some_and(|(_, _, enabled)| *enabled) && found.next().is_none())
+        .then(|| op.clone())
+}
+
+fn restore_private_cancel_rail(bp: &mut BigPicture, scope: Visit, epoch: u64,
+    tab: cfg_paint::ConfiguratorNavTab) {
+    use cfg_paint::ConfiguratorNavTab as Tab;
+    let idx = Tab::ALL.iter().position(|&item| item == tab).unwrap_or(0);
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    restore_template_focus(bp, Id::unique(("bp-steam-cfg-rail", scope.owner, scope.game, scope.opened, epoch, idx)));
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PrivateSetResult {
     Rejected,
@@ -4722,6 +4775,7 @@ pub(in crate::bigpicture) struct Picker {
     private_set_edit: Option<PrivateSetEdit>,
     private_save: Option<personal_save::Pending>,
     private_set_return: Option<PrivateSetOperation>,
+    private_cancel_origin: Option<PrivateCancelOrigin>,
     // Receipt-only, consumed once the replacement checked rows are available.
     private_layer_return: Option<(DisplayKey,AddedLayerReceipt)>,
     stick_return: Option<StickReturn>,
@@ -4943,6 +4997,27 @@ fn axis_presentation(display:&DisplayState,visit:Visit,saved:&BindingChoice,cfg:
 }
 
 impl Picker {
+    fn cancel_private_set(&mut self, edit: Option<PrivateSetEdit>, stale: bool) {
+        self.switch(View::Browse);
+        self.private_set_return = None;
+        self.private_cancel_origin = Some(match edit {
+            Some(edit) if !stale => {
+                self.private_set_return = Some(edit.op.clone());
+                PrivateCancelOrigin::Scoped { op: edit.op, proof: edit.proof, source: edit.source }
+            }
+            _ => PrivateCancelOrigin::Neutral,
+        });
+        self.private_return_drain = true;
+    }
+
+    fn retire_private_cancel_origin(&mut self) {
+        if self.private_cancel_origin.is_some() {
+            self.private_cancel_origin = Some(PrivateCancelOrigin::Neutral);
+            self.private_set_return = None;
+            self.private_return_drain = true;
+        }
+    }
+
     fn open_private_set(&mut self, bp: &BigPicture, ui: &Ui, f: &Frame, scope: Visit,
         saved: &BindingChoice, observed: &ActionSetContext, op: PrivateSetOperation) {
         if self.view != View::Browse || !private_set_surface(bp, ui, f, scope)
@@ -5451,6 +5526,7 @@ impl Picker {
         self.virtual_menu_confirm = None;
         self.virtual_menu_paint = None;
         self.private_layer_return = None;
+        if self.private_cancel_origin.take().is_some() { self.private_set_return = None; }
         self.stick_return = None;
         self.trigger_return = None;
         if view != View::OdinMotion { self.odin_motion = None; }
@@ -5609,6 +5685,9 @@ impl Picker {
         {
             self.back();
         }
+        // A roster change retires a previously queued cancel as well as an
+        // edit just backed out above; never re-qualify it on a later reconnect.
+        self.retire_private_cancel_origin();
         if self.epoch == epoch {
             // Rekey the actual touch targets even where the screen remains open.
             self.epoch = self.epoch.wrapping_add(1);
@@ -5665,7 +5744,8 @@ impl Picker {
             || self.return_personal_catalog.is_some() || self.return_personal_record.is_some()
             || self.return_personal_detail.is_some()
             || (self.action_set_focus_return.is_some() && (self.return_to_entry || self.displayed != Some(self.epoch)))
-            || (self.private_set_return.is_some() && self.displayed != Some(self.epoch))
+            || ((self.private_set_return.is_some() || self.private_cancel_origin.is_some())
+                && self.displayed != Some(self.epoch))
             || ((self.native_command_return.is_some() || self.stick_return.is_some() || self.trigger_return.is_some()) && self.displayed != Some(self.epoch)) {
             // A retired view has not painted its return yet. Consume duplicate Back.
             return true;
@@ -5673,8 +5753,9 @@ impl Picker {
         if self.view == View::Closed {
             return false;
         }
-        if self.view == View::Browse && self.private_set_return.is_some() {
+        if self.view == View::Browse && (self.private_set_return.is_some() || self.private_cancel_origin.is_some()) {
             self.private_set_return = None;
+            self.private_cancel_origin = None;
             self.private_return_drain = false;
         }
         if self.view == View::Templates && self.catalog_search.editing() {
@@ -5684,9 +5765,8 @@ impl Picker {
             return true;
         }
         if self.view == View::PrivateActionSetEdit {
-            let opener = self.private_set_edit.take().map(|edit| edit.op);
-            self.switch(View::Browse);
-            self.private_set_return = opener;
+            let edit = self.private_set_edit.take();
+            self.cancel_private_set(edit, false);
             return true;
         }
         if self.view==View::ConfigChoice {
@@ -7460,6 +7540,7 @@ fn commit_device_row(picker: &mut Picker, endpoint: NativeEndpoint, gyro: bool) 
     picker.config_return = None;
     picker.native_command_return = None;
     picker.action_set_focus_return = None;
+    picker.retire_private_cancel_origin();
     true
 }
 
@@ -7530,7 +7611,47 @@ fn draw_steam_configurator_editor(
         .unwrap_or_else(|| nav_tab_for_section(picker.steam_section));
     let epoch = picker.epoch;
     let frame = ui.ctx().cumulative_frame_nr();
-    let ready = ready && ui.is_enabled() && ui.ctx().current_pass_index() == 0
+    let mut cancel_display = None;
+    let mut exact_cancel = false;
+    let cancelling = picker.private_cancel_origin.is_some();
+    if cancelling && (ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard()) {
+        picker.private_set_return = None;
+        ui.ctx().request_repaint();
+    } else if let Some(origin) = picker.private_cancel_origin.take() {
+        // Hide the naked operation until its exact live key and worker
+        // snapshot agree. Checking is not a substitute for either.
+        picker.private_set_return = None;
+        let exposed = origin.op().is_some() && private_set_surface(bp, ui, f, scope);
+        let current = exposed.then(|| display_key(bp, f, scope, saved, picker.native_endpoint.as_ref())).flatten();
+        let mut decision = origin.decide(active_tab, current.as_ref(), exposed, None);
+        if decision == PrivateCancelDecision::Pending {
+            // Reuse this actual display below, not a second snapshot that
+            // could resolve a different revision or endpoint.
+            let display = display_context(bp, ui, f, scope, saved, picker.native_endpoint.as_ref());
+            let exposed = private_set_surface(bp, ui, f, scope);
+            let current = exposed.then(|| display_key(bp, f, scope, saved, picker.native_endpoint.as_ref())).flatten();
+            decision = origin.decide(active_tab, current.as_ref(), exposed, Some(&display));
+            cancel_display = Some(display);
+        }
+        match decision {
+            PrivateCancelDecision::Pending => {
+                picker.private_cancel_origin = Some(origin);
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(35));
+            }
+            PrivateCancelDecision::Exact => {
+                picker.private_set_return = origin.op().cloned();
+                exact_cancel = true;
+            }
+            PrivateCancelDecision::Neutral => {
+                restore_private_cancel_rail(bp, scope, epoch, active_tab);
+                ui.ctx().request_repaint();
+            }
+        }
+        picker.private_return_drain = true;
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+    }
+    let ready = ready && !cancelling && ui.is_enabled() && ui.ctx().current_pass_index() == 0
         && !ui.ctx().will_discard() && picker.editor_tab_frame != Some(frame);
     let tab_labels: [&str; 8] = [
         t!("Buttons"),
@@ -7561,8 +7682,9 @@ fn draw_steam_configurator_editor(
         }
     }
     if let Some(tab) = tab_change.unique() {
-        if picker.private_set_return.is_some() {
+        if picker.private_set_return.is_some() || picker.private_cancel_origin.is_some() {
             picker.private_set_return = None;
+            picker.private_cancel_origin = None;
             picker.private_layer_return = None;
             picker.private_return_drain = false;
         }
@@ -7923,7 +8045,8 @@ fn draw_steam_configurator_editor(
                 ui.ctx().request_repaint();
             }
             let shoulder_source = shoulder_key_source(bp, f, scope, saved);
-            let shown = display_context(bp, ui, f, scope, saved, picker.native_endpoint.as_ref());
+            let shown = cancel_display.take().unwrap_or_else(||
+                display_context(bp, ui, f, scope, saved, picker.native_endpoint.as_ref()));
             let source_agrees = shown.ready().is_none_or(|ctx| shoulder_source.as_ref() == Some(&ctx.document));
             let shown_set = shown.ready().filter(|_| source_agrees).and_then(|ctx| ctx.selected(cfg)
                 .and_then(|index| ctx.sets.get(index).map(|set| (ctx, set))));
@@ -8544,7 +8667,8 @@ fn draw_steam_configurator_editor(
         }
         Tab::ActionSets => {
             y = cfg_paint::paint_editor_section_heading(&body_painter, &layout, y, t!("Action Sets"));
-            let display=display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref());
+            let display=cancel_display.take().unwrap_or_else(||
+                display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()));
             let action_sets=display.ready();
             if let Some((false,anchor))=picker.action_set_focus_return.take() {
                 let proof=anchor.and_then(|anchor| action_sets.and_then(|ctx| ctx.action_set_focus_proof(scope,anchor)));
@@ -8624,6 +8748,10 @@ fn draw_steam_configurator_editor(
                     action_sets.filter(|_|can_manage).and_then(|ctx|layer.resolve(&proof,scope,ctx,&author_rows))
                         .map(PrivateSetOperation::Author)
                 }else{match return_op.as_ref(){
+                    Some(PrivateSetOperation::Author(op)) if can_manage && exact_cancel =>
+                        exact_private_cancel_row(op, &author_rows).map(PrivateSetOperation::Author),
+                    Some(op @ PrivateSetOperation::Rename(_)) if can_manage && exact_cancel =>
+                        exact_private_cancel_row(op, &manage_rows),
                     Some(PrivateSetOperation::Author(op)) if can_manage=>
                         op.return_target(&author_rows).map(PrivateSetOperation::Author),
                     Some(PrivateSetOperation::Rename(key)) if can_manage=>
@@ -12012,7 +12140,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     // An author return is focus-only until the real current row has been
     // resolved and the old face/keyboard/contact input has drained. A fresh
     // B still follows Picker::back, independently of this confirm gate.
-    let author_return=matches!(&picker.private_set_return,
+    let author_return=picker.private_cancel_origin.is_some() || matches!(&picker.private_set_return,
         Some(PrivateSetOperation::Author(_)|PrivateSetOperation::Rename(_)|PrivateSetOperation::Add));
     if picker.stick_return.is_some() && (!uses_full_steam_editor(bp,ui,f)
         || picker.steam_nav_tab.unwrap_or_else(||nav_tab_for_section(picker.steam_section))!=cfg_paint::ConfiguratorNavTab::Joysticks) {
@@ -12027,6 +12155,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if picker.view==View::Browse && (author_return||picker.stick_return.is_some()||picker.trigger_return.is_some()||picker.private_return_drain){
         if author_return && !uses_full_steam_editor(bp,ui,f) {
             picker.private_set_return=None;
+            picker.private_cancel_origin=None;
             picker.private_layer_return=None;
             picker.private_return_drain=true;
         }
@@ -12195,15 +12324,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
     if picker.view == View::PrivateActionSetEdit {
         use crate::bigpicture::osk;
         let Some(mut edit) = picker.private_set_edit.take() else {
-            picker.switch(View::Browse);
+            picker.cancel_private_set(None, true);
             bp.settings.layout = picker;
             return Some(0.0);
         };
         if !private_set_surface(bp, ui, f, scope)
             || display_key(bp, f, scope, &saved, picker.native_endpoint.as_ref()).as_ref() != Some(&edit.proof)
         {
-            picker.switch(View::Browse);
-            picker.private_set_return = Some(edit.op);
+            picker.cancel_private_set(Some(edit), true);
             picker.private_set_status = Some(t!("Settings changed or could not be saved. Go back and reopen."));
             bp.focus.moved = true;
             bp.focus.take_press();
@@ -12283,8 +12411,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 ui.ctx().request_repaint();
             }
             if finish {
-                picker.switch(View::Browse);
-                picker.private_set_return = Some(edit.op);
+                picker.cancel_private_set(Some(edit), false);
             } else { picker.private_set_edit = Some(edit); }
             bp.bg_want = Some(id);
             bp.settings.layout = picker;
@@ -12335,8 +12462,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             if acted{edit.confirm_after=ui.ctx().cumulative_frame_nr();bp.focus.take_press();bp.focus.moved=true;ui.ctx().request_repaint();}
             if finish{
-                picker.switch(View::Browse);
-                picker.private_set_return=Some(edit.op);
+                picker.cancel_private_set(Some(edit), false);
             }else{picker.private_set_edit=Some(edit);}
             bp.bg_want=Some(id);bp.settings.layout=picker;
             return Some((y-top+24.0*s).max(f.view.height()));
@@ -12442,8 +12568,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
         }
         if finish.is_some() {
-            picker.switch(View::Browse);
-            picker.private_set_return = Some(edit.op);
+            picker.cancel_private_set(Some(edit), false);
             bp.focus.take_press();
             bp.focus.moved = true;
             ui.ctx().request_repaint();
@@ -16483,9 +16608,12 @@ mod tests {
         assert!(!receipt_owner.matches(edit)); // identical reopened dialog
         assert!(picker.back());
         assert!(picker.view == View::Browse && picker.private_set_edit.is_none());
-        assert_eq!(picker.private_set_return, Some(PrivateSetOperation::Rename(key)));
+        assert_eq!(picker.private_set_return, Some(PrivateSetOperation::Rename(key.clone())));
+        let origin = picker.private_cancel_origin.as_ref().expect("cancel keeps its own origin");
+        assert_eq!(origin.op(), Some(&PrivateSetOperation::Rename(key)));
+        assert!(picker.private_return_drain);
         picker.switch(View::Closed);
-        assert!(picker.private_set_return.is_none());
+        assert!(picker.private_set_return.is_none() && picker.private_cancel_origin.is_none());
     }
 
     #[test]
@@ -17810,6 +17938,155 @@ mod tests {
         assert!(picker.view==View::Closed);
         assert!(picker.private_set_return.is_none()&&!picker.private_return_drain);
         assert_eq!(picker.selection.undo,Some(BindingChoice::Auto));
+
+        // A retired proof has no operation at all, yet grants no duplicate
+        // Back before the return page actually paints. A fresh Back leaves.
+        let mut neutral=Picker{view:View::Browse,epoch:6,displayed:None,
+            private_cancel_origin:Some(PrivateCancelOrigin::Neutral),
+            private_return_drain:true,..Default::default()};
+        neutral.selection.undo=Some(BindingChoice::Auto);
+        assert!(neutral.back() && neutral.view==View::Browse);
+        assert!(matches!(&neutral.private_cancel_origin,Some(PrivateCancelOrigin::Neutral)));
+        neutral.displayed=Some(neutral.epoch);
+        assert!(neutral.back() && neutral.view==View::Closed);
+        assert!(neutral.private_cancel_origin.is_none() && neutral.private_set_return.is_none()
+            && !neutral.private_return_drain);
+        assert_eq!(neutral.selection.undo,Some(BindingChoice::Auto));
+    }
+
+    #[test]
+    fn m34p_private_cancel_focus_requires_exact_display_and_never_falls_back() {
+        use action_set_editor::Operation as Op;
+        use cfg_paint::ConfiguratorNavTab as Tab;
+        use PrivateCancelDecision as Decision;
+        use sha2::{Digest, Sha256};
+        let mut doc=LayoutDocument::parse(r#""controller_mappings" {
+            "preset" {"id" "0" "name" "Walk"}
+            "preset" {"id" "1" "name" "Drive"}
+        }"#).unwrap();
+        let layer=Op::AddLayer{parent:"Walk".into()}.edit(&mut doc,"Aux").unwrap();
+        let sibling=Op::AddLayer{parent:"Drive".into()}.edit(&mut doc,"Other").unwrap();
+        let op=Op::RenameLayer{parent:"Walk".into(),key:layer.clone()};
+        let other=Op::RenameLayer{parent:"Drive".into(),key:sibling.clone()};
+        let source_bytes=doc.write();
+        let digest=format!("{:x}",Sha256::digest(source_bytes.as_bytes()));
+        let (_,sets)=client::parse_vdf_summary(&source_bytes);
+        let visit=Visit{owner:76561197960265729,game:42,opened:1};
+        let device=CalDevice{id:"fixture-pad-a".into(),name:"Identical model".into(),backend:"SDL3",
+            vendor:1,product:2,slot:Some(0),transport:client::ConnectionKind::Unknown,key:"fixture".into()};
+        let choice=BindingChoice::Custom(client::LayoutId::try_from("0123456789abcdef0123456789abcdef".to_owned()).unwrap());
+        let source=ActionSetContext{document:doc,digest,device:Some(device.clone()),endpoint:None,sets,
+            choice:choice.clone(),revision:7,scope:serde_json::json!({"account":1,"game":42}),
+            install:None,root:PathBuf::from("synthetic-only"),preferences:3,actor_login:4,ui_login:5};
+        let proof=DisplayKey{visit,actor_login:4,ui_login:5,preferences:3,revision:7,root:source.root.clone(),
+            copy:None,choice,selected:None,endpoint:None,roster:vec![device.clone()],
+            auto_source:None,personal_turn:None};
+        let snapshot=|context:ActionSetContext|DisplayState::Ready(std::sync::Arc::new(DisplaySnapshot{
+            shared_document:std::sync::Arc::new(context.document.clone()),context,browse_default:false,personal:None}));
+        let live=snapshot(source.clone());
+        let edit=||PrivateSetEdit{save_owner:std::sync::Arc::new(()),op:PrivateSetOperation::Author(op.clone()),
+            source:source.clone(),proof:proof.clone(),draft:"Never written".into(),startup_choice:None,
+            field:Id::new("fixture-cancel"),keyboard:None,confirm_after:1,failure:None};
+        let mut picker=Picker{view:View::PrivateActionSetEdit,steam_nav_tab:Some(Tab::ActionSets),
+            private_set_edit:Some(edit()),pads:Some(1),input_roster:Some(Some(vec![(device.clone(),Some(5))])),
+            ..Default::default()};
+        assert!(picker.back());
+        let origin=picker.private_cancel_origin.as_ref().unwrap();
+        assert_eq!(origin.decide(Tab::ActionSets,Some(&proof),true,Some(&DisplayState::Checking)),Decision::Pending);
+        assert_eq!(origin.decide(Tab::ActionSets,Some(&proof),true,Some(&live)),Decision::Exact);
+        let rows=action_set_editor::rows(&source);
+        assert_eq!(exact_private_cancel_row(&op,&rows),Some(op.clone()));
+        // Titles are globally unique in one document. A replacement document
+        // can reuse the old title on a different key, without weakening that
+        // existing validation rule to manufacture a fixture.
+        let mut replacement=source.clone();
+        Op::DeleteLayer{parent:"Walk".into(),key:layer.clone()}.edit(&mut replacement.document,"").unwrap();
+        other.edit(&mut replacement.document,"Aux").unwrap();
+        let no_original=action_set_editor::rows(&replacement);
+        assert_eq!(exact_private_cancel_row(&other,&no_original),Some(other.clone()));
+        assert!(op.return_target(&no_original).is_some(),"old resolver would choose another action");
+        assert!(exact_private_cancel_row(&op,&no_original).is_none());
+        let mut duplicate=rows.clone();
+        duplicate.push((op.clone(),"duplicate".into(),false));
+        assert!(exact_private_cancel_row(&op,&duplicate).is_none());
+
+        let mut new_device=device.clone(); new_device.id="fixture-pad-b".into();
+        let mut changed=source.clone();
+        // Same exact key and Custom ID are deliberately retained across a
+        // confirmed revision with a changed document.
+        Op::RenameLayer{parent:"Walk".into(),key:layer}.edit(&mut changed.document,"Renamed").unwrap();
+        changed.revision+=1;
+        changed.digest=format!("{:x}",Sha256::digest(changed.document.write().as_bytes()));
+        let new_rows=action_set_editor::rows(&changed);
+        assert_eq!(exact_private_cancel_row(&op,&new_rows),Some(op.clone()));
+        let changed_display=snapshot(changed);
+        for next in [
+            DisplayKey{revision:8,..proof.clone()},DisplayKey{preferences:4,..proof.clone()},
+            DisplayKey{roster:vec![new_device],..proof.clone()},
+            DisplayKey{visit:Visit{opened:2,..visit},..proof.clone()},
+        ]{
+            assert_eq!(origin.decide(Tab::ActionSets,Some(&next),true,Some(&live)),Decision::Neutral);
+            assert_eq!(origin.decide(Tab::ActionSets,Some(&next),true,Some(&changed_display)),Decision::Neutral);
+        }
+        assert_eq!(origin.decide(Tab::ActionSets,Some(&proof),true,Some(&changed_display)),Decision::Neutral);
+        assert_eq!(origin.decide(Tab::ActionSets,Some(&proof),false,Some(&live)),Decision::Neutral); // covered/overlay
+        assert_eq!(origin.decide(Tab::Buttons,Some(&proof),true,Some(&live)),Decision::Neutral);
+        assert_eq!(origin.decide(Tab::ActionSets,None,true,Some(&live)),Decision::Neutral);
+        assert_eq!(origin.decide(Tab::ActionSets,Some(&proof),true,Some(&DisplayState::Failed)),Decision::Neutral);
+        // A same-count reconnect with the identical model/CalDevice ID, but
+        // a different generation, permanently retires the source ticket.
+        assert!(picker.sync_device_roster(1,Some(vec![(device.clone(),Some(6))])));
+        assert!(matches!(&picker.private_cancel_origin,Some(PrivateCancelOrigin::Neutral)));
+        assert!(picker.private_set_return.is_none()&&picker.private_save.is_none()&&picker.private_return_drain);
+        assert_eq!(picker.private_cancel_origin.as_ref().unwrap().decide(
+            Tab::ActionSets,Some(&proof),true,Some(&live)),Decision::Neutral);
+        picker.interrupt();
+        assert!(picker.private_cancel_origin.is_none()&&picker.private_set_return.is_none());
+
+        // Also retire an edit that is still open when the same-count roster
+        // generation changes, not only a cancellation awaiting its paint.
+        let mut replaced = Picker{view:View::PrivateActionSetEdit,private_set_edit:Some(edit()),
+            pads:Some(1),input_roster:Some(Some(vec![(device,Some(5))])),..Default::default()};
+        let replacement_roster = vec![(proof.roster[0].clone(),Some(6))];
+        assert!(replaced.sync_device_roster(1,Some(replacement_roster)));
+        assert!(replaced.view==View::Browse && replaced.private_set_edit.is_none());
+        assert!(matches!(&replaced.private_cancel_origin,Some(PrivateCancelOrigin::Neutral)));
+        assert!(replaced.private_set_return.is_none() && replaced.private_save.is_none());
+
+        // Independently cover explicit stale cancellation while editing.
+        picker.cancel_private_set(Some(edit()),true);
+        assert!(matches!(&picker.private_cancel_origin,Some(PrivateCancelOrigin::Neutral)));
+        assert!(picker.private_set_return.is_none()&&picker.private_save.is_none());
+        assert_eq!(source.document.write(),source_bytes);
+
+        // Exercise actual focus registrations with an old confirm, a neutral
+        // frame, then a fresh confirm. The production rail restoration may
+        // never activate the old operation; fresh focus input still works.
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut bp=BigPicture::default();
+        let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(600.0,400.0));
+        let epoch=picker.epoch;
+        let tab_idx=Tab::ALL.iter().position(|&tab|tab==Tab::ActionSets).unwrap();
+        let rail=Id::unique(("bp-steam-cfg-rail",visit.owner,visit.game,visit.opened,epoch,tab_idx));
+        let old=Id::unique(("bp-private-author",visit.owner,visit.game,visit.opened,epoch,op.stable_id()));
+        let mut activations=Vec::new();
+        for (frame,press) in [true,false,true].into_iter().enumerate(){
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(1.0+frame as f64/10.0),
+                focused:true,..Default::default()},|ui|{
+                if frame==0 {bp.focus.current=Some(old);}
+                bp.focus.begin(ui,None,press);
+                if frame==0 {restore_private_cancel_rail(&mut bp,visit,epoch,Tab::ActionSets);}
+                let rh=bp.focus.item(ui,rail,Rect::from_min_size(pos2(60.0,60.0),vec2(150.0,48.0)),screen,Place::Page);
+                let oh=bp.focus.item(ui,old,Rect::from_min_size(pos2(260.0,60.0),vec2(220.0,48.0)),screen,Place::Page);
+                bp.focus.end(&[bp.preferred.unwrap_or(rail)],Id::NULL);
+                activations.push((rh.activated,oh.activated));
+            });
+            textures.finish(&mut out);
+            assert_eq!(bp.focus.current,Some(rail));
+        }
+        assert_eq!(activations,vec![(false,false),(false,false),(true,false)]);
     }
 
     #[test]
