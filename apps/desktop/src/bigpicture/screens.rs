@@ -5757,7 +5757,12 @@ fn home(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             if bp.steam_home_tab == HomeTab::Friends && bp.focus.current.is_some_and(|id| {
                 previous.model.friends_panel_focus(id) && (owner_changed || !model.friends_panel_focus(id))
             }) {
+                // A removed or owner-retired friend is not an A press on the
+                // tab or its freshly exposed neighbor.
+                bp.focus.take_press();
+                bp.focus.retire_drawer_pointer_for_repaint();
                 bp.focus.current = Some(HomeTab::Friends.id());
+                bp.focus.by_pointer = false;
                 bp.focus.moved = true;
             }
         }
