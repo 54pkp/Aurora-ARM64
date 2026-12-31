@@ -232,8 +232,9 @@ fn checked_native_page(
 
     // Classify the entire raw page before copying any row metadata. An
     // excluded duplicate cannot be restored by a later visible copy.
-    let mut by_id = HashMap::with_capacity(rows.len());
+    let mut by_id: HashMap<u64, (usize, &PublishedFileDetails)> = HashMap::with_capacity(rows.len());
     let mut ordered: Vec<Option<&PublishedFileDetails>> = Vec::with_capacity(rows.len());
+    let mut had_conflict = false;
     for row in rows {
         let id = row
             .publishedfileid
@@ -255,21 +256,26 @@ fn checked_native_page(
         };
         match by_id.entry(id) {
             Entry::Vacant(slot) => {
-                slot.insert(ordered.len());
+                slot.insert((ordered.len(), row));
                 ordered.push(visible);
             }
             Entry::Occupied(slot) => {
-                let old = &mut ordered[*slot.get()];
-                if *old != visible {
+                let &(idx, first) = slot.get();
+                let old = &mut ordered[idx];
+                if *old != visible || first != row {
                     *old = None;
+                    had_conflict = true;
                 }
             }
         }
     }
 
-    // The desktop treats a successful empty Vec as an empty catalog. A
-    // nonempty raw page with no provable visible item is not that evidence.
-    if !rows.is_empty() && ordered.iter().all(Option::is_none) {
+    // A non-empty raw page where every row was unambiguously classified as
+    // explicitly excluded (Missing / Private / Hidden) with no conflicting
+    // duplicates still confirms this page cursor and its genuine non-zero
+    // total without leaking excluded metadata. Reject if the empty projection
+    // came from conflicting duplicate rows.
+    if !rows.is_empty() && ordered.iter().all(Option::is_none) && had_conflict {
         return Err(NATIVE_PAGE_UNVERIFIED);
     }
     // Keep server paging; filtered or omitted rows are never negative
@@ -556,13 +562,23 @@ mod tests {
                 visibility: Some(4),
                 ..a.clone()
             },
-            PublishedFileDetails {
-                visibility: Some(2),
-                ..a.clone()
-            },
         ] {
             assert!(checked_native_page(ticket(1), Some(1), pos, &[invalid]).is_err());
         }
+        // An explicitly private row on a verified single-item page confirms
+        // the non-zero total with an empty visible projection and no leaked metadata.
+        let (t, p) = checked_native_page(
+            ticket(1),
+            Some(1),
+            pos,
+            &[PublishedFileDetails {
+                visibility: Some(2),
+                title: Some("private title".into()),
+                ..a.clone()
+            }],
+        )
+        .unwrap();
+        assert!(t == 1 && p.is_empty());
         for position in [pos, PagePosition::Subscribed(None)] {
             assert!(checked_native_page(ticket(1), None, position, &[]).is_err());
             assert!(checked_native_page(ticket(1), Some(2), position, &[]).is_err());
@@ -612,5 +628,120 @@ mod tests {
         assert!(
             matches!(rx.try_recv().unwrap(), Event::WorkshopResults { request_id, total: 0, .. } if request_id == request.request_id + 1)
         );
+    }
+
+    #[test]
+    fn w53_verified_filtered_native_workshop_page_keeps_pager() {
+        let (out, rx) = output();
+        let login = LoginEvents::new(&out);
+
+        // Page 1: total=31, all 30 rows explicitly removed / private / hidden.
+        let filtered_page1: Vec<PublishedFileDetails> = (1..=30)
+            .map(|i| {
+                let mut row = public(i);
+                row.title = Some(format!("filtered-secret-{i}"));
+                match i % 6 {
+                    0 => row.result = Some(9),                  // Missing
+                    1 => row.result = Some(15),                 // Private
+                    2 => row.visibility = Some(2),              // Private
+                    3 => row.banned = Some(true),               // Hidden
+                    4 => row.spoiler_tag = Some(true),          // Hidden
+                    _ => row.content_descriptorids = vec![3],   // Hidden (MATURE)
+                }
+                row
+            })
+            .collect();
+        let page2_row = public(31);
+
+        for (pos1, pos2) in [
+            (PagePosition::Browse, PagePosition::Browse),
+            (PagePosition::Subscribed(Some(0)), PagePosition::Subscribed(Some(30))),
+            (PagePosition::Subscribed(None), PagePosition::Subscribed(Some(31))),
+        ] {
+            let req1 = ticket(1);
+            publish_native_page(
+                req1.request_id,
+                || true,
+                || checked_native_page(req1, Some(31), pos1, &filtered_page1).map_err(str::to_owned),
+                &login.chat,
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Event::WorkshopResults { request_id, total: 31, items }
+                    if request_id == req1.request_id && items.is_empty()
+            ));
+
+            let req2 = ticket(2);
+            publish_native_page(
+                req2.request_id,
+                || true,
+                || checked_native_page(req2, Some(31), pos2, &[page2_row.clone()]).map_err(str::to_owned),
+                &login.chat,
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Event::WorkshopResults { request_id, total: 31, items }
+                    if request_id == req2.request_id
+                        && items.len() == 1
+                        && items[0].id == 31
+                        && items[0].title == "public 31"
+            ));
+
+            // True total=0 still yields total=0 with empty items.
+            let req0 = ticket(1);
+            publish_native_page(
+                req0.request_id,
+                || true,
+                || checked_native_page(req0, Some(0), pos1, &[]).map_err(str::to_owned),
+                &login.chat,
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Event::WorkshopResults { request_id, total: 0, items }
+                    if request_id == req0.request_id && items.is_empty()
+            ));
+        }
+
+        // Unverified / contradictory pages still fail closed with WorkshopQueryFailed:
+        // short page, out-of-range, foreign app, unknown result, and conflicting duplicates.
+        let private1 = PublishedFileDetails { visibility: Some(2), ..public(1) };
+        let missing1 = PublishedFileDetails { result: Some(9), ..public(1) };
+        let conflict_public1 = PublishedFileDetails { title: Some("conflict".into()), ..public(1) };
+        for (req, total, pos, rows) in [
+            (ticket(1), Some(31), PagePosition::Browse, filtered_page1[..29].to_vec()),
+            (ticket(2), Some(30), PagePosition::Browse, vec![private1.clone()]),
+            (
+                ticket(1),
+                Some(1),
+                PagePosition::Browse,
+                vec![PublishedFileDetails { consumer_appid: Some(APP + 1), ..private1.clone() }],
+            ),
+            (
+                ticket(1),
+                Some(1),
+                PagePosition::Browse,
+                vec![PublishedFileDetails { creator_appid: Some(APP + 1), ..private1.clone() }],
+            ),
+            (
+                ticket(1),
+                Some(1),
+                PagePosition::Browse,
+                vec![PublishedFileDetails { result: Some(2), ..public(1) }],
+            ),
+            (ticket(1), Some(2), PagePosition::Browse, vec![public(1), private1.clone()]),
+            (ticket(1), Some(2), PagePosition::Browse, vec![public(1), conflict_public1]),
+            (ticket(1), Some(2), PagePosition::Browse, vec![private1, missing1]),
+        ] {
+            publish_native_page(
+                req.request_id,
+                || true,
+                || checked_native_page(req, total, pos, &rows).map_err(str::to_owned),
+                &login.chat,
+            );
+            assert!(matches!(
+                rx.try_recv().unwrap(),
+                Event::WorkshopQueryFailed { request_id, .. } if request_id == req.request_id
+            ));
+        }
     }
 }

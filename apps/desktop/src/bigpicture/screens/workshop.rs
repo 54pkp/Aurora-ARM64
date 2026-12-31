@@ -1370,6 +1370,70 @@ fn shown_catalog_pager(shown_page: Option<u32>, total: u64) -> Option<u32> {
     shown_page.filter(|page| (1..=pages).contains(page) && pages > 1).map(|_| pages)
 }
 
+fn catalog_empty_message(
+    tab: WorkshopTab,
+    shown_page: Option<u32>,
+    total: u64,
+    had_rows: bool,
+    dependency_filter: DependencyFilter,
+    has_search: bool,
+) -> &'static str {
+    if tab == WorkshopTab::Subscribed && had_rows && dependency_filter != DependencyFilter::All {
+        t!("No items on this page match the requirements filter.")
+    } else if shown_page.is_none() {
+        if tab == WorkshopTab::Subscribed {
+            t!("Subscription unknown")
+        } else {
+            t!("No cached Workshop records.")
+        }
+    } else if total != 0 {
+        t!("No public content on this page.")
+    } else if tab == WorkshopTab::Subscribed && has_search {
+        t!("No subscribed Workshop items match your search.")
+    } else if tab == WorkshopTab::Subscribed {
+        t!("You're not subscribed to any Workshop items for this game.")
+    } else {
+        t!("This game has no Workshop items that match.")
+    }
+}
+
+fn step_catalog_page(
+    bp: &mut BigPicture,
+    app: AppId,
+    tab: WorkshopTab,
+    language: &'static str,
+    online: bool,
+    dir: usize,
+) -> Option<Command> {
+    if !online {
+        return None;
+    }
+    let (receipt, total) = match tab {
+        WorkshopTab::Browse => (&bp.workshop.browse_receipt, bp.workshop.browse_total),
+        WorkshopTab::Subscribed => (&bp.workshop.sub_receipt, bp.workshop.sub_total),
+        WorkshopTab::History => return None,
+    };
+    if receipt.loading() {
+        return None;
+    }
+    let page_num = receipt.shown_page()?;
+    let pages = shown_catalog_pager(Some(page_num), total)?;
+    let next_page = if dir == 0 && page_num > 1 {
+        Some(page_num - 1)
+    } else if dir == 1 && page_num < pages {
+        Some(page_num + 1)
+    } else {
+        None
+    }?;
+    bp.workshop.forget_list_restore();
+    if tab == WorkshopTab::Browse {
+        bp.workshop.browse_page = next_page;
+    } else {
+        bp.workshop.sub_page = next_page;
+    }
+    bp.workshop.build_query_command(app, tab, language)
+}
+
 fn adjacent_neighbor(ids: &[u64], id: u64) -> Option<u64> {
     let pos = ids.iter().position(|&x| x == id)?;
     ids.get(pos + 1).copied().or_else(|| pos.checked_sub(1).and_then(|i| ids.get(i).copied()))
@@ -4734,21 +4798,14 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                 caption(ui, f, &mut y, t!("Loading…"));
             }
             if entries.is_empty() && !loading && !failed {
-                let empty_msg = if tab == WorkshopTab::Subscribed && had_rows
-                    && bp.workshop.dependency_filter != DependencyFilter::All
-                {
-                    t!("No items on this page match the requirements filter.")
-                } else if shown_page.is_none() {
-                    if tab == WorkshopTab::Subscribed { t!("Subscription unknown") } else { t!("No cached Workshop records.") }
-                } else if total != 0 {
-                    t!("No cached Workshop records.")
-                } else if tab == WorkshopTab::Subscribed && !bp.workshop.submitted_search.is_empty() {
-                    t!("No subscribed Workshop items match your search.")
-                } else if tab == WorkshopTab::Subscribed {
-                    t!("You're not subscribed to any Workshop items for this game.")
-                } else {
-                    t!("This game has no Workshop items that match.")
-                };
+                let empty_msg = catalog_empty_message(
+                    tab,
+                    shown_page,
+                    total,
+                    had_rows,
+                    bp.workshop.dependency_filter,
+                    !bp.workshop.submitted_search.is_empty(),
+                );
                 caption(ui, f, &mut y, empty_msg);
             }
             {
@@ -4820,22 +4877,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32,
                     let pager_active=list_active&&online&&activated_id.is_none();
                     if let Some(dir) = draw_pager_row(bp,ui,f,x,rw,&mut y,&pager,pager_view,pager_active)
                         && pager_active && !bp.focus.moved {
-                        let next_page = if dir == 0 && page_num > 1 {
-                            Some(page_num - 1)
-                        } else if dir == 1 && page_num < pages {
-                            Some(page_num + 1)
-                        } else {
-                            None
-                        };
-                        if let Some(np) = next_page {
-                            bp.workshop.forget_list_restore();
-                            focused_anchor=None;
-                            if tab == WorkshopTab::Browse {
-                                bp.workshop.browse_page = np;
-                            } else {
-                                bp.workshop.sub_page = np;
-                            }
-                            trigger_catalog_query(bp, f, app, tab);
+                        if let Some(cmd) = step_catalog_page(bp, app, tab, i18n::language().steam_name(), online, dir) {
+                            focused_anchor = None;
+                            f.app.client.send(cmd);
                             ui.ctx().request_repaint();
                         }
                     }
@@ -9125,6 +9169,231 @@ mod tests {
                     time += 0.12;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w53_verified_filtered_native_workshop_page_keeps_pager() {
+        let (owner, app) = (41, 620);
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(880.0, 420.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut time = 1.0;
+
+        for tab in [WorkshopTab::Browse, WorkshopTab::Subscribed] {
+            let mut bp = BigPicture::default();
+            bp.workshop.bind(owner);
+            bp.workshop.set_language("english");
+            bp.workshop.observe_detail_epoch(owner, 9);
+            bp.workshop.reset_catalog_for_app(app);
+            bp.workshop.active_tab = tab;
+            bp.open(Page::Workshop(owner, app, None), time);
+
+            // Page 1: total=31 with all 30 raw Steam rows explicitly filtered.
+            let req1 = search_test_request(&mut bp.workshop, tab, true, false, 1, "");
+            bp.workshop.event(&Event::WorkshopResults {
+                request_id: req1,
+                total: 31,
+                items: Vec::new(),
+            });
+
+            let (shown1, total1, rev1, items1) = if tab == WorkshopTab::Browse {
+                (
+                    bp.workshop.browse_receipt.shown_page(),
+                    bp.workshop.browse_total,
+                    bp.workshop.browse_revision,
+                    &bp.workshop.browse_items,
+                )
+            } else {
+                (
+                    bp.workshop.sub_receipt.shown_page(),
+                    bp.workshop.sub_total,
+                    bp.workshop.sub_revision,
+                    &bp.workshop.sub_items,
+                )
+            };
+            assert_eq!(shown1, Some(1), "verified filtered page 1 must confirm cursor");
+            assert_eq!(total1, 31);
+            assert_eq!(rev1, req1, "desktop page generation must match raw page request");
+            assert!(items1.is_empty(), "filtered item metadata must not leak into catalog");
+            assert!(bp.workshop.items.is_empty(), "filtered item metadata must not populate records");
+            assert_eq!(shown_catalog_pager(shown1, total1), Some(2));
+
+            let empty_msg = catalog_empty_message(tab, shown1, total1, false, DependencyFilter::All, false);
+            assert_eq!(empty_msg, t!("No public content on this page."));
+            assert_ne!(empty_msg, t!("You're not subscribed to any Workshop items for this game."));
+
+            // Render verified empty-projection page + pager pills with real texture consumer.
+            let prev_id = Id::unique(("ws-page-prev", owner, app, tab as u8));
+            let next_id = Id::unique(("ws-page-next", owner, app, tab as u8));
+            let page_text = t!("Page {page} of {pages}", page = 1, pages = 2);
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                paint::wrapped(ui.painter(), pos2(20.0, 20.0), empty_msg, w::font(20.0), egui::Color32::WHITE, 800.0, 2);
+                paint::wrapped(ui.painter(), pos2(20.0, 60.0), &page_text, w::font(18.0), egui::Color32::WHITE, 800.0, 1);
+                let _ = workshop_pill(
+                    &mut bp, ui, &theme, 1.0, prev_id, pos2(20.0, 100.0), 220.0,
+                    Some(icons::CARET_LEFT), t!("Previous"), paint::Kind::Muted, QaAction::PreviousPage,
+                );
+                let _ = workshop_pill(
+                    &mut bp, ui, &theme, 1.0, next_id, pos2(260.0, 100.0), 220.0,
+                    Some(icons::CARET_RIGHT), t!("Next"), paint::Kind::Secondary, QaAction::NextPage,
+                );
+                assert!(!bp.focus.exists(prev_id));
+                assert!(bp.focus.exists(next_id));
+                bp.focus.end(&[next_id], next_id);
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                let mut painted = Vec::new();
+                fn collect_text(shape: &egui::Shape, out: &mut Vec<String>) {
+                    match shape {
+                        egui::Shape::Text(text) => out.push(text.galley.job.text.clone()),
+                        egui::Shape::Vec(items) => {
+                            for item in items {
+                                collect_text(item, out);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for clipped in &output.shapes {
+                    collect_text(&clipped.shape, &mut painted);
+                }
+                let joined = painted.join("\n");
+                assert!(joined.contains(t!("No public content on this page.")), "missing empty-page copy: {joined}");
+                assert!(joined.contains(&page_text), "missing pager label: {joined}");
+                assert!(joined.contains(t!("Next")), "missing Next button: {joined}");
+                assert!(!joined.contains(t!("You're not subscribed to any Workshop items for this game.")));
+                assert!(frame.image(egui::TextureId::Managed(0)).is_some());
+            });
+            time += 0.12;
+
+            // Single Next action emits exactly one page 2 query for this scope.
+            let Some(Command::QueryNativeWorkshop {
+                request_id: req2, app_id, query_type, page, search, ..
+            }) = step_catalog_page(&mut bp, app, tab, "english", true, 1)
+            else {
+                panic!("Next on verified filtered page 1 must emit one page 2 query");
+            };
+            assert!(req2 > req1);
+            assert_eq!(app_id, app);
+            assert_eq!(page, 2);
+            assert!(search.is_empty());
+            assert_eq!(query_type, match tab {
+                WorkshopTab::Browse => bp.workshop.sort.query().0,
+                WorkshopTab::Subscribed => client::workshop::WORKSHOP_QUERY_SUBSCRIBED,
+                WorkshopTab::History => unreachable!(),
+            });
+            assert!(
+                step_catalog_page(&mut bp, app, tab, "english", true, 1).is_none(),
+                "in-flight page 2 query must not emit a duplicate request"
+            );
+            assert!(
+                bp.workshop.list_query_command(app, tab, "english", true, false).is_none(),
+                "idle frame while page 2 is in-flight must not re-query"
+            );
+
+            // Stale page 1 reply cannot settle or overwrite the pending page 2 turn.
+            bp.workshop.event(&Event::WorkshopResults {
+                request_id: req1,
+                total: 31,
+                items: Vec::new(),
+            });
+            let loading_after_stale = if tab == WorkshopTab::Browse {
+                bp.workshop.browse_receipt.loading()
+            } else {
+                bp.workshop.sub_receipt.loading()
+            };
+            assert!(loading_after_stale);
+
+            // Page 2 arrives with the single surviving public card (id=31) and opens its detail.
+            let card31 = WorkshopEntry {
+                id: 31,
+                title: "Public Card 31".into(),
+                preview: None,
+                description: String::new(),
+                size: 4096,
+                subscriptions: 12,
+                favorited: 3,
+                updated: 1_700_000_000,
+                votes_up: 10,
+                votes_down: 1,
+                tags: vec![],
+            };
+            bp.workshop.event(&Event::WorkshopResults {
+                request_id: req2,
+                total: 31,
+                items: vec![card31.clone()],
+            });
+            let (shown2, rev2) = if tab == WorkshopTab::Browse {
+                (bp.workshop.browse_receipt.shown_page(), bp.workshop.browse_revision)
+            } else {
+                (bp.workshop.sub_receipt.shown_page(), bp.workshop.sub_revision)
+            };
+            assert_eq!(shown2, Some(2));
+            assert_eq!(rev2, req2);
+            assert_eq!(shown_catalog_pager(shown2, 31), Some(2));
+            assert_eq!(bp.workshop.catalog_entry(app, 31).map(|e| e.title.as_str()), Some("Public Card 31"));
+
+            open_catalog_detail(
+                &mut bp,
+                tab,
+                2,
+                ListAnchor { owner, app, item: 31, neighbor: None },
+                time,
+            );
+            assert_eq!(bp.page(), Page::Workshop(owner, app, Some(31)));
+
+            // True total=0: no pager, and uses the true empty/unsubscribed copy.
+            bp.workshop.reset_catalog_for_app(app + 1);
+            let req0 = bp.workshop.list_query_command(app + 1, tab, "english", true, false);
+            let Some(Command::QueryNativeWorkshop { request_id: req0_id, page: 1, .. }) = req0 else {
+                panic!("expected initial query for true-zero app");
+            };
+            bp.workshop.event(&Event::WorkshopResults {
+                request_id: req0_id,
+                total: 0,
+                items: Vec::new(),
+            });
+            let shown0 = if tab == WorkshopTab::Browse {
+                bp.workshop.browse_receipt.shown_page()
+            } else {
+                bp.workshop.sub_receipt.shown_page()
+            };
+            assert_eq!(shown0, Some(1));
+            assert_eq!(shown_catalog_pager(shown0, 0), None);
+            assert!(step_catalog_page(&mut bp, app + 1, tab, "english", true, 1).is_none());
+            let zero_msg = catalog_empty_message(tab, shown0, 0, false, DependencyFilter::All, false);
+            if tab == WorkshopTab::Subscribed {
+                assert_eq!(zero_msg, t!("You're not subscribed to any Workshop items for this game."));
+            } else {
+                assert_eq!(zero_msg, t!("This game has no Workshop items that match."));
+            }
+
+            // Unverified / contradictory page (WorkshopQueryFailed): never confirms page or allows paging.
+            bp.workshop.reset_catalog_for_app(app + 2);
+            let req_bad = bp.workshop.list_query_command(app + 2, tab, "english", true, false);
+            let Some(Command::QueryNativeWorkshop { request_id: req_bad_id, page: 1, .. }) = req_bad else {
+                panic!("expected initial query for failed app");
+            };
+            bp.workshop.event(&Event::WorkshopQueryFailed {
+                request_id: req_bad_id,
+                error: "Workshop page could not be verified.".into(),
+            });
+            let (shown_bad, failed_bad) = if tab == WorkshopTab::Browse {
+                (bp.workshop.browse_receipt.shown_page(), bp.workshop.browse_receipt.failed())
+            } else {
+                (bp.workshop.sub_receipt.shown_page(), bp.workshop.sub_receipt.failed())
+            };
+            assert_eq!(shown_bad, None);
+            assert!(failed_bad);
+            assert_eq!(shown_catalog_pager(shown_bad, 31), None);
+            assert!(step_catalog_page(&mut bp, app + 2, tab, "english", true, 1).is_none());
         }
     }
 }
