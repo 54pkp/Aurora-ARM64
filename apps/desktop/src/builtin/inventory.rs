@@ -42,6 +42,24 @@ const KNOWN: &[(AppId, u64, &str)] = &[
 /// A tab is scoped to one inventory context; labels are never identity.
 pub(crate) type InventoryTab = (AppId, u64, String, Option<u32>);
 
+// image_chip sizes itself to a single unwrapped line. Reserve its icon,
+// padding and count before fitting just the user-supplied title.
+fn inventory_tab_label(ui: &Ui, title: &str, count: &str, width: f32) -> String {
+    let font = w::font_medium(13.5);
+    let suffix = format!("  {count}");
+    let count_width = ui.painter().layout_no_wrap(suffix.clone(), font.clone(), Color32::PLACEHOLDER).size().x;
+    let mut job = egui::text::LayoutJob::single_section(
+        title.replace(['\n', '\r'], " "), egui::TextFormat::simple(font, Color32::PLACEHOLDER),
+    );
+    job.wrap.max_width = (width - (5.0 + 28.0 + 10.0 + 14.0) - count_width - 2.0).max(1.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    let mut label = galley.rows.first().map(|row| row.text()).unwrap_or_default();
+    label.push_str(&suffix);
+    label
+}
+
 pub(crate) fn inventory_tabs(state: &client::State, owner: SteamId) -> Vec<InventoryTab> {
     if owner == 0 { return Vec::new(); }
     if let Some(Ok(apps)) = state.inventory_apps.get(&owner) {
@@ -604,6 +622,9 @@ impl Extension for Inventory {
         egui::Frame::new().inner_margin(Margin::symmetric(28, 22)).show(ui, |ui| {
             self.header(ui, &t, ctx, owner, mine, &tabs);
             // Game tabs with counts.
+            let available = ui.available_width();
+            let columns = ((available + 8.0) / 224.0).floor().max(1.0);
+            let tab_width = ((available + 8.0) / columns - 8.0).floor();
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                 for (a, c, title, listed) in &tabs {
@@ -620,7 +641,10 @@ impl Extension for Inventory {
                         _ => None,
                     }
                     .unwrap_or_else(|| art::header(*a));
-                    if w::image_chip(ui, &t, Some(&icon), &format!("{title}  {count}"), self.view == View::Items && (*a, *c) == (app, cx)).clicked() {
+                    let label = inventory_tab_label(ui, title, &count, tab_width);
+                    let chip = w::image_chip(ui, &t, Some(&icon), &label,
+                        self.view == View::Items && (*a, *c) == (app, cx));
+                    if chip.on_hover_text(title).clicked() {
                         self.select_tab(*a, *c);
                     }
                 }
@@ -1565,6 +1589,32 @@ fn skeleton_grid(ui: &mut Ui, t: &Theme) {
 #[cfg(test)]
 mod inventory_write_tests {
     use super::*;
+
+    #[test]
+    fn inventory_category_labels_reserve_the_count_and_leave_the_detail_column_in_view() {
+        let ctx = egui::Context::default();
+        ui::theme::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for width in [180.0, 224.0, 320.0] {
+            let mut labels = Vec::new();
+            let mut frame = ctx.run_ui(Default::default(), |ui| {
+                labels.clear();
+                for title in ["Steam".to_owned(), "Категория ".repeat(32),
+                    "很长的库存分类".repeat(32), "Category 2\nwith a long name ".repeat(16)] {
+                    let label = inventory_tab_label(ui, &title, "13", width);
+                    let galley = ui.painter().layout_no_wrap(label.clone(), w::font_medium(13.5), Color32::PLACEHOLDER);
+                    labels.push((label, galley.size().x + 57.0, galley.rows.len()));
+                }
+            });
+            textures.finish(&mut frame);
+            assert_eq!(labels.len(), 4);
+            assert_eq!(labels[0].0, "Steam  13");
+            for (label, used, rows) in labels {
+                assert_eq!(rows, 1);
+                assert!(label.ends_with("  13") && used <= width, "{label} uses {used} of {width}");
+            }
+        }
+    }
 
     #[test]
     fn w41a_registry_exposes_the_navigated_inventory() {
