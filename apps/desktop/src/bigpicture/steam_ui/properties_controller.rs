@@ -1,6 +1,6 @@
 {
     use crate::bigpicture::settings::property_input::{
-        PROPERTY_INPUT_STATUS_LEN, PropertyConnectionSample, PropertyInputPolicy,
+        PROPERTY_INPUT_STATUS_LEN, PropertyInputPolicy,
     };
     use super::controller::property_readback::property_family_state_reason;
     use super::controller::controller_calibration_paint::controller_deep_bridge::stacked_property_controller;
@@ -199,6 +199,14 @@
             (t!("Disabled"), Some(t!("Per-game"))),
         );
     }
+    let roster_scope = preference_key.filter(|_| policy_access)
+        .map(|key| property_roster_scope(ui.ctx(), key, bp.pads));
+    let (witness, counts) = if synthetic_device.is_some() {
+        (current_property_pad_witness(ui.ctx(), roster_scope), None)
+    } else {
+        visible_property_pad_readback(ui.ctx(), roster_scope)
+    };
+    let connection_counts = counts.filter(|_| settled);
     let controller_scope = preference_key.zip(devices).map(|(key, devices)| key.with(devices));
     let link_scope = preference_key.zip(observation.map(|(key, _)| key))
         .map(|(key, devices)| key.with(devices)).filter(|_| configurator_available && accepts_input(ui));
@@ -285,7 +293,7 @@
     let steam_input_id = Id::unique(("bp-props-steam-input", id));
     let reason = if !policy_access || policy == PropertyInputPolicy::Unknown {
         Some(t!("Not verified"))
-    } else if !language_write_ready || !settled {
+    } else if !language_write_ready || !settled || witness.is_none() {
         Some(t!("Busy"))
     } else if preference_key.is_none() {
         Some(t!("Unavailable"))
@@ -423,13 +431,13 @@
         });
         (activated, r.bottom())
     };
-    let input_scope = controller_scope
+    let input_scope = roster_scope.zip(witness).map(|(scope, witness)| scope.with(witness))
         .filter(|_| reason.is_none() && accepts_input(ui) && !restoring_outer)
         .map(|key| key.with(input_review));
     let (steam_input_act, bottom) = selector(ui, &mut bp.focus, steam_input_id, y, card_detail_h,
         &override_title, Some(restart), ctrl_label, reason, input_scope, &mut false);
     y = bottom + if odin_body { card_gap } else { 0.0 };
-    if steam_input_act && let Some(opening) = input_review.zip(devices) {
+    if steam_input_act && let Some(opening) = input_review.zip(witness) {
         opening_steam_input = Some(opening);
         active_dropdown = Some(PropertiesDropdownKind::SteamInput);
         ui.ctx().request_repaint();
@@ -441,110 +449,7 @@
     use crate::bigpicture::steam_ui::controller::property_readback::{
         PropertyConnectionIndicator, PropertyControllerStatus, property_controller_status_rows,
     };
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    const STEAM_STATUS_LEASE: Duration = Duration::from_secs(2);
-    type StatusSubscription = Box<dyn Send + Sync>;
-    type ConnectionCounts = [Option<usize>; PROPERTY_INPUT_STATUS_LEN];
-
-    fn status_wake_epoch() -> u64 {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { crate::odin_resume::recovery::global_wake_epoch() }
-        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        { 0 }
-    }
-
-    struct SteamStatusFeed {
-        wake: u64,
-        visible_at: Instant,
-        retired: bool,
-        sample: Option<PropertyConnectionSample>,
-    }
-    impl SteamStatusFeed {
-        fn new(wake: u64, now: Instant) -> Self {
-            Self { wake, visible_at: now, retired: false, sample: None }
-        }
-
-        fn retire(&mut self) {
-            self.retired = true;
-            self.sample = None;
-        }
-
-        fn active_at(&mut self, now: Instant, wake: u64) -> bool {
-            if self.retired || self.wake != wake
-                || now.saturating_duration_since(self.visible_at) >= STEAM_STATUS_LEASE
-            {
-                self.retire();
-                return false;
-            }
-            true
-        }
-
-        fn observe(&mut self, snapshot: &client::DetectionSnapshot, now: Instant,
-            wake: impl Fn() -> u64) -> bool
-        {
-            if !self.active_at(now, wake()) { return false; }
-            // A source/topology change takes effect on this producer frame;
-            // never wait for (or refresh age from) the overview cache.
-            let sample = PropertyConnectionSample::from_producer(self.sample, snapshot, now);
-            if !self.active_at(now, wake()) { return false; }
-            self.sample = Some(sample);
-            true
-        }
-
-        fn visible_counts(&mut self, now: Instant, wake: impl Fn() -> u64)
-            -> Option<Option<ConnectionCounts>>
-        {
-            if !self.active_at(now, wake()) { return None; }
-            let counts = self.sample.and_then(|sample| sample.counts_at(now));
-            if !self.active_at(now, wake()) { return None; }
-            self.visible_at = now;
-            Some(counts)
-        }
-    }
-
-    struct SteamStatusWatch {
-        scope: Id,
-        feed: Arc<Mutex<SteamStatusFeed>>,
-        subscription: Arc<Mutex<Option<StatusSubscription>>>,
-    }
-    impl SteamStatusWatch {
-        fn new(scope: Id, wake: u64, now: Instant) -> Self {
-            let feed = Arc::new(Mutex::new(SteamStatusFeed::new(wake, now)));
-            let subscription = Arc::new(Mutex::new(None::<StatusSubscription>));
-            let stop = Arc::downgrade(&subscription);
-            let sink = Arc::clone(&feed);
-            let guard = client::DetectionSnapshot::observe_inputs(move |snapshot| {
-                let mut feed = sink.lock().unwrap_or_else(|e| e.into_inner());
-                if !feed.observe(snapshot, Instant::now(), status_wake_epoch) {
-                    drop(feed);
-                    if let Some(stop) = stop.upgrade() {
-                        stop.lock().unwrap_or_else(|e| e.into_inner()).take();
-                    }
-                }
-            });
-            // The callback can run before observe_inputs returns. Do not
-            // install an observer guard if that feed has already retired.
-            {
-                let mut feed = feed.lock().unwrap_or_else(|e| e.into_inner());
-                if feed.active_at(Instant::now(), status_wake_epoch()) {
-                    *subscription.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(guard));
-                }
-            }
-            Self { scope, feed, subscription }
-        }
-
-        fn retire(&self) {
-            self.feed.lock().unwrap_or_else(|e| e.into_inner()).retire();
-            self.subscription.lock().unwrap_or_else(|e| e.into_inner()).take();
-        }
-
-        fn visible_counts(&self, now: Instant) -> Option<Option<ConnectionCounts>> {
-            self.feed.lock().unwrap_or_else(|e| e.into_inner())
-                .visible_counts(now, status_wake_epoch)
-        }
-    }
+    use std::sync::Arc;
 
     #[cfg(test)]
     {
@@ -601,40 +506,6 @@
         assert_eq!(reading.visible_counts(after, during), None);
         assert!(reading.retired && reading.sample.is_none());
     }
-
-    let steam_status_key = Id::unique(("properties-steam-controller-status", ui.ctx().viewport_id()));
-    let connection_counts = if policy_access && synthetic_device.is_none() {
-        let wake = status_wake_epoch();
-        let scope = steam_status_key.with((properties_owner, f.app.state.launch_epoch, id,
-            bp.page_focus_epoch, bp.page_since.to_bits(), bp.pads)).with(wake);
-        let now = Instant::now();
-        let current = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
-        let result = current.as_ref().filter(|watch| watch.scope == scope)
-            .and_then(|watch| watch.visible_counts(now));
-        let count = if let Some(count) = result {
-            count
-        } else {
-            if let Some(old) = current.as_ref() { old.retire(); }
-            let next = Arc::new(SteamStatusWatch::new(scope, wake, now));
-            ui.ctx().data_mut(|d| d.insert_temp(steam_status_key, next));
-            None
-        };
-        ui.ctx().request_repaint_after(Duration::from_millis(250));
-        // A wake during readback or installation must not paint the old
-        // connection column even when the navigation scope is unchanged.
-        if status_wake_epoch() != wake {
-            let stale = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
-            if let Some(stale) = stale { stale.retire(); }
-            ui.ctx().data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(steam_status_key));
-            ui.ctx().request_repaint();
-            None
-        } else if settled { count } else { None }
-    } else {
-        let old = ui.ctx().data(|d| d.get_temp::<Arc<SteamStatusWatch>>(steam_status_key));
-        if let Some(old) = old { old.retire(); }
-        ui.ctx().data_mut(|d| d.remove::<Arc<SteamStatusWatch>>(steam_status_key));
-        None
-    };
 
     // A globally unavailable observation is not five independent negative
     // device findings. Keep the shared uncertainty explicit once, while a
