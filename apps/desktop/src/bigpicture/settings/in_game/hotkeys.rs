@@ -2,7 +2,7 @@
 use super::super::host::*;
 use super::Visit;
 use crate::app::MenuChordView;
-use crate::bigpicture::input::menu_chords::{self, Draft, DraftEdge, EditScope, FixedAction, Which};
+use crate::bigpicture::input::menu_chords::{self, CaptureRelease, Draft, DraftEdge, EditScope, FixedAction, Which};
 
 const GUIDE: &str = "w50-menu-chord-guide";
 const QUICK: &str = "w50-menu-chord-quick";
@@ -270,7 +270,7 @@ fn capture_key_batch(ctx: &egui::Context) -> CaptureKeys {
 
 // Multiple physical presses have no unique candidate, even if one is a
 // repeat that the lower reducer normally ignores. Keep no raw key history.
-fn ambiguous_recording_keys(events: &[egui::Event]) -> bool {
+fn ambiguous_capture_keys(events: &[egui::Event]) -> bool {
     let mut fresh = false;
     let mut count = 0;
     for event in events {
@@ -293,23 +293,6 @@ fn capture_modified(events: &[egui::Event], held: egui::Modifiers) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct CaptureRelease {
-    scope: EditScope,
-    which: Which,
-    opened: u64,
-}
-
-impl From<&Draft> for CaptureRelease {
-    fn from(draft: &Draft) -> Self {
-        Self { scope: draft.scope, which: draft.which, opened: draft.frame }
-    }
-}
-
-fn release_key(ctx: &egui::Context) -> Id {
-    Id::unique(("w52-menu-chord-capture-release", ctx.viewport_id()))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct CapturePadSession {
     release: CaptureRelease,
     pads: usize,
@@ -328,11 +311,10 @@ fn witness_key(ctx: &egui::Context) -> Id {
 }
 
 fn clear_capture_temp(ctx: &egui::Context) {
-    let release = release_key(ctx);
+    menu_chords::set_waiting_release(ctx, None);
     let pads = pad_session_key(ctx);
     let witness = witness_key(ctx);
     ctx.data_mut(|d| {
-        d.remove::<CaptureRelease>(release);
         d.remove::<CapturePadSession>(pads);
         d.remove::<ConfirmationFence>(witness);
     });
@@ -368,8 +350,7 @@ fn observe_pad_session_marked(session: &mut Option<CapturePadSession>, release: 
 // committed, quiet, unmodified frame arms this exact draft. Never retain
 // the physical keys or let a blocked key become a candidate on another pass.
 fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEdge, bool, bool) {
-    let release = release_key(ctx);
-    let waiting = ctx.data(|d| d.get_temp::<CaptureRelease>(release)) == Some(CaptureRelease::from(&*draft));
+    let waiting = menu_chords::waiting_release(ctx, draft);
     let keys = capture_key_batch(ctx);
     let clear = waiting && keys == CaptureKeys::Quiet;
     if waiting && ctx.current_pass_index() == 0 && !ctx.will_discard()
@@ -385,9 +366,9 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
         }));
     }
     let waiting_snapshot = waiting.then(|| draft.clone());
-    let ambiguous = !waiting && draft.which.recording() && ctx.current_pass_index() == 0
+    let ambiguous = !waiting && ctx.current_pass_index() == 0
         && !ctx.will_discard() && ctx.cumulative_frame_nr() > draft.frame
-        && ctx.input(|i| ambiguous_recording_keys(&i.events));
+        && ctx.input(|i| ambiguous_capture_keys(&i.events));
     let before = ambiguous.then(|| draft.value.clone());
     let edge = menu_chords::take_draft_edge(ctx, draft);
     if let Some(previous) = waiting_snapshot {
@@ -690,8 +671,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         return;
     }
     if clear_release {
-        let key = release_key(ctx);
-        ctx.data_mut(|d| { d.remove::<CaptureRelease>(key); });
+        menu_chords::set_waiting_release(ctx, None);
         ctx.request_repaint();
     } else if waiting_release && ctx.input(|i| i.modifiers == egui::Modifiers::NONE) {
         // A mixed batch that ends unmodified is not itself neutral. Make
@@ -746,13 +726,11 @@ fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
         let draft = Draft::new(edit_scope(visit),which,shown.pair,frame);
         let held = ctx.input(|i| capture_modified(&i.events, i.modifiers));
         let release = CaptureRelease::from(&draft);
-        let key = release_key(ctx);
         let pads_key = pad_session_key(ctx);
         let witness = witness_key(ctx);
         let mark = crate::bigpicture::input::capture_pad_mark(ctx);
+        menu_chords::set_waiting_release(ctx, held.then_some(&draft));
         ctx.data_mut(|d| {
-            if held { d.insert_temp(key, release); }
-            else { d.remove::<CaptureRelease>(key); }
             d.insert_temp(pads_key, CapturePadSession { release, pads: bp.pads, mark });
             d.remove::<ConfirmationFence>(witness);
         });
@@ -1046,9 +1024,8 @@ mod tests {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             draft.frame = ctx.cumulative_frame_nr();
-            let release = release_key(ctx);
             assert!(ctx.input(|i| capture_modified(&i.events, i.modifiers)));
-            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+            menu_chords::set_waiting_release(ctx, Some(&draft));
             menu_chords::store_draft(ctx, Some(draft.clone()));
         });
         textures.finish(&mut out);
@@ -1077,8 +1054,7 @@ mod tests {
             let mut draft = menu_chords::draft(ctx).unwrap();
             assert_eq!(capture_edge(ctx, &mut draft),
                 (CaptureKeys::Competing, DraftEdge::None, true, true));
-            let release = release_key(ctx);
-            ctx.data_mut(|d| { d.remove::<CaptureRelease>(release); });
+            menu_chords::set_waiting_release(ctx, None);
             menu_chords::store_draft(ctx, Some(draft));
         });
         textures.finish(&mut out);
@@ -1103,8 +1079,7 @@ mod tests {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             draft.frame = ctx.cumulative_frame_nr();
-            let release = release_key(ctx);
-            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+            menu_chords::set_waiting_release(ctx, Some(&draft));
         });
         textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput { events: vec![egui::Event::Key {
@@ -1354,8 +1329,7 @@ mod tests {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             draft.frame = ctx.cumulative_frame_nr();
-            let release = release_key(ctx);
-            ctx.data_mut(|d| d.insert_temp(release, CaptureRelease::from(&draft)));
+            menu_chords::set_waiting_release(ctx, Some(&draft));
             menu_chords::store_draft(ctx, Some(draft.clone()));
         });
         textures.finish(&mut out);
@@ -1474,5 +1448,183 @@ mod tests {
             "key": "L", "shift": false, "ctrl": true, "alt": false
         })).unwrap()));
         assert_eq!(recording_recent_shortcut_label(&unsupported), None);
+    }
+
+    #[test]
+    fn w53_external_screenshot_during_waiting_release_consumes_without_mutating_draft() {
+        use egui::{Context, Event, Modifiers, RawInput, ViewportId};
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut draft = synthetic_draft();
+        let mut out = ctx.run_ui(RawInput {
+            events: vec![Event::ModifiersChanged(Modifiers::SHIFT)],
+            ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            draft.frame = ctx.cumulative_frame_nr();
+            menu_chords::set_waiting_release(ctx, Some(&draft));
+            menu_chords::store_draft(ctx, Some(draft.clone()));
+        });
+        textures.finish(&mut out);
+        let initial = draft.value.clone();
+
+        // While waiting_release is active, overlay.rs calls capture_external_screenshot
+        // before hotkeys::show_capture. It must consume/revoke the screenshot without
+        // polluting draft.reserved/conflict before waiting_snapshot clones it.
+        let mut out = ctx.run_ui(RawInput {
+            events: vec![Event::ModifiersChanged(Modifiers::SHIFT)],
+            ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert!(menu_chords::capture_external_screenshot(ctx));
+            let mut active = menu_chords::draft(ctx).unwrap();
+            assert_eq!(active.reserved, None);
+            assert!(!active.conflict && !active.invalid);
+            assert_eq!(active.value, initial);
+            assert_eq!(capture_edge(ctx, &mut active),
+                (CaptureKeys::Competing, DraftEdge::None, true, false));
+            assert_eq!(active.reserved, None);
+            assert!(!active.conflict && active.value == initial);
+            menu_chords::store_draft(ctx, Some(active));
+        });
+        textures.finish(&mut out);
+
+        // Release modifiers and pass a quiet frame to clear waiting_release:
+        // no conflict lingers from the earlier Sway F12.
+        let mut out = ctx.run_ui(RawInput {
+            events: vec![Event::ModifiersChanged(Modifiers::NONE)],
+            ..Default::default()
+        }, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            let mut active = menu_chords::draft(ctx).unwrap();
+            assert_eq!(capture_edge(ctx, &mut active),
+                (CaptureKeys::Competing, DraftEdge::None, true, true));
+            menu_chords::set_waiting_release(ctx, None);
+            assert_eq!(active.reserved, None);
+            assert!(!active.conflict && active.replacement() == Some(active.initial.clone()));
+            menu_chords::store_draft(ctx, Some(active));
+        });
+        textures.finish(&mut out);
+
+        // Unfocused ROOT and focus-loss batches still consume the external
+        // screenshot without mutating the draft.
+        for raw in [
+            RawInput { focused: false, ..Default::default() },
+            RawInput {
+                events: vec![Event::WindowFocused(false), Event::WindowFocused(true)],
+                focused: true,
+                ..Default::default()
+            },
+        ] {
+            let mut out = ctx.run_ui(raw, |ui| {
+                let ctx = ui.ctx();
+                if ctx.current_pass_index() != 0 { return; }
+                assert!(menu_chords::capture_external_screenshot(ctx));
+                let active = menu_chords::draft(ctx).unwrap();
+                assert_eq!(active.reserved, None);
+                assert!(!active.conflict && active.value == initial);
+            });
+            textures.finish(&mut out);
+        }
+
+        // Non-ROOT viewport with a fenced draft also consumes without mutating.
+        let secondary = ViewportId::from_hash_of("w53-external-shot-secondary");
+        let mut sec_raw = RawInput::default();
+        sec_raw.viewport_id = secondary;
+        let mut out = ctx.run_ui(sec_raw, |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            let mut other = draft.clone();
+            other.scope.viewport = secondary;
+            menu_chords::store_draft(ctx, Some(other));
+            assert!(menu_chords::capture_external_screenshot(ctx));
+            let active = menu_chords::draft(ctx).unwrap();
+            assert_eq!(active.reserved, None);
+            assert!(!active.conflict);
+            menu_chords::store_draft(ctx, None);
+        });
+        textures.finish(&mut out);
+
+        // Once ROOT is focused and waiting_release has cleared, external F12
+        // records the explanatory Screenshot reservation conflict as before.
+        let mut out = ctx.run_ui(RawInput::default(), |ui| {
+            let ctx = ui.ctx();
+            if ctx.current_pass_index() != 0 { return; }
+            assert!(menu_chords::capture_external_screenshot(ctx));
+            let active = menu_chords::draft(ctx).unwrap();
+            assert_eq!(active.reserved, Some(FixedAction::Screenshot));
+            assert!(active.conflict && !active.invalid && active.replacement().is_none());
+        });
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn w53_menu_hotkey_overlap_and_repeat_batch_retires_candidate_but_keeps_escape_cancel() {
+        use egui::{Context, Event, Key, Modifiers, RawInput};
+        let key = |k, modifiers, repeat| Event::Key {
+            key: k, physical_key: None, pressed: true, repeat, modifiers,
+        };
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let mut out = ctx.run_ui(RawInput::default(), |_| {});
+        textures.finish(&mut out);
+
+        for which in [Which::Guide, Which::Quick] {
+            for events in [
+                vec![key(Key::K, Modifiers::SHIFT, true), key(Key::J, Modifiers::SHIFT, false)],
+                vec![key(Key::Escape, Modifiers::NONE, true), key(Key::J, Modifiers::SHIFT, false)],
+                vec![key(Key::F12, Modifiers::NONE, false), key(Key::J, Modifiers::SHIFT, false)],
+            ] {
+                let mut d = Draft::new(synthetic_draft().scope, which, menu_chords::MenuChords::default(), 0);
+                let old = d.value.clone();
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    ctx.input_mut(|i| i.events.extend(events.clone()));
+                    let (keys, edge, waiting, clear) = capture_edge(ctx, &mut d);
+                    assert_eq!((keys, edge, waiting, clear),
+                        (CaptureKeys::Competing, DraftEdge::None, false, false));
+                    assert_eq!(d.value, old);
+                    assert!(d.invalid && !d.conflict && d.reserved.is_none());
+                    assert!(d.replacement().is_none());
+                    assert!(ConfirmationView::from_draft(&d).confirmed(&d, true, false, true).is_none());
+                });
+                textures.finish(&mut out);
+
+                // A subsequent single fresh chord clears invalid and becomes confirmable.
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    ctx.input_mut(|i| i.events.push(key(Key::J, Modifiers::SHIFT, false)));
+                    let (_, edge, _, _) = capture_edge(ctx, &mut d);
+                    assert_eq!(edge, DraftEdge::None);
+                    assert!(!d.invalid && !d.conflict && d.reserved.is_none());
+                    assert_eq!(d.replacement().unwrap().get(which).map(menu_chords::Chord::label).as_deref(),
+                        Some("Shift+J"));
+                });
+                textures.finish(&mut out);
+            }
+
+            // Fresh bare Escape still cancels even when overlapping another key or repeat.
+            for cancel_events in [
+                vec![key(Key::Escape, Modifiers::NONE, false), key(Key::J, Modifiers::SHIFT, false)],
+                vec![key(Key::K, Modifiers::SHIFT, true), key(Key::Escape, Modifiers::NONE, false)],
+            ] {
+                let mut d = Draft::new(synthetic_draft().scope, which, menu_chords::MenuChords::default(), 0);
+                let initial = d.initial.clone();
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    ctx.input_mut(|i| i.events.extend(cancel_events.clone()));
+                    let (_, edge, _, _) = capture_edge(ctx, &mut d);
+                    assert_eq!(edge, DraftEdge::Cancel);
+                    assert_eq!(d.initial, initial);
+                });
+                textures.finish(&mut out);
+            }
+        }
     }
 }

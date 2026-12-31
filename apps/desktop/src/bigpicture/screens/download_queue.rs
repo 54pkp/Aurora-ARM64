@@ -35,7 +35,7 @@ use super::qualify_top_rates;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 use crate::builtin::downloads::{DownloadSettings, NativeTransfer, PreferenceRequest};
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-use client::download::{LocalClockTime, ScheduleWindow, ThrottlePolicy};
+use client::download::ThrottlePolicy;
 
 /// This label describes permission, never a booking for a title.
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -64,38 +64,17 @@ fn throttle_legend_job_matches(
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn confirmed_throttle_bytes(
     settings: &DownloadSettings, limits: PreferenceRequest, local_matches: bool,
-    published: ThrottlePolicy, minute_of_day: impl FnOnce() -> Option<u16>,
+    published: ThrottlePolicy,
 ) -> Option<u64> {
     if limits != PreferenceRequest::WorkerReadback || !local_matches || !settings.limit_bandwidth
         || published.limit_kib_per_sec != settings.limit_kbps
     {
         return None;
     }
-    let bytes_per_sec = published.cap_bytes_per_sec()?;
-    let window = if settings.schedule {
-        let (from, to) = (settings.schedule_from, settings.schedule_to);
-        // Equal/invalid hours represent a closed setting in the provider, not
-        // the full-day sentinel that the standalone window type accepts.
-        if from >= 24 || to >= 24 || from == to {
-            return None;
-        }
-        Some(ScheduleWindow::from_hours(from, to))
-    } else {
-        None
-    };
-    if published.allowed_window != window {
-        return None;
-    }
-    if let Some(window) = window {
-        let minute = minute_of_day().filter(|&minute| minute < 24 * 60)?;
-        let local = LocalClockTime::new((minute / 60) as u8, (minute % 60) as u8);
-        // This governs the caption only, not admission, or the bandwidth of an
-        // already-admitted/manual transfer outside its configured hours.
-        if !window.contains(local) {
-            return None;
-        }
-    }
-    Some(bytes_per_sec)
+    // Admission hours control NEW automatic work. This is only the cap on an
+    // already identified worker. A locally verified closed policy can still
+    // publish a positive cap, even when no new background job is admissible.
+    published.cap_bytes_per_sec()
 }
 
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
@@ -110,25 +89,33 @@ fn throttle_rate_text(bytes_per_sec: u64, show_bits: bool) -> String {
     })
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn scoped_throttle_rate(
+    scope: (SteamId, u64), worker: Option<(AppId, u64)>, painted_app: AppId, job: &NativeTransfer,
+    readback: impl FnOnce() -> Option<(DownloadSettings, PreferenceRequest, bool, ThrottlePolicy)>,
+) -> Option<String> {
+    if !throttle_legend_job_matches(scope, worker, painted_app, job) {
+        return None;
+    }
+    let (settings, limits, local_matches, published) = readback()?;
+    let bytes_per_sec = confirmed_throttle_bytes(&settings, limits, local_matches, published)?;
+    Some(throttle_rate_text(bytes_per_sec, settings.show_bits))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 pub(super) fn published_throttle_rate(
     downloads: &crate::builtin::downloads::Downloads, state: &client::State,
     painted_app: AppId, job: &NativeTransfer,
 ) -> Option<String> {
-    if !throttle_legend_job_matches((state.steam_id, state.launch_epoch), state.held.worker(), painted_app, job) {
-        return None;
-    }
-    let published = client::download::active_throttle_policy();
-    published.cap_bytes_per_sec()?;
-    let settings = downloads.tv_settings();
-    // This existing receipt projection rejects offline/demo, replaced owner or
-    // login epoch, displaced request IDs, expired attempts and differing values.
-    let (_, limits, local_matches) = downloads.tv_preference_readout(state);
-    let bytes_per_sec = confirmed_throttle_bytes(&settings, limits, local_matches, published, || {
-        let (hm, _) = crate::bigpicture::system::local_clock_hm();
-        crate::bigpicture::system::parse_hm_to_minute_of_day(&hm)
-    })?;
-    Some(throttle_rate_text(bytes_per_sec, settings.show_bits))
+    scoped_throttle_rate((state.steam_id, state.launch_epoch), state.held.worker(), painted_app, job, || {
+        let published = client::download::active_throttle_policy();
+        published.cap_bytes_per_sec()?;
+        let settings = downloads.tv_settings();
+        // This existing receipt projection rejects offline/demo, replaced owner or
+        // login epoch, displaced request IDs, expired attempts and differing values.
+        let (_, limits, local_matches) = downloads.tv_preference_readout(state);
+        Some((settings, limits, local_matches, published))
+    })
 }
 
 #[cfg(test)]
@@ -145,39 +132,115 @@ mod throttle_legend_tests {
     fn w42_throttle_legend_needs_an_enabled_positive_matching_publication() {
         let (mut settings, enabled) = enabled();
         let readback = PreferenceRequest::WorkerReadback;
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled, || None), Some(1_024_000));
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, false, enabled, || None), None);
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled), Some(1_024_000));
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, false, enabled), None);
         for bad in [
             ThrottlePolicy { limit_bandwidth: false, ..enabled },
             ThrottlePolicy { limit_kib_per_sec: 0, ..enabled },
             ThrottlePolicy { limit_kib_per_sec: 2_000, ..enabled },
         ] {
-            assert_eq!(confirmed_throttle_bytes(&settings, readback, true, bad, || None), None);
+            assert_eq!(confirmed_throttle_bytes(&settings, readback, true, bad), None);
         }
         settings.limit_bandwidth = false;
         assert_eq!(settings.limit_kbps, 1_000);
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled, || None), None);
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, enabled), None);
     }
 
     #[test]
-    fn w42_throttle_legend_uses_published_overnight_window_and_fails_closed() {
+    fn w42_throttle_legend_keeps_a_verified_cap_when_admission_is_closed_and_fails_closed_without_proof() {
+        use client::download::ScheduleWindow;
         let (mut settings, mut policy) = enabled();
         (settings.schedule, settings.schedule_from, settings.schedule_to) = (true, 23, 7);
         policy.allowed_window = Some(ScheduleWindow::from_hours(23, 7));
         let readback = PreferenceRequest::WorkerReadback;
-        for (time, visible) in [
-            (Some(22 * 60 + 59), false), (Some(23 * 60), true), (Some(0), true),
-            (Some(6 * 60 + 59), true), (Some(7 * 60), false), (None, false), (Some(1440), false),
-        ] {
-            assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || time).is_some(), visible);
-        }
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy), Some(1_024_000));
         let stale_window = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(23, 8)), ..policy };
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, stale_window, || Some(0)), None);
+        // The readout's full published-vs-local policy check still gates the caption.
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, false, stale_window), None);
         (settings.schedule_from, settings.schedule_to) = (7, 7);
         policy.allowed_window = None;
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || Some(0)), None);
+        policy.auto_updates_enabled = false;
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy), Some(1_024_000));
         settings.schedule_to = 24;
-        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy, || Some(0)), None);
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, true, policy), Some(1_024_000));
+        assert_eq!(confirmed_throttle_bytes(&settings, readback, false, policy), None);
+    }
+
+    #[test]
+    fn w53_verified_worker_cap_survives_overnight_cutoff_and_sleep() {
+        use client::download::{
+            DownloadTriggerKind::{AdmittedBackground, AutoUpdate, Manual},
+            LocalClockTime, ScheduleWindow, ThrottleContext, evaluate_throttle, transfer_readback,
+        };
+        let (mut settings, mut policy) = enabled();
+        (settings.schedule, settings.schedule_from, settings.schedule_to) = (true, 23, 7);
+        policy.allowed_window = Some(ScheduleWindow::from_hours(23, 7));
+        let mut status = DownloadStatus {
+            app_id: 30, phase: model::DownloadPhase::Downloading, downloaded: 400,
+            download_total: 1_000, speed: 200, disk_done: 100, disk_total: 1_000, disk_speed: 50,
+            ..Default::default()
+        };
+        let mut job = NativeTransfer {
+            owner: 71, login_epoch: 5, app: 30, job: 19, metrics: transfer_readback(&status, true, None),
+            cancellable: false, pausable: true, resumable: false,
+        };
+        let scope = (job.owner, job.login_epoch);
+        let worker = Some((job.app, job.job));
+        let readback = PreferenceRequest::WorkerReadback;
+        for (hour, minute, admitted) in [(6, 59, true), (7, 0, false), (7, 1, false)] {
+            let ctx = ThrottleContext {
+                now: LocalClockTime::new(hour, minute), trigger: AutoUpdate, ..Default::default()
+            };
+            assert_eq!(evaluate_throttle(&policy, &ctx).is_allowed(), admitted);
+            for trigger in [Manual, AdmittedBackground] {
+                let decision = evaluate_throttle(&policy, &ThrottleContext { trigger, ..ctx });
+                assert_eq!(decision.cap_bytes_per_sec(), Some(1_024_000));
+            }
+            for (bits, expected) in [(false, "1000 KiB/s"), (true, "8.2 Mbps")] {
+                settings.show_bits = bits;
+                assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+                    || Some((settings.clone(), readback, true, policy))).as_deref(), Some(expected));
+            }
+        }
+
+        // Closing automatic admission (the published representation of equal
+        // hours) does not stop the same worker's receipt or turn the cap into I/O.
+        (settings.schedule_from, settings.schedule_to) = (7, 7);
+        policy = ThrottlePolicy { auto_updates_enabled: false, allowed_window: None, ..policy };
+        let wake = ThrottleContext { now: LocalClockTime::new(7, 1), trigger: AutoUpdate, ..Default::default() };
+        assert!(!evaluate_throttle(&policy, &wake).is_allowed());
+        status.paused = true;
+        job.metrics = transfer_readback(&status, true, None);
+        assert!(matches!(job.metrics.phase, TransferActivity::Paused(_)));
+        let drawn = qualify_transfer_rates(job.metrics, Some((status.speed, status.disk_speed)));
+        assert_eq!((drawn.network_bps, drawn.disk_bps, drawn.eta_seconds), (0, 0, None));
+        assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+            || Some((settings.clone(), readback, true, policy))).as_deref(), Some("8.2 Mbps"));
+
+        // Synthetic explicit resume on A. The qualified rate and ETA are
+        // measured inputs, independent of the positive cap.
+        status.paused = false;
+        job.metrics = transfer_readback(&status, true, None);
+        let drawn = qualify_transfer_rates(job.metrics, Some((status.speed, status.disk_speed)));
+        assert_eq!((drawn.network_bps, drawn.disk_bps, drawn.eta_seconds), (200, 50, Some(3)));
+        assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+            || Some((settings.clone(), readback, true, policy))).as_deref(), Some("8.2 Mbps"));
+
+        // Identical cap and AppID are not authority for a different job.
+        assert_eq!(scoped_throttle_rate(scope, Some((job.app, job.job + 1)), job.app, &job,
+            || panic!("mismatched worker must not request a cap receipt")), None);
+        assert_eq!(scoped_throttle_rate(scope, None, job.app, &job,
+            || panic!("missing worker must not request a cap receipt")), None);
+        for receipt in [PreferenceRequest::LocalOnly, PreferenceRequest::WorkerDifferent] {
+            assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+                || Some((settings.clone(), receipt, true, policy))), None);
+        }
+        assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+            || Some((settings.clone(), readback, false, policy))), None);
+        let unlimited = ThrottlePolicy { limit_bandwidth: false, ..policy };
+        settings.limit_bandwidth = false;
+        assert_eq!(scoped_throttle_rate(scope, worker, job.app, &job,
+            || Some((settings.clone(), readback, true, unlimited))), None);
     }
 
     #[test]
@@ -189,9 +252,9 @@ mod throttle_legend_tests {
         for status in [LocalOnly, AttemptedUnconfirmed, DeliveryFailed, WorkerPending,
             WorkerDifferent, WorkerRejected, ReceiptExpired]
         {
-            assert_eq!(confirmed_throttle_bytes(&settings, status, true, policy, || None), None);
+            assert_eq!(confirmed_throttle_bytes(&settings, status, true, policy), None);
         }
-        assert_eq!(confirmed_throttle_bytes(&settings, WorkerReadback, true, policy, || None), Some(1_024_000));
+        assert_eq!(confirmed_throttle_bytes(&settings, WorkerReadback, true, policy), Some(1_024_000));
     }
 
     #[test]
