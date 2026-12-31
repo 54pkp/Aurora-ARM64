@@ -666,6 +666,49 @@ pub(super) fn capture_cap_editor(bp: &mut BigPicture, ctx: &egui::Context,
     true
 }
 
+// One cap-edit input batch is a transaction. The generic OSK can normalize
+// physical input, so first reject unsupported raw events and retain the last
+// bounded draft (including its selection). A rejected batch never submits.
+fn edit_cap_frame(
+    editor: &mut DownloadCapEditor, ctx: &egui::Context,
+    draw: impl FnOnce(&mut super::super::osk::OskState) -> Vec<super::super::osk::OverlayAction>,
+) -> (bool, bool, bool) {
+    use super::super::osk;
+    let before = (editor.text.clone(), editor.keyboard.caret, editor.keyboard.selected_all);
+    let mut rejected = false;
+    ctx.input_mut(|input| input.events.retain(|event| {
+        if matches!(event, egui::Event::Paste(text) | egui::Event::Text(text)
+            if !cap_input_is_bounded(text))
+        {
+            rejected = true;
+            false
+        } else { true }
+    }));
+    let (changed, _) = osk::edit_physical_segment(&mut editor.keyboard, &mut editor.text, ctx, true, false, false, false);
+    editor.invalid &= !changed;
+    rejected |= !cap_input_is_bounded(&editor.text);
+    let actions = draw(&mut editor.keyboard);
+    // Cancellation always outranks confirmation. Consume the rejected input
+    // even when Cancel is present, but never resurrect its discarded visit.
+    let cancel = actions.iter().any(|action| matches!(action, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
+    let mut confirm = false;
+    if !cancel && !rejected {
+        for action in actions {
+            let result = osk::apply_overlay_action(&mut editor.keyboard, &mut editor.text, action, Some(CAP_INPUT_MAX_BYTES), false);
+            editor.invalid &= !result.changed;
+            if result.submitted { confirm = true; break; }
+        }
+    }
+    rejected |= !cap_input_is_bounded(&editor.text);
+    if rejected {
+        (editor.text, editor.keyboard.caret, editor.keyboard.selected_all) = before;
+        editor.invalid = true;
+        confirm = false;
+        ctx.request_repaint();
+    }
+    (confirm, cancel, rejected)
+}
+
 pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, screen: Rect) {
     use super::super::osk;
     let ctx = ui.ctx();
@@ -684,44 +727,15 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
     }
     let nav = editor.take_input(cap_frame(ctx));
     let active = nav.is_some() && ui.is_enabled() && ctx.current_pass_index() == 0 && !ctx.will_discard();
-    let mut confirm = false;
-    let mut cancel = false;
-    if active && let Some(nav) = nav {
-        // Reject an overlong or multiline paste atomically instead of letting
-        // the generic OSK normalize it into a different, seemingly valid cap.
-        let mut rejected = false;
-        ctx.input_mut(|input| input.events.retain(|event| {
-            if matches!(event, egui::Event::Paste(text) | egui::Event::Text(text)
-                if !cap_input_is_bounded(text))
-            {
-                rejected = true;
-                false
-            } else { true }
-        }));
-        let (changed, _) = osk::edit_physical_segment(&mut editor.keyboard, &mut editor.text, ctx, true, false, false, false);
-        editor.invalid &= !changed;
-        let actions = osk::draw_overlay(&mut editor.keyboard, ui, &f.t, f.s, screen, f.now, t!("Confirm"), nav);
-        // Cancel outranks any simultaneous submit, independent of input device.
-        cancel = actions.iter().any(|action| matches!(action, osk::OverlayAction::Hide | osk::OverlayAction::Escape));
-        if !cancel {
-            for action in actions {
-                let result = osk::apply_overlay_action(&mut editor.keyboard, &mut editor.text, action, Some(CAP_INPUT_MAX_BYTES), false);
-                editor.invalid &= !result.changed;
-                if result.submitted { confirm = true; break; }
-            }
-        }
-        if rejected || !cap_input_is_bounded(&editor.text) {
-            editor.text.clear();
-            editor.keyboard.caret = 0;
-            editor.keyboard.selected_all = false;
-            editor.invalid = true;
-            confirm = false;
-        }
+    let (mut confirm, cancel, rejected) = if active && let Some(nav) = nav {
+        edit_cap_frame(&mut editor, ctx, |keyboard|
+            osk::draw_overlay(keyboard, ui, &f.t, f.s, screen, f.now, t!("Confirm"), nav))
     } else {
         // No root input receipt on the opening frame. Paint the field but
         // do not accept either the opening click or a pending key release.
         ctx.request_repaint();
-    }
+        (false, false, false)
+    };
     // Overlay layout itself can request a rerun. A discarded pass is
     // never a valid source of an affirmative write.
     confirm &= !ctx.will_discard() && cap_draft_rect(ui, f.s, screen).is_some();
@@ -757,7 +771,7 @@ pub(super) fn draw_cap_editor(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, scree
         }
     }
 
-    paint_cap_draft(&mut editor, ui, f, screen, active);
+    paint_cap_draft(&mut editor, ui, f, screen, active && !rejected);
     bp.settings.download_cap_editor = Some(editor);
 }
 
@@ -1323,6 +1337,118 @@ mod extension_availability_tests {
         assert!(field.height() >= 44.0 && field.bottom() < keyboard.top());
         assert!(cap_panel_bounds(screen, Some(screen), 1.5).is_none());
     }
+
+    #[test]
+    fn w53_cap_invalid_paste_retains_prior_selection_and_blocks_same_frame_submit() {
+        use super::super::super::osk::{self, OskInput};
+        let settings = DownloadSettings { limit_bandwidth: true, limit_kbps: 500,
+            show_bits: false, ..Default::default() };
+        for (lang, draft, scale) in [
+            (i18n::Lang::English, "729.088", 1.0),
+            (i18n::Lang::SimplifiedChinese, "\u{ff17}\u{ff12}\u{ff19}\u{ff0e}\u{ff10}\u{ff18}\u{ff18}", 1.5),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(DOWNLOADS, 0.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            bp.active = true;
+            let offer = DownloadCapOffer { lang, ..cap_offer_for(&settings) };
+            let mut editor = DownloadCapEditor::new(offer, CapVisit::current(&bp, &ctx), cap_row_id());
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let theme = ui::Theme::default();
+            let mut time = 1.0;
+            let mut drive = |editor: &mut DownloadCapEditor, events, nav| {
+                time += 0.3;
+                let mut outcome = (false, false, false);
+                let mut out = ctx.run_ui(egui::RawInput { focused: true,
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    outcome = edit_cap_frame(editor, &ctx, |keyboard|
+                        osk::draw_overlay(keyboard, ui, &theme, scale, screen, time, "Confirm", nav));
+                });
+                textures.finish(&mut out);
+                outcome
+            };
+            let neutral = OskInput::default();
+            drive(&mut editor, vec![], neutral);
+            drive(&mut editor, vec![], neutral);
+            assert_eq!(drive(&mut editor, vec![egui::Event::Paste(draft.into())], neutral), (false, false, false));
+            assert_eq!(editor.text, draft);
+            let submit = OskInput { rt: true, ..Default::default() };
+            for (bad, all, caret) in [
+                ("900\n800".to_owned(), false, 3),
+                ("9".repeat(CAP_INPUT_MAX_BYTES + 1), true, draft.chars().count()),
+                ("\u{ff19}".repeat(11), false, 2),
+            ] {
+                drive(&mut editor, vec![], neutral);
+                editor.keyboard.caret = caret;
+                editor.keyboard.selected_all = all;
+                let result = drive(&mut editor, vec![egui::Event::Paste(bad)], submit);
+                assert_eq!(result, (false, false, true));
+                assert_eq!((editor.text.as_str(), editor.keyboard.caret, editor.keyboard.selected_all),
+                    (draft, caret, all));
+                assert!(editor.invalid);
+            }
+            drive(&mut editor, vec![], neutral);
+            let outcome = drive(&mut editor, vec![], submit);
+            assert_eq!(outcome, (true, false, false));
+            let mut writes = 0;
+            let result = offer.confirm(&editor.text, settings.clone(), |next| {
+                writes += 1;
+                assert_eq!(next.limit_kbps, 712);
+                next
+            });
+            assert_eq!(writes, 1);
+            assert!(matches!(result, DownloadCapConfirmation::Readback(_)));
+            drive(&mut editor, vec![], neutral);
+            editor.keyboard.selected_all = true;
+            let clear = OskInput { x: true, ..Default::default() };
+            assert_eq!(drive(&mut editor, vec![], clear), (false, false, false));
+            assert!(editor.text.is_empty(), "deliberate clearing is not a rejected paste");
+            assert_eq!(offer.confirm(&editor.text, settings.clone(), |_| panic!("empty draft wrote")),
+                DownloadCapConfirmation::Invalid);
+        }
+    }
+
+    #[test]
+    fn w53_cap_rejected_draft_retires_on_cover_and_navigation() {
+        use super::super::super::Press;
+        let ctx = egui::Context::default();
+        let mut bp = BigPicture::default();
+        bp.open_settings_at(DOWNLOADS, 0.0);
+        apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.active = true;
+        let offer = cap_offer_for(&DownloadSettings {
+            limit_bandwidth: true, limit_kbps: 500, ..Default::default()
+        });
+        let make_retired = |bp: &BigPicture| {
+            let mut editor = DownloadCapEditor::new(offer, CapVisit::current(bp, &ctx), cap_row_id());
+            editor.text = "729.088".into();
+            editor.invalid = true;
+            editor
+        };
+        bp.settings.download_cap_editor = Some(make_retired(&bp));
+        let focus = bp.focus.current;
+        let mut press = vec![(Press::A, false)];
+        assert!(!capture_cap_editor(&mut bp, &ctx, &mut press, false, true));
+        assert!(bp.settings.download_cap_editor.is_none());
+        assert_eq!(bp.focus.current, focus, "cover must not refocus a hidden draft");
+        bp.settings.download_cap_editor = Some(make_retired(&bp));
+        bp.open_settings_at(GENERAL, 1.0);
+        let mut press = vec![(Press::A, false)];
+        capture_cap_editor(&mut bp, &ctx, &mut press, true, true);
+        assert!(bp.settings.download_cap_editor.is_none());
+        bp.open_settings_at(DOWNLOADS, 2.0);
+        let fresh = DownloadCapEditor::new(offer, CapVisit::current(&bp, &ctx), cap_row_id());
+        assert_eq!(fresh.text, offer.unit.decimal(500, offer.lang));
+        assert!(!fresh.invalid);
+    }
+
 
     #[test]
     fn w52_cap_back_wins_over_confirm_and_stale_input_cannot_reenter() {
