@@ -264,14 +264,24 @@ impl Candidate{
         if !name_ok(&self.name)||!supported(Path::new(&self.name)){return Err(invalid());}
         file_stamp(&fs::symlink_metadata(fd(&self.dir.shots).join(&self.name))?,remote.dev).ok_or_else(invalid)
     }
-    fn open(&self,remote:&Remote,work:&Work<'_>)->io::Result<File>{
+    fn open(&self,remote:&Remote,work:&Work<'_>)->io::Result<Option<File>>{
         self.dir.current(remote,work)?;
         if self.named_stamp(remote,work)?!=self.stamp{return Err(invalid());}
         work.check()?;
-        let file=OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
-            .open(fd(&self.dir.shots).join(&self.name))?;
+        let file=match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW|libc::O_NONBLOCK)
+            .open(fd(&self.dir.shots).join(&self.name)){
+            Ok(file)=>file,
+            Err(e) if e.kind()==io::ErrorKind::PermissionDenied=>{
+                // Withhold only this file, not a failed directory or identity check.
+                self.dir.current(remote,work)?;
+                if self.named_stamp(remote,work)?!=self.stamp{return Err(invalid());}
+                work.check()?;
+                return Ok(None);
+            }
+            Err(e)=>return Err(e),
+        };
         self.verify(remote,&file,work)?;
-        Ok(file)
+        Ok(Some(file))
     }
     fn verify(&self,remote:&Remote,file:&File,work:&Work<'_>)->io::Result<()>{
         self.dir.current(remote,work)?;
@@ -344,36 +354,44 @@ impl Snapshot {
         // A new save in any authorized app changes the claimed top-N.
         // Distinguish a content-only change in the same verified directory
         // from replacement of a selected file or of its directory identity.
-        // Neither may publish old pixels; ordinary additions can rescan on
-        // the next bounded command instead of entering the error backoff.
+        // Neither may publish old pixels. Ordinary additions or removals
+        // rescan on the next bounded command instead of entering backoff.
+        let mut changed_apps=BTreeSet::new();
         for &(app,before) in &self.directories {
             work.check()?;
             if !scope.apps.contains_key(&app){return Err(invalid());}
             let after=GameDir::open(&live,app,work)?.map(|dir|(dir.app_stamp,dir.shots_stamp));
-            if before!=after{
-                for proof in self.proofs.iter().filter(|p|p.candidate.dir.app==app){
-                    let (Some((old_app,old_shots)),Some((new_app,new_shots)))=(before,after)
-                        else{return Err(invalid());};
-                    let same_identity=|a:FileStamp,b:FileStamp|a.0==b.0&&a.1==b.1;
-                    if !same_identity(old_app,new_app)||!same_identity(old_shots,new_shots){
-                        return Err(invalid());
-                    }
-                    same_mount(&proof.file,live.mount,live.dev,work)?;
-                    if file_stamp(&proof.file.metadata()?,live.dev)!=Some(proof.candidate.stamp)
-                        || proof.candidate.named_stamp(&live,work)?!=proof.candidate.stamp{
-                        return Err(invalid());
-                    }
+            if before==after{continue;}
+            changed_apps.insert(app);
+            // An absent album has no pixels to retain. Distinct live identities
+            // are still rejected wherever we held selected images.
+            let Some((new_app,new_shots))=after else{continue;};
+            for proof in self.proofs.iter().filter(|p|p.candidate.dir.app==app){
+                let Some((old_app,old_shots))=before else{return Err(invalid());};
+                let same_identity=|a:FileStamp,b:FileStamp|a.0==b.0&&a.1==b.1;
+                if !same_identity(old_app,new_app)||!same_identity(old_shots,new_shots){
+                    return Err(invalid());
                 }
-                return Ok(None);
+                same_mount(&proof.file,live.mount,live.dev,work)?;
+                // Read the name first: an unlinked held file may have nlink=0.
+                // A name that still exists must match the original held proof.
+                let Some(named)=optional(proof.candidate.named_stamp(&live,work))?
+                    else{continue;};
+                if named!=proof.candidate.stamp
+                    || file_stamp(&proof.file.metadata()?,live.dev)!=Some(proof.candidate.stamp){
+                    return Err(invalid());
+                }
             }
         }
         for proof in &self.proofs{
-            if !scope.apps.contains_key(&proof.candidate.dir.app){return Err(invalid());}
-            proof.candidate.verify(&live,&proof.file,work)?;
+            let app=proof.candidate.dir.app;
+            if !scope.apps.contains_key(&app){return Err(invalid());}
+            if !changed_apps.contains(&app){proof.candidate.verify(&live,&proof.file,work)?;}
         }
         // Recheck the observed chain again after the held-file checks.
         self.remote.current(scope,work)?;
         work.check()?;
+        if !changed_apps.is_empty(){return Ok(None);}
         if checked.elapsed()>=DISPLAY_AGE{return Err(invalid());}
         Ok(Some(checked))
     }
@@ -421,7 +439,7 @@ fn scan(scope:&ShotAuthorization,work:&Work<'_>)->io::Result<Option<Snapshot>>{
         // Re-open the exact configured owner chain before each actual byte
         // read, not merely once at the start of a potentially long scan.
         let live=remote.current(scope,work)?;
-        let file=candidate.open(&live,work)?;
+        let Some(file)=candidate.open(&live,work)?else{withheld=true;continue;};
         let pixels=match decode_pixels(&file,candidate.stamp,remote.dev,work){
             Ok(image)=>image,
             Err(_) => {work.check()?;let post=remote.current(scope,work)?;
@@ -801,6 +819,69 @@ mod tests{
         assert!(refreshed.verify(&scope,&Work::new(&lease)).unwrap().is_none());
         let next=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
         assert_eq!(next.images.len(),3);
+    }
+
+    #[test]
+    fn m31v_saver_moved_or_unlinked_shot_retires_snapshot_and_rescans(){
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        let moved=shot(&root,A,42,"moved.png",[255,0,0]);
+        let remaining=shot(&root,A,42,"remaining.png",[0,255,0]);
+        let scope=fixture_scope(&root,A,&[42]);
+        let lease=fixture_lease();
+        let snapshot=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(snapshot.images.len(),2);
+        fs::rename(&moved,moved.with_extension("bak")).unwrap();
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        let refreshed=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(refreshed.images.len(),1);
+        assert_eq!(refreshed.images[0].pixels.pixels[0],egui::Color32::GREEN);
+        fs::remove_file(remaining).unwrap();
+        assert!(refreshed.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        assert!(scan(&scope,&Work::new(&lease)).unwrap().is_none());
+    }
+
+    #[test]
+    fn m31v_saver_missing_album_rescans_but_replaced_album_fails_closed(){
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        shot(&root,A,42,"old.png",[255,0,0]);
+        let album=shot_dir(&root,A,42);
+        let scope=fixture_scope(&root,A,&[42]);
+        let lease=fixture_lease();
+        let snapshot=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        fs::rename(&album,album.with_file_name("retired-screenshots")).unwrap();
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).unwrap().is_none());
+        assert!(scan(&scope,&Work::new(&lease)).unwrap().is_none());
+        shot(&root,A,42,"new.png",[0,255,0]);
+        assert!(snapshot.verify(&scope,&Work::new(&lease)).is_err());
+    }
+
+    #[test]
+    fn m31v_saver_unreadable_shot_withheld_without_losing_readable_shots(){
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp=tempfile::tempdir().unwrap();
+        let root=tmp.path().canonicalize().unwrap();
+        let unreadable=shot(&root,A,42,"unreadable.png",[255,0,0]);
+        let readable=shot(&root,A,42,"readable.png",[0,255,0]);
+        fs::set_permissions(&unreadable,fs::Permissions::from_mode(0o000)).unwrap();
+        // Effective privileges (e.g. root) can legitimately bypass mode 000.
+        // Assert the behavior the real open admits; non-privileged runs cover EACCES.
+        let denied=match File::open(&unreadable){
+            Ok(_)=>false,
+            Err(e)=>{assert_eq!(e.kind(),io::ErrorKind::PermissionDenied);true}
+        };
+        let scope=fixture_scope(&root,A,&[42]);
+        let lease=fixture_lease();
+        let partial=scan(&scope,&Work::new(&lease)).unwrap().unwrap();
+        assert_eq!(partial.images.len(),if denied{1}else{2});
+        assert!(partial.images.iter().any(|shot|shot.pixels.pixels[0]==egui::Color32::GREEN));
+        fs::set_permissions(&readable,fs::Permissions::from_mode(0o000)).unwrap();
+        if denied{
+            assert!(matches!(scan(&scope,&Work::new(&lease)),Err(e) if e.kind()==io::ErrorKind::InvalidData));
+        }else{
+            assert_eq!(scan(&scope,&Work::new(&lease)).unwrap().unwrap().images.len(),2);
+        }
     }
 
     #[test]
