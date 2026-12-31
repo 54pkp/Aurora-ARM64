@@ -357,6 +357,23 @@ static MODE_CACHE: Mutex<Option<std::collections::HashMap<(AppId, PathBuf), (Ins
 static MODE_PENDING: Mutex<Option<std::collections::HashSet<(AppId, PathBuf)>>> = Mutex::new(None);
 /// How long a remembered mode counts as current.
 const MODE_FRESH: Duration = Duration::from_secs(60);
+const MAX_MODE_WORKERS: usize = 4;
+static ACTIVE_MODE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct ModeWorkerLease;
+impl ModeWorkerLease {
+    fn acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let prev=ACTIVE_MODE_WORKERS.fetch_add(1,Ordering::AcqRel);
+        if prev>=MAX_MODE_WORKERS {
+            ACTIVE_MODE_WORKERS.fetch_sub(1,Ordering::AcqRel);
+            None
+        } else {Some(Self)}
+    }
+}
+impl Drop for ModeWorkerLease {
+    fn drop(&mut self) { ACTIVE_MODE_WORKERS.fetch_sub(1,std::sync::atomic::Ordering::AcqRel); }
+}
 
 fn mode_lookup(key: &(AppId, PathBuf)) -> Option<(bool, LaunchMode)> {
     let cache = MODE_CACHE.lock().unwrap();
@@ -370,30 +387,20 @@ fn mode_store(key: (AppId, PathBuf), m: LaunchMode) {
 /// Work the mode out on a background thread (once at a time per game,
 /// capped at a small number of concurrent refresh threads).
 fn mode_refresh(app: &OwnedApp, install_dir: &Path) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    const MAX_MODE_WORKERS: usize = 4;
-    static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-
     let key = (app.app_id, install_dir.to_path_buf());
-    let prev = ACTIVE_WORKERS.fetch_add(1, Ordering::AcqRel);
-    if prev >= MAX_MODE_WORKERS {
-        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
-        return;
-    }
+    let Some(lease)=ModeWorkerLease::acquire() else {return;};
     if !MODE_PENDING.lock().unwrap().get_or_insert_with(Default::default).insert(key.clone()) {
-        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return;
     }
     let (owned, k) = (app.clone(), key.clone());
     let spawned = std::thread::Builder::new().name("launch-mode".into()).spawn(move || {
+        let _lease=lease;
         let m = mode(&owned, &k.1);
         mode_store(k.clone(), m);
         MODE_PENDING.lock().unwrap().get_or_insert_with(Default::default).remove(&k);
-        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
     });
     if spawned.is_err() {
         MODE_PENDING.lock().unwrap().get_or_insert_with(Default::default).remove(&key);
-        ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -424,6 +431,168 @@ pub fn mode_peek(app: &OwnedApp, install_dir: &Path) -> Option<LaunchMode> {
         mode_refresh(app, install_dir);
     }
     found.map(|(_, m)| m)
+}
+
+// Native Game Info is a separate, read-only current-visit observation. The
+// legacy path deliberately returns a stale mode while refreshing; never use
+// that value as a current personal copy preview.
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+mod detail_preview {
+    use super::*;
+    use local::odin_storage::{self,LibraryId,StorageError};
+    use std::sync::{Arc,Weak};
+    use std::sync::atomic::{AtomicBool,Ordering};
+
+    const FRESH:Duration=Duration::from_secs(8);
+    #[derive(Clone,Debug,PartialEq,Eq)]
+    struct Request {
+        app:AppId,
+        root:PathBuf,
+        path:PathBuf,
+        volume:LibraryId,
+        prefs:u64,
+    }
+    #[derive(Default)]
+    struct Cell {
+        pending:AtomicBool,
+        result:Mutex<Option<(Instant,LaunchMode)>>,
+    }
+    impl Cell {
+        fn fresh(&self,now:Instant)->Option<LaunchMode>{
+            self.result.lock().ok()?.as_ref()
+                .filter(|(at,_)|now.checked_duration_since(*at).is_some_and(|age|age<FRESH))
+                .map(|(_,mode)|mode.clone())
+        }
+    }
+    struct Entry {
+        visit:Weak<()>,
+        request:Request,
+        cell:Arc<Cell>,
+    }
+    #[derive(Default)]
+    struct Entries(Vec<Entry>);
+    impl Entries {
+        fn cell_for(&mut self,visit:&Arc<()>,request:&Request)->Arc<Cell>{
+            let weak=Arc::downgrade(visit);
+            self.0.retain(|entry|entry.visit.strong_count()!=0
+                && (!entry.visit.ptr_eq(&weak)||entry.request==*request));
+            if let Some(entry)=self.0.iter().find(|entry|entry.visit.ptr_eq(&weak)&&entry.request==*request) {
+                return entry.cell.clone();
+            }
+            let cell=Arc::new(Cell::default());
+            self.0.push(Entry{visit:weak,request:request.clone(),cell:cell.clone()});
+            cell
+        }
+    }
+    static CACHE:Mutex<Entries>=Mutex::new(Entries(Vec::new()));
+
+    struct Pending {
+        cell:Arc<Cell>,
+        _lease:ModeWorkerLease,
+    }
+    impl Drop for Pending {
+        fn drop(&mut self){self.cell.pending.store(false,Ordering::Release);}
+    }
+
+    fn still_current(req:&Request,visit:&Weak<()>)->bool {
+        visit.strong_count()!=0 && crate::preferences_revision()==req.prefs
+    }
+
+    // No probing or filesystem scan on the UI thread. The paired LocalState
+    // identity is additionally checked against the live mount inside the
+    // read-only worker both before and after the existing mode inspection.
+    fn copy_matches(req:&Request)->Result<(),StorageError> {
+        if odin_storage::scanned_library(&req.root)?!=req.volume {
+            return Err(StorageError::LibraryChanged);
+        }
+        req.volume.check_launch(&req.path)
+    }
+
+    fn unavailable(error:StorageError)->LaunchMode {
+        let reason=match error {
+            StorageError::LibraryChanged=>"Storage changed. Select the library again.",
+            StorageError::Unavailable|StorageError::GameMissing|StorageError::UnsafeDirectory=>
+                "The game folder or library manifest is unavailable.",
+            _=>"The selected game copy or compatibility tool is unavailable.",
+        };
+        LaunchMode::NoSteam{reason:reason.into()}
+    }
+
+    pub(super) fn peek(app:&OwnedApp,root:&Path,dir:&Path,volume:&LibraryId,visit:&Arc<()>)->Option<LaunchMode>{
+        if app.app_id==0||root.as_os_str().is_empty()||dir.as_os_str().is_empty(){return None;}
+        let req=Request{app:app.app_id,root:root.to_owned(),path:dir.to_owned(),
+            volume:volume.clone(),prefs:crate::preferences_revision()};
+        let cell=CACHE.lock().ok()?.cell_for(visit,&req);
+        let found=cell.fresh(Instant::now());
+        if found.is_some(){
+            return (crate::preferences_revision()==req.prefs).then_some(found).flatten();
+        }
+        // Share the existing bounded preview worker budget, never wait for a
+        // result or retain a queue of closures when the previous view retires.
+        if cell.pending.load(Ordering::Acquire){return None;}
+        let lease=ModeWorkerLease::acquire()?;
+        if cell.pending.swap(true,Ordering::AcqRel){return None;}
+        let pending=Pending{cell:cell.clone(),_lease:lease};
+        let owner=Arc::downgrade(visit);
+        let owned=app.clone();
+        let _=std::thread::Builder::new().name("detail-launch-preview".into()).spawn(move||{
+            // On spawn failure or panic, Drop returns the slot and allows a
+            // fresh observation. A dead visit cannot publish into a new one.
+            let guard=pending;
+            if !still_current(&req,&owner){return;}
+            let result=match copy_matches(&req){Ok(())=>mode(&owned,&req.path),Err(error)=>unavailable(error)};
+            if !still_current(&req,&owner){return;}
+            let result=match copy_matches(&req){Ok(())=>result,Err(error)=>unavailable(error)};
+            if still_current(&req,&owner){
+                if let Ok(mut record)=guard.cell.result.lock(){*record=Some((Instant::now(),result));}
+            }
+        });
+        None
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn w53_detail_launch_preview_cache_uses_exact_visit_copy_and_freshness() {
+        let root=PathBuf::from("/synthetic/root");
+        let make_volume=|mount|serde_json::from_value::<LibraryId>(serde_json::json!({
+            "root":root,"canonical":root,"boot":"fixture","mount":mount,"unique_mount":mount,
+            "mount_point":"/","device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+        })).unwrap();
+        let mut req=Request{app:7,root:root.clone(),path:root.join("steamapps/common/test"),volume:make_volume(1),prefs:4};
+        let mut cache=Entries::default();
+        let visit=Arc::new(());
+        let a=cache.cell_for(&visit,&req);
+        let now=Instant::now();
+        *a.result.lock().unwrap()=Some((now,LaunchMode::Aurora));
+        assert_eq!(a.fresh(now),Some(LaunchMode::Aurora));
+        assert!(a.fresh(now+FRESH).is_none());
+        assert!(Arc::ptr_eq(&a,&cache.cell_for(&visit,&req)));
+        req.prefs+=1;
+        let b=cache.cell_for(&visit,&req);
+        assert!(!Arc::ptr_eq(&a,&b));
+        assert!(b.fresh(now).is_none());
+        req.volume=make_volume(2);
+        let c=cache.cell_for(&visit,&req);
+        assert!(!Arc::ptr_eq(&b,&c));
+        let next=Arc::new(());
+        let d=cache.cell_for(&next,&req);
+        *c.result.lock().unwrap()=Some((now,LaunchMode::OfficialSteam{anti_cheat:"fixture".into()}));
+        assert!(d.fresh(now).is_none(),"late old visit is not the current copy");
+        drop(visit);
+        cache.cell_for(&next,&req);
+        assert_eq!(cache.0.len(),1);
+    }
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+impl LaunchMode {
+    /// Nonblocking, freshly observed mode for this current authenticated
+    /// view/copy. The caller owns and retires the opaque visit Arc; neither a
+    /// hit nor a returned failure is permission to start or change a game.
+    pub fn peek_detail_copy(app:&OwnedApp,root:&Path,dir:&Path,volume:&local::odin_storage::LibraryId,
+        visit:&std::sync::Arc<()>)->Option<Self> {
+        detail_preview::peek(app,root,dir,volume,visit)
+    }
 }
 
 // ---------------------------------------------------------- anti-cheat

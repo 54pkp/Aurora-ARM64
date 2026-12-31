@@ -12301,15 +12301,143 @@ fn w52_detail_live_instance_owns_overlay_destinations() {
     }
 }
 
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Clone,PartialEq,Eq)]
+struct DetailLaunchPreviewBinding {
+    owner:model::SteamId,
+    login:u64,
+    visit:u64,
+    arrived:u64,
+    app:AppId,
+    root:std::path::PathBuf,
+    dir:std::path::PathBuf,
+    volume:local::odin_storage::LibraryId,
+    scan:u64,
+    installed_rev:u64,
+    apps_rev:u64,
+    preferences:u64,
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+#[derive(Clone)]
+struct DetailLaunchPreviewVisit {
+    binding:DetailLaunchPreviewBinding,
+    frame:u64,
+    ticket:std::sync::Arc<()>,
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn detail_preview_ticket(old:Option<DetailLaunchPreviewVisit>,binding:DetailLaunchPreviewBinding,frame:u64)
+    -> DetailLaunchPreviewVisit
+{
+    let ticket=old.filter(|old|old.binding==binding
+        && (old.frame==frame||old.frame.checked_add(1)==Some(frame)))
+        .map_or_else(||std::sync::Arc::new(()),|old|old.ticket);
+    DetailLaunchPreviewVisit{binding,frame,ticket}
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn installed_game_info_preview(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    copy:Option<&model::InstalledGame>,soundtrack:bool)->Option<String>
+{
+    installed_game_info_preview_with(bp,ui,f,id,copy,soundtrack,
+        |app,root|app.local.scanned_library(root),
+        client::LaunchMode::peek_detail_copy)
+}
+
+#[cfg(all(target_os="linux",target_arch="aarch64"))]
+fn installed_game_info_preview_with(bp:&BigPicture,ui:&Ui,f:&Frame,id:AppId,
+    copy:Option<&model::InstalledGame>,soundtrack:bool,
+    scanned:impl FnOnce(&SteamApp,&std::path::Path)->Result<local::odin_storage::LibraryId,local::odin_storage::StorageError>,
+    peek:impl FnOnce(&model::OwnedApp,&std::path::Path,&std::path::Path,&local::odin_storage::LibraryId,
+        &std::sync::Arc<()>)->Option<client::LaunchMode>)->Option<String>
+{
+    use super::steam_ui::detail::DetailTab;
+    use crate::builtin::library::launch_hint;
+    use local::odin_storage::StorageError;
+    let app:&SteamApp=&*f.app;
+    let state=&app.state;
+    let ctx=ui.ctx();
+    let viewport=ctx.viewport_id();
+    let key=Id::unique(("game-info-current-install-preview",viewport));
+    let clear=||ctx.data_mut(|d|d.remove::<DetailLaunchPreviewVisit>(key));
+    if ctx.will_discard() || ctx.current_pass_index()!=0 {return None;}
+    let allowed=bp.page()==Page::Game(id)&&bp.steam_detail_tab==DetailTab::GameInfo
+        && bp.is_steam_skin()&&!bp.in_game()&&!app.demo&&!app.exiting&&state.launch_epoch!=0
+        && state.has_current_catalog_license(id)&&!soundtrack&&!model::art::is_shortcut_app_id(id)
+        && viewport==egui::ViewportId::ROOT&&ui.is_visible()&&ui.is_enabled()&&ui.opacity()>=0.99
+        && bp.menu.is_none()&&bp.quick_access.is_none()&&bp.game_gear_menu.is_none()
+        && !bp.launch_modal_owns_input()&&!bp.pin_modal_open()&&!bp.is_lock_screen_active()
+        && !bp.cloud_conflict.is_open()&&!app.overlay.is_visible()
+        && super::handoff::focused(ctx);
+    if !allowed {clear();return None;}
+    // Require the actual selected copy, not a library path recovered from an
+    // old view. A disappeared manual selection has a neutral local failure,
+    // never a fallback to another card and never authority to launch.
+    let unavailable=||launch_hint::detail_copy_preview(Some(&client::LaunchMode::NoSteam{
+        reason:"Storage changed. Select the library again.".into()}));
+    let Some(copy)=copy.filter(|g|g.app_id==id) else {
+        clear();
+        return bp.slot.active(id).then(unavailable);
+    };
+    if !matches!(copy.state,model::InstallState::Installed|model::InstallState::UpdateRequired)
+        || !app.local.installations.iter().any(|g|g.app_id==id&&g.library==copy.library&&g.install_dir==copy.install_dir) {
+        clear();return None;
+    }
+    // LocalState carries the exact before/after discovery receipt. This is
+    // a cache cross-check, not recheck()/preview() or a blocking mount scan.
+    if app.local.incomplete_scans.contains(&copy.library) {
+        clear();return Some(launch_hint::detail_copy_preview(None));
+    }
+    let volume=match scanned(app,&copy.library){
+        Ok(volume)=>volume,
+        Err(StorageError::LibraryChanged)=>{clear();return Some(unavailable());}
+        Err(StorageError::Unavailable)=>{clear();return Some(launch_hint::detail_copy_preview(Some(&client::LaunchMode::NoSteam{
+            reason:"The game folder or library manifest is unavailable.".into()})));}
+        Err(_)=>{clear();return Some(launch_hint::detail_copy_preview(None));}
+    };
+    let Some(owned)=state.apps.as_ref().and_then(|apps|apps.get(&id)).filter(|a|a.app_id==id&&!a.is_dlc()) else {
+        clear();return None;
+    };
+    let binding=DetailLaunchPreviewBinding{owner:state.steam_id,login:state.launch_epoch,
+        visit:bp.page_focus_epoch,arrived:bp.page_since.to_bits(),app:id,
+        root:copy.library.clone(),dir:copy.install_dir.clone(),volume:volume.clone(),
+        scan:app.local.scanned_volume_gen,installed_rev:app.local_rev,apps_rev:app.apps_rev,
+        preferences:client::preferences_revision()};
+    let frame=ctx.cumulative_frame_nr();
+    let ticket=ctx.data_mut(|d|{
+        let next=detail_preview_ticket(d.get_temp(key),binding,frame);
+        let ticket=next.ticket.clone();
+        d.insert_temp(key,next);
+        ticket
+    });
+    let mode=peek(owned,&copy.library,&copy.install_dir,&volume,&ticket);
+    // Worker never owns UI; repaint cold entries and refresh an aged receipt
+    // without blocking a render frame or reopening a disappeared visit.
+    ctx.request_repaint_after(std::time::Duration::from_millis(if mode.is_some(){1000}else{200}));
+    Some(launch_hint::detail_copy_preview(mode.as_ref()))
+}
+
+#[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+fn installed_game_info_preview(_bp:&BigPicture,_ui:&Ui,_f:&Frame,_id:AppId,
+    _copy:Option<&model::InstalledGame>,_soundtrack:bool)->Option<String>{None}
+
 pub(crate) fn build_game_detail_model(
     bp: &mut BigPicture,
     ui: &Ui,
     f: &mut Frame,
     id: AppId,
 ) -> super::steam_ui::detail::GameDetailModel {
+    build_game_detail_model_with(bp,ui,f,id,installed_game_info_preview)
+}
+
+fn build_game_detail_model_with(
+    bp:&mut BigPicture,ui:&Ui,f:&mut Frame,id:AppId,
+    preview:impl FnOnce(&BigPicture,&Ui,&Frame,AppId,Option<&model::InstalledGame>,bool)->Option<String>,
+)->super::steam_ui::detail::GameDetailModel {
     use super::steam_ui::detail::{
         DetailAchievementItem, DetailActivityItem, DetailFriendPlaying, GameDetailModel,
-        PrimaryCtaKind, detail_category_badges,
+        PrimaryCtaKind, detail_category_badges, GameInfoFeature, game_info_feature_allowed,
     };
 
     let soundtrack = is_soundtrack_app(&f.app.state, &f.app.local, id);
@@ -12436,6 +12564,8 @@ pub(crate) fn build_game_detail_model(
     let full_game = owned_app.and_then(|app| super::steam_ui::gap14::demo_parent(&app.kind, id, app.parent))
         .and_then(|p| f.app.state.app_name(p).filter(|s| !s.trim().is_empty()).map(|n| (p, n.to_owned())));
     let compat_badge = steam_detail_compat_badge(owned_app);
+    let install_launch_preview=preview(bp,ui,f,id,installed.as_ref(),soundtrack);
+    let game_info_features=GameInfoFeature::ALL.map(|route|game_info_feature_allowed(f.app,id,soundtrack,route));
     let compat_summary = if soundtrack {
         t!("Soundtracks are downloaded in Steam.").to_string()
     } else {
@@ -12635,6 +12765,8 @@ pub(crate) fn build_game_detail_model(
         play_time,
         compat_badge,
         compat_summary,
+        install_launch_preview,
+        game_info_features,
         achievements_unlocked,
         achievements_total,
         achievements: ach_list,
@@ -12650,6 +12782,199 @@ pub(crate) fn build_game_detail_model(
         developer_publisher,
         game_info_summary,
     }
+}
+
+
+#[test]
+fn w53_game_info_installed_launch_preview_is_scoped_and_read_only() {
+    const CHILD:&str="AURORA_M33K_LAUNCH_PREVIEW_FIXTURE";
+    const DONE:&str="M33K-LAUNCH-PREVIEW-OK";
+    if std::env::var_os(CHILD).is_none(){
+        let home=tempfile::tempdir().unwrap();
+        let thread=std::thread::current();
+        let mut child=std::process::Command::new(std::env::current_exe().unwrap());
+        child.args(["--exact",thread.name().unwrap(),"--nocapture","--skip","--demo","--skip","--no-local","--skip","--no-auto-login"])
+            .env(CHILD,"1").env("AURORA_WAYLAND_PROBE","1").env("RUST_MIN_STACK","8388608");
+        for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME",
+            "XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"]{child.env(key,home.path());}
+        let out=child.output().unwrap();
+        assert!(out.status.success()&&String::from_utf8_lossy(&out.stdout).contains(DONE),"{out:?}");
+        return;
+    }
+
+    use crate::bigpicture::{PictureSurface,steam_skin_switch::ActiveSkin,steam_ui::detail::{self,DetailTab}};
+    use std::sync::Arc;
+    let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+    store::disable_for_preview().unwrap();
+    const APP:AppId=4_000_035;
+    let login=|state:&mut client::State,owner:u64,epoch:u64,id:AppId,kind:&str|{
+        *state=client::State::default();
+        state.apply(&client::Event::LoggedIn{steam_id:owner,account:"synthetic-preview".into()});
+        state.apply(&client::Event::Link(client::Link::Online));
+        state.apply(&client::Event::LaunchEpoch{owner,epoch});
+        state.apply(&client::Event::Apps(vec![model::OwnedApp{app_id:id,kind:kind.into(),name:"Synthetic title".into(),..Default::default()}]));
+        for apps in [None,Some(Arc::new([id].into_iter().collect()))] {
+            state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense{owner,epoch,turn:1,apps}));
+        }
+    };
+    for (scale,lang) in [(1.25,i18n::Lang::English),(1.5,i18n::Lang::SimplifiedChinese)]{
+        i18n::set_language(lang);
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut app=SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),None);
+        assert!(app.demo);
+        app.demo=false;app.registry=extensions::Registry::default();
+        let (tx,mut commands)=tokio::sync::mpsc::unbounded_channel();
+        app.client=client::Client::from_sender(tx);
+        login(&mut app.state,7,41,APP,"game");
+        assert!(app.state.has_current_catalog_license(APP));
+        let root=std::path::PathBuf::from("/__m33k_fixture__/library");
+        let copy=model::InstalledGame{
+            app_id:APP,name:"Synthetic title".into(),library:root.clone(),install_dir:root.join("steamapps/common/title"),
+            size_on_disk:1024,last_updated:Some(2),last_update_bytes:None,last_played:None,playtime_minutes:None,
+            state:model::InstallState::Installed,
+        };
+        app.local.games=vec![copy.clone()];
+        let mut bp=BigPicture::default();
+        bp.active=true;bp.surface=PictureSurface::Launcher;
+        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+        bp.sync_skin_with_ctx(&ctx);
+        bp.open(Page::Game(APP),1.0);bp.steam_detail_tab=DetailTab::GameInfo;
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1920.,2100.));
+        let view=Rect::from_min_max(pos2(0.,64.),screen.max-vec2(0.,52.));
+
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        {
+            use local::odin_storage::{LibraryId,StorageError};
+            use crate::builtin::library::launch_hint::detail_copy_preview;
+            app.local.installations=vec![copy.clone()];
+            app.local.scanned_volume_gen=1;
+            let make_volume=|mount|serde_json::from_value::<LibraryId>(serde_json::json!({
+                "root":root,"canonical":root,"boot":"fixture","mount":mount,"unique_mount":mount,
+                "mount_point":"/","device":1,"root_inode":2,"apps_inode":3,"apps_device":1
+            })).unwrap();
+            let first=make_volume(1);
+            let second=make_volume(2);
+            let mut frame=|bp:&mut BigPicture,app:&mut SteamApp,id:AppId,volume:Result<LibraryId,StorageError>,
+                ready:Option<(Arc<()>,client::LaunchMode)>|{
+                let now=2.0+ctx.cumulative_frame_nr() as f64/10.;
+                let mut result=None;let mut observed=None;let mut action=None;let mut feature_rect=None;
+                let mut ui_actions=Vec::new();
+                let mut input=egui::RawInput{screen_rect:Some(screen),focused:true,time:Some(now),..Default::default()};
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
+                let mut out=ctx.run_ui(input,|ui|{
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui,None,false);
+                    let mut f=Frame{app,actions:&mut ui_actions,t:ui::Theme::default(),s:scale,view,pad:24.,now,
+                        x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                    let model=build_game_detail_model_with(bp,ui,&mut f,id,|bp,ui,f,id,copy,soundtrack|
+                        installed_game_info_preview_with(bp,ui,f,id,copy,soundtrack,
+                            |_,_|volume.clone(),
+                            |_,_,_,_,ticket|{
+                                observed=Some(ticket.clone());
+                                ready.as_ref().filter(|(old,_)|Arc::ptr_eq(old,ticket)).map(|(_,mode)|mode.clone())
+                            }));
+                    result=model.install_launch_preview.clone();
+                    action=detail::draw(bp,ui,&mut f,view.top(),&model).1;
+                    feature_rect=ui.ctx().read_response(Id::unique(("bp-steam-detail-info-store",id))).map(|r|r.rect);
+                });
+                textures.finish(&mut out);
+                // All client requests from the existing renderer are routed to
+                // the isolated synthetic sink, never a real account or store.
+                while commands.try_recv().is_ok(){}
+                assert!(action.is_none());
+                assert!(ui_actions.is_empty());
+                (result,observed,out.shapes,feature_rect)
+            };
+            let (pending,visit,_,_)=frame(&mut bp,&mut app,APP,Ok(first.clone()),None);
+            assert_eq!(pending.as_deref(),Some(detail_copy_preview(None).as_str()));
+            let visit=visit.unwrap();
+            let modes=[
+                client::LaunchMode::OfficialSteam{anti_cheat:"Fixture".into()},
+                client::LaunchMode::NoSteam{reason:"The selected Proton version is unavailable. Reconnect its library drive or select another version in Compatibility.".into()},
+                client::LaunchMode::NoSteam{reason:"The selected Proton version requires a missing Steam Linux Runtime. Check the library drive and installed tools.".into()},
+            ];
+            for mode in modes {
+                let expected=detail_copy_preview(Some(&mode));
+                let (read,ticket,shapes,feature)=frame(&mut bp,&mut app,APP,Ok(first.clone()),Some((visit.clone(),mode)));
+                assert_eq!(read.as_deref(),Some(expected.as_str()));
+                assert!(Arc::ptr_eq(&ticket.unwrap(),&visit));
+                let text=shapes.iter().find_map(|shape|match &shape.shape{
+                    egui::Shape::Text(t) if t.galley.text()==expected=>{
+                        let rect=t.visual_bounding_rect();
+                        Some((rect,shape.clip_rect))
+                    }
+                    _=>None,
+                }).expect("real rendered local preview text");
+                assert!(text.1.expand(1.).contains_rect(text.0),"complete wrapped preview stays in its paint clip");
+                assert!(feature.is_some_and(|r|r.top()>=text.0.bottom()),"Features must follow preview height");
+                assert_eq!(bp.page(),Page::Game(APP));
+            }
+            // A volume swap and tool/settings binding change cannot revive the
+            // previous worker's result, even if it says Official Steam.
+            let old=client::LaunchMode::OfficialSteam{anti_cheat:"Old mount".into()};
+            app.local.scanned_volume_gen+=1;app.local_rev+=1;
+            let (pending,next,_,_)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((visit.clone(),old.clone())));
+            assert_eq!(pending.as_deref(),Some(detail_copy_preview(None).as_str()));
+            let next=next.unwrap();assert!(!Arc::ptr_eq(&next,&visit));
+            let record_key=Id::unique(("game-info-current-install-preview",ctx.viewport_id()));
+            let record=ctx.data(|d|d.get_temp::<DetailLaunchPreviewVisit>(record_key)).unwrap();
+            let mut changed=record.binding.clone();changed.preferences=changed.preferences.wrapping_add(1);
+            let next_frame=record.frame+1;
+            assert!(!Arc::ptr_eq(&detail_preview_ticket(Some(record),changed,next_frame).ticket,&next));
+
+            let (bad,ticket,_,_)=frame(&mut bp,&mut app,APP,Err(StorageError::LibraryChanged),Some((next.clone(),old.clone())));
+            assert!(ticket.is_none());
+            assert_eq!(bad,Some(detail_copy_preview(Some(&client::LaunchMode::NoSteam{
+                reason:"Storage changed. Select the library again.".into()}))));
+            app.state.apply(&client::Event::Link(client::Link::Offline));
+            assert!(frame(&mut bp,&mut app,APP,Ok(second.clone()),None).0.is_none());
+            login(&mut app.state,8,42,APP,"game");
+            let (pending,other,_,_)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((next,old.clone())));
+            assert_eq!(pending.as_deref(),Some(detail_copy_preview(None).as_str()));
+            let other=other.unwrap();
+            app.state.apply(&client::Event::CurrentCatalogLicense(client::CurrentCatalogLicense{
+                owner:8,epoch:42,turn:2,apps:None
+            }));
+            assert!(frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((other.clone(),old.clone()))).0.is_none());
+            login(&mut app.state,8,43,APP,"game");
+            let (pending,other,_,_)=frame(&mut bp,&mut app,APP,Ok(second.clone()),None);
+            assert_eq!(pending.as_deref(),Some(detail_copy_preview(None).as_str()));
+            let other=other.unwrap();
+            bp.steam_detail_tab=DetailTab::Activity;
+            assert!(frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((other.clone(),old.clone()))).0.is_none());
+            bp.steam_detail_tab=DetailTab::GameInfo;
+            let (pending,after_tab,_,_)=frame(&mut bp,&mut app,APP,Ok(second.clone()),Some((other.clone(),old.clone())));
+            assert_eq!(pending.as_deref(),Some(detail_copy_preview(None).as_str()));
+            assert!(!Arc::ptr_eq(&after_tab.unwrap(),&other));
+
+            for (id,kind) in [(APP,"music"),(0x8000_002a,"game")]{
+                login(&mut app.state,8,43,id,kind);
+                let mut row=copy.clone();row.app_id=id;
+                app.local.games=vec![row.clone()];app.local.installations=vec![row];
+                bp.open(Page::Game(id),99.);bp.steam_detail_tab=DetailTab::GameInfo;
+                let (hidden,visit,_,_)=frame(&mut bp,&mut app,id,Ok(second.clone()),None);
+                assert!(hidden.is_none()&&visit.is_none(),"soundtrack/shortcut have no personal route preview");
+            }
+        }
+        #[cfg(not(all(target_os="linux",target_arch="aarch64")))]
+        {
+            let mut result=None;
+            let mut actions=Vec::new();
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),focused:true,..Default::default()},|ui|{
+                let mut f=Frame{app:&mut app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,pad:24.,now:2.,
+                    x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                let model=build_game_detail_model(&mut bp,ui,&mut f,APP);
+                result=model.install_launch_preview.clone();
+            });
+            textures.finish(&mut out);
+            assert!(result.is_none(),"non-native never projects an installed personal route");
+            while commands.try_recv().is_ok(){}
+        }
+    }
+    println!("{DONE}");
 }
 
 /// This projection receives only the already-admitted current Store details.
@@ -13147,6 +13472,9 @@ pub(crate) fn apply_game_detail_action(
     action: super::steam_ui::detail::GameDetailAction,
 ) {
     use super::steam_ui::detail::GameDetailAction;
+    if let GameDetailAction::OpenInfoFeature(route)=&action {
+        if !super::steam_ui::detail::consume_game_info_feature(bp,ui,f,id,*route){return;}
+    }
     let original_cancel = if matches!(action, GameDetailAction::PrimaryCta | GameDetailAction::OpenStorePage) {
         let receipt = super::steam_ui::detail::take_primary_release(ui);
         let current = detail_primary_scope(bp, f, id);
@@ -13367,7 +13695,7 @@ fn dispatch_game_detail_action(
                 );
             }
         }
-        GameDetailAction::OpenProperties => {
+        GameDetailAction::OpenInfoFeature(super::steam_ui::detail::GameInfoFeature::Properties) => {
             if !soundtrack {
                 bp.manage.property_tab = super::steam_ui::game_menus::GamePropertiesTab::General;
                 bp.open(Page::GameManage(id), f.now);
@@ -13391,10 +13719,11 @@ fn dispatch_game_detail_action(
                 bp.open(Page::StoreApp(parent), f.now);
             }
         }
-        GameDetailAction::OpenStorePage => {
+        GameDetailAction::OpenStorePage
+        | GameDetailAction::OpenInfoFeature(super::steam_ui::detail::GameInfoFeature::Store) => {
             bp.open(Page::StoreApp(id), f.now);
         }
-        GameDetailAction::OpenSupport => {
+        GameDetailAction::OpenInfoFeature(super::steam_ui::detail::GameInfoFeature::Support) => {
             if !f.app.demo && id != 0 && f.app.state.steam_id != 0 {
                 bp.open(Page::Support(f.app.state.steam_id, Some(id)), f.now);
             }

@@ -32,6 +32,15 @@ pub(crate) fn preview(mode: Option<&LaunchMode>) -> String {
     }
 }
 
+/// The current-copy native Game Info uses the same existing launch wording,
+/// but a bounded passive reading surface. A cold/stale observation is never a
+/// failure or a successful launch. Preserve localized known reasons and trim
+/// control/directional formatting from any local opaque diagnostic text.
+pub(crate) fn detail_copy_preview(mode:Option<&LaunchMode>)->String {
+    preview(mode).chars().filter(|c|!c.is_control() && !matches!(c,
+        '\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')).take(1024).collect()
+}
+
 /// Only known local preflight contracts may select a recovery destination.
 /// This is presentation data, never permission to launch, reset, or install.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,6 +138,16 @@ fn pending() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_game_info_launch_preview_keeps_current_wording_and_bounds_opaque_text() {
+        let known=LaunchMode::OfficialSteam{anti_cheat:"Synthetic".into()};
+        assert_eq!(detail_copy_preview(Some(&known)),preview(Some(&known)));
+        assert_eq!(detail_copy_preview(None),preview(None));
+        let noisy=LaunchMode::NoSteam{reason:format!("{}\u{202e}\u{0000}","x".repeat(1600))};
+        let text=detail_copy_preview(Some(&noisy));
+        assert!(text.chars().count()<=1024 && !text.chars().any(|c|c.is_control()||c=='\u{202e}'));
+    }
 
     #[test]
     fn local_failures_keep_their_reason() {
