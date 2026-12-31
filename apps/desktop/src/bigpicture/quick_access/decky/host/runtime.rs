@@ -8557,6 +8557,7 @@ mod tests {
             wheel: None,
             ctx: egui::Context::default(),
             loopback_view: None,
+            loopback_return: None,
         };
         assert!(host.back_pressure_until.is_none());
         assert!(host.telemetry_retry_at.is_none());
