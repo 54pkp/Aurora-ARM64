@@ -1172,11 +1172,11 @@ mod tests {
         let ctx=test_context();
         let mut textures = FrameTextures::default();
         let mut prior=None;
-        for (state,failure,can_calibrate) in [
-            (CalibrationState::Idle,None,true),
-            (CalibrationState::Sampling{collected:3,target:120,rejected_spikes:0},None,true),
-            (CalibrationState::Cancelled,Some(super::super::MotionFailure::TimedOut),false),
-            (CalibrationState::Cancelled,Some(super::super::MotionFailure::TimedOut),true),
+        for (state, failure, can_calibrate, clickable) in [
+            (CalibrationState::Idle, None, true, true),
+            (CalibrationState::Sampling { collected: 3, target: 120, rejected_spikes: 0 }, None, true, false),
+            (CalibrationState::Cancelled, Some(super::super::MotionFailure::TimedOut), false, false),
+            (CalibrationState::Cancelled, Some(super::super::MotionFailure::TimedOut), true, true),
         ] {
             let cal=controls.gyro.as_mut().unwrap();
             cal.state=state;cal.failure=failure;cal.can_calibrate=can_calibrate;
@@ -1190,8 +1190,14 @@ mod tests {
                 assert!(!status.intersects(bias));
             });
             textures.finish(&mut out);
-            let rect=ctx.read_response(Id::unique("calibrate-gyro-drift")).unwrap().rect;
-            assert!(screen.contains_rect(rect));
+            // Sampling keeps the label in place but must retire the old click
+            // immediately. Retry can reclaim it only after live input returns.
+            let widget = crate::test_textures::last_pass_widget(&ctx, Id::unique("calibrate-gyro-drift"))
+                .expect("gyro action stays registered in every phase");
+            let rect = widget.rect;
+            assert!(widget.visible && rect.is_positive() && screen.contains_rect(rect));
+            assert_eq!(widget.interact_rect, rect);
+            assert_eq!(widget.enabled && widget.sense.senses_click(), clickable);
             if let Some(prior)=prior { assert_eq!(rect,prior); }
             prior=Some(rect);
         }
