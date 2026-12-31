@@ -5653,6 +5653,7 @@ pub(in crate::bigpicture) struct Gallery {
     // Carries only the exact previous version across superseded tab/sort
     // scans in this Gallery scope, never an old album, pixels or action grant.
     pending_filter_rebind: Option<FilterVersionRebind>,
+    personal_count_ticket: Option<super::personal_media_return::Ticket>,
     pending_viewer: Option<PendingViewer>,
     viewer_index: Option<ViewerIndex>,
     viewer_previous: Option<ViewerCachedTexture>,
@@ -8116,6 +8117,16 @@ impl Gallery {
             return;
         }
         let fresh = !self.same_scope(app, id);
+        if self.pending.is_none() && self.personal_count_ticket.take().is_some()
+            || self.refresh || fresh || toggle || cycle_sort
+            || set_tab.is_some_and(|tab| tab != self.tab)
+            || self.step != 0 || self.page_step != 0 || self.select_index.is_some()
+            || self.has_open_confirm() || self.media_modal_open() || self.fullscreen
+            || self.shared || self.storage_visit.is_some() || self.explicit_replay.is_some()
+            || !is_steam_skin(ctx) {
+            self.personal_count_ticket = None;
+            super::personal_media_return::invalidate(ctx, app, id, self.preview_visit);
+        }
         // The visible index is not an asynchronous selection ticket. Freeze
         // its qualified path and stamp before installing any worker reply.
         let steam = is_steam_skin(ctx);
@@ -8283,6 +8294,11 @@ impl Gallery {
             None => None,
         };
         if let Some((mut result, proof)) = scan {
+            if let Some(ticket) = self.personal_count_ticket.take() {
+                // This observation is about the existing worker's read outcome,
+                // not Album rows, selected items, receipts, or media duration.
+                super::personal_media_return::finished(ctx, app, id, self.preview_visit, ticket, result.is_ok());
+            }
             // A rescan may reorder rows or replace the directory witnesses.
             // Only the ordinary scan result can earn a fresh shown texture.
             self.viewer_previous = None;
@@ -8557,6 +8573,18 @@ impl Gallery {
         let filter_rebind = self.pending_filter_rebind.clone();
         let (tx, rx) = oneshot::channel::<Reply>();
         self.pending = Some(rx);
+        self.personal_count_ticket = if steam && !front && !shared && id != 0 && passive
+            && explicit.is_none() && arrival.is_none() && self.storage_visit.is_none()
+            && option_snapshot.is_none() && fast.is_none() && !self.media_modal_open() {
+            use super::personal_media_return::Source;
+            let source = match tab {
+                MediaTab::All => Source::All, MediaTab::Screenshots => Source::Screenshots, MediaTab::Clips => Source::Clips,
+            };
+            super::personal_media_return::started(ctx, app, id, self.preview_visit, source)
+        } else {
+            super::personal_media_return::invalidate(ctx, app, id, self.preview_visit);
+            None
+        };
         self.pending_viewer = if front {
             viewer_scope.clone().map(|scope| PendingViewer { scope, destination: destination.clone() })
         } else { None };
