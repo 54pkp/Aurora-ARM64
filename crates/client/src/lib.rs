@@ -4280,6 +4280,25 @@ impl VoiceRooms {
         let lease = groups.voice_room_lease(group, room).filter(|lease| *lease != 0)?;
         Some(model::voice::VoiceRoomTicket { session: expected, group, room, lease })
     }
+    fn room_member_count(&self, ticket: model::voice::VoiceRoomTicket, observed: &model::ChatRoomChannel)
+        -> Option<usize>
+    {
+        let lock = self.0.lock().ok()?;
+        let (actual, groups) = lock.as_ref()?;
+        if !ticket.identifies(*actual) { return None; }
+        groups.voice_room_member_count(ticket, observed)
+    }
+
+    fn group_member_count(&self, expected: model::voice::VoiceSessionScope, observed: &model::ChatGroup)
+        -> Option<usize>
+    {
+        if expected.account == 0 || expected.epoch == 0 || observed.id == 0 { return None; }
+        let lock = self.0.lock().ok()?;
+        let (actual, groups) = lock.as_ref()?;
+        if *actual != expected { return None; }
+        groups.voice_group_member_count(observed.id, &observed.rooms)
+    }
+
     pub(crate) fn matches(&self, ticket: model::voice::VoiceRoomTicket) -> bool {
         self.ticket(ticket.session, ticket.group, ticket.room) == Some(ticket)
     }
@@ -5464,6 +5483,40 @@ impl Client {
         -> Option<model::voice::VoiceRoomTicket> {
         self.voice_rooms.ticket(expected, group, room)
     }
+    /// Read-only count: the current lease, exact roster version and observed
+    /// membership must all match. A missing proof is None, not zero.
+    pub fn voice_room_member_count(&self, ticket: model::voice::VoiceRoomTicket,
+        observed: &model::ChatRoomChannel) -> Option<usize> {
+        self.voice_rooms.room_member_count(ticket, observed)
+    }
+
+    /// Deduplicate across every currently admitted room in one atomic registry
+    /// read; a partially applied State is unknown, not a partial total.
+    pub fn voice_group_member_count(&self, expected: model::voice::VoiceSessionScope,
+        observed: &model::ChatGroup) -> Option<usize> {
+        self.voice_rooms.group_member_count(expected, observed)
+    }
+
+    #[cfg(feature = "desktop-chat-roster-test")]
+    #[doc(hidden)]
+    pub fn test_publish_voice_roster(&self, session: model::voice::VoiceSessionScope,
+        groups: Vec<model::ChatGroup>) -> Option<Event> {
+        // A synthetic custom-channel Client cannot enqueue actual scoped joins
+        // or other Engine operations; never install a fixture on a real actor.
+        if !matches!(&self.tx, ClientTx::Custom(_)) || session.account == 0 || session.epoch == 0 { return None; }
+        let mut lock = self.voice_rooms.0.lock().ok()?;
+        let actor = if let Some((actual, registry)) = lock.as_ref() && *actual == session {
+            registry.clone()
+        } else {
+            if let Some((_, old)) = lock.take() { old.retire(); }
+            let actor = chat_groups::ActiveGroups::default();
+            *lock = Some((session, actor.clone()));
+            actor
+        };
+        drop(lock);
+        actor.test_voice_roster_event(groups)
+    }
+
     /// Submit this exact call generation. None means the command was not
     /// queued. A returned receipt observes only this submission, never a
     /// generic voice diagnostic or the outcome of a subsequent retry.

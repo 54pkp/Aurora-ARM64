@@ -35,9 +35,13 @@ impl JoinNotice {
 pub(super) struct Room {
     pub(super) id: u64,
     pub(super) name: String,
+    // Raw normalized State count for narrow existing geometry tests only.
+    // Production captions must use the live corroborated count below.
+    #[cfg(test)]
     pub(super) members: usize,
 }
 
+#[cfg(test)]
 fn member_count(ids: &[u32]) -> usize {
     // These are account IDs, not SteamIDs or media SSRCs.
     ids.iter().copied().filter(|id| *id != 0).collect::<std::collections::HashSet<_>>().len()
@@ -134,6 +138,7 @@ pub(super) fn room_display_name(room: &model::ChatRoomChannel) -> String {
 fn visible_rooms(group: &model::ChatGroup) -> Vec<Room> {
     crate::bigpicture::steam_ui::unique_group_voice_channels(group).map(|room| Room {
         id: room.id, name: room_display_name(room),
+        #[cfg(test)]
         members: member_count(&room.members_in_voice),
     }).collect()
 }
@@ -264,6 +269,7 @@ pub(in crate::bigpicture) fn live_voice_room(
 fn entry_with_rooms(
     state: &State, group: u64,
     mut live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool,
+    group_count: impl FnOnce(model::voice::VoiceSessionScope, &model::ChatGroup) -> Option<usize>,
 ) -> Option<GroupEntry> {
     use crate::bigpicture::steam_ui::{self, VoiceNoticeKey};
     use model::voice::CallTarget;
@@ -309,20 +315,22 @@ fn entry_with_rooms(
     let Some(session) = steam_ui::voice_session(state) else {
         return Some(GroupEntry { subtitle: None });
     };
-    let live: Vec<_> = steam_ui::unique_group_voice_channels(roster)
-        .filter(|channel| live_room(session, group, channel.id)).collect();
-    let subtitle = if live.is_empty() {
+    let live = steam_ui::unique_group_voice_channels(roster)
+        .any(|channel| live_room(session, group, channel.id));
+    let subtitle = if !live {
         Some(i18n::t!("Voice session unavailable").to_owned())
     } else {
-        let members = live.into_iter().flat_map(|channel| channel.members_in_voice.iter().copied())
-            .filter(|id| *id != 0).collect::<std::collections::HashSet<_>>().len();
-        (members > 0).then(|| i18n::t!("{n} in voice channels", n = members).to_string())
+        // A current join lease does not prove current membership. Count all
+        // presently admitted rooms only when the actor corroborates this
+        // exact State roster, including explicit zero.
+        group_count(session, roster).map(|members| i18n::t!("{n} in voice channels", n = members).to_string())
     };
     Some(GroupEntry { subtitle })
 }
 
 pub(super) fn entry(state: &State, client: &client::Client, group: u64) -> Option<GroupEntry> {
-    entry_with_rooms(state, group, |session, group, room| live_voice_room(client, session, group, room))
+    entry_with_rooms(state, group, |session, group, room| live_voice_room(client, session, group, room),
+        |session, roster| client.voice_group_member_count(session, roster))
 }
 
 /// An exact existing group visit may present transport status after its
@@ -378,6 +386,83 @@ pub(super) fn show(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, gr
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    // Existing media/navigation tests synthesize their own known room set.
+    // Supply its explicit trusted fixture count separately from the mocked
+    // admission lease; production uses the real corroborating registry API.
+    fn fixture_entry_with_rooms(state: &State, group: u64,
+        live_room: impl FnMut(model::voice::VoiceSessionScope, u64, u64) -> bool)
+        -> Option<GroupEntry> {
+        let live_room = std::cell::RefCell::new(live_room);
+        super::entry_with_rooms(state, group,
+            |s,g,r| (live_room.borrow_mut())(s,g,r),
+            |session, roster| {
+                let members: std::collections::HashSet<_> =
+                    crate::bigpicture::steam_ui::unique_group_voice_channels(roster)
+                    .filter(|r| (live_room.borrow_mut())(session, roster.id, r.id))
+                    .flat_map(|r| r.members_in_voice.iter().copied()).filter(|id| *id != 0).collect();
+                Some(members.len())
+            })
+    }
+
+    #[test]
+    fn w53_group_voice_count_requires_current_state_readback_under_same_lease() {
+        use model::{ChatGroup, ChatRoomChannel, voice::VoiceSessionScope};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let session = VoiceSessionScope { account: 7, epoch: 8 };
+        let room = |id, members| ChatRoomChannel { id, voice_allowed:true, members_in_voice:members,
+            ..Default::default() };
+        let groups = |members| vec![
+            ChatGroup { id:22, rooms:vec![room(8,members),room(9,vec![2,2,0])], ..Default::default() },
+            ChatGroup { id:23, rooms:vec![room(8,vec![55])], ..Default::default() },
+        ];
+        let mut state = State::default();
+        state.link=client::Link::Online;
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=session.account;
+        state.voice_session_scope=Some(session);
+        let subtitle = |state:&State, group| super::entry(state,&client,group).unwrap().subtitle;
+        let first=client.test_publish_voice_roster(session, groups(vec![1,1,2,0])).unwrap();
+        state.apply(&first);
+        let original = client.voice_room_ticket(session,22,8).unwrap();
+        assert_eq!(subtitle(&state,22),Some(i18n::t!("{n} in voice channels",n=2).to_string()));
+        assert_eq!(subtitle(&state,23),Some(i18n::t!("{n} in voice channels",n=1).to_string()));
+        let old=state.chat_groups[&22].clone();
+        let next=client.test_publish_voice_roster(session,groups(vec![8,0,8])).unwrap();
+        assert_eq!(client.voice_room_ticket(session,22,8),Some(original));
+        // Actor already captured a different roster, State hasn't applied it.
+        assert_eq!(subtitle(&state,22),None);
+        assert_eq!(client.voice_room_member_count(original,&old.rooms[0]),None);
+        state.apply(&next);
+        assert_eq!(subtitle(&state,22),Some(i18n::t!("{n} in voice channels",n=2).to_string()));
+        assert_eq!(client.voice_room_member_count(original,&state.chat_groups[&22].rooms[0]),Some(1));
+        // Even an identical roster on same ID re-entry cannot reuse a version.
+        let leave=client.test_publish_voice_roster(session, vec![]).unwrap();
+        let rejoin=client.test_publish_voice_roster(session,groups(vec![8,0,8])).unwrap();
+        let fresh=client.voice_room_ticket(session,22,8).unwrap();
+        assert_ne!(fresh,original);
+        assert_eq!(subtitle(&state,22),None);
+        state.apply(&leave);
+        state.apply(&rejoin);
+        assert_eq!(subtitle(&state,22),Some(i18n::t!("{n} in voice channels",n=2).to_string()));
+        assert_eq!(client.voice_room_member_count(original,&state.chat_groups[&22].rooms[0]),None);
+        let empty=client.test_publish_voice_roster(session,vec![
+            ChatGroup{id:22,rooms:vec![room(8,Vec::new())],..Default::default()}
+        ]).unwrap();
+        assert_eq!(subtitle(&state,22),None);
+        state.apply(&empty);
+        assert_eq!(subtitle(&state,22),Some(i18n::t!("{n} in voice channels",n=0).to_string()));
+        // Same room/node under a new account/epoch is not a State receipt.
+        let other=VoiceSessionScope { account:9,epoch:10 };
+        let _=client.test_publish_voice_roster(other,groups(Vec::new())).unwrap();
+        assert_eq!(client.voice_room_member_count(fresh,&state.chat_groups[&22].rooms[0]),None);
+        assert_eq!(subtitle(&state,22),Some(i18n::t!("Voice session unavailable").to_owned()));
+        assert!(rx.try_recv().is_err(),"readout cannot submit a voice operation");
+    }
+
+
     #[test]
     fn w52_group_member_scroll_aliases_serialize_no_identity_and_survive_reorder() {
         use super::member_labels;
@@ -554,11 +639,11 @@ mod tests {
         let room = |id, people| ChatRoomChannel { id, voice_allowed:true, members_in_voice:people, ..Default::default() };
         state.chat_groups.insert(22, ChatGroup { id:22,
             rooms: vec![room(8,vec![1,2,2]),room(9,vec![2,3])], ..Default::default() });
-        let entry = |state:&client::State, group| super::entry_with_rooms(state, group,
+        let entry = |state:&client::State, group| fixture_entry_with_rooms(state, group,
             |s,g,r| s == session && g == 22 && r == 8);
         assert_eq!(entry(&state,22).unwrap().subtitle,
             Some(i18n::t!("{n} in voice channels",n=2).to_string()));
-        assert_eq!(super::entry_with_rooms(&state,22,|_,_,_|false).unwrap().subtitle.as_deref(),
+        assert_eq!(fixture_entry_with_rooms(&state,22,|_,_,_|false).unwrap().subtitle.as_deref(),
             Some(i18n::t!("Voice session unavailable")));
         state.voice_call_scope = Some(scope);
         state.voice.call = Some(Call { target, phase:CallPhase::Connecting, people:Vec::new(),
@@ -610,7 +695,7 @@ mod tests {
         state.voice_call_scope = Some(VoiceCallScope { session, generation: 1, target });
         state.voice.call = Some(Call { target, phase: CallPhase::InCall, people: vec![],
             muted: true, deaf: true, mic_problem: None, speaker_problem: None });
-        let subtitle = |s: &client::State, group| super::entry_with_rooms(s, group,
+        let subtitle = |s: &client::State, group| fixture_entry_with_rooms(s, group,
             |owner, current, room| owner == session && current == group && room == 8)
             .unwrap().subtitle.unwrap();
         let ours = subtitle(&state, 22);
@@ -622,7 +707,7 @@ mod tests {
         state.chat_groups.get_mut(&22).unwrap().rooms.clear();
         assert_eq!(subtitle(&state, 22), i18n::t!("In voice chat"));
         state.link = client::Link::Offline;
-        assert!(super::entry_with_rooms(&state, 22, |_, _, _| false).is_none());
+        assert!(fixture_entry_with_rooms(&state, 22, |_, _, _| false).is_none());
     }
 
     fn w52_room_mic_status_fixture() -> (client::State, model::voice::VoiceSessionScope) {
@@ -651,7 +736,7 @@ mod tests {
     fn w52_room_mic_status_retains_independent_fault_mute_and_output_only_for_current_call() {
         use model::voice::{CallPhase, VoiceSessionScope};
         let (mut state, session) = w52_room_mic_status_fixture();
-        let entry = |state: &client::State, group| super::entry_with_rooms(state, group,
+        let entry = |state: &client::State, group| fixture_entry_with_rooms(state, group,
             |owner, current, room| owner == session && current == group && room == 8);
         let subtitle = |state: &client::State, group| entry(state, group).unwrap().subtitle.unwrap();
         let mic = i18n::t!("Microphone unavailable");
@@ -698,7 +783,7 @@ mod tests {
         let muted = i18n::t!("Muted");
         assert_eq!(read(&state, true).unwrap().mic_label(), format!("{mic} · {muted}"));
         assert_eq!(read(&state, true).unwrap().playback_label(), i18n::t!("Speakers unavailable"));
-        let stale_roster = super::entry_with_rooms(&state, 22, |_, _, _| false).unwrap();
+        let stale_roster = fixture_entry_with_rooms(&state, 22, |_, _, _| false).unwrap();
         assert_eq!(stale_roster.subtitle.as_deref(), Some(i18n::t!("In voice chat")));
         assert!(read(&state, false).is_none(), "a retired lease retains no device or speaking state");
         let rooms = &mut state.chat_groups.get_mut(&22).unwrap().rooms;
@@ -847,7 +932,7 @@ mod tests {
         use egui::{Color32, Id, Pos2, Rect, Shape, vec2};
         use ui::{icons, widgets as w};
         let (state, _) = w52_room_mic_status_fixture();
-        let subtitle = super::entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
+        let subtitle = fixture_entry_with_rooms(&state, 22, |_, _, _| true).unwrap().subtitle.unwrap();
         let mic = i18n::t!("Microphone unavailable");
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -896,7 +981,7 @@ mod tests {
         assert_eq!(super::transport_stage(&state,expected,22),None);
         state.link=client::Link::Reconnecting {attempt:1,retry_in:2};
         assert_eq!(super::transport_stage(&state,expected,22),Some(i18n::t!("Reconnecting…")));
-        assert!(super::entry_with_rooms(&state,22,|_,_,_|panic!("offline cannot obtain a room ticket")).is_none());
+        assert!(fixture_entry_with_rooms(&state,22,|_,_,_|panic!("offline cannot obtain a room ticket")).is_none());
         state.link=client::Link::Offline;
         assert_eq!(super::transport_stage(&state,expected,22),Some(i18n::t!("Offline")));
         assert_eq!(super::transport_stage(&state,expected,0),None);
@@ -965,7 +1050,7 @@ mod tests {
         assert!(friend_media.party_roster(&state, friend_scope).is_empty(),
             "friend call never inherits group party roster");
         // Group entry reverts to passive channel count rather than active call status.
-        assert_eq!(super::entry_with_rooms(&state, 22, live_room).unwrap().subtitle,
+        assert_eq!(fixture_entry_with_rooms(&state, 22, live_room).unwrap().subtitle,
             Some(i18n::t!("{n} in voice channels", n = 1).to_string()));
     }
 }

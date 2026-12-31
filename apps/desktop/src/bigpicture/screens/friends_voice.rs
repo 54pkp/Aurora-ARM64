@@ -4831,8 +4831,16 @@ fn keep_admission_origin(bp: &mut BigPicture, controls: &Controls, row: Id,
     true
 }
 
-fn room_member_caption(members: usize, current_ticket: bool) -> Option<String> {
-    current_ticket.then(|| t!("{n} people in voice", n = members).to_string())
+fn room_member_caption(members: Option<usize>) -> Option<String> {
+    members.map(|members| t!("{n} people in voice", n = members).to_string())
+}
+
+fn current_room_member_caption(state: &State, client: &client::Client, ticket: Option<VoiceRoomTicket>) -> Option<String> {
+    room_member_caption(ticket.and_then(|ticket| {
+        if !session_scope(state).is_some_and(|scope| ticket.identifies(scope)) { return None; }
+        let observed = super::group_voice::current_room(state, ticket.group, ticket.room)?;
+        client.voice_room_member_count(ticket, observed)
+    }))
 }
 
 pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, view: View) -> f32 {
@@ -5147,9 +5155,9 @@ pub(super) fn show_voice(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f
                     f.app.client.voice_room_ticket(session, group, room.id))
                     .filter(|ticket| current_room_ticket(state, &f.app.client, *ticket));
                 let key = room_row_id(controls.session, group, room.id, ticket);
-                // A cached group roster without the current unique room lease
-                // is not current membership (including after reconnect).
-                let members = room_member_caption(room.members, ticket.is_some());
+                // Even a current unique lease is not a current occupancy
+                // receipt while actor and State rosters are between frames.
+                let members = current_room_member_caption(state, &f.app.client, ticket);
                 let target = CallTarget::Room { group, room: room.id };
                 let ready = call_slot_empty(state) && ticket.is_some() && controls.requests.ordinary_ready();
                 let handoff = previous.as_ref().and_then(|(focus, receipt)| {
@@ -9092,8 +9100,48 @@ mod tests {
         assert!(route_visible(&state,view,session,Intent::Scoped(replacement,VoiceOp::SetDeaf(true)),|_|false).is_none());
         assert!(route_visible(&state,view,session,Intent::Scoped(replacement,VoiceOp::Leave),|_|false).is_some());
         assert!(route_visible(&state,view,session,Intent::Scoped(replacement,VoiceOp::SetMuted(true)),|_|false).is_some());
-        assert_eq!(room_member_caption(7,false),None);
-        assert_eq!(room_member_caption(7,true),Some(t!("{n} people in voice",n=7).to_string()));
+        assert_eq!(room_member_caption(None),None);
+        assert_eq!(room_member_caption(Some(7)),Some(t!("{n} people in voice",n=7).to_string()));
+        assert_eq!(room_member_caption(Some(0)),Some(t!("{n} people in voice",n=0).to_string()));
+    }
+
+    #[test]
+    fn w53_voice_room_caption_waits_for_exact_roster_receipt_not_newer_lease() {
+        use model::{ChatGroup, ChatRoomChannel};
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client=client::Client::from_sender(tx);
+        let session=VoiceSessionScope {account:7,epoch:9};
+        let group=|members| vec![ChatGroup{id:22,rooms:vec![ChatRoomChannel{id:8,voice_allowed:true,
+            members_in_voice:members,..Default::default()}],..Default::default()}];
+        let mut state=State::default();
+        state.link=client::Link::Online;
+        state.phase=client::state::Phase::LoggedIn;
+        state.steam_id=session.account;
+        state.voice_session_scope=Some(session);
+        let display=|s:&State,ticket| current_room_member_caption(s,&client,ticket);
+        state.apply(&client.test_publish_voice_roster(session,group(vec![4,4,0,5])).unwrap());
+        let first=client.voice_room_ticket(session,22,8).unwrap();
+        assert_eq!(display(&state,Some(first)),Some(t!("{n} people in voice",n=2).to_string()));
+        let next=client.test_publish_voice_roster(session,group(vec![])).unwrap();
+        assert_eq!(client.voice_room_ticket(session,22,8),Some(first));
+        assert_eq!(display(&state,Some(first)),None);
+        state.apply(&next);
+        assert_eq!(display(&state,Some(first)),Some(t!("{n} people in voice",n=0).to_string()));
+        let leave=client.test_publish_voice_roster(session,vec![]).unwrap();
+        let again=client.test_publish_voice_roster(session,group(vec![])).unwrap();
+        let newer=client.voice_room_ticket(session,22,8).unwrap();
+        assert_ne!(newer,first);
+        assert_eq!(display(&state,Some(newer)),None);
+        state.apply(&leave);
+        state.apply(&again);
+        assert_eq!(display(&state,Some(newer)),Some(t!("{n} people in voice",n=0).to_string()));
+        assert_eq!(display(&state,Some(first)),None);
+        assert_eq!(display(&state,None),None);
+        // Duplicate roster row means no trustworthy State basis.
+        let duplicate=state.chat_groups[&22].rooms[0].clone();
+        state.chat_groups.get_mut(&22).unwrap().rooms.push(duplicate);
+        assert_eq!(display(&state,Some(newer)),None);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

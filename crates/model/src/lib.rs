@@ -2737,6 +2737,10 @@ pub struct ChatRoomChannel {
     pub name: String,
     pub voice_allowed: bool,
     pub members_in_voice: Vec<u32>,
+    /// In-memory actor receipt for this exact roster, separate from the room lease.
+    /// Zero is unknown; cached/deserialized snapshots can never acquire authority.
+    #[serde(skip)]
+    pub voice_roster_version: u64,
     pub sort_order: u32,
     pub time_last_message: u32,
     pub last_message: String,
