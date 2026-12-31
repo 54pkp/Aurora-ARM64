@@ -4948,10 +4948,10 @@ mod tests {
                             gap, fixed + first, 44.0, false);
                         assert!(short.source_strip.is_some() && tall.source_strip.is_none());
                     });
+                    textures.finish(&mut out);
                     let labels = [t!("Cloud saves"), t!("Local saves")];
                     assert!(labels.iter().all(|label| out.shapes.iter().any(|shape| matches!(&shape.shape,
                         egui::Shape::Text(text) if text.galley.text() == *label && !text.galley.elided))));
-                    textures.finish(&mut out);
                 }
             });
         }

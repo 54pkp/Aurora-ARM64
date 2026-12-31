@@ -7144,6 +7144,7 @@ mod tests {
                             if !coincident_confirm { assert_eq!(focus.current, Some(spec.cancel_id)); }
                         }
                     });
+                    textures.finish(&mut out);
                     if let Some((text, clip)) = out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(text) if text.galley.job.text == body => Some((text, shape.clip_rect)),
                         _ => None,
@@ -7152,7 +7153,6 @@ mod tests {
                         let tail = text.pos.y + text.galley.size().y;
                         tail_seen |= scroll.pos > 0.0 && tail > clip.top() && tail <= clip.bottom() + 1.0;
                     }
-                    textures.finish(&mut out);
                 }
                 assert!(tail_seen, "Page Down must expose the last disclosure line at {scale}");
                 assert_eq!(scroll.pos, 0.0, "Page Up must return to the start at {scale}");
@@ -7279,6 +7279,7 @@ mod tests {
                         true, true, true, s, ConfirmPresentation::Standard, false);
                     assert!(!result.confirm_activated);
                 });
+                textures.finish(&mut out);
                 for label in [&spec.cancel_label, &spec.confirm_label] {
                     let found = out.shapes.iter().find_map(|shape| match &shape.shape {
                         egui::Shape::Text(t) if t.galley.job.text.as_str() == label.as_str() => Some(t),
@@ -7287,7 +7288,6 @@ mod tests {
                     assert!(!found.galley.elided);
                     assert!(row.expand(1.).contains_rect(Rect::from_min_size(found.pos, found.galley.size())));
                 }
-                textures.finish(&mut out);
             }
         }
     }
