@@ -1203,6 +1203,9 @@ pub(in crate::bigpicture::settings) const OS_REVIEW_ROW: &str = "sys-os-review-r
 fn os_check_row_id() -> Id { Id::unique(("bp-set-row", SYSTEM, OS_CHECK_ROW)) }
 fn os_check_dismiss_id() -> Id { Id::unique("sys-os-check-failure-dismiss") }
 fn os_check_back_id() -> Id { Id::unique("sys-os-check-failure-back") }
+fn os_check_failure_dialog_id(viewport: egui::ViewportId) -> Id {
+    Id::unique(("sys-os-check-failure", viewport))
+}
 
 pub(in crate::bigpicture::settings) fn consume_os_check_back(bp: &mut BigPicture) -> bool {
     if bp.settings.section != SYSTEM || !listed_dropdown_root(bp)
@@ -1317,7 +1320,7 @@ fn show_os_check_failure_with(
         "System update check failed", "Échec de la recherche de mises à jour", "Falló la búsqueda de actualizaciones",
         "Не удалось проверить обновления ОС", "检查系统更新失败",
     );
-    let dialog = egui::Modal::new(Id::unique(("sys-os-check-failure", ctx.viewport_id())))
+    let dialog = egui::Modal::new(os_check_failure_dialog_id(ctx.viewport_id()))
         .backdrop_color(Color32::from_black_alpha(180))
         .frame(egui::Frame::new().fill(steam_skin_settings::COLOR_CONTENT_BG)
             .corner_radius(CornerRadius::same(2)).inner_margin(egui::Margin::same(18)))
@@ -2025,9 +2028,15 @@ mod tests {
             // the independently still-failing dialog also supports real B.
             // 7/8 retire a shown failure across a visit change without
             // giving the retired visit's confirm or recovery to the new one.
-            for phase in 0..=8 {
+            // A new egui Area measures its geometry in an invisible pass.
+            // Drive the same failed attempt on that frame and its first paint,
+            // without advancing the provider's clock or issuing a second check.
+            let dialog_id = os_check_failure_dialog_id(egui::ViewportId::ROOT);
+            assert!(egui::AreaState::load(&ctx, dialog_id).is_none());
+            for (frame_index, phase) in [0, 0, 1, 2, 3, 4, 5, 6, 7, 8].into_iter().enumerate() {
+                let sizing_frame = frame_index == 0;
                 let when = base + Duration::from_secs(phase);
-                let now = 1.0 + phase as f64 / 30.0;
+                let now = 1.0 + frame_index as f64 / 30.0;
                 let mut seen = (false, false, None, false, false, None);
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     focused: true, time: Some(now), ..Default::default() }, |ui| {
@@ -2045,7 +2054,7 @@ mod tests {
                         // Real Settings Back owner, before rendering, as on the host.
                         seen.1 = consume_active_settings_back(&mut bp);
                     }
-                    if [0, 5, 7].contains(&phase) {
+                    if sizing_frame || [5, 7].contains(&phase) {
                         let mut model = lock(&shared);
                         model.last_frame = Some(ui.ctx().cumulative_frame_nr());
                         model.os_check = OsCheckFeedback::Checking(OsCheckAttempt {
@@ -2144,8 +2153,18 @@ mod tests {
                     let reason = if phase >= 5 { Lookup::TimedOut } else { Lookup::ProviderGone };
                     assert!(matches!(model.os_check, OsCheckFeedback::Failed { reason: r, .. } if r == reason));
                     let expected = os_lookup_note(reason);
-                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
-                        if t.galley.text() == expected && !t.galley.elided && entry.clip_rect.is_positive())));
+                    let rendered_reason = out.shapes.iter().any(|entry| matches!(&entry.shape,
+                        egui::Shape::Text(t) if t.galley.text() == expected && !t.galley.elided
+                            && entry.clip_rect.is_positive()));
+                    if phase == 0 {
+                        let measured = egui::AreaState::load(&ctx, dialog_id)
+                            .expect("the real failure modal must measure on its first frame");
+                        assert!(measured.rect().is_positive());
+                        assert_eq!(measured.interactable, !sizing_frame,
+                            "the sizing pass must not offer an interactive modal");
+                    }
+                    assert_eq!(rendered_reason, !sizing_frame,
+                        "failure text visibility in phase {phase} (sizing: {sizing_frame})");
                 } else {
                     assert_eq!(model.os_check, OsCheckFeedback::Idle);
                     assert_eq!(bp.settings.last_focus, (phase != 8).then_some(opener));
