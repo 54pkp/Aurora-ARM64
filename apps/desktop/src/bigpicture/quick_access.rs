@@ -4777,6 +4777,7 @@ pub struct QuickAccess {
     rail_icon_tweens: [Option<QamRailIconTween>; STEAM_RAIL_TABS_WITH_VOICE.len()],
     rail_presentation: rail::RailPresentation,
     stock_pan: super::focus::QamStockPan,
+    game_audio_pan: super::focus::QamStockPan,
     body_input_gate: QamBodyInputGate,
     scoped_input: QamPresentedGate<QamInputScope>,
     pending_sound: Option<Cue>,
@@ -4927,6 +4928,7 @@ impl QuickAccess {
             rail_icon_tweens: [None; STEAM_RAIL_TABS_WITH_VOICE.len()],
             rail_presentation: rail::RailPresentation::default(),
             stock_pan: Default::default(),
+            game_audio_pan: Default::default(),
             body_input_gate: QamBodyInputGate::default(),
             scoped_input: QamPresentedGate::default(),
             pending_sound: None,
@@ -8926,7 +8928,7 @@ fn show_with_geometry(
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
     let native_web_body_shield = false;
     let reopening = drawer.fence_reopen_paint(ui.ctx());
-    if outside && !drawer.stock_pan.owns_contact() && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
+    if outside && !drawer.stock_pan.owns_contact() && !drawer.game_audio_pan.owns_contact() && !reopening && !native_recalling && !settings_recalling && !preset_owns_frame && !native_web_body_shield
         && !drawer.pending.perf_battery_back && drawer.dismiss_outside(now, focused, editing)
     {
         if let Some(cue) = drawer.pending_sound.take() {
@@ -9232,7 +9234,8 @@ fn show_with_geometry(
             &mut header_ui,
             s,
             layout,
-            active && step_intent.is_none() && !drawer.stock_pan.owns_contact(),
+            active && step_intent.is_none() && !drawer.stock_pan.owns_contact()
+                && !drawer.game_audio_pan.owns_contact(),
             &palette,
             steam_rail_badges(&f.app.state),
             decky_update_dot,
@@ -9383,6 +9386,11 @@ fn show_with_geometry(
     let wheel_in_body = body_ui.rect_contains_pointer(viewport.intersect(body_ui.clip_rect()))
         && body_ui.input(|i| i.smooth_scroll_delta.y != 0.0);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let game_audio_child = steam_skin && !help_active && !voice_active
+        && active_section == Section::System && drawer.controls.game_audio_open();
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let game_audio_child = false;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let native_body_child = drawer.controls.game_audio_open() || drawer.qam_output.preview.is_some()
         || drawer.steam_recording.manual.review.is_some();
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -9403,9 +9411,29 @@ fn show_with_geometry(
     // prefix is already above the aperture; don't add a blank tail for it.
     let actual_aperture = viewport.intersect(body_ui.clip_rect()).intersect(body_ui.painter().clip_rect());
     let stock_owner = stock_owner.filter(|_| actual_aperture.is_finite() && actual_aperture.is_positive());
-    let pan_viewport = if stock_owner.is_some() { actual_aperture } else { viewport };
+    // The contained selector is a distinct pan owner, not a stock tab.
+    // Its raw contact may suppress dispatch without revoking the audio visit.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let child_pan_owner = host_controls::game_audio_scope_for(bp, f, body_ui.ctx(),
+        drawer.instance, drawer.visit, login, viewport,
+        game_audio_child && source_active && active && scoped_input_active && modal_clear
+            && !body_input_blocked && !animating && !header_close && !native_recalling
+            && !settings_recalling && logged_in && login != 0
+            && input.stick == 0.0 && !wheel_in_body)
+        .and_then(|scope| drawer.controls.game_audio_pan_owner(scope, game_instance,
+            current_wake_epoch(), &f.app.state, s.to_bits(), u32::from(ui_text_scale_pct)));
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let child_pan_owner = None;
+    let pan_viewport = if (stock_owner.is_some() || game_audio_child)
+        && actual_aperture.is_finite() && actual_aperture.is_positive()
+    { actual_aperture } else { viewport };
     let pan_inset = (pan_viewport.top() - viewport.top()).max(0.0);
-    let (pan_manual, pan_blocked) = drawer.stock_pan.frame(&body_ui, &mut section.focus, &mut section.scroll, body_clip, stock_owner);
+    let (stock_manual, stock_blocked) = drawer.stock_pan.frame(
+        &body_ui, &mut section.focus, &mut section.scroll, body_clip, stock_owner);
+    let (child_manual, child_blocked) = drawer.game_audio_pan.frame(
+        &body_ui, &mut section.focus, &mut section.scroll, actual_aperture, child_pan_owner);
+    let pan_manual = stock_manual || child_manual;
+    let pan_blocked = stock_blocked || child_blocked;
     let manual_scroll = !perf_owner_changed && !native_recalling && !settings_recalling && (pan_manual || input.stick != 0.0 || wheel_in_body);
     // Stock pan marks even an unshifted primary down/up as manual to stop
     // focus following the finger. Only a real/drained pan, wheel or stick
@@ -9413,7 +9441,10 @@ fn show_with_geometry(
     let perf_scroll_gesture = pan_blocked || input.stick != 0.0 || wheel_in_body;
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
-    let body_active = qam_body_input_active(&mut body_ui, active, pan_blocked || body_input_blocked || !scoped_input_active || perf_owner_changed);
+    // Preserve a valid child while its pointer is scrolling or being drained.
+    // A retired child's old release still gates the stock parent.
+    let body_active = qam_body_input_active(&mut body_ui, active,
+        (pan_blocked && !game_audio_child) || body_input_blocked || !scoped_input_active || perf_owner_changed);
     let mut close = header_close;
     let mut voice_origin = None;
     let mut soundtrack_opened = false;
@@ -9691,6 +9722,16 @@ fn show_with_geometry(
                     let mut system_action_admitted = settings_recalling;
                     #[cfg(all(target_os="linux",target_arch="aarch64"))]
                     let was_game_audio=drawer.controls.game_audio_open();
+                    // sync_audio_scope may genuinely retire the child before it
+                    // paints. Do not transfer that frame's input to stock rows.
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    let saved_rows_active = rows.active;
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    if game_audio_child && !was_game_audio {
+                        rows.focus.take_press();
+                        rows.focus.suppress_drawer_pointer();
+                        rows.active = false;
+                    }
                     let navigate = steam_quick_settings_rows(
                         &mut rows,
                         bp,
@@ -9706,6 +9747,8 @@ fn show_with_geometry(
                         &mut drawer.mic_gain_request,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         audio_ready,
+                        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                        child_pan_owner.is_some() && !(pan_blocked || wheel_in_body || input.stick != 0.0),
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                         &mut drawer.qam_output,
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -9724,6 +9767,8 @@ fn show_with_geometry(
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         &mut drawer.recording_notice,
                     );
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                    { rows.active = saved_rows_active; }
                     #[cfg(all(target_os="linux",target_arch="aarch64"))]
                     if let Some((recall,instance,wake))=drawer.controls.take_game_audio_return(){
                         drawer.audio_recall=Some(recall);
@@ -10097,6 +10142,7 @@ fn show_with_geometry(
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
     let pan_height = (height - pan_inset).max(0.0);
     if stock_owner.is_some() { drawer.stock_pan.measured(pan_height); }
+    if child_pan_owner.is_some() { drawer.game_audio_pan.measured(pan_height); }
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
         ui.ctx().request_repaint_after(wait);
     }
@@ -15459,6 +15505,8 @@ fn steam_quick_settings_rows(
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     audio_ready: bool,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    game_audio_gesture_allowed: bool,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_output: &mut QamOutputUi,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     qam_radio: &mut QamRadioUi,
@@ -15482,16 +15530,10 @@ fn steam_quick_settings_rows(
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     if controls.game_audio_open(){
         let game_instance=f.app.qam_identity_epochs().1;
-        let configure=super::qam_visible_configure_generation(&ctx,true);
-        let game_scope=(audio_ready&&input_clear&&!navigation_only&&bp.active&&bp.in_game_normal_play()
-            &&!f.app.demo&&!f.app.exiting&&!f.app.login.cancelling&&f.app.login.signing_in.is_none()
-            &&native_qam_uncovered(bp,&ctx)&&super::handoff::focused(&ctx)&&!ctx.will_discard()
-            &&configure.is_some()&&game_instance!=0).then_some(QuickSettingsDragScope{
-                account:f.app.state.steam_id,login,launch_epoch:f.app.state.launch_epoch,game:f.app.state.playing,
-                launch_revision:f.app.state.playing_revision,drawer:drawer_instance,visit:drawer_visit,page_visit:bp.page_focus_epoch,
-                configure,viewport:ctx.viewport_id(),pixels_per_point:ctx.pixels_per_point().to_bits(),bounds:viewport,
-            });
-        controls.draw_game_audio(rows,bp,f,game_scope,game_instance,current_wake_epoch(),audio_ready);
+        let game_scope=host_controls::game_audio_scope_for(bp, f, &ctx, drawer_instance,
+            drawer_visit, login, viewport, audio_ready && input_clear && !navigation_only);
+        controls.draw_game_audio(rows,bp,f,game_scope,game_instance,current_wake_epoch(),
+            audio_ready, game_audio_gesture_allowed);
         return false;
     }
     let _ = bp.settings.ensure_accessibility_loaded();
