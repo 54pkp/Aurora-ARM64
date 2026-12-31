@@ -7246,6 +7246,17 @@ fn m34q_updates_both_choices_validate_target_sibling_and_never_replay() {
             assert_eq!(n.displayed_value(live), displayed);
             assert_eq!(calls.get(), before + 1, "no implicit retry after a result");
         }
+        // A fresh explicit selection after refusal is a single retry. The
+        // already-effective choice and a stale pre-retry review are inert.
+        let before = calls.get();
+        assert_eq!(choose(Some(current), Some(current), 1, Refused).unwrap().status, Rejected);
+        assert_eq!(calls.get(), before + 1);
+        assert_eq!(choose(Some(current), Some(current), 1, Readback(Some(correct))).unwrap().status, SessionOnly);
+        assert_eq!(calls.get(), before + 2);
+        let applied = UpdatePolicyReview { auto: correct.0, background: correct.1, ..current };
+        assert_eq!(choose(Some(current), Some(applied), 1, Refused), None);
+        assert_eq!(choose(Some(applied), Some(applied), 1, Refused), None);
+        assert_eq!(calls.get(), before + 2);
     }
 }
 
@@ -7422,7 +7433,7 @@ fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verifi
     };
     let scope = Id::new("update-receipt-paint-scope");
     for (kind, pair) in [(AutoUpdate, (1, 0)), (BackgroundDownloads, (0, 1))] {
-        for (scale, width) in [(1.0_f32, 500.0), (1.5_f32, 330.0)] {
+        for (scale, width) in [(1.0_f32, 500.0), (1.5_f32, 330.0), (1.5_f32, 500.0)] {
             for (attempt, live) in [
                 (UpdateApplyAttempt::Refused, 0),
                 (UpdateApplyAttempt::Readback(Some(old.raw())), 0),
@@ -7467,14 +7478,89 @@ fn m34q_updates_actual_selectors_paint_old_value_and_retry_or_session_not_verifi
                 let shape = |content: &str| out.shapes.iter().find_map(|item| {
                     if let egui::Shape::Text(text) = &item.shape && text.galley.job.text == content {
                         assert!(!text.galley.elided);
-                        return Some(Rect::from_min_size(text.pos, text.galley.size()));
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(item.clip_rect.contains_rect(rect));
+                        return Some(rect);
                     }
                     None
                 }).expect("complete receipt paint");
                 let value_rect = shape(&value);
                 let subtitle_rect = shape(&subtitle);
                 assert!(value_rect.bottom() < subtitle_rect.top());
+                assert!(subtitle_rect.top() - value_rect.bottom() >= 4.0 * scale);
                 assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
+                let well = ctx.read_response(row).unwrap().interact_rect;
+                assert!(well.contains_rect(value_rect) && well.contains_rect(subtitle_rect));
+                assert_eq!(bottom, well.bottom() + 12.0 * scale);
+            }
+        }
+    }
+}
+
+#[test]
+fn m37u_update_selector_short_stack_measured_gap_at_both_scales() {
+    // The original fixed centers overlap at 100% and just touch at 150%
+    // for the observed synthetic galley heights. Neither is an adequate gap.
+    let normal = WideBody { top: 20.0, unit: 1.0 };
+    let large = WideBody { top: 20.0, unit: 1.5 };
+    assert!(!compact_update_selector_has_gap(normal, 21.0, 16.0)); // -0.5 pt
+    assert!(!compact_update_selector_has_gap(large, 31.0, 23.0)); // zero
+    assert!(!compact_update_selector_has_gap(normal, 15.0, 15.0)); // positive but < 4 pt
+    assert!(compact_update_selector_has_gap(normal, 14.0, 14.0)); // exactly 4 pt
+    assert!(compact_update_selector_has_gap(normal, 12.0, 12.0));
+    assert!(compact_update_selector_has_gap(large, 18.0, 18.0));
+    let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(840.0, 840.0));
+    let clip = screen.shrink(8.0);
+    for kind in [PropertiesDropdownKind::AutoUpdate, PropertiesDropdownKind::BackgroundDownloads] {
+        for scale in [1.0_f32, 1.5] {
+            for source in [None, Some("Current session"), Some("Current session\nNot verified")] {
+                let mut focus = Focus::default();
+                let row = kind.origin(90).with((scale.to_bits(), source));
+                let form = WideBody { top: 20.0, unit: scale };
+                let value = "Normal";
+                let mut result = (false, 0.0);
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    focus.begin(ui, None, false);
+                    result = if kind == PropertiesDropdownKind::AutoUpdate {
+                        wide_update_selector(ui, &mut focus, row, clip, 20.0, 20.0, 760.0,
+                            "Automatic updates", None, value, source, None, form)
+                    } else {
+                        background_update_selector(ui, &mut focus, row, clip, 20.0, 20.0, 760.0,
+                            "Downloads while playing?", value, source, None, form)
+                    };
+                });
+                textures.finish(&mut out);
+                assert!(!result.0);
+                let well = ctx.read_response(row).expect("current selector").interact_rect;
+                assert_eq!(result.1, well.bottom() + 12.0 * scale);
+                let text = |expected: &str| out.shapes.iter().find_map(|item| {
+                    if let egui::Shape::Text(text) = &item.shape && text.galley.job.text == expected {
+                        assert!(!text.galley.elided);
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(item.clip_rect.contains_rect(rect) && well.contains_rect(rect));
+                        Some((rect, text.galley.rows.len()))
+                    } else { None }
+                }).expect("complete actual well paint");
+                let (value_rect, value_rows) = text(value);
+                assert_eq!(value_rows, 1);
+                if let Some(source) = source {
+                    let (source_rect, rows) = text(source);
+                    assert_eq!(rows, if source.contains('\n') { 2 } else { 1 });
+                    assert!(source_rect.top() > value_rect.bottom());
+                    assert!(source_rect.top() - value_rect.bottom() >= 4.0 * scale);
+                    // Prove both short lines fit horizontally without elision:
+                    // the gap improvement is not a consequence of word wrap.
+                    assert!(value_rect.width() < well.width() - 52.0 * scale);
+                    assert!(source_rect.width() < well.width() - 52.0 * scale);
+                } else {
+                    assert!((value_rect.center().y - well.center().y).abs() < 0.01);
+                    assert_eq!(well.height(), form.selector(20.0, kind == PropertiesDropdownKind::BackgroundDownloads).1);
+                }
             }
         }
     }
@@ -7516,6 +7602,7 @@ fn w52_locked_updates_keep_the_value_and_source_but_register_no_action() {
         let value_rect = rect(value);
         let subtitle_rect = rect(subtitle.as_str());
         assert!(value_rect.bottom() < subtitle_rect.top());
+        assert!(subtitle_rect.top() - value_rect.bottom() >= 4.0 * scale);
         assert!(viewport.contains_rect(subtitle_rect) && subtitle_rect.bottom() < bottom);
     }
 }
@@ -7549,6 +7636,10 @@ fn w52_update_selector_long_localized_value_and_source_are_measured_not_elided()
         }).expect("full localized row drawn"));
         for rect in rects {assert!(screen.contains_rect(rect)&&rect.bottom()<=bottom);}
         assert!(rects.windows(2).all(|pair|pair[0].bottom()<=pair[1].top()+0.5));
+        assert!(rects[3].top() - rects[2].bottom() >= 4.0 * scale);
+        let well = ctx.read_response(id).unwrap().interact_rect;
+        assert!(well.contains_rect(rects[2]) && well.contains_rect(rects[3]));
+        assert_eq!(bottom, well.bottom() + 12.0 * scale);
     }
 }
 
@@ -8706,6 +8797,13 @@ fn wide_version_row(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     wide_version_row_for_lang(ui, focus, id, rect, clip, branch, status, selected, index, s, i18n::language())
 }
 
+// A horizontally fitting pair can still be too tall for the compact center
+// pitch. Use the same centers and galley heights as the actual line paint.
+fn compact_update_selector_has_gap(form: WideBody, value_h: f32, source_h: f32) -> bool {
+    let (value_y, source_y) = form.selector_value_centers(0.0, true);
+    source_y.is_some_and(|source_y| source_y - value_y - (value_h + source_h) * 0.5 >= 4.0 * form.unit)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, y: f32, width: f32,
     label: &str, help: Option<&str>, value: &str, source: Option<&str>,
@@ -8730,14 +8828,19 @@ fn wide_update_selector(ui: &Ui, focus: &mut Focus, id: Id, clip: Rect, x: f32, 
     let value_w=(title_w-52.0*s).max(1.0);
     let measure=|label:&str,font:egui::FontId,max:f32|{
         let single=p.layout_no_wrap(label.to_owned(),font.clone(),Color32::WHITE).size();
-        let wrapped=p.layout_job(egui::text::LayoutJob::simple(label.to_owned(),font,Color32::WHITE,max)).size();
+        let wrapped=paint::wrapped_galley(&p,label,font,Color32::WHITE,max,usize::MAX).size();
         (single.x>max,wrapped.y,(wrapped.y-single.y).max(0.0))
     };
     let (wrap_label,label_h,label_extra)=measure(label,label_font.clone(),title_w);
     let (wrap_help,help_h,help_extra)=help.map_or((false,0.0,0.0),|text|measure(text,desc_font.clone(),title_w));
     let (wrap_value,value_h,_)=measure(value,label_font.clone(),value_w);
     let (wrap_source,source_h,_)=source.map_or((false,0.0,0.0),|text|measure(text,desc_font.clone(),value_w));
-    let wrap_well=wrap_value||wrap_source||source.is_some_and(|text| text.contains('\n'));
+    let wrap_well=wrap_value||wrap_source||source.is_some_and(|text| {
+        if text.contains('\n') { return true; }
+        let value_line_h=paint::layout_line(&p,value,label_font.clone(),Color32::WHITE,value_w).size().y;
+        let source_line_h=paint::layout_line(&p,text,desc_font.clone(),Color32::WHITE,value_w).size().y;
+        !compact_update_selector_has_gap(form,value_line_h,source_line_h)
+    });
     let text_h=value_h+if source.is_some(){source_h+4.0*s}else{0.0};
     let well_y=base_y+label_extra+help_extra;
     let well_h=if wrap_well{base_h.max(text_h+16.0*s)}else{base_h};
