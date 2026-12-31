@@ -334,19 +334,63 @@ impl Fence {
     }
 }
 
-fn note(view: ScreenshotUiView, available: bool) -> String {
-    if !available { t!("Unavailable").into() }
-    else if view.pending == Some(true) { format!("{} · {}", t!("Pending"), t!("Cancel")) }
-    else if view.pending == Some(false) { t!("Pending").into() }
-    else if view.failed { format!("{} · {}", t!("Failed"), t!("Try again")) }
-    else { String::new() }
+// The backend bool also carries a conservative runtime fallback. It is not,
+// by itself, a verified preference. Keep the read face separate from Visit /
+// Fence (editing access), and never expose a prior owner's value.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ScreenshotReadout {
+    Known(bool),
+    Unknown,
+    PendingOpen,
+    PendingCancel,
+    Failed,
 }
 
-fn screenshot_toggle(current: ScreenshotUiView, presented: Option<Presented>, key: Id) -> Row {
+impl ScreenshotReadout {
+    pub(super) fn project(owner_known: bool, view: ScreenshotUiView) -> Self {
+        if !owner_known { return Self::Unknown; }
+        match view.pending {
+            Some(true) => Self::PendingOpen,
+            Some(false) => Self::PendingCancel,
+            None if view.failed => Self::Failed,
+            None => Self::Known(view.enabled),
+        }
+    }
+
+    pub(super) fn caption(self, available: bool, lang: i18n::Lang) -> String {
+        let tr = |key| i18n::tr_for_language(lang, key);
+        match self {
+            Self::Unknown => format!("{} · {}", tr("Unknown"), tr("Unavailable")),
+            Self::Known(_) if !available => tr("Unavailable").into(),
+            Self::Known(_) => String::new(),
+            Self::PendingOpen => format!("{} · {}", tr("Pending"),
+                if available { tr("Cancel") } else { tr("Unavailable") }),
+            Self::PendingCancel => format!("{} · {}", tr("Pending"), tr("Saving")),
+            Self::Failed => format!("{} · {}: {} · {}", tr("Failed"), tr("Save"),
+                tr("Not confirmed"), if available { tr("Try again") } else { tr("Unavailable") }),
+        }
+    }
+}
+
+fn screenshot_snapshot(app: &crate::app::SteamApp) -> (Option<ScreenshotUiScope>, ScreenshotUiView) {
+    let owner = (!app.demo && !app.exiting)
+        .then(|| ScreenshotUiScope::current(&app.state)).flatten();
+    (owner, app.prefs.screenshot_ui_view(owner))
+}
+
+pub(super) fn screenshot_readout(app: &crate::app::SteamApp) -> ScreenshotReadout {
+    let (owner, view) = screenshot_snapshot(app);
+    ScreenshotReadout::project(owner.is_some(), view)
+}
+
+pub(super) fn screenshot_key(key: &str) -> bool { key == KEY }
+
+fn screenshot_toggle(current: ScreenshotUiView, owner_known: bool, presented: Option<Presented>, key: Id) -> Row {
+    let readout = ScreenshotReadout::project(owner_known, current);
     toggle_enabled(KEY, t!("Include Steam UI elements in screenshots"),
-        &note(current, presented.is_some()), current.enabled,
-        presented.is_some_and(|shown| !shown.blocked), act(move |bp, f, ctx| {
-            let Some(shown) = presented else { return; };
+        &readout.caption(presented.is_some(), i18n::language()), matches!(readout, ScreenshotReadout::Known(true)),
+        owner_known && presented.is_some_and(|shown| !shown.blocked), act(move |bp, f, ctx| {
+            let Some(shown) = presented.filter(|_| owner_known) else { return; };
             let current_visit = Visit::current(bp, f, ctx);
             let admitted = current_visit == Some(shown.visit)
                 && shown.frame == ctx.cumulative_frame_nr()
@@ -393,9 +437,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     rows: &mut Vec<Row>)
 {
     let keys = hotkeys::row_groups(bp, f, ctx);
-    let current_owner = (!f.app.demo && !f.app.exiting)
-        .then(|| ScreenshotUiScope::current(&f.app.state)).flatten();
-    let current = f.app.prefs.screenshot_ui_view(current_owner);
+    let (current_owner, current) = screenshot_snapshot(f.app);
     let visit = Visit::current(bp, f, ctx);
     let frame = ctx.cumulative_frame_nr();
     let key = Id::unique(("w50-screenshot-pref-fence", ctx.viewport_id()));
@@ -409,7 +451,7 @@ pub(super) fn append_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
     } else if presented.is_some_and(|p| p.blocked) && !down {
         ctx.request_repaint();
     }
-    place_launcher_groups(rows, keys, screenshot_toggle(current, presented, key),
+    place_launcher_groups(rows, keys, screenshot_toggle(current, current_owner.is_some(), presented, key),
         |rows| network_privacy::append_rows(bp, f, ctx, rows));
 }
 
@@ -518,6 +560,73 @@ mod tests {
     }
 
     #[test]
+    fn m34u_shot_readback_follows_owner_and_real_row_fence_not_runtime_off() {
+        use ScreenshotReadout::*;
+        let key = Id::new("m34u-shot-readback");
+        let off = ScreenshotUiView::default();
+        let on = ScreenshotUiView { enabled: true, ..off };
+        let pending = ScreenshotUiView { pending: Some(true), ..off };
+        let cancelling = ScreenshotUiView { pending: Some(false), ..off };
+        let failed = ScreenshotUiView { failed: true, ..off };
+        let old = visit();
+        let replacement = Visit { owner: ScreenshotUiScope::synthetic(1002, 5, Some(6)),
+            visit: old.visit + 1, opened: old.opened + 1, ..old };
+        let mut fence = Fence::default();
+        // Build the actual production Row, and run the unchanged acceptance
+        // reducer with synthetic visit/contact frames. No prefs or real capture.
+        let mut row = |frame, scope, view, owner_known, down, edge, expected, editable| {
+            let shown = fence.present(scope, frame, view, down, edge);
+            assert_eq!(ScreenshotReadout::project(owner_known, view), expected);
+            let Row::Toggle { key: actual, enabled, on: drawn, note, .. } =
+                screenshot_toggle(view, owner_known, shown, key) else { panic!("row lost") };
+            assert_eq!(actual, KEY);
+            assert_eq!(enabled, editable);
+            assert_eq!(drawn, expected == Known(true));
+            assert_eq!(note, expected.caption(shown.is_some(), i18n::language()));
+            shown
+        };
+        row(1, Some(old), off, true, false, false, Known(false), false);
+        row(2, Some(old), off, true, false, false, Known(false), true);
+        row(3, Some(old), on, true, false, false, Known(true), false);
+        let old_press = row(4, Some(old), on, true, true, true, Known(true), true).unwrap();
+        row(5, None, on, false, true, false, Unknown, false); // stale On must not survive.
+        row(6, Some(replacement), off, true, false, true, Known(false), false);
+        row(7, Some(replacement), off, true, false, false, Known(false), true);
+        row(8, None, on, true, false, false, Known(true), false); // same owner, edit blocked.
+        row(9, Some(replacement), pending, true, true, true, PendingOpen, false);
+        row(10, Some(replacement), pending, true, false, true, PendingOpen, false);
+        let cancel = row(11, Some(replacement), pending, true, false, false, PendingOpen, true).unwrap();
+        drop(row);
+        assert!(!fence.accept(old_press, pending, true));
+        assert!(fence.accept(cancel, pending, true)); // fresh explicit Cancel only.
+        assert!(!fence.accept(cancel, pending, true));
+        let cancel_pending = fence.present(Some(replacement), 12, cancelling, false, false).unwrap();
+        assert!(cancel_pending.blocked);
+        assert!(!fence.accept(cancel_pending, cancelling, true));
+        let failed_frame = fence.present(Some(replacement), 13, failed, false, false).unwrap();
+        assert!(failed_frame.blocked);
+        let retry = fence.present(Some(replacement), 14, failed, false, false).unwrap();
+        let Row::Toggle { enabled, note, .. } = screenshot_toggle(failed, true, Some(retry), key)
+            else { panic!("failed row lost") };
+        assert!(enabled && note.contains(t!("Not confirmed")) && note.contains(t!("Try again")));
+        assert!(fence.accept(retry, failed, true));
+        let recovered = fence.present(Some(replacement), 15, off, false, false).unwrap();
+        assert!(!fence.accept(retry, off, true));
+        assert!(recovered.blocked);
+        assert_eq!(ScreenshotReadout::project(true, off), Known(false));
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            let tr = |key| i18n::tr_for_language(lang, key);
+            assert!(Unknown.caption(false, lang).contains(tr("Unknown")));
+            assert!(Failed.caption(true, lang).contains(tr("Not confirmed")));
+            assert!(Failed.caption(true, lang).contains(tr("Try again")));
+            assert!(!Failed.caption(false, lang).contains(tr("Try again")));
+            assert!(PendingOpen.caption(true, lang).contains(tr("Cancel")));
+            assert!(!PendingOpen.caption(false, lang).contains(tr("Cancel")));
+            assert!(!PendingCancel.caption(true, lang).contains(tr("Cancel")));
+        }
+    }
+
+    #[test]
     fn w53_m29l_in_game_first_screen_keeps_native_controls_and_aurora_extras() {
         use crate::app::MenuChordView;
         use crate::bigpicture::input::menu_chords::MenuChords;
@@ -541,7 +650,7 @@ mod tests {
             let current = ScreenshotUiView { pending, ..view };
             let presented = fence.present(Some(visit()), frame, current, false, false);
             place_launcher_groups(&mut rows, keys,
-                screenshot_toggle(current, presented, Id::new("m29l-shot-test")),
+                screenshot_toggle(current, true, presented, Id::new("m29l-shot-test")),
                 |rows| {
                     // This fixture isolates placement; the actual network
                     // choice/readback and B fences have separate tests.
@@ -585,7 +694,7 @@ mod tests {
     fn w50_shot_pref_heading_and_standard_control_have_positive_room_at_all_scales() {
         assert!(screenshot_heading(t!("Screenshots"), ""));
         assert!(!screenshot_heading(t!("Screenshots"), "other"));
-        assert_eq!(note(ScreenshotUiView::default(), true), "");
+        assert_eq!(ScreenshotReadout::project(true, ScreenshotUiView::default()).caption(true, i18n::language()), "");
         for factor in [1.0, 1.25, 1.5] {
             let scale = 1.42 * factor;
             let width = 1429.0 / factor;
