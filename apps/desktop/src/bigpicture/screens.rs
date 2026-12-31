@@ -191,6 +191,8 @@ pub fn draw(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, pos: f32) -> f32 {
     dynamic_filter_editor::retire_elsewhere(bp, ui, f);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     feed_thread::retire_elsewhere(bp, ui.ctx());
+    #[cfg(target_os = "linux")]
+    personal_media_return::retire_elsewhere(bp, ui.ctx(), f.app);
     let retired_detail_scroll = super::steam_ui::detail::retire_status_reader_elsewhere(bp, ui, f);
     let pos=if retired_detail_scroll.is_none(){
         super::steam_ui::detail::prepare_detail_tab_resume(bp,ui,f,pos)
@@ -14546,6 +14548,219 @@ pub(in crate::bigpicture) fn submit_detail_entry(
 }
 
 
+// No data read is initiated by this projection. Its only producer is the
+// existing explicitly opened ordinary local gallery's worker delivery.
+pub(super) fn detail_personal_media_counts(bp: &BigPicture, ui: &Ui, f: &Frame<'_>, id: AppId)
+    -> Option<super::steam_ui::detail::PersonalMediaCounts>
+{
+    #[cfg(target_os = "linux")]
+    { personal_media_return::detail(bp, ui, f.app, id) }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = (bp, ui, f, id); None }
+}
+
+#[cfg(target_os = "linux")]
+mod personal_media_return {
+    use super::*;
+    use crate::bigpicture::steam_ui::detail::{DetailTab, PersonalMediaCounts, PersonalMediaRead};
+    use std::path::PathBuf;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct AccountScope {
+        owner: u64, login: u64, root: PathBuf, app: AppId,
+    }
+    impl AccountScope {
+        fn current(app: &SteamApp, id: AppId) -> Option<Self> {
+            let state = &app.state;
+            (state.phase == client::state::Phase::LoggedIn && state.steam_id as u32 != 0
+                && state.launch_epoch != 0 && !app.demo && !app.exiting && id != 0
+                && !app.local.steam_root.as_os_str().is_empty())
+                .then(|| Self { owner: state.steam_id, login: state.launch_epoch,
+                    root: app.local.steam_root.clone(), app: id })
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Source { All, Screenshots, Clips }
+    fn projected(source: Source, state: PersonalMediaRead) -> PersonalMediaCounts {
+        PersonalMediaCounts {
+            screenshots: if source == Source::Clips { PersonalMediaRead::Unavailable } else { state },
+            clips: if source == Source::Screenshots { PersonalMediaRead::Unavailable } else { state },
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Ticket {
+        scope: AccountScope, child_epoch: u64, child_visit: u64,
+        number: u64, source: Source,
+    }
+    #[derive(Clone)]
+    pub(super) struct Parent {
+        scope: AccountScope, root_tab: Tab, stack: Vec<Page>, parent_epoch: u64, parent_visit: u64,
+        child_epoch: u64, child_visit: u64, returned: Option<u64>,
+        counts: PersonalMediaCounts, serial: u64, pending: Option<Ticket>,
+    }
+    fn key() -> Id { Id::new("w53-m35c-personal-media-return") }
+    fn read(ctx: &egui::Context) -> Option<Parent> { ctx.data(|d| d.get_temp::<Parent>(key())) }
+    fn write(ctx: &egui::Context, parent: Parent) { ctx.data_mut(|d| d.insert_temp(key(), parent)); }
+    fn clear(ctx: &egui::Context) { ctx.data_mut(|d| d.remove::<Parent>(key())); }
+    fn root_pass(ctx: &egui::Context) -> bool {
+        ctx.viewport_id() == egui::ViewportId::ROOT && !ctx.will_discard() && ctx.current_pass_index() == 0
+    }
+    impl Parent {
+        fn same_account(&self, app: &SteamApp) -> bool {
+            AccountScope::current(app, self.scope.app).as_ref() == Some(&self.scope)
+        }
+        fn child(&self, bp: &BigPicture) -> bool {
+            self.returned.is_none() && bp.tab == self.root_tab
+                && bp.page_focus_epoch == self.child_epoch && bp.page_since.to_bits() == self.child_visit
+                && bp.page() == Page::Media(self.scope.app)
+                && bp.stack.len() == self.stack.len() + 1 && bp.stack.starts_with(&self.stack)
+        }
+        fn parent(&self, bp: &BigPicture) -> bool {
+            let visit = bp.page_since.to_bits();
+            bp.tab == self.root_tab && bp.page() == Page::Game(self.scope.app)
+                && bp.steam_detail_tab == DetailTab::YourStuff && bp.stack == self.stack
+                && bp.page_focus_epoch == self.parent_epoch.wrapping_add(2)
+                && visit != self.parent_visit && visit != self.child_visit
+                && self.returned.is_none_or(|seen| seen == visit)
+        }
+        fn current_read(&self, app: &SteamApp, id: AppId, visit: Option<u64>) -> bool {
+            self.returned.is_none() && self.scope.app == id && visit == Some(self.child_epoch)
+                && self.same_account(app)
+        }
+        fn invalidate(&mut self) {
+            self.counts = PersonalMediaCounts::default();
+            self.pending = None;
+        }
+        fn begin(&mut self, source: Source) -> Ticket {
+            self.serial = self.serial.wrapping_add(1);
+            let ticket = Ticket { scope: self.scope.clone(), child_epoch: self.child_epoch,
+                child_visit: self.child_visit, number: self.serial, source };
+            self.counts = projected(source, PersonalMediaRead::Pending);
+            self.pending = Some(ticket.clone());
+            ticket
+        }
+        fn settle(&mut self, ticket: Ticket, ok: bool) {
+            if self.pending.as_ref() != Some(&ticket) { return; }
+            self.pending = None;
+            // A successful legacy scan can skip failed per-source entries,
+            // filter rows, or lack an independent complete index receipt.
+            // Even its Ok(None) must never produce a numeric count.
+            self.counts = projected(ticket.source, if ok { PersonalMediaRead::Partial }
+                else { PersonalMediaRead::Failed });
+        }
+        fn returned(&mut self, visit: u64) {
+            self.returned = Some(visit);
+            if self.pending.is_some() { self.invalidate(); } // receiver retired by real Back
+        }
+    }
+
+    pub(super) fn before_open(bp: &BigPicture, ui: &Ui, app: &SteamApp, id: AppId) -> Option<Parent> {
+        if !root_pass(ui.ctx()) { return None; }
+        clear(ui.ctx());
+        if bp.page() != Page::Game(id) || bp.steam_detail_tab != DetailTab::YourStuff
+            || !ui.is_enabled() || !ui.is_visible()
+            || !crate::bigpicture::steam_ui::detail::detail_tab_public_surface(bp, app, ui.ctx()) {
+            return None;
+        }
+        Some(Parent { scope: AccountScope::current(app, id)?, root_tab: bp.tab, stack: bp.stack.clone(),
+            parent_epoch: bp.page_focus_epoch, parent_visit: bp.page_since.to_bits(),
+            child_epoch: 0, child_visit: 0, returned: None,
+            counts: PersonalMediaCounts::default(), serial: 0, pending: None })
+    }
+    pub(super) fn after_open(bp: &BigPicture, ctx: &egui::Context, app: &SteamApp, parent: Option<Parent>) {
+        let Some(mut parent) = parent else { return; };
+        parent.child_epoch = bp.page_focus_epoch;
+        parent.child_visit = bp.page_since.to_bits();
+        if parent.child_epoch == parent.parent_epoch.wrapping_add(1)
+            && parent.child_visit != parent.parent_visit && parent.child(bp) && parent.same_account(app) {
+            write(ctx, parent);
+        }
+    }
+    pub(super) fn retire_elsewhere(bp: &BigPicture, ctx: &egui::Context, app: &SteamApp) {
+        if !root_pass(ctx) { return; }
+        let Some(mut parent) = read(ctx) else { return; };
+        if !parent.same_account(app) || !bp.active || !bp.is_steam_skin() || bp.in_game() {
+            clear(ctx); return;
+        }
+        if parent.child(bp) { return; }
+        if parent.parent(bp) {
+            if parent.returned.is_none() { parent.returned(bp.page_since.to_bits()); write(ctx, parent); }
+        } else { clear(ctx); }
+    }
+    pub(super) fn detail(bp: &BigPicture, ui: &Ui, app: &SteamApp, id: AppId) -> Option<PersonalMediaCounts> {
+        if bp.page() != Page::Game(id) || bp.steam_detail_tab != DetailTab::YourStuff
+            || !ui.is_visible() || !crate::bigpicture::steam_ui::detail::detail_tab_public_surface(bp, app, ui.ctx()) {
+            return None;
+        }
+        AccountScope::current(app, id)?;
+        Some(read(ui.ctx()).filter(|p| p.same_account(app) && p.parent(bp) && p.returned.is_some())
+            .map_or_else(PersonalMediaCounts::default, |p| p.counts))
+    }
+
+    // These entry points only observe a receiver that the existing gallery
+    // has already independently admitted and scheduled. No path enumeration.
+    pub(super) fn invalidate(ctx: &egui::Context, app: &SteamApp, id: AppId, visit: Option<u64>) {
+        if !root_pass(ctx) { return; }
+        if let Some(mut p) = read(ctx).filter(|p| p.current_read(app, id, visit)) {
+            p.invalidate(); write(ctx, p);
+        }
+    }
+    pub(super) fn started(ctx: &egui::Context, app: &SteamApp, id: AppId, visit: Option<u64>,
+        source: Source) -> Option<Ticket> {
+        if !root_pass(ctx) { return None; }
+        let mut p = read(ctx).filter(|p| p.current_read(app, id, visit))?;
+        let ticket = p.begin(source);
+        write(ctx, p); Some(ticket)
+    }
+    pub(super) fn finished(ctx: &egui::Context, app: &SteamApp, id: AppId, visit: Option<u64>,
+        ticket: Ticket, ok: bool) {
+        if !root_pass(ctx) { return; }
+        if let Some(mut p) = read(ctx).filter(|p| p.current_read(app, id, visit)) {
+            p.settle(ticket, ok); write(ctx, p);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn w53_m35c_personal_media_stale_source_and_direct_return_never_zero() {
+            let app_id = 42;
+            let mut p = Parent { scope: AccountScope { owner: 7, login: 8, root: PathBuf::from("synthetic"), app: app_id },
+                root_tab: Tab::Library, stack: vec![Page::Game(app_id)], parent_epoch: 10, parent_visit: 1,
+                child_epoch: 11, child_visit: 2, returned: None, counts: Default::default(), serial: 0, pending: None };
+            let old = p.begin(Source::All);
+            let now = p.begin(Source::Clips);
+            p.settle(old, true);
+            assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Pending));
+            let mut wrong_owner = now.clone(); wrong_owner.scope.owner += 1;
+            p.settle(wrong_owner, true);
+            let mut wrong_login = now.clone(); wrong_login.scope.login += 1;
+            p.settle(wrong_login, true);
+            let mut wrong_app = now.clone(); wrong_app.scope.app += 1;
+            p.settle(wrong_app, true);
+            let mut wrong_root = now.clone(); wrong_root.scope.root = PathBuf::from("other");
+            p.settle(wrong_root, true);
+            let mut wrong_visit = now.clone(); wrong_visit.child_visit += 1;
+            p.settle(wrong_visit, true);
+            assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Pending));
+            p.settle(now, false);
+            assert_eq!(p.counts, projected(Source::Clips, PersonalMediaRead::Failed));
+            let shot = p.begin(Source::Screenshots);
+            p.settle(shot, true);
+            assert_eq!(p.counts, projected(Source::Screenshots, PersonalMediaRead::Partial));
+            p.returned(3);
+            assert_eq!(p.counts, projected(Source::Screenshots, PersonalMediaRead::Partial));
+            let late = p.begin(Source::All);
+            p.returned(4);
+            p.settle(late, true);
+            assert_eq!(p.counts, PersonalMediaCounts::default());
+        }
+    }
+}
+
 /// Source, return-time dispatch and Workshop's destination share the current
 /// viewer/history check. No mutation, fetch or login is performed by this probe.
 pub(super) fn detail_workshop_source(bp: &BigPicture, f: &Frame, app: AppId)
@@ -14745,7 +14960,11 @@ fn dispatch_game_detail_action(
         GameDetailAction::OpenMedia => {
             #[cfg(target_os = "linux")]
             if !soundtrack && !f.app.demo && id != 0 && f.app.state.steam_id as u32 != 0 {
+                // Observe only the already-authorized ordinary opener. This
+                // cannot admit a Media read, change focus or open another page.
+                let witness = personal_media_return::before_open(bp, ui, f.app, id);
                 bp.open(Page::Media(id), f.now);
+                personal_media_return::after_open(bp, ui.ctx(), f.app, witness);
             }
         }
         GameDetailAction::OpenWorkshop => {

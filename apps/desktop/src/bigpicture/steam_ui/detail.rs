@@ -1690,6 +1690,7 @@ pub(crate) fn draw(
             library.recent_playtime_label(ui.ctx(), ctx.state, model.app_id)).flatten()
     } else { None };
     let navigation = DetailNavView {
+        personal_media_counts: super::super::screens::detail_personal_media_counts(bp, ui, f, model.app_id),
         publisher_read,
         community_read: DetailCommunityRead { gallery_notice, workshop_notice, workshop_entry,
             reader: Some(game_notes::detail_community_reader_entry(&f.app.state,f.app.demo,model.app_id,model.is_soundtrack)),
@@ -2084,8 +2085,42 @@ impl DetailNavIntent {
     }
 }
 
+// Metadata read state, not visible album rows. The legacy admitted gallery
+// does not attest complete per-source enumeration; its observer can only
+// produce Pending/Partial/Failed. No production caller constructs Complete
+// until an independent complete metadata producer is available.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::bigpicture) enum PersonalMediaRead {
+    #[default]
+    Unavailable,
+    Pending,
+    Partial,
+    Failed,
+    #[cfg(test)]
+    Complete(usize),
+}
+impl PersonalMediaRead {
+    fn label(self) -> String {
+        match self {
+            Self::Unavailable => t!("Unavailable").to_owned(),
+            Self::Pending => t!("Loading…").to_owned(),
+            Self::Partial => t!("Unknown").to_owned(),
+            Self::Failed => t!("Failed").to_owned(),
+            #[cfg(test)]
+            Self::Complete(count) => count.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::bigpicture) struct PersonalMediaCounts {
+    pub(in crate::bigpicture) screenshots: PersonalMediaRead,
+    pub(in crate::bigpicture) clips: PersonalMediaRead,
+}
+
 #[derive(Clone, Copy, Default)]
 struct DetailNavView<'a> {
+    personal_media_counts: Option<PersonalMediaCounts>,
     publisher_read: Option<PublisherNewsRead>,
     community_read: DetailCommunityRead,
     recent_playtime: Option<&'a str>,
@@ -2142,7 +2177,7 @@ impl PresentedDetailTab {
 
 fn detail_tab_presented_key()->Id{Id::new("w52-detail-tab-presented-root")}
 
-fn detail_tab_public_surface(bp:&BigPicture, app:&SteamApp,ctx:&egui::Context)->bool {
+pub(in crate::bigpicture) fn detail_tab_public_surface(bp:&BigPicture, app:&SteamApp,ctx:&egui::Context)->bool {
     ctx.viewport_id()==egui::ViewportId::ROOT && !ctx.will_discard()
         && super::super::handoff::focused(ctx)
         && bp.active && bp.is_steam_skin() && !bp.in_game() && !app.demo && !app.exiting
@@ -8569,6 +8604,15 @@ fn draw_your_stuff_tab(
             action = Some(GameDetailAction::OpenMedia);
         }
         y += sub_row_h;
+        if let Some(counts) = navigation.personal_media_counts {
+            // Passive, wrapped and clipped text: no extra focus target or
+            // activation surface and no enlargement of the existing opener.
+            for (label, read) in [(t!("Screenshots"), counts.screenshots),
+                                  (t!("Game clips"), counts.clips)] {
+                y += detail_note_body(ui, clip, left, y, width, s,
+                    &format!("{}: {}", label, read.label()));
+            }
+        }
     }
 
     (y - area.top(), action, retry)
@@ -11267,7 +11311,9 @@ mod tests {
                     } else {
                         let mut aux = None;
                         let nav = DetailNavView { scope: Some(scope), achievement_scope: Some((scope, false)), tab_scope,
-                            interactive: true, ..Default::default() };
+                            personal_media_counts: (kind == 1).then_some(PersonalMediaCounts {
+                                screenshots: PersonalMediaRead::Complete(0), clips: PersonalMediaRead::Complete(2),
+                            }), interactive: true, ..Default::default() };
                         let (_, action, _) = draw_your_stuff_tab(bp, ui, area, clip, &model, 1.25, false,
                             Some(view), nav, &mut aux);
                         opened = if kind == 1 { action == Some(GameDetailAction::OpenMedia) }
@@ -11305,6 +11351,14 @@ mod tests {
             assert!(!step(&mut bp, screen, b, scope, false, contact(true), view).0);
             assert!(step(&mut bp, screen, b, scope, false, contact(false), view).0);
             assert!(!step(&mut bp, screen, b, scope, false, vec![], view).0);
+            #[cfg(target_os = "linux")]
+            if kind == 1 {
+                bp.open(Page::Media(model.app_id), 2.0);
+                bp.back(3.0);
+                assert_eq!(bp.page(), Page::Game(model.app_id));
+                assert_eq!(bp.steam_detail_tab, tab);
+                assert_eq!(bp.focus.current, Some(id));
+            }
             if kind == 2 {
                 let intent = DetailNavIntent { scope, target: DetailNavTarget::Achievements };
                 bp.open(intent.achievement_page().unwrap(), 2.0);
@@ -11321,6 +11375,88 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn w53_m35c_personal_media_independent_label_states_never_invent_empty() {
+        use PersonalMediaRead::*;
+        let samples = [
+            (Unavailable, t!("Unavailable").to_owned()),
+            (Pending, t!("Loading…").to_owned()),
+            (Partial, t!("Unknown").to_owned()),
+            (Failed, t!("Failed").to_owned()),
+            (Complete(0), "0".to_owned()),
+            (Complete(2), "2".to_owned()),
+        ];
+        for (state, expected) in samples {
+            assert_eq!(state.label(), expected);
+            if !matches!(state, Complete(_)) { assert_ne!(state.label(), "0"); }
+        }
+        let mixed = PersonalMediaCounts { screenshots: Failed, clips: Complete(0) };
+        assert_eq!(mixed.screenshots.label(), t!("Failed"));
+        assert_eq!(mixed.clips.label(), "0");
+    }
+
+    #[test]
+    fn w53_m35c_personal_media_passive_painter_multilingual_scale_and_occlusion() {
+        use PersonalMediaRead::*;
+        let previous_language = i18n::language();
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(language);
+            // Auto's effective scale and the three manual effective scales.
+            for scale in [1.25f32, 1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                let mut model = sample_game_model(DetailTab::YourStuff);
+                model.achievements.clear();
+                model.achievements_total = 0;
+                model.achievements_unlocked = 0;
+                model.dlc_count = 0;
+                model.has_media_page = true;
+                let id = Id::unique(("bp-steam-detail-media", model.app_id));
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(440., 920.));
+                let area = Rect::from_min_size(pos2(18., 24.), vec2(310., 1.));
+                let mut row_before = None;
+                for (counts, clip) in [
+                    (None, screen),
+                    (Some(PersonalMediaCounts { screenshots: Complete(0), clips: Complete(2) }), screen),
+                    (Some(PersonalMediaCounts { screenshots: Failed, clips: Complete(0) }), screen),
+                    (Some(PersonalMediaCounts { screenshots: Pending, clips: Partial }), screen),
+                    (Some(PersonalMediaCounts { screenshots: Unavailable, clips: Failed }), Rect::NOTHING),
+                ] {
+                    let mut row = None;
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        focused: true, ..Default::default() }, |ui| {
+                        bp.focus.begin(ui, None, false);
+                        let mut auxiliary = None;
+                        let (_, event, _) = draw_your_stuff_tab(&mut bp, ui, area, clip, &model,
+                            scale, false, None, DetailNavView { personal_media_counts: counts,
+                                interactive: true, ..Default::default() }, &mut auxiliary);
+                        action = event;
+                        row = ui.ctx().read_response(id).map(|r| r.rect);
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    assert!(action.is_none(), "passive metadata must never activate opener");
+                    if counts.is_none() { row_before = row; }
+                    if let Some(counts) = counts {
+                        let shapes = flatten_clipped_shapes(&out.shapes);
+                        for (name, read) in [(t!("Screenshots"), counts.screenshots), (t!("Game clips"), counts.clips)] {
+                            let expected = format!("{}: {}", name, read.label());
+                            let painted = shapes.iter().any(|shape| matches!(shape, egui::Shape::Text(t)
+                                if t.galley.text() == expected.as_str()));
+                            assert_eq!(painted, clip.is_positive(), "{language:?} scale={scale} {expected}");
+                        }
+                        if clip.is_positive() {
+                            assert_eq!(row, row_before, "counts must not change opener hit geometry");
+                        }
+                    }
+                }
+            }
+        }
+        i18n::set_language(previous_language);
     }
 
     #[test]
