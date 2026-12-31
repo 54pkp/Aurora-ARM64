@@ -1564,17 +1564,22 @@ fn observed_volume<'a>(
 }
 
 fn volume_detail(
-    entry: &StorageEntry, snapshot: VolumeSnapshot<'_>, summarize: impl FnOnce(&StorageEntry) -> String,
+    entry: &StorageEntry, snapshot: VolumeSnapshot<'_>, titles: storage_top_apps::VolumeTitles<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> (DetailView, VolumeUsage) {
     let copies = match snapshot.copy_inventory() {
-        Some(complete) => storage_top_apps::accounted_detail_games(entry, complete).map(|(mut games, mut omitted)| {
+        Some(complete) => storage_top_apps::accounted_detail_games_with_titles(entry, complete, titles).map(|(mut games, mut omitted)| {
             if let Some((runtimes, rt_omitted)) =
                 storage_top_apps::accounted_detail_runtimes(entry, complete, snapshot.volume_runtimes())
             {
-                let game_ids: std::collections::HashSet<model::AppId> =
-                    games.iter().map(|g| g.app_id).collect();
+                let game_indices: std::collections::HashMap<_, _> = games.iter().enumerate()
+                    .map(|(i, game)| (game.app_id, i)).collect();
                 for rt in runtimes {
-                    if !game_ids.contains(&rt.app_id) {
+                    if let Some(&i) = game_indices.get(&rt.app_id) {
+                        // Contradictory sources on this root: keep the original
+                        // size/position once, but do not certify it as a game.
+                        games[i].kind = None;
+                    } else {
                         games.push(rt);
                     }
                 }
@@ -1604,7 +1609,7 @@ fn observed_detail(
     snapshot: VolumeSnapshot<'_>,
     summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> Result<(DetailView, VolumeUsage), VolumeIssue> {
-    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, snapshot, summarize))
+    observed_volume(selected, snapshot).map(|entry| volume_detail(entry, snapshot, Default::default(), summarize))
 }
 
 fn observed_detail_copy(
@@ -2379,7 +2384,7 @@ pub(super) fn append_observed_rows_phase(
         }
     };
     let account = snapshot.volume_usage();
-    let (view, usage) = volume_detail(entry, snapshot, |_| String::new());
+    let (view, usage) = volume_detail(entry, snapshot, Default::default(), |_| String::new());
     let values = usage.categories(media, true);
     let total = match account {
         Some(volume) => measured_volume_capacity(volume).map(|c| c.total),
@@ -2603,7 +2608,7 @@ fn presented_volume_detail(
     // Reuse the exact volume accounting and duplicate/unknown semantics on a
     // cold build, then retain only the admitted copy. No full inventory,
     // residual, or runtime projection is rebuilt on a stable selected frame.
-    let (mut view, mut usage) = volume_detail(entry, snapshot, summarize);
+    let (mut view, mut usage) = volume_detail(entry, snapshot, titles, summarize);
     usage.read_only = selected.volume()
         .is_some_and(|key| super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
     if let Some(copy) = copy {
@@ -4180,9 +4185,16 @@ mod tests {
         let incomplete = snapshot(at, usage, &entries, &runtimes, false);
         let wrong_root = snapshot(at, usage, &entries, &wrong_runtimes, true);
 
+        // This existing positive fixture must carry the same current, typed
+        // catalog receipt as production. Its manifest still supplies the long title.
+        let mut state = m33k_storage_scope();
+        state.apps = Some(std::collections::BTreeMap::from([(21, model::OwnedApp {
+            app_id: 21, kind: "game".into(), ..Default::default()
+        })]));
+        let presentation = DetailPresentation::current(&state, 1, true, false);
         let paint_projection = |snap| {
             let exact = observed_volume(&selected, snap).unwrap();
-            presented_volume_detail(&selected, exact, snap, None, Default::default(), |_| String::new()).0
+            presented_volume_detail(&selected, exact, snap, None, presentation.titles, |_| String::new()).0
         };
         let view = paint_projection(normal);
         assert_eq!(view.games, paint_projection(reversed).games);
@@ -4237,7 +4249,7 @@ mod tests {
                             ui.ctx().data_mut(|data| data.insert_temp(state, (frame, order)));
                             result = Some(draw_observed(ui, &mut focus, pane, pane.top(), s, 1.5, true,
                                 &selected, snapshot, None, false, &[], |_| String::new(),
-                                via_cache.then_some(visit), DetailPresentation::default()));
+                                via_cache.then_some(visit), presentation));
                         });
                         textures.finish(&mut out);
                         let result = result.unwrap();
@@ -4284,6 +4296,190 @@ mod tests {
                 }
             }
         }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_m36f_storage_game_evidence_from_manifest_through_detail_frames() {
+        use i18n::Lang;
+
+        // Catalog revisions and locale changes must exercise the same Context.
+        // Isolate process-global language from the rest of the test suite.
+        const CHILD: &str = "AURORA_M36F_STORAGE_GAME_EVIDENCE_CHILD";
+        const DONE: &str = "M36F_STORAGE_GAME_EVIDENCE_DONE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_m36f_storage_game_evidence_from_manifest_through_detail_frames");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+
+        const APP: model::AppId = 2000;
+        const TOOL: model::AppId = 228980;
+        const SIZE: u64 = 13;
+        fn scan(root: &Path, app_parent: &str, tool_bytes: u64) -> (StorageEntry, Vec<local::StorageRuntimeEntry>) {
+            let steamapps = root.join("steamapps");
+            // Distinct folders: a same-name shadow directory must not steer parse_manifest.
+            for (id, parent, folder, bytes) in [
+                (APP, app_parent, "AlbumOrGame", SIZE), (TOOL, "common", "VerifiedTool", tool_bytes),
+            ] {
+                std::fs::create_dir_all(steamapps.join(parent).join(folder)).unwrap();
+                let manifest = format!(r#""AppState" {{ "appid" "{id}" "name" "Shared" "installdir" "{folder}" "StateFlags" "4" "SizeOnDisk" "{bytes}" }}"#);
+                std::fs::write(steamapps.join(format!("appmanifest_{id}.acf")), manifest).unwrap();
+            }
+            let (games, runtimes, complete) = local::scan_library_with_runtimes(root);
+            assert!(complete);
+            assert_eq!((games.len(), runtimes.len()), (1, 1));
+            assert_eq!((games[0].app_id, games[0].size_on_disk), (APP, SIZE));
+            assert_eq!(games[0].install_dir, steamapps.join(app_parent).join("AlbumOrGame"));
+            assert_eq!(local::is_soundtrack(&games[0]), app_parent == "music");
+            assert_eq!((runtimes[0].app_id, runtimes[0].size_on_disk), (TOOL, tool_bytes));
+            assert_eq!(runtimes[0].install_dir, steamapps.join("common/VerifiedTool"));
+            let mut entry = w37_observed_entry(root.to_str().unwrap(), 100_000, 0);
+            // Same four recorded fields as start_storage_probe. Do not inject
+            // verdicts into either the untyped manifest rows or runtime receipt.
+            entry.cached_copies = games.into_iter().map(|g| CachedCopy {
+                app_id: g.app_id, name: g.name, base_bytes: g.size_on_disk, install_dir: g.install_dir,
+            }).collect();
+            entry.breakdown.games_bytes = SIZE + tool_bytes;
+            (entry, runtimes)
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (album, mut runtimes) = scan(&tmp.path().join("DiskA"), "music", SIZE);
+        let (game, game_rt) = scan(&tmp.path().join("DiskB"), "common", SIZE);
+        let (unequal, unequal_rt) = scan(&tmp.path().join("DiskC"), "common", SIZE + 1);
+        // Same AppIDs and manifests on all three roots. Only the selected
+        // root's folder and measurements may be candidates for its badges.
+        runtimes.extend(game_rt);
+        runtimes.extend(unequal_rt);
+        let entries = [album, game, unequal];
+        let top = storage_top_apps::project(&entries);
+        assert_eq!(top.len(), 1, "verified runtimes are not actionable global top apps");
+        assert_eq!((top[0].app_id, top[0].base_bytes, top[0].copy_count), (APP, 3 * SIZE, 3));
+        let receipt = Instant::now();
+        let keys = std::array::from_fn::<_, 3, _>(|i|
+            root_focus_volume(entries[i].path.to_str().unwrap(), i as u64 + 90, receipt));
+        let selections = keys.each_ref().map(ReadOnlyLibrarySelection::from_volume);
+        let state_for = |record: Option<(model::AppId, &str)>| {
+            let mut state = m33k_storage_scope();
+            state.apps = record.map(|(id, kind)| std::collections::BTreeMap::from([(APP, model::OwnedApp {
+                app_id: id, name: "Shared".into(), kind: kind.into(), ..Default::default()
+            })]));
+            state
+        };
+        let absent = state_for(None);
+        let music = state_for(Some((APP, "music")));
+        let unknown = state_for(Some((APP, "")));
+        let other_id = state_for(Some((APP + 1, "game")));
+        let positive = state_for(Some((APP, "game")));
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut focus = Focus::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 2000.0));
+        let pane = Rect::from_min_size(pos2(80.0, 20.0), egui::vec2(600.0, 1850.0));
+        let visit = Id::unique("m36f-storage-game-evidence");
+        let mut verify = |disk: usize, state: &client::State, rev: u64, cached: bool,
+            builds: usize, game_badge: bool, tool_badge: bool| {
+            let entry = &entries[disk];
+            let selected = &selections[disk];
+            let snap = VolumeSnapshot::Accounted { receipt, entries: &entries,
+                usage: m33k_storage_usage(entry.breakdown.games_bytes, 100_000),
+                app_usage_complete: true, runtimes: &runtimes };
+            let pres = DetailPresentation::current(state, rev, true, false);
+            let _ = take_detail_work();
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                ..Default::default() }, |ui| {
+                focus.begin(ui, None, false);
+                result = Some(draw_observed(ui, &mut focus, pane, pane.top(), 1.0, 1.0, true,
+                    selected, snap, None, true, &[], |_| String::new(), cached.then_some(visit), pres));
+            });
+            textures.finish(&mut out);
+            let body = result.unwrap();
+            assert!(!body.manage && body.media.is_none() && !body.back);
+            assert_eq!(take_detail_work()[0], builds);
+            let key = detail_projection_key(&ctx);
+            let stored = ctx.data(|data| data.get_temp::<DetailVisitProjection>(key));
+            assert_eq!(stored.is_some(), cached);
+            let rows = if let Some(stored) = stored {
+                stored.content.0.games.clone()
+            } else {
+                presented_volume_detail(selected, observed_volume(selected, snap).unwrap(), snap,
+                    None, pres.titles, |_| String::new()).0.games
+            };
+            let tool_bytes = if disk == 2 { SIZE + 1 } else { SIZE };
+            assert_eq!(rows.len(), 2, "uncertain type must never lose measured capacity");
+            for (id, bytes, kind) in [
+                (APP, SIZE, game_badge.then_some(DetailGameKind::InstalledGame)),
+                (TOOL, tool_bytes, tool_badge.then_some(DetailGameKind::SteamToolOrRuntime)),
+            ] {
+                let row = rows.iter().find(|g| g.app_id == id).unwrap();
+                assert_eq!((row.name.as_str(), row.bytes, row.kind), ("Shared", u128::from(bytes), kind));
+                let value = row.detail_value();
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text == value)), "missing rendered value: {value}");
+            }
+            for (kind, expected) in [(DetailGameKind::InstalledGame, game_badge),
+                (DetailGameKind::SteamToolOrRuntime, tool_badge)] {
+                let prefix = format!("{} · ", kind.label());
+                let painted = out.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t)
+                    if t.galley.job.text.starts_with(&prefix))).count();
+                assert_eq!(painted, if expected { 1 } else { 0 }, "stale or missing {prefix:?}");
+            }
+            let ids = |order| ordered_games(&rows, order).into_iter().map(|i| rows[i].app_id).collect::<Vec<_>>();
+            assert_eq!(ids(DetailOrder::Largest), if disk == 2 { [TOOL, APP] } else { [APP, TOOL] });
+            assert_eq!(ids(DetailOrder::Smallest), [APP, TOOL]);
+            let app = rows.iter().find(|g| g.app_id == APP).unwrap();
+            // Focus follows the same root/AppID, not visible rank or another disk.
+            let focus_id = game_focus_id(&entry.path, app, 0);
+            assert_eq!(focus_id, game_focus_id(&entry.path, app, 1));
+            assert_ne!(focus_id, game_focus_id(&entries[(disk + 1) % entries.len()].path, app, 0));
+            // Neither a matching caption nor the runtime badge grants an Inspect/Manage ticket.
+            assert!(CopyProjection::new(entry).get(TOOL).is_none());
+            let rt = runtimes.iter().find(|r| r.library == entry.path && r.app_id == TOOL).unwrap();
+            let ticket = StorageCopyRow { volume: selected.clone(), app_id: TOOL, install_dir: rt.install_dir.clone() };
+            assert!(!admitted_detail_copy(selected, entry, snap, &ticket));
+            focus_id
+        };
+
+        i18n::set_language(Lang::English);
+        let album_focus = verify(0, &absent, 1, false, 0, false, true);
+        verify(0, &absent, 1, true, 1, false, true); // cold build
+        assert_eq!(album_focus, verify(0, &absent, 1, true, 0, false, true)); // actual cache hit
+        verify(0, &music, 2, true, 1, false, true);
+        verify(0, &unknown, 3, true, 1, false, true);
+        verify(0, &positive, 4, true, 1, false, true); // conflicting music path
+        let game_focus = verify(1, &positive, 4, false, 0, true, true);
+        assert_ne!(album_focus, game_focus);
+        verify(1, &positive, 4, true, 1, true, true);
+        assert_eq!(game_focus, verify(1, &positive, 4, true, 0, true, true));
+        i18n::set_language(Lang::SimplifiedChinese);
+        verify(1, &positive, 4, true, 1, true, true); // same visit/revision, new locale
+        verify(1, &music, 5, true, 1, false, true); // current catalog retracts game
+        verify(1, &unknown, 6, true, 1, false, true);
+        verify(1, &other_id, 7, true, 1, false, true);
+        verify(1, &absent, 8, true, 1, false, true); // common alone is not proof
+        verify(1, &positive, 9, true, 1, true, true);
+        verify(2, &positive, 9, true, 1, false, false); // different exact bytes
+
+        // A same-root runtime receipt that contradicts the ordinary AppID
+        // cannot certify a game. Preserve its original one-copy accounting.
+        let mut conflicting = runtimes.clone();
+        let witness = conflicting.iter().find(|rt| rt.library == entries[1].path).unwrap().clone();
+        conflicting.push(local::StorageRuntimeEntry { app_id: APP, ..witness });
+        let snap = VolumeSnapshot::Accounted { receipt, entries: &entries, app_usage_complete: true,
+            usage: m33k_storage_usage(2 * SIZE, 100_000), runtimes: &conflicting };
+        let (view, _) = presented_volume_detail(&selections[1], &entries[1], snap, None,
+            DetailPresentation::current(&positive, 9, true, false).titles, |_| String::new());
+        assert_eq!(view.games.len(), 2);
+        assert_eq!(view.games.iter().find(|g| g.app_id == APP).map(|g| (g.kind, g.bytes)), Some((None, 13)));
+        assert_eq!(view.games.iter().find(|g| g.app_id == TOOL).unwrap().kind, Some(DetailGameKind::SteamToolOrRuntime));
         println!("{DONE}");
     }
 
@@ -5589,7 +5785,7 @@ mod tests {
         assert!(!observed_detail_copy(&selected, fresh, &old_app));
         current.volume = ReadOnlyLibrarySelection::from_visible_row(old, &b.path);
         assert!(!observed_detail_copy(&selected, fresh, &current));
-        let (view, sizes) = volume_detail(fresh, VolumeSnapshot::Ready { receipt, entries: &entries }, |_| String::new());
+        let (view, sizes) = volume_detail(fresh, VolumeSnapshot::Ready { receipt, entries: &entries }, Default::default(), |_| String::new());
         assert_eq!(sizes.observed[5], Some(0)); // full drive, not unknown
         assert_eq!(view.games.iter().map(|g| g.app_id).collect::<Vec<_>>(), [23]);
 
