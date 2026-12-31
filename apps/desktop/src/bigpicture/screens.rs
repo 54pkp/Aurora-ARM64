@@ -13112,7 +13112,7 @@ fn build_game_detail_model_with(
         .or_else(|| installed.as_ref().map(|g| g.name.clone()))
         .or_else(|| f.app.local.games.iter().find(|g| g.app_id == id).map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
-    let (favorite, collections, news_posts) = with_library(f.app, f.actions, |lib, _| {
+    let (favorite, collections, news_posts) = with_library(f.app, f.actions, |lib, ctx| {
         let fav = lib.is_favorite(id);
         let cols: Vec<String> = lib
             .collections_summary()
@@ -13120,7 +13120,9 @@ fn build_game_detail_model_with(
             .filter(|(k, set)| !k.starts_with('\0') && set.contains(&id))
             .map(|(k, _)| k)
             .collect();
-        let (posts, _) = lib.detail_news_posts(id);
+        // Keep the existing provider's read schedule online. Offline or no
+        // live session cannot publish rows or queue another Detail read.
+        let posts = lib.detail_news_current_posts(ctx.state, id);
         (fav, cols, posts)
     })
     .unwrap_or_default();
