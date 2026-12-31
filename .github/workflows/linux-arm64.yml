@@ -640,7 +640,7 @@ jobs:
               # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
               receipt_path.unlink(missing_ok=True)
               test_cmd = [
-                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "cargo", "test", "--locked", "--no-run",
                   "--message-format=json-render-diagnostics",
                   *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
               ]
@@ -1812,7 +1812,7 @@ jobs:
               # Scope 2: Single real test build via cargo test --locked --no-run producing attested JSONL
               receipt_path.unlink(missing_ok=True)
               test_cmd = [
-                  "cargo", "test", "--locked", "--no-run", "--keep-going",
+                  "cargo", "test", "--locked", "--no-run",
                   "--message-format=json-render-diagnostics",
                   *win_flags(replay_packages), *pkg_flags(replay_packages), "--lib", "--bin", "aurora",
               ]

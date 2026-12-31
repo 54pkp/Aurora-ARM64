@@ -315,6 +315,21 @@ class Step:
     prepare: Optional[Callable[[], dict[str, str]]] = None
 
 
+def rust_error_sites(raw: str) -> list[str]:
+    """Report compact primary spans even when warnings push them past the log tail."""
+    sites = {}
+    spans = re.finditer(
+        r"^error(?:\[(E\d{4})\])?:[^\n]*\n[ \t]*-->[ \t]+"
+        r"([A-Za-z0-9_./\\ \-]{1,260}\.rs:\d+:\d+)[ \t\r]*$", raw, re.MULTILINE,
+    )
+    for span in spans:
+        path = span[2].replace("\\", "/")
+        sites[f"{span[1] or 'error'} {path}"] = None
+        if len(sites) == 24:
+            break
+    return list(sites)
+
+
 def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
     log = logs / (step.name + ".log")
     row = {"name": step.name, "status": "failed", "log": str(log),
@@ -356,6 +371,10 @@ def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
         except OSError as exc:
             row["detail"] = f"cannot read new evidence log: {exc}"
             return row
+        if row.get("exit_code"):
+            sites = rust_error_sites(raw)
+            if sites:
+                row["rust_error_sites"] = sites
         timings = [int(m or 0) * 60 + float(s) for m, s in CARGO_TIME.findall(raw)]
         if timings:
             row["cargo_reported_build_s"] = timings
@@ -371,6 +390,8 @@ def run_step(step: Step, root: Path, logs: Path, env: dict[str, str]) -> dict:
                 row["detail"] = str(exc)
     if row["status"] == "failed" and "detail" not in row:
         row["detail"] = f"native step exited {row.get('exit_code')}"
+        if row.get("rust_error_sites"):
+            row["detail"] += " | " + " | ".join(row["rust_error_sites"])
     return row
 
 

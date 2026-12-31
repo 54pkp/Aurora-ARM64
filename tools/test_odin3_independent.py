@@ -102,6 +102,29 @@ class EvidenceTests(unittest.TestCase):
 
 
 class RunnerTests(unittest.TestCase):
+    def test_independent_diagnostics_survive_warning_floods(self):
+        raw = ("error[E0433]: failed to resolve\n"
+               r"  --> src\..\..\apps\desktop\src\bigpicture\osk.rs:53:21" "\n"
+               "error[E0433]: failed to resolve\n  --> src/../../apps/desktop/src/bigpicture/osk.rs:53:21\n"
+               "error: lifetime may not live long enough\n --> src/view.rs:13:2\n"
+               "error: untrusted ::warning::\n --> %0A::add-mask::x.rs:1:2\n"
+               + "warning: old API\n" * 300)
+        self.assertEqual(runner.rust_error_sites(raw),
+                         ["E0433 src/../../apps/desktop/src/bigpicture/osk.rs:53:21",
+                          "error src/view.rs:13:2"])
+        self.assertEqual(runner.rust_error_sites("warning: old API\n --> src/unused.rs:1:2\n"), [])
+
+    def test_native_replay_uses_supported_no_run_options(self):
+        workflow = Path(__file__).resolve().parents[1] / ".github/workflows/linux-arm64.yml"
+        text = workflow.read_text(encoding="utf-8")
+        # Both preview targets must reach rustc. cargo test rejects cargo check's --keep-going.
+        blocks = [part.split("]", 1)[0] for part in text.split("test_cmd = [")[1:]]
+        self.assertEqual(len(blocks), 2)
+        for cmd in blocks:
+            self.assertIn('"--no-run"', cmd)
+            self.assertIn('"--message-format=json-render-diagnostics"', cmd)
+            self.assertNotIn('"--keep-going"', cmd)
+
     def test_native_platforms(self):
         self.assertTrue(runner.platform_matches("decky", "Linux", "aarch64"))
         self.assertTrue(runner.platform_matches("resume", "Linux", "ARM64"))
@@ -113,11 +136,11 @@ class RunnerTests(unittest.TestCase):
             self.assertFalse(runner.platform_matches(suite, sys_name, arch))
 
     def test_environment_does_not_inherit_fixture_accounts_or_online_switches(self):
-        with mock.patch.dict(os.environ, {
+        with mock.patch.object(os, "environ", {
             "GH_TOKEN": "synthetic-token", "AURORA_HEADLESS_SETTINGS_STATE_FILE": "real-user.json",
             "DBUS_SESSION_BUS_ADDRESS": "fake-live", "CARGO_NET_OFFLINE": "false",
             "ODIN3_DECKY_CHECK_TARGET_DIR": "foreign", "RUSTFLAGS": "foreign", "PATH": "compiler",
-        }, clear=True):
+        }):
             env = runner.child_environment(Path("scratch"))
         for key in ("GH_TOKEN", "AURORA_HEADLESS_SETTINGS_STATE_FILE", "DBUS_SESSION_BUS_ADDRESS",
                     "ODIN3_DECKY_CHECK_TARGET_DIR", "RUSTFLAGS"):
@@ -357,7 +380,7 @@ class RunnerTests(unittest.TestCase):
                 top = Path(d).resolve()
                 src, logs = top / "source", top / "logs"
                 output = io.StringIO()
-                with mock.patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(output), \
+                with mock.patch.object(os, "environ", env), contextlib.redirect_stdout(output), \
                         mock.patch.object(runner, "validate_source", return_value=src), \
                         mock.patch.object(runner, "selected_suites", return_value=selected), \
                         mock.patch.object(runner.platform, "system", return_value=system), \
@@ -416,7 +439,7 @@ class IndependentEnvironmentTests(unittest.TestCase):
         write_fixture(source / "package-lock.json", json.dumps({"packages": packages}))
         logs = top / "logs"
         logs.mkdir()
-        with mock.patch.dict(os.environ, {"HOST_CHECK_LAUNCHER": "foreign",
+        with mock.patch.object(os, "environ", {**os.environ, "HOST_CHECK_LAUNCHER": "foreign",
                                           "HOST_CHECK_BRIDGE": "foreign",
                                           "HOST_CHECK_JS": "foreign"}):
             steps, env = runner.plan("decky", root, logs, sys.executable)
