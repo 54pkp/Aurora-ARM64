@@ -3192,7 +3192,15 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
         .filter(|s| s.owner == Some(owner) && s.branch == req.branch);
     let mounted_language = crate::game_language::canonical_token(&req.language)
         .filter(|l| proves(l))
-        .or_else(|| old.and_then(|s| s.mounted).filter(|l| proves(l)));
+        .or_else(|| {
+            // Keep a recorded mount only when the newly published main-game
+            // depots still prove it. This path cannot authorize a new selection.
+            old.filter(|s| crate::game_language::content_platform(app, &s.depots, s.platform.as_deref()) == Some(platform))
+                .and_then(|s| s.mounted)
+                .filter(|l| crate::game_language::mounted_content_proven(
+                    app, platform, &req.branch, l, &actual,
+                ))
+        });
     let mut mounted = vdf::Obj::default().with("AuroraPlatform", platform);
     if req.branch != "public" { mounted = mounted.with("BetaKey", &req.branch); }
     if let Some(lang) = mounted_language { mounted = mounted.with("language", lang); }
@@ -3233,6 +3241,43 @@ fn write_app_manifest(req: &InstallRequest, app: &OwnedApp, install_dir: &str, d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_recorded_mount_survives_new_denial_only_for_same_receipt_and_content() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("steamapps/common/Demo");
+        std::fs::create_dir_all(&folder).unwrap();
+        let req = InstallRequest {
+            app_id: 42, library: root.path().to_owned(), steam_root: root.path().to_owned(),
+            branch: "public".into(), language: "japanese".into(), platform: "linux".into(),
+            skip_dlc: vec![], add_dlc: vec![],
+        };
+        let allowed = OwnedApp {
+            app_id: 42, name: "Demo".into(), install_dir: "Demo".into(),
+            supported_languages: vec!["japanese".into()],
+            branches: vec![model::Branch { name: "public".into(), build_id: 4, ..Default::default() }],
+            depots: vec![model::DepotInfo {
+                id: 43, language: "japanese".into(), manifests: vec![("public".into(), 77, 4096)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut denied = allowed.clone();
+        denied.denied_languages.push("japanese".into());
+        let publish = |app: &OwnedApp, owner: u64, gid: u64, platform: &str| {
+            write_app_manifest(&req, app, "Demo", &[(43, gid, 4096, None)], 4096, owner, platform).unwrap();
+            crate::ipc::manifest_language_content(42, &folder).unwrap().mounted
+        };
+        assert_eq!(publish(&denied, 11, 77, "linux"), None);
+        for (owner, gid, os, retained) in [
+            (11, 77, "linux", true), (12, 77, "linux", false),
+            (11, 78, "linux", false), (11, 77, "windows", false),
+        ] {
+            assert_eq!(publish(&allowed, 11, 77, "linux").as_deref(), Some("japanese"));
+            assert_eq!(publish(&denied, owner, gid, os).as_deref(), retained.then_some("japanese"));
+        }
+    }
 
     #[test]
     fn w115_existing_stage_resume_only_for_cloud_without_transfer_or_play() {

@@ -36575,6 +36575,7 @@ mod steam_skin_screens_tests {
             install_dir: String::new(),
             depots: Vec::new(),
             supported_languages: Vec::new(),
+            denied_languages: Vec::new(),
             branches: Vec::new(),
             cloud: None,
             store_assets: false,

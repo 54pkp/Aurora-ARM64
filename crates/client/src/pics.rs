@@ -3336,6 +3336,7 @@ fn classify_app_kv_with_policy(id: AppId, kv: &vdf::Obj, language: &str, for_cat
             }
         }
     }
+    let (supported_languages, denied_languages) = crate::game_language::declared(common);
     ParsedApp::App(OwnedApp {
         app_id: id,
         name: name.unwrap_or("Unknown").to_owned(),
@@ -3346,7 +3347,8 @@ fn classify_app_kv_with_policy(id: AppId, kv: &vdf::Obj, language: &str, for_cat
         install_dir: info.path(&["config"]).and_then(|c| c.str("installdir")).unwrap_or_default().to_string(),
         install_script: info.path(&["extended"]).and_then(|e| e.str("installscript")).filter(|s| !s.is_empty()).map(String::from),
         depots: parse_depots(info),
-        supported_languages: crate::game_language::declared(common),
+        supported_languages,
+        denied_languages,
         branches: parse_branches(info),
         cloud: parse_cloud(info),
         store_assets: !artwork.is_empty() || common.obj("header_image").is_some()
@@ -4304,6 +4306,94 @@ mod tests {
         let old: model::OwnedApp = serde_json::from_value(old).unwrap();
         assert!(old.supported_languages.is_empty());
         assert_eq!(crate::game_language::resolve(Some(&old), "", Some("japanese"), None).current, "japanese");
+    }
+
+    #[test]
+    fn m33j_game_language_explicit_denial_survives_pics_depots_and_cache() {
+        use crate::game_language::{choices, content_target, mounted_content_proven, resolve, for_runtime};
+        let fixture = r#""appinfo" {
+            "appid" "42"
+            "common" {
+                "name" "Synthetic game"
+                "type" "Game"
+                "languages" { "french" "0" }
+                "supported_languages" { MODERN }
+            }
+            "depots" {
+                "43" { "config" { "oslist" "linux" } "manifests" { "public" "101" } }
+                "44" { "config" { "oslist" "linux" "language" "french" } "manifests" { "public" "102" } }
+                "45" { "config" { "oslist" "linux" "language" "german" } "manifests" { "public" "103" } }
+            }
+        }"#;
+        for modern in [
+            r#""french" { "supported" "0" "full_audio" "true" }"#,
+            r#""FrEnCh" "FaLsE""#,
+            r#""FRENCH" { "supported" "1" } "french" { "supported" "0" }"#,
+            r#""french" { "supported" "0" } "FRENCH" { "supported" "1" }"#,
+        ] {
+            let app = super::parse_app(42, &fixture.replace("MODERN", modern)).unwrap();
+            assert!(app.supported_languages.is_empty());
+            assert_eq!(app.denied_languages, ["french"]);
+            assert_eq!(app.depots.len(), 3);
+            assert_eq!(choices(&app), ["german"]);
+            assert_eq!(content_target(&app, "linux", "public", "French"), None);
+            assert_eq!(content_target(&app, "linux", "public", "german"), Some(vec![(43,101),(45,103)]));
+            assert_eq!(resolve(Some(&app), "", None, Some("fr-FR")).current, "german");
+            // An old saved preference or a recorded mount is a readback,
+            // never an admission to choose this denied language anew.
+            assert_eq!(resolve(Some(&app), "french", Some("german"), None).current, "french");
+            assert_eq!(resolve(Some(&app), "", Some("french"), None).current, "french");
+            assert_eq!(for_runtime(Some(&app), Some("french"), None).current, "french");
+            let mounted = [(43,101),(44,102)];
+            assert!(mounted_content_proven(&app, "linux", "public", "french", &mounted));
+            assert!(!mounted_content_proven(&app, "windows", "public", "french", &mounted));
+            assert!(!mounted_content_proven(&app, "linux", "public", "french", &[(43,101),(44,999)]));
+            assert!(!mounted_content_proven(&app, "linux", "public", "french", &[(43,101),(44,102),(44,102)]));
+            assert!(!mounted_content_proven(&app, "linux", "public", "french", &[(43,101),(45,103)]));
+
+            let mut old = serde_json::to_value(&app).unwrap();
+            let cached: model::OwnedApp = serde_json::from_value(old.clone()).unwrap();
+            assert_eq!(cached.denied_languages, ["french"]);
+            assert_eq!(choices(&cached), ["german"]);
+            assert!(content_target(&cached, "linux", "public", "french").is_none());
+            let mut conflicting = cached;
+            conflicting.supported_languages.push("FRENCH".into());
+            assert_eq!(choices(&conflicting), ["german"]);
+            assert!(content_target(&conflicting, "linux", "public", "french").is_none());
+            // Already-shipped JSON never stored negatives; absent means
+            // unknown, not an inferred denial based on depot or legacy data.
+            old.as_object_mut().unwrap().remove("denied_languages");
+            let old: model::OwnedApp = serde_json::from_value(old).unwrap();
+            assert!(old.denied_languages.is_empty());
+            assert_eq!(choices(&old), ["french", "german"]);
+            assert_eq!(content_target(&old, "linux", "public", "french"), Some(vec![(43,101),(44,102)]));
+            assert_eq!(resolve(Some(&old), "french", None, None).current, "french");
+            assert!(serde_json::to_value(&old).unwrap().get("denied_languages").is_none());
+        }
+        for modern in ["", r#""french" { "full_audio" "true" }"#, r#""french" { "supported" "unknown" }"#] {
+            let app = super::parse_app(42, &fixture.replace("MODERN", modern)).unwrap();
+            assert!(app.denied_languages.is_empty());
+            assert_eq!(choices(&app), ["french", "german"]);
+            assert_eq!(content_target(&app, "linux", "public", "french"), Some(vec![(43,101),(44,102)]));
+        }
+        // Modern negative must also win when a stale legacy positive exists.
+        let contradictory = fixture.replace(r#""french" "0""#, r#""french" "1""#)
+            .replace("MODERN", r#""french" { "supported" "false" }"#);
+        let app = super::parse_app(42, &contradictory).unwrap();
+        assert!(app.supported_languages.is_empty());
+        assert_eq!(choices(&app), ["german"]);
+        let mut only_denied = app;
+        only_denied.depots.retain(|d| d.language != "german");
+        assert!(choices(&only_denied).is_empty());
+        // Catalog with only a rejected language is not an unknown cache.
+        // UI-locale inference must not bring back the denied token when the
+        // depot fallback has no other candidate. Existing selections stay.
+        let selection = resolve(Some(&only_denied), "", None, Some("french"));
+        assert!(selection.current.is_empty());
+        assert!(selection.available.is_empty());
+        assert_eq!(for_runtime(Some(&only_denied), None, Some("french")), selection);
+        assert_eq!(resolve(Some(&only_denied), "french", None, None).current, "french");
+        assert_eq!(for_runtime(Some(&only_denied), Some("french"), None).current, "french");
     }
 
     #[test]

@@ -1345,8 +1345,9 @@ impl ManageState {
         let app = app?;
         let (receipt,platform) = self.language_scope(app,game?,owner)?;
         let mounted = receipt.mounted.as_ref()?;
-        let target = client::game_language::content_target(app,platform,&receipt.branch,mounted)?;
-        client::game_language::content_proven(&target,&receipt.depots).then(|| mounted.clone())
+        client::game_language::mounted_content_proven(
+            app, platform, &receipt.branch, mounted, &receipt.depots,
+        ).then(|| mounted.clone())
     }
 
     pub(crate) fn language_available(&self, app: Option<&model::OwnedApp>, game: Option<&model::InstalledGame>,

@@ -1812,6 +1812,14 @@ mod tests {
         fs::write(&file,&current).unwrap();
         let current_state=read(&game);
         assert_eq!(current_state.proven_language(Some(&app),Some(&game),Some(11)).as_deref(),Some("japanese"));
+        // A new catalog refusal changes future choices without rewriting a valid disk receipt.
+        let mut denied = app.clone();
+        denied.denied_languages.push("japanese".into());
+        assert_eq!(current_state.proven_language(Some(&denied), Some(&game), Some(11)).as_deref(), Some("japanese"));
+        assert_eq!(current_state.language_available(Some(&denied), Some(&game), Some(11), "japanese"), Some(false));
+        assert!(current_state.proven_language(Some(&denied), Some(&game), Some(12)).is_none());
+        assert!(state.proven_language(Some(&denied), Some(&game), Some(11)).is_none());
+        assert!(Update::plan(&denied, &game, "japanese", &current_state, test_scope(11)).is_none());
         assert!(Update::plan(&app,&game,"japanese",&current_state,test_scope(11)).is_none());
         assert!(current_state.proven_language(Some(&app),Some(&game),Some(12)).is_none());
         let mut wrong_copy=game.clone();
