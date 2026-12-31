@@ -1792,6 +1792,20 @@ fn cancel_press_cannot_retry_or_stop_a_game_on_the_exit_frame() {
     assert_ne!(cancel, key(LaunchScope { owner: 8, ..a }));
 }
 
+/// Shared phase-specific measured evidence for Detail and the passive Home
+/// card. Never borrow disk bytes for an unmeasured downloading axis, and
+/// never turn a full byte counter into a ready-game receipt.
+fn detail_transfer_progress(d: &model::DownloadStatus) -> Option<(f32, u8)> {
+    use model::DownloadPhase::*;
+    let (done, total) = match d.phase {
+        Downloading => (d.downloaded, d.download_total),
+        Verifying => (d.disk_done, d.disk_total),
+        _ => return None,
+    };
+    download_rate::measured_transfer_progress(done, total)
+        .filter(|&(_, percent)| percent < 100)
+}
+
 /// The default Steam detail CTA opens Downloads; it does not issue Pause or
 /// Resume. Preserve the actual operation label without promising a false action.
 fn detail_transfer_button(
@@ -1812,16 +1826,7 @@ fn detail_transfer_button(
             // The legacy fraction falls back to disk bytes for unknown wire
             // totals and rounds float values. Use only the phase's own
             // real byte denominator; equality is not a ready receipt.
-            let measured = status.and_then(|d| {
-                use model::DownloadPhase::*;
-                let (done, total) = match d.phase {
-                    Downloading => (d.downloaded, d.download_total),
-                    Verifying => (d.disk_done, d.disk_total),
-                    _ => return None,
-                };
-                download_rate::measured_transfer_progress(done, total)
-                    .filter(|&(_, percent)| percent < 100)
-            });
+            let measured = status.and_then(detail_transfer_progress);
             let command = t!("View Downloads");
             let mut label = format!("{command} · {phase}");
             if let Some((_, percent)) = measured {
@@ -4358,10 +4363,25 @@ fn steam_home_source_fingerprint(app: &SteamApp, folders: &FolderCheck) -> u64 {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     for row in &state.held.rows { (row.request.app_id, std::mem::discriminant(&row.reason)).hash(&mut h); }
     state.download_queue.hash(&mut h);
+    state.launch_epoch.hash(&mut h);
+    // The passive caption belongs to this exact ready copy, not merely its
+    // AppID or install-state discriminant. Keep this Home-only cache scope
+    // separate from the shared catalog fingerprint.
+    if let Some(ready) = folders.ready.get() {
+        for (id, row) in ready {
+            (id, row).hash(&mut h);
+            folder_rows(app).get(*row)
+                .map(|g| (g.app_id, &g.install_dir)).hash(&mut h);
+        }
+    }
     for (app, d) in &state.downloads {
         let (done, total) = d.shown();
         let percent = (u128::from(done) * 100).checked_div(u128::from(total));
-        (app, std::mem::discriminant(&d.phase), d.paused, &d.error, percent).hash(&mut h);
+        // Preserve existing coarse legacy action invalidation, but the
+        // real phase's measured percent is independent. Disk-fallback 50
+        // and a newly known wire 50 must invalidate the passive caption.
+        (app, d.app_id, &d.install_dir, std::mem::discriminant(&d.phase),
+            d.paused, &d.error, percent, detail_transfer_progress(d).map(|(_, pct)| pct)).hash(&mut h);
     }
     h.finish()
 }
@@ -5112,17 +5132,36 @@ fn w52_home_carousel_idle_caption_tracks_only_current_cloud_work() {
     assert_eq!(home_carousel_idle_action(&state, app_id), MainAction::Play);
 }
 
-fn home_carousel_status(action: Option<MainAction>, last_played: u64) -> String {
+/// App-level transfer labels may be present even when the installed-copy
+/// receipt is unverified. Only attach a numeric observation to a current
+/// login and the same exact selected copy, or to a genuine app-level view
+/// without any known installed manifest.
+fn home_carousel_transfer_status<'a>(
+    state: &'a client::State, id: AppId, copy: Option<&model::InstalledGame>,
+    manifest: Option<model::InstallState>,
+) -> Option<&'a model::DownloadStatus> {
+    if crate::offline_ui::session_owner(state).is_none() || state.launch_epoch == 0
+        || (copy.is_none() && manifest.is_some()) {
+        return None;
+    }
+    download_status_for_copy(state, id, copy)
+        .filter(|d| d.error.is_none())
+}
+
+fn home_carousel_status(action: Option<MainAction>, last_played: u64,
+    status: Option<&model::DownloadStatus>) -> String {
     match action {
         Some(MainAction::Running) => t!("NOW PLAYING").to_string(),
         Some(MainAction::Play) => if last_played > 0 { ui::ago(last_played) } else { t!("Installed").to_string() },
-        Some(MainAction::Busy { fraction, verifying, paused }) => {
+        Some(MainAction::Busy { verifying, paused, .. }) => {
+            let percent = status.filter(|d| d.verifying() == verifying && d.paused == paused)
+                .and_then(detail_transfer_progress).map(|(_, pct)| pct);
             if verifying && !paused {
-                return main_button(MainAction::Busy { fraction, verifying, paused }, GameButton::Normal, false).0;
+                return percent.map_or_else(|| t!("Verifying").to_owned(),
+                    |pct| t!("Verifying… {pct}%", pct = pct));
             }
             let label = if paused { t!("Paused") } else { t!("Downloading") };
-            if fraction.is_finite() && fraction > 0.0 { format!("{} {}%", label, (fraction.clamp(0.0, 1.0) * 100.0) as u32) }
-            else { label.to_string() }
+            percent.map_or_else(|| label.to_owned(), |pct| format!("{label} {pct}%"))
         }
         Some(MainAction::StorePage) => if last_played > 0 { ui::ago(last_played) } else { String::new() },
         Some(a) => main_button(a, GameButton::Normal, false).0,
@@ -5136,10 +5175,73 @@ fn home_status_live_transfer_never_inherits_last_played() {
     for action in [MainAction::Update, MainAction::Queued, MainAction::Preparing,
         MainAction::DownloadIssue { paused: true, failed: true },
         MainAction::Busy { fraction: 0.5, verifying: false, paused: true }] {
-        let value = home_carousel_status(Some(action), 1);
+        let value = home_carousel_status(Some(action), 1, None);
         assert!(!value.is_empty() && value != ui::ago(1));
     }
-    assert!(home_carousel_status(Some(MainAction::Busy { fraction: 0.5, verifying: true, paused: false }), 1).contains("50%"));
+    let verifying = model::DownloadStatus { app_id: 42, phase: model::DownloadPhase::Verifying,
+        disk_done: 50, disk_total: 100, ..Default::default() };
+    let action = Some(MainAction::Busy { fraction: 0.5, verifying: true, paused: false });
+    assert!(home_carousel_status(action, 1, Some(&verifying)).contains("50%"));
+    assert!(!home_carousel_status(action, 1, None).contains('%'));
+}
+
+#[cfg(test)]
+#[test]
+fn w53_home_recent_transfer_axis_rejects_foreign_copy_unknown_and_false_full() {
+    use model::{DownloadPhase as Phase, DownloadStatus, InstalledGame, InstallState};
+    let copy = InstalledGame {
+        app_id:42, name:"Synthetic current copy".into(), install_dir:"synthetic-copy-a".into(),
+        library:"synthetic-library".into(), size_on_disk:0, last_updated:None,
+        last_update_bytes:None, last_played:None, playtime_minutes:None, state:InstallState::Installed,
+    };
+    let mut other = copy.clone();
+    other.install_dir = "synthetic-copy-b".into();
+    let mut state = client::State::default();
+    state.apply(&client::Event::LoggedIn { steam_id:7, account:"fixture".into() });
+    state.apply(&client::Event::LaunchEpoch { owner:7, epoch:9 });
+    state.apply(&client::Event::Link(client::Link::Online));
+    let mut d = DownloadStatus { app_id:42, phase:Phase::Downloading,
+        disk_done:50, disk_total:100, install_dir:Some(copy.install_dir.clone()),
+        ..Default::default() };
+    for (phase, done, total, disk_done, disk_total, paused, expected) in [
+        (Phase::Downloading,0,0,50,100,false,None),
+        (Phase::Downloading,50,100,50,100,false,Some(50)),
+        (Phase::Downloading,25,100,50,100,false,Some(25)),
+        (Phase::Downloading,25,100,50,100,true,Some(25)),
+        (Phase::Downloading,u64::MAX-1,u64::MAX,50,100,false,Some(99)),
+        (Phase::Downloading,100,100,50,100,false,None),
+        (Phase::Downloading,101,100,50,100,false,None),
+        (Phase::Checking,25,100,50,100,false,None),
+        (Phase::Verifying,25,100,50,100,false,Some(50)),
+        (Phase::Verifying,25,100,50,0,true,None),
+    ] {
+        d.phase=phase; d.downloaded=done; d.download_total=total;
+        d.disk_done=disk_done; d.disk_total=disk_total; d.paused=paused;
+        state.apply(&client::Event::Download(d.clone()));
+        let action=MainAction::Busy{fraction:d.fraction(),verifying:d.verifying(),paused:d.paused};
+        let status=home_carousel_transfer_status(&state,42,Some(&copy),Some(copy.state));
+        let label=home_carousel_status(Some(action),1,status);
+        let (detail,_,_,bar)=detail_transfer_button(action,GameButton::Normal,status,false,true);
+        if let Some(pct)=expected {
+            assert!(label.ends_with(&format!("{pct}%")) && detail.ends_with(&format!("{pct}%")));
+            assert!(bar.is_some_and(|f| f<1.0));
+        } else {
+            assert!(!label.contains('%') && !detail.contains('%') && bar.is_none());
+        }
+        assert!(!label.contains("100%"));
+        assert!(!home_carousel_status(Some(action),1,
+            home_carousel_transfer_status(&state,42,Some(&other),Some(other.state))).contains('%'));
+        assert!(home_carousel_transfer_status(&state,43,Some(&copy),Some(copy.state)).is_none());
+        assert!(home_carousel_transfer_status(&state,42,None,Some(copy.state)).is_none());
+    }
+    d.phase=Phase::Downloading;d.downloaded=25;d.download_total=100;d.paused=false;
+    d.error=Some("synthetic failed read".into());
+    state.apply(&client::Event::Download(d.clone()));
+    assert!(home_carousel_transfer_status(&state,42,Some(&copy),Some(copy.state)).is_none());
+    d.error=None;
+    state.apply(&client::Event::Download(d));
+    state.apply(&client::Event::LoggedIn { steam_id:8, account:"other fixture".into() });
+    assert!(home_carousel_transfer_status(&state,42,Some(&copy),Some(copy.state)).is_none());
 }
 
 fn home_special_price(price: &store::Price) -> Option<String> {
@@ -5494,7 +5596,9 @@ fn build_home_model(
             let manifest_state = folder_rows(f.app).iter().find(|g| g.app_id == app_id).map(|g| g.state);
             let action = home_carousel_action(f, app_id, running && !soundtrack, soundtrack,
                 copy.as_ref(), manifest_state, home_builds.and_then(|m| m.get(&app_id)));
-            let status_label = home_carousel_status(action, last_played);
+            let status = (!f.app.demo).then(|| home_carousel_transfer_status(
+                &f.app.state, app_id, copy.as_ref(), manifest_state)).flatten();
+            let status_label = home_carousel_status(action, last_played, status);
             HomeCarouselCard {
                 app_id,
                 focus_id,
@@ -19782,6 +19886,213 @@ mod m30zp_screens_anchor_tests {
         });
     }
 
+    #[test]
+    fn w53_home_recent_transfer_axis_replays_actual_home_detail_and_return() {
+        use crate::bigpicture::steam_ui::{home::{HomeAction,HomeFriendActivity,HomeSpecials,HomeTab},
+            detail::{self,PrimaryCtaKind}};
+        use crate::bigpicture::system::{accessibility::AccessibilityConfig,display_ergonomics::ViewScalePreference};
+        use model::{DownloadPhase as Phase,DownloadStatus,InstallState};
+        use std::sync::Arc;
+        isolated("w53_home_recent_transfer_axis_replays_actual_home_detail_and_return", |_,app,commands| {
+            let id=79011;
+            let now=now_unix();
+            let root=app.local.steam_root.clone();
+            let copy=model::InstalledGame{app_id:id,name:"Synthetic transfer title with long caption".into(),
+                install_dir:root.join("synthetic-transfer-copy"),library:root.clone(),size_on_disk:0,
+                last_updated:None,last_update_bytes:None,last_played:Some(now.saturating_sub(86400)),
+                playtime_minutes:None,state:InstallState::Installed};
+            for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+                crate::builtin::with_language(lang,||{
+                    for (mode,scale) in [
+                        (ViewScalePreference::Auto{restore:1.42},1.42),
+                        (ViewScalePreference::Manual(1.0),1.0),
+                        (ViewScalePreference::Manual(1.42),1.42),
+                        (ViewScalePreference::Manual(1.5),1.5),
+                    ] {
+                        for narrow in [false,true] {
+                            app.state=client::State::default();
+                            login(&mut app.state,OWNER,9);
+                            app.state.apply(&client::Event::Apps(vec![model::OwnedApp{app_id:id,
+                                name:copy.name.clone(),kind:"game".into(),..Default::default()}]));
+                            app.state.apply(&client::Event::PlayerGames{steam_id:OWNER,result:Ok(vec![
+                                model::PlayerGame{app_id:id,name:copy.name.clone(),
+                                    last_played:copy.last_played,playtime_2weeks:60,..Default::default()}])});
+                            // Real current friend-count aggregation produces the longer combined caption.
+                            for friend in 100..112 {
+                                app.state.friends.insert(friend,model::Relationship::Friend);
+                                app.state.personas.insert(friend,model::Persona{steam_id:friend,
+                                    name:format!("Synthetic friend {friend}"),state:PersonaState::Online,
+                                    game_app_id:Some(id),..Default::default()});
+                            }
+                            app.apps_rev=app.apps_rev.wrapping_add(1);
+                            app.player_games_rev=app.player_games_rev.wrapping_add(1);
+                            app.local.accounts=vec![model::LocalAccount{steam_id:OWNER,most_recent:true,
+                                account_name:String::new(),persona_name:String::new(),last_login:None}];
+                            app.local.games=vec![copy.clone()];
+                            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                            {app.local.installations=vec![copy.clone()];}
+                            app.local_rev=app.local_rev.wrapping_add(1);
+                            app.registry=extensions::Registry::default();
+                            app.registry.register(crate::builtin::library::Library::default());
+                            app.prefs.bigpicture_hints=super::super::ButtonHintMode::Controller;
+                            app.prefs.bigpicture_scale=mode.effective_multiplier();
+                            app.prefs.bigpicture_instant_menus=true;
+                            app.prefs.bp_home_large_art=false;
+                            app.prefs.bp_home_store_recommendations=false;
+                            let ctx=egui::Context::default();
+                            let mut textures=crate::test_textures::FrameTextures::default();
+                            ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                            ui::install_fonts(&ctx);
+                            publish_active_skin(&ctx,ActiveSkin::SteamGameMode);
+                            let screen=Rect::from_min_size(Pos2::ZERO,
+                                if narrow {vec2(1280.,720.)}else{vec2(1920.,1080.)});
+                            let view=Rect::from_min_max(pos2(0.,60.),screen.max-vec2(0.,60.));
+                            let focus_id=super::super::steam_ui::home::recent_game_focus_id(id);
+                            let mut bp=BigPicture::default();
+                            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                            bp.active=true;
+                            bp.switch_tab(Tab::Home,0.,true);
+                            bp.steam_home_tab=HomeTab::WhatsNew;
+                            bp.settings.set_accessibility_for_test(AccessibilityConfig{
+                                reduced_motion:true,ui_text_scale_pct:100,ui_view_scale:Some(mode),..Default::default()});
+                            bp.focus.current=Some(focus_id);
+                            let folders=FolderCheck{
+                                folder_observations:Default::default(),
+                                probe_stamp:FolderProbeStamp{steam_id:OWNER,local_rev:app.local_rev,
+                                    launch_epoch:9,demo:false,apps_rev:app.apps_rev,apps_len:Some(1),
+                                    rows_ptr:0,rows_len:1},
+                                fingerprint:17,ready:Default::default(),all_ready:Default::default(),
+                                #[cfg(all(target_os="linux",target_arch="aarch64"))]
+                                ready_volumes:Default::default(),
+                                home_builds:Default::default(),hash_passes:1,
+                            };
+                            folders.ready.set(InstalledRows::from([(id,0)])).unwrap();
+                            folders.all_ready.set(std::collections::BTreeSet::from([0])).unwrap();
+                            folders.home_builds.set(std::collections::BTreeMap::from([(id,(1,"public".into()))])).unwrap();
+                            let frame=|bp:&mut BigPicture,app:&mut SteamApp,
+                                textures:&mut crate::test_textures::FrameTextures,press:bool|{
+                                let t=2.+ctx.cumulative_frame_nr() as f64/10.;
+                                let mut result=None;
+                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),
+                                    time:Some(t),focused:true,..Default::default()},|ui|{
+                                    ui.set_clip_rect(view);
+                                    bp.preferred=None;
+                                    bp.focus.begin(ui,None,press);
+                                    bp.recording_fresh_a=press;
+                                    let mut actions=Vec::new();
+                                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,
+                                        pad:24.,now:t,x:false,y:false,lb:false,rb:false,lt:false,rt:false,
+                                        start:false,stick_scroll:0.};
+                                    let hidden=std::collections::BTreeSet::new();
+                                    let recent=cached_recent_games(ui,f.app,&hidden);
+                                    let news=HomeNewsInputs{enabled:false,loading:false,posts:vec![]};
+                                    let activity=HomeFriendActivity::Inactive;
+                                    let specials=HomeSpecials::Inactive;
+                                    let store=HomeStoreRecommendations::default();
+                                    let owner=crate::offline_ui::session_owner(&f.app.state);
+                                    let fp=home_model_fingerprint(bp,f.app,&folders,&recent,&hidden,&news,
+                                        now/60,&[],&activity,&specials,&store);
+                                    let key=Id::unique(("steam-home-model-fixture",bp.in_game()));
+                                    let saved=ui.ctx().data(|d|d.get_temp::<HomeModelCache>(key));
+                                    let model=saved.and_then(|c|c.matching(fp)).unwrap_or_else(||{
+                                        let model=Arc::new(build_home_model(bp,&mut f,news,folders.ready.get(),
+                                            folders.home_builds.get(),&recent,&hidden,owner,&[],activity,specials,store));
+                                        ui.ctx().data_mut(|d|d.insert_temp(key,HomeModelCache{fingerprint:fp,model:model.clone()}));
+                                        model
+                                    });
+                                    let (_,action)=super::super::steam_ui::home::draw(bp,ui,&mut f,view.top(),&model,Default::default());
+                                    let first:Vec<_>=bp.preferred.into_iter().collect();
+                                    bp.focus.end(&first,focus_id);
+                                    result=Some((fp,model,action));
+                                });
+                                textures.finish(&mut out);
+                                let (fp,model,action)=result.unwrap();
+                                let card=model.carousel.iter().find(|c|c.app_id==id).unwrap();
+                                assert_eq!(card.focus_id,focus_id);
+                                assert_eq!(card.friends_playing,12);
+                                // Inspect actual glyphs, not untruncated source/job strings.
+                                let visible=out.shapes.iter().filter_map(|shape|{
+                                    let egui::Shape::Text(text)=&shape.shape else{return None;};
+                                    (shape.clip_rect.expand(1.).contains_rect(text.visual_bounding_rect())).then(||
+                                        text.galley.rows.iter().flat_map(|r|r.row.glyphs.iter().map(|g|g.chr)).collect::<String>())
+                                }).any(|text|text.contains(card.status_label.as_str()));
+                                (fp,card.status_label.clone(),action,visible)
+                            };
+                            let detail_frame=|bp:&mut BigPicture,app:&mut SteamApp,
+                                textures:&mut crate::test_textures::FrameTextures|{
+                                let t=2.+ctx.cumulative_frame_nr() as f64/10.;
+                                let mut result=None;
+                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),
+                                    time:Some(t),focused:true,..Default::default()},|ui|{
+                                    ui.set_clip_rect(view);
+                                    bp.focus.begin(ui,None,false);
+                                    let mut actions=Vec::new();
+                                    let mut f=Frame{app,actions:&mut actions,t:ui::Theme::default(),s:scale,view,
+                                        pad:24.,now:t,x:false,y:false,lb:false,rb:false,lt:false,rt:false,
+                                        start:false,stick_scroll:0.};
+                                    // No actual install launch preview; this test owns only the transfer projection.
+                                    let model=build_game_detail_model_with(bp,ui,&mut f,id,|_,_,_,_,_,_|None);
+                                    let (_,action)=detail::draw(bp,ui,&mut f,view.top(),&model);
+                                    result=Some((model.primary_cta,action));
+                                });
+                                textures.finish(&mut out);
+                                let (face,action)=result.unwrap();
+                                assert!(action.is_none());
+                                match face {
+                                    PrimaryCtaKind::Downloading{progress,label}=>(label,Some(progress)),
+                                    PrimaryCtaKind::Status{label,..}=>(label,None),
+                                    _=>panic!("passive busy detail must not become a different CTA"),
+                                }
+                            };
+                            let mut d=DownloadStatus{app_id:id,phase:Phase::Downloading,disk_done:50,disk_total:100,
+                                install_dir:Some(copy.install_dir.clone()),..Default::default()};
+                            app.state.apply(&client::Event::Download(d.clone()));
+                            let _=frame(&mut bp,app,&mut textures,false);
+                            let (old_fp,old_label,act,visible)=frame(&mut bp,app,&mut textures,false);
+                            assert!(act.is_none() && visible && !old_label.contains('%'));
+                            bp.open(Page::Game(id),2.+ctx.cumulative_frame_nr() as f64/10.);
+                            let (unknown_detail,unknown_bar)=detail_frame(&mut bp,app,&mut textures);
+                            assert!(!unknown_detail.contains('%')&&unknown_bar.is_none());
+                            bp.back(2.+ctx.cumulative_frame_nr() as f64/10.);
+                            assert_eq!(bp.page(),Page::Tab(Tab::Home));
+                            let _=frame(&mut bp,app,&mut textures,false);
+                            // Legacy shown() is 50% in both frames; the real measured axis changes.
+                            d.downloaded=50;d.download_total=100;
+                            assert_eq!(d.shown(),(50,100));
+                            app.state.apply(&client::Event::Download(d.clone()));
+                            let (new_fp,label,act,visible)=frame(&mut bp,app,&mut textures,false);
+                            assert_ne!(old_fp,new_fp);
+                            assert!(act.is_none()&&visible&&label.ends_with("50%"));
+                            for (done,total,paused,pct) in [(25,100,false,25),(25,100,true,25),
+                                (u64::MAX-1,u64::MAX,false,99)] {
+                                d.downloaded=done;d.download_total=total;d.paused=paused;
+                                app.state.apply(&client::Event::Download(d.clone()));
+                                let (_,label,act,visible)=frame(&mut bp,app,&mut textures,false);
+                                assert!(act.is_none()&&visible&&label.ends_with(&format!("{pct}%")),
+                                    "real current status glyphs must survive combined caption (narrow={narrow}, scale={scale})");
+                                assert_eq!(bp.focus.current,Some(focus_id));
+                                assert_eq!(frame(&mut bp,app,&mut textures,true).2,Some(HomeAction::OpenGame(id)));
+                                // Actual route stack: passive Home focus does not dispatch a download action.
+                                bp.open(Page::Game(id),2.+ctx.cumulative_frame_nr() as f64/10.);
+                                let (detail,bar)=detail_frame(&mut bp,app,&mut textures);
+                                assert!(detail.ends_with(&format!("{pct}%"))&&bar.is_some_and(|f|f<1.));
+                                bp.back(2.+ctx.cumulative_frame_nr() as f64/10.);
+                                assert_eq!(bp.page(),Page::Tab(Tab::Home));
+                                let _=frame(&mut bp,app,&mut textures,false);
+                                assert_eq!(bp.focus.current,Some(focus_id));
+                            }
+                            // Matching current AppID but another installation never lends this card a percentage.
+                            d.install_dir=Some(root.join("synthetic-other-copy"));
+                            app.state.apply(&client::Event::Download(d));
+                            let (_,label,act,visible)=frame(&mut bp,app,&mut textures,false);
+                            assert!(act.is_none()&&visible&&!label.contains('%'));
+                            while commands.try_recv().is_ok(){} // isolated synthetic client only
+                        }
+                    }
+                });
+            }
+        });
+    }
     #[test]
     fn w53_home_recent_name_receipt_preserves_live_focus_contact_and_history() {
         use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};

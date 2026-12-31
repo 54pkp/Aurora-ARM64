@@ -5152,11 +5152,11 @@ fn portrait_caption_gutter(
     (width >= 96.0 * s).then_some((writable, x, width))
 }
 
-fn carousel_social_caption(running: bool, status: &str, friends: &str) -> String {
+fn carousel_social_caption(status_first: bool, status: &str, friends: &str) -> String {
     if status.is_empty() {
         format!("{}  {friends}", icons::USERS)
-    } else if running {
-        // The action-affecting state must survive single-line ellipsis.
+    } else if status_first {
+        // A current running or transfer state must survive single-line ellipsis.
         format!("{status} · {}  {friends}", icons::USERS)
     } else {
         format!("{}  {friends} · {status}", icons::USERS)
@@ -5355,7 +5355,11 @@ fn paint_focused_carousel_label(
     }
     if card.friends_playing > 0 {
         let friends_text = t!("Friends playing right now: {n}", n = card.friends_playing);
-        let combined = carousel_social_caption(card.running, &card.status_label, &friends_text);
+        // Busy is the actual action projection, not a localized label guess.
+        // Keep the same friend count/text, but do not lose a current passive
+        // transfer status behind it on a narrow one-line caption.
+        let status_first = card.running || matches!(card.action, Some(MainAction::Busy { .. }));
+        let combined = carousel_social_caption(status_first, &card.status_label, &friends_text);
         let ink = lead_color.gamma_multiply(alpha);
         if calibrated {
             let galley = clipped.layout_job(home_calibrated_subtitle_job(combined, meta_w, s, ink));
@@ -9461,6 +9465,55 @@ mod tests {
         assert!(!carousel_social_caption(true, "", &social).contains('·'));
     }
 
+    #[test]
+    fn w53_busy_recent_caption_keeps_current_glyphs_before_long_social_text() {
+        use crate::builtin::library::MainAction;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||{
+                let ctx=egui::Context::default();
+                let mut textures=crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let screen=Rect::from_min_size(Pos2::ZERO,vec2(1280.,720.));
+                for s in [1.,1.42,1.5] {
+                    let band=Rect::from_min_size(pos2(24.,500.),vec2(255.,110.));
+                    let rect=Rect::from_min_max(pos2(24.,120.),pos2(240.,500.));
+                    for style in [HomeCaptionStyle::OdinCalibratedPortrait(rect),HomeCaptionStyle::Legacy] {
+                        let mut model=sample_home_model(HomeTab::WhatsNew);
+                        let card=&mut model.carousel[0];
+                        card.running=false;
+                        card.soundtrack=false;
+                        card.friends_playing=123456;
+                        let friends=t!("Friends playing right now: {n}",n=card.friends_playing);
+                        for (action,status,first) in [
+                            (Some(MainAction::Busy{fraction:0.99,verifying:false,paused:false}),
+                                format!("{} 99%",t!("Downloading")),true),
+                            (Some(MainAction::Busy{fraction:0.25,verifying:false,paused:true}),
+                                format!("{} 25%",t!("Paused")),true),
+                            (Some(MainAction::Play),t!("Installed").to_owned(),false),
+                        ] {
+                            card.action=action;card.status_label=status.clone();
+                            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|
+                                paint_focused_carousel_label(ui.painter(),band,rect,card,1.,s,style));
+                            textures.finish(&mut out);
+                            let expected=carousel_social_caption(first,&status,&friends);
+                            let (text,clip)=out.shapes.iter().find_map(|item|match &item.shape{
+                                Shape::Text(t) if t.galley.job.text==expected=>Some((t,item.clip_rect)),_=>None,
+                            }).expect("actual focused caption uses typed action priority");
+                            assert!(clip.top()>=band.top() && clip.bottom()<=band.bottom());
+                            let glyphs:String=text.galley.rows.iter().flat_map(|r|r.row.glyphs.iter().map(|g|g.chr)).collect();
+                            if first {
+                                assert!(expected.starts_with(&status));
+                                assert!(glyphs.contains(&status),"current transfer must fit before elided social tail");
+                                assert!(clip.expand(1.).contains_rect(text.visual_bounding_rect()));
+                            } else {
+                                assert!(expected.ends_with(&status),"ordinary installed social order is unchanged");
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
     fn collect_shapes<'a>(shape: &'a Shape, out: &mut Vec<&'a Shape>) {
         if let Shape::Vec(children) = shape {
             for child in children {
