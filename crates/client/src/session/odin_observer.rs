@@ -638,8 +638,10 @@ impl Probe {
             let windows = match scope {
                 Scope::Unknown => Windows::Unknown,
                 // Once confirmed the kernel owns liveness. Do not query
-                // Sway every second while a detached game is running.
-                Scope::Active if state.started() && !just_exited => Windows::Other,
+                // Sway every second while a detached game is running and a
+                // tracked surface is still known; re-sample if a brief
+                // empty-scope restart cleared views.known.
+                Scope::Active if state.started() && !just_exited && self.views.known() => Windows::Other,
                 _ => self.windows(scope, leader, events.as_ref(), &group, collect).unwrap_or(Windows::Unknown),
             };
             // A positive start also needs the original check after the

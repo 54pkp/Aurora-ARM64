@@ -89,6 +89,14 @@ impl Query {
         self.0.write_all(&self.1).await.unwrap();
         self.0.write_all(&bytes).await.unwrap();
     }
+
+    async fn reply_and_drain(mut self, nodes: Value) {
+        let bytes = serde_json::to_vec(&json!({"type":"root","nodes":nodes})).unwrap();
+        self.1[6..10].copy_from_slice(&(bytes.len() as u32).to_ne_bytes());
+        self.0.write_all(&self.1).await.unwrap();
+        self.0.write_all(&bytes).await.unwrap();
+        assert_eq!(bounded(self.0.read(&mut [0u8; 1])).await.unwrap(), 0);
+    }
 }
 
 struct Case {
@@ -124,33 +132,54 @@ impl Case {
     }
 
     fn new(active: bool, status: u8) -> Self {
+        Self::with_extra(active, status, false).0
+    }
+
+    fn with_replacement(active: bool, status: u8) -> (Self, Actor) {
+        let (case, replacement) = Self::with_extra(active, status, true);
+        (case, replacement.unwrap())
+    }
+
+    fn with_extra(active: bool, status: u8, with_replacement: bool) -> (Self, Option<Actor>) {
         let (root, listener, probe) = Self::endpoints();
         let dir = probe.dir.clone();
         let mut leader = Actor::new(root.path(), status);
         let game = Actor::new(root.path(), 0);
+        let replacement = with_replacement.then(|| Actor::new(root.path(), 0));
         let (tx, rx) = mpsc::unbounded_channel();
-        let (pid, reported, local) = (game.pid, game.group.clone(), dir.clone());
-        Self::publish(&dir, active.then_some(pid));
+        let mut allowed = vec![(game.pid, game.group.clone())];
+        if let Some(extra) = &replacement {
+            allowed.push((extra.pid, extra.group.clone()));
+        }
+        let local = dir.clone();
+        Self::publish(&dir, active.then_some(game.pid));
         let child = leader.child.take().unwrap();
         let ticket = Arc::new(AtomicBool::new(false));
         let stop = ticket.clone();
         let worker = tokio::task::spawn_blocking(move || {
             probe.wait_with(child, &stop, &tx, |candidate, raw, unit| {
-                // Map only our live actor's exact self-reported cgroup. No
+                // Map only our live actors' exact self-reported cgroup. No
                 // access to the real cgroup's process list or display.
-                (candidate == pid && unit == UNIT && raw.lines().any(|s| Some(s) == reported.lines().next())).then(|| local.clone())
+                (unit == UNIT
+                    && allowed.iter().any(|(pid, reported)| {
+                        candidate == *pid && raw.lines().any(|s| Some(s) == reported.lines().next())
+                    }))
+                .then(|| local.clone())
             });
         });
-        Self {
-            rx,
-            listener,
-            ticket,
-            worker,
-            leader,
-            game,
-            dir,
-            _root: root,
-        }
+        (
+            Self {
+                rx,
+                listener,
+                ticket,
+                worker,
+                leader,
+                game,
+                dir,
+                _root: root,
+            },
+            replacement,
+        )
     }
 
     fn publish(dir: &Path, member: Option<u32>) {
@@ -193,9 +222,13 @@ impl Case {
         }
     }
 
-    fn main_view(&self, shell: &str) -> Value {
-        json!([{"id":39,"pid":self.game.pid,"type":"con","fullscreen_mode":1,
+    fn view_for(id: u64, pid: u32, shell: &str) -> Value {
+        json!([{"id":id,"pid":pid,"type":"con","fullscreen_mode":1,
             "shell":shell,"window_properties":{"transient_for":null,"window_type":"normal"}}])
+    }
+
+    fn main_view(&self, shell: &str) -> Value {
+        Self::view_for(39, self.game.pid, shell)
     }
 
     async fn event(&mut self) -> LaunchUpdate {
@@ -364,5 +397,62 @@ async fn replaced_scope_during_ipc_cannot_confirm_or_finish_a_game() {
     case.leader_exit().await;
     // Unknown ownership waits for the session to end, never a synthetic exit.
     case.rx.close();
+    case.finish().await;
+}
+
+#[tokio::test]
+async fn w53_brief_scope_restart_retracks_replacement_surface_before_exit() {
+    let (mut case, mut replacement) = Case::with_replacement(false, 0);
+    // 1. Leader exits early, original game starts and registers container 39.
+    case.leader_exit().await;
+    Case::publish(&case.dir, Some(case.game.pid));
+    case.query().await.reply(case.main_view("xdg_shell")).await;
+    assert!(matches!(case.event().await, LaunchUpdate::Started(None)));
+
+    // 2. Original game exits and cgroup briefly becomes empty. The empty Sway
+    //    tree retires container 39 and clears views.known.
+    case.close_game();
+    case.query().await.reply_and_drain(json!([])).await;
+    // Let Probe::windows() complete verified_reply(Scope::Empty, ...) and clear
+    // views.known before switching back to Scope::Active within the 250ms grace.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // 3. Within the 250ms exit grace window, a replacement process enters the
+    //    same scope. Because views.known is empty, the observer must re-issue
+    //    GET_TREE on Scope::Active until the replacement container (id 40) maps.
+    Case::publish(&case.dir, Some(replacement.pid));
+    // Replacement process is active before its window maps; views.known stays empty.
+    case.query().await.reply(json!([])).await;
+    // Next active poll must still query GET_TREE and register container 40.
+    case.query().await.reply_and_drain(Case::view_for(40, replacement.pid, "xdg_shell")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        matches!(case.rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "retracking replacement surface must not emit duplicate start or premature exit"
+    );
+    // Once container 40 is tracked, steady Scope::Active returns to zero Sway IPC.
+    assert!(
+        timeout(Duration::from_millis(1200), case.query()).await.is_err(),
+        "steady running scope with tracked surface must not poll Sway every second"
+    );
+    assert!(matches!(case.rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)));
+
+    // 4. Replacement game exits while container 40 remains mapped in a
+    //    missing-PID delayed-unmap state past the 250ms exit grace window.
+    replacement.release();
+    assert!(replacement.child.as_mut().unwrap().wait().unwrap().success());
+    Case::publish(&case.dir, None);
+    for _ in 0..4 {
+        case.query().await.reply(json!([{"id":40,"type":"con"}])).await;
+    }
+    let final_query = case.query().await;
+    assert!(
+        matches!(case.rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "delayed unmap of replacement container 40 must suppress premature Exited"
+    );
+
+    // 5. Once the tree becomes empty, emit a single LaunchUpdate::Exited(None).
+    final_query.reply(json!([])).await;
+    assert!(matches!(case.event().await, LaunchUpdate::Exited(None)));
     case.finish().await;
 }
