@@ -1,4 +1,5 @@
 //! Scoped Steam Store discovery settings. No WebAPI/anonymous fallback.
+use crate::{DiscoveryPreferencesReadback, DiscoveryPreferencesVerification as Verification};
 use crate::discovery::QueueReadLane;
 use model::SteamId;
 use net::{Connection, Packet, emsg};
@@ -7,7 +8,7 @@ use std::{future::Future, sync::Weak, time::Duration};
 use tokio::sync::oneshot;
 
 pub(super) type Flags = [Option<bool>; 6];
-type Reply = oneshot::Sender<Result<Flags, String>>;
+type Reply = oneshot::Sender<Result<DiscoveryPreferencesReadback, String>>;
 const FIELDS: [u32; 6] = [9, 11, 12, 13, 14, 15];
 const MAX_SETTINGS_REPLY: usize = 64 * 1024;
 const READ: &str = "Store.GetDiscoveryQueueSettings#1";
@@ -27,6 +28,10 @@ impl Query {
             return Err("Unknown discovery queue or preference.".into());
         }
         Ok(Self { kind: i32::from(kind), change })
+    }
+
+    fn readback(self, values: Flags, verification: Verification) -> DiscoveryPreferencesReadback {
+        DiscoveryPreferencesReadback { kind: self.kind as u8, change: self.change, values, verification }
     }
 }
 
@@ -194,6 +199,26 @@ impl AuthenticatedStore {
     }
 }
 
+// Connection::request_with correlates the actual target job on the bound
+// transport. An optional method name, if supplied, must still match.
+fn queue_packet_matches(packet: &Packet, method: &str) -> bool {
+    packet.emsg == emsg::SERVICE_METHOD_RESPONSE
+        && packet.header.jobid_target.is_some_and(|id| id != 0 && id != proto::NO_JOB)
+        && packet.header.target_job_name.as_deref().is_none_or(|name| name == method)
+}
+
+fn validate_change_ack(packet: &Packet, owner: SteamId) -> Result<(), String> {
+    const INVALID: &str = "Steam returned an invalid discovery queue answer.";
+    // A missing EResult can have a protobuf default. Only explicit OK is
+    // an ACK for this write; inline settings and queue contents prove nothing.
+    if owner == 0 || packet.header.steamid.is_some_and(|id| id != 0 && id != owner)
+        || !queue_packet_matches(packet, CHANGE) || packet.header.eresult != Some(net::eresult::OK)
+        || packet.body.len() > MAX_SETTINGS_REPLY
+    { return Err(INVALID.into()); }
+    let _: proto::CStoreGetDiscoveryQueueResponse = packet.body().map_err(|_| INVALID)?;
+    Ok(())
+}
+
 impl StoreWire for AuthenticatedStore {
     async fn read(&self, kind: i32) -> Result<Snapshot, String> {
         let req = proto::CStoreGetDiscoveryQueueSettingsRequest {
@@ -201,19 +226,15 @@ impl StoreWire for AuthenticatedStore {
             ..Default::default()
         };
         let packet = self.request(READ, &req).await?;
+        if !queue_packet_matches(&packet, READ) {
+            return Err("Steam returned an unrelated discovery preferences answer.".into());
+        }
         Snapshot::from_wire(&packet.body)
     }
 
     async fn change(&self, req: &ChangeRequest) -> Result<(), String> {
         let packet = self.request(CHANGE, req).await?;
-        // An ACK is not confirmation. Still require a well-formed queue reply
-        // before the independent settings read, and don't use its inline settings.
-        if packet.body.len() > MAX_SETTINGS_REPLY {
-            return Err("Steam returned an invalid discovery queue answer.".into());
-        }
-        let _: proto::CStoreGetDiscoveryQueueResponse = packet.body()
-            .map_err(|_| "Steam returned an invalid discovery queue answer.")?;
-        Ok(())
+        validate_change_ack(&packet, self.owner)
     }
 }
 
@@ -221,16 +242,19 @@ fn ensure_current(current: &impl Fn() -> bool) -> Result<(), String> {
     if current() { Ok(()) } else { Err(EXPIRED.into()) }
 }
 
-async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bool) -> Result<Flags, String> {
+async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bool)
+    -> Result<DiscoveryPreferencesReadback, String>
+{
     ensure_current(current)?;
     let before = wire.read(query.kind).await?;
     ensure_current(current)?;
     let Some((index, value)) = query.change else {
-        return Ok(before.flags);
+        return Ok(query.readback(before.flags, Verification::Read));
     };
     if before.flags[usize::from(index)] == Some(value) {
-        // No mutation/rebuild for an already observed exact value.
-        return Ok(before.flags);
+        // No mutation/rebuild for an already observed exact value. A no-op
+        // cannot be reported as an ACK or as a saved write.
+        return Ok(query.readback(before.flags, Verification::AlreadyCurrent));
     }
     let request = before.change_request(query.kind, index, value)?;
     ensure_current(current)?;
@@ -245,10 +269,19 @@ async fn exchange(wire: &impl StoreWire, query: Query, current: &impl Fn() -> bo
         !after.country.as_deref().is_some_and(|observed| observed.eq_ignore_ascii_case(expected))) {
         return Err("Steam did not confirm the discovery preference region. Reload and try again.".into());
     }
-    if after.flags[usize::from(index)] != Some(value) {
-        return Err("Steam did not confirm the discovery preference change. Reload and try again.".into());
+    let verification = match after.flags[usize::from(index)] {
+        Some(actual) if actual == value => Verification::Matched,
+        Some(_) => Verification::Mismatch,
+        None => Verification::Unverified,
+    };
+    // Preserve the existing legacy default-region exact-match confirmation.
+    // It supplies no independently witnessed country for a new conflict or
+    // unknown-state publication. Those outcomes require an explicit region
+    // in the preflight and its equal region in the independent GET above.
+    if request.country_code.is_none() && verification != Verification::Matched {
+        return Err("Steam did not confirm the discovery preference region. Reload and try again.".into());
     }
-    Ok(after.flags)
+    Ok(query.readback(after.flags, verification))
 }
 
 pub(super) fn submit(
@@ -391,7 +424,10 @@ mod tests {
     async fn read_only_and_verified_no_op_do_not_mutate() {
         for change in [None, Some((0, true))] {
             let wire = Fixture::new([Some(true)]);
-            assert_eq!(exchange(&wire, Query::new(0, change).unwrap(), &|| true).await.unwrap()[0], Some(true));
+            let read = exchange(&wire, Query::new(0, change).unwrap(), &|| true).await.unwrap();
+            assert_eq!(read.values[0],Some(true));
+            assert!(read.matches_request(0,change));
+            assert_eq!(read.verification, if change.is_some() { Verification::AlreadyCurrent } else { Verification::Read });
             assert_eq!(wire.calls.into_inner().unwrap(), ["read"]);
         }
     }
@@ -399,9 +435,15 @@ mod tests {
     #[tokio::test]
     async fn write_ack_is_not_success_without_current_exact_reread() {
         let query = Query::new(0, Some((0, true))).unwrap();
-        for (observed, confirmed) in [(Some(true), true), (Some(false), false), (None, false)] {
+        for (observed, verification) in [(Some(true), Verification::Matched),
+            (Some(false), Verification::Mismatch), (None, Verification::Unverified)]
+        {
             let wire = Fixture::new([Some(false), observed]);
-            assert_eq!(exchange(&wire, query, &|| true).await.is_ok(), confirmed);
+            let read = exchange(&wire, query, &|| true).await.unwrap();
+            assert_eq!(read.values[0], observed);
+            assert_eq!(read.verification, verification);
+            assert!(read.matches_request(0,Some((0,true))));
+            assert_eq!(read.verification == Verification::Matched, observed == Some(true));
             assert_eq!(wire.calls.into_inner().unwrap(), ["read", "change", "read"]);
         }
         let mut wire = Fixture::new([Some(false)]);
@@ -432,7 +474,7 @@ mod tests {
         let mut wire = Fixture::new([Some(true)]);
         wire.countries = Mutex::new(VecDeque::from([Some("US")]));
         let passive = Query::new(0, None).unwrap();
-        assert_eq!(exchange(&wire, passive, &|| true).await.unwrap()[0], Some(true));
+        assert_eq!(exchange(&wire, passive, &|| true).await.unwrap().values[0], Some(true));
         assert_eq!(wire.calls.into_inner().unwrap(), ["read"]);
     }
 
@@ -444,6 +486,143 @@ mod tests {
         let legacy = Snapshot::from_wire(&settings_bytes(&[0x48, 1], &[])).unwrap();
         assert_eq!(legacy.country, None);
         assert_eq!(legacy.flags[0], Some(true));
+    }
+
+    fn ack(owner: SteamId) -> Packet {
+        Packet { emsg:emsg::SERVICE_METHOD_RESPONSE,
+            header:proto::CMsgProtoBufHeader { steamid:Some(owner),jobid_target:Some(41),
+                target_job_name:Some(CHANGE.into()),eresult:Some(net::eresult::OK),..Default::default() },
+            body:proto::CStoreGetDiscoveryQueueResponse::default().encode_to_vec() }
+    }
+
+    #[test]
+    fn w53_discovery_ack_requires_explicit_related_success() {
+        assert!(validate_change_ack(&ack(7),7).is_ok());
+        let mut packet=ack(7);
+        packet.header.eresult=None;
+        assert!(validate_change_ack(&packet,7).is_err());
+        packet.header.eresult=Some(2);
+        assert!(validate_change_ack(&packet,7).is_err());
+        let mut packet=ack(8);
+        assert!(validate_change_ack(&packet,7).is_err());
+        packet.header.steamid=Some(7);
+        packet.header.target_job_name=Some(READ.into());
+        assert!(validate_change_ack(&packet,7).is_err());
+        packet.header.target_job_name=Some(CHANGE.into());
+        packet.header.jobid_target=None;
+        assert!(validate_change_ack(&packet,7).is_err());
+        packet.header.jobid_target=Some(41);
+        packet.body=vec![0x12,0xff];
+        assert!(validate_change_ack(&packet,7).is_err());
+    }
+
+    struct ConflictWire {
+        kind:i32, reads:Mutex<VecDeque<Snapshot>>, ack:Packet,
+        calls:Mutex<Vec<&'static str>>, live:AtomicBool,
+        expire_after_write:bool, expire_after_get:bool,
+    }
+
+    impl ConflictWire {
+        fn new(kind:i32,before:Snapshot,after:Snapshot)->Self {
+            Self {kind,reads:Mutex::new(VecDeque::from([before,after])),ack:ack(7),
+                calls:Mutex::new(Vec::new()),live:AtomicBool::new(true),
+                expire_after_write:false,expire_after_get:false}
+        }
+    }
+
+    impl StoreWire for ConflictWire {
+        async fn read(&self,kind:i32)->Result<Snapshot,String>{
+            assert_eq!(kind,self.kind);
+            self.calls.lock().unwrap().push("read");
+            let mut snapshots=self.reads.lock().unwrap();
+            let snapshot=snapshots.pop_front().expect("unexpected extra GET");
+            if snapshots.is_empty() && self.expire_after_get {self.live.store(false,Ordering::Relaxed);}
+            Ok(snapshot)
+        }
+        async fn change(&self,req:&ChangeRequest)->Result<(),String>{
+            self.calls.lock().unwrap().push("change");
+            // Exact DLC field is changed; the other explicit flag and
+            // unknown wire field are not synthesized, removed or rewritten.
+            assert_eq!(req.queue_type,Some(self.kind));
+            assert_eq!(req.settings.as_deref(),Some(&[0x70,1,0x68,0,0xa2,1,2,0xf0,0x09][..]));
+            assert_eq!(req.settings_changed,Some(true));
+            assert_eq!(req.rebuild_queue_if_stale,Some(false));
+            if self.expire_after_write {self.live.store(false,Ordering::Relaxed);}
+            validate_change_ack(&self.ack,7)
+        }
+    }
+
+    // This is the same StoreWire exchange and the real cloned-command/single
+    // reply capability used by the actor, without starting any transport.
+    async fn receive_conflict(wire:&ConflictWire,kind:u8,change:Option<(u8,bool)>)
+        ->Result<DiscoveryPreferencesReadback,String>
+    {
+        let (sender,receiver)=oneshot::channel();
+        let lease=std::sync::Arc::new(());
+        let command=crate::Command::DiscoveryPreferences{owner:7,launch_epoch:9,kind,change,
+            request:std::sync::Arc::downgrade(&lease),reply:crate::DiscoveryPreferencesReply::new(sender)};
+        let clone=command.clone();
+        let crate::Command::DiscoveryPreferences{reply,request,..}=command else {unreachable!()};
+        let sender=reply.take().unwrap();
+        let crate::Command::DiscoveryPreferences{reply,..}=clone else {unreachable!()};
+        assert!(reply.take().is_none(),"clones can't duplicate the RPC or receipt");
+        let current=||wire.live.load(Ordering::Relaxed)&&request.strong_count()!=0&&!sender.is_closed();
+        let result=exchange(wire,Query::new(kind,change).unwrap(),&current).await;
+        sender.send(result).unwrap();
+        receiver.await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn w53_queue_preference_compound_wire_conflict_readback_is_independent() {
+        let before=|country:&[&str]|Snapshot::from_wire(&settings_bytes(
+            &[0x70,0,0x68,0,0xa2,1,2,0xf0,0x09],country)).unwrap();
+        let after=|field:&[u8],country:&[&str]| {
+            let mut raw=field.to_vec();
+            raw.extend([0x68,1,0xa2,1,2,0xf0,0x09]);
+            Snapshot::from_wire(&settings_bytes(&raw,country)).unwrap()
+        };
+        for kind in [0u8,3] {
+            for (target,value,verification) in [
+                (&[0x70,0][..],Some(false),Verification::Mismatch),
+                (&[0x70,1][..],Some(true),Verification::Matched),
+                (&[][..],None,Verification::Unverified),
+                (&[0x70,1,0x70,0][..],None,Verification::Unverified),
+                (&[0x70,0,0x70,0][..],None,Verification::Unverified),
+            ] {
+                let wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(target,&["jp"]));
+                let read=receive_conflict(&wire,kind,Some((4,true))).await.unwrap();
+                assert_eq!((read.verification,read.values[4],read.values[3]),(verification,value,Some(true)));
+                assert!(read.matches_request(kind,Some((4,true))));
+                assert!(!read.matches_request(3-kind,Some((4,true))));
+                assert_eq!(&*wire.calls.lock().unwrap(),&["read","change","read"]);
+                assert!(wire.reads.lock().unwrap().is_empty());
+
+                // Retry is a new read, never another change or rebuild.
+                let retry=ConflictWire::new(i32::from(kind),after(target,&["JP"]),before(&["JP"]));
+                let read=receive_conflict(&retry,kind,None).await.unwrap();
+                assert_eq!((read.verification,read.values[4]),(Verification::Read,value));
+                assert_eq!(&*retry.calls.lock().unwrap(),&["read"]);
+            }
+            for (origin,next) in [(&["JP"][..],&["US"][..]),(&["JP"][..],&[][..]),
+                (&[][..],&["JP"][..]),(&[][..],&[][..])] {
+                let wire=ConflictWire::new(i32::from(kind),before(origin),after(&[0x70,0],next));
+                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                assert_eq!(&*wire.calls.lock().unwrap(),&["read","change","read"]);
+            }
+            for result in [None,Some(2)] {
+                let mut wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(&[0x70,0],&["JP"]));
+                wire.ack.header.eresult=result;
+                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                assert_eq!(&*wire.calls.lock().unwrap(),&["read","change"]);
+            }
+            for after_write in [true,false] {
+                let mut wire=ConflictWire::new(i32::from(kind),before(&["JP"]),after(&[0x70,0],&["JP"]));
+                wire.expire_after_write=after_write;wire.expire_after_get=!after_write;
+                assert!(receive_conflict(&wire,kind,Some((4,true))).await.is_err());
+                let expected=if after_write{&["read","change"][..]}else{&["read","change","read"][..]};
+                assert_eq!(wire.calls.lock().unwrap().as_slice(),expected);
+            }
+        }
     }
 
     #[tokio::test]
