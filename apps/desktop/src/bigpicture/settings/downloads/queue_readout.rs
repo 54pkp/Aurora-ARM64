@@ -2217,9 +2217,14 @@ mod tests {
         // below. Normalize whitespace rather than requiring the old
         // one-line closure; preserve every earlier authorization guard.
         let normalize = |source: &str| source.split_whitespace().collect::<Vec<_>>().join(" ");
+        // InstalledCopy lives in the menu module. Check its own fields so
+        // another receipt with a login_epoch cannot satisfy this contract.
+        let menus = include_str!("../../steam_ui/game_menus.rs");
+        let (_, fields) = menus.split_once("struct InstalledCopy {").expect("InstalledCopy declaration");
+        let (fields, _) = fields.split_once('}').expect("end of InstalledCopy");
+        assert!(normalize(fields).contains("login_epoch: u64,"), "missing InstalledCopy login epoch");
         let source = normalize(include_str!("../../steam_ui/properties_installed.rs"));
         for guard in [
-            "login_epoch: u64",
             "login_epoch: f.app.state.launch_epoch",
             "v.copy.login_epoch==copy.login_epoch",
             "let panel_scope_changed = old.as_ref().is_some_and(|v| v.copy != copy",
