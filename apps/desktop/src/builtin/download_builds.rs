@@ -273,7 +273,73 @@ impl UpdateView {
     }
 }
 
+// The actor's accepted scoped move owns this app, not one selected library
+// path. State retains terminal snapshots for readback; only its active moving
+// membership is authority to suppress scheduling. Keep the terminal ticket in
+// the presentation identity so even an accepted+completed move between paints
+// retires an old gesture. Progress within that ticket is not a new identity.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn update_move_identity(state: &client::State, app_id: AppId) -> Option<(u64, bool)> {
+    if state.steam_id == 0 || state.launch_epoch == 0 || state.phase != client::state::Phase::LoggedIn { return None; }
+    let snapshot = state.move_status(app_id)?;
+    let ticket = &snapshot.ticket;
+    if ticket.app() != app_id || !ticket.matches_session(state.steam_id, state.launch_epoch) { return None; }
+    Some((ticket.job(), state.moving.contains_key(&app_id) && !snapshot.phase.is_terminal()))
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn update_move_identity(_state: &client::State, _app_id: AppId) -> Option<(u64, bool)> {
+    None
+}
+
+fn update_move_scope(state: &client::State, rows: &[UpdateRow]) -> Vec<(AppId, u64, bool)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut moves: Vec<_> = rows.iter().filter_map(|row| {
+        if !seen.insert(row.0) { return None; }
+        update_move_identity(state, row.0).map(|(ticket, active)| (row.0, ticket, active))
+    }).collect();
+    moves.sort_unstable_by_key(|row| row.0);
+    moves
+}
+
+// Same app-wide filtering as the authority above, independent of copy paths,
+// names, elapsed progress or the asynchronous scheduler sweep. None in the
+// output is the one unambiguous available window (not a fictitious booking).
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn project_deferred_update_labels<T>(
+    candidates: impl IntoIterator<Item = (AppId, PathBuf, Option<T>)>,
+    moving: impl Fn(AppId) -> bool,
+) -> std::collections::HashMap<(AppId, PathBuf), Option<T>> {
+    let mut out = std::collections::HashMap::new();
+    let mut planned_apps = std::collections::HashSet::new();
+    let mut unbooked_by_app: std::collections::HashMap<AppId, Vec<PathBuf>> =
+        std::collections::HashMap::new();
+    for (id, library, booked) in candidates {
+        if moving(id) { continue; }
+        if let Some(at) = booked {
+            planned_apps.insert(id);
+            out.insert((id, library), Some(at));
+        } else {
+            unbooked_by_app.entry(id).or_default().push(library);
+        }
+    }
+    // Only advertise an unbooked window on a copy when no sibling copy is
+    // already booked and the automatic target copy is unambiguous.
+    for (id, libs) in unbooked_by_app {
+        if !planned_apps.contains(&id) && libs.len() == 1 {
+            out.insert((id, libs[0].clone()), None);
+        }
+    }
+    out
+}
+
 impl super::Library {
+    /// Read-only per-App eligibility for the Downloads projection and the
+    /// subsequent screen's single/batch controls. No scan or storage action.
+    pub(crate) fn update_blocked_by_move(state: &client::State, app_id: AppId) -> bool {
+        update_move_identity(state, app_id).is_some_and(|(_, active)| active)
+    }
+
     /// Read back the actual preference in the current Library, never the
     /// selection painted by the previous frame. This changes no installed files.
     pub(crate) fn select_public_beta(&mut self, ctx: &extensions::Ctx, owner: SteamId, epoch: u64,
@@ -346,7 +412,7 @@ impl super::Library {
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     pub(crate) fn deferred_update_labels(&self, state: &client::State)
         -> std::collections::HashMap<(AppId, PathBuf), super::DownloadTiming> {
-        let mut out = std::collections::HashMap::new();
+        let out = std::collections::HashMap::new();
         let Some(flags) = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| *f)) else { return out; };
         let Some(rules) = self.auto_update_rules(state, flags) else { return out; };
         if !rules.gate || !current_beta_scope(state, self.account, rules.owner, rules.epoch) { return out; }
@@ -356,13 +422,12 @@ impl super::Library {
         if !live.auto_updates_enabled || live.allowed_window != Some(window) { return out; }
         let now = Instant::now();
         let probe = &self.download_builds;
-        let mut planned_apps = std::collections::HashSet::new();
-        let mut unbooked_by_app: std::collections::HashMap<AppId, Vec<PathBuf>> =
-            std::collections::HashMap::new();
+        let mut candidates = Vec::new();
         for (index, game) in probe.input.iter().enumerate() {
             let id = game.app_id;
             let pref = self.games.get(&id);
-            if !Self::automatic_update_intent(pref.map_or(0, |s| s.auto_update), rules.inherited)
+            if Self::update_blocked_by_move(state, id)
+                || !Self::automatic_update_intent(pref.map_or(0, |s| s.auto_update), rules.inherited)
                 || state.download_held(id) || state.download_queue.contains(&id)
                 || state.held.worker().is_some_and(|(a, _)| a == id) { continue; }
             let Some((installed, branch)) = probe.get(rules.owner, rules.epoch, index, game, now) else { continue; };
@@ -372,26 +437,30 @@ impl super::Library {
             if game.state != InstallState::UpdateRequired && release.build_id == *installed { continue; }
             if state.held.skip_auto(id, Some(&release)) { continue; }
             let Some(volume) = probe.volumes.iter().find(|(p, _)| p == &game.library).and_then(|(_, vol)| vol.as_ref().ok()) else { continue; };
-            if let Some(at) = self.auto_queued.planned_local_time(rules.owner, rules.epoch, id, &game.library, &release, window, volume) {
-                planned_apps.insert(id);
-                out.insert((id, game.library.clone()), super::DownloadTiming::Planned(at));
-            } else {
-                unbooked_by_app.entry(id).or_default().push(game.library.clone());
-            }
+            let booking = self.auto_queued.planned_local_time(
+                rules.owner, rules.epoch, id, &game.library, &release, window, volume);
+            candidates.push((id, game.library.clone(), booking));
         }
-        // Only advertise an unbooked window on a copy when no sibling copy is
-        // already booked and the automatic target copy is unambiguous.
-        for (id, libs) in unbooked_by_app {
-            if !planned_apps.contains(&id) && libs.len() == 1 {
-                out.insert((id, libs[0].clone()), super::DownloadTiming::AvailableWindow(from, to));
-            }
-        }
-        out
+        project_deferred_update_labels(candidates, |id| Self::update_blocked_by_move(state, id))
+            .into_iter().map(|(copy, booking)| (copy, match booking {
+                Some(at) => super::DownloadTiming::Planned(at),
+                None => super::DownloadTiming::AvailableWindow(from, to),
+            })).collect()
     }
 
     pub(crate) fn update_controls(
         ctx: &egui::Context, state: &client::State, active: bool,
         rows: &[(AppId, String, u64, PathBuf, bool)],
+    ) -> (egui::Id, bool) {
+        Self::update_controls_with_volumes(ctx, state, active, rows,
+            |path| local::odin_storage::scanned_library(path))
+    }
+
+    // Isolate the existing volume lookup for offline fixture replay of the
+    // actual source/gesture control (no filesystem access in the fixture).
+    fn update_controls_with_volumes(
+        ctx: &egui::Context, state: &client::State, active: bool, rows: &[UpdateRow],
+        volume_lookup: impl FnMut(&std::path::Path) -> Volume,
     ) -> (egui::Id, bool) {
         let frame = ctx.cumulative_frame_nr();
         let pass = ctx.cumulative_pass_nr();
@@ -406,9 +475,13 @@ impl super::Library {
             && state.account != "demo" && state.phase == client::state::Phase::LoggedIn;
         let scope = egui::Id::unique(("bp-update-list", state.steam_id, state.launch_epoch,
             state.held.visit(), state.online(), active, rows, source.map(|receipt| receipt.targets)));
+        // No unrelated app, or per-byte progress tick, retires this list.
+        // Relevant start/end (including an entire move between frames) does.
+        let moves = update_move_scope(state, rows);
+        let scope = if moves.is_empty() { scope } else { scope.with(moves) };
         let mut seen = std::collections::HashSet::new();
         let volumes = rows.iter().map(|row| row.3.as_path()).filter(|path| seen.insert(*path))
-            .map(local::odin_storage::scanned_library).collect();
+            .map(volume_lookup).collect();
         let mut view = UpdateView { scope, volumes, first: frame, frame };
         let first = ctx.data_mut(|data| {
             let key = egui::Id::unique("bp-update-view");
@@ -763,6 +836,196 @@ mod tests {
             next.follow(&before);
             assert_eq!(next.first, next.frame);
         }
+    }
+
+    #[test]
+    fn m38x_deferred_projection_retires_all_copies_not_other_apps() {
+        let first = PathBuf::from("fixture/P");
+        let sibling = PathBuf::from("fixture/Q");
+        let same_title_other_app = PathBuf::from("fixture/R");
+        let other_window = PathBuf::from("fixture/S");
+        let candidates = vec![
+            (42,first.clone(),Some(123u64)), (42,sibling.clone(),None),
+            (43,same_title_other_app.clone(),Some(456)),
+            (44,other_window.clone(),None),
+        ];
+        let before = project_deferred_update_labels(candidates.clone(), |_|false);
+        assert_eq!(before.get(&(42,first.clone())),Some(&Some(123)));
+        assert!(!before.contains_key(&(42,sibling.clone())),"booked copy suppresses an ambiguous sibling window");
+        assert_eq!(before.get(&(43,same_title_other_app.clone())),Some(&Some(456)));
+        assert_eq!(before.get(&(44,other_window.clone())),Some(&None));
+        let moved = project_deferred_update_labels(candidates, |id|id==42);
+        assert_eq!(moved.len(),2);
+        assert!(!moved.contains_key(&(42,first.clone())) && !moved.contains_key(&(42,sibling.clone())));
+        assert_eq!(moved.get(&(43,same_title_other_app)),Some(&Some(456)));
+        assert_eq!(moved.get(&(44,other_window)),Some(&None));
+        let both_booked = vec![(42,first.clone(),Some(1)),(42,sibling.clone(),Some(2))];
+        assert_eq!(project_deferred_update_labels(both_booked.clone(), |_|false).len(),2);
+        assert!(project_deferred_update_labels(both_booked, |id|id==42).is_empty());
+        let unbooked = vec![(42,sibling.clone(),None::<u64>)];
+        assert_eq!(project_deferred_update_labels(unbooked.clone(), |_|false).get(&(42,sibling)),Some(&None));
+        assert!(project_deferred_update_labels(unbooked, |id|id==42).is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m38x_accepted_move_retires_projection_and_actual_control_version() {
+        use client::odin_storage::{MoveTicket, MoveSnapshot, Selection};
+        use local::manage::{MovePhase, Progress};
+        // Only in-memory synthetic identities, not Selection::capture or
+        // scanned_library. This is the existing actor's real State reducer.
+        let volume = |root: &str, mount: u64| -> local::odin_storage::LibraryId {
+            serde_json::from_value(serde_json::json!({
+                "root":root,"canonical":root,"boot":"fixture-boot","mount":mount,
+                "unique_mount":mount,"mount_point":"/fixture","device":mount,
+                "root_inode":1,"apps_inode":2,"apps_device":mount
+            })).unwrap()
+        };
+        let mut a = game(42);
+        a.name="Same title".into();
+        a.library="/fixture/P".into();
+        a.install_dir="/fixture/P/steamapps/common/Title".into();
+        a.state=InstallState::UpdateRequired;
+        let mut q=a.clone();
+        q.library="/fixture/Q".into();
+        q.install_dir="/fixture/Q/steamapps/common/Title".into();
+        let mut b=q.clone();
+        b.app_id=43;
+        b.library="/fixture/B".into();
+        b.install_dir="/fixture/B/steamapps/common/Title".into();
+        let mut c=game(44);
+        c.library="/fixture/C".into();c.install_dir="/fixture/C/steamapps/common/Other".into();
+        let mut other=game(77);
+        other.library="/fixture/other".into();other.install_dir="/fixture/other/steamapps/common/Other".into();
+        let ticket = |owner,epoch,job,source:&InstalledGame| {
+            let source_root=source.library.to_str().unwrap();
+            MoveTicket::new(owner,epoch,source.app_id,job,
+                Selection::selected(volume(source_root,10),volume("/fixture/destination",20)).unwrap(),source)
+        };
+        let snap = |ticket:MoveTicket,phase:MovePhase,done_bytes:u64| {
+            let mut s=MoveSnapshot::read(ticket,&Progress::default());
+            s.phase=phase;s.done_bytes=done_bytes;s.total_bytes=64;s
+        };
+        let mut state=client::State::default();
+        state.steam_id=7;state.launch_epoch=9;state.account="fixture".into();
+        state.phase=client::state::Phase::LoggedIn;state.link=client::Link::Online;
+        let rows=vec![
+            (a.app_id,a.name.clone(),a.size_on_disk,a.library.clone(),true),
+            (q.app_id,q.name.clone(),q.size_on_disk,q.library.clone(),true),
+            (b.app_id,b.name.clone(),b.size_on_disk,b.library.clone(),true),
+            (c.app_id,c.name.clone(),c.size_on_disk,c.library.clone(),true),
+        ];
+        assert_eq!(rows[0].1,rows[2].1,"homonymous different AppID");
+        let project = |state:&client::State| project_deferred_update_labels(vec![
+            (a.app_id,a.library.clone(),Some(100u64)),(q.app_id,q.library.clone(),Some(200)),
+            (b.app_id,b.library.clone(),None),(c.app_id,c.library.clone(),Some(300)),
+        ], |id|super::super::Library::update_blocked_by_move(state,id));
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let targets=egui::Id::new("same exact synthetic update targets");
+        let mut frame=|state:&client::State| {
+            let mut actual=None;
+            let mut out=ctx.run_ui(egui::RawInput {
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,600.))),
+                focused:true,..Default::default()
+            },|ui|{
+                let ctx=ui.ctx();
+                let key=update_source_key(ctx);
+                let receipt=UpdateSourceReceipt {
+                    owner:state.steam_id,epoch:state.launch_epoch,frame:ctx.cumulative_frame_nr(),
+                    pass:ctx.cumulative_pass_nr(),current_library:true,
+                    rows:egui::Id::new(rows.as_slice()),targets,
+                };
+                ctx.data_mut(|d|d.insert_temp(key,receipt));
+                // The public entry calls exactly this implementation with
+                // the original lookup. Here a fixed synthetic provider
+                // proves geometry/control identity without any storage I/O.
+                actual=Some(super::super::Library::update_controls_with_volumes(
+                    ctx,state,true,&rows, |_|Err(local::odin_storage::StorageError::Unavailable)));
+            });
+            textures.finish(&mut out);
+            actual.unwrap()
+        };
+        let before=project(&state);
+        assert_eq!(before.len(),4);
+        assert_eq!(before.get(&(a.app_id,a.library.clone())),Some(&Some(100)));
+        assert_eq!(before.get(&(q.app_id,q.library.clone())),Some(&Some(200)));
+        assert_eq!(before.get(&(b.app_id,b.library.clone())),Some(&None));
+        let (baseline,enabled)=frame(&state);assert!(!enabled);
+        assert_eq!(frame(&state),(baseline,true));
+
+        // Progress without an accepted current ticket is not move authority.
+        let unsolicited=ticket(7,9,78,&a);
+        state.apply(&client::Event::MoveProgressScoped(snap(unsolicited,MovePhase::Copying,4)));
+        assert!(!super::super::Library::update_blocked_by_move(&state,42));
+        assert_eq!(project(&state),before);
+        assert_eq!(frame(&state),(baseline,true));
+
+        // Wrong login, wrong owner and zero job accepted messages cannot
+        // replace the real current actor's evidence or retire these gestures.
+        for bad in [ticket(7,8,90,&a),ticket(8,9,91,&a),ticket(7,9,0,&a)] {
+            state.apply(&client::Event::MoveAccepted(snap(bad,MovePhase::Preparing,0)));
+            assert!(!super::super::Library::update_blocked_by_move(&state,42));
+            assert_eq!(project(&state),before);
+            assert_eq!(frame(&state),(baseline,true));
+        }
+
+        // An unrelated accepted move must not reset the visible list.
+        let unrelated=ticket(7,9,10,&other);
+        state.apply(&client::Event::MoveAccepted(snap(unrelated,MovePhase::Preparing,0)));
+        assert!(super::super::Library::update_blocked_by_move(&state,77));
+        assert_eq!(frame(&state),(baseline,true));
+        assert_eq!(project(&state),before);
+
+        let move_a=ticket(7,9,11,&a);
+        state.apply(&client::Event::MoveAccepted(snap(move_a.clone(),MovePhase::Preparing,0)));
+        assert!(super::super::Library::update_blocked_by_move(&state,42));
+        assert!(!super::super::Library::update_blocked_by_move(&state,43));
+        let blocked=project(&state);
+        assert_eq!(blocked.len(),2,"both copies' stale reservations are suppressed before any sweep");
+        assert!(!blocked.contains_key(&(a.app_id,a.library.clone())) && !blocked.contains_key(&(q.app_id,q.library.clone())));
+        assert_eq!(blocked.get(&(b.app_id,b.library.clone())),Some(&None));
+        assert_eq!(blocked.get(&(c.app_id,c.library.clone())),Some(&Some(300)));
+        // The existing gesture observes the same list/volume/targets but the
+        // old action ID cannot be borrowed once move admission changes.
+        let (moving,enabled)=frame(&state);
+        assert_ne!(moving,baseline);assert!(!enabled);
+        assert_eq!(frame(&state),(moving,true),"fresh stable list remains usable for unaffected app");
+        state.apply(&client::Event::MoveProgressScoped(snap(move_a.clone(),MovePhase::Copying,12)));
+        assert_eq!(frame(&state),(moving,true),"byte progress does not retire the action identity");
+        assert_eq!(project(&state),blocked);
+
+        let old_epoch=ticket(7,8,99,&a);
+        state.apply(&client::Event::MoveTerminal {
+            snapshot:snap(old_epoch,MovePhase::Cancelled,15),result:Err("fixture old epoch".into())
+        });
+        assert_eq!(frame(&state),(moving,true));
+        assert_eq!(project(&state),blocked);
+
+        state.apply(&client::Event::MoveTerminal {
+            snapshot:snap(move_a.clone(),MovePhase::Cancelled,12),result:Err("fixture stop".into())
+        });
+        assert!(state.move_status(42).is_some(),"retained terminal is visible readback, not active movement");
+        assert!(!super::super::Library::update_blocked_by_move(&state,42));
+        assert_eq!(project(&state),before,"current still-qualified bookings can be projected after terminal");
+        let (ended,enabled)=frame(&state);assert_ne!(ended,moving);assert_ne!(ended,baseline);assert!(!enabled);
+        assert_eq!(frame(&state),(ended,true));
+        state.apply(&client::Event::MoveProgressScoped(snap(move_a.clone(),MovePhase::Copying,25)));
+        assert_eq!(frame(&state),(ended,true),"late progress cannot revive terminal");
+        assert_eq!(project(&state),before);
+
+        // Even when an entire accepted/terminal pair happens between paints,
+        // the retained current ticket prevents a preceding gesture reuse.
+        let next=ticket(7,9,12,&a);
+        state.apply(&client::Event::MoveAccepted(snap(next.clone(),MovePhase::Preparing,0)));
+        state.apply(&client::Event::MoveTerminal {
+            snapshot:snap(next,MovePhase::Cancelled,0),result:Err("fixture stop".into())
+        });
+        assert!(!super::super::Library::update_blocked_by_move(&state,42));
+        assert_eq!(project(&state),before);
+        let (between,enabled)=frame(&state);assert_ne!(between,ended);assert!(!enabled);
+        assert_eq!(frame(&state),(between,true));
     }
 
     #[test]
