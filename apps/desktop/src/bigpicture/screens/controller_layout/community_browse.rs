@@ -2,7 +2,7 @@
 //! typed request allocator, event matching and service cursor. Never import,
 //! write, download or turn public metadata into a verified binding document.
 use super::{BigPicture, Frame, Visit, Preview, layout_action_row};
-use crate::builtin::settings::{NativeCommunityScope, NativeCommunityPage, Settings};
+use crate::builtin::settings::{NativeCommunityScope, NativeCommunityPage, NativeCommunityStatus as Status, Settings};
 use client::BindingChoice;
 use egui::{Id, Rect, Ui, pos2, vec2};
 use i18n::t;
@@ -144,6 +144,30 @@ pub(super) fn live_query_state(
     }
 }
 
+#[cfg(test)]
+#[test]
+fn w53_m35k_community_tail_uses_the_real_page_direction_and_boundary() {
+    fn classify(status: Status, more: bool, retry_first: bool, local_failure: Option<bool>) -> Option<CommunityTail> {
+        let page = NativeCommunityPage { rows: Arc::new(Vec::new()), status, more, retry_first };
+        let (effective, first) = live_query_state(Some(&page), local_failure);
+        CommunityTail::from_page(&page, effective, first)
+    }
+
+    use CommunityTail::{Complete, More, Partial, Retry, Waiting};
+    assert_eq!(classify(Status::Ready, true, true, None), Some(More));
+    assert_eq!(classify(Status::Loading, true, false, None), Some(Waiting));
+    assert_eq!(classify(Status::Failed, true, false, None), Some(Retry));
+    assert_eq!(classify(Status::Ready, true, true, Some(false)), Some(Retry));
+    assert_eq!(classify(Status::Loading, true, true, None), None, "first query cannot claim the old cursor");
+    assert_eq!(classify(Status::Failed, true, true, None), None, "first failure remains a header action");
+    assert_eq!(classify(Status::Ready, true, true, Some(true)), None, "local first failure is not continuation");
+    assert_eq!(classify(Status::Ready, false, false, None), Some(Complete));
+    assert_eq!(classify(Status::Ready, false, true, None), None, "first result without a cursor has no continuation");
+    assert_eq!(classify(Status::Partial, false, true, None), Some(Partial));
+    assert!(More.actionable() && Retry.actionable());
+    assert!([Waiting, Complete, Partial].into_iter().all(|state| !state.actionable()));
+}
+
 /// Index zero is the document's real legacy mapping projection. Higher
 /// indexes identify only parsed sets/layers, never a neighboring document.
 pub(super) fn next_review_set(selected: usize, set_count: usize, lb: bool, rb: bool, clicked: bool) -> Option<usize> {
@@ -283,11 +307,59 @@ impl super::Picker {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CommunityTail {
+    More,
+    Waiting,
+    Retry,
+    Partial,
+    Complete,
+}
+impl CommunityTail {
+    pub(super) fn from_page(page: &NativeCommunityPage, status: Status, first: bool) -> Option<Self> {
+        match status {
+            Status::Loading if page.more && !page.retry_first => Some(Self::Waiting),
+            Status::Failed if page.more && !first => Some(Self::Retry),
+            Status::Ready if page.more => Some(Self::More),
+            Status::Ready if !page.retry_first => Some(Self::Complete),
+            Status::Partial => Some(Self::Partial),
+            _ => None,
+        }
+    }
+
+    pub(super) fn actionable(self) -> bool {
+        matches!(self, Self::More | Self::Retry)
+    }
+
+    pub(super) fn copy(self) -> (&'static str, &'static str) {
+        match self {
+            Self::More => (t!("Load more"), t!("Community Layouts")),
+            Self::Waiting => (t!("Loading…"), t!("Load more")),
+            Self::Retry => (t!("Retry"), t!("Load more")),
+            Self::Partial => (t!("Community Layouts"), t!("Partial results: 2048 loaded. Refine search or refresh.")),
+            Self::Complete => (t!("No more layouts"), t!("Community Layouts")),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TailPaint {
+    frame: u64,
+    viewport: egui::ViewportId,
+    pixels_per_point: f32,
+    id: Id,
+    rect: Rect,
+    action: CommunityTail,
+    contact: bool,
+}
+
 pub(super) struct LiveBrowse {
     scope: NativeCommunityScope,
     token: Arc<()>,
     pub(super) query: client::CommunityQuery,
     pub(super) failed_request: Option<bool>,
+    tail_paint: Option<TailPaint>,
+    tail_seen: Option<(Id, CommunityTail)>,
 }
 impl LiveBrowse {
     fn current_scope(f: &Frame, visit: Visit) -> NativeCommunityScope {
@@ -299,7 +371,10 @@ impl LiveBrowse {
             && f.app.state.phase == client::state::Phase::LoggedIn
     }
     pub(super) fn new(f: &Frame, visit: Visit, query: client::CommunityQuery) -> Self {
-        Self { scope: Self::current_scope(f, visit), token: Arc::new(()), query, failed_request: None }
+        Self {
+            scope: Self::current_scope(f, visit), token: Arc::new(()), query, failed_request: None,
+            tail_paint: None, tail_seen: None,
+        }
     }
     fn via<R>(&self, f: &mut Frame, visit: Visit,
         op: impl FnOnce(&mut Settings, &mut extensions::Ctx<'_>) -> R) -> Option<R> {
@@ -315,7 +390,45 @@ impl LiveBrowse {
     pub(super) fn snapshot(&self, f: &mut Frame, visit: Visit) -> Option<NativeCommunityPage> {
         self.via(f, visit, |settings, ctx| settings.native_community_snapshot(ctx.state, self.scope, &self.token)).flatten()
     }
+    pub(super) fn tail_changed(&mut self, ui: &Ui, id: Id, action: CommunityTail) -> bool {
+        if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return false; }
+        self.tail_seen.replace((id, action)).is_some_and(|(old_id, old)| old_id == id && old != action)
+    }
+
+    /// Only a fresh edge on the exact preceding visible action can reach
+    /// the broker. A touch held across waiting, reflow, or an occluder does
+    /// not become a retry just because the logical focus ID still matches.
+    pub(super) fn tail_activation(&mut self, ui: &Ui, f: &Frame, id: Id,
+        rect: Rect, action: CommunityTail, available: bool, can_activate: bool, hit: &super::Hit) -> bool
+    {
+        if ui.ctx().current_pass_index() != 0 || ui.ctx().will_discard() { return false; }
+        if !available || !ui.is_enabled() || !ui.is_visible() {
+            self.tail_paint = None;
+            return false;
+        }
+        let frame = ui.ctx().cumulative_frame_nr() as u64;
+        let viewport = ui.ctx().viewport_id();
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let prior = self.tail_paint.filter(|p| p.frame.wrapping_add(1) == frame
+            && p.viewport == viewport && p.pixels_per_point == pixels_per_point
+            && p.id == id && p.rect == rect && p.action == action);
+        let (pressed_here, down, released) = ui.input(|i| (
+            i.pointer.primary_pressed() && i.pointer.press_origin().is_some_and(|pos| rect.contains(pos)),
+            i.pointer.primary_down(), i.pointer.primary_released(),
+        ));
+        let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+        let engaged = hit.response.as_ref().is_some_and(|r| r.is_pointer_button_down_on()) || clicked;
+        let contact = can_activate && (prior.is_some_and(|p| p.contact)
+            || (prior.is_some() && pressed_here && engaged));
+        self.tail_paint = Some(TailPaint { frame, viewport, pixels_per_point,
+            id, rect, action, contact: contact && down && !released });
+        prior.is_some()
+            && super::personal_action_ready(ui, f, can_activate, hit, rect)
+            && (!(clicked || released) || (clicked && contact))
+    }
+
     pub(super) fn request(&mut self, f: &mut Frame, visit: Visit, first: bool) -> bool {
+        self.tail_paint = None;
         let accepted = self.via(f, visit, |settings, ctx| settings.native_community_request(ctx, self.scope, &self.token, first, self.query.clone()))
             .unwrap_or(false);
         self.failed_request = (!accepted).then_some(first);

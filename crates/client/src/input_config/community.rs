@@ -383,6 +383,18 @@ pub struct CommunityCursor {
     query: CommunityQuery,
 }
 
+#[cfg(feature = "desktop-chat-roster-test")]
+impl CommunityCursor {
+    /// Offline desktop replay fixture: an opaque continuation with the same
+    /// admission and continuation construction as a synthetic first page.
+    #[doc(hidden)]
+    pub fn m35k_desktop_fixture_next(app: AppId, query: CommunityQuery) -> Option<Self> {
+        let mut cursor = next_cursor(app, 1, QueryMode::KvApp, PAGE_SIZE as usize, u64::from(PAGE_SIZE) + 1)?;
+        cursor.query = query;
+        Some(cursor)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommunityLayout {
     pub id: u64,
