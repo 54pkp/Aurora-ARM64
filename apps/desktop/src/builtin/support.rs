@@ -124,7 +124,11 @@ impl Extension for Support {
         self.game = arg.and_then(|a| a.strip_prefix("game:")).and_then(|a| a.parse().ok()).filter(|id| *id != 0);
         self.search.clear();
         // "ticket:HTGDW5X4C6B4HT" (from a notification) opens that request.
-        self.open_ticket = arg.and_then(|a| a.strip_prefix("ticket:")).map(String::from);
+        self.open_ticket = arg
+            .and_then(|a| a.strip_prefix("ticket:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(String::from);
         self.requested = self.listing;
     }
 
@@ -206,17 +210,41 @@ fn card(ui: &mut Ui, t: &Theme, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// A clickable row with an icon, title and one line of detail.
+/// A clickable row with an icon, title and wrapping detail.
 fn option(ui: &mut Ui, t: &Theme, icon: &str, title: &str, sub: &str, external: bool) -> bool {
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::click());
+    const LEFT_PAD: f32 = 40.0;
+    const RIGHT_MARGIN: f32 = 14.0;
+    const MARK_GAP: f32 = 10.0;
+    const LINE_GAP: f32 = 3.0;
+    const VERT_PAD: f32 = 18.0;
+    let row_w = ui.available_width().max(1.0);
+    let mark = if external { icons::EXTERNAL } else { icons::CARET_RIGHT };
+    let mark_galley = ui.painter().layout_no_wrap(mark.to_owned(), w::font(13.0), t.text_faint);
+    let right_pad = RIGHT_MARGIN + mark_galley.size().x + MARK_GAP;
+    let text_w = (row_w - LEFT_PAD - right_pad).max(1.0);
+    let title_galley = ui.painter().layout(title.to_owned(), w::font_semibold(14.0), t.text, text_w);
+    let sub_galley = ui.painter().layout(sub.to_owned(), w::font(12.0), t.text_dim, text_w);
+    let title_h = title_galley.size().y;
+    let content_h = title_h + if sub.is_empty() { 0.0 } else { LINE_GAP + sub_galley.size().y };
+    let row_h = (content_h + VERT_PAD).max(54.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(row_w, row_h), Sense::click());
     let hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.1);
     let p = ui.painter();
     p.rect_filled(r, t.corner_small(), w::mix(t.surface, t.surface_hover, hover));
     p.text(pos2(r.left() + 18.0, r.center().y), Align2::CENTER_CENTER, icon, w::font(18.0), t.accent);
-    p.text(pos2(r.left() + 40.0, r.top() + 18.0), Align2::LEFT_CENTER, title, w::font_semibold(14.0), t.text);
-    p.text(pos2(r.left() + 40.0, r.top() + 37.0), Align2::LEFT_CENTER, sub, w::font(12.0), t.text_dim);
-    let mark = if external { icons::EXTERNAL } else { icons::CARET_RIGHT };
-    p.text(pos2(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, mark, w::font(13.0), t.text_faint);
+    let text_left = r.left() + LEFT_PAD;
+    let text_right = (r.right() - right_pad).max(text_left);
+    let text_clip = ui.clip_rect().intersect(Rect::from_min_max(pos2(text_left, r.top()), pos2(text_right, r.bottom())));
+    let text_p = p.with_clip_rect(text_clip);
+    let top_y = r.center().y - content_h * 0.5;
+    text_p.galley(pos2(text_left, top_y), title_galley, t.text);
+    if !sub.is_empty() {
+        text_p.galley(pos2(text_left, top_y + title_h + LINE_GAP), sub_galley, t.text_dim);
+    }
+    let mark_x = r.right() - RIGHT_MARGIN - mark_galley.size().x;
+    let mark_y = r.center().y - mark_galley.size().y * 0.5;
+    p.with_clip_rect(ui.clip_rect().intersect(r))
+        .galley(pos2(mark_x, mark_y), mark_galley, t.text_faint);
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let resp = if external { resp.on_hover_text(t!("Opens in your browser")) } else { resp };
     resp.clicked()
@@ -391,8 +419,11 @@ impl Support {
                         w::skeleton(ui, t, r.shrink2(vec2(0.0, 4.0)), t.corner_small());
                     }
                 }
+                Some(Err(_)) if self.listing => {
+                    ui.spinner();
+                }
                 Some(Err(e)) => {
-                    ui.label(w::text(t!("Couldn't load your requests: {error}", error = i18n::tr_dyn(e)), 12.5, t.text_faint));
+                    ui.add(egui::Label::new(w::text(t!("Couldn't load your requests: {error}", error = i18n::tr_dyn(e)), 12.5, t.text_faint)).wrap());
                 }
                 Some(Ok(list)) if list.is_empty() => {
                     ui.label(w::text(t!("You haven't contacted Steam Support yet."), 13.0, t.text_faint));
@@ -400,7 +431,7 @@ impl Support {
                 Some(Ok(list)) => {
                     let list = list.clone();
                     for tk in list {
-                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::click());
+                        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), 56.0), Sense::click());
                         if resp.hovered() {
                             ui.painter().rect_filled(r, t.corner_small(), t.surface_hover);
                         }
@@ -410,14 +441,24 @@ impl Support {
                             None => w::placeholder(ui, t, img, "", CornerRadius::same(4)),
                         }
                         let x = img.right() + 10.0;
-                        let width = r.right() - x - 70.0;
                         let p = ui.painter();
+                        let color = if tk.open { t.online } else { t.text_faint };
+                        let status_galley = p.layout_no_wrap(tk.status.clone(), w::font_semibold(11.5), color);
+                        let right_edge = (r.right() - 8.0).max(x);
+                        let status_x = (right_edge - status_galley.size().x).max(x);
+                        let title_right = (status_x - 8.0).max(x);
+                        let width = (title_right - x).max(1.0);
                         let title = p.layout(tk.title.clone(), w::font_semibold(13.0), t.text, width);
                         let first = title.rows.first().map(|row| row.text()).unwrap_or_default();
-                        p.text(pos2(x, r.top() + 18.0), Align2::LEFT_CENTER, first, w::font_semibold(13.0), t.text);
-                        p.text(pos2(x, r.top() + 37.0), Align2::LEFT_CENTER, format!("{} · {}", tk.area, tk.updated), w::font(12.0), t.text_dim);
-                        let color = if tk.open { t.online } else { t.text_faint };
-                        p.text(pos2(r.right() - 8.0, r.top() + 18.0), Align2::RIGHT_CENTER, &tk.status, w::font_semibold(11.5), color);
+                        let title_clip = ui.clip_rect().intersect(Rect::from_min_max(pos2(x, r.top()), pos2(title_right, r.bottom())));
+                        p.with_clip_rect(title_clip)
+                            .text(pos2(x, r.top() + 18.0), Align2::LEFT_CENTER, first, w::font_semibold(13.0), t.text);
+                        let row_clip = ui.clip_rect().intersect(Rect::from_min_max(pos2(x, r.top()), pos2(right_edge, r.bottom())));
+                        p.with_clip_rect(row_clip)
+                            .text(pos2(x, r.top() + 37.0), Align2::LEFT_CENTER, format!("{} · {}", tk.area, tk.updated), w::font(12.0), t.text_dim);
+                        let status_y = r.top() + 18.0 - status_galley.size().y * 0.5;
+                        p.with_clip_rect(row_clip)
+                            .galley(pos2(status_x, status_y), status_galley, color);
                         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&tk.title).clicked() {
                             self.open_ticket = Some(tk.id.clone());
                         }
@@ -507,7 +548,7 @@ impl Support {
                         .corner_radius(t.corner())
                         .inner_margin(Margin::same(16))
                         .show(ui, |ui| {
-                            ui.set_width(width - 34.0);
+                            ui.set_width((width - 34.0).max(1.0));
                             let who = if m.from_steam { format!("{}  {}", icons::SHIELD, m.header) } else { m.header.clone() };
                             ui.label(w::text_semibold(who, 12.5, if m.from_steam { t.accent } else { t.text_dim }));
                             ui.add_space(6.0);
@@ -515,7 +556,7 @@ impl Support {
                             if blocks.is_empty() {
                                 ui.label(w::text(t!("No readable messages. Open the request on Steam Support."), 14.0, t.text_dim));
                             } else {
-                                crate::builtin::store::blocks(ui, t, &blocks, width - 40.0);
+                                crate::builtin::store::blocks(ui, t, &blocks, (width - 40.0).max(1.0));
                             }
                         });
                     ui.add_space(10.0);
@@ -553,5 +594,336 @@ mod tests {
         page.on_navigate("support", Some("ticket:Hi-Ab"));
         assert_eq!(page.open_ticket.as_deref(), Some("Hi-Ab"));
         assert!(page.sync_account(None) && page.open_ticket.is_none());
+    }
+
+    struct PaintedText {
+        text: String,
+        rect: Rect,
+        clip: Rect,
+        rows: usize,
+    }
+
+    fn collect_texts(frame: &egui::FullOutput) -> Vec<PaintedText> {
+        fn walk(clip: Rect, shape: &egui::epaint::Shape, out: &mut Vec<PaintedText>) {
+            match shape {
+                egui::epaint::Shape::Text(text) => {
+                    out.push(PaintedText {
+                        text: text.galley.text().to_owned(),
+                        rect: text.galley.rect.translate(text.pos.to_vec2()),
+                        clip,
+                        rows: text.galley.rows.len(),
+                    });
+                }
+                egui::epaint::Shape::Vec(shapes) => {
+                    for s in shapes {
+                        walk(clip, s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for clipped in &frame.shapes {
+            walk(clipped.clip_rect, &clipped.shape, &mut out);
+        }
+        out
+    }
+
+    fn has_spinner_path(frame: &egui::FullOutput) -> bool {
+        fn walk(shape: &egui::epaint::Shape) -> bool {
+            match shape {
+                egui::epaint::Shape::Path(path) => !path.closed && path.points.len() >= 4,
+                egui::epaint::Shape::Vec(shapes) => shapes.iter().any(walk),
+                _ => false,
+            }
+        }
+        frame.shapes.iter().any(|clipped| walk(&clipped.shape))
+    }
+
+    fn raw_input(size: egui::Vec2, click: Option<(egui::Pos2, bool)>) -> egui::RawInput {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+            ..Default::default()
+        };
+        if let Some((pos, pressed)) = click {
+            raw.events = vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+        }
+        raw
+    }
+
+    fn online_state() -> client::State {
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: 76561198000000042, account: "fixture".into() });
+        state.apply(&client::Event::Link(client::Link::Online));
+        state
+    }
+
+    #[test]
+    fn w53_builtin_support_option_and_tickets_clip_and_reflow_across_locales() {
+        let egui = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+
+        let locales = [
+            (i18n::Lang::English, "Waiting for Steam Support response"),
+            (i18n::Lang::SimplifiedChinese, "等待客服团队进一步回复"),
+            (i18n::Lang::Russian, "Ожидает ответа службы поддержки"),
+            (i18n::Lang::French, "En attente de réponse du support"),
+            (i18n::Lang::Spanish, "Esperando respuesta del soporte"),
+        ];
+
+        for (lang, status_label) in locales {
+            crate::builtin::with_language(lang, || {
+                let mut state = online_state();
+                let ticket = model::SupportTicket {
+                    id: "HT-LONG-53".into(),
+                    title: "TK53 ExtremelyLongUnbrokenSupportTicketTitleForNarrowLayoutClipCheck".into(),
+                    area: "Synthetic Very Long Localized Support Area Name For Overflow Testing".into(),
+                    icon: None,
+                    status: status_label.into(),
+                    open: true,
+                    updated: "Oct 31, 2026".into(),
+                    url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-LONG-53".into(),
+                };
+                state.apply(&client::Event::SupportTickets(Ok(vec![ticket.clone()])));
+
+                for width in [760.0_f32, 860.0_f32] {
+                    let mut page = Support::default();
+                    let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+                    let mut out = egui.run_ui(raw_input(vec2(width, 1600.0), None), |ui| {
+                        page.page("support", ui, &mut ctx);
+                    });
+                    textures.finish(&mut out);
+
+                    let texts = collect_texts(&out);
+                    let marks: Vec<&PaintedText> = texts
+                        .iter()
+                        .filter(|item| item.text == icons::EXTERNAL || item.text == icons::CARET_RIGHT)
+                        .collect();
+                    assert!(marks.len() >= 6, "expected option trailing marks for {lang:?} at {width}px");
+
+                    let option_subs = [
+                        t!("Charges, refunds, gifts and pending transactions"),
+                        t!("Trade holds, items, Community Market listings"),
+                        t!("See and remove items you're selling"),
+                    ];
+                    for sub in option_subs {
+                        let painted = texts
+                            .iter()
+                            .find(|item| item.text == sub)
+                            .unwrap_or_else(|| panic!("missing option subtitle {sub:?} for {lang:?} at {width}px"));
+                        let visible = painted.rect.intersect(painted.clip);
+                        assert!(visible.is_positive(), "option subtitle should be visible for {lang:?} at {width}px");
+                        assert!(
+                            painted.clip.right() <= width + 0.5 && visible.right() <= painted.clip.right() + 0.5,
+                            "option subtitle overflowed viewport for {lang:?} at {width}px"
+                        );
+                        let row_mark = marks
+                            .iter()
+                            .find(|m| m.rect.center().y >= painted.clip.top() && m.rect.center().y <= painted.clip.bottom())
+                            .unwrap_or_else(|| panic!("missing row mark for subtitle {sub:?} ({lang:?} @ {width}px)"));
+                        assert!(
+                            painted.clip.right() <= row_mark.rect.left() - 1.0
+                                && visible.right() <= row_mark.rect.left() - 1.0,
+                            "option subtitle overlapped right icon for {lang:?} at {width}px: clip_right={} vis_right={} mark_left={}",
+                            painted.clip.right(),
+                            visible.right(),
+                            row_mark.rect.left(),
+                        );
+                        if painted.rows > 1 {
+                            assert!(
+                                painted.rect.bottom() <= painted.clip.bottom() + 0.5,
+                                "wrapped option subtitle clipped vertically for {lang:?} at {width}px"
+                            );
+                        }
+                    }
+
+                    let status_item = texts
+                        .iter()
+                        .find(|item| item.text == status_label)
+                        .unwrap_or_else(|| panic!("missing ticket status for {lang:?} at {width}px"));
+                    let title_item = texts
+                        .iter()
+                        .find(|item| item.text.starts_with("TK53"))
+                        .unwrap_or_else(|| panic!("missing ticket title for {lang:?} at {width}px"));
+                    let expected_meta = format!("{} · {}", ticket.area, ticket.updated);
+                    let meta_item = texts
+                        .iter()
+                        .find(|item| item.text == expected_meta)
+                        .unwrap_or_else(|| panic!("missing ticket metadata line for {lang:?} at {width}px"));
+
+                    let title_vis = title_item.rect.intersect(title_item.clip);
+                    assert!(
+                        title_item.clip.right() <= status_item.rect.left() - 1.0
+                            && title_vis.right() <= status_item.rect.left() - 1.0,
+                        "ticket title overlapped status for {lang:?} at {width}px: title_clip={} status_left={}",
+                        title_item.clip.right(),
+                        status_item.rect.left(),
+                    );
+                    let meta_vis = meta_item.rect.intersect(meta_item.clip);
+                    assert!(
+                        meta_item.clip.right() <= status_item.clip.right() + 0.5
+                            && meta_vis.right() <= width + 0.5,
+                        "ticket metadata line overflowed card for {lang:?} at {width}px: meta_clip={} status_clip={}",
+                        meta_item.clip.right(),
+                        status_item.clip.right(),
+                    );
+                }
+            });
+        }
+
+        // Conversation width clamping must not panic in ultra-narrow containers.
+        let mut state = online_state();
+        let ticket = model::SupportTicket {
+            id: "HT-NARROW-1".into(),
+            title: "Narrow conversation".into(),
+            area: "Account".into(),
+            status: "Open".into(),
+            open: true,
+            updated: "Today".into(),
+            url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-NARROW-1".into(),
+            ..Default::default()
+        };
+        state.apply(&client::Event::SupportTickets(Ok(vec![ticket])));
+        state.apply(&client::Event::SupportTicket {
+            id: "HT-NARROW-1".into(),
+            result: Ok(vec![model::SupportMessage {
+                from_steam: true,
+                header: "Support".into(),
+                html: "<p>Synthetic reply body</p>".into(),
+            }]),
+        });
+        let mut page = Support::default();
+        page.on_navigate("support", Some("ticket:HT-NARROW-1"));
+        let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+        let mut out = egui.run_ui(raw_input(vec2(20.0, 400.0), None), |ui| {
+            page.conversation(ui, &theme, &mut ctx, "HT-NARROW-1");
+        });
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn w53_builtin_support_ticket_retry_loading_and_empty_ticket_arg() {
+        let egui = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&egui);
+        let theme = Theme::default();
+        let local = local::LocalState::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+
+        let mut state = online_state();
+        let err_event = client::Event::SupportTickets(Err("synthetic timeout".into()));
+        state.apply(&err_event);
+
+        let mut page = Support::default();
+        page.on_navigate("support", Some("ticket:"));
+        assert!(page.open_ticket.is_none(), "empty ticket: arg must not open detail page");
+        page.on_navigate("support", Some("ticket:   "));
+        assert!(page.open_ticket.is_none(), "whitespace-only ticket: arg must not open detail page");
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            page.on_event(&err_event, &mut ctx);
+            page.requested = true;
+            let mut out = egui.run_ui(raw_input(vec2(860.0, 900.0), None), |ui| {
+                page.page("support", ui, &mut ctx);
+            });
+            textures.finish(&mut out);
+            let texts = collect_texts(&out);
+            assert!(
+                texts.iter().any(|item| item.text == t!("Help with a game")),
+                "empty ticket: must stay on main support page"
+            );
+            assert!(
+                !texts.iter().any(|item| item.text == t!("This support request is unavailable.")),
+                "empty ticket: must not enter unavailable conversation view"
+            );
+            assert!(
+                texts.iter().any(|item| item.text.contains("synthetic timeout")),
+                "initial error should be shown before retry"
+            );
+
+            let refresh_pos = texts
+                .iter()
+                .find(|item| item.text == icons::REFRESH)
+                .expect("refresh icon button must be painted")
+                .rect
+                .center();
+            let mut press = egui.run_ui(raw_input(vec2(860.0, 900.0), Some((refresh_pos, true))), |ui| {
+                page.page("support", ui, &mut ctx);
+            });
+            textures.finish(&mut press);
+            let mut release = egui.run_ui(raw_input(vec2(860.0, 900.0), Some((refresh_pos, false))), |ui| {
+                page.page("support", ui, &mut ctx);
+            });
+            textures.finish(&mut release);
+        }
+
+        assert!(page.listing, "clicking refresh after failure must enter listing state");
+        let mut requested_reload = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, client::Command::LoadSupportTickets) {
+                requested_reload = true;
+            }
+        }
+        assert!(requested_reload, "clicking refresh after failure must emit LoadSupportTickets");
+
+        // While retry is in flight, stale error must be replaced by a loading indicator.
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let mut out = egui.run_ui(raw_input(vec2(860.0, 900.0), None), |ui| {
+                page.page("support", ui, &mut ctx);
+            });
+            textures.finish(&mut out);
+            let texts = collect_texts(&out);
+            assert!(
+                !texts.iter().any(|item| item.text.contains("synthetic timeout")),
+                "stale error must not remain visible while retrying"
+            );
+            assert!(
+                has_spinner_path(&out),
+                "retry loading state must render spinner indicator"
+            );
+        }
+
+        // Once tickets arrive, listing clears and the ticket list renders.
+        let ok_event = client::Event::SupportTickets(Ok(vec![model::SupportTicket {
+            id: "HT-OK-99".into(),
+            title: "Recovered ticket".into(),
+            area: "Purchases".into(),
+            status: "Open".into(),
+            open: true,
+            updated: "Now".into(),
+            url: "https://help.steampowered.com/en/wizard/HelpRequest/HT-OK-99".into(),
+            ..Default::default()
+        }]));
+        state.apply(&ok_event);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            page.on_event(&ok_event, &mut ctx);
+            let mut out = egui.run_ui(raw_input(vec2(860.0, 900.0), None), |ui| {
+                page.page("support", ui, &mut ctx);
+            });
+            textures.finish(&mut out);
+            assert!(!page.listing);
+            let texts = collect_texts(&out);
+            assert!(texts.iter().any(|item| item.text == "Recovered ticket"));
+        }
     }
 }
