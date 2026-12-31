@@ -27,7 +27,7 @@ pub(crate) use failure::Failure;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 pub(crate) mod schedule;
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-pub use schedule::{AutomaticUpdateBook, AutomaticUpdateIntent};
+pub use schedule::{AutomaticUpdateBook, AutomaticUpdateIntent, HeldReopening, HeldReopeningPhase};
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct InstallRequest {
@@ -1142,8 +1142,10 @@ pub(crate) fn with_automatic_admission<T>(write: impl FnOnce() -> T) -> Option<T
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-pub(crate) fn automatic_admission_now() -> bool {
-    with_automatic_admission(|| ()).is_some()
+pub(crate) fn with_reconnect_admission<T>(reopening: Option<HeldReopening>,
+    write: impl FnOnce() -> T) -> Result<T, crate::HeldReconnectOutcome> {
+    let live = ACTIVE_THROTTLE_POLICY.read().unwrap_or_else(|e| e.into_inner());
+    schedule::reconnect_admission(&live.policy, live.schedule_revision, reopening, write)
 }
 
 /// Evaluate the globally configured [`ThrottlePolicy`] against `ctx`.

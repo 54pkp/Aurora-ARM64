@@ -2912,6 +2912,8 @@ impl State {
                 self.download_queue = q.clone();
             }
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            Event::HeldReconnectResult { .. } => {} // exact in-process sweep receipt; never a queue state
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             Event::HeldDownloads { owner, state } => {
                 if *owner != 0 && *owner == self.steam_id && self.phase == Phase::LoggedIn {
                     if let Some((id, _)) = state.worker().filter(|job| Some(*job) != self.held.worker()) {

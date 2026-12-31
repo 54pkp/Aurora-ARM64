@@ -1980,7 +1980,14 @@ fn held_row_ready(
 enum HeldCommit {
     Saved,
     Deferred,
+    WindowClosed(crate::download::HeldReopening),
     Failed,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+struct HeldHandling {
+    pump: bool,
+    result: crate::HeldReconnectOutcome,
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -1988,21 +1995,27 @@ fn handle_held_command(
     cmd: Command, held: &mut crate::download::held::Queue,
     queue: &mut std::collections::VecDeque<crate::download::InstallRequest>,
     apps: &HashMap<AppId, OwnedApp>, link: Link, fresh: bool, auto_downloads: bool, any_active: bool,
-    manual: &mut HashSet<AppId>, live_owner: bool, occupied: impl Fn(AppId) -> bool,
-    mut admit: impl FnMut() -> bool,
+    manual: &mut HashSet<AppId>, live_owner: bool, login: (SteamId, u64), occupied: impl Fn(AppId) -> bool,
+    mut admit: impl FnMut() -> Result<(), crate::HeldReconnectOutcome>,
     persist: impl FnOnce(&crate::download::held::Queue,
         &std::collections::VecDeque<crate::download::InstallRequest>, bool) -> HeldCommit,
-) -> bool {
-    use crate::download::held::{Action, Reason};
-    let Command::HeldDownload { ticket, visit, action } = cmd else { return false };
-    if held.visit() != visit { return false; }
+) -> HeldHandling {
+    use crate::{HeldReconnectOutcome as Outcome, download::held::{Action, Reason}};
+    let settled = || HeldHandling { pump: false, result: Outcome::Settled };
+    let (ticket, visit, action) = match cmd {
+        Command::HeldDownload { ticket, visit, action } => (ticket, visit, action),
+        Command::ReconnectHeldDownload(a) if a.owner != 0 && a.login != 0 && (a.owner, a.login) == login =>
+            (a.ticket, a.visit, Action::Reconnect { generation: a.generation }),
+        _ => return settled(),
+    };
+    if held.visit() != visit { return settled(); }
     let network = matches!(action, Action::Reconnect { .. });
-    if network && (!live_owner || !admit()) { return false; }
+    if network && !live_owner { return settled(); }
     let action = match action {
         Action::Reconnect { generation } if auto_downloads && !any_active && held.admits_reconnect(generation, ticket) => Action::Confirm,
-        Action::Reconnect { .. } => return false,
+        Action::Reconnect { .. } => return settled(),
         // A raw/manual Confirm cannot spend another kind of capability.
-        Action::Confirm if held.rows.iter().any(|r| r.reconnect_ticket() == Some(ticket)) => return false,
+        Action::Confirm if held.rows.iter().any(|r| r.reconnect_ticket() == Some(ticket)) => return settled(),
         other => other,
     };
     let catalog_fresh = fresh && held.catalog_ready;
@@ -2022,35 +2035,61 @@ fn handle_held_command(
             matches!(row.reason, Reason::ReleaseChanged | Reason::Legacy),
         )
     });
+    if network {
+        if !ready || held.unsaved || held.unreadable || held.damaged || held.worker().is_some() || !queue.is_empty() {
+            return settled();
+        }
+        if let Err(result) = admit() {
+            return HeldHandling { pump: false,
+                result: if held.visit() == visit { result } else { Outcome::Settled } };
+        }
+    }
     if ready && catalog_fresh && matches!(action, Action::Review | Action::Confirm) && !held.review_current(ticket, apps) {
-        return false;
+        return settled();
     }
     let affected=held.rows.iter().find(|r|r.ticket==ticket || (network && r.reconnect_ticket()==Some(ticket)))
         .map(|r|r.request.app_id).or_else(||held.skipped().find(|r|r.ticket==ticket).map(|r|r.app_id));
     let old = (held.clone(), queue.clone());
     let before = queue.len();
-    if !held.resolve(ticket, visit, action, ready, queue) { return false; }
+    let mut resolve_result = Outcome::Settled;
+    // The resolver checks once more immediately before probing the pinned
+    // volume. Capture the actual gate, not a clock read after a generic failure.
+    if !held.resolve_for_session(ticket, visit, action, ready, queue, || match admit() {
+        Ok(()) => true,
+        Err(reason) => { resolve_result = reason; false }
+    }) {
+        return HeldHandling { pump: false,
+            result: if held.visit() == visit { resolve_result } else { Outcome::Settled } };
+    }
     if held.visit() != visit {
         (*held, *queue) = old;
-        return false;
+        return settled();
     }
     // Target::check_reconnect ran inside resolve. The clock/settings may
     // have changed while it checked the pinned storage identity. Roll back
     // without consuming the ticket or treating time expiry as a storage error.
-    if network && !admit() {
+    let would_enqueue = queue.len() > before;
+    if network && let Err(result) = admit() {
         (*held, *queue) = old;
-        return false;
+        return HeldHandling { pump: false,
+            result: if would_enqueue && held.visit() == visit { result } else { Outcome::Settled } };
     }
     match persist(held, queue, network) {
         HeldCommit::Saved => {}
+        HeldCommit::WindowClosed(window) => {
+            (*held, *queue) = old;
+            return HeldHandling { pump: false, result: if network && would_enqueue && held.visit() == visit {
+                Outcome::WindowNotCommitted(window)
+            } else { Outcome::Settled } };
+        }
         HeldCommit::Deferred => {
             (*held, *queue) = old;
-            return false;
+            return settled();
         }
         HeldCommit::Failed => {
             (*held, *queue) = old;
             held.reject_commit(ticket);
-            return false;
+            return settled();
         }
     }
     held.unsaved = false;
@@ -2073,7 +2112,7 @@ fn handle_held_command(
             manual.insert(id);
         }
     }
-    action == Action::Confirm && queue.len() > before
+    HeldHandling { pump: action == Action::Confirm && queue.len() > before, result: Outcome::Settled }
 }
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
@@ -2132,13 +2171,13 @@ mod w44_held_entry_tests {
         fn submit(&mut self, ticket: u64, visit: u64, action: Action) -> bool {
             let cmd = Command::HeldDownload { ticket, visit, action };
             let pump = handle_held_command(cmd, &mut self.held, &mut self.pending, &self.apps, self.link, self.fresh,
-                self.enabled, self.active, &mut self.manual, true, |id| storage_busy(&self.storage, id),
-                || true,
+                self.enabled, self.active, &mut self.manual, true, (41, 7), |id| storage_busy(&self.storage, id),
+                || Ok(()),
                 |held, queue, _| {
                     match held.encode(None, false, queue).and_then(|bytes| store::write_private(&self.path, &bytes)) {
                         Ok(()) => HeldCommit::Saved, Err(_) => HeldCommit::Failed,
                     }
-                });
+                }).pump;
             if pump { self.pumps += 1; }
             pump
         }
@@ -2192,12 +2231,13 @@ mod w44_held_entry_tests {
             let pump = handle_held_command(
                 Command::HeldDownload { ticket, visit, action: Action::Reconnect { generation } },
                 &mut f.held, &mut f.pending, &f.apps, f.link, f.fresh, f.enabled, f.active, &mut f.manual,
-                true, |id| storage_busy(&f.storage, id),
+                true, (41, 7), |id| storage_busy(&f.storage, id),
                 || {
                     let at = checks.get();
                     checks.set(at + 1);
-                    schedule::allows(&policy, || Some(if end_at_actor && at > 0 {
+                    schedule::allows(&policy, || Some(if end_at_actor && at == 2 {
                         LocalClockTime::new(6,0) } else { LocalClockTime::new(5,59) }))
+                        .then_some(()).ok_or(crate::HeldReconnectOutcome::Settled)
                 },
                 |_, _, network| {
                     assert!(network);
@@ -2205,9 +2245,9 @@ mod w44_held_entry_tests {
                         writes.set(writes.get() + 1);
                         HeldCommit::Saved
                     }).unwrap_or(HeldCommit::Deferred)
-                });
+                }).pump;
             assert!(!pump && f.pending.is_empty() && f.manual.is_empty());
-            assert_eq!(checks.get(), 2);
+            assert_eq!(checks.get(), 3); // handler, pre-volume resolver, post-volume handler
             assert_eq!(writes.get(), 0);
             assert!(!f.path.exists());
             assert!(f.held.admits_reconnect(generation, ticket));
@@ -2218,6 +2258,130 @@ mod w44_held_entry_tests {
             assert_eq!(f.pending.len(), 1);
             assert!(f.manual.is_empty());
             assert!(!f.retry(ticket, generation));
+        }
+    }
+
+    #[test]
+    fn m31t_reconnect_retries_unspent_ticket_at_next_window_without_replaying_commit() {
+        use crate::{ReconnectSweep, HeldReconnectAttempt, HeldReconnectOutcome as Outcome};
+        use crate::download::{ScheduleWindow, ThrottlePolicy, schedule, HeldReopeningPhase};
+        use std::cell::Cell;
+        const H: i64 = 3600;
+        const CLOSED: i64 = 30 * H;
+        const NEXT: i64 = 46 * H;
+        let policy = ThrottlePolicy { allowed_window: Some(ScheduleWindow::from_hours(22, 6)), ..Default::default() };
+        let owner = 41;
+        let login = 7;
+        // Four separate closure points: received, pre-volume, post-volume,
+        // and inside the policy lock at the durable write.
+        for closes_at in 0..4 {
+            let mut f = Fixture::new();
+            let (generation, ticket) = f.late();
+            let visit = f.held.visit();
+            let mut sweep = ReconnectSweep::default();
+            sweep.link(owner, Link::Online, None, None, []);
+            sweep.link(owner, Link::Reconnecting { attempt: 1, retry_in: 2 }, None, None, []);
+            sweep.link(owner, Link::Online, None, Some(generation), [ticket]);
+            sweep.logged_in(owner, Some(generation));
+            let valid = |key| key == ticket;
+            let first = sweep.issue(owner, login, visit, valid, |_| panic!("first dispatch has no retry window")).unwrap();
+            let writes = Cell::new(0);
+            let submit = |f: &mut Fixture, a: HeldReconnectAttempt, clock: &dyn Fn() -> i64| {
+                let handled = handle_held_command(
+                    Command::ReconnectHeldDownload(a), &mut f.held, &mut f.pending, &f.apps,
+                    f.link, f.fresh, f.enabled, f.active, &mut f.manual, true, (owner, login),
+                    |id| storage_busy(&f.storage, id),
+                    || schedule::reconnect_admission_at(&policy, 11, a.reopening, Some(clock()), |_| Some(0), || ()),
+                    |held, queue, network| {
+                        assert!(network);
+                        let bytes = held.encode(None, false, queue).unwrap();
+                        match schedule::reconnect_admission_at(&policy, 11, a.reopening, Some(clock()), |_| Some(0), || {
+                            store::write_private(&f.path, &bytes).unwrap();
+                            writes.set(writes.get() + 1);
+                            HeldCommit::Saved
+                        }) {
+                            Ok(saved) => saved,
+                            Err(Outcome::WindowNotCommitted(w)) => HeldCommit::WindowClosed(w),
+                            Err(_) => HeldCommit::Deferred,
+                        }
+                    });
+                if handled.pump { f.pumps += 1; }
+                Event::HeldReconnectResult { issue: a, result: handled.result }
+            };
+            for stale in [
+                HeldReconnectAttempt { owner: owner + 1, ..first },
+                HeldReconnectAttempt { login: login + 1, ..first },
+                HeldReconnectAttempt { generation: generation.wrapping_add(1), ..first },
+                HeldReconnectAttempt { visit: visit.wrapping_add(1), ..first },
+                HeldReconnectAttempt { ticket: ticket.wrapping_add(1), ..first },
+            ] {
+                assert!(matches!(submit(&mut f, stale, &|| panic!("stale command reached admission")),
+                    Event::HeldReconnectResult { result: Outcome::Settled, .. }));
+                assert_eq!((writes.get(), f.pumps), (0, 0));
+            }
+            let calls = Cell::new(0);
+            let receipt = submit(&mut f, first, &|| {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n >= closes_at { CLOSED } else { CLOSED - 1 }
+            });
+            let Event::HeldReconnectResult { issue, result: refused @ Outcome::WindowNotCommitted(reopening) } = receipt else {
+                panic!("closure at gate {closes_at} must produce an explicit uncommitted receipt");
+            };
+            assert_eq!(issue, first);
+            assert_eq!(calls.get(), closes_at + 1);
+            assert_eq!((writes.get(), f.pumps), (0, 0));
+            assert!(!f.path.exists() && f.pending.is_empty() && f.manual.is_empty());
+            assert!(f.held.admits_reconnect(generation, ticket) && !f.held.unsaved);
+            // Wrong attempt does not settle the real one; a duplicated
+            // broadcast of held rows is not a receipt at all.
+            sweep.receive(HeldReconnectAttempt { login: login + 1, ..issue }, refused);
+            assert!(sweep.issue(owner, login, visit, valid, |_| panic!("unmatched receipt armed retry")).is_none());
+            sweep.receive(issue, refused);
+            sweep.receive(issue, refused);
+            assert_eq!(reopening.phase(&policy, 11, CLOSED, |_| Some(0)), HeldReopeningPhase::Waiting);
+            assert!(sweep.issue(owner, login, visit, valid, |w| w.phase(&policy, 11, NEXT - 1, |_| Some(0))).is_none());
+            assert_eq!((writes.get(), f.pumps), (0, 0));
+            // The next opening (22:00 the same day) owns this unspent
+            // capability; midnight remains inside this exact interval.
+            assert_eq!(reopening.phase(&policy, 11, 48 * H, |_| Some(0)), HeldReopeningPhase::Open);
+            assert_eq!(reopening.phase(&policy, 11, 54 * H, |_| Some(0)), HeldReopeningPhase::Expired);
+            let retry = sweep.issue(owner, login, visit, valid, |w| w.phase(&policy, 11, NEXT, |_| Some(0))).unwrap();
+            assert_ne!(retry, first);
+            sweep.receive(first, refused); // cannot interfere with the new in-flight attempt
+            let receipt = submit(&mut f, retry, &|| NEXT);
+            let Event::HeldReconnectResult { issue, result: Outcome::Settled } = receipt else { panic!("expected settled commit"); };
+            sweep.receive(issue, Outcome::Settled);
+            sweep.receive(first, refused);
+            assert!(sweep.issue(owner, login, visit, valid, |_| panic!("success rearmed")).is_none());
+            assert_eq!((writes.get(), f.pumps, f.pending.len()), (1, 1, 1));
+            assert!(!f.held.admits_reconnect(generation, ticket) && f.manual.is_empty());
+            let saved: Vec<InstallRequest> = serde_json::from_slice(&std::fs::read(&f.path).unwrap()).unwrap();
+            assert_eq!((saved[0].app_id, saved[0].library.as_path()), (17, f.req.library.as_path()));
+            assert!(matches!(submit(&mut f, retry, &|| NEXT), Event::HeldReconnectResult { result: Outcome::Settled, .. }));
+            assert_eq!((writes.get(), f.pumps), (1, 1));
+        }
+        // Refusal from a retired visit/login/generation cannot arm another.
+        let mut f = Fixture::new();
+        let (generation, ticket) = f.late();
+        let visit = f.held.visit();
+        let Err(refused @ Outcome::WindowNotCommitted(_)) =
+            schedule::reconnect_admission_at(&policy, 11, None, Some(CLOSED), |_| Some(0), || panic!("closed write")) else { panic!("missing refusal"); };
+        for boundary in 0..5 {
+            let mut sweep = ReconnectSweep::default();
+            sweep.link(owner, Link::Online, None, None, []);
+            sweep.link(owner, Link::Reconnecting { attempt: 2, retry_in: 2 }, None, None, []);
+            sweep.link(owner, Link::Online, None, Some(generation), [ticket]);
+            let old = sweep.issue(owner, login, visit, |_| true, |_| panic!()).unwrap();
+            let (login, visit, current, clock) = match boundary {
+                0 => { sweep.logged_in(owner, Some(generation + 1)); (login, visit, true, NEXT) }
+                1 => (login + 1, visit, true, NEXT),
+                2 => (login, visit + 1, true, NEXT),
+                3 => (login, visit, false, NEXT),
+                _ => (login, visit, true, NEXT + 24 * H),
+            };
+            sweep.receive(old, refused);
+            assert!(sweep.issue(owner, login, visit, |_| current, |w| w.phase(&policy, 11, clock, |_| Some(0))).is_none());
         }
     }
 
@@ -2426,7 +2590,7 @@ fn download_action(command: &Command) -> bool {
         | Command::SubmitLanguage(_) | Command::SubmitFrozenDlc(_) | Command::CancelFrozenDlc { .. }
         | Command::PauseDownload { .. } | Command::ResumeDownload { .. } | Command::ManualDownloadScoped(_)
         | Command::CancelDownload { .. } | Command::CancelReviewedDownload { .. } | Command::ReorderDownloads(_)
-        | Command::ReorderDownloadsChecked(_)
+        | Command::ReorderDownloadsChecked(_) | Command::ReconnectHeldDownload(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
         | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
         | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
@@ -14367,7 +14531,7 @@ async fn online(
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 Some(Command::RetryQueueSave) => st.save_downloads(sink),
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(cmd @ Command::HeldDownload { .. }) => {
+                Some(cmd @ (Command::HeldDownload { .. } | Command::ReconnectHeldDownload(_))) => {
                     let path = st.downloads_path();
                     let paused = st.held_persisted_pause();
                     let active_req = if st.frozen_dlc_active.is_some() { None } else { st.active_req.as_ref() };
@@ -14379,33 +14543,46 @@ async fn online(
                     );
                     let conn = &st.conn;
                     let owner = st.me;
-                    let expected_visit = match &cmd {
-                        Command::HeldDownload { visit, .. } => *visit,
+                    let (expected_visit, issue) = match &cmd {
+                        Command::HeldDownload { visit, .. } => (*visit, None),
+                        Command::ReconnectHeldDownload(issue) => (issue.visit, Some(*issue)),
                         _ => unreachable!("matched held command"),
                     };
-                    let pump = handle_held_command(cmd, &mut st.held, &mut st.queue, &st.apps,
+                    let reopening = issue.and_then(|a| a.reopening);
+                    let handled = handle_held_command(cmd, &mut st.held, &mut st.queue, &st.apps,
                         st.link, st.apps_fresh, st.auto_downloads, st.active.is_some() || active_req.is_some(),
-                        &mut st.manual_requests, live_owner,
+                        &mut st.manual_requests, live_owner, (owner, st.launch_epoch),
                         |id| storage_busy(storage, id) || st.running.contains_key(&id) || st.verifying.contains_key(&id)
                             || st.active.as_ref().is_some_and(|a| a.0 == id),
-                        crate::download::automatic_admission_now,
+                        || crate::download::with_reconnect_admission(reopening, || ()),
                         |held, queue, network| {
                             let Ok(bytes) = held.encode(active_req, paused, queue) else { return HeldCommit::Failed; };
                             // Serialize the current policy through the final
                             // durable write, after both storage checks and encoding.
                             let result = if network {
-                                crate::download::with_automatic_admission(|| {
-                                    if held.visit() != expected_visit || conn.is_closed()
-                                        || !conn.is_logged_on() || conn.steam_id() != owner {
-                                        return HeldCommit::Deferred;
-                                    }
-                                    if store::write_transfer(&path, &bytes).is_ok() { HeldCommit::Saved }
+                                let current = || held.visit() == expected_visit && !conn.is_closed()
+                                    && conn.is_logged_on() && conn.steam_id() == owner;
+                                if !current() { return HeldCommit::Deferred; }
+                                match crate::download::with_reconnect_admission(reopening, || {
+                                    if !current() { HeldCommit::Deferred }
+                                    else if store::write_transfer(&path, &bytes).is_ok() { HeldCommit::Saved }
                                     else { HeldCommit::Failed }
-                                }).unwrap_or(HeldCommit::Deferred)
+                                }) {
+                                    Ok(committed) => committed,
+                                    Err(crate::HeldReconnectOutcome::WindowNotCommitted(w)) if current() =>
+                                        HeldCommit::WindowClosed(w),
+                                    Err(_) => HeldCommit::Deferred,
+                                }
                             } else if store::write_transfer(&path, &bytes).is_ok() { HeldCommit::Saved }
                             else { HeldCommit::Failed };
                             result
                         });
+                    if let Some(issue) = issue {
+                        // This is the current transport's revocable sink, not an
+                        // unconditional account broadcast or an optimistic acknowledgement.
+                        chat_sink(Event::HeldReconnectResult { issue, result: handled.result });
+                    }
+                    let pump = handled.pump;
                     if pump && live_owner && was_confirm
                         && let Some(id) = st.queue.back().map(|r| r.app_id).filter(|id| st.manual_requests.contains(id))
                     {
