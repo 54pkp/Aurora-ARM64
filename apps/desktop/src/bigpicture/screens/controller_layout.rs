@@ -3292,6 +3292,19 @@ fn gap4_touch_change(store: &mut templates::GameControllerLayoutStore, id: AppId
 enum ReviewKind { Native(NativeSource,bool),Axis(AxisField),Stick(StickField),TriggerAnalog(TriggerField,client::pads::NativeTriggerProof),TouchMode(usize),DpadMode,Target,Face,Trigger,Deadzone,Gyro,Paddle(usize),RadialCount,TouchCount,RadialSlot(usize),TouchSlot(usize),MenuSource(NativeMenuPage),ActionSet }
 
 impl ReviewKind {
+    // Keep the identity before the translated caption, so narrow clipping
+    // cannot turn distinct equal-command or empty radial slots into the
+    // same visible chooser. This is presentation only: the typed kind,
+    // origin, option indices and save witness stay unchanged.
+    fn picker_title(self, fallback: &str) -> Option<String> {
+        match self {
+            Self::Stick(field) => Some(field.choice_title()),
+            Self::TriggerAnalog(field, _) => Some(field.choice_title()),
+            Self::RadialSlot(slot) => slot.checked_add(1).map(|ordinal| format!("R{ordinal}: {fallback}")),
+            _ => None,
+        }
+    }
+
     fn scoped_trigger(self)->bool {
         matches!(self,Self::TriggerAnalog(..)) || matches!(self,Self::Native(source,_) if digital_trigger_side(source).is_some())
     }
@@ -13250,11 +13263,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             }
             let (title,mut labels,mut selected)=review.options();
             let mut gyro_enabled = review.gyro_choice_admission();
-            let side_title=match review.kind {
-                ReviewKind::Stick(field)=>Some(field.choice_title()),
-                ReviewKind::TriggerAnalog(field,_)=>Some(field.choice_title()),
-                _=>None,
-            };
+            let side_title=review.kind.picker_title(title);
             let title=side_title.as_deref().unwrap_or(title);
             let is_axis=matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_));
             let proposed=picker.overview_axis_proposal;
@@ -20089,12 +20098,139 @@ mod tests {
         let mut view=reread.clone();project_native_menu_rows(&mut view,Some(&scope));assert_eq!(view.radial_menu.slots[2],"B");
         let mut other=scope.clone();other["device"]["generation"]=9.into();
         project_native_menu_rows(&mut view,Some(&other));assert!(!view.radial_menu.enabled);
+        // Equal commands and empty positions retain their typed identity
+        // after separate save/reopen operations. No-op proposals do not
+        // change the menu; a refused guarded write leaves the same bytes.
+        let duplicate = NativeMenuBinding { source: Some(S::LeftStickClick),
+            targets: vec![T::X,T::Unbound,T::X,T::Unbound] };
+        let mut duplicate_cfg=cfg.clone();
+        assert!(NativeBindingGroup::set_menu(42,&mut duplicate_cfg.native_bindings,&scope,P::Radial,Some(duplicate)));
+        let mut duplicate_store=store.clone();assert!(duplicate_store.set(42,duplicate_cfg));
+        let reopen_path=tmp.path().join("radial-reopen.json");
+        save_controller_config_to_path(&reopen_path,&duplicate_store).unwrap();
+        for slot in [1usize,3] {
+            let before=read_controller_config_strict(&reopen_path).unwrap();
+            let prior=before.get(42);
+            let menu=native_menu(&prior,Some(&scope),P::Radial).unwrap();
+            let kind=ReviewKind::RadialSlot(slot);
+            let old_index=T::CHOICES.iter().position(|t|t==&menu.targets[slot]).unwrap();
+            assert_eq!(next_menu(kind,Some(menu),&sources,old_index),Some(Some(menu.clone())));
+            let title=kind.picker_title(t!("Select binding")).unwrap();
+            assert!(title.starts_with(&format!("R{}:",slot+1)));
+            let proposed=next_menu(kind,Some(menu),&sources,index).unwrap().unwrap();
+            for (i,target) in proposed.targets.iter().enumerate() {
+                assert_eq!(*target,if i==slot {T::B} else {menu.targets[i]});
+            }
+            let mut changed=prior.clone();
+            assert!(NativeBindingGroup::set_menu(42,&mut changed.native_bindings,&scope,P::Radial,Some(proposed.clone())));
+            let mut next=before.clone();assert!(next.set(42,changed.clone()));
+            let bytes=std::fs::read(&reopen_path).unwrap();
+            let denied=commit_controller_config_guarded_with(&reopen_path,&before,&next,||true,read_controller_config_strict,
+                |_,_,_|Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied)));
+            assert_eq!(denied.unwrap_err().0,NativeCommandSave::Retryable);
+            assert_eq!(std::fs::read(&reopen_path).unwrap(),bytes);
+            commit_controller_config_guarded_result_at(&reopen_path,&before,&next,||true).unwrap();
+            assert!(NativeBindingGroup::readback(&reopen_path,42,&changed.native_bindings));
+            let reopened=read_controller_config_strict(&reopen_path).unwrap().get(42);
+            assert_eq!(native_menu(&reopened,Some(&scope),P::Radial),Some(&proposed));
+        }
         // Strict save refuses a damaged typed target rather than rewriting the entire file.
         let mut json:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         json["games"]["42"]["native_bindings"][0]["menus"]["radial"]["targets"][0]="Quick Save".into();
         let damaged=serde_json::to_vec(&json).unwrap();std::fs::write(&path,&damaged).unwrap();
         assert!(commit_controller_config_at(&path,&store,&store).is_err());assert_eq!(std::fs::read(path).unwrap(),damaged);
     }
+
+    #[test]
+    fn w53_radial_reopened_picker_paints_distinct_slot_ordinals_for_equal_targets() {
+        use crate::bigpicture::{focus::Focus, steam_ui::primitives::{self, SpDropdownOutcome},
+            system::display_ergonomics::ViewScalePreference};
+        use NativeTarget as T;
+        let scope=serde_json::json!({"scope_version":2,"owner":76561197960265729u64,
+            "login_epoch":9,"account":1,"game":42,"choice":BindingChoice::Auto,
+            "layout_sha256":"a".repeat(64),"copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3","id":"fixture","vendor":0x28de,"product":0x1205,
+                "generation":8,"epoch":"fixture"}});
+        let mut cfg=GameControllerConfig::default();
+        let menu=NativeMenuBinding { source: Some(NativeSource::LeftStickClick),
+            targets: vec![T::X,T::Unbound,T::X,T::Unbound] };
+        assert!(NativeBindingGroup::set_menu(42,&mut cfg.native_bindings,&scope,NativeMenuPage::Radial,Some(menu)));
+        let visit=Visit{owner:76561197960265729u64,game:42,opened:5};
+        // Pure local review witnesses; ConfigReview::capture deliberately
+        // needs a real device scope, so the fixture never invokes it.
+        let review = |slot, origin| ConfigReview {
+            kind: ReviewKind::RadialSlot(slot), origin, scope: visit, saved: BindingChoice::Auto,
+            revision: 1, expected: cfg.clone(), devices: vec![], document: None, sets: None,
+            native_scope: Some(scope.clone()), endpoint: None, axis_ticket: None,
+            native_epochs:(9,1,1), virtual_pref:None, deadzone:DeadzoneReadback::Unavailable, trigger_committed:false,
+        };
+        fn has_visible_ordinal(shape: &egui::Shape, clip: Rect, prefix: &str) -> bool {
+            match shape {
+                egui::Shape::Text(t) if t.galley.job.text.starts_with(prefix) => {
+                    let mesh=t.galley.mesh_bounds.translate(t.pos.to_vec2());
+                    let glyphs:String=t.galley.rows.iter().flat_map(|row| row.glyphs.iter().map(|g|g.chr)).collect();
+                    mesh.is_positive() && clip.expand(0.1).contains_rect(mesh) && glyphs.starts_with(prefix)
+                }
+                egui::Shape::Vec(children) => children.iter().any(|c| has_visible_ordinal(c,clip,prefix)),
+                _ => false,
+            }
+        }
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx=egui::Context::default();
+                let mut textures=crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let full=Rect::from_min_size(pos2(0.0,0.0),vec2(1920.0,1080.0));
+                for (preference,view) in [
+                    (ViewScalePreference::Auto{restore:1.0},full),
+                    (ViewScalePreference::Manual(1.0),Rect::from_min_size(pos2(0.0,0.0),vec2(720.0,860.0))),
+                    (ViewScalePreference::Manual(1.5),Rect::from_min_size(pos2(0.0,0.0),vec2(640.0,820.0))),
+                ] {
+                    let frame=crate::bigpicture::picture_scale(full,1.0,1.0,Some(215.0),preference.effective_multiplier(),false);
+                    let scale=controller_scale_for_preference(full,full,frame,1.0,true,Some(preference));
+                    for pair in [[0usize,2usize],[1,3]] {
+                        let mut earlier:Option<(Vec<String>,usize)>=None;
+                        for slot in pair {
+                            // Both row and card source origins reopen the same
+                            // typed choice index, rather than deriving it from label.
+                            let origin=if slot<2 { ReviewOrigin::Card(6,"prim",slot+4) }
+                                else { ReviewOrigin::Row(2,slot+4,false) };
+                            let mut picker=Picker{view:View::ConfigChoice,config_review:Some(review(slot,origin)),..Default::default()};
+                            let shown=picker.config_review.as_ref().unwrap();
+                            let (base,mut choices,selected)=shown.options();
+                            if let Some((old,row))=&earlier { assert_eq!((&choices,selected),(old,*row)); }
+                            else { earlier=Some((choices.clone(),selected)); }
+                            let title=shown.kind.picker_title(base).unwrap();
+                            let prefix=format!("R{}:",slot+1);
+                            assert_eq!(title,format!("{prefix} {}",t!("Select binding")));
+                            choices.push(t!("Cancel").into());
+                            let refs:Vec<_>=choices.iter().map(String::as_str).collect();
+                            let epoch=slot as u64+1;
+                            let owner=Id::unique(("radial-ordinal-fixture",scale.to_bits(),epoch));
+                            let opener=origin.id(visit,epoch);
+                            let mut focus=Focus::default();
+                            for _ in 0..3 {
+                                let mut outcome=SpDropdownOutcome::Open;
+                                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(view),focused:true,..Default::default()},|ui|{
+                                    focus.begin(ui,None,false);
+                                    outcome=primitives::sp_dropdown_overlay_owned(ui,&mut focus,view,&title,
+                                        &refs,selected,scale,owner,opener,false);
+                                });
+                                textures.finish(&mut out);
+                                assert_eq!(outcome,SpDropdownOutcome::Open);
+                                assert!(out.shapes.iter().any(|sh| has_visible_ordinal(&sh.shape,sh.clip_rect,&prefix)),
+                                    "actual picker mesh must retain {prefix} in {lang:?} at {scale}");
+                            }
+                            assert!(picker.back() && picker.view==View::Browse);
+                            assert!(picker.config_review.is_none() && picker.private_save.is_none());
+                            assert_eq!(picker.config_return.map(|o|o.id(visit,epoch)),Some(opener));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
 
     #[test]
     fn w52_virtual_menu_preview_requires_exact_typed_scope_and_valid_geometry() {
@@ -20260,6 +20396,17 @@ mod tests {
             ),
             (VirtualMenuPreviewKind::Touch, Some(4))
         );
+        for slot in 0..4 {
+            let (_, shown)=resolve_preview_target(Some(SteamRowAction::CycleRadialMenuSlot(slot)),
+                VirtualMenuPreviewKind::Touch,3,&cfg);
+            assert_eq!(shown,Some(slot));
+            let title=ReviewKind::RadialSlot(shown.unwrap()).picker_title(t!("Select binding")).unwrap();
+            assert!(title.starts_with(&format!("R{}:",slot+1)));
+        }
+        assert!(ReviewKind::TouchSlot(1).picker_title(t!("Select binding")).is_none());
+        assert!(ReviewKind::RadialSlot(0).picker_title(t!("Select binding"))
+            != ReviewKind::RadialSlot(2).picker_title(t!("Select binding")));
+        assert!(ReviewKind::RadialSlot(usize::MAX).picker_title(t!("Select binding")).is_none());
         // Out-of-range slot index clamps cleanly to last valid slot.
         assert_eq!(
             resolve_preview_target(
