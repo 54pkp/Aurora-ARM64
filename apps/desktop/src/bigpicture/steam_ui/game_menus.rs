@@ -15525,13 +15525,44 @@ mod tests {
         ))));
         assert!(app.state.has_current_catalog_license(first));
 
-        for (lang, word) in [
-            (i18n::Lang::SimplifiedChinese, "\u{957f}\u{6d4b}\u{8bd5}\u{540d}"),
-            (i18n::Lang::Russian, "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{43e}\u{435}"),
+        use dlc_filter::Sort;
+        let zh_title = "\u{957f}\u{6d4b}\u{8bd5}\u{540d}";
+        for (lang, word, scale, sort) in [
+            (i18n::Lang::English, "Long localized DLC name ", 1.0, Sort::NameAsc),
+            (i18n::Lang::SimplifiedChinese, zh_title, 1.42, Sort::NameDesc),
+            (i18n::Lang::SimplifiedChinese, zh_title, 1.5, Sort::NameAsc),
+            (i18n::Lang::English, "Long localized DLC name ", 1.5, Sort::NameDesc),
+            (i18n::Lang::SimplifiedChinese, zh_title, 1.5, Sort::DiskDesc),
+            (i18n::Lang::Russian, "\u{414}\u{43b}\u{438}\u{43d}\u{43d}\u{43e}\u{435}", 1.5, Sort::DiskDesc),
         ] {
             crate::builtin::with_language(lang, || {
-                let title = word.repeat(110);
-                app.state.apps.as_mut().unwrap().get_mut(&first).unwrap().name = title.clone();
+                let disk = sort == Sort::DiskDesc;
+                let name_title = |at_front: bool| {
+                    let low = at_front == (sort == Sort::NameAsc);
+                    let number = if low { "000" } else { "999" };
+                    format!("Pack {number} {}", word.repeat(110))
+                };
+                let publish_names = |app: &mut crate::app::SteamApp, title: &str| {
+                    let catalog = app.state.apps.as_ref().unwrap().values().cloned().map(|mut row| {
+                        if row.app_id == first {
+                            row.name = title.into();
+                        } else if children.contains(&row.app_id) {
+                            row.name = format!("Pack {:03}", row.app_id);
+                        }
+                        row
+                    }).collect();
+                    app.state.apply(&client::Event::Apps(catalog));
+                    assert!(app.state.has_current_catalog_license(first), "refresh must keep the accepted license");
+                };
+                let title = if disk { word.repeat(110) } else { name_title(true) };
+                if disk {
+                    for child in children.clone() {
+                        app.state.apps.as_mut().unwrap().get_mut(&child).unwrap().name =
+                            if child == first { title.clone() } else { format!("DLC {child}") };
+                    }
+                } else {
+                    publish_names(app, &title);
+                }
                 publish_sizes(900);
                 let ctx = egui::Context::default();
                 let mut textures = crate::test_textures::FrameTextures::default();
@@ -15552,15 +15583,20 @@ mod tests {
                                 scroll: &mut Scroller, accept, stick, events: Vec<egui::Event>| {
                     let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                     let mut result = (Rect::NOTHING, false, false, true);
-                    let mut out = ctx.run_ui(egui::RawInput {
+                    let mut input = egui::RawInput {
                         screen_rect: Some(screen), time: Some(now), focused: true,
                         events, ..Default::default()
-                    }, |ui| {
+                    };
+                    if !disk {
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                            .native_pixels_per_point = Some(scale);
+                    }
+                    let mut out = ctx.run_ui(input, |ui| {
                         bp.focus.begin(ui, None, accept);
                         let mut actions = Vec::new();
                         let pos = scroll.pos;
                         let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
-                            s: 1.5, view, pad: 24.0, now, x: false, y: false, lb: false,
+                            s: scale, view, pad: 24.0, now, x: false, y: false, lb: false,
                             rb: false, lt: false, rt: false, start: false, stick_scroll: stick };
                         let height = manage::page(bp, ui, &mut f, view.top() - pos, id);
                         let pref = bp.preferred.unwrap_or(GamePropertiesTab::Dlc.id());
@@ -15576,7 +15612,7 @@ mod tests {
                         scroll.clamp(height, view.height());
                         scroll.pos = scroll.target;
                         let legacy_overflows = rect.is_positive() && bp.focus.current == Some(first_key)
-                            && dlc_row_layout(ui.painter(), rect.width(), 64.0, &title, None, true, 1.5)
+                            && dlc_row_layout(ui.painter(), rect.width(), 64.0, &title, None, true, scale)
                                 .height > view.height();
                         result = (rect, moved, legacy_overflows, actions.is_empty());
                     });
@@ -15590,7 +15626,11 @@ mod tests {
                 assert_eq!(bp.manage.installed_depots.len(), 30);
                 bp.manage.property_tab = GamePropertiesTab::Dlc;
                 tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
-                dlc_view::set_disk_sort_for_fixture(&ctx);
+                if disk {
+                    dlc_view::set_disk_sort_for_fixture(&ctx);
+                } else {
+                    dlc_view::set_committed_name_order_for_fixture(&ctx, "Pack", sort);
+                }
                 bp.focus.current = Some(first_key);
                 let (row, _, overflow) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
                 assert!(overflow && row.height() <= view.height(), "{lang:?}: real long card needs fitting");
@@ -15645,11 +15685,15 @@ mod tests {
                 tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
                 assert_eq!(snapshot(&bp), checked);
 
-                // New sizes, same verified copy, same visit, same query and
-                // selected child. It leaves the old aperture before ROOT moves.
+                // The same approved child moves to the end after a passive
+                // size or licensed metadata update, without any new Sort action.
                 let top_scroll = scroll.pos;
-                publish_sizes(1);
-                bp.manage.invalidate_probe_cache(Some(id));
+                if disk {
+                    publish_sizes(1);
+                    bp.manage.invalidate_probe_cache(Some(id));
+                } else {
+                    publish_names(app, &name_title(false));
+                }
                 let (offscreen, moved, _) = tick(app, &mut bp, &mut scroll, true, 0.0, vec![]);
                 assert!(offscreen.top() > view.bottom() && moved);
                 assert_eq!(bp.focus.current, Some(first_key));
@@ -15660,10 +15704,14 @@ mod tests {
                 assert!(bp.manage.dlc_plan.is_none());
                 let bottom_scroll = scroll.pos;
 
-                // The same passive size update while the user scrolls should
-                // not steal ROOT's target or acquire another reveal next tick.
-                publish_sizes(900);
-                bp.manage.invalidate_probe_cache(Some(id));
+                // A passive update during manual scrolling must not steal
+                // ROOT's target or acquire another reveal next tick.
+                if disk {
+                    publish_sizes(900);
+                    bp.manage.invalidate_probe_cache(Some(id));
+                } else {
+                    publish_names(app, &title);
+                }
                 let (_, moved, _) = tick(app, &mut bp, &mut scroll, true, -8.0, vec![]);
                 assert!(!moved && scroll.pos > bottom_scroll - view.height());
                 assert_eq!(snapshot(&bp), checked);
