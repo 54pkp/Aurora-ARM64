@@ -1640,12 +1640,21 @@ pub fn tune(swap_ab: bool, repeat: u8, stick: u8) {
     STICK_LEVEL.store(stick, Ordering::Release);
 }
 
+/// The saved repeat tier may predate the current UI. Unknown values retain
+/// the runtime's historical Normal cadence without rewriting preferences.
+pub(super) fn effective_repeat_level(level: u8) -> u8 {
+    match level {
+        0 | 1 | 2 => level,
+        _ => 1,
+    }
+}
+
 /// A held direction repeats like a held key: once immediately (<1 frame),
 /// then after a comfortable initial pause, smoothly accelerating down to a
 /// clamped fast-scroll cadence. (First repeat, base repeat) for slow, normal,
 /// and fast.
 fn repeat_times(level: u8) -> (Duration, Duration) {
-    let (first, every) = match level {
+    let (first, every) = match effective_repeat_level(level) {
         0 => (480, 180),
         2 => (260, 68),
         _ => (350, 110),
@@ -4880,6 +4889,15 @@ mod tests {
         let (slow, normal, fast) = (repeat_times(0), repeat_times(1), repeat_times(2));
         assert!(slow.1 > normal.1 && normal.1 > fast.1);
         assert!(slow.0 > normal.0 && normal.0 > fast.0);
+        for raw in 0..=u8::MAX {
+            let tier = if raw <= 2 { raw } else { 1 };
+            assert_eq!(effective_repeat_level(raw), tier);
+            assert_eq!(repeat_times(raw), match tier {
+                0 => (Duration::from_millis(480), Duration::from_millis(180)),
+                2 => (Duration::from_millis(260), Duration::from_millis(68)),
+                _ => (Duration::from_millis(350), Duration::from_millis(110)),
+            });
+        }
         for level in 0..3 {
             let (on, off) = stick_edges(level);
             assert!(on > off && off > 0.0 && on < 1.0, "the stick needs a gap between on and off");
@@ -5914,7 +5932,7 @@ mod tests {
 
     #[test]
     fn directional_long_press_repeat_cadence_and_no_double_trigger() {
-        for level in [0u8, 1, 2] {
+        for level in [0u8, 1, 2, 3, 255] {
             let (first, repeat) = repeat_times(level);
             assert!(first > repeat);
             let mut held = HeldDirections::default();
