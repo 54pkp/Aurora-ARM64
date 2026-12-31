@@ -1943,6 +1943,7 @@ pub(crate) struct GameGearMenuState {
     pending_press: bool,
     submenu_back_pending: bool,
     submenu_back_frame: Option<u64>,
+    uninstall_retired_frame: Option<u64>,
     root_return_focus: Option<Id>,
     root_return_scroll: Scroller,
     pub(super) gap6_legend: bool,
@@ -2035,6 +2036,7 @@ impl GameGearMenuState {
             pending_press: false,
             submenu_back_pending: false,
             submenu_back_frame: None,
+            uninstall_retired_frame: None,
             root_return_focus: None,
             root_return_scroll: Scroller::default(),
             gap6_legend: false,
@@ -2165,6 +2167,7 @@ impl GearReturn {
         if bp.page() != Page::Game(app) { return false; }
         bp.open_game_gear_menu(app, now);
         let Some(state) = bp.game_gear_menu.as_mut() else { return false };
+        state.bound_owner = Some(self.owner);
         state.view = GearMenuView::Manage;
         state.focus.current = Some(self.row);
         state.scroll = self.scroll;
@@ -2602,6 +2605,14 @@ fn gear_storage_selection_retired(
             && !rows.iter().any(|row| row.key == key && !row.unavailable))
 }
 
+fn gear_uninstall_selection_retired(
+    app: AppId, view: GearMenuView, current: Option<Id>, rows: &[GearMenuRowSpec],
+) -> bool {
+    view == GearMenuView::Manage
+        && current == Some(gear_row_id(app, view, "uninstall", 0))
+        && !rows.iter().any(|row| row.key == "uninstall" && !row.unavailable)
+}
+
 fn gear_collection_selection_retired(
     model: &GameGearMenuModel, view: GearMenuView, current: Option<Id>, rows: &[GearMenuRowSpec],
 ) -> bool {
@@ -2982,7 +2993,6 @@ pub(crate) fn draw_gear_menu(
     if std::mem::take(&mut state.submenu_back_pending) {
         state.submenu_back_frame = Some(frame);
     }
-    let input_retired = state.submenu_back_frame == Some(frame);
     let view = state.view;
     let current = cached_gear_rows_with_privacy(ui, model, view, state.account_privacy_projection);
     let rows = current.rows.as_slice();
@@ -3081,16 +3091,35 @@ pub(crate) fn draw_gear_menu(
     let row_id = |row: &GearMenuRowSpec, idx| gear_rendered_row_id(model, view, row, idx);
     let viewport = modal_chrome.content_rect;
     let body_clip = viewport.intersect(bounds).intersect(ui.clip_rect()).intersect(ui.ctx().content_rect());
-    if gear_storage_selection_retired(model.app_id, view, state.focus.current, rows) {
+    let uninstall_retired = gear_uninstall_selection_retired(
+        model.app_id, view, state.focus.current, rows,
+    );
+    if uninstall_retired {
+        state.uninstall_retired_frame = Some(frame);
+    }
+    if uninstall_retired || gear_storage_selection_retired(model.app_id, view, state.focus.current, rows) {
         state.retire_input();
         state.focus.clear_page_geometry();
         state.focus.current = Some(gear_row_id(model.app_id, view, "back", 0));
         state.focus.by_pointer = false;
     }
+    // The current input belonged to the retired selection, not to Back or
+    // any row that moved beneath the pointer. Keep the fence across passes.
+    let uninstall_focus_only = state.uninstall_retired_frame == Some(frame);
+    let input_retired = state.submenu_back_frame == Some(frame) || uninstall_focus_only;
+    if uninstall_focus_only && body_clip.is_positive() {
+        // Back is the last Manage row. Reveal it before registering/painting
+        // focus even when a narrow layout has no two-panel aperture.
+        let back_bottom = viewport.top() + content_h - pad_y;
+        let offset = (back_bottom - body_clip.bottom()).max(0.0);
+        state.scroll.pos = offset;
+        state.scroll.target = offset;
+    }
     // A preselected row on first layout (e.g. restoring Manage) may be past
     // the native three-row aperture. Set its initial scroll before hit-testing
     // and painting. On subsequent frames a clipped A still only reveals the row.
-    if exact_core_aperture && body_clip.height() >= row_h && state.pending_dir.is_none()
+    if !uninstall_focus_only && exact_core_aperture
+        && body_clip.height() >= row_h && state.pending_dir.is_none()
         && let Some(focused) = state.focus.current.filter(|id| !state.focus.exists(*id))
         && let Some(idx) = rows.iter().enumerate().position(|(i, row)| row_id(row, i) == focused)
     {
@@ -3582,16 +3611,18 @@ pub(crate) fn draw_gear_menu(
     {
         super::super::nav_sound::play_input_cue(ui.ctx(), super::super::nav_sound::Cue::FocusMove, true);
     }
-    let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
-    menu::scroll_body(
-        &body_ui,
-        &state.focus,
-        &mut state.scroll,
-        body_clip,
-        content_h,
-        safe_stick,
-        true,
-    );
+    if !uninstall_focus_only {
+        let safe_stick = if stick_delta.is_finite() { stick_delta } else { 0.0 };
+        menu::scroll_body(
+            &body_ui,
+            &state.focus,
+            &mut state.scroll,
+            body_clip,
+            content_h,
+            safe_stick,
+            true,
+        );
+    }
 
     state.input_guard.tap = if input_retired || close_menu || !pointer_eligible || drag_blocked
         || dir.is_some() || press || wheel != 0.0 || stick_delta != 0.0 {
@@ -18409,6 +18440,137 @@ mod tests {
         assert!(row.unavailable && row.storage_intent.is_none());
         let move_id = gear_row_id(blocked.app_id, view, "move", 0);
         assert!(gear_storage_selection_retired(blocked.app_id, view, Some(move_id), &rows));
+    }
+
+    fn w53_gear_uninstall_models() -> (GameGearMenuModel, GameGearMenuModel) {
+        let mut live = sample_game_gear_model(false, true);
+        live.detail_gear = true;
+        live.host = Some(GearHostModel {
+            state: GearHostState::Installed, primary: Some(GearHostAction::Play),
+            show_primary: true, can_uninstall: true,
+            receipt: GearHostReceipt {
+                key: Id::new("w53-uninstall-retirement"),
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                volume: None,
+            },
+        });
+        let mut busy = live.clone();
+        if let Some(host) = busy.host.as_mut() {
+            host.state = GearHostState::Launching;
+            host.primary = Some(GearHostAction::CancelLaunch);
+            host.can_uninstall = false;
+        }
+        (live, busy)
+    }
+
+    #[test]
+    fn w53_gear_uninstall_retirement_draws_visible_back_without_replaying_old_input() {
+        let (live, busy) = w53_gear_uninstall_models();
+        let view = GearMenuView::Manage;
+        let app = live.app_id;
+        let uninstall = gear_row_id(app, view, "uninstall", 0);
+        let back = gear_row_id(app, view, "back", 0);
+        let manage = gear_row_id(app, GearMenuView::Root, "manage", 0);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (size, scale) in [(vec2(1920.0, 1003.0), 1.0), (vec2(470.0, 420.0), 1.5)] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    paint::set_reduced_motion_ctx(&ctx, true);
+                    let screen = Rect::from_min_size(Pos2::ZERO, size);
+                    let mut gear = w29_gear_fixture(&live, view, "uninstall");
+                    let mut now = 1.0;
+                    let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel, stick: f32| {
+                        now += 0.1;
+                        let mut result = (None, false);
+                        let mut visible_back = false;
+                        let mut output = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), time: Some(now), ..Default::default()
+                        }, |ui| {
+                            result = draw_gear_menu(gear, ui, screen, scale, now, stick, model);
+                            visible_back = ui.ctx().read_response(back).is_some_and(|r|
+                                r.rect.is_positive() && r.rect.intersect(screen).is_positive());
+                        });
+                        textures.finish(&mut output);
+                        (result, visible_back)
+                    };
+                    assert_eq!(frame(&mut gear, &live, 0.0).0, (None, false));
+                    assert_eq!(gear.focus.current, Some(uninstall));
+                    gear.handle_press(Press::Move(Dir::Up), 1.2);
+                    gear.handle_press(Press::A, 1.2);
+                    let (action, visible) = frame(&mut gear, &busy, -0.75);
+                    assert_eq!(action, (None, false));
+                    assert_eq!(gear.focus.current, Some(back));
+                    assert!(visible, "Back must be painted and have current response geometry");
+                    assert!(!gear.take_accepted_confirm(), "no old confirmation cue");
+                    assert_eq!(frame(&mut gear, &live, 0.0).0, (None, false));
+                    assert_eq!(gear.focus.current, Some(back), "recovery cannot restore the old action");
+                    assert!(!gear.take_accepted_confirm());
+                    assert!(!gear.handle_press(Press::B, 1.4));
+                    assert_eq!(frame(&mut gear, &live, 0.0).0, (None, false));
+                    assert_eq!(gear.view, GearMenuView::Root);
+                    assert_eq!(gear.focus.current, Some(manage));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_gear_uninstall_cancel_restore_rechecks_opener_and_origin() {
+        let (live, busy) = w53_gear_uninstall_models();
+        let view = GearMenuView::Manage;
+        let app = live.app_id;
+        let owner = live.steam_account;
+        let uninstall = gear_row_id(app, view, "uninstall", 0);
+        let back = gear_row_id(app, view, "back", 0);
+        let manage = gear_row_id(app, GearMenuView::Root, "manage", 0);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1003.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        paint::set_reduced_motion_ctx(&ctx, true);
+        let mut now = 1.0;
+        let mut frame = |gear: &mut GameGearMenuState, model: &GameGearMenuModel| {
+            now += 0.1;
+            let mut result = (None, false);
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), ..Default::default()
+            }, |ui| { result = draw_gear_menu(gear, ui, screen, 1.42, now, 0.0, model); });
+            textures.finish(&mut output);
+            result
+        };
+        let mut original = w29_gear_fixture(&live, view, "uninstall");
+        assert_eq!(frame(&mut original, &live), (None, false));
+        assert_eq!(frame(&mut original, &live), (None, false));
+        original.handle_press(Press::A, 1.2);
+        assert_eq!(frame(&mut original, &live), (
+            Some(GameGearAction::Host(app, GearHostAction::Uninstall, live.host.as_ref().unwrap().receipt.clone())),
+            true,
+        ), "opening the synthetic review only emits a typed intent");
+        let origin = GearReturn::take(&ctx, owner, app).expect("the drawn opener records the origin");
+        assert!(GearReturn::take(&ctx, owner, app).is_none(), "one-shot origin");
+
+        // These draws are the first pass after review Cancel restores Manage.
+        for (model, expected, close) in [
+            (&live, Some(uninstall), false),
+            (&busy, Some(back), false),
+            (&GameGearMenuModel { steam_account: owner + 1, ..busy.clone() }, None, true),
+            (&GameGearMenuModel { app_id: app + 1, ..busy.clone() }, None, true),
+        ] {
+            let mut bp = BigPicture::new(&ctx);
+            bp.stack = vec![Page::Game(app), Page::GameManage(app)];
+            assert!(origin.restore(&mut bp, owner, app, 2.0));
+            assert_eq!(bp.page(), Page::Game(app));
+            let gear = bp.game_gear_menu.as_mut().unwrap();
+            gear.observe_login(model.steam_account, 1);
+            gear.handle_press(Press::A, 2.0);
+            assert_eq!(frame(gear, model), (None, close));
+            assert!(!gear.take_accepted_confirm());
+            if !close {
+                assert_eq!(gear.focus.current, expected);
+                assert!(!gear.handle_press(Press::B, 2.1));
+                assert_eq!(gear.focus.current, Some(manage));
+            }
+        }
     }
 
     #[test]
