@@ -17430,6 +17430,13 @@ mod tests {
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.sync_skin_with_ctx(ctx);
         bp.open(Page::GameManage(APP), 0.0);
+        // The first refresh of a different app selects General. Initialize
+        // this uninstalled fixture before choosing Updates, so frame one
+        // cannot start General's quota read on the synthetic client.
+        bp.manage.refresh_if_needed(APP, None, &[], false);
+        assert_eq!(bp.manage.app_id, Some(APP));
+        assert_eq!(bp.manage.property_tab, GamePropertiesTab::General);
+        assert!(rx.try_recv().is_err(), "initializing the target must not send a command");
         bp.manage.property_tab = GamePropertiesTab::Updates;
         let rail = GamePropertiesTab::Updates.id();
         bp.focus.current = Some(rail);
