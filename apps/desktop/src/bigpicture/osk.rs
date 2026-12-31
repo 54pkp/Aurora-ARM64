@@ -43,6 +43,11 @@ mod layout_switch_ime_tests;
 
 const OSK_PREFS_CTX_KEY: &str = "aurora_osk_prefs";
 
+#[cfg(test)]
+pub(super) fn publish_overlay_preferences_for_test(ctx: &egui::Context, prefs: OskPreferences) {
+    ctx.data_mut(|data| data.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), prefs));
+}
+
 fn startup_osk_prefs() -> OskPreferences {
     #[cfg(test)]
     {
@@ -5196,7 +5201,7 @@ fn search_field_outside_shell(screen: Rect, field: Rect, shell: Rect, top: bool)
 }
 
 impl OskState {
-    fn prepare_overlay_preferences(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn prepare_overlay_preferences(&mut self, ctx: &egui::Context) -> bool {
         self.sync_prefs(ctx);
         // Existing callers can still clear the public effective boolean.
         // Never preserve a latent lock across a different surface/theme.

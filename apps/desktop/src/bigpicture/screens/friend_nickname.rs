@@ -583,8 +583,11 @@ fn nickname_field_rect(screen:Rect,height:f32,dock_top:bool,s:f32)->Option<Rect>
 
 /// The real keyboard paints a separate field beside its actual dock, even
 /// after the header scrolls out. No other text owner is borrowed.
-pub(in crate::bigpicture) fn paint_keyboard_field(bp:&BigPicture,ui:&Ui,screen:Rect,t:&ui::Theme,s:f32,now:f64) {
+pub(in crate::bigpicture) fn paint_keyboard_field(bp:&mut BigPicture,ui:&Ui,screen:Rect,t:&ui::Theme,s:f32,now:f64) {
     let Some(edit)=bp.friend_nickname.as_ref().filter(|e|e.keyboard(bp)) else{return;};
+    // This field paints before the root overlay. Use the same current
+    // preference and geometry preparation as the keyboard, not its old dock.
+    bp.osk.prepare_overlay_preferences(ui.ctx());
     let keyboard_height=super::super::osk::overlay_height_for_ctx(ui.ctx(),screen,s,&bp.osk);
     let dock_top=super::super::osk::overlay_dock_at_top_for_ctx(ui.ctx(),screen,s,&bp.osk);
     let Some(rect)=nickname_field_rect(screen,keyboard_height,dock_top,s) else{return;};
@@ -783,6 +786,74 @@ mod tests {
                 assert_eq!(bp.page(), Page::Tab(Tab::Friends));
             }
         });
+    }
+
+    #[test]
+    fn w53_friend_nickname_first_paint_after_dock_preference_publish_avoids_actual_keyboard() {
+        use crate::bigpicture::{
+            osk, osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin,
+        };
+        for scale in [1.0, 1.42, 1.5] {
+            for first_top in [false, true] {
+                let (mut bp, opener) = open_fixture();
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                ui::install_fonts(&ctx);
+                let mut textures = FrameTextures::default();
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.sync_skin_with_ctx(&ctx);
+                super::super::super::paint::set_reduced_motion_ctx(&ctx, true);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+                let theme = ui::Theme::default();
+                let draft = bp.friend_nickname.as_ref().unwrap().text.clone();
+                let target = bp.friend_nickname.as_ref().unwrap().id("field");
+
+                for (step, top, scale_pct) in [(0, first_top, 85), (1, !first_top, 125)] {
+                    osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
+                        position: if top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
+                        scale_pct,
+                        ..Default::default()
+                    });
+                    let now = 1.0 + f64::from(step);
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(screen), focused: true, time: Some(now), ..Default::default()
+                    };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                    let mut dock = None;
+                    let mut ops = Vec::new();
+                    let mut out = ctx.run_ui(input, |ui| {
+                        ui.set_clip_rect(screen);
+                        bp.osk.sync_target(target, &draft);
+                        paint_keyboard_field(&mut bp, ui, screen, &theme, scale, now);
+                        ops = osk::draw_overlay(
+                            &mut bp.osk, ui, &theme, scale, screen, now, "Done", osk::OskInput::default(),
+                        );
+                        dock = osk::painted_keyboard_rect(&ctx);
+                    });
+                    textures.finish(&mut out);
+
+                    assert!(ops.is_empty());
+                    let dock = dock.expect("actual same-frame nickname keyboard");
+                    let field = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(27, 31, 40) => Some(rect.rect),
+                        _ => None,
+                    }).expect("actual same-frame nickname field");
+                    assert!(screen.contains_rect(field) && field.is_positive());
+                    assert_eq!(dock.center().y < screen.center().y, top);
+                    assert!(if top { dock.bottom() <= field.top() } else { field.bottom() <= dock.top() },
+                        "step={step} scale={scale} top={top} field={field:?} dock={dock:?}");
+                }
+
+                bp.back(3.0);
+                assert!(!bp.osk_open());
+                let edit = bp.friend_nickname.as_ref().unwrap();
+                assert_eq!(edit.text, draft);
+                assert_eq!(bp.focus.current, Some(edit.id("field")));
+                bp.back(4.0);
+                assert!(bp.friend_nickname.is_none());
+                assert_eq!(bp.focus.current, Some(opener));
+            }
+        }
     }
 
     #[test]

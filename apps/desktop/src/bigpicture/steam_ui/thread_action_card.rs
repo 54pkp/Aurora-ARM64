@@ -292,8 +292,12 @@ impl Actions {
             return;
         }
 
-        // Home keeps its single-line geometry; Detail uses this pass's real
-        // dock, including the current candidate strip and popup footprint.
+        // Home predicts its field before the keyboard paints. A settings
+        // publish can change this already-open editor's first dock frame.
+        // Detail uses this pass's real painted dock instead.
+        if !detail {
+            ed.keyboard.prepare_overlay_preferences(ctx);
+        }
         let home_field = (!detail).then(|| editor_field(ctx, bounds, scale, &ed.keyboard)).flatten();
         let owned = routed && !ed.concealed;
         let mut draft = self.draft.clone();
@@ -1117,6 +1121,76 @@ fn w53_thread_reply_publishes_wayland_ime_rect_only_when_visible_and_focused() {
                             _ => unreachable!(),
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_home_reply_first_paint_after_dock_preference_publish_avoids_actual_keyboard() {
+    use crate::bigpicture::{
+        osk_prefs::{OskPositionMode, OskPreferences}, steam_skin_switch::ActiveSkin,
+    };
+    use crate::test_textures::FrameTextures;
+
+    for scale in [1.0, 1.42, 1.5] {
+        for first_top in [false, true] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            ui::install_fonts(&ctx);
+            let mut textures = FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.skin.set_skin(ActiveSkin::SteamGameMode);
+            bp.sync_skin_with_ctx(&ctx);
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1120.0, 800.0));
+            let scope = Id::new("fixture-home-live-dock-preference");
+            let theme = ui::Theme::default();
+            let mut reply = Actions::default();
+            reply.draft = "Synthetic reply".into();
+
+            for (step, top, scale_pct) in [(0, first_top, 85), (1, !first_top, 125), (2, !first_top, 125)] {
+                if step < 2 {
+                    osk::publish_overlay_preferences_for_test(&ctx, OskPreferences {
+                        position: if top { OskPositionMode::DockTop } else { OskPositionMode::DockBottom },
+                        scale_pct,
+                        ..Default::default()
+                    });
+                }
+                let now = 1.0 + f64::from(step);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(bounds), focused: true, time: Some(now), ..Default::default()
+                };
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(scale);
+                let mut dock = None;
+                let mut presses = if step == 2 { vec![(Press::B, false)] } else { Vec::new() };
+                let mut out = ctx.run_ui(input, |ui| {
+                    ui.set_clip_rect(bounds);
+                    if step == 0 { reply.open_editor(&ctx, scope); }
+                    reply.route_editor(&ctx, &mut presses);
+                    reply.draw_reply_frame(&mut bp, ui, bounds, scale, &theme, now, scope, false);
+                    dock = osk::painted_keyboard_rect(&ctx);
+                });
+                textures.finish(&mut out);
+
+                assert!(presses.is_empty());
+                assert_eq!(reply.draft, "Synthetic reply");
+                assert!(reply.offer.is_none() && reply.pending.is_none() && !reply.sending);
+                if step == 2 {
+                    assert!(reply.editor.is_none());
+                    assert_eq!(bp.focus.current, Some(scope.with(("thread-action-card", "reply"))));
+                } else {
+                    let dock = dock.expect("actual same-frame keyboard");
+                    let field = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == Color32::from_rgb(43, 53, 67) => Some(rect.rect),
+                        _ => None,
+                    }).expect("actual same-frame Home reply field");
+                    assert!(bounds.contains_rect(field) && field.is_positive());
+                    assert_eq!(dock.center().y < bounds.center().y, top);
+                    assert!(if top { dock.bottom() <= field.top() } else { field.bottom() <= dock.top() },
+                        "step={step} scale={scale} top={top} field={field:?} dock={dock:?}");
                 }
             }
         }
