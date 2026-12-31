@@ -2842,6 +2842,25 @@ fn expose_passive_header_status(ui: &Ui, bar: Rect, cell: Rect, key: &'static st
     Some(response.on_hover_text(label))
 }
 
+// The clock is a read-only label of this frame's actual ink, not a Home
+// shortcut, focus item, tooltip or an actively announced status.
+const HEADER_CLOCK_READER: &str = "bp-header-clock-state";
+
+fn expose_painted_header_clock(ui: &Ui, clip: Rect, painted: Option<Rect>, reading: &str) {
+    if !ui.is_enabled() || !ui.is_visible() || ui.ctx().will_discard()
+        || reading.trim().is_empty() || reading.trim() == "--:--"
+    {
+        return;
+    }
+    let pixel = ui.ctx().pixels_per_point().recip();
+    if let Some(ink) = painted.filter(|r| {
+        clip.contains_rect(*r) && r.width() >= pixel && r.height() >= pixel
+    }) {
+        let response = ui.interact(ink, Id::unique(HEADER_CLOCK_READER), Sense::hover());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, reading));
+    }
+}
+
 /// Use the already published geometry and existing Settings gate; expose
 /// static labels without leaking provider values into the QA label.
 fn draw_home_status_links(
@@ -3791,7 +3810,15 @@ fn draw_top_bar_with_clock(
         );
     }
 
-    paint_top_bar_with_radio_and_full(&p, &paint_layout, &state, appearance, None, header_wifi, battery_full);
+    let status_ink = paint_top_bar_with_radio_and_full(
+        &p, &paint_layout, &state, appearance, None, header_wifi, battery_full,
+    );
+    if steam_skin && !suppressed && paint_layout.live.is_some() {
+        expose_painted_header_clock(
+            ui, paint_layout.bar_rect.intersect(ui.clip_rect()).intersect(screen),
+            status_ink.clock, state.clock_text,
+        );
+    }
     if let Some((response, rect, phase, detail)) = download_link_label {
         let still_current = register_right && !suppressed && page == route_page && group == initial_group
             && bp.page_focus_epoch == visit && paint_layout == layout
@@ -10528,12 +10555,16 @@ mod tests {
             let mut state = sample_top_state();
             state.clock_text = clock;
             state.bluetooth = HeaderBluetooth::Connected;
-            paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state,
+            state.battery_percent = Some(8);
+            let reading = paint_top_bar_with_radio_and_full(ui.painter(), &layout, &state,
                 appearance_for_header_group(group, &page, false), None, HeaderWifi::Connected(None), false);
-            observed = Some(layout);
+            observed = Some((layout, reading.clock));
         });
         textures.finish(&mut out);
-        let layout = observed.unwrap();
+        let (layout, receipt) = observed.unwrap();
+        let receipt = receipt.expect("clock emits proof of its own complete ink");
+        assert!(layout.clock_rect.contains_rect(receipt));
+        assert!(!layout.battery_rect.unwrap().intersect(receipt).is_positive());
         let clock_shape = out.shapes.iter().find(|shape| matches!(&shape.shape, egui::Shape::Text(t)
             if t.galley.job.text == clock && layout.clock_rect.contains_rect(shape.clip_rect)))
             .expect("whole real clock paints inside its own clipped lane");
@@ -11274,9 +11305,123 @@ mod tests {
             }));
         }
 
+        public_clock_reader_frames(&ctx, &mut app, now);
         println!("{DONE}");
     }
 
+    /// The existing offline preview fixture also exercises the real top-bar
+    /// reader route. No applied time/power settings or host clock reads.
+    fn public_clock_reader_frames(ctx: &egui::Context, app: &mut crate::app::SteamApp, mut now: f64) {
+        use crate::bigpicture::{
+            steam_skin_switch::ActiveSkin, system::display_ergonomics::ViewScalePreference as V,
+        };
+        use egui::accesskit::Action;
+
+        ctx.enable_accesskit();
+        let clock_id = Id::unique(HEADER_CLOCK_READER);
+        let node_id = clock_id.accesskit_id();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.0, 520.0));
+        let view = Rect::from_min_max(pos2(0.0, 70.0), pos2(720.0, 462.0));
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let first = format!("11:59:59 {} (UTC+08:00)", t!("PM"));
+                let fresh = format!("12:00:00 {} (UTC+08:00)", t!("AM"));
+                for (dpi, scale, mode, text_pct) in [
+                    (1.0, 1.0, V::Manual(1.0), 100),
+                    (1.42, 1.42, V::Auto { restore: 1.0 }, 100),
+                    (1.0, 1.5, V::Manual(1.5), 150),
+                ] {
+                    let mut bp = BigPicture::default();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.sys_status.battery_percent = Some(8);
+                    let mut access = bp.settings.ensure_accessibility_loaded().clone();
+                    access.ui_text_scale_pct = text_pct;
+                    access.ui_view_scale = Some(mode);
+                    bp.settings.set_accessibility_for_test(access);
+
+                    // Home -> unavailable -> absent -> overlay -> clipped -> another
+                    // normal top bar -> back to Home, on the same persistent Context.
+                    for (raw_clock, project, expected, covered, clipped, settings) in [
+                        ("23:59", Some(first.as_str()), Some(first.as_str()), false, false, false),
+                        ("--:--", None, None, false, false, false),
+                        ("", None, None, false, false, false),
+                        ("00:00", Some(fresh.as_str()), None, true, false, false),
+                        ("00:00", Some(fresh.as_str()), None, false, true, false),
+                        ("00:00", Some(fresh.as_str()), Some(fresh.as_str()), false, false, true),
+                        ("23:59", Some(first.as_str()), Some(first.as_str()), false, false, false),
+                    ] {
+                        now += 1.0 / 60.0;
+                        bp.sys_status.clock = raw_clock.into();
+                        bp.guide_chord_sheet = covered;
+                        bp.stack.clear();
+                        if settings {
+                            bp.stack.push(Page::Settings);
+                        }
+                        let mut input = egui::RawInput {
+                            screen_rect: Some(screen),
+                            focused: true,
+                            time: Some(now),
+                            ..Default::default()
+                        };
+                        input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpi);
+                        let mut out = ctx.run_ui(input, |ui| {
+                            publish_root_launcher_geometry_with_text(
+                                ui.ctx(), screen, Some(mode), scale, f32::from(text_pct) / 100.0,
+                            );
+                            if clipped {
+                                ui.set_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
+                                    pos2(0.0, screen.center().y), screen.max,
+                                )));
+                            }
+                            let mut actions = Vec::new();
+                            let mut f = Frame {
+                                app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 24.0, now, x: false, y: false,
+                                lt: false, rt: false, lb: false, rb: false, start: false,
+                                stick_scroll: 0.0,
+                            };
+                            draw_top_bar_with_clock(&mut bp, ui, &mut f, screen, |_, _| {
+                                project.map(str::to_owned)
+                            });
+                        });
+                        crate::test_textures::finish_frame(ctx, &mut out);
+
+                        let tree = out.platform_output.accesskit_update.as_ref().expect("current AccessKit tree");
+                        let nodes: Vec<_> = tree.nodes.iter().filter(|(id, _)| *id == node_id).collect();
+                        assert_eq!(nodes.len(), usize::from(expected.is_some()),
+                            "same-frame clock a11y presence; {lang:?}, dpi {dpi}, scale {scale}, raw {raw_clock}");
+                        assert_ne!(tree.focus, node_id);
+                        assert_ne!(bp.focus.current, Some(clock_id));
+                        if let Some(reading) = expected {
+                            let node = &nodes[0].1;
+                            assert_eq!(node.role(), egui::Role::Label);
+                            assert_eq!(node.value(), Some(reading));
+                            assert!(!node.supports_action(Action::Click));
+                            assert!(!node.supports_action(Action::Focus));
+                            assert_eq!(tree.nodes.iter().filter(|(_, n)| n.value() == Some(reading)).count(), 1);
+                            let ink: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.job.text == reading => Some((
+                                    primitives::chrome_galley_bounds(&t.galley).translate(t.pos.to_vec2()),
+                                    shape.clip_rect,
+                                )),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(ink.len(), 1, "reader must match a complete current paint");
+                            assert!(ink[0].1.expand(0.01).contains_rect(ink[0].0));
+                            let bounds = node.bounds().expect("label uses current clock ink bounds");
+                            assert!((bounds.x0 - f64::from(ink[0].0.left())).abs() < 0.01);
+                            assert!((bounds.x1 - f64::from(ink[0].0.right())).abs() < 0.01);
+                        } else if clipped {
+                            assert!(!collect_shapes(&out.shapes).into_iter().any(|shape| {
+                                matches!(shape, egui::Shape::Text(t) if t.galley.job.text == fresh)
+                            }), "fully clipped header cannot produce a clock receipt");
+                        }
+                    }
+                }
+            });
+        }
+    }
 }
 
 #[cfg(test)]

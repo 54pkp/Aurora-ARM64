@@ -1325,6 +1325,11 @@ fn paint_top_bar_with_radio(
     paint_top_bar_with_radio_and_full(p, layout, state, appearance, home_marks, wifi, false);
 }
 
+#[derive(Default)]
+struct TopBarInk {
+    clock: Option<Rect>,
+}
+
 fn paint_top_bar_with_radio_and_full(
     p: &Painter,
     layout: &TopBarLayout,
@@ -1333,11 +1338,11 @@ fn paint_top_bar_with_radio_and_full(
     home_marks: Option<(HomeTopMarks, bool)>,
     wifi: HeaderWifi,
     battery_full: bool,
-) {
+) -> TopBarInk {
     let appearance = appearance.into();
     let odin = appearance.page;
     if !primitives::rect_is_finite(layout.bar_rect) {
-        return;
+        return TopBarInk::default();
     }
     let s = layout.status_unit;
     let native_unit = layout.live.map_or(s, |live| live.nominal_unit);
@@ -1524,14 +1529,18 @@ fn paint_top_bar_with_radio_and_full(
 
     // 9. Clock: start at the measured font size; only its own visible
     // ink cell, not the width of the Wi-Fi slot, can force a reduction.
-    if layout.clock_rect.is_positive() && !state.clock_text.is_empty() {
+    let clock_ink = if layout.clock_rect.is_positive() && !state.clock_text.is_empty()
+        && p.is_visible() && p.opacity() > 0.0
+    {
         let cell = layout.clock_rect;
         let pad_x = (10.0 * home_css_unit(native_unit)).min(cell.width() * 0.18);
         let inner = cell.shrink2(vec2(pad_x, 0.0));
         let unit = if layout.live.is_some() { header_label_unit(layout, native_unit) } else { home_css_unit(s) };
         let font = w::font_medium(16.0 * unit);
-        paint_complete_header_text(p, inner, state.clock_text, font, SpPalette::HIGH_EMPHASIS, false);
-    }
+        paint_complete_header_text_ink(p, inner, state.clock_text, font, SpPalette::HIGH_EMPHASIS, false)
+    } else {
+        None
+    };
 
     // 10. Square 32 CSS px user avatar with 2px micro-radius + 3px right presence strip.
     if layout.avatar_rect.is_positive() {
@@ -1551,6 +1560,7 @@ fn paint_top_bar_with_radio_and_full(
             paint_top_avatar_presence(p, ink_rect, layout.bar_rect, state.presence);
         }
     }
+    TopBarInk { clock: clock_ink }
 }
 
 // The focused field on the uncovered Steam Home touches the top and left
@@ -1785,23 +1795,34 @@ fn paint_search_bar_with_text(
     }
 }
 
-/// Fit one complete reading or glyph in its owned slot. Actual ink can exceed
-/// the logical advance due to glyph overhang. Remeasure after adjusting the
-/// font because pixel snapping need not be linear, especially at fractional DPI.
 fn paint_complete_header_text(
+    p: &Painter,
+    cell: Rect,
+    text: &str,
+    font: FontId,
+    ink: Color32,
+    leading: bool,
+) -> bool {
+    paint_complete_header_text_ink(p, cell, text, font, ink, leading).is_some()
+}
+
+/// Fit one complete reading or glyph in its owned slot and return its ink.
+/// Actual ink can exceed logical advance due to glyph overhang. Remeasure
+/// after adjusting the font because fractional DPI snapping need not be linear.
+fn paint_complete_header_text_ink(
     p: &Painter,
     cell: Rect,
     text: &str,
     mut font: FontId,
     ink: Color32,
     leading: bool,
-) -> bool {
-    let Some(cell) = header_clipped_cell(cell, p.clip_rect()) else { return false; };
-    if text.is_empty() { return false; }
+) -> Option<Rect> {
+    let cell = header_clipped_cell(cell, p.clip_rect())?;
+    if text.is_empty() { return None; }
     // Fit into the visible ownership, not an unclipped slot whose crop could
     // turn a true reading such as 100% into a different apparent value.
     for _ in 0..4 {
-        if font.size < 1.0 || !font.size.is_finite() { return false; }
+        if font.size < 1.0 || !font.size.is_finite() { return None; }
         let galley = p.layout_no_wrap(text.to_owned(), font.clone(), ink);
         let bounds = primitives::chrome_galley_bounds(&galley);
         if bounds.width() <= cell.width() && bounds.height() <= cell.height() {
@@ -1811,14 +1832,14 @@ fn paint_complete_header_text(
                 cell.center() - bounds.center().to_vec2()
             };
             p.with_clip_rect(cell).galley(origin, galley, ink);
-            return true;
+            return Some(bounds.translate(origin.to_vec2()).intersect(cell));
         }
         let fit = (cell.width() / bounds.width().max(1.0))
             .min(cell.height() / bounds.height().max(1.0));
         font.size *= fit * 0.97;
     }
     // An unfit numeric run is not a partial or ellipsized reading.
-    false
+    None
 }
 
 fn paint_cloud_warning(p:&Painter, rect:Rect, s:f32, cloud:HeaderCloud, high_contrast:bool) -> bool {
