@@ -22819,7 +22819,7 @@ fn w53_qam_help_support_recovery_updates_actual_body_and_retires_old_input() {
             let offline=HelpSupport::for_viewer(Some(7),&state,false);
             assert_eq!(offline,HelpSupport::Offline);
             apply_help_nav(&mut drawer.help_visit,&mut drawer.help_state,HelpNav::Enter(HelpEntry::Support),offline);
-            let mut paint=|drawer:&mut QuickAccess,bp:&BigPicture,live,foreground,press,pointer_busy,events:Vec<egui::Event>|{
+            let mut paint=|drawer:&mut QuickAccess,bp:&BigPicture,live,foreground,press,pointer_busy: bool,events:Vec<egui::Event>|{
                 seq+=1;
                 let changed=drawer.refresh_help_support(live,identity,foreground);
                 let local=matches!(&drawer.help_visit,HelpVisit::Support{support:HelpSupport::Local(_)});
