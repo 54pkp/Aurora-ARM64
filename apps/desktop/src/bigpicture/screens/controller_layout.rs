@@ -9495,9 +9495,9 @@ fn draw_steam_choose_config(
         }
         // Refresh/status/cache rows are not matching layouts.
         if active_tab == 3 && !search_transition && !sort_changed
-            && picker.live_community.as_ref().is_some_and(|live| live.failed_request.is_none())
-            && remote_page.as_ref().is_some_and(|page| page.status == crate::builtin::settings::NativeCommunityStatus::Ready && !page.more)
-            && community_browse::catalog_empty_query_notice(query,matching_layout_rows) {
+            && let Some(live) = picker.live_community.as_ref()
+            && community_browse::community_empty_notice(remote_page.as_ref(), live.failed_request, query,
+                matching_layout_rows, picker.catalog_search.show_all) {
             let label = t!("No matching layouts.");
             let rect = cfg_paint::choose_config_card_rect(ui.painter(),&probe,y,label,"",None);
             cards.push((label.to_owned(),String::new(),None,false,false));
@@ -10179,6 +10179,61 @@ fn draw_steam_summary_preview(
     summary_preview_extent(top, tail, f.view.height(), footer_h, 4.0 * cs)
 }
 
+fn draw_remote_community_review(
+    bp: &mut BigPicture, ui: &Ui, f: &mut Frame, picker: &mut Picker, scope: Visit,
+    device: Option<&CommunityDevice>, y: &mut f32, key: impl Fn(usize) -> Id, ready: bool,
+) {
+    let query = client::CommunityQuery::new(&picker.catalog_search.query, picker.catalog_search.community_sort);
+    let live_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f, scope));
+    let current = personal_template_surface(bp, ui, f, scope) && picker.remote_review.as_ref().is_some_and(|remote|
+        remote.read.current(f, scope, device)
+            && remote.opener.current(f, scope, &query, device, picker.catalog_search.show_all)
+            && remote.opener.exact(live_page.as_ref()));
+    if !current {
+        let opener = picker.remote_review.take().map(|review| review.opener);
+        picker.choose_tab = 3;
+        picker.switch(View::Templates);
+        picker.return_remote = opener;
+        bp.focus.retire_drawer_pointer_for_repaint();
+        ui.ctx().request_repaint();
+        return;
+    }
+    heading(ui, f, y, t!("Review layout"));
+    let remote = picker.remote_review.as_mut().unwrap();
+    let changed = remote.poll();
+    if changed {
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        ui.ctx().request_repaint();
+    }
+    note(ui, f, y, &format!("{} · #{} · {}", summary_caption(&remote.opener.row.title),
+        remote.opener.row.id, t!("Read-only")));
+    if let Some(preview) = remote.preview.as_ref() {
+        if let Some(author) = community_browse::declared_author_line(&preview.document) {
+            let ink = paint::wrapped(ui.painter(), pos2(f.view.left() + f.pad, *y),
+                &author, w::font(18.0 * f.s), f.t.text_dim,
+                (f.view.width() - 2.0 * f.pad).max(1.0), usize::MAX);
+            *y = ink.bottom() + 10.0 * f.s;
+        }
+        let selector = key(19_699);
+        let (selected_set, change) = community_browse::review_set_control(
+            bp, ui, f, preview, y, selector, picker.summary_set, ready && !changed);
+        if selected_set == 0 {
+            show_document(preview, bp, ui, f, y, |index| key(20_000 + index),
+                ready && !changed && change.is_none(), key(0));
+            if preview.rows.is_empty() { note(ui, f, y, t!("No legacy button mappings in this layout.")); }
+        } else {
+            personal_save::paint_selected_review(preview, selected_set, bp, ui, f, y, key(20_001));
+        }
+        if let Some(next) = change { community_browse::settle_review_set(bp, ui, picker, selector, next); }
+    } else if remote.read.result.is_some() {
+        note(ui, f, y, t!("Source layout unavailable"));
+    } else {
+        note(ui, f, y, t!("Loading…"));
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    }
+}
+
 fn paint_cached_community_provenance(
     ui: &Ui, focus: &mut crate::bigpicture::focus::Focus, preview: &Preview, column: Rect,
     scale: f32, color: egui::Color32, key: impl Fn(usize) -> Id,
@@ -10200,12 +10255,16 @@ fn paint_cached_community_provenance(
     let mut y = column.top();
     let p = ui.painter();
     let pad = 6.0 * scale;
-    for (index, label) in labels.into_iter().chain(sets).enumerate() {
-        let size = (if index == 0 { 24.0 } else { 18.0 }) * scale;
+    let rows = labels.into_iter().map(|label| (None, label))
+        .chain(community_browse::declared_author_line(&preview.document).map(|label| (None, label)))
+        .chain(sets.enumerate().map(|(index, label)| (Some(index + 2), label)));
+    for (position, (focus_index, label)) in rows.enumerate() {
+        let size = (if position == 0 { 24.0 } else { 18.0 }) * scale;
         let galley = cfg_paint::summary_text(p, &label, (column.width() - 2.0 * pad).max(1.0), size, color);
         let height = (galley.size().y + 2.0 * pad).max(paint::MIN_HIT_TARGET_PX);
         let row = Rect::from_min_size(pos2(column.left(), y), vec2(column.width(), height));
-        if index >= 2 && focus.item(ui, key(index), row, ui.clip_rect(), Place::Page).focused {
+        if let Some(index) = focus_index
+            && focus.item(ui, key(index), row, ui.clip_rect(), Place::Page).focused {
             // These rows can be focused to scroll, but have no activation path.
             focus.ring_around(row, 4.0 * scale);
         }
@@ -13515,49 +13574,8 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let device = community_browse::current_device(&picker);
                     draw_attested_official_descriptor(bp, ui, f, &mut picker, scope, &mut y, device.as_ref());
                 } else if picker.remote_review.is_some() {
-                    let now_device = community_browse::current_device(&picker);
-                    let query = client::CommunityQuery::new(&picker.catalog_search.query,picker.catalog_search.community_sort);
-                    let live_page = picker.live_community.as_ref().and_then(|live| live.snapshot(f,scope));
-                    let current = personal_template_surface(bp,ui,f,scope) && picker.remote_review.as_ref().is_some_and(|remote|
-                        remote.read.current(f,scope,now_device.as_ref())
-                            && remote.opener.current(f,scope,&query,now_device.as_ref(),picker.catalog_search.show_all)
-                            && remote.opener.exact(live_page.as_ref()));
-                    if !current {
-                        let opener = picker.remote_review.take().map(|review|review.opener);
-                        picker.choose_tab = 3;
-                        picker.switch(View::Templates);
-                        picker.return_remote = opener;
-                        bp.focus.retire_drawer_pointer_for_repaint();
-                        ui.ctx().request_repaint();
-                    } else {
-                        heading(ui,f,&mut y,t!("Review layout"));
-                        let remote = picker.remote_review.as_mut().unwrap();
-                        let changed = remote.poll();
-                        if changed {
-                            bp.focus.take_press();
-                            bp.focus.retire_drawer_pointer_for_repaint();
-                            ui.ctx().request_repaint();
-                        }
-                        note(ui,f,&mut y,&format!("{} · #{} · {}", summary_caption(&remote.opener.row.title),
-                            remote.opener.row.id,t!("Read-only")));
-                        if let Some(preview) = remote.preview.as_ref() {
-                            let selector=key(19_699);
-                            let (selected_set,change)=community_browse::review_set_control(
-                                bp,ui,f,preview,&mut y,selector,picker.summary_set,ready && !changed);
-                            if selected_set==0 {
-                                show_document(preview,bp,ui,f,&mut y,|index|key(20_000+index),ready&&!changed&&change.is_none(),key(0));
-                                if preview.rows.is_empty() { note(ui,f,&mut y,t!("No legacy button mappings in this layout.")); }
-                            } else {
-                                personal_save::paint_selected_review(preview,selected_set,bp,ui,f,&mut y,key(20_001));
-                            }
-                            if let Some(next)=change { community_browse::settle_review_set(bp,ui,&mut picker,selector,next); }
-                        } else if remote.read.result.is_some() {
-                            note(ui,f,&mut y,t!("Source layout unavailable"));
-                        } else {
-                            note(ui,f,&mut y,t!("Loading…"));
-                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                        }
-                    }
+                    let device = community_browse::current_device(&picker);
+                    draw_remote_community_review(bp, ui, f, &mut picker, scope, device.as_ref(), &mut y, key, ready);
                 } else {
                 let retired = picker.refresh_cached_preview(ui, f, scope);
                 if retired {
@@ -15503,6 +15521,11 @@ mod tests {
                             draw_steam_choose_config(bp, ui, &mut f, &mut picker, scope, GAME, 32.0,
                                 true, &BindingChoice::Auto, &ChooserEvidence::default(), Some(device.clone()));
                         }
+                        View::CachedCommunity if picker.remote_review.is_some() => {
+                            let mut y = 64.0;
+                            draw_remote_community_review(bp, ui, &mut f, &mut picker, scope, Some(device),
+                                &mut y, |index| Id::unique(("m29zr-preview", index)), true);
+                        }
                         View::CachedCommunity => {
                             assert!(picker.official_review.is_some(), "not a cached or fetched body");
                             let mut y = 64.0;
@@ -15523,25 +15546,49 @@ mod tests {
                 labels
             }
             fn query(&mut self, sort: client::CommunitySort) -> (client::LayoutRequest, std::sync::Weak<()>) {
+                self.query_for(TERMS, sort)
+            }
+            fn query_for(&mut self, terms: &str, sort: client::CommunitySort) -> (client::LayoutRequest, std::sync::Weak<()>) {
                 let client::Command::QueryControllerLayoutsScoped { key, cursor, owner, epoch, visit, query } =
                     self.commands.try_recv().expect("one read-only Community request") else { panic!("not scoped Community") };
                 assert_eq!((owner, epoch, key.account, key.app_id), (self.owner(), LOGIN, 91, GAME));
-                assert_eq!(query, client::CommunityQuery::new(TERMS, sort));
+                assert_eq!(query, client::CommunityQuery::new(terms, sort));
                 assert!(visit.upgrade().is_some() && cursor.is_none());
                 (key, visit)
             }
             fn page(&mut self, key: client::LayoutRequest, item: client::CommunityLayout) {
+                self.page_result(key, Ok(client::CommunityPage { items: vec![item], next: None }));
+            }
+            fn page_result(&mut self, key: client::LayoutRequest, result: Result<client::CommunityPage, String>) {
                 use crate::builtin::settings::Settings;
                 let mut actions = Vec::new();
                 let app = &mut self.app;
-                let event = client::Event::ControllerLayouts { key, result: Ok(client::CommunityPage {
-                    items: vec![item], next: None,
-                }) };
+                let event = client::Event::ControllerLayouts { key, result };
                 app.registry.with_ext::<Settings, _>("settings", extensions::Env {
                     state: &app.state, local: &app.local, theme: &app.prefs.theme,
                     zoom: app.prefs.zoom, client: &app.client, actions: &mut actions,
                 }, |settings, ctx| settings.on_event(&event, ctx)).expect("real Settings event reducer");
                 assert!(actions.is_empty());
+            }
+            fn remote_card(&self, row: &client::CommunityLayout) -> Id {
+                let p = &self.bp.settings.layout;
+                Id::unique(("bp-community-metadata", self.owner(), GAME, p.epoch, p.catalog_search.revision,
+                    row.id, row.content_handle, row.updated_at))
+            }
+            fn remote_read(&mut self, row: &client::CommunityLayout, result: Result<LayoutDocument, String>) {
+                let id = self.remote_card(row);
+                self.bp.focus.current = Some(id);
+                self.frame(Edges { confirm: true, ..Default::default() });
+                assert!(matches!(self.bp.settings.layout.view, View::CachedCommunity));
+                let client::Command::ReviewCommunityLayout { owner, epoch, app_id, device, visit, row: requested, reply } =
+                    self.commands.try_recv().expect("one scoped read-only body request") else { panic!("not a body read") };
+                assert_eq!((owner, epoch, app_id), (self.owner(), LOGIN, GAME));
+                assert_eq!(device, (self.device.0.clone(), self.device.5.unwrap()));
+                assert_eq!(&requested, row);
+                assert!(visit.upgrade().is_some());
+                let loading = self.frame(Edges::default());
+                assert!(sees(&loading, t!("Loading…")) && !sees(&loading, t!("Author")));
+                reply.lock().unwrap().take().unwrap().send(result).unwrap();
             }
             fn official_reply(&mut self, controller_type: &str, app: AppId) {
                 let client::Command::ReadOfficialControllerSources { owner, epoch, app_id, device, visit, reply } =
@@ -15663,6 +15710,83 @@ mod tests {
                     assert!(matches!(r.bp.settings.layout.view, View::CachedCommunity), "expected the read-only descriptor view");
                     assert!(sees(&r.frame(Edges::default()), "controller_ps5"));
                     assert!(r.commands.try_recv().is_err(), "no download, apply or other actual command");
+
+                    // Fresh chooser: empty/whitespace query and an all-incompatible
+                    // complete page, followed by real compatibility toggle edges.
+                    let mut blank = Replay::new(scale);
+                    blank.bp.settings.layout.catalog_search.set_query(String::new());
+                    let pending = blank.frame(Edges::default());
+                    assert!(!sees(&pending, empty) && sees(&pending, t!("Loading…")));
+                    let (key, _) = blank.query_for("", client::CommunitySort::Votes);
+                    blank.page(key, remote_row(62001, HIDDEN, "controller_ps5"));
+                    let filtered = blank.frame(Edges::default());
+                    assert!(sees(&filtered, empty) && !sees(&filtered, HIDDEN));
+                    assert!(!sees(&filtered, t!("No community controller layouts found for this game yet.")));
+                    blank.frame(Edges { compatibility: true, ..Default::default() });
+                    let all = blank.frame(Edges::default());
+                    assert!(sees(&all, HIDDEN) && !sees(&all, empty));
+                    blank.frame(Edges { compatibility: true, ..Default::default() });
+                    assert!(sees(&blank.frame(Edges::default()), empty));
+
+                    let sort = client::CommunitySort::Recent;
+                    blank.bp.settings.layout.catalog_search.community_sort = sort;
+                    blank.bp.settings.layout.catalog_search.set_query("   ".into());
+                    blank.frame(Edges::default());
+                    let (key, _) = blank.query_for("", sort);
+                    blank.page_result(key, Err("fixture offline".into()));
+                    let failed = blank.frame(Edges::default());
+                    assert!(sees(&failed, t!("Failed")) && !sees(&failed, empty));
+                    let refresh = {
+                        let p = &blank.bp.settings.layout;
+                        Id::unique(("bp-community-query", blank.owner(), GAME, p.epoch, p.catalog_search.revision))
+                    };
+                    blank.bp.focus.current = Some(refresh);
+                    blank.frame(Edges { confirm: true, ..Default::default() });
+                    let (key, _) = blank.query_for("", sort);
+                    blank.page_result(key, Ok(client::CommunityPage::default()));
+                    let globally_empty = blank.frame(Edges::default());
+                    assert!(sees(&globally_empty, t!("No community controller layouts found for this game yet.")));
+                    assert!(!sees(&globally_empty, empty));
+
+                    blank.bp.focus.current = Some(refresh);
+                    blank.frame(Edges { confirm: true, ..Default::default() });
+                    let (key, _) = blank.query_for("", sort);
+                    let same_title = "M34E same visible title";
+                    let a = remote_row(62002, same_title, "controller_xboxone");
+                    let b = client::CommunityLayout { author: 800008, ..remote_row(62003, same_title, "controller_unknown") };
+                    blank.page_result(key, Ok(client::CommunityPage { items: vec![a.clone(), b.clone()], next: None }));
+                    let matches = blank.frame(Edges::default());
+                    assert!(sees(&matches, same_title) && !sees(&matches, empty));
+                    assert!(sees(&matches, t!("Matching controller type")));
+                    assert!(sees(&matches, t!("Controller type compatibility unknown")));
+                    assert!(!sees(&matches, "800008"), "public creator ID is not a name");
+                    let author = format!("M34E {} End", "来源 About ".repeat(10));
+                    let authored = LayoutDocument::parse(&format!(r#""controller_mappings" {{
+                        "author_name" "{author}" "controller_type" "controller_xboxone"
+                        "actions" {{ "fixture" {{ "title" "Fixture action set" }} }}
+                        "preset" {{ "name" "fixture" "group_source_bindings" {{}} }}
+                    }}"#)).unwrap();
+                    blank.remote_read(&a, Ok(authored));
+                    let author_line = format!("{} · {author}", t!("Author"));
+                    let detail = blank.frame(Edges::default());
+                    assert!(sees(&detail, &author_line) && sees(&detail, t!("Read-only")));
+                    blank.frame(Edges { next_tab: true, ..Default::default() });
+                    assert!(blank.bp.settings.layout.summary_set > 0);
+                    assert!(sees(&blank.frame(Edges::default()), &author_line));
+                    blank.back();
+                    let returned = blank.frame(Edges::default());
+                    assert!(!sees(&returned, &author_line));
+                    assert_eq!(blank.bp.focus.current, Some(blank.remote_card(&a)));
+
+                    blank.frame(Edges::default());
+                    blank.remote_read(&b, Err("fixture review failed".into()));
+                    let unavailable = blank.frame(Edges::default());
+                    assert!(sees(&unavailable, t!("Source layout unavailable")));
+                    assert!(!sees(&unavailable, &author_line) && !sees(&unavailable, "800008"));
+                    blank.back();
+                    blank.frame(Edges::default());
+                    assert_eq!(blank.bp.focus.current, Some(blank.remote_card(&b)));
+                    assert!(blank.commands.try_recv().is_err(), "no write, download or apply");
                 });
             }
         }
@@ -18448,6 +18572,7 @@ mod tests {
         let full_title = format!("Community layout {} FINAL", "continued ".repeat(8));
         let mut doc = LayoutDocument::parse(r#""controller_mappings" {
             "controller_type" "controller_neptune"
+            "author_name" "Cached 來源 Fixture Author"
             "actions" {
                 "rescue" { "title" "Rescue operations" }
                 "orphan" { "title" "Not a preset" }
@@ -18498,6 +18623,7 @@ mod tests {
             egui::Shape::Text(text) if text.galley.text().contains(label)));
         assert!(painted(&format!("{} · {full_title}", t!("Community"))));
         assert!(painted(t!("Preview only. Apply a layout in the game's controller settings.")));
+        assert!(painted(&format!("{} · Cached 來源 Fixture Author", t!("Author"))));
         assert!(painted(&format!("{}: Rescue operations", t!("Action set"))));
         assert!(painted(&format!("{}: Inspection layer", t!("Action layer"))));
         assert!(!painted("Not a preset") && !painted(t!("Apply Layout")));
