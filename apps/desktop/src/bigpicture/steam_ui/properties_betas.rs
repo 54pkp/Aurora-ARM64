@@ -838,6 +838,32 @@
         }
     }
 
+    fn beta_compact_branch_label(branch: &model::Branch, lang: i18n::Lang) -> std::borrow::Cow<'_, str> {
+        if branch.name == "public" {
+            std::borrow::Cow::Borrowed(i18n::t!("None (default version)", @lang lang))
+        } else if branch.description.is_empty() {
+            std::borrow::Cow::Borrowed(branch.name.as_str())
+        } else {
+            std::borrow::Cow::Owned(format!("{} · {}", branch.name, branch.description))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn paint_compact_beta_choice(
+        ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect, branch: &model::Branch,
+        label: &str, status: Option<&str>, odin_body: bool, s: f32,
+    ) -> bool {
+        // Non-default choices already include their description in the label.
+        // Keep the localized default name and the status in their own slots.
+        let subtitle = (branch.name == "public" && !branch.description.is_empty())
+            .then_some(branch.description.as_str());
+        if odin_body {
+            paint_properties_card_action(ui, focus, id, rect, clip, label, subtitle, status, false, s)
+        } else {
+            primitives::sp_row_action(ui, focus, id, rect, clip, label, subtitle, status, false, s).activated
+        }
+    }
+
     // A temporary editor/check/review lock does not change the measurements
     // of otherwise valid public rows. In particular it cannot push the code
     // field out of its viewport just after opening the keyboard.
@@ -1827,6 +1853,193 @@
     }
 
     #[cfg(test)]
+    fn w53_compact_public_beta_paints_current_description_and_retires_old_press() {
+        use i18n::Lang::{English, SimplifiedChinese};
+
+        for (lang, old, current) in [
+            (English, "Old notes", "New notes"),
+            (SimplifiedChinese, "旧版说明", "新版说明"),
+        ] {
+            for odin_body in [false, true] {
+                for scale in [1.0_f32, 1.42] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    let mut focus = Focus::default();
+                    let rail = GamePropertiesTab::Betas.id();
+                    let app = 42;
+                    let row_id = beta_branch_id(app, "public");
+                    let mut owned = model::OwnedApp {
+                        app_id: app,
+                        branches: vec![
+                            model::Branch { name: "public".into(), build_id: 100,
+                                updated: 1_677_801_600, ..Default::default() },
+                            model::Branch { name: "preview".into(), build_id: 91, ..Default::default() },
+                        ],
+                        depots: vec![model::DepotInfo {
+                            id: 11, manifests: vec![("public".into(), 201, 45),
+                                ("preview".into(), 190, 45)], ..Default::default()
+                        }],
+                        ..Default::default()
+                    };
+                    let pending = beta_status_label_for_lang(BetaVersionStatus::Pending, lang);
+                    let name = i18n::t!("None (default version)", @lang lang);
+                    let nominal = if odin_body { 64.0 * scale }
+                        else { paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, scale) };
+                    let row_rect = Rect::from_min_size(pos2(20.0 * scale, 20.0 * scale),
+                        vec2(540.0 * scale, nominal));
+                    let pointer = row_rect.center();
+                    let edge = |pressed| egui::Event::PointerButton {
+                        pos: pointer, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let visit = Id::new("synthetic public beta visit");
+                    let mut original_scope = None;
+                    let mut updated_scope = None;
+                    for (frame, (description, events, closed, readonly)) in [
+                        (old, vec![egui::Event::PointerMoved(pointer)], false, false),
+                        (old, vec![edge(true)], false, false),
+                        (current, vec![edge(false)], false, false),
+                        (current, vec![], false, false),
+                        (current, vec![], true, false),
+                        (current, vec![], false, false),
+                        ("", vec![], false, false),
+                        (current, vec![edge(true)], false, true),
+                        (current, vec![edge(false)], false, true),
+                    ].into_iter().enumerate() {
+                        owned.branches[0].description = description.into();
+                        let rows = beta_table_rows(&owned.branches, "preview", "public", true);
+                        let branch = rows[0];
+                        let id = beta_branch_id(app, &branch.name);
+                        let status = beta_version_status((&branch.name, branch.build_id), "public",
+                            Some(("preview", 91)), Some("public"));
+                        let label = beta_compact_branch_label(branch, lang);
+                        let scope = public_beta_pick_signature(&owned, app, "public",
+                            if frame >= 5 { visit.with("reopened") } else { visit }, "public");
+                        let permit = if readonly { None } else { scope };
+                        let clip = Rect::from_min_size(Pos2::ZERO, vec2(590.0 * scale,
+                            if frame >= 5 { 115.0 * scale } else { 225.0 * scale }));
+                        let mut input = egui::RawInput { screen_rect: Some(clip), events,
+                            time: Some(frame as f64 / 60.0), ..Default::default() };
+                        input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                            .native_pixels_per_point = Some(scale);
+                        let mut accepted = false;
+                        let mut raw_click = false;
+                        let mut out = ctx.run_ui(input, |ui| {
+                            focus.begin(ui, None, false);
+                            focus.current = Some(rail);
+                            focus.by_pointer = false;
+                            if closed { return; }
+                            accepted = beta_guarded_public_row(ui, &mut focus, id, row_rect, clip, permit,
+                                |ui, focus| {
+                                    if readonly {
+                                        beta_readonly_compact_row_for_lang(ui, row_rect, clip, branch,
+                                            Some(pending), true, 0, false, scale, lang);
+                                        false
+                                    } else {
+                                        paint_compact_beta_choice(ui, focus, id, row_rect, clip, branch,
+                                            label.as_ref(), status.map(|s| beta_status_label_for_lang(s, lang)),
+                                            odin_body, scale)
+                                    }
+                                });
+                            raw_click = ui.ctx().read_response(id)
+                                .is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(id, row_id, "a catalog-copy update keeps the default row ID");
+                        assert_eq!(status, Some(BetaVersionStatus::Pending));
+                        assert!(scope.is_some(), "fixture needs real exact-manifest eligibility");
+                        assert!(!accepted, "no accepted action on frame {frame}");
+                        if frame == 2 || readonly {
+                            assert_eq!(focus.current, Some(rail), "stale/disabled click transferred focus");
+                        }
+                        if readonly { assert!(!raw_click, "read-only row registered an activation"); }
+                        if frame == 1 { original_scope = scope; }
+                        if frame == 2 {
+                            assert!(raw_click, "the old release must reach the unchanged widget ID");
+                            assert_ne!(scope, original_scope, "copy-only changes retire old input");
+                            updated_scope = scope;
+                        }
+                        if frame == 3 { assert_eq!(scope, updated_scope, "unchanged copy retains identity"); }
+                        if frame == 5 { assert_ne!(scope, updated_scope, "reopened pane is a new visit"); }
+
+                        let ink: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) => Some(t),
+                            _ => None,
+                        }).collect();
+                        let find = |wanted: &str| {
+                            let text = ink.iter().find(|t| t.galley.job.text == wanted)
+                                .unwrap_or_else(|| panic!("missing {wanted:?}: {lang:?}, scale {scale}, frame {frame}"));
+                            assert!(!text.galley.elided);
+                            let bounds = text.visual_bounding_rect();
+                            assert!(row_rect.expand(1.0).contains_rect(bounds));
+                            bounds
+                        };
+                        if closed {
+                            assert!(!ink.iter().any(|t| t.galley.job.text == name
+                                || t.galley.job.text.contains(current)));
+                            continue;
+                        }
+                        let name_ink = find(name);
+                        if readonly {
+                            let desc_ink = find(&format!("{current} · {pending}"));
+                            assert!(name_ink.bottom() <= desc_ink.top() + 1.0);
+                        } else {
+                            let status_ink = find(pending);
+                            if !description.is_empty() {
+                                let desc_ink = find(description);
+                                assert!(name_ink.bottom() <= desc_ink.top() + 1.0);
+                                assert!(desc_ink.right() <= status_ink.left() + 1.0);
+                            }
+                        }
+                        if description != old {
+                            assert!(!ink.iter().any(|t| t.galley.job.text.contains(old)));
+                        }
+                        if description.is_empty() {
+                            assert!(!ink.iter().any(|t| t.galley.job.text.contains(current)));
+                        }
+                    }
+
+                    // Reference paths: the same refreshed public row is visible in the
+                    // wide table, and a long current description is fully wrapped.
+                    let long = std::iter::repeat_n(current, 24).collect::<Vec<_>>().join(" ");
+                    for (wide, description) in [(true, current), (false, long.as_str())] {
+                        owned.branches[0].description = description.into();
+                        let branch = &owned.branches[0];
+                        let width = if wide { 800.0 * scale } else { row_rect.width() };
+                        let clip = Rect::from_min_size(Pos2::ZERO, vec2(width + 50.0, 520.0 * scale));
+                        let mut drawn = Rect::NOTHING;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip),
+                            ..Default::default() }, |ui| {
+                            focus.begin(ui, None, false);
+                            if wide {
+                                drawn = Rect::from_min_size(row_rect.min, vec2(width, nominal));
+                                let _ = wide_version_row_for_lang(ui, &mut focus, row_id, drawn, clip,
+                                    branch, Some(pending), true, 0, scale, lang);
+                            } else {
+                                let text = beta_row_text_for_lang(ui.painter(), branch, Some(pending),
+                                    width, nominal, false, scale, lang);
+                                drawn = Rect::from_min_size(row_rect.min, vec2(width, text.height));
+                                let _ = paint_expanded_beta_row(ui, &mut focus, row_id, drawn,
+                                    beta_leading_target(drawn, nominal), clip, branch, &text,
+                                    true, 0, true, false, scale);
+                            }
+                        });
+                        textures.finish(&mut out);
+                        let exact = if wide { format!("{current} · {pending}") } else { long.clone() };
+                        let ink = out.shapes.iter().find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(t) if t.galley.job.text == exact => Some(t),
+                            _ => None,
+                        }).expect("the current wide or expanded description is actually painted");
+                        assert!(!ink.galley.elided && drawn.expand(1.0).contains_rect(ink.visual_bounding_rect()));
+                        if !wide { assert!(ink.galley.rows.len() > 1 && drawn.height() > nominal); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn m29yn_betas_wide_default_copy_truth_5lang() {
         use i18n::Lang::{English, French, Russian, SimplifiedChinese, Spanish};
 
@@ -2309,6 +2522,7 @@
             w52_m24f_beta_readback_retires_unbound_same_app();
             m29yn_betas_reopen_manifest_refresh_and_copy_provenance();
             beta_same_name_catalog_paints_exact_readback_in_both_layouts();
+            w53_compact_public_beta_paints_current_description_and_retires_old_press();
             m29yn_betas_wide_default_copy_truth_5lang();
             m29yn_betas_private_editor_and_granted_reveal();
             let mut depot = model::DepotInfo {
@@ -3047,13 +3261,8 @@
     });
     let mut failed_row = None;
     for (index, &branch) in public_branches.iter().enumerate() {
-        let label = if branch.name == "public" {
-            t!("None (default version)").to_string()
-        } else if !branch.description.is_empty() {
-            format!("{} · {}", branch.name, branch.description)
-        } else {
-            branch.name.clone()
-        };
+        let lang = i18n::language();
+        let label = beta_compact_branch_label(branch, lang);
         let selected = chosen == branch.name;
         let row_status = beta_version_status((&branch.name, branch.build_id), &chosen,
             proven_installed, saved_choice);
@@ -3082,7 +3291,6 @@
         let wide=wide_fields.is_some();
         let unit=wide_fields.map_or(s,|fields|fields.unit);
         let p=ui.painter();
-        let lang=i18n::language();
         let name: std::borrow::Cow<'_, str> = if wide {
             beta_branch_wide_name(branch, lang)
         } else if branch.name=="public" {
@@ -3109,7 +3317,7 @@
                 || status.is_some_and(|label| paint::text_width(p, label,
                     w::font(SpTypography::FIELD_DESC * unit)) > width * 0.25)));
         let overflow=beta_expanded_layout(reason,date_stacked,detail_required,
-            paint::text_width(p,if wide{name.as_ref()}else{&label},w::font_semibold(SpTypography::ACTIVITY_META*unit)),
+            paint::text_width(p,if wide{name.as_ref()}else{label.as_ref()},w::font_semibold(SpTypography::ACTIVITY_META*unit)),
             paint::text_width(p,&sub,w::font(SpTypography::FIELD_DESC*unit)),old_text_width);
         let text=overflow.then(||beta_row_text(p,branch,expanded_status.as_deref(),width,minimum,wide,unit));
         let height=text.as_ref().map_or(minimum,|t|t.height);
@@ -3126,10 +3334,8 @@
                 false
             }else if let Some(fields)=wide_fields{
                 wide_version_row(ui,focus,branch_id,rect,clip,branch,status,selected,index,fields.unit)
-            }else if odin_body{
-                paint_properties_card_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s)
             }else{
-                primitives::sp_row_action(ui,focus,branch_id,rect,clip,&label,None,status,false,s).activated
+                paint_compact_beta_choice(ui,focus,branch_id,rect,clip,branch,label.as_ref(),status,odin_body,s)
             }
         };
         let permit=signature.filter(|_|enabled&&!no_reuse&&!picked&&ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard())
