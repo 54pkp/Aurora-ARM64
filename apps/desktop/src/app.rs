@@ -1091,6 +1091,51 @@ struct LibrarySortSnapshot {
     views: Option<std::collections::BTreeMap<String,u8>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LibrarySortUiView {
+    Steam(String),
+    NonSteam,
+    Collections,
+}
+
+/// Only the actual Library projection may claim this local save notice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LibrarySortUiScope {
+    pub(crate) owner: model::SteamId,
+    pub(crate) login: u64,
+    pub(crate) connection: Option<u64>,
+    pub(crate) visit: u64,
+    pub(crate) epoch: u64,
+    pub(crate) view: LibrarySortUiView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LibrarySortIntent {
+    scope: LibrarySortUiScope,
+    generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibrarySortSaveFailure {
+    Rejected,
+    ReadUnavailable,
+    RollbackUnavailable,
+}
+
+#[derive(Clone, Debug)]
+enum LibrarySortUiReceipt {
+    Pending(LibrarySortIntent),
+    Failed(LibrarySortIntent, LibrarySortSaveFailure),
+}
+
+impl LibrarySortUiReceipt {
+    fn intent(&self) -> &LibrarySortIntent {
+        match self {
+            Self::Pending(intent) | Self::Failed(intent, _) => intent,
+        }
+    }
+}
+
 /// Local native chat typography. Retain Steam's stable 1/2/3 values;
 /// malformed, absent and future values keep the previous default density.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1324,6 +1369,10 @@ pub struct Prefs {
     bp_library_view_sorts: std::collections::BTreeMap<model::SteamId, std::collections::BTreeMap<String,u8>>,
     #[serde(skip)]
     bp_library_sort_pending: std::collections::BTreeMap<model::SteamId, LibrarySortSnapshot>,
+    #[serde(skip)]
+    bp_library_sort_intent_generation: u64,
+    #[serde(skip)]
+    bp_library_sort_ui_receipt: Option<LibrarySortUiReceipt>,
     /// Open an account- and session-scoped screenshot manager at game exit.
     #[serde(default)]
     pub bp_manage_screenshots_after_game: bool,
@@ -2260,6 +2309,50 @@ impl Prefs {
         }
     }
 
+    pub(crate) fn admit_library_sort_intent(&mut self, scope: LibrarySortUiScope) {
+        if !self.bp_library_sort_pending.contains_key(&scope.owner) {
+            return;
+        }
+        self.bp_library_sort_intent_generation = self.bp_library_sort_intent_generation.wrapping_add(1);
+        self.bp_library_sort_ui_receipt = Some(LibrarySortUiReceipt::Pending(LibrarySortIntent {
+            scope,
+            generation: self.bp_library_sort_intent_generation,
+        }));
+    }
+
+    /// Observe every Library visit/view, even while a write is pending, so
+    /// leaving and coming back cannot revive a failure from the earlier view.
+    pub(crate) fn library_sort_save_feedback(
+        &mut self,
+        current: Option<&LibrarySortUiScope>,
+        visible: bool,
+    ) -> Option<LibrarySortSaveFailure> {
+        let receipt = self.bp_library_sort_ui_receipt.as_ref()?;
+        if current != Some(&receipt.intent().scope)
+            || receipt.intent().generation != self.bp_library_sort_intent_generation
+        {
+            self.bp_library_sort_ui_receipt = None;
+            return None;
+        }
+        if let LibrarySortUiReceipt::Failed(_, reason) = receipt {
+            if visible {
+                let reason = *reason;
+                self.bp_library_sort_ui_receipt = None;
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn m34d_fixture_settle_sort_save(&mut self, owner: model::SteamId, readback_ok: bool) {
+        let mut writes = 0;
+        self.save_library_sort_transaction(Some(owner), |p, id| {
+            writes += 1;
+            (readback_ok || writes > 1).then(|| p.library_sort_snapshot(id))
+        });
+    }
+
     fn save_library_sort_transaction(
         &mut self,
         current: Option<model::SteamId>,
@@ -2271,11 +2364,37 @@ impl Prefs {
         for (owner, before) in pending {
             self.restore_library_sort_snapshot(owner, before);
         }
+        if self.bp_library_sort_ui_receipt.as_ref().is_some_and(|receipt| {
+            Some(receipt.intent().scope.owner) != current
+        }) {
+            self.bp_library_sort_ui_receipt = None;
+        }
         if let Some((owner, before)) = active {
+            let intent = match self.bp_library_sort_ui_receipt.as_ref() {
+                Some(LibrarySortUiReceipt::Pending(intent)) if intent.scope.owner == owner => Some(intent.clone()),
+                _ => None,
+            };
             let expected = self.library_sort_snapshot(owner);
-            if write_read(self, owner).as_ref() != Some(&expected) {
-                self.restore_library_sort_snapshot(owner, before);
-                let _ = write_read(self, owner);
+            let observed = write_read(self, owner);
+            let failure = if observed.as_ref() == Some(&expected) {
+                None
+            } else {
+                self.restore_library_sort_snapshot(owner, before.clone());
+                let rolled_back = write_read(self, owner).as_ref() == Some(&before);
+                Some(if !rolled_back {
+                    LibrarySortSaveFailure::RollbackUnavailable
+                } else if observed.is_none() {
+                    LibrarySortSaveFailure::ReadUnavailable
+                } else {
+                    LibrarySortSaveFailure::Rejected
+                })
+            };
+            if let Some(intent) = intent.filter(|intent| {
+                matches!(self.bp_library_sort_ui_receipt.as_ref(),
+                    Some(LibrarySortUiReceipt::Pending(current)) if current == intent)
+            }) {
+                self.bp_library_sort_ui_receipt =
+                    failure.map(|failure| LibrarySortUiReceipt::Failed(intent, failure));
             }
         }
     }
@@ -2474,6 +2593,8 @@ impl Default for Prefs {
             bp_library_sort_readback_by_owner: Default::default(),
             bp_library_view_sorts: Default::default(),
             bp_library_sort_pending: Default::default(),
+            bp_library_sort_intent_generation: 0,
+            bp_library_sort_ui_receipt: None,
             bp_manage_screenshots_after_game: false,
             bp_screenshot_include_ui: false,
             bp_screenshot_include_ui_owner: 0,
@@ -14578,6 +14699,172 @@ mod tests {
         assert!(prefs.set_bp_library_view_sort(owner, key.into(), 6));
         prefs.save_library_sort_transaction(Some(other), |_, _| panic!("stale owner must not write"));
         assert_eq!(prefs.library_sort_snapshot(owner), first);
+    }
+
+    fn m34d_library_sort_scope(owner: u64, view: super::LibrarySortUiView) -> super::LibrarySortUiScope {
+        super::LibrarySortUiScope {
+            owner,
+            login: 8,
+            connection: Some(12),
+            visit: 16,
+            epoch: 21,
+            view,
+        }
+    }
+
+    // In-memory eframe adapter exercises the serialization/storage boundary,
+    // including a stale retained value and a missing rollback readback.
+    #[test]
+    fn m34d_library_sort_storage_outcomes_revert_and_report_once() {
+        use super::{LibrarySortSaveFailure as Failure, LibrarySortUiView as View};
+        use std::cell::Cell;
+
+        #[derive(Clone, Copy)]
+        enum Behavior {
+            Accept,
+            Retain,
+            Unreadable,
+        }
+        struct FixtureStorage {
+            actions: std::collections::VecDeque<Behavior>,
+            stored: Option<String>,
+            readable: Cell<bool>,
+            writes: usize,
+        }
+        impl eframe::Storage for FixtureStorage {
+            fn get_string(&self, key: &str) -> Option<String> {
+                assert_eq!(key, "prefs");
+                self.readable.get().then(|| self.stored.clone()).flatten()
+            }
+            fn set_string(&mut self, key: &str, value: String) {
+                assert_eq!(key, "prefs");
+                self.writes += 1;
+                match self.actions.pop_front().expect("unexpected write") {
+                    Behavior::Accept => {
+                        self.stored = Some(value);
+                        self.readable.set(true);
+                    }
+                    Behavior::Retain => self.readable.set(true),
+                    Behavior::Unreadable => self.readable.set(false),
+                }
+            }
+            fn remove_string(&mut self, _key: &str) {
+                panic!("sort must not remove storage");
+            }
+            fn flush(&mut self) {
+                panic!("sort does not own a disk flush");
+            }
+        }
+
+        use Behavior::{Accept, Retain, Unreadable};
+        let key = "fixture/view";
+        let other_key = "fixture/other";
+        let (who, other) = (1001, 1002);
+        let scope = m34d_library_sort_scope(who, View::Steam(key.into()));
+        for (script, failure, expected_mode) in [
+            (vec![Accept], None, 8),
+            (vec![Retain, Accept], Some(Failure::Rejected), 3),
+            (vec![Unreadable, Accept], Some(Failure::ReadUnavailable), 3),
+            (vec![Unreadable, Unreadable], Some(Failure::RollbackUnavailable), 3),
+        ] {
+            let mut prefs = Prefs::default();
+            let mut storage = FixtureStorage {
+                actions: [Accept, Accept].into(),
+                stored: None,
+                readable: Cell::new(true),
+                writes: 0,
+            };
+            let save = |p: &mut Prefs, owner, storage: &mut FixtureStorage| {
+                p.save_library_sort_transaction(Some(owner), |snapshot, id| {
+                    eframe::set_value(storage, "prefs", snapshot);
+                    eframe::get_value::<Prefs>(storage, "prefs").map(|saved| saved.library_sort_snapshot(id))
+                });
+            };
+            assert!(prefs.set_bp_library_view_sort(other, key.into(), 2));
+            save(&mut prefs, other, &mut storage);
+            assert!(prefs.set_bp_library_view_sort(who, key.into(), 3));
+            assert!(prefs.set_bp_library_view_sort(who, other_key.into(), 5));
+            save(&mut prefs, who, &mut storage);
+
+            let starting_writes = storage.writes;
+            assert!(!prefs.set_bp_library_view_sort(who, key.into(), 3));
+            save(&mut prefs, who, &mut storage);
+            assert_eq!(storage.writes, starting_writes);
+            assert_eq!(prefs.library_sort_save_feedback(Some(&scope), true), None);
+            let expected_total = storage.writes + script.len();
+            storage.actions = script.into();
+            assert!(prefs.set_bp_library_view_sort(who, key.into(), 8));
+            prefs.admit_library_sort_intent(scope.clone());
+            assert_eq!(prefs.library_sort_save_feedback(Some(&scope), true), None);
+            save(&mut prefs, who, &mut storage);
+            assert_eq!(storage.writes, expected_total);
+            assert_eq!(prefs.bp_library_view_sort(who, key), Some(expected_mode));
+            assert_eq!(prefs.bp_library_view_sort(who, other_key), Some(5));
+            assert_eq!(prefs.bp_library_view_sort(other, key), Some(2));
+            assert_eq!(prefs.library_sort_save_feedback(Some(&scope), false), None);
+            assert_eq!(prefs.library_sort_save_feedback(Some(&scope), true), failure);
+            assert_eq!(prefs.library_sort_save_feedback(Some(&scope), true), None);
+            save(&mut prefs, who, &mut storage);
+            assert_eq!(storage.writes, expected_total);
+        }
+    }
+
+    #[test]
+    fn m34d_library_sort_feedback_rejects_changed_scope_and_replaced_intents() {
+        use super::{LibrarySortSaveFailure as Failure, LibrarySortUiView as View};
+
+        fn reject(prefs: &mut Prefs, owner: u64) {
+            let mut writes = 0;
+            prefs.save_library_sort_transaction(Some(owner), |p, id| {
+                writes += 1;
+                (writes == 2).then(|| p.library_sort_snapshot(id))
+            });
+            assert_eq!(writes, 2);
+        }
+
+        let key = "fixture/view";
+        let who = 1001;
+        let exact = m34d_library_sort_scope(who, View::Steam(key.into()));
+        let changed = [
+            None,
+            Some(super::LibrarySortUiScope { owner: 1002, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { login: 9, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { connection: None, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { visit: 17, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { epoch: 22, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { view: View::Steam("fixture/another".into()), ..exact.clone() }),
+            Some(super::LibrarySortUiScope { view: View::NonSteam, ..exact.clone() }),
+            Some(super::LibrarySortUiScope { view: View::Collections, ..exact.clone() }),
+        ];
+        for current in &changed {
+            for change_before_save in [true, false] {
+                let mut prefs = Prefs::default();
+                assert!(prefs.set_bp_library_view_sort(who, key.into(), 8));
+                prefs.admit_library_sort_intent(exact.clone());
+                if change_before_save {
+                    assert_eq!(prefs.library_sort_save_feedback(current.as_ref(), false), None);
+                }
+                reject(&mut prefs, who);
+                if !change_before_save {
+                    assert_eq!(prefs.library_sort_save_feedback(current.as_ref(), true), None);
+                }
+                assert_eq!(prefs.library_sort_save_feedback(Some(&exact), true), None);
+                assert_eq!(prefs.bp_library_view_sort(who, key), None);
+            }
+        }
+
+        let mut prefs = Prefs::default();
+        assert!(prefs.set_bp_library_view_sort(who, key.into(), 8));
+        prefs.admit_library_sort_intent(exact.clone());
+        reject(&mut prefs, who);
+        let earlier = prefs.bp_library_sort_intent_generation;
+        assert!(prefs.set_bp_library_view_sort(who, key.into(), 3));
+        prefs.admit_library_sort_intent(exact.clone());
+        assert_ne!(prefs.bp_library_sort_intent_generation, earlier);
+        assert_eq!(prefs.library_sort_save_feedback(Some(&exact), true), None);
+        reject(&mut prefs, who);
+        assert_eq!(prefs.library_sort_save_feedback(Some(&exact), true), Some(Failure::ReadUnavailable));
+        assert_eq!(prefs.library_sort_save_feedback(Some(&exact), true), None);
     }
 
     #[test]
