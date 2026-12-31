@@ -265,7 +265,7 @@ mod w194_gap12_tests {
         use crate::bigpicture::steam_ui::modal_backdrop_paint::{self, BackdropBlur};
         use egui::{
             Pos2, Rect, TextureId,
-            epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV},
+            epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV},
             pos2, vec2,
         };
 
@@ -281,65 +281,20 @@ mod w194_gap12_tests {
             w > 0.0 || (w == 0.0 && (b.y < a.y || (b.y == a.y && b.x > a.x)))
         }
 
-        struct Atlas {
-            w: usize,
-            h: usize,
-            rgba: Vec<u8>,
-        }
-        impl Atlas {
-            fn from_delta(delta: &mut egui::TexturesDelta) -> Self {
-                let mut w = 1usize;
-                let mut h = 1usize;
-                let mut rgba = vec![255u8; 4];
-                for (id, img_deltas) in &delta.set {
-                    if *id != TextureId::Managed(0) {
-                        continue;
-                    }
-                    for img_delta in img_deltas {
-                        let (sw, sh, src): (usize, usize, Vec<u8>) = match &img_delta.image {
-                            ImageData::Color(c) => (
-                                c.size[0],
-                                c.size[1],
-                                c.pixels.iter().flat_map(|p| p.to_array()).collect(),
-                            ),
-                        };
-                        if let Some([ox, oy]) = img_delta.pos {
-                            for y in 0..sh {
-                                for x in 0..sw {
-                                    let d = ((oy + y) * w + (ox + x)) * 4;
-                                    let s = (y * sw + x) * 4;
-                                    if d + 4 <= rgba.len() {
-                                        rgba[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                                    }
-                                }
-                            }
-                        } else {
-                            w = sw;
-                            h = sh;
-                            rgba = src;
-                        }
-                    }
-                }
-                delta.clear();
-                Self { w, h, rgba }
-            }
+        struct Atlas<'a>(&'a egui::ColorImage);
+        impl Atlas<'_> {
             fn sample(&self, uv: Pos2) -> [f64; 4] {
-                let fx = (uv.x.clamp(0.0, 1.0) * self.w as f32 - 0.5).clamp(0.0, (self.w - 1) as f32);
-                let fy = (uv.y.clamp(0.0, 1.0) * self.h as f32 - 0.5).clamp(0.0, (self.h - 1) as f32);
+                let [w, h] = self.0.size;
+                let fx = (uv.x.clamp(0.0, 1.0) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+                let fy = (uv.y.clamp(0.0, 1.0) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
                 let x0 = fx.floor() as usize;
                 let y0 = fy.floor() as usize;
-                let x1 = (x0 + 1).min(self.w - 1);
-                let y1 = (y0 + 1).min(self.h - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let y1 = (y0 + 1).min(h - 1);
                 let tx = f64::from(fx - x0 as f32);
                 let ty = f64::from(fy - y0 as f32);
-                let px = |x, y| {
-                    let i = (y * self.w + x) * 4;
-                    [
-                        f64::from(self.rgba[i]),
-                        f64::from(self.rgba[i + 1]),
-                        f64::from(self.rgba[i + 2]),
-                        f64::from(self.rgba[i + 3]),
-                    ]
+                let px = |x: usize, y: usize| {
+                    self.0.pixels[y * w + x].to_array().map(f64::from)
                 };
                 let (c00, c10, c01, c11) = (px(x0, y0), px(x1, y0), px(x0, y1), px(x1, y1));
                 let mut out = [0.0; 4];
@@ -355,7 +310,7 @@ mod w194_gap12_tests {
         fn rasterize(
             rgba: &mut [u8],
             primitives: &[ClippedPrimitive],
-            atlas: &Atlas,
+            atlas: &Atlas<'_>,
             dpr: f32,
         ) {
             let screen = Rect::from_min_max(Pos2::ZERO, pos2(W as f32, H as f32));
@@ -488,7 +443,17 @@ mod w194_gap12_tests {
         let state = make_state(true, false);
         let mut input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
+        // Synthetic high-contrast checkerboard underlay to prove blur + dim + opaque panel.
+        let mut rgba = vec![0u8; W * H * 4];
+        for y in 0..H {
+            for x in 0..W {
+                let v = if ((x / 40) + (y / 40)) % 2 == 0 { 200u8 } else { 40u8 };
+                let off = (y * W + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
         let mut res = None;
+        let mut textures = crate::test_textures::FrameTextures::default();
         let mut out = ctx.run_ui(input, |ui| {
             let geom = panel_paint::compute_steam_qam_layout(screen, state.header_h, state.footer_h, 1.0, state.extent, state.is_ingame);
             modal_backdrop_paint::paint_launcher_qam_backdrop(
@@ -501,18 +466,11 @@ mod w194_gap12_tests {
             );
             res = Some(panel_paint::paint_qam_overlay(ui.painter(), screen, 1.0, &state));
         });
-        let atlas = Atlas::from_delta(&mut out.textures_delta);
-        let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
-        // Synthetic high-contrast checkerboard underlay to prove blur + dim + opaque panel.
-        let mut rgba = vec![0u8; W * H * 4];
-        for y in 0..H {
-            for x in 0..W {
-                let v = if ((x / 40) + (y / 40)) % 2 == 0 { 200u8 } else { 40u8 };
-                let off = (y * W + x) * 4;
-                rgba[off..off + 4].copy_from_slice(&[v, v, v, 255]);
-            }
-        }
-        rasterize(&mut rgba, &prims, &atlas, DPR);
+        textures.with_frame(&mut out, |frame, output| {
+            let atlas = Atlas(frame.image(TextureId::Managed(0)).expect("QAM font atlas"));
+            let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+            rasterize(&mut rgba, &prims, &atlas, DPR);
+        });
         let px = |x: usize, y: usize| [rgba[(y * W + x) * 4], rgba[(y * W + x) * 4 + 1], rgba[(y * W + x) * 4 + 2]];
         // Panel bg at bottom clean zone (x=1700, y=980) must be exact #0e141b.
         assert_eq!(px(1700, 980), [14, 20, 27]);
