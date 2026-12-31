@@ -12,8 +12,13 @@ pub(super) fn slot_id(target: ChatTarget, index: usize) -> Id {
     Id::unique(("bp-chat-quick-slot", target, index))
 }
 
+// Modal focus owner, not a widget, when the tray cannot insert or undo.
+fn blocked_id(target: ChatTarget) -> Id {
+    Id::unique(("bp-chat-quick-blocked", target))
+}
+
 pub(super) fn owns_focus(target: ChatTarget, current: Option<Id>) -> bool {
-    (0..=8).any(|i| current == Some(slot_id(target, i)))
+    current == Some(blocked_id(target)) || (0..=8).any(|i| current == Some(slot_id(target, i)))
 }
 
 /// Treat the Quick Chat and Emoticons buttons as one measured composer span.
@@ -146,21 +151,63 @@ fn tray_slot_focus(
     target: ChatTarget, painted: &[(Id, Rect, bool)], current: Option<Id>,
     previous: Option<Id>, direction: Option<(Id, Dir)>, cols: usize, same_layout: bool,
 ) -> Option<Id> {
-    let visible = |id| painted.iter().any(|(key, _, _)| *key == id);
+    let availability = |id| painted.iter().find(|(key, _, _)| *key == id)
+        .map(|(_, _, enabled)| *enabled);
+    let enabled = |id| availability(id) == Some(true);
     // A reflow reveals the same slot, not a neighbour calculated from the
     // new columns using an edge that started under the old layout.
-    if !same_layout && let Some(old) = previous.filter(|&id| visible(id)) {
+    if !same_layout && let Some(old) = previous.filter(|&id| enabled(id)) {
         return Some(old);
     }
     if let Some((from, dir)) = direction
         && let Some(index) = (0..=8).find(|&i| slot_id(target, i) == from)
-        && visible(from)
+        && enabled(from)
     {
-        let next = slot_id(target, slot_neighbor(index, cols, dir, visible(slot_id(target, 8))));
-        return Some(if visible(next) { next } else { from });
+        let mut cursor = index;
+        let undo = enabled(slot_id(target, 8));
+        loop {
+            let next = slot_neighbor(cursor, cols, dir, undo);
+            if next == cursor { break; }
+            let id = slot_id(target, next);
+            match availability(id) {
+                Some(true) => return Some(id),
+                Some(false) => cursor = next,
+                // Keep the old boundary for a truly clipped/missing row.
+                None => return Some(from),
+            }
+        }
+        if index < 8 {
+            // Sparse grids can have no fitting cell on the same axis. Keep
+            // D-pad reachability within the requested half-plane without
+            // compacting/reassigning any numbered phrase.
+            let row = (index / cols) as isize;
+            let col = (index % cols) as isize;
+            let nearest = (0..8).filter(|&candidate| enabled(slot_id(target, candidate)))
+                .filter_map(|candidate| {
+                    let dr = (candidate / cols) as isize - row;
+                    let dc = (candidate % cols) as isize - col;
+                    let (forward, across) = match dir {
+                        Dir::Left => (-dc, dr),
+                        Dir::Right => (dc, dr),
+                        Dir::Up => (-dr, dc),
+                        Dir::Down => (dr, dc),
+                    };
+                    (forward > 0).then_some((forward, across.abs(), candidate))
+                }).min();
+            if let Some((_, _, candidate)) = nearest {
+                return Some(slot_id(target, candidate));
+            }
+        }
+        if index == 8 && dir == Dir::Down {
+            // Undo spans the header. The right column need not contain a
+            // fitting phrase; don't trap focus there if another column does.
+            return painted.iter().find(|(id, _, fit)| *fit && *id != from)
+                .map(|(id, _, _)| *id).or(Some(from));
+        }
+        return Some(from);
     }
-    current.filter(|&id| visible(id)).or_else(|| previous.filter(|&id| visible(id)))
-        .or_else(|| painted.first().map(|(id, _, _)| *id))
+    current.filter(|&id| enabled(id)).or_else(|| previous.filter(|&id| enabled(id)))
+        .or_else(|| painted.iter().find(|(_, _, fit)| *fit).map(|(id, _, _)| *id))
 }
 
 fn picked_slot(current: Option<Id>, id: Id, activated: bool, stable: bool) -> bool {
@@ -199,14 +246,18 @@ pub(super) fn draw(
     let undo_width = if undo {
         (100.0 * s).min(header.width() * 0.4).max(paint::MIN_HIT_TARGET_PX)
     } else { 0.0 };
+    // The picker readback above is authoritative. An absent/invalid picker
+    // returns without painting, not a misleading capacity message.
+    let fits: [bool; 8] = std::array::from_fn(|i| bp.drafts.quick_chat_fits(i));
+    let heading = if fits.contains(&true) { t!("Quick Chat") } else { t!("Character limit") };
     paint::line(&p, pos2(header.left() + 12.0 * s, header.center().y), Align2::LEFT_CENTER,
-        t!("Quick Chat"), w::font_bold(17.0 * s),
+        heading, w::font_bold(17.0 * s),
         super::super::steam_skin::SpPalette::HIGH_EMPHASIS,
         (header.width() - undo_width - 24.0 * s).max(1.0));
     let undo_rect = Rect::from_min_size(pos2(header.right() - undo_width, header.top()),
         vec2(undo_width, header.height()));
     let controls: Vec<_> = slots.into_iter().enumerate()
-        .map(|(i, rect)| (i, rect, set.slots[i].as_str(), bp.drafts.quick_chat_fits(i)))
+        .map(|(i, rect)| (i, rect, set.slots[i].as_str(), fits[i]))
         .chain(undo.then_some((8, undo_rect, t!("Undo"), true)))
         .filter(|(_, rect, _, _)| popup_fully_visible(*rect, bounds))
         .collect();
@@ -228,10 +279,23 @@ pub(super) fn draw(
         .map(|(id, _)| id).zip(bp.focus.last_dir);
     let focus = tray_slot_focus(target, &painted, bp.focus.current, old_focus,
         direction, cols, prior.is_some());
-    let repaired = focus != bp.focus.current;
-    if first && let Some(id) = focus.filter(|_| repaired) {
-        let _ = bp.focus.take_press();
-        bp.focus.redirect_direction(id);
+    let owner = focus.unwrap_or_else(|| blocked_id(target));
+    let repaired = Some(owner) != bp.focus.current;
+    if first {
+        if repaired || focus.is_none() {
+            let _ = bp.focus.take_press();
+        }
+        if repaired {
+            bp.focus.redirect_direction(owner);
+        }
+        if focus.is_none() {
+            bp.focus.hide_ring();
+        }
+        if prior.is_none() {
+            // Changed fit/geometry/visit may repaint live widgets, but must
+            // not expose a pointer contact from the retired projection.
+            bp.focus.retire_drawer_pointer_for_repaint();
+        }
     }
     let stable = first && !repaired && focus.is_some() && prior.is_some()
         && bp.focus.last_dir.is_none() && bp.drafts.quick_chat_armed(frame)
@@ -250,8 +314,11 @@ pub(super) fn draw(
     let mut native_target = None;
     let registered = controls.into_iter().map(|(index, rect, label, enabled)| {
         let id = slot_id(target, index);
+        if !enabled {
+            return (index, id, rect, label, false, false);
+        }
         let hit = bp.focus.item(ui, id, rect, bounds, Place::Page);
-        if enabled && native_release == Some(id)
+        if native_release == Some(id)
             && hit.response.as_ref().is_some_and(|response| response.enabled())
         {
             native_target = Some(id);
@@ -276,12 +343,12 @@ pub(super) fn draw(
         };
         p.rect_filled(rect, paint::radius(2.0 * s), bg);
         let left = rect.left() + 10.0 * s;
+        let fg = if enabled { fg } else { fg.gamma_multiply(0.48) };
         if index < 8 {
             // The ordinal and the private phrase have disjoint paint bounds.
             paint::line(&p, pos2(left, rect.center().y), Align2::LEFT_CENTER,
                 &(index + 1).to_string(), w::font_bold(13.0 * s), fg, 24.0 * s);
-            paint_phrase(&p, phrase_rect(rect, s), label, w::font_semibold(15.0 * s),
-                if enabled { fg } else { fg.gamma_multiply(0.48) });
+            paint_phrase(&p, phrase_rect(rect, s), label, w::font_semibold(15.0 * s), fg);
         } else {
             paint::line(&p, rect.center(), Align2::CENTER_CENTER, label, w::font_semibold(15.0 * s),
                 fg, (rect.width() - 16.0 * s).max(1.0));
@@ -300,7 +367,7 @@ pub(super) fn draw(
         }
     }
     if first {
-        let focus = current.filter(|id| painted.iter().any(|(key, _, _)| key == id));
+        let focus = current.filter(|id| targets.iter().any(|(key, _)| key == id));
         ctx.data_mut(|d| d.insert_temp(key, PaintedSlots { scope, frame, painted, focus, tap }));
     }
     Some(bottom - header.top() + 6.0 * s)
@@ -466,6 +533,40 @@ mod tests {
             painted.retain(|(id, _, _)| *id != clipped);
             assert_eq!(choose(&painted, last, Dir::Up, true), Some(last));
         }
+    }
+
+    #[test]
+    fn w53_quick_chat_skips_inert_slots_and_keeps_undo_reachable() {
+        let target = ChatTarget::Friend(101);
+        let slot = |i| slot_id(target, i);
+        let mut painted: Vec<_> = (0..8).map(|i| {
+            let rect = Rect::from_min_size(pos2((i % 4) as f32 * 48.0, (i / 4 + 1) as f32 * 48.0),
+                vec2(44.0, 44.0));
+            (slot(i), rect, false)
+        }).collect();
+        let choose = |painted: &[_], from, dir, stable| tray_slot_focus(target,
+            painted, Some(from), Some(from), Some((from, dir)), 4, stable);
+        assert_eq!(choose(&painted, slot(0), Dir::Right, true), None);
+        assert!(owns_focus(target, Some(blocked_id(target))));
+        assert!(!owns_focus(ChatTarget::Group(102, 103), Some(blocked_id(target))));
+        painted.push((slot(8), Rect::from_min_size(Pos2::ZERO, vec2(44.0, 44.0)), true));
+        assert_eq!(choose(&painted, slot(0), Dir::Right, true), Some(slot(8)));
+        assert_eq!(choose(&painted, slot(8), Dir::Down, true), Some(slot(8)));
+        painted[0].2 = true;
+        painted[2].2 = true;
+        assert_eq!(choose(&painted, slot(0), Dir::Right, true), Some(slot(2)));
+        assert_eq!(choose(&painted, slot(2), Dir::Left, true), Some(slot(0)));
+        assert_eq!(choose(&painted, slot(8), Dir::Down, true), Some(slot(0)));
+        assert_eq!(choose(&painted, slot(0), Dir::Right, false), Some(slot(0)));
+        let previous = PaintedSlots { scope: blocked_id(target), frame: 4,
+            painted: painted.clone(), focus: Some(slot(2)), tap: VisibleTap::default() };
+        painted[2].2 = false;
+        assert!(!previous.continues(blocked_id(target), 5, &painted));
+        assert_eq!(choose(&painted, slot(2), Dir::Left, false), Some(slot(0)));
+        painted[5].2 = true;
+        assert_eq!(choose(&painted, slot(0), Dir::Right, true), Some(slot(5)));
+        assert_eq!(choose(&painted, slot(5), Dir::Left, true), Some(slot(0)));
+        assert_eq!(choose(&painted, slot(5), Dir::Right, true), Some(slot(5)));
     }
 
     #[test]
