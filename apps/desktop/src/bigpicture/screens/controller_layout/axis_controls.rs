@@ -892,6 +892,76 @@ mod tests {
         assert_eq!(field.current(saved), t!("On"));
     }
 
+    // The legacy review lacks its opening proof. A later matching-looking row must
+    // not inherit its input. The second fixture below models a proven opening.
+    fn check_w52_trigger_return(mut picker: Picker, visit: Visit, origin: ReviewOrigin, right: bool) {
+        use super::super::{digital_source_current, TriggerReturn, TriggerReturnDecision::{Field, Rail, Wait}};
+
+        let saved = BindingChoice::Auto;
+        let session = (4, 6);
+        assert!(picker.back());
+        assert!(picker.view == View::Browse && picker.config_review.is_none());
+        assert!(picker.config_return.is_none() && picker.private_return_drain);
+        let epoch = picker.epoch;
+        assert_eq!(epoch, 9);
+        assert!(picker.back(), "consume the duplicate Back before the return is painted");
+        assert!(picker.view == View::Browse && picker.epoch == epoch && picker.private_return_drain);
+        assert!(picker.config_return.is_none());
+        let retired = picker.trigger_return.as_ref().expect("Back captured the scoped return");
+        let bank = serde_json::json!({
+            "scope_version":2, "owner":visit.owner, "game":visit.game, "login_epoch":session.0,
+            "choice":&saved, "layout_sha256":"a".repeat(64), "copy_sha256":"b".repeat(64),
+            "device":{"backend":"SDL3", "id":"fixture pad", "generation":7, "epoch":"fixture"},
+            "set":"On foot", "index":0,
+        });
+        assert_eq!(retired.resolve(visit, &saved, session, None, false, Some(&bank), true, epoch), Rail);
+
+        // The production generic resolver accepts a synthetic endpoint token; its
+        // label alone is deliberately the same after a simulated reconnection.
+        let endpoint = ("fixture pad", 7_u32);
+        let next_endpoint = ("fixture pad", 8_u32);
+        let witness = TriggerReturn {
+            visit: retired.visit, saved: retired.saved.clone(), session: retired.session,
+            endpoint: Some(endpoint), identity: Some(bank.clone()), kind: retired.kind, origin: retired.origin,
+        };
+        let available = |caps: [bool; 2]| match witness.kind {
+            ReviewKind::TriggerAnalog(field, proof) =>
+                field.supported(caps) && (!field.range_field() || proof.ranges[usize::from(field.right())].is_some()),
+            ReviewKind::Native(source, _) => digital_source_current(source, Some(caps)),
+            _ => unreachable!("not a trigger review"),
+        };
+        let current_side = available([true; 2]);
+        let opposite_only = available([right, !right]);
+        assert!(current_side && available([!right, right]) && !opposite_only);
+        let resolve = |checking, current_bank, capable| witness.resolve(
+            visit, &saved, session, Some(&endpoint), checking, current_bank, capable, epoch,
+        );
+        let mut changed_set = bank.clone();
+        changed_set["set"] = serde_json::json!("Driving");
+        let mut same_label = bank.clone();
+        same_label["layout_sha256"] = serde_json::json!("c".repeat(64));
+        assert_eq!(resolve(true, None, false), Wait);
+        assert_eq!(resolve(false, Some(&bank), current_side), Field(origin.id(visit, 9)));
+        assert_eq!(resolve(false, Some(&bank), opposite_only), Rail);
+        assert_eq!(resolve(false, None, current_side), Rail);
+        assert_eq!(resolve(false, Some(&changed_set), current_side), Rail);
+        assert_eq!(resolve(false, Some(&same_label), current_side), Rail);
+        assert_eq!(witness.resolve(visit, &saved, session, Some(&next_endpoint), true, Some(&bank), current_side, epoch), Rail);
+        assert_eq!(witness.resolve(Visit { opened: visit.opened + 1, ..visit }, &saved, session, Some(&endpoint),
+            false, Some(&bank), current_side, epoch), Rail);
+        assert_eq!(witness.resolve(visit, &saved, (4, 7), Some(&endpoint), false, Some(&bank), current_side, epoch), Rail);
+
+        let ReviewOrigin::Card(tab, tag, row) = origin else { panic!("expected trigger card") };
+        // Corresponding label/role on the opposite side is not the original physical field.
+        let other_row = match witness.kind {
+            ReviewKind::TriggerAnalog(..) => if right { row + 3 } else { row - 3 },
+            ReviewKind::Native(..) => row ^ 2,
+            _ => unreachable!(),
+        };
+        let wrong_row = TriggerReturn { origin: ReviewOrigin::Card(tab, tag, other_row), ..witness };
+        assert_eq!(wrong_row.resolve(visit, &saved, session, Some(&endpoint), false, Some(&bank), current_side, epoch), Rail);
+    }
+
     #[test]
     fn w52_trigger_analog_choices_keep_exact_side_ranges_and_explicit_pair_edits() {
         use client::pads::NativeTriggerOutput::*;
@@ -925,13 +995,12 @@ mod tests {
             let origin=ReviewOrigin::Card(tab,"drop",20+side*3+field);
             assert!(ids.insert(origin.id(visit,9)));
             let kind=ReviewKind::TriggerAnalog(TriggerField::fields(side==0)[field],client::pads::NativeTriggerProof{caps:[true;2],ranges:[client::pads::NativeTriggerRange::from_readback(0.0,0.90);2]});
-            let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+            let picker=Picker{epoch:8,view:View::ConfigChoice,config_review:Some(ConfigReview{
                 kind,origin,scope:visit,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
                 devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
-                axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+                axis_ticket:None,native_epochs:(4,6,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
             }),..Default::default()};
-            assert!(picker.back());
-            assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
+            check_w52_trigger_return(picker, visit, origin, side == 0);
         }}
     }
 
@@ -966,14 +1035,12 @@ mod tests {
                 let (actual,origin)=native_card(tab,idx,gear).unwrap();
                 assert_eq!(actual,source);
                 assert!(ids.insert(origin.id(visit,9)));
-                let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
+                let picker=Picker{epoch:8,view:View::ConfigChoice,config_review:Some(ConfigReview{
                     kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                     expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
-                    axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+                    axis_ticket:None,native_epochs:(4,6,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
                 }),..Default::default()};
-                assert!(picker.back());
-                assert!(picker.config_review.is_none());
-                assert_eq!(picker.config_return.unwrap().id(visit,9),origin.id(visit,9));
+                check_w52_trigger_return(picker, visit, origin, idx == rt.full || idx == rt.soft);
             }
         }
         let single = |target| NativeCommandProgram{commands:vec![NativeCommand{id:1,target,
