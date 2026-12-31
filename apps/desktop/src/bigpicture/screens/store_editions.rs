@@ -298,6 +298,32 @@ const MEMBERS_PER_PAGE: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemberCursor { row: Id, offer: Id, page: usize }
 
+#[derive(Clone, Copy)]
+struct MemberPresentation {
+    cursor: MemberCursor,
+    viewport: egui::ViewportId,
+    frame: u64,
+}
+
+impl MemberPresentation {
+    fn accepted(self, cursor: MemberCursor, viewport: egui::ViewportId, frame: u64) -> bool {
+        self.cursor == cursor && self.viewport == viewport
+            && self.frame.checked_add(1) == Some(frame)
+    }
+}
+
+fn member_presentation_key() -> Id { focus_memo_key().with("presented-members") }
+
+// Same ROOT content coordinates and Scroller as StoreApp's page follow.
+// Only the member body is revealed; the whole card remains the hit target.
+fn reveal_member_body(bp: &mut BigPicture, ui: &Ui, target: Rect, aperture: Rect) {
+    let key = format!("{}/page", bp.page_state_key());
+    let scroll = bp.scroll.entry(key).or_default();
+    let top = target.top() - aperture.top() + scroll.pos;
+    scroll.reveal(top, top + target.height(), aperture.height(), 8.0);
+    ui.ctx().request_repaint();
+}
+
 /// What a fresh confirm on this painted row can attempt, not a receipt or a grant.
 /// The row ID already binds package, product, account, locale and visit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,6 +900,7 @@ fn interrupt_layout(bp: &mut BigPicture, ui: &Ui, app: AppId) {
     ui.ctx().data_mut(|d| {
         d.remove::<Id>(key.with("disclosed-name"));
         d.remove::<MemberCursor>(key.with("included-members"));
+        d.remove::<MemberPresentation>(member_presentation_key());
         d.remove::<Id>(key.with("unavailable-notice"));
         d.remove::<Id>(key.with("reveal-expanded"));
     });
@@ -974,6 +1001,7 @@ fn hide_comparison(bp: &mut BigPicture, ui: &Ui, scope: Option<&Scope>, clip: Re
     ui.ctx().data_mut(|d| {
         d.remove::<Id>(key.with("disclosed-name"));
         d.remove::<MemberCursor>(key.with("included-members"));
+        d.remove::<MemberPresentation>(member_presentation_key());
         d.remove::<Id>(key.with("unavailable-notice"));
         d.remove::<Id>(key.with("reveal-expanded"));
     });
@@ -1005,6 +1033,11 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
     let reveal_key = key.with("reveal-expanded");
     let stored = ui.ctx().data(|d| d.get_temp::<Id>(disclosure_key));
     let previous_members = ui.ctx().data(|d| d.get_temp::<MemberCursor>(member_key));
+    let presentation_key = member_presentation_key();
+    let previous_presentation = ui.ctx().data(|d| d.get_temp::<MemberPresentation>(presentation_key));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let viewport = ui.ctx().viewport_id();
+    let mut presented_members = None;
     let previous_unavailable = ui.ctx().data(|d| d.get_temp::<Id>(unavailable_key));
     let previous_reveal = ui.ctx().data(|d| d.get_temp::<Id>(reveal_key));
     let mut member_choice = previous_members.filter(|x| Some(x.row) == bp.focus.current);
@@ -1041,11 +1074,30 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
         if hit.focused {
             bp.focus.hide_ring();
         }
-        if input_owner && previous_reveal == Some(id) && hit.focused && !clip.contains_rect(row.rect) {
-            bp.focus.moved = true;
-            ui.ctx().request_repaint();
+        let active_cursor = member_choice.filter(|cursor| cursor.row == id && hit.focused);
+        let member_aperture = active_cursor.and_then(|_| row.member_aperture(p.clip_rect()));
+        let readable = member_aperture.is_some_and(|a| a.readable);
+        let admitted = active_cursor.is_none_or(|cursor| readable &&
+            previous_presentation.is_some_and(|w| w.accepted(cursor, viewport, frame)));
+
+        if input_owner && hit.focused && (previous_reveal == Some(id) || hit.activated && !admitted) {
+            if let Some(body) = member_aperture {
+                if !body.readable && let Some(target) = body.reveal {
+                    reveal_member_body(bp, ui, target, p.clip_rect());
+                    // An off-screen A may also request ordinary row reveal.
+                    // It must not override the more precise member reveal.
+                    if hit.activated && !row.rect.intersect(clip).is_positive() {
+                        bp.focus.moved = false;
+                    }
+                }
+            } else if active_cursor.is_none() && previous_reveal == Some(id) && !clip.contains_rect(row.rect) {
+                bp.focus.moved = true;
+                ui.ctx().request_repaint();
+            }
         }
-        if input_owner && hit.activated && row.rect.intersect(clip).is_positive() {
+        // The first partially visible card can still open. Only page advance
+        // (including closing its last page) waits for a readable member paint.
+        if input_owner && hit.activated && admitted && row.rect.intersect(clip).is_positive() {
             // Dispatch the meaning used for this card, never a second lookup
             // in the cache. Only the existing Store gate can start a read.
             match action {
@@ -1068,6 +1120,9 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
         // No package selection or checkout. The same measured rectangle
         // supplies the sole focus target and the painted comparison.
         card::paint(&p, &row, hit.focused, known, s);
+        if input_owner && readable && let Some(cursor) = active_cursor {
+            presented_members = Some(MemberPresentation { cursor, viewport, frame });
+        }
     }
     if input_owner && !anchor.is_some_and(|a| a.waiting)
         && let Some(scope) = scope
@@ -1075,6 +1130,13 @@ fn show_comparison<'r>(bp: &mut BigPicture, ui: &Ui, y: &mut f32, state: &client
         save_edition_return(ui, Some(EditionReturn::focused(scope, *package, *row)));
     }
     member_choice = member_choice.filter(|x| Some(x.row) == bp.focus.current);
+    if input_owner {
+        let presented = presented_members.filter(|w| Some(w.cursor) == member_choice);
+        ui.ctx().data_mut(|d| match presented {
+            Some(witness) => { d.insert_temp(presentation_key, witness); }
+            None => d.remove::<MemberPresentation>(presentation_key),
+        });
+    }
     if input_owner && member_choice != previous_members {
         ui.ctx().data_mut(|d| match member_choice {
             Some(cursor) => { d.insert_temp(member_key, cursor); }
@@ -1365,6 +1427,149 @@ mod tests {
                         assert_eq!(bp.focus.current, Some(ids[1]));
                         assert_eq!(reads, [(1, 7), (63, 7), (65, 8), (126, 8)]);
                     }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn w53_edition_member_advance_waits_for_presented_body_on_unsnapped_scroll() {
+        use crate::bigpicture::Page;
+
+        for (lang, name, member) in [
+            (
+                i18n::Lang::English,
+                "A complete collectors' edition with every story, soundtrack, art book and bonus chapter",
+                "The long untruncated name of the included expedition and all its story chapters",
+            ),
+            (
+                i18n::Lang::SimplifiedChinese,
+                "豪华终极典藏合集版本包含全部剧情扩展包原声音乐数字设定集以及额外章节",
+                "本作包含的超长正式章节名称与剧情原声附加内容并可显示全部名称",
+            ),
+        ] {
+            crate::builtin::with_language(lang, || {
+                for (scale, text, width, aperture_h) in [
+                    (1.0, 1.0, 900.0, 590.0),
+                    (1.42, 1.0, 640.0, 500.0),
+                    (1.50, 1.50, 340.0, 110.0),
+                ] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(width, 740.0));
+                    let aperture = Rect::from_min_size(pos2(0.0, 60.0), egui::vec2(width, aperture_h));
+                    let mut bp = BigPicture { active: true, ..Default::default() };
+                    bp.open(Page::StoreApp(42), 0.0);
+                    let state = state();
+                    let details = details(42, "USD");
+                    let scope = Scope::current(&state, &details, 42, false, 9,
+                        bp.page_focus_epoch, lang.steam_name()).unwrap();
+                    let id = scope.row_id(7);
+                    bp.focus.current = Some(id);
+                    let editions = [EditionGroup { key: None, title: None, packages: vec![
+                        package(7, Some(name), Some((2399, "USD"))),
+                    ] }];
+                    let comparison = Comparison::from_scoped_reader(scope.clone(), |_, _, _|
+                        Some(editions.as_slice())).unwrap();
+                    let apps = (0..4).map(|n| (440 + n, format!("{member} {n}"))).collect::<Vec<_>>();
+                    let terms = DisplayTerms { initial: 2399, discount: 0, apps: &apps, complete: true };
+                    let fallback = Id::unique("edition body scroll fallback");
+                    let scroll_key = format!("{}/page", bp.page_state_key());
+                    let member_key = focus_memo_key().with("included-members");
+                    let mut time = 0.0;
+                    let mut frame = |bp: &mut BigPicture, confirm: bool, step: bool, manual: Option<f32>| {
+                        time += 1.0 / 120.0;
+                        let painted_pos = bp.scroll.get(&scroll_key).map_or(0.0, |sc| sc.pos);
+                        let mut inspect = None;
+                        let mut clip = Rect::NOTHING;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(time),
+                            focused: true, ..Default::default() }, |ui| {
+                            bp.focus.begin(ui, None, confirm);
+                            let start = aperture.top() + 700.0 - painted_pos;
+                            let mut y = start;
+                            clip = ui.clip_rect().intersect(aperture);
+                            inspect = show_comparison(bp, ui, &mut y, &state, 42, fallback,
+                                Some(&comparison), Some(&scope), EditionCopy::PriceMissing,
+                                ComparisonPaint { start, left: 20.0, width: width - 40.0, s: scale, text_factor: text, clip },
+                                |_| Some(DisplayReceipt::Ready(terms)));
+                            let _ = bp.focus.end(&[id], fallback);
+                            let sc = bp.scroll.entry(scroll_key.clone()).or_default();
+                            if let Some(target) = manual { sc.target = target; }
+                            if step {
+                                sc.clamp(2600.0, aperture_h);
+                                sc.step_root(ui, painted_pos);
+                            }
+                        });
+                        // Use actual text shapes and their paint clips, not row/header intersections.
+                        let saw_member = textures.with_frame(&mut out, |_, output| {
+                            output.shapes.iter().any(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.job.text.contains(member) && !t.galley.elided =>
+                                    t.galley.rows.iter().any(|line| {
+                                        let rect = line.rect().translate(t.pos.to_vec2());
+                                        rect.is_positive() && !line.glyphs.is_empty()
+                                            && shape.clip_rect.contains_rect(rect)
+                                    }),
+                                _ => false,
+                            })
+                        });
+                        assert!(inspect.is_none() && bp.store_handoff.is_none());
+                        assert_eq!(bp.focus.current, Some(id));
+                        let cursor = ctx.data(|d| d.get_temp::<MemberCursor>(member_key)).map(|c| c.page);
+                        let witness = ctx.data(|d| d.get_temp::<MemberPresentation>(member_presentation_key()))
+                            .map(|w| w.cursor.page);
+                        let memo = ctx.data(|d| d.get_temp::<FocusMemo>(focus_memo_key())).unwrap();
+                        (cursor, witness, saw_member, memo.rects[0], clip)
+                    };
+
+                    let (_, _, _, raw_row, clip) = frame(&mut bp, false, false, None);
+                    let header_offset = raw_row.top() - (clip.bottom() - 16.0);
+                    // Only the setup places the viewport. All subsequent movement is through step_root.
+                    let sc = bp.scroll.get_mut(&scroll_key).unwrap();
+                    sc.pos = header_offset;
+                    sc.target = header_offset;
+                    let (_, _, _, folded, clip) = frame(&mut bp, false, false, None);
+                    assert!(folded.intersect(clip).is_positive() && !clip.contains_rect(folded));
+
+                    assert_eq!(frame(&mut bp, true, false, None).0, Some(0), "partial initial card opens");
+                    for n in 0..3 {
+                        let (page, witness, saw_member, _, _) = frame(&mut bp, true, n == 2, None);
+                        assert_eq!(page, Some(0), "old action and distinct clipped A must not skip");
+                        assert!(witness.is_none() && !saw_member);
+                    }
+                    let sc = bp.scroll.get(&scroll_key).unwrap();
+                    assert!(sc.pos > header_offset && sc.pos < sc.target, "native motion did not snap");
+                    let mut seen = false;
+                    for _ in 0..120 {
+                        let (_, witness, saw_member, _, _) = frame(&mut bp, false, true, None);
+                        if witness == Some(0) {
+                            assert!(saw_member, "witness requires an actual fully clipped-in text line");
+                            seen = true;
+                            break;
+                        }
+                    }
+                    assert!(seen, "first body should settle into a readable region");
+                    assert_eq!(frame(&mut bp, true, false, None).0, Some(1));
+                    let _ = frame(&mut bp, false, true, Some(header_offset));
+                    for _ in 0..120 {
+                        let _ = frame(&mut bp, false, true, Some(header_offset));
+                        if (bp.scroll[&scroll_key].pos - header_offset).abs() < 0.5 { break; }
+                    }
+                    let (page, witness, saw_member, _, _) = frame(&mut bp, true, false, None);
+                    assert_eq!(page, Some(1), "clipped last page must not close");
+                    assert!(witness.is_none() && !saw_member);
+                    let mut seen_last = false;
+                    for _ in 0..120 {
+                        let (_, witness, saw_member, _, _) = frame(&mut bp, false, true, None);
+                        if witness == Some(1) {
+                            assert!(saw_member);
+                            seen_last = true;
+                            break;
+                        }
+                    }
+                    assert!(seen_last, "short view must expose real member text without fitting the card");
+                    assert_eq!(frame(&mut bp, true, false, None).0, None, "fresh A closes last readable page");
                 }
             });
         }
