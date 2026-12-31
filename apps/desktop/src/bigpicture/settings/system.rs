@@ -828,6 +828,8 @@ pub(super) struct SettingsClockReadback {
     running: Option<u64>,
     needs_probe: bool,
     explicit: bool,
+    explicit_receipt_at: Option<Instant>,
+    sync_warning: Option<clock_recovery::ClockRecoveryStatus>,
     local: Option<(Instant, (bool, String))>,
     shared: Option<clock_recovery::ClockReadbackWitness>,
     before_step: Option<(u64, Instant)>,
@@ -878,6 +880,15 @@ impl SettingsClockReadback {
             .map(|(_, value)| value)
     }
 
+    fn explicit_pending(&self) -> bool {
+        self.explicit && self.running == Some(self.generation)
+    }
+
+    fn explicit_receipt_fresh(&self, now: Instant) -> bool {
+        self.explicit_receipt_at.and_then(|at| now.checked_duration_since(at))
+            .is_some_and(|age| age < clock_recovery::CLOCK_READBACK_MAX_AGE)
+    }
+
     fn observe(
         &mut self,
         epoch: u64,
@@ -915,16 +926,22 @@ impl SettingsClockReadback {
         if local_expired {
             self.local = None;
         }
-        let changed_readback = old_shared != self.shared
+        // Background witnesses may supersede background work, but never a
+        // same-wake manual probe or its still-fresh result (including no readback).
+        let explicit_authority = self.explicit_pending() || self.explicit_receipt_fresh(now);
+        let changed_readback = !explicit_authority && old_shared != self.shared
             && (old_shared.is_some() || self.local.is_some() || self.running.is_some());
         if new_epoch || step || changed_readback {
             self.generation = self.generation.wrapping_add(1);
             self.local = None;
+            self.explicit_receipt_at = None;
             self.needs_probe = (new_epoch || step || (self.shared.is_none() && old_shared.is_some()))
                 && self.shared.is_none();
             return true;
         }
-        if local_expired && self.shared.is_none() {
+        let explicit_expired = self.explicit_receipt_at.is_some() && !self.explicit_receipt_fresh(now);
+        if explicit_expired { self.explicit_receipt_at = None; }
+        if (local_expired || explicit_expired) && self.shared.is_none() && !self.explicit_pending() {
             self.needs_probe = true;
             return true;
         }
@@ -1990,6 +2007,11 @@ fn steam_launcher_clock_text(
 }
 
 impl SettingsState {
+    pub(super) fn insert_gap2_launcher_timezone(&self, rows: &mut Vec<Row>) {
+        let (pref, _) = steam_clock_preference();
+        insert_gap2_clock_row(rows, || steam_launcher_only_timezone_row(pref));
+    }
+
     pub(in crate::bigpicture) fn gap2_session_clock(&self, system_hm: &str) -> Option<String> {
         let (pref, _) = steam_clock_preference();
         steam_launcher_clock_text(pref, system_hm, || {
@@ -2008,29 +2030,34 @@ pub(super) fn gap2_system_clock_slot(rows: &[Row]) -> usize {
     1.min(rows.len())
 }
 
-pub(super) fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
+fn insert_gap2_clock_row(rows: &mut Vec<Row>, row: impl FnOnce() -> Row) {
     if rows.iter().any(|r| match r {
         Row::Choice { key, .. } => key == "sys-launcher-clock-zone",
         Row::Info { label, .. } => label == t!("Launcher clock time zone"),
         _ => false,
     }) { return; }
     let i = gap2_system_clock_slot(rows);
-    rows.insert(i, gap2_timezone_row(zone));
+    rows.insert(i, row());
     #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     if matches!(rows.get(i + 1), Some(Row::SystemGroupHeading { group: SystemGroup::Device })) {
         rows.insert(i, Row::SystemGroupHeading { group: SystemGroup::Clock });
     }
 }
 
+pub(super) fn insert_gap2_clock(rows: &mut Vec<Row>, zone: usize) {
+    insert_gap2_clock_row(rows, || gap2_timezone_row(zone));
+}
+
 pub(super) fn gap2_timezone_row(current: usize) -> Row {
-    let i = current.min(GAP2_CLOCK_ZONES.len() - 1);
-    let labels = GAP2_CLOCK_ZONES.map(|(en, _, _)| i18n::tr(en));
-    choice("sys-launcher-clock-zone", t!("Launcher clock time zone"),
-        t!("This session only. Does not change system time."),
-        labels[i].into(), i == 0, i + 1 == labels.len(), menu_step(labels, Some(i),
-            |bp, _, _, change| {
-                bp.settings.gap2_clock_zone = change.index(GAP2_CLOCK_ZONES.len(), bp.settings.gap2_clock_zone);
-            }))
+    steam_persisted_timezone_row(SteamClockPreference { zone: current, ..SteamClockPreference::default() }, true)
+}
+
+fn steam_launcher_only_timezone_row(pref: SteamClockPreference) -> Row {
+    let i = pref.zone.min(GAP2_CLOCK_ZONES.len() - 1);
+    Row::Info {
+        label: t!("Launcher clock time zone").into(),
+        value: format!("{} · {}", i18n::tr(GAP2_CLOCK_ZONES[i].0), t!("Available in the launcher")),
+    }
 }
 
 type Receipts = std::sync::Mutex<std::collections::VecDeque<Result<String, String>>>;
@@ -8147,7 +8174,9 @@ pub(super) fn internet_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Cont
             danger: false,
             checked: false,
             act: act(|bp, _, ctx| {
-                bp.settings.clock_probe = None;
+                if !matches!(bp.clock_recovery_status, clock_recovery::ClockRecoveryStatus::SyncInProgress) {
+                    prepare_clock_sync(bp, current_wake_epoch(), Instant::now(), net_diag::current_unix_secs());
+                }
                 bp.trigger_clock_sync(ctx);
             }),
         },
@@ -10515,6 +10544,7 @@ fn accept_clock_result(state: &mut SettingsState, result: Result<ClockProbeRecei
             .is_some_and(|age| age < clock_recovery::CLOCK_READBACK_MAX_AGE)
             && state.clock_readback.step_at.is_none_or(|step_at| receipt.sampled_at >= step_at);
         if fresh {
+            state.clock_readback.explicit_receipt_at = state.clock_readback.explicit.then_some(receipt.sampled_at);
             state.clock_readback.local = receipt.readback.map(|value| (receipt.sampled_at, value));
             state.clock_probe = Some((receipt.sampled_at, receipt.diagnostic));
         }
@@ -10527,6 +10557,9 @@ fn observe_clock_readback(state: &mut SettingsState, epoch: u64, now: Instant, w
 }
 
 fn poll_clock_diag(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) {
+    if !matches!(bp.clock_recovery_status, clock_recovery::ClockRecoveryStatus::SyncInProgress) {
+        bp.settings.clock_readback.sync_warning = None;
+    }
     let now = Instant::now();
     observe_clock_readback(&mut bp.settings, current_wake_epoch(), now, net_diag::current_unix_secs(), unified_clock_witness());
     if let Some(result) = bp.settings.clock_rx.as_ref().map(|rx| rx.try_recv()) {
@@ -10543,21 +10576,79 @@ pub(super) fn format_clock_diag_status(bp: &BigPicture) -> String {
     format_clock_diag_status_at(bp, current_wake_epoch(), Instant::now(), net_diag::current_unix_secs())
 }
 
-fn format_clock_diag_status_at(bp: &BigPicture, epoch: u64, now: Instant, now_unix: Option<u64>) -> String {
-    let anchor_secs = bp.clock_anchor_utc;
-    let readback = &bp.settings.clock_readback;
-    if !readback.fresh_at(epoch, now, now_unix) { return ntp_readback_label(None).to_owned(); }
-    let fresh_probe = bp.settings.clock_probe.as_ref().filter(|(at, _)| {
+fn fresh_clock_probe(bp: &BigPicture, now: Instant) -> Option<&ClockDiagSnapshot> {
+    bp.settings.clock_probe.as_ref().filter(|(at, _)| {
         now.checked_duration_since(*at)
             .is_some_and(|age| age < clock_recovery::CLOCK_READBACK_MAX_AGE)
-    });
+    }).map(|(_, probe)| probe)
+}
+
+fn clock_diag_recovery_prefix(status: clock_recovery::ClockRecoveryStatus) -> Option<String> {
+    match status {
+        clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } =>
+            Some(format!("{} ({delta_secs:+}s)", t!("Clock skew detected"))),
+        clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } =>
+            Some(t!("Cold-boot epoch detected").into()),
+        _ => None,
+    }
+}
+
+fn prepare_clock_sync(bp: &mut BigPicture, epoch: u64, now: Instant, wall: Option<u64>) {
+    let warning = fresh_clock_probe(bp, now)
+        .filter(|_| bp.settings.clock_readback.fresh_at(epoch, now, wall))
+        .map(|probe| probe.status)
+        .filter(|status| clock_diag_recovery_prefix(*status).is_some())
+        .unwrap_or(bp.clock_recovery_status);
+    // Preserve the reason for this recovery separately; it is not a fresh
+    // NTP readback and cannot claim success after starting the operation.
+    bp.settings.clock_readback.sync_warning = Some(warning);
+    bp.settings.clock_readback.explicit_receipt_at = None;
+    bp.settings.clock_probe = None;
+}
+
+fn format_clock_probe(probe: &ClockDiagSnapshot, local: Option<&(bool, String)>) -> String {
+    let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
+    let waiting = net_diag::ClockSyncReport::evaluate(
+        probe.timedatectl.as_ref(), probe.chrony.as_ref(), Some(probe.checked_unix),
+    ).is_waiting_for_ntp();
+    let mut text = clock_diag_recovery_prefix(probe.status)
+        .map_or_else(String::new, |prefix| format!("{prefix} · "));
+    text.push_str(ntp_readback_label(ntp_synced.map(|sync| sync && !waiting)));
+    if let Some((_, zone)) = local {
+        text.push_str(" · ");
+        text.push_str(zone);
+    }
+    if probe.http_utc.is_some() { text.push_str(" · HTTP Date OK"); }
+    if waiting { text.push_str(&format!(" · {}", t!("Waiting for NTP sync"))); }
+    text
+}
+
+fn format_clock_diag_status_at(bp: &BigPicture, epoch: u64, now: Instant, now_unix: Option<u64>) -> String {
+    use clock_recovery::ClockRecoveryStatus as Status;
+    let readback = &bp.settings.clock_readback;
+    let fresh = readback.fresh_at(epoch, now, now_unix);
+    let fresh_probe = fresh.then(|| fresh_clock_probe(bp, now)).flatten();
+    let progress = t!("Probing NTP and HTTP Date…");
+    if bp.clock_recovery_status == Status::SyncInProgress {
+        let warning = readback.sync_warning.and_then(clock_diag_recovery_prefix)
+            .or_else(|| fresh_probe.and_then(|probe| clock_diag_recovery_prefix(probe.status)));
+        return warning.map_or_else(|| progress.to_owned(), |prefix| format!("{prefix} · {progress}"));
+    }
+    if !fresh { return ntp_readback_label(None).to_owned(); }
+    if bp.settings.clock_rx.is_some() && readback.explicit_pending() {
+        return progress.to_owned();
+    }
+    if let Some(probe) = fresh_probe.filter(|_| readback.explicit_receipt_fresh(now)) {
+        // A detailed manual receipt is authoritative for its own result. In
+        // particular, a refused timedatectl read must not inherit an old NTP value.
+        return format_clock_probe(probe, readback.local_fresh_at(now));
+    }
     if let Some((sync, zone)) = readback.shared_fresh_at(now).or_else(|| readback.local_fresh_at(now)) {
         let ntp = ntp_readback_label(Some(*sync));
-        // A validated NTP property does not erase a separately observed skew.
-        return match fresh_probe.map(|(_, p)| &p.status) {
-            Some(clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. }) =>
+        return match fresh_probe.map(|probe| probe.status) {
+            Some(Status::SkewDetectedViaHttpDate { delta_secs, .. }) =>
                 format!("{} ({delta_secs:+}s) · {ntp} · {zone} · HTTP Date OK", t!("Clock skew detected")),
-            Some(clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. }) =>
+            Some(Status::ColdBootEpochDetected { .. }) =>
                 format!("{} · {ntp} · {zone}", t!("Cold-boot epoch detected")),
             _ => format!("{ntp} · {zone}"),
         };
@@ -10565,53 +10656,19 @@ fn format_clock_diag_status_at(bp: &BigPicture, epoch: u64, now: Instant, now_un
     if bp.settings.clock_rx.is_some() && !readback.explicit {
         return format!("{} · {}", ntp_readback_label(None), t!("Checking…"));
     }
-    if bp.settings.clock_rx.is_some()
-        || matches!(
-            bp.clock_recovery_status,
-            clock_recovery::ClockRecoveryStatus::SyncInProgress
-        )
-    {
-        t!("Probing NTP and HTTP Date…").to_string()
-    } else if let Some((_, probe)) = fresh_probe {
-        let ntp_synced = probe.timedatectl.as_ref().and_then(|t| t.ntp_synchronized);
-        let ntp_str = ntp_readback_label(ntp_synced);
-        let report = net_diag::ClockSyncReport::evaluate(
-            probe.timedatectl.as_ref(),
-            probe.chrony.as_ref(),
-            Some(probe.checked_unix),
-        );
-        let http_tag = if probe.http_utc.is_some() { " · HTTP Date OK" } else { "" };
-        match probe.status {
-            clock_recovery::ClockRecoveryStatus::Synced if ntp_synced == Some(true) && !report.is_waiting_for_ntp() => {
-                format!("{ntp_str}{http_tag}")
-            }
-            clock_recovery::ClockRecoveryStatus::SkewDetectedViaHttpDate { delta_secs, .. } => {
-                format!(
-                    "{} ({delta_secs:+}s) · {ntp_str}{http_tag}",
-                    t!("Clock skew detected")
-                )
-            }
-            clock_recovery::ClockRecoveryStatus::ColdBootEpochDetected { .. } => {
-                format!(
-                    "{} · {ntp_str}{http_tag}",
-                    t!("Cold-boot epoch detected")
-                )
-            }
-            _ if ntp_synced.is_none() => format!("{ntp_str}{http_tag}"),
-            _ => format!("{ntp_str}{http_tag} · {}", t!("Waiting for NTP sync")),
-        }
+    if let Some(probe) = fresh_probe {
+        return format_clock_probe(probe, None);
+    }
+    let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), bp.clock_anchor_utc, None);
+    let clock_plan = clock_diag.recovery_plan();
+    if !clock_diag.is_healthy() {
+        match clock_plan.message_en {
+            clock_recovery::CLOCK_RECOVERY_MSG_EN => t!("System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover."),
+            other => i18n::tr(other),
+        }.to_string()
     } else {
-        let clock_diag = clock_recovery::diagnose_clock(now_unix.unwrap_or(0), anchor_secs, None);
-        let clock_plan = clock_diag.recovery_plan();
-        if !clock_diag.is_healthy() {
-            match clock_plan.message_en {
-                clock_recovery::CLOCK_RECOVERY_MSG_EN => t!("System clock is out of sync (possible cold-boot RTC reset), causing HTTPS/Steam connectivity to fail; click Sync Network Time to recover."),
-                other => i18n::tr(other),
-            }.to_string()
-        } else {
-            // A plausible wall clock is not proof of NTP synchronization.
-            ntp_readback_label(None).to_owned()
-        }
+        // A plausible wall clock is not proof of NTP synchronization.
+        ntp_readback_label(None).to_owned()
     }
 }
 
@@ -13824,6 +13881,99 @@ mod wave23_clock_tests {
     }
 
     #[test]
+    fn w53_explicit_clock_diag_and_sync_override_cached_readback_and_survive_same_wake_shared_refresh() {
+        use clock_recovery::ClockRecoveryStatus as Status;
+        let mut bp = BigPicture::default();
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_secs(1);
+        let t2 = t1 + Duration::from_secs(1);
+        let t3 = t2 + Duration::from_secs(1);
+        let wall = 1_800_000_000;
+        let cached = Some(witness(1, t0, true, "Etc/UTC"));
+        observe_clock_readback(&mut bp.settings, 8, t0, Some(wall), cached.clone());
+        assert!(format_clock_diag_status_at(&bp, 8, t0, Some(wall)).contains("Etc/UTC"));
+
+        let start = |bp: &mut BigPicture, now| {
+            assert!(bp.settings.clock_readback.reserve(true, now));
+            let (tx, rx) = std::sync::mpsc::channel();
+            bp.settings.clock_rx = Some(rx);
+            tx
+        };
+        let tx = start(&mut bp, t1);
+        let generation = bp.settings.clock_readback.generation;
+        assert_eq!(format_clock_diag_status_at(&bp, 8, t1, Some(wall + 1)),
+            t!("Probing NTP and HTTP Date…"));
+
+        let refreshed = Some(witness(2, t2, true, "Etc/UTC"));
+        observe_clock_readback(&mut bp.settings, 8, t2, Some(wall + 2), refreshed.clone());
+        assert_eq!(bp.settings.clock_readback.generation, generation);
+        assert!(bp.settings.clock_readback.explicit_pending());
+        assert!(!bp.settings.clock_readback.reserve(true, t2));
+
+        let mut detailed = fixture_at(true, "Asia/Tokyo", t1);
+        detailed.diagnostic.chrony = Some(net_diag::parse_chronyc_tracking("Leap status : Not synchronised\n"));
+        detailed.diagnostic.http_utc = Some(wall + 1);
+        assert!(tx.send(detailed).is_ok());
+        let receipt = bp.settings.clock_rx.as_ref().unwrap().try_recv();
+        accept_clock_result(&mut bp.settings, receipt, t2);
+        let report = format_clock_diag_status_at(&bp, 8, t2, Some(wall + 2));
+        assert!(report.contains(t!("Waiting for NTP sync")) && report.contains("HTTP Date OK"));
+        assert!(report.contains("Asia/Tokyo") && !report.contains("Etc/UTC"));
+
+        let tx = start(&mut bp, t2);
+        let mut refused = fixture_at(false, "discarded", t2);
+        refused.diagnostic.timedatectl = None;
+        refused.diagnostic.http_utc = Some(wall + 2);
+        refused.readback = None;
+        assert!(tx.send(refused).is_ok());
+        let receipt = bp.settings.clock_rx.as_ref().unwrap().try_recv();
+        accept_clock_result(&mut bp.settings, receipt, t2);
+        observe_clock_readback(&mut bp.settings, 8, t3, Some(wall + 3),
+            Some(witness(3, t3, true, "America/New_York")));
+        let report = format_clock_diag_status_at(&bp, 8, t3, Some(wall + 3));
+        assert!(report.contains(t!("NTP unknown")) && report.contains("HTTP Date OK"));
+        assert!(!report.contains("America/New_York") && !report.contains(t!("NTP synced")));
+
+        let expiry = t2 + clock_recovery::CLOCK_READBACK_MAX_AGE;
+        observe_clock_readback(&mut bp.settings, 8, expiry,
+            Some(wall + 2 + clock_recovery::CLOCK_READBACK_MAX_AGE.as_secs()),
+            Some(witness(4, expiry, true, "Etc/UTC")));
+        let report = format_clock_diag_status_at(&bp, 8, expiry,
+            Some(wall + 2 + clock_recovery::CLOCK_READBACK_MAX_AGE.as_secs()));
+        assert!(report.contains("Etc/UTC") && !report.contains("HTTP Date OK"));
+
+        for status in [
+            Status::ColdBootEpochDetected { local_utc: 0, anchor_utc: wall },
+            Status::SkewDetectedViaHttpDate { local_utc: wall, network_utc: wall + 120, delta_secs: 120 },
+        ] {
+            let mut sync = BigPicture::default();
+            observe_clock_readback(&mut sync.settings, 8, t0, Some(wall), cached.clone());
+            let mut prior = fixture_at(false, "Etc/UTC", t0).diagnostic;
+            prior.status = status;
+            sync.settings.clock_probe = Some((t0, prior));
+            prepare_clock_sync(&mut sync, 8, t1, Some(wall + 1));
+            assert!(sync.settings.clock_probe.is_none());
+            sync.clock_recovery_status = Status::SyncInProgress;
+            let progress = format_clock_diag_status_at(&sync, 8, t1, Some(wall + 1));
+            assert!(progress.starts_with(clock_diag_recovery_prefix(status).unwrap().as_str()));
+            assert!(progress.contains(t!("Probing NTP and HTTP Date…")) && !progress.contains("Etc/UTC"));
+        }
+
+        for (epoch, stepped_wall) in [(9, wall + 2), (8, wall + 500)] {
+            let mut stale = BigPicture::default();
+            observe_clock_readback(&mut stale.settings, 8, t0, Some(wall), cached.clone());
+            let tx = start(&mut stale, t1);
+            observe_clock_readback(&mut stale.settings, epoch, t2, Some(stepped_wall), None);
+            assert!(!stale.settings.clock_readback.explicit_pending());
+            assert!(tx.send(fixture_at(true, "Asia/Tokyo", t2)).is_ok());
+            let receipt = stale.settings.clock_rx.as_ref().unwrap().try_recv();
+            accept_clock_result(&mut stale.settings, receipt, t2);
+            assert!(stale.settings.clock_probe.is_none());
+            assert_eq!(format_clock_diag_status_at(&stale, epoch, t2, Some(stepped_wall)), t!("NTP unknown"));
+        }
+    }
+
+    #[test]
     fn m29yg_clock_diagnostic_same_value_witness_and_private_proof_expiry() {
         let mut bp = BigPicture::default();
         let t0 = Instant::now();
@@ -15339,6 +15489,34 @@ mod uiw06_system_controls {
         insert_gap2_clock(&mut rows, 4);
         assert_eq!(rows.len(), len);
         assert!(!rows.iter().any(|r| matches!(r, Row::Button {key, ..} if key == "sys-clock-sync-check")));
+    }
+
+    #[test]
+    fn w53_ingame_system_timezone_row_is_not_dead_session_state() {
+        let info = |label: &str| Row::Info { label: label.into(), value: String::new() };
+        for zone in [0, 2, 4] {
+            let pref = SteamClockPreference { zone, ..SteamClockPreference::default() };
+            let mut rows = vec![info("language"), Row::SystemGroupHeading { group: SystemGroup::Updates },
+                info("update"), Row::SystemGroupHeading { group: SystemGroup::Device }, info("device")];
+            let slot = gap2_system_clock_slot(&rows);
+            insert_gap2_clock_row(&mut rows, || steam_launcher_only_timezone_row(pref));
+            assert!(matches!(rows[slot], Row::SystemGroupHeading { group: SystemGroup::Clock }));
+            let Row::Info { label, value } = &rows[slot + 1] else { panic!("expected readonly launcher information") };
+            assert_eq!(label, t!("Launcher clock time zone"));
+            assert_eq!(value, &format!("{} · {}", i18n::tr(GAP2_CLOCK_ZONES[zone].0), t!("Available in the launcher")));
+            assert!(matches!(rows[slot + 2], Row::SystemGroupHeading { group: SystemGroup::Device }));
+            assert!(!rows.iter().any(|row| matches!(row, Row::Choice { key, .. } if key == "sys-launcher-clock-zone")));
+            let len = rows.len();
+            insert_gap2_clock_row(&mut rows, || panic!("must not duplicate readonly timezone"));
+            assert_eq!(rows.len(), len);
+
+            let mut launcher = steam_system_controls(pref, true, None, update_channels::UpdateRows::default());
+            let len = launcher.len();
+            insert_gap2_clock_row(&mut launcher, || panic!("must preserve the real launcher choice"));
+            assert_eq!(launcher.len(), len);
+            assert!(launcher.iter().any(|row| matches!(row, Row::Choice { key, step, .. }
+                if key == "sys-launcher-clock-zone" && step.menu.as_ref().is_some_and(|menu| menu.selected == Some(zone)))));
+        }
     }
 
     #[test]
