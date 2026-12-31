@@ -240,21 +240,23 @@ impl DraftTextInput {
             input.events.retain(|event| match event {
                 Event::Key { key: Key::Enter, .. } => !self.inhibits_confirmation,
                 Event::Key { key: Key::Backspace, pressed, repeat, modifiers, .. } => {
-                    if native_only {
-                        return editable && !replay;
-                    }
                     let at = backspace_ordinals.pop_front();
                     if !editable || replay { return false; }
-                    let unmodified = modifiers.is_none();
                     if !*pressed {
                         self.draft_backspace_down = false;
                         return !take_backspace;
                     }
-                    if !take_backspace { return true; }
+                    if !take_backspace {
+                        if *repeat {
+                            return self.draft_backspace_down;
+                        }
+                        self.draft_backspace_down = true;
+                        return true;
+                    }
                     // Any rejected physical edge still owns its confirmation
                     // frame; a modified down never arms unmodified repeats.
                     self.inhibits_confirmation = true;
-                    if !unmodified {
+                    if !modifiers.is_none() {
                         self.draft_backspace_down = false;
                         return false;
                     }
@@ -507,6 +509,116 @@ pub(super) mod tests {
         assert_eq!(run(&mut next, &ctx, vec![repeat], true).2, vec![]);
         let _ = run(&mut next, &ctx, vec![up], true);
         assert_eq!(run(&mut next, &ctx, vec![down.clone()], true).2, vec![down]);
+    }
+
+    #[test]
+    fn w53_m31b_held_ime_backspace_repeat_stays_blocked_across_native_ime_and_edits() {
+        let down = backspace(true, false);
+        let up = backspace(false, false);
+        let repeat = backspace(true, true);
+        let shifted_down = Event::Key {
+            key: Key::Backspace,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers { shift: true, ..egui::Modifiers::NONE },
+        };
+
+        // Native IME reader (e.g. quick-chat draft): held Backspace from an
+        // IME preedit/commit or across drafts/gaps must not leak into the
+        // local physical editor, while a fresh Backspace press + repeat works.
+        let ctx = Context::default();
+        let mut native = DraftTextInput::default();
+        let run_native = |state: &mut DraftTextInput, events: Vec<Event>, accept: bool| {
+            let mut result = None;
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if result.is_none() {
+                    let (text, blocked) = state.take_native_ime(ui.ctx(), accept);
+                    result = Some((text, blocked, ui.input(|i| i.events.clone())));
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
+            result.unwrap()
+        };
+        assert_eq!(run_native(&mut native, vec![down.clone()], true),
+            (String::new(), false, vec![down.clone()]));
+        assert_eq!(run_native(&mut native, vec![preedit("ni"), repeat.clone()], true),
+            (String::new(), true, vec![]));
+        assert_eq!(run_native(&mut native, vec![Event::Ime(ImeEvent::Commit("你👩‍💻".into()))], true),
+            ("你👩‍💻".into(), true, vec![]));
+        assert_eq!(run_native(&mut native, vec![repeat.clone()], true),
+            (String::new(), false, vec![]));
+        assert_eq!(run_native(&mut native, vec![up.clone()], true),
+            (String::new(), false, vec![up.clone()]));
+        assert_eq!(run_native(&mut native, vec![down.clone()], true),
+            (String::new(), false, vec![down.clone()]));
+        assert_eq!(run_native(&mut native, vec![repeat.clone()], true),
+            (String::new(), false, vec![repeat.clone()]));
+        let mut gap = ctx.run_ui(egui::RawInput::default(), |_| {});
+        crate::test_textures::finish_frame(&ctx, &mut gap);
+        assert_eq!(run_native(&mut native, vec![repeat.clone()], true),
+            (String::new(), false, vec![]));
+        assert_eq!(run_native(&mut native, vec![up.clone(), down.clone()], true),
+            (String::new(), false, vec![up.clone(), down.clone()]));
+        assert_eq!(run_native(&mut native, vec![], false), (String::new(), false, vec![]));
+        assert_eq!(run_native(&mut native, vec![repeat.clone()], true),
+            (String::new(), false, vec![]));
+        let mut next_native = DraftTextInput::default();
+        assert_eq!(run_native(&mut next_native, vec![repeat.clone()], true),
+            (String::new(), false, vec![]));
+        assert_eq!(run_native(&mut next_native, vec![up.clone()], true),
+            (String::new(), false, vec![up.clone()]));
+        assert_eq!(run_native(&mut next_native, vec![down.clone(), Event::Text("a".into())], true),
+            (String::new(), false, vec![down.clone(), Event::Text("a".into())]));
+
+        // Admitted edit stream (e.g. game keyboard): held IME Backspace,
+        // modified Backspace, gaps and draft switches must not emit repeats,
+        // while a fresh Backspace press + repeat emits Backspace edits.
+        let ctx = Context::default();
+        let mut edits_state = DraftTextInput::default();
+        let run_edits = |state: &mut DraftTextInput, events: Vec<Event>, accept: bool| {
+            let mut result = None;
+            let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                if result.is_none() {
+                    let (edits, reserved) = state.take_edits(ui.ctx(), accept);
+                    let ops = edits.into_iter().map(|e| match e {
+                        DraftEdit::Literal(s) => (Some(s), None),
+                        DraftEdit::Backspace { repeat } => (None, Some(repeat)),
+                    }).collect::<Vec<_>>();
+                    let enter_left = ui.input(|i| i.events.iter().any(|event| matches!(
+                        event, Event::Key { key: Key::Enter, .. }
+                    )));
+                    result = Some((ops, reserved, enter_left));
+                }
+            });
+            crate::test_textures::finish_frame(&ctx, &mut frame);
+            result.unwrap()
+        };
+        assert_eq!(run_edits(&mut edits_state, vec![preedit("ni"), down.clone()], true),
+            (vec![], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![Event::Ime(ImeEvent::Commit("好".into()))], true),
+            (vec![(Some("好".into()), None)], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![repeat.clone(), enter()], true),
+            (vec![], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![up.clone()], true),
+            (vec![], false, false));
+        assert_eq!(run_edits(&mut edits_state, vec![shifted_down, enter()], true),
+            (vec![], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![repeat.clone()], true),
+            (vec![], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![up.clone()], true),
+            (vec![], false, false));
+        assert_eq!(run_edits(&mut edits_state, vec![down.clone()], true),
+            (vec![(None, Some(false))], true, false));
+        assert_eq!(run_edits(&mut edits_state, vec![repeat.clone()], true),
+            (vec![(None, Some(true))], true, false));
+        let mut next_edits = DraftTextInput::default();
+        assert_eq!(run_edits(&mut next_edits, vec![repeat], true),
+            (vec![], true, false));
+        assert_eq!(run_edits(&mut next_edits, vec![up], true),
+            (vec![], false, false));
+        assert_eq!(run_edits(&mut next_edits, vec![down], true),
+            (vec![(None, Some(false))], true, false));
     }
 
     #[test]
