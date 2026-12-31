@@ -6378,8 +6378,13 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                     page(bp, ui, &mut f);
                     draw_settings_dropdown(bp, ui, &mut f, screen, &input, |_| {});
                     bp.focus.end(&[category], super::super::top_search_id());
+                    // end_pass swaps widget registries. A post-pass read_response
+                    // can pair the current scale with the previous Keyboard row.
+                    let rail = ctx.viewport(|v| v.this_pass.widgets.get(category)
+                        .map(|w| (w.id, w.rect, w.interact_rect, w.enabled)));
+                    let sample = (ctx.viewport_id(), ctx.cumulative_pass_nr(), rail);
                     receipt = Some((paint.committed, paint.picture, glass,
-                        settings_paint::settings_scale_readback(ui.ctx()), view));
+                        settings_paint::settings_scale_readback(ctx), view, sample));
                 });
                 textures.finish(&mut out);
                 assert!(actions.is_empty(), "preview must not dispatch Store, OSK, or save actions");
@@ -6390,7 +6395,15 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                 (receipt.unwrap(), bp.focus.current, bp.settings.keyboard_preview.is_open())
             };
             frame(&mut bp, None, false, vec![], FixtureViewer::Current);
-            let ((committed, picture, glass, settings, view), focus, opened) =
+            let checked_rail = |(viewport, pass, widget): (egui::ViewportId, u64, Option<(Id, Rect, Rect, bool)>)| {
+                assert_eq!(viewport, egui::ViewportId::ROOT);
+                let (id, rect, hit, enabled) = widget.expect("current Keyboard rail target");
+                assert_eq!(id, category);
+                assert!(enabled && rect.is_positive());
+                assert_eq!(hit, rect, "complete Keyboard hit target on pass {pass}");
+                (pass, rect)
+            };
+            let ((committed, picture, glass, settings, view, sample), focus, opened) =
                 frame(&mut bp, None, false, vec![], FixtureViewer::Current);
             assert_eq!(committed, Some(mode));
             assert!((picture - root_px).abs() < 0.001, "{mode:?}, T={text}: {picture}");
@@ -6401,14 +6414,14 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             assert!((css - css_px).abs() < 0.001, "{mode:?}, T={text}: {css}");
             assert_eq!((focus, opened), (Some(category), false));
 
-            let rail = ctx.read_response(category).expect("painted Keyboard rail target").rect;
+            let (live_pass, rail) = checked_rail(sample);
             assert!(view.expand(0.5).contains_rect(rail), "{mode:?}, T={text}: {rail:?}");
             assert!((40.0 * css_px - 1.0..=42.0 * css_px + 1.0).contains(&rail.height()));
             if matches!(density, Density::Unavailable(_)) {
                 // The immediately preceding ROOT sample must expire on a
                 // pass with the same viewport but no fresh publication.
                 publish_root.set(false);
-                let ((saved, neutral, stale, read, same_view), focus, opened) =
+                let ((saved, neutral, stale, read, same_view, withheld), focus, opened) =
                     frame(&mut bp, None, false, vec![], FixtureViewer::Current);
                 assert_eq!((saved, stale, same_view), (Some(mode), None, view));
                 assert_eq!((focus, opened), (Some(category), false));
@@ -6416,19 +6429,21 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                 let (pct, _, fallback, draft) = read.expect("painted without a fresh ROOT sample");
                 assert_eq!((pct, draft), (100, false));
                 assert!((fallback - 1.06).abs() < 0.001);
-                let small = ctx.read_response(category).expect("fallback rail").rect;
+                let (fallback_pass, small) = checked_rail(withheld);
+                assert!(fallback_pass > live_pass);
                 assert!(view.expand(0.5).contains_rect(small));
                 assert!(small.height() < rail.height());
 
                 publish_root.set(true);
-                let ((_, _, fresh, read, current_view), focus, opened) =
+                let ((_, _, fresh, read, current_view, republished), focus, opened) =
                     frame(&mut bp, None, false, vec![], FixtureViewer::Current);
                 assert_eq!((current_view, focus, opened), (view, Some(category), false));
                 assert!((fresh.expect("renewed ROOT sample") - chrome_px).abs() < 0.001);
                 let (pct, _, restored, draft) = read.expect("restored Settings paint");
                 assert_eq!((pct, draft), (100, false));
                 assert!((restored - css_px).abs() < 0.001);
-                let renewed = ctx.read_response(category).expect("restored rail").rect;
+                let (renewed_pass, renewed) = checked_rail(republished);
+                assert!(renewed_pass > fallback_pass);
                 assert!(view.expand(0.5).contains_rect(renewed));
                 assert!((renewed.height() - rail.height()).abs() < 0.1);
             }
