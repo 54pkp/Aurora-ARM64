@@ -604,7 +604,17 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     // A Ready reload may preserve the exact ID, never a name or ordinal.
     // Do not let the shared drawer's default focus turn a removed choice
     // into a different write target, even after the reload frame settles.
-    if changed && !recovery && previous.is_some()
+    if !recovery && matches!(items.as_slice(), [row] if row.choice == Choice::Refresh) {
+        // A confirmed empty projection has no replacement write target.
+        // Focus its only read action; changed/geometry/contact still fence
+        // the arriving frame and any gesture from the previous list.
+        let refresh = Choice::Refresh.id(root);
+        if previous != Some(refresh) {
+            surface.focus.current = Some(refresh);
+            surface.focus.by_pointer = false;
+        }
+        surface.choice_retired = false;
+    } else if changed && !recovery && previous.is_some()
         && !items.iter().any(|row|Some(row.choice.id(root))==previous)
     {
         surface.choice_retired=true;
@@ -1085,6 +1095,108 @@ mod tests {
         assert_eq!(frame(3,Some(loaded.clone()),true),None);
         assert_eq!(frame(3,Some(loaded.clone()),false),None);
         assert_eq!(frame(3,Some(loaded),true),Some(Choice::Refresh));
+    }
+
+    #[test]
+    fn m34e_wishlist_confirmed_empty_focuses_only_refresh_after_saving() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(480.0, 360.0));
+        let opened = ctx.cumulative_frame_nr();
+        let root = opener().with(("wishlist-checklist", opened));
+        let mut surface = Surface::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut time = 0.0;
+        let mut pass = |surface: &mut Surface,
+                        version,
+                        ready: Option<&[RowModel]>,
+                        status,
+                        presses: &[(Press, bool)],
+                        events| {
+            time += 1.0 / 120.0;
+            let (back, input) = input_batch(presses, false);
+            let mut picked = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    focused: true,
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+                    if !back {
+                        surface.observe_reselection(ctx.cumulative_frame_nr(), presses);
+                        if let Some(rows) = ready {
+                            picked = draw_ready(
+                                surface, ui, screen, 1.5, opened, version, rows.to_vec(),
+                                |_| Some("Synthetic category"), &input,
+                            );
+                        } else {
+                            message(surface, ui, screen, 1.5, status);
+                        }
+                    }
+                },
+            );
+            textures.finish(&mut out);
+            (back, picked)
+        };
+        let a = [(Press::A, false)];
+        let repeat = [(Press::A, true)];
+        let initial = project_values((1..=10).map(|id| (id, 0, id == 7))).unwrap();
+        let empty = project_values((1..=10).map(|id| (id, 0, false))).unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(pass(&mut surface, 1, Some(&initial), "", &[], vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 1, Some(&initial), "", &[], vec![]), (false, None));
+        assert_eq!(surface.focus.current, Some(Choice::Category(7).id(root)));
+        let old_pos = surface.visible_rows.iter().find(|(choice, _)| *choice == Choice::Category(7))
+            .unwrap().1.center();
+        let edit = pass(&mut surface, 1, Some(&initial), "", &a, vec![]).1;
+        assert_eq!(edit.and_then(Choice::edit), Some(WishlistCategoryEdit::Flip(7)));
+
+        let touch_edge = |pressed| vec![
+            egui::Event::PointerMoved(old_pos),
+            egui::Event::PointerButton {
+                pos: old_pos, button: egui::PointerButton::Primary, pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+            egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), pos: old_pos,
+                phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                force: None,
+            },
+        ];
+        assert_eq!(pass(&mut surface, 1, None, "Saving…", &a, touch_edge(true)), (false, None));
+        assert_eq!(surface.focus.current, Some(Choice::Category(7).id(root)));
+        assert!(confirmed_request(2, true, Some((2, true))));
+        assert_eq!(pass(&mut surface, 2, Some(&empty), "", &a, vec![]), (false, None));
+        assert_eq!(surface.focus.current, Some(Choice::Refresh.id(root)));
+        assert_eq!(surface.visible_rows.iter().map(|(choice, _)| *choice).collect::<Vec<_>>(),
+            [Choice::Refresh]);
+        assert_eq!(pass(&mut surface, 2, Some(&empty), "", &a, touch_edge(false)), (false, None));
+        assert_eq!(pass(&mut surface, 2, Some(&empty), "", &[], vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 2, Some(&empty), "", &repeat, vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 2, Some(&empty), "", &[a[0], a[0]], vec![]), (false, None));
+        let read = pass(&mut surface, 2, Some(&empty), "", &a, vec![]).1;
+        assert_eq!(read, Some(Choice::Refresh));
+        assert_eq!(read.and_then(Choice::edit), None);
+        assert_eq!(pass(&mut surface, 2, None, "Loading…", &repeat, vec![]), (false, None));
+
+        // 7 can reappear, but cannot reclaim focus or be edited by the old A.
+        let reappeared = project_values((1..=10).map(|id| (id, u32::from(id == 7), false))).unwrap();
+        assert_eq!(pass(&mut surface, 3, Some(&reappeared), "", &a, vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 3, Some(&reappeared), "", &[], vec![]), (false, None));
+        assert_eq!(surface.focus.current, Some(Choice::Refresh.id(root)));
+        let up = [(Press::Move(Dir::Up), false)];
+        assert_eq!(pass(&mut surface, 3, Some(&reappeared), "", &up, vec![]), (false, None));
+        let new_edit = pass(&mut surface, 3, Some(&reappeared), "", &a, vec![]).1;
+        assert_eq!(new_edit.and_then(Choice::edit), Some(WishlistCategoryEdit::Flip(7)));
+
+        // Production capture gives B priority before the empty picker can draw.
+        assert_eq!(pass(&mut surface, 3, None, "Saving…", &[], vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 4, Some(&empty), "", &[], vec![]), (false, None));
+        assert_eq!(pass(&mut surface, 4, Some(&empty), "", &[a[0], (Press::B, false)], vec![]),
+            (true, None));
     }
 
     #[test]
