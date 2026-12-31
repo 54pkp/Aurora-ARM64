@@ -3,7 +3,7 @@
 use super::{HomeCarouselCard, gap15, home_hero_uri, home_scene_paint, primitives};
 use egui::{
     Color32, Context, Id, Mesh, Rect, TextureHandle, Ui,
-    load::{ImagePoll, SizedTexture, TexturePoll},
+    load::{ImagePoll, LoadError, SizedTexture, TexturePoll},
     vec2,
 };
 use model::AppId;
@@ -33,6 +33,9 @@ fn repaint_delay(fade: bool, pan_elapsed: Option<f64>, clip_due: Option<Duration
 // Speculative neighbors are not presentation work. Revisit a stable demand
 // periodically (including a saturated decoder), not on every 120Hz UI pass.
 const WARM_INTERVAL: f64 = 0.125;
+// The visible bytes cache keeps transient failures for 120 seconds. Allow one
+// bounded recheck on a normal foreground draw, not a Hero repaint loop.
+const HELD_RESIZE_RETRY_AFTER: f64 = 120.0;
 
 #[derive(Clone)]
 struct Art {
@@ -116,6 +119,22 @@ struct HeldUpgrade {
     demand: String,
     uri: String,
     generation: u64,
+    retried: bool,
+}
+
+#[derive(Clone)]
+struct FailedHeldResize {
+    request: HeldUpgrade,
+    retry_at: Option<f64>,
+}
+
+fn held_resize_retry_at(error: &LoadError, raw_now: f64) -> Option<f64> {
+    let LoadError::Loading(detail) = error else { return None };
+    // The bytes loader reports HTTP failures in this format. Do not infer
+    // recoverability from an opaque decode, owner, format, or policy error.
+    let code = detail.strip_prefix("HTTP ")?.split_whitespace().next()?;
+    (raw_now.is_finite() && matches!(code, "408" | "429" | "500" | "502" | "503" | "504"))
+        .then_some(raw_now + HELD_RESIZE_RETRY_AFTER)
 }
 
 // SizedLoader keys the literal URI, but parses '+' on each decimal dimension
@@ -218,7 +237,7 @@ struct Scene {
     preloaded: Option<String>,
     warm_probe: Option<WarmProbe>,
     held_upgrade: Option<HeldUpgrade>,
-    failed_held_resize: Option<HeldUpgrade>,
+    failed_held_resize: Option<FailedHeldResize>,
     upgrade_generation: u64,
 }
 fn key() -> Id {
@@ -487,7 +506,7 @@ impl Scene {
         if self.failed_retarget.as_ref().is_some_and(|a| a.app == app && (a.custom || gap15::is_registered_hero_source(&a.uri))) {
             self.failed_retarget = None;
         }
-        if self.held_upgrade.as_ref().is_some_and(|a| a.app == app) || self.failed_held_resize.as_ref().is_some_and(|a| a.app == app) {
+        if self.held_upgrade.as_ref().is_some_and(|a| a.app == app) || self.failed_held_resize.as_ref().is_some_and(|a| a.request.app == app) {
             self.clear_held_upgrade(ctx);
         }
         if self.warm_probe.as_ref().is_some_and(|a| a.app == app) {
@@ -626,7 +645,7 @@ impl Scene {
         self.failed_held_resize = None;
     }
 
-    fn refresh_held_resolution(&mut self, ctx: &Context, size: egui::Vec2) {
+    fn refresh_held_resolution(&mut self, ctx: &Context, size: egui::Vec2, raw_now: f64) {
         let demand = self.scope.zip(self.active.as_ref()
             .filter(|a| a._owner.is_none())
             .and_then(|a| held_resize_uri(&a.uri, size, ctx.pixels_per_point())
@@ -638,15 +657,17 @@ impl Scene {
             return;
         };
         let matches_demand = |u: &HeldUpgrade| u.scope == scope && u.app == app && u.demand == demand;
-        if self.failed_held_resize.as_ref().is_some_and(matches_demand) {
-            return;
-        }
+        let retry = match self.failed_held_resize.as_ref().filter(|f| matches_demand(&f.request)) {
+            Some(f) if f.retry_at.is_some_and(|at| raw_now.is_finite() && raw_now >= at) => true,
+            Some(_) => return,
+            None => false,
+        };
         if !self.held_upgrade.as_ref().is_some_and(matches_demand) {
             self.clear_held_upgrade(ctx);
             self.upgrade_generation = self.upgrade_generation.wrapping_add(1);
             let uri = home_upgrade_cache_uri(&demand);
             self.held_upgrade = Some(HeldUpgrade {
-                scope, app, demand, uri, generation: self.upgrade_generation,
+                scope, app, demand, uri, generation: self.upgrade_generation, retried: retry,
             });
         }
         let request = self.held_upgrade.as_ref().expect("one current demand").clone();
@@ -668,7 +689,14 @@ impl Scene {
                 self.failed_held_resize = None;
             }
             Ok(TexturePoll::Pending { .. }) => {}
-            _ => self.failed_held_resize = self.retire_held_upgrade(ctx),
+            rejected => {
+                let retry_at = match rejected {
+                    Err(ref error) if !request.retried => held_resize_retry_at(error, raw_now),
+                    _ => None, // Ready but invalid/portrait, unsupported, or retry already spent.
+                };
+                self.failed_held_resize = self.retire_held_upgrade(ctx)
+                    .map(|request| FailedHeldResize { request, retry_at });
+            }
         }
     }
 
@@ -1022,6 +1050,7 @@ pub(super) fn paint(
         // of fast-forwarding the 25s slow push, crossfade, or clip PTS.
         scene.raw_time = now.is_finite().then_some(now);
     }
+    let raw_now = now;
     let now = scene.clock_scoped(now, hold || !animate, boundary);
     if !visible || !foreground || boundary_blocked {
         // Revoke the old completion witness before any hold/lease processing.
@@ -1138,7 +1167,7 @@ pub(super) fn paint(
         // A held neutral composition cannot consume a failed return ticket.
         custom::retire_repaint(ctx);
         if selected_resident {
-            scene.refresh_held_resolution(ctx, rect.size());
+            scene.refresh_held_resolution(ctx, rect.size(), raw_now);
         } else {
             scene.clear_held_upgrade(ctx);
         }
@@ -1349,12 +1378,21 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct StillFixture(std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<egui::ColorImage>>>>);
+    struct StillFixture(
+        std::sync::Mutex<std::collections::HashMap<String, Option<std::sync::Arc<egui::ColorImage>>>>,
+        std::sync::Mutex<std::collections::HashMap<String, (Option<&'static str>, usize)>>,
+    );
 
     impl egui::load::ImageLoader for StillFixture {
         fn id(&self) -> &str { "w28-home-still-fixture" }
 
         fn load(&self, _: &Context, uri: &str, _: egui::load::SizeHint) -> egui::load::ImageLoadResult {
+            if let Some((error, attempts)) = self.1.lock().unwrap().get_mut(uri) {
+                *attempts += 1;
+                if let Some(error) = *error {
+                    return Err(LoadError::Loading(error.into()));
+                }
+            }
             match self.0.lock().unwrap().get(uri) {
                 Some(Some(image)) => Ok(ImagePoll::Ready { image: image.clone() }),
                 Some(None) => Ok(ImagePoll::Pending { size: None }),
@@ -1372,6 +1410,19 @@ mod tests {
         fn set(&self, uri: &str, ready: bool) {
             self.0.lock().unwrap().insert(uri.to_owned(), ready.then(||
                 std::sync::Arc::new(egui::ColorImage::filled([64, 32], Color32::WHITE))));
+        }
+
+        fn set_pixels(&self, uri: &str, size: [usize; 2]) {
+            self.0.lock().unwrap().insert(uri.to_owned(),
+                Some(std::sync::Arc::new(egui::ColorImage::filled(size, Color32::WHITE))));
+        }
+
+        fn track_error(&self, uri: &str, error: Option<&'static str>) {
+            self.1.lock().unwrap().entry(uri.to_owned()).or_default().0 = error;
+        }
+
+        fn attempts(&self, uri: &str) -> usize {
+            self.1.lock().unwrap()[uri].1
         }
     }
 
@@ -1647,6 +1698,103 @@ mod tests {
     }
 
     #[test]
+    fn w53_held_bucket_recovers_transient_failure_without_advancing_pose() {
+        let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
+        let density = ctx.pixels_per_point();
+        let small = vec2(640.0, 320.0);
+        let large = vec2(1000.0, 500.0);
+        let resident = home_hero_uri(&urls[0], small, density);
+        let upgrade = home_upgrade_cache_uri(&held_resize_uri(&resident, large, density).unwrap());
+        fixture.set(&resident, true);
+        fixture.track_error(&upgrade, Some("HTTP 503 Service Unavailable"));
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, large);
+        let original = w28_paint_stills(&ctx, &mut textures, &cards, small, Some(0), 1.0).1[0].0;
+
+        let mut draw = |at, foreground| {
+            let mut dish = Vec::new();
+            let mut reported = None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(rect), time: Some(at), ..Default::default()
+            }, |ui| {
+                ui.set_clip_rect(rect);
+                dish.clear();
+                reported = paint(ui, rect, &cards, None, None, at, 1.0, true,
+                    foreground, true, 1, &mut dish);
+                ui.painter().extend(dish.iter().cloned());
+            });
+            let mut texture = None;
+            let mut pose = Vec::new();
+            let mut dimensions = None;
+            textures.with_frame(&mut output, |frame, output| {
+                for primitive in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                    let egui::epaint::Primitive::Mesh(mesh) = primitive.primitive else { continue };
+                    if mesh.texture_id == egui::TextureId::default() { continue; }
+                    let Some(image) = frame.image(mesh.texture_id) else { continue };
+                    assert!(texture.replace(mesh.texture_id).is_none(), "one held Hero layer");
+                    dimensions = Some(image.size);
+                    pose = mesh.vertices;
+                }
+            });
+            let scene = ctx.data(|data| data.get_temp::<Scene>(key())).unwrap();
+            (reported, texture, dimensions, pose, (scene.paused_at, scene.focused_at, scene.transition_at))
+        };
+        let failed = draw(8.0, true);
+        assert_eq!(failed.0.as_deref(), Some(resident.as_str()));
+        assert_eq!(failed.1, Some(original));
+        assert_eq!(failed.2, Some([64, 32]));
+        assert!(!failed.3.is_empty());
+        assert_eq!(fixture.attempts(&upgrade), 1);
+
+        fixture.track_error(&upgrade, None);
+        fixture.set_pixels(&upgrade, [128, 64]);
+        assert_eq!(draw(127.99, true), failed, "a foreground draw before the deadline cannot poll");
+        assert_eq!(draw(128.1, false), failed, "covered Home cannot spend the ready retry");
+        assert_eq!(fixture.attempts(&upgrade), 1);
+
+        let recovered = draw(129.0, true);
+        assert_eq!(recovered.0.as_deref(), Some(upgrade.as_str()));
+        assert!(recovered.1.is_some() && recovered.1 != Some(original));
+        assert_eq!(recovered.2, Some([128, 64]));
+        assert_eq!(recovered.3, failed.3, "mesh positions, UVs and alpha remain frozen");
+        assert_eq!(recovered.4, failed.4, "do not reset the held motion/transition anchors");
+        assert_eq!(draw(249.0, true), recovered);
+        assert_eq!(fixture.attempts(&upgrade), 2);
+    }
+
+    #[test]
+    fn w53_held_bucket_does_not_retry_permanent_or_spent_failure() {
+        for (error, attempts) in [(Some("HTTP 404 Not Found"), 1),
+            (None, 1), (Some("HTTP 503 Service Unavailable"), 2)]
+        {
+            let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
+            let density = ctx.pixels_per_point();
+            let small = vec2(640.0, 320.0);
+            let large = vec2(1000.0, 500.0);
+            let resident = home_hero_uri(&urls[0], small, density);
+            let upgrade = home_upgrade_cache_uri(&held_resize_uri(&resident, large, density).unwrap());
+            fixture.set(&resident, true);
+            fixture.track_error(&upgrade, error);
+            fixture.set_pixels(&upgrade, [32, 64]); // A usable decode is not necessarily a valid Hero.
+            let initial = w28_paint_stills(&ctx, &mut textures, &cards, small, Some(0), 1.0).1;
+            for at in [8.0, 127.99, 128.0, 129.0] {
+                let (uri, layers) = w28_paint_stills(&ctx, &mut textures, &cards, large, None, at);
+                assert_eq!(uri.as_deref(), Some(resident.as_str()));
+                assert_eq!(layers, initial);
+            }
+            // Even apparent recovery cannot reactivate a terminal/spent request.
+            fixture.track_error(&upgrade, None);
+            fixture.set_pixels(&upgrade, [128, 64]);
+            let (uri, layers) = w28_paint_stills(&ctx, &mut textures, &cards, large, None, 400.0);
+            assert_eq!(uri.as_deref(), Some(resident.as_str()));
+            assert_eq!(layers, initial);
+            assert_eq!(fixture.attempts(&upgrade), attempts);
+            // Shrinking back drops the demand; no late completion is consumed.
+            assert_eq!(w28_paint_stills(&ctx, &mut textures, &cards, small, None, 401.0).1, initial);
+            assert_eq!(fixture.attempts(&upgrade), attempts);
+        }
+    }
+
+    #[test]
     fn w51_home_live_resize_retains_exact_same_source_through_terminal_miss_and_blend() {
         let (ctx, fixture, cards, urls, mut textures) = w28_still_fixture();
         let density = ctx.pixels_per_point();
@@ -1890,21 +2038,21 @@ mod tests {
         assert_eq!(parse_sized(&c), parse_sized(&shared_c));
         *f.entries.lock().unwrap() = vec![(b.clone(), None), (c.clone(), None), (shared_b.clone(), Some(22))];
 
-        scene.refresh_held_resolution(&ctx, b_size);
+        scene.refresh_held_resolution(&ctx, b_size, 0.0);
         let b_generation = scene.held_upgrade.as_ref().unwrap().generation;
         assert_eq!(scene.active.as_ref().unwrap().uri, a);
-        scene.refresh_held_resolution(&ctx, b_size);
+        scene.refresh_held_resolution(&ctx, b_size, 0.0);
         assert_eq!(scene.held_upgrade.as_ref().unwrap().generation, b_generation);
-        scene.refresh_held_resolution(&ctx, c_size);
+        scene.refresh_held_resolution(&ctx, c_size, 0.0);
         assert_ne!(scene.held_upgrade.as_ref().unwrap().generation, b_generation);
         assert_eq!(f.forgotten.lock().unwrap().as_slice(), std::slice::from_ref(&b));
 
         f.entries.lock().unwrap()[0].1 = Some(2);
-        scene.refresh_held_resolution(&ctx, c_size);
+        scene.refresh_held_resolution(&ctx, c_size, 0.0);
         assert_eq!(scene.active.as_ref().unwrap().uri, a, "a late B never replaces resident A");
         assert_eq!(scene.held_upgrade.as_ref().unwrap().uri, c);
         f.entries.lock().unwrap()[1].1 = Some(3);
-        scene.refresh_held_resolution(&ctx, c_size);
+        scene.refresh_held_resolution(&ctx, c_size, 0.0);
         assert_eq!(scene.active.as_ref().unwrap().uri, c);
         assert_eq!(scene.active.as_ref().unwrap().texture.id, egui::TextureId::Managed(3));
         assert_eq!((scene.paused_at, scene.focused_at, scene.transition_at), (Some(7.25), 5.0, 7.0));
@@ -1912,11 +2060,11 @@ mod tests {
 
         let mut reverted = fixture_held_scene();
         f.entries.lock().unwrap()[0].1 = None;
-        reverted.refresh_held_resolution(&ctx, b_size);
-        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0));
+        reverted.refresh_held_resolution(&ctx, b_size, 0.0);
+        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0), 0.0);
         assert!(reverted.held_upgrade.is_none());
         f.entries.lock().unwrap()[0].1 = Some(2);
-        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0));
+        reverted.refresh_held_resolution(&ctx, vec2(620.0, 300.0), 0.0);
         assert_eq!(reverted.active.as_ref().unwrap().uri, a, "reverting sizing cannot expose late B");
         assert_eq!(f.forgotten.lock().unwrap().as_slice(), &[b.clone(), b]);
         assert!(matches!(ctx.try_load_texture(&shared_b, egui::TextureOptions::LINEAR, Default::default()),
@@ -1932,7 +2080,7 @@ mod tests {
         let mut shared_lru = None;
         let demand = held_resize_uri(&scene.active.as_ref().unwrap().uri, vec2(1000.0, 500.0), 1.0).unwrap();
         let uri = home_upgrade_cache_uri(&demand);
-        let take = HeldUpgrade { scope: scene.scope.unwrap(), app: 42, demand, uri: uri.clone(), generation: 7 };
+        let take = HeldUpgrade { scope: scene.scope.unwrap(), app: 42, demand, uri: uri.clone(), generation: 7, retried: false };
         scene.held_upgrade = Some(take.clone());
         scene.preloaded = Some(uri.clone());
         scene.clear_held_upgrade(&ctx);
