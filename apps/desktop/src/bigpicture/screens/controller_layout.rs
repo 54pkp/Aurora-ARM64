@@ -3843,7 +3843,19 @@ fn native_gyro_review_current<E: PartialEq, R: PartialEq>(
         && observed.2 == expected.2
 }
 
+fn gyro_picker_admission<T>(targets:usize, choices:&[(String,Option<T>)])->Vec<bool> {
+    let mut enabled=vec![true;targets];
+    enabled.extend(choices.iter().map(|(_,next)|next.is_some()));
+    enabled
+}
+
 impl ConfigReview {
+    fn gyro_choice_admission(&self) -> Option<Vec<bool>> {
+        if self.kind != ReviewKind::Gyro { return None; }
+        let ticket = self.axis_ticket.as_ref()?;
+        Some(gyro_picker_admission(ticket.gyro_targets.len(), &gyro_scope::choices(ticket)))
+    }
+
     fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
         if visit(bp,f,scope.game)!=Some(scope) || overview_busy(f,scope.game){return None;}
         let revision=client::ActionSetSummary::selection_revision(scope.game);
@@ -12830,6 +12842,7 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 ui.ctx().request_repaint();bp.settings.layout=picker;return Some(f.view.height());
             }
             let (title,mut labels,mut selected)=review.options();
+            let mut gyro_enabled = review.gyro_choice_admission();
             let side_title=match review.kind {
                 ReviewKind::Stick(field)=>Some(field.choice_title()),
                 ReviewKind::TriggerAnalog(field,_)=>Some(field.choice_title()),
@@ -12923,12 +12936,20 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
             } else {
                 let cancel = labels.len();
                 labels.push(t!("Cancel").into());
+                if let Some(enabled) = gyro_enabled.as_mut() { enabled.push(true); }
                 cancel
             };
             let refs:Vec<_>=labels.iter().map(String::as_str).collect();
-            match primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false) {
+            let outcome = if let Some(enabled) = gyro_enabled.as_ref() {
+                primitives::sp_dropdown_overlay_owned_with_enabled_rows(ui,&mut bp.focus,f.view,title,&refs,enabled,
+                    selected,s,owner,review.origin.id(scope,epoch),false)
+            } else {
+                primitives::sp_dropdown_overlay_owned(ui,&mut bp.focus,f.view,title,&refs,selected,s,owner,review.origin.id(scope,epoch),false)
+            };
+            match outcome {
                 SpDropdownOutcome::Cancelled=>{picker.back();}
-                SpDropdownOutcome::Selected(i) if ready && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
+                SpDropdownOutcome::Selected(i) if gyro_enabled.as_ref().is_none_or(|enabled| enabled.get(i).copied()==Some(true))
+                    && ready && !ui.ctx().will_discard() && ui.ctx().current_pass_index() == 0
                     && (!(is_axis || is_native_gyro) || axis_review_surface_ready(bp,ui))=>{
                     let frame = ui.ctx().cumulative_frame_nr();
                     let index = confirmation.map_or_else(|| proposed.unwrap_or(i), |confirm| confirm.choice);
@@ -19570,6 +19591,22 @@ mod w25_native_card_tests {
             assert!(replacement.is_some());
             assert_ne!(replacement,Some(good));
         }
+    }
+
+    #[test]
+    fn m34k_scoped_gyro_picker_admission_preserves_target_and_mode_indices() {
+        // Same shape as the existing typed RelativeOnly choices: no fake
+        // device or hardware sample. The real capability-policy regression
+        // remains in gyro_scope.rs; this tests its production UI projection.
+        let choices = vec![("Inherit".into(),Some(())),("Off".into(),Some(())),
+            ("As Mouse".into(),Some(())),("As Right Stick · Unavailable".into(),None),
+            ("Unavailable activation".into(),None)];
+        assert_eq!(gyro_picker_admission(0,&choices),vec![true,true,true,false,false]);
+        let mut enabled=gyro_picker_admission(2,&choices);
+        enabled.push(true); // explicit Cancel is always a legal action
+        assert_eq!(enabled,vec![true,true,true,true,true,false,false,true]);
+        assert!(!enabled[2+3],"saved unsupported mode never changes its original index");
+        assert!(enabled[2+2],"valid mode retains its original apply index");
     }
 
     #[test]
