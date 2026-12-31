@@ -2021,10 +2021,13 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 900.0));
         let area = Rect::from_min_max(pos2(200.0, 40.0), pos2(1320.0, 860.0));
         let opener = os_check_row_id();
-        for (lang, text_pct, candidate, simultaneous_input) in [
-            (i18n::Lang::English, 100, Some("2.1.0-fixture"), false),
-            (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true),
-            (i18n::Lang::SimplifiedChinese, 150, None, false),
+        for (lang, text_pct, candidate, simultaneous_input, updates_heading) in [
+            (i18n::Lang::English, 100, Some("2.1.0-fixture"), false, true),
+            (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true, true),
+            (i18n::Lang::SimplifiedChinese, 150, None, false, true),
+            // Same recovery and rows; omit only the Updates heading for the negative control.
+            (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true, false),
+            (i18n::Lang::SimplifiedChinese, 150, None, false, false),
         ] {
             i18n::set_language(lang);
             let ctx = egui::Context::default();
@@ -2069,6 +2072,7 @@ mod tests {
                 let when = base + Duration::from_secs(phase);
                 let now = 1.0 + frame_index as f64 / 30.0;
                 let mut seen = (false, false, None, false, false, None);
+                let mut channel_in_focus_roster = false;
                 let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
                     focused: true, time: Some(now), ..Default::default() }, |ui| {
                     publish_native_text_scale(ui.ctx(), text_pct);
@@ -2139,7 +2143,7 @@ mod tests {
                         let epoch = model.catalog_epoch(Target::Os);
                         let body_lookup = model.lookup(Target::Os);
                         drop(model);
-                        let mut groups = project_rows(&shared, when, RowProjection {
+                        let groups = project_rows(&shared, when, RowProjection {
                             installed_os: None, steam_channel: None, os, client: None,
                             os_epoch: epoch, client_epoch: 0, os_lookup: body_lookup,
                             client_lookup: Lookup::Platform, retry_os: true, retry_client: false,
@@ -2154,7 +2158,15 @@ mod tests {
                             Row::Choice { key, value, .. } if key == OS_ROW => Some(value.clone()),
                             _ => None,
                         });
-                        groups.updates.append(&mut groups.beta);
+                        // Preserve the native_settings_system_rows group boundaries: the Updates
+                        // heading selects the separately measured and painted status value.
+                        let mut rows = Vec::new();
+                        if updates_heading {
+                            rows.push(Row::SystemGroupHeading { group: SystemGroup::Updates });
+                        }
+                        rows.extend(groups.updates);
+                        rows.push(Row::SystemGroupHeading { group: SystemGroup::BetaParticipation });
+                        rows.extend(groups.beta);
                         let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(),
                             width: area.width(), header_scrolls: false, reduced_motion: true,
                             steam_skin: true, steam_launcher: true, launcher_page_scale: Some(1.0),
@@ -2168,7 +2180,9 @@ mod tests {
                         let body = dropdowns::W21BodyInput { native: true, active: true,
                             scrolling: false, direction: None, clip: area.intersect(ui.clip_rect()),
                             reveal: std::cell::Cell::new(None) };
-                        let rendered = pass.render(&mut bp, ui, &mut f, groups.updates, &body);
+                        let rendered = pass.render(&mut bp, ui, &mut f, rows, &body);
+                        channel_in_focus_roster = rendered.rendered_rows.iter()
+                            .any(|row| row.0 == Id::unique(("bp-set-row", SYSTEM, OS_ROW)));
                         seen.4 = rendered.rendered_rows.iter().any(|row| row.0 == opener)
                             && rendered.picked.is_none() && rendered.picked_step.is_none();
                     }
@@ -2205,9 +2219,20 @@ mod tests {
                     let key = if candidate.is_some() { OS_REVIEW_ROW } else { OS_CHECK_ROW };
                     assert_eq!(seen.2.as_deref(), Some(key));
                     assert_eq!(seen.5.as_deref(), Some(channel_label(Channel::Preview)));
+                    assert!(channel_in_focus_roster, "recovered OS channel missing from the focus roster");
                     let expected = candidate.unwrap_or_else(no_verified_candidate);
-                    assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
-                        if t.galley.text() == expected && !t.galley.elided && entry.clip_rect.is_positive())));
+                    let visible_exact = |value: &str| out.shapes.iter().any(|entry| matches!(&entry.shape,
+                        egui::Shape::Text(t) if t.galley.text() == value && !t.galley.elided
+                            && entry.clip_rect.is_positive()));
+                    if updates_heading {
+                        assert!(visible_exact(expected), "missing standalone recovered value: {expected}");
+                    } else {
+                        // At 150%, an ungrouped info row still paints, but as a single label/value galley.
+                        let label = if candidate.is_some() { os_available_update_label() }
+                            else { software_update_status_label() };
+                        assert!(visible_exact(&format!("{label} · {expected}")), "missing ungrouped control");
+                        assert!(!visible_exact(expected), "ungrouped row unexpectedly painted a standalone value");
+                    }
                 }
             }
             assert!(pump_ticks >= 7, "bounded read pump stopped under modal ownership");
