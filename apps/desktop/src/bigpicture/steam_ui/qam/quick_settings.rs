@@ -360,7 +360,7 @@ impl BluetoothSettingsEntry {
 }
 
 pub(crate) fn bluetooth_navigation_visible(
-    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability<'_>,
 ) -> bool {
     availability.bluetooth_navigation_available && availability.bluetooth_disabled.is_none()
         && model.bluetooth_enabled == Some(true)
@@ -455,17 +455,17 @@ fn w18_qam_wifi_uses_radio_not_ap_and_waits_for_real_readback() {
     assert_eq!(snapshot(Some(false), Some(false), false, false, true).target(), Some(true));
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct AdaptiveBrightnessControl {
     pub on: Option<bool>,
     pub token: (u64, bool),
     pub output: Option<u64>,
-    pub disabled: Option<&'static str>,
+    pub disabled: Option<std::borrow::Cow<'static, str>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct QuickSettingsAvailability {
-    pub adaptive: Option<AdaptiveBrightnessControl>,
+pub(crate) struct QuickSettingsAvailability<'a> {
+    pub adaptive: Option<&'a AdaptiveBrightnessControl>,
     pub airplane_disabled: Option<&'static str>,
     pub wifi_disabled: Option<&'static str>,
     pub bluetooth_disabled: Option<&'static str>,
@@ -1144,7 +1144,7 @@ fn wireless_guard_reason(reason: &str) -> bool {
 
 fn quick_level_reasons(
     model: &QuickSettingsSectionsModel,
-    availability: QuickSettingsAvailability,
+    availability: QuickSettingsAvailability<'_>,
 ) -> [Option<&'static str>; 3] {
     [
         availability.brightness_disabled.or_else(|| {
@@ -1178,14 +1178,14 @@ fn quick_radio_reason_notes(
 
 fn quick_reason_notes(
     model: &QuickSettingsSectionsModel,
-    availability: QuickSettingsAvailability,
+    availability: QuickSettingsAvailability<'_>,
     [brightness, volume, microphone]: [Option<&'static str>; 3],
 ) -> [Vec<String>; 4] {
     [
         grouped_toggle_reasons([
             (t!("Brightness"), brightness),
             (t!("Enable Adaptive Brightness"), availability.adaptive
-                .and_then(|view| toggle_reason(view.on, view.disabled))),
+                .and_then(|view| toggle_reason(view.on, view.disabled.as_deref()))),
         ]),
         grouped_toggle_reasons([(t!("Volume"), volume), (t!("Microphone"), microphone)]),
         grouped_toggle_reasons([
@@ -1235,7 +1235,7 @@ struct QuickRowsLayout {
 impl QuickRowsLayout {
     fn measured(
         p: &egui::Painter, pane: Rect, span: egui::Rangef, y: f32, s: f32,
-        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability<'_>,
         levels: [Option<&'static str>; 3],
     ) -> Self {
         let reason_notes = quick_reason_notes(model, availability, levels).map(|group|
@@ -1249,14 +1249,14 @@ impl QuickRowsLayout {
 
     #[cfg(test)]
     fn new(pane: Rect, span: egui::Rangef, y: f32, s: f32,
-        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability) -> Self {
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability<'_>) -> Self {
         Self::with_notes(pane, span, y, s, model, availability,
             std::array::from_fn(|_| Vec::new()), [None, None])
     }
 
     fn with_notes(
         pane: Rect, span: egui::Rangef, mut y: f32, s: f32,
-        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+        model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability<'_>,
         reason_notes: [Vec<QuickReasonGalley>; 4],
         mut radio_notes: [Option<QuickReasonGalley>; 2],
     ) -> Self {
@@ -1593,7 +1593,7 @@ pub(crate) fn draw_quick_settings_sections_with_availability(
     allow_partial_bottom: bool,
     place: Place,
     model: &QuickSettingsSectionsModel,
-    availability: QuickSettingsAvailability,
+    availability: QuickSettingsAvailability<'_>,
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     #[cfg(test)]
     let drag = QuickSettingsDragTargets {
@@ -1618,7 +1618,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
     ui: &Ui, focus: &mut Focus, step_item: Option<Id>, step_delta: i32,
     content_pane: Rect, viewport: Rect, start_y: f32, scale: f32,
     active: bool, allow_partial_bottom: bool, place: Place,
-    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability,
+    model: &QuickSettingsSectionsModel, availability: QuickSettingsAvailability<'_>,
     drag: QuickSettingsDragTargets,
 ) -> (f32, Option<QuickSettingsSectionIntent>) {
     use QuickSettingsSectionIntent as Intent;
@@ -2185,7 +2185,7 @@ pub(crate) fn draw_scoped_quick_settings_sections(
 
     if let Some(view) = availability.adaptive
         && draw_toggle(10, focus, QamRowIcon::BrightnessSun, t!("Enable Adaptive Brightness"),
-            view.on, view.disabled).is_some()
+            view.on, view.disabled.as_deref()).is_some()
         && intent.is_none()
     {
         intent = Some(Intent::ToggleAdaptiveBrightness);
@@ -2633,7 +2633,8 @@ mod tests {
         focus: Focus,
         viewport: Rect,
         model: QuickSettingsSectionsModel,
-        availability: QuickSettingsAvailability,
+        availability: QuickSettingsAvailability<'static>,
+        adaptive: Option<AdaptiveBrightnessControl>,
         scale: f32,
         visit: u64,
         now: f64,
@@ -2668,6 +2669,7 @@ mod tests {
                     bluetooth_disabled: Some("Unavailable"), auto_scale_disabled: Some("Read-only"),
                     ..Default::default()
                 },
+                adaptive: None,
                 scale, visit: 1, now: 2.0, tab: Id::new("w21-quick-settings-test-tab"),
                 game: Some(4), configure: Some(8), brightness_endpoint: None, volume_endpoint: None,
                 microphone_endpoint: None, fresh_direction: None, native_output: false,
@@ -2718,7 +2720,8 @@ mod tests {
                 }
                 let (end, intent) = draw_scoped_quick_settings_sections(
                     ui, &mut self.focus, frame.step.0, frame.step.1, view, view, view.top() - pos,
-                    self.scale, true, pos > 0.5, Place::Page, &self.model, self.availability,
+                    self.scale, true, pos > 0.5, Place::Page, &self.model,
+                    QuickSettingsAvailability { adaptive: self.adaptive.as_ref(), ..self.availability },
                     QuickSettingsDragTargets {
                         scope: Some(scope), brightness: self.brightness_endpoint, volume: self.volume_endpoint,
                         microphone: self.microphone_endpoint, ..Default::default()
@@ -2903,18 +2906,35 @@ mod tests {
     }
 
     #[test]
+    fn m30zw_qam_keeps_owned_adaptive_reason_without_a_writable_row() {
+        let h = RevealHarness::new(false, 500.0, 460.0);
+        let reason = t!("Unavailable: {reason}", reason = "iio-sensor-proxy");
+        let adaptive = AdaptiveBrightnessControl {
+            on: None, token: (3, false), output: Some(7),
+            disabled: Some(std::borrow::Cow::Owned(reason.clone())),
+        };
+        let availability = QuickSettingsAvailability { adaptive: Some(&adaptive), ..h.availability };
+        assert_eq!(quick_reason_notes(&h.model, availability, [None; 3])[0],
+            vec![format!("{}: {reason}", t!("Enable Adaptive Brightness"))]);
+        let span = panel_paint::qam_content_span(h.viewport, h.scale);
+        let layout = QuickRowsLayout::new(h.viewport, span, h.viewport.top(), h.scale, &h.model, availability);
+        assert!(!layout.rows[10].expect("disabled adaptive row still displays").enabled);
+        assert!(layout.rows[0].expect("ordinary brightness still displays").enabled);
+    }
+
+    #[test]
     fn m26g_qam_adaptive_waits_for_first_settled_paint_and_managed_readback() {
         let mut h = RevealHarness::new(false, 500.0, 460.0);
         let id = row_id("adaptive-brightness");
         let ready = AdaptiveBrightnessControl { on: Some(false), token: (3, false), output: Some(7), disabled: None };
-        h.availability.adaptive = Some(AdaptiveBrightnessControl {
-            on: None, disabled: Some("Brightness change pending."), ..ready
+        h.adaptive = Some(AdaptiveBrightnessControl {
+            on: None, disabled: Some("Brightness change pending.".into()), ..ready
         });
         h.focus.current = Some(id);
         assert_eq!(h.frame(0.0, None, true, false).2, None);
         assert!(!h.focus.exists(id));
 
-        h.availability.adaptive = Some(ready);
+        h.adaptive = Some(ready);
         h.focus.current = Some(id);
         assert_eq!(h.frame(0.0, None, true, false).2, None, "do not carry A from the disabled frame");
         h.focus.current = Some(id);
@@ -2928,14 +2948,14 @@ mod tests {
         let mut h = RevealHarness::new(false, 500.0, 460.0);
         let id = row_id("adaptive-brightness");
         let old = AdaptiveBrightnessControl { on: Some(false), token: (3, false), output: Some(7), disabled: None };
-        h.availability.adaptive = Some(old);
+        h.adaptive = Some(old.clone());
         h.focus.current = Some(id);
         h.frame(0.0, None, false, false);
         let pos = h.focus.focused().expect("settled switch").0.center();
         let input = |pressed| vec![Event::PointerMoved(pos),
             Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
         assert_eq!(h.frame_with_events(0.0, None, false, false, input(true)).2, None);
-        h.availability.adaptive = Some(AdaptiveBrightnessControl { token: (4, false), output: Some(8), ..old });
+        h.adaptive = Some(AdaptiveBrightnessControl { token: (4, false), output: Some(8), ..old });
         assert_eq!(h.frame_with_events(0.0, None, false, false, input(false)).2, None);
         h.frame(0.0, None, false, false);
         assert_eq!(h.frame_with_events(0.0, None, false, false, input(true)).2, None);
@@ -3968,7 +3988,7 @@ mod tests {
             let id = row_id("microphone");
             let mut focus = Focus::default();
             let mut time = 0.0;
-            let mut frame = |m: &QuickSettingsSectionsModel, avail: QuickSettingsAvailability,
+            let mut frame = |m: &QuickSettingsSectionsModel, avail: QuickSettingsAvailability<'_>,
                 endpoint: Option<u64>, events: Vec<Event>, step: i32| {
                 time += 0.025;
                 let mut result = (None, false, false);

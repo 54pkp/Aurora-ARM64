@@ -898,7 +898,7 @@ impl BigPicture {
         (view.generation(),refreshing)
     }
 
-    fn ambient_output_view(&self,_ctx:&egui::Context)->(display_ergonomics::AmbientOutputView,bool){
+    pub(in crate::bigpicture) fn ambient_output_view(&self,_ctx:&egui::Context)->(display_ergonomics::AmbientOutputView,bool){
         use display_ergonomics::AmbientOutputView;
         let wake=current_wake_epoch();
         if self.settings.independent_display_hdr_protection(){
@@ -915,43 +915,107 @@ impl BigPicture {
     }
 }
 
-#[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
-fn ambient_brightness_note(sample:display_ergonomics::AmbientLightView,
-    output:display_ergonomics::AmbientOutputView,
-    pending:bool,unconfirmed:bool,panel_proven:bool,panel_observed:bool,on:bool,enabled:bool)->String{
-    use display_ergonomics::{AmbientIssue,AmbientLightView,AmbientOutputView};
-    // A known terminal sensor result is useful on its own. Never label
-    // permission denial as missing hardware; no inferred ALS capability.
-    let sensor=match sample{
-        AmbientLightView::Pending=>t!("Checking ambient light…").to_owned(),
-        AmbientLightView::Unavailable(AmbientIssue::NoSensor)=>return t!("Ambient light sensor not found").to_owned(),
-        AmbientLightView::Unavailable(AmbientIssue::ServiceNotReady)=>
-            return t!("Unavailable: {reason}", reason = "iio-sensor-proxy"),
-        AmbientLightView::Unavailable(AmbientIssue::Ambiguous)=>return t!("Multiple ambient light sensors").to_owned(),
-        AmbientLightView::Unavailable(AmbientIssue::PermissionDenied)=>return t!("Ambient light sensor access denied").to_owned(),
-        AmbientLightView::Unavailable(AmbientIssue::ReadFailed)=>return t!("Ambient light reading failed").to_owned(),
-        AmbientLightView::Unavailable(AmbientIssue::Stale)=>t!("Ambient light reading unavailable").to_owned(),
-        AmbientLightView::Observed(sample)=>format!("{:.1} lx",sample.lux),
-    };
-    let state=match output {
-        AmbientOutputView::Checking=>t!("Waiting for verified output"),
-        AmbientOutputView::NoManagedChannel=>t!("No managed display control"),
-        AmbientOutputView::Incompatible=>t!("Verified internal SDR display required"),
-        AmbientOutputView::Unconfirmed=>t!("Display readback not confirmed"),
-        AmbientOutputView::Ready(_)=>if pending {t!("Brightness change pending.")}
-            else if unconfirmed {t!("Brightness change not confirmed")}
-            else if !panel_proven && matches!(sample,AmbientLightView::Observed(_)){
-                if panel_observed {t!("Waiting for fresh backlight readback")}
-                else {t!("Direct backlight control unavailable")}
-            }else if !enabled && matches!(sample,AmbientLightView::Observed(_)){
-                t!("Waiting for verified backlight control")
-            }else if on {t!("Current launcher session only")}else{""}
-    };
-    if state.is_empty(){sensor}else if matches!(sample,AmbientLightView::Observed(_)){
-        format!("{sensor} · {state}")
-    }else if output.generation().is_some() {
-        if pending || unconfirmed {format!("{sensor} · {state}")}else{sensor}
-    }else{state.to_owned()}
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl BigPicture {
+    /// One presentation policy for the Display row and QAM. This does not
+    /// grant the ability to turn adaptation on or attest a hardware capability.
+    pub(in crate::bigpicture) fn ambient_brightness_reason(
+        sample: display_ergonomics::AmbientLightView,
+        output: display_ergonomics::AmbientOutputView,
+        pending: bool,
+        unconfirmed: bool,
+        panel_proven: bool,
+        panel_observed: bool,
+        enabled: bool,
+    ) -> Option<std::borrow::Cow<'static, str>> {
+        use std::borrow::Cow::{Borrowed, Owned};
+        use display_ergonomics::{AmbientIssue, AmbientLightView, AmbientOutputView};
+
+        // Definite sensor failures are useful independently of output.
+        // Pending and stale are not definite failures and must not mask
+        // an incompatible or unconfirmed output.
+        if let AmbientLightView::Unavailable(issue) = sample {
+            match issue {
+                AmbientIssue::NoSensor => return Some(Borrowed(t!("Ambient light sensor not found"))),
+                AmbientIssue::ServiceNotReady =>
+                    return Some(Owned(t!("Unavailable: {reason}", reason = "iio-sensor-proxy"))),
+                AmbientIssue::Ambiguous => return Some(Borrowed(t!("Multiple ambient light sensors"))),
+                AmbientIssue::PermissionDenied => return Some(Borrowed(t!("Ambient light sensor access denied"))),
+                AmbientIssue::ReadFailed => return Some(Borrowed(t!("Ambient light reading failed"))),
+                AmbientIssue::Stale => {}
+            }
+        }
+        let reason = match output {
+            AmbientOutputView::Checking => t!("Waiting for verified output"),
+            AmbientOutputView::NoManagedChannel => t!("No managed display control"),
+            AmbientOutputView::Incompatible => t!("Verified internal SDR display required"),
+            AmbientOutputView::Unconfirmed => t!("Display readback not confirmed"),
+            AmbientOutputView::Ready(_) => {
+                if pending {
+                    t!("Brightness change pending.")
+                } else if unconfirmed {
+                    t!("Brightness change not confirmed")
+                } else {
+                    match sample {
+                        AmbientLightView::Pending => t!("Checking ambient light…"),
+                        AmbientLightView::Unavailable(_) => t!("Ambient light reading unavailable"),
+                        AmbientLightView::Observed(_) if !panel_proven && panel_observed =>
+                            t!("Waiting for fresh backlight readback"),
+                        AmbientLightView::Observed(_) if !panel_proven =>
+                            t!("Direct backlight control unavailable"),
+                        AmbientLightView::Observed(_) if !enabled =>
+                            t!("Waiting for verified backlight control"),
+                        AmbientLightView::Observed(_) => return None,
+                    }
+                }
+            }
+        };
+        Some(Borrowed(reason))
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn ambient_brightness_note(
+    sample: display_ergonomics::AmbientLightView,
+    output: display_ergonomics::AmbientOutputView,
+    pending: bool,
+    unconfirmed: bool,
+    panel_proven: bool,
+    panel_observed: bool,
+    on: bool,
+    enabled: bool,
+) -> String {
+    use display_ergonomics::AmbientLightView;
+    let reason = BigPicture::ambient_brightness_reason(
+        sample, output, pending, unconfirmed, panel_proven, panel_observed, enabled,
+    );
+    if let AmbientLightView::Observed(sample) = sample {
+        let lux = format!("{:.1} lx", sample.lux);
+        if let Some(reason) = reason {
+            format!("{lux} · {reason}")
+        } else if on {
+            format!("{lux} · {}", t!("Current launcher session only"))
+        } else {
+            lux
+        }
+    } else {
+        reason.map_or_else(String::new, std::borrow::Cow::into_owned)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn apply_display_ambient_toggle(
+    painted: (u64, bool),
+    current: (u64, bool),
+    painted_output: Option<u64>,
+    live_output: Option<u64>,
+    checked: impl FnOnce(Option<u64>, (u64, bool)) -> bool,
+) -> bool {
+    // Turning off does not require an output to remain available. It still
+    // cannot touch another mode generation, even when that generation is On.
+    painted == current
+        && (painted.1 || live_output.is_some() && live_output == painted_output)
+        && checked(live_output, painted)
 }
 
 #[cfg(any(test,all(target_os="linux",target_arch="aarch64")))]
@@ -979,6 +1043,7 @@ fn ambient_brightness_row(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->R
     let view=owner.map(|owner|bp.system.ambient_view(owner,output));
     let on=view.is_some_and(|v|v.on);
     let enabled=view.is_some_and(|v|v.enabled);
+    let painted_mode=view.map(|v|v.mode_token);
     let note=match (session,evidence,view) {
         (Err(issue),_,_)=>{
             let issue=if crate::bigpicture::qa_state::ui_enabled(ctx){
@@ -996,10 +1061,14 @@ fn ambient_brightness_row(bp:&mut BigPicture,f:&mut Frame,ctx:&egui::Context)->R
             if !enabled || ctx.will_discard() || ctx.current_pass_index()!=0
                 || !matches!(bp.page(),Page::Settings) || !bp.settings.is_section(DISPLAY)
                 || bp.ambient_owner(f.app,ctx)!=owner {return;}
-            let Some(owner)=owner else{return;};
-            let live_output=bp.ambient_output_generation(ctx);
-            if !on && (live_output.is_none() || live_output!=output){return;}
-            let _=bp.system.set_ambient_session(owner,live_output,on,ctx);
+            let (Some(owner), Some(painted_mode)) = (owner, painted_mode) else { return; };
+            let live_output = bp.ambient_output_generation(ctx);
+            let current_mode = bp.system.ambient_view(owner, live_output).mode_token;
+            if !apply_display_ambient_toggle(painted_mode, current_mode, output, live_output,
+                |output, token| bp.system.set_qam_ambient_session(owner, output, token, ctx))
+            {
+                ctx.request_repaint();
+            }
         }))
 }
 
@@ -1043,6 +1112,69 @@ fn w52_ambient_native_row_uses_real_lux_pending_and_disabled_cause() {
         if !editable {assert!(matches!(&actions[..],[Action::Toast(text)] if text==&actual));}
         else{assert!(actions.is_empty());}
     }
+}
+
+#[cfg(test)]
+#[test]
+fn m30zw_qam_and_display_share_adaptive_disabled_reason_matrix() {
+    use display_ergonomics::{AmbientIssue as Issue, AmbientLightView as Light, AmbientOutputView as Out, AmbientSnapshot};
+    let lux = Light::Observed(AmbientSnapshot { lux: 3.5, sampled_at: std::time::Instant::now(),
+        source_generation: 1, suggested_percent: None });
+    let service = t!("Unavailable: {reason}", reason = "iio-sensor-proxy");
+    for (sample, output, pending, unconfirmed, panel_proven, panel_observed, expected) in [
+        (Light::Unavailable(Issue::NoSensor), Out::Ready(7), false, false, false, false,
+            t!("Ambient light sensor not found")),
+        (Light::Unavailable(Issue::PermissionDenied), Out::Incompatible, false, false, false, false,
+            t!("Ambient light sensor access denied")),
+        (Light::Unavailable(Issue::ServiceNotReady), Out::Ready(7), false, false, false, false,
+            service.as_str()),
+        (Light::Unavailable(Issue::Ambiguous), Out::Ready(7), false, false, false, false,
+            t!("Multiple ambient light sensors")),
+        (Light::Unavailable(Issue::ReadFailed), Out::Ready(7), false, false, false, false,
+            t!("Ambient light reading failed")),
+        (lux, Out::Incompatible, false, false, true, true, t!("Verified internal SDR display required")),
+        (lux, Out::NoManagedChannel, false, false, true, true, t!("No managed display control")),
+        (lux, Out::Unconfirmed, false, false, true, true, t!("Display readback not confirmed")),
+        (Light::Pending, Out::Incompatible, true, false, false, false, t!("Verified internal SDR display required")),
+        (Light::Pending, Out::NoManagedChannel, false, true, false, false, t!("No managed display control")),
+        (Light::Pending, Out::Ready(7), false, false, true, true, t!("Checking ambient light…")),
+        (lux, Out::Ready(7), false, false, false, false, t!("Direct backlight control unavailable")),
+        (lux, Out::Ready(7), false, false, false, true, t!("Waiting for fresh backlight readback")),
+        (lux, Out::Ready(7), true, true, true, true, t!("Brightness change pending.")),
+        (lux, Out::Ready(7), false, true, true, true, t!("Brightness change not confirmed")),
+    ] {
+        let qam_reason = BigPicture::ambient_brightness_reason(
+            sample, output, pending, unconfirmed, panel_proven, panel_observed, false,
+        ).expect("concrete cause for disabled row");
+        assert_eq!(qam_reason.as_ref(), expected);
+        let display_note = ambient_brightness_note(
+            sample, output, pending, unconfirmed, panel_proven, panel_observed, false, false,
+        );
+        assert_eq!(display_note.strip_prefix("3.5 lx · ").unwrap_or(&display_note), expected);
+    }
+    assert!(BigPicture::ambient_brightness_reason(lux, Out::Ready(7), false, false, true, true, true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn m30zw_display_rejects_stale_adaptive_mode_token_even_when_both_generations_are_on() {
+    let stale_on = (8, true);
+    let new_on = (10, true);
+    let never = |_, _| panic!("a stale paint or changed enable output must never reach the setter");
+    assert!(!apply_display_ambient_toggle(stale_on, new_on, Some(7), Some(7), never));
+    assert!(!apply_display_ambient_toggle((8, false), (10, false), Some(7), Some(7), never));
+    assert!(!apply_display_ambient_toggle((10, false), (10, false), Some(7), Some(9), never));
+    assert!(!apply_display_ambient_toggle((10, false), (10, false), None, None, never));
+    assert!(apply_display_ambient_toggle(new_on, new_on, Some(7), None, |output, token| {
+        assert_eq!((output, token), (None, new_on));
+        true
+    }));
+    assert!(apply_display_ambient_toggle((10, false), (10, false), Some(7), Some(7), |output, token| {
+        assert_eq!((output, token), (Some(7), (10, false)));
+        true
+    }));
+    assert!(!apply_display_ambient_toggle(new_on, new_on, Some(7), Some(7), |_, _| false),
+        "the final checked setter can still reject a race after the Display witness");
 }
 
 #[cfg(test)]

@@ -15486,8 +15486,8 @@ fn steam_quick_settings_rows(
             // The drawer never starts a sensor probe or a hardware writer.
             let stamp = (ctx.cumulative_frame_nr(), ctx.cumulative_pass_nr(), drawer_instance, drawer_visit);
             ctx.data_mut(|d| d.insert_temp(ambient_qam_frame_key(), stamp));
-            let output = bp.ambient_output_generation(&ctx);
-            (owner, output, bp.system.ambient_view(owner, output))
+            let (output, _) = bp.ambient_output_view(&ctx);
+            (owner, output, bp.system.ambient_view(owner, output.generation()))
         });
     #[cfg(target_os = "linux")]
     let view_scale_visit = (drawer_instance, drawer_visit);
@@ -15711,6 +15711,16 @@ fn steam_quick_settings_rows(
         && login != 0 && f.app.state.launching.is_none()
         && !f.app.login.cancelling && f.app.login.signing_in.is_none()
         && native_qam_uncovered(bp, &ctx);
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let adaptive = ambient.map(|(_, output, view)| quick_settings::AdaptiveBrightnessControl {
+        on: (view.on || view.enabled).then_some(view.on),
+        token: view.mode_token,
+        output: output.generation(),
+        disabled: if view.enabled { None } else {
+            BigPicture::ambient_brightness_reason(view.sample, output, view.pending, view.unconfirmed,
+                view.panel_proven, view.panel_observed, view.enabled)
+        },
+    });
     let availability = QuickSettingsAvailability {
         airplane_disabled, wifi_disabled, bluetooth_disabled, bluetooth_navigation_available,
         audio_navigation_available,
@@ -15724,18 +15734,7 @@ fn steam_quick_settings_rows(
         microphone_muted: None,
         night_mode_disabled, night_interaction, auto_scale_disabled,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        adaptive: ambient.map(|(_, output, view)| quick_settings::AdaptiveBrightnessControl {
-            on: (view.on || view.enabled).then_some(view.on),
-            token: view.mode_token,
-            output,
-            disabled: (!view.enabled).then_some(if sys.controls.pending_light {
-                t!("Brightness change pending.")
-            } else if matches!(view.sample, super::system::display_ergonomics::AmbientLightView::Pending) {
-                t!("Checking ambient light…")
-            } else {
-                t!("Readback unavailable")
-            }),
-        }),
+        adaptive: adaptive.as_ref(),
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         adaptive: None,
     };
@@ -16181,7 +16180,7 @@ fn steam_quick_settings_rows(
                 && ctx.current_pass_index() == 0 && bp.ambient_owner(f.app, &ctx) == Some(owner)
             {
                 let output = bp.ambient_output_generation(&ctx);
-                if (view.on || output.is_some() && output == shown_output)
+                if (view.on || output.is_some() && output == shown_output.generation())
                     && bp.system.set_qam_ambient_session(owner, output, view.mode_token, &ctx)
                 {
                     play_sound(&ctx, bp, f, Cue::Confirm);
