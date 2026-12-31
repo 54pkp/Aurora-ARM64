@@ -155,6 +155,23 @@ fn copy_epoch<V: PartialEq>(previous: Option<&(u64, u64, V)>, frame: u64, volume
     }).map_or(frame, |(_, first, _)| *first)
 }
 
+fn can_activate(bp: &BigPicture, ui: &Ui, stable: bool, exiting: bool) -> bool {
+    stable && ui.is_enabled() && !bp.focus.moved && !exiting
+        && super::handoff::focused(ui.ctx())
+        && !bp.launch_overlay_blocks_background()
+        && bp.menu.is_none() && bp.quick_access.is_none()
+        && !bp.osk_open() && !bp.cloud_conflict.is_open() && !bp.pin_modal_open()
+        && !bp.is_lock_screen_active() && !bp.activate_product.is_open()
+        && bp.game_gear_menu.is_none() && bp.library_filter_drawer.is_none()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+}
+
+// Recheck pass validity after the actual row painter as well as at entry.
+fn row_activated(bp: &BigPicture, ui: &Ui, can_activate: bool, activated: bool) -> bool {
+    can_activate && activated && !bp.focus.moved && ui.is_enabled()
+        && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
+}
+
 pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> Option<f32> {
     let id = match bp.page() {
         Page::Game(id)
@@ -240,9 +257,10 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             t!("Only one copy is listed. Select it or reconnect the other drive and recheck storage."),
             w::font(19.0 * s), f.t.text, width, usize::MAX).bottom() + 16.0 * s;
     }
+    let mut can_activate = can_activate(bp, ui, stable, f.app.exiting);
     let back = Id::unique(("slot-back", owner, id));
     bp.preferred = Some(back);
-    if screens::compact_row(
+    let hit = screens::compact_row(
         bp,
         ui,
         f,
@@ -251,18 +269,12 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
         icons::X,
         t!("Back"),
         "",
-    )
-    .activated
-    {
+    );
+    if row_activated(bp, ui, can_activate, hit.activated) {
         bp.back(f.now);
         return Some(y - top + 80.0 * s);
     }
     y += 76.0 * s;
-    let mut can_activate = stable && ui.is_enabled() && !bp.focus.moved && !f.app.exiting
-        && super::handoff::focused(ui.ctx())
-        && !bp.launch_dialog
-        && bp.menu.is_none()
-        && bp.quick_access.is_none();
     if owner != 0 && f.app.state.phase == client::state::Phase::LoggedIn
         && f.app.local.steam_root.is_absolute() && client::store::preview_root().is_none()
     {
@@ -273,7 +285,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             icons::DRIVES, t!("Recheck storage"), "",
         );
         y += 76.0 * s;
-        if refresh.activated && can_activate {
+        if row_activated(bp, ui, can_activate, refresh.activated) {
             can_activate = false;
             ui.ctx().data_mut(|data| {
                 for game in local::odin_verify::manual_targets(id, &f.app.local.installations) {
@@ -328,7 +340,7 @@ pub(super) fn gate(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) ->
             &size,
         );
         y += 80.0 * s;
-        if hit.activated && can_activate && shown {
+        if row_activated(bp, ui, can_activate, hit.activated) && shown {
             bp.focus.pause_frame();
             bp.focus.current = None;
             if volume.check_launch(&game.install_dir).is_ok() {
@@ -422,6 +434,88 @@ mod tests {
         slot.retire();
         assert!(slot.active(42));
         assert!(slot.resolve(42, 7, &[b], scan).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_slot_gate_fences_back_and_copy_activation_on_first_frame_and_under_guide_or_launch_modal() {
+    use super::focus::Place;
+    // Run the same copy_epoch, activation gate and Focus::item hit producer
+    // that compact_row uses. No real drive, app launch, or ReloadLocal is needed
+    // to test admission to Back/Recheck/copy actions.
+    for lang in ["en-US", "zh-CN"] {
+        for zoom in [1.0_f32, 1.5] {
+            for (index, label) in ["Back", "Recheck storage", "Installed"].into_iter().enumerate() {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                ctx.set_zoom_factor(zoom);
+                ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+                let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0) / zoom);
+                let row = Rect::from_min_size(pos2(28.0, 70.0 + 76.0 * index as f32), vec2(300.0, 58.0));
+                let key = Id::new(("w53-slot-action", index));
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.focus.current = Some(key);
+                let keys = vec![key];
+                let mut old = None;
+                let pointer = |pressed| egui::Event::PointerButton {
+                    pos: row.center(), button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                for (n, case) in ["first", "warm", "guide-down", "guide-up",
+                    "launch-down", "launch-up", "unfocused", "disabled", "moved",
+                    "exiting", "discard", "warm", "fresh"].into_iter().enumerate() {
+                    bp.guide_chord_sheet = case.starts_with("guide-");
+                    bp.launch_dialog = case.starts_with("launch-");
+                    let events = if case.ends_with("-down") {
+                        vec![egui::Event::PointerMoved(row.center()), pointer(true)]
+                    } else if case.ends_with("-up") {
+                        vec![pointer(false)]
+                    } else { Vec::new() };
+                    let mut admissions = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), time: Some(1.0 + n as f64 / 10.0),
+                        events, focused: case != "unfocused", ..Default::default()
+                    }, |ui| {
+                        let frame = ctx.cumulative_frame_nr();
+                        let first = copy_epoch(old.as_ref(), frame, &keys);
+                        old = Some((frame, first, keys.clone()));
+                        let stable = frame > first;
+                        if case == "disabled" { ui.disable(); }
+                        bp.focus.begin(ui, None, case != "warm");
+                        if case == "moved" { bp.focus.moved = true; }
+                        let admitted = can_activate(&bp, ui, stable, case == "exiting");
+                        let hit = bp.focus.item(ui, key, row, ui.clip_rect(), Place::Page);
+                        ui.painter().text(row.center(), egui::Align2::CENTER_CENTER,
+                            i18n::tr_for_code(lang, label), egui::FontId::proportional(18.0),
+                            egui::Color32::WHITE);
+                        // Discard after entry, before consuming the actual row hit.
+                        if case == "discard" && ctx.current_pass_index() == 0 {
+                            ctx.request_discard("w53 slot stale sizing pass");
+                        }
+                        let active = row_activated(&bp, ui, admitted, hit.activated);
+                        admissions.push((ctx.current_pass_index(), ctx.will_discard(), admitted, active));
+                        bp.focus.end(&[key], key);
+                    });
+                    textures.finish(&mut out);
+                    if case == "fresh" {
+                        assert!(admissions.iter().any(|(_, _, permitted, hit)| *permitted && *hit), "{label} did not accept fresh A");
+                    } else {
+                        assert!(admissions.iter().all(|(_, _, _, hit)| !*hit), "{label}: {case}");
+                    }
+                    if matches!(case, "first" | "guide-down" | "guide-up" | "launch-down" | "launch-up"
+                        | "unfocused" | "disabled" | "moved" | "exiting") {
+                        assert!(admissions.iter().all(|(_, _, permitted, _)| !*permitted), "{case}");
+                    }
+                    if case == "discard" {
+                        assert!(admissions.iter().any(|(_, discarded, _, _)| *discarded));
+                        assert!(admissions.iter().any(|(pass, _, permitted, _)| *pass > 0 && !*permitted));
+                    }
+                }
+            }
+        }
     }
 }
 
