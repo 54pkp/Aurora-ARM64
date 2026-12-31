@@ -1373,15 +1373,15 @@ pub(crate) struct RecentBadgeState {
 }
 
 impl RecentBadgeState {
-    fn focused_layout(self, card: Rect, unit: f32) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
+    fn focused_layout_with_compatibility(self, card: Rect, unit: f32, right_mark: bool) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
         let pair = focused_badge_shell(card, unit);
         let controller = left_badge_rect(pair, unit);
-        let steam_os = right_badge_rect(pair, unit);
-        match (self.controller_full, self.steam_os_compatible) {
+        let compatibility = right_badge_rect(pair, unit);
+        match (self.controller_full, right_mark) {
             (false, false) => None,
-            (true, true) => Some((pair, Some(controller), Some(steam_os))),
+            (true, true) => Some((pair, Some(controller), Some(compatibility))),
             (show_controller, _) => {
-                let icon = if show_controller { controller } else { steam_os };
+                let icon = if show_controller { controller } else { compatibility };
                 let width = icon.width() + 9.0 * unit;
                 let shell = Rect::from_min_max(pos2(pair.right() - width, pair.top()), pair.max);
                 let icon = icon.translate(vec2(shell.center().x - icon.center().x, 0.0));
@@ -1390,12 +1390,26 @@ impl RecentBadgeState {
         }
     }
 
+    #[cfg(test)]
+    fn focused_layout(self, card: Rect, unit: f32) -> Option<(Rect, Option<Rect>, Option<Rect>)> {
+        self.focused_layout_with_compatibility(card, unit, self.steam_os_compatible)
+    }
     /// Leave room for the existing live status badges without relabeling
     /// them or covering them with a controller/SteamOS indication.
     #[cfg(test)]
     pub(crate) fn focused_right_reserve(self, card: Rect, unit: f32) -> f32 {
         self.focused_layout(card, unit).map_or(0.0, |(shell, _, _)| card.right() - shell.left())
     }
+}
+
+/// Explicit Deck metadata for the live Library, independent of SteamOS proof.
+/// Kept out of RecentBadgeState, also used by the standalone headless painter.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LibraryDeckMark {
+    Verified,
+    Playable,
+    Unsupported,
 }
 
 pub(crate) struct RecentCardDecor<'a> {
@@ -1413,7 +1427,7 @@ pub(crate) fn paint_recent_card_decorations(p: &Painter, card: Rect, unit: f32, 
 /// A confirmed Deck result is not a SteamOS compatibility result. Render its
 /// own status in the same shell without promoting it to the SteamOS flag.
 pub(crate) fn paint_live_card_decorations(
-    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<LibraryDeckMark>,
 ) {
     paint_library_card_decorations(p, card, unit, decor, deck_status, false, false);
 }
@@ -1439,7 +1453,7 @@ pub(super) fn download_ring_rect(card: Rect, s: f32) -> Rect {
 /// Recent/headless badge state or applying the focus transform twice.
 pub(super) fn paint_library_card_decorations(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
-    deck_status: Option<bool>, demo: bool, already_raster: bool,
+    deck_status: Option<LibraryDeckMark>, demo: bool, already_raster: bool,
 ) {
     paint_library_card_decorations_with_download(p, card, unit, decor, deck_status, demo, None, already_raster);
 }
@@ -1451,7 +1465,7 @@ pub(super) fn paint_library_card_decorations(
 #[allow(dead_code)]
 pub(super) fn paint_library_card_decorations_with_download(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
-    deck_status: Option<bool>, demo: bool, download: Option<DownloadRingBadge>, already_raster: bool,
+    deck_status: Option<LibraryDeckMark>, demo: bool, download: Option<DownloadRingBadge>, already_raster: bool,
 ) {
     let card = if decor.focused && !already_raster {
         super::library_material_paint::focused_compositor_rect(card, p.pixels_per_point())
@@ -1463,23 +1477,22 @@ pub(super) fn paint_library_card_decorations_with_download(
 /// artwork raster. Applying the Recent compositor a second time would shift
 /// the compatibility/count badges and date relative to the cover.
 pub(super) fn paint_raster_card_decorations(
-    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<bool>,
+    p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>, deck_status: Option<LibraryDeckMark>,
 ) {
     paint_raster_card_decorations_inner(p, card, unit, decor, deck_status, false, None);
 }
 
 fn paint_raster_card_decorations_inner(
     p: &Painter, card: Rect, unit: f32, decor: RecentCardDecor<'_>,
-    deck_status: Option<bool>, demo: bool, download: Option<DownloadRingBadge>,
+    deck_status: Option<LibraryDeckMark>, demo: bool, download: Option<DownloadRingBadge>,
 ) {
     if !card.is_finite() || !card.is_positive() || !unit.is_finite() || unit <= 0.0 { return; }
     if decor.focused && let Some(rim) = decor.rim {
         paint_recent_focus_rim(p, card, unit, rim);
     }
-    let layout = RecentBadgeState {
-        steam_os_compatible: decor.badges.steam_os_compatible || deck_status.is_some(),
-        ..decor.badges
-    };
+    // One existing compatibility cell. Real SteamOS proof takes precedence;
+    // a Deck mark can occupy that cell, but never sets the SteamOS flag.
+    let right_mark = decor.badges.steam_os_compatible || deck_status.is_some();
     // Consume the exact visible art once, regardless of whether this card
     // has compatibility badges. Mere overlap with another scrolled card's
     // shell must never authorize sampling that card's texture.
@@ -1516,8 +1529,8 @@ fn paint_raster_card_decorations_inner(
     let badge_unit = bounded_badge_unit(
         badge_frame,
         unit,
-        decor.focused && (layout.controller_full || layout.steam_os_compatible),
-        layout.group_count.is_some_and(|n| n >= 2),
+        decor.focused && (decor.badges.controller_full || right_mark),
+        decor.badges.group_count.is_some_and(|n| n >= 2),
         download.is_some(),
         demo,
     );
@@ -1525,7 +1538,7 @@ fn paint_raster_card_decorations_inner(
         paint_download_ring(&badge_painter, badge_frame, badge_unit, decor.focused, ring);
     }
     if decor.focused && badge_clip.is_positive()
-        && let Some((shell, controller, steam_os)) = layout.focused_layout(badge_frame, badge_unit)
+        && let Some((shell, controller, compatibility)) = decor.badges.focused_layout_with_compatibility(badge_frame, badge_unit, right_mark)
         && shell.intersect(badge_clip).is_positive()
     {
         let p = &badge_painter;
@@ -1571,17 +1584,11 @@ fn paint_raster_card_decorations_inner(
         if let Some(icon) = controller {
             paint_aa_badge(controller_mesh, icon, CONTROLLER_FULL_COLOR, 0.78);
         }
-        if let Some(icon) = steam_os {
-            if decor.badges.steam_os_compatible || deck_status == Some(true) {
+        if let Some(icon) = compatibility {
+            if decor.badges.steam_os_compatible {
                 paint_aa_badge(compatible_mesh, icon, STEAMOS_COMPAT_COLOR, 0.88);
-            } else {
-                let center = icon.center();
-                let radius = 9.0 * unit;
-                let ink = Color32::from_rgb(220,222,223);
-                p.circle_stroke(center, radius, Stroke::new(1.5*unit, ink));
-                p.circle_filled(center - vec2(0., 3.5*unit), unit, ink);
-                p.line_segment([center - vec2(0., 0.5*unit), center + vec2(0., 4.*unit)],
-                    Stroke::new(1.5*unit,ink));
+            } else if let Some(deck) = deck_status {
+                paint_library_deck_mark(p, icon, unit, deck);
             }
         }
     }
@@ -1590,6 +1597,33 @@ fn paint_raster_card_decorations_inner(
     }
     if decor.reserve_date_strip || decor.date.is_some() {
         paint_recent_date_strip(p, card, decor.focused, unit, decor.date);
+    }
+}
+
+/// Use the same three status symbols and palette as the Deck detail panel:
+/// a green check, amber info, or red warning. None uses the SteamOS SVG.
+fn paint_library_deck_mark(p: &Painter, icon: Rect, unit: f32, deck: LibraryDeckMark) {
+    let center = icon.center();
+    let at = |x, y| center + vec2(x, y) * unit;
+    match deck {
+        LibraryDeckMark::Verified => {
+            p.add(egui::Shape::line(vec![at(-7.0, 0.0), at(-2.5, 4.5), at(7.0, -5.0)],
+                Stroke::new(2.2 * unit, SpPalette::PLAY_GREEN)));
+        }
+        LibraryDeckMark::Playable => {
+            let ink = SpPalette::AMBER;
+            let stroke = Stroke::new(1.5 * unit, ink);
+            p.circle_stroke(center, 8.0 * unit, stroke);
+            p.circle_filled(at(0.0, -3.4), unit, ink);
+            p.line_segment([at(0.0, -0.2), at(0.0, 4.2)], stroke);
+        }
+        LibraryDeckMark::Unsupported => {
+            let ink = SpPalette::DESTRUCTIVE_RED;
+            let stroke = Stroke::new(1.6 * unit, ink);
+            p.add(egui::Shape::closed_line(vec![at(0.0, -8.0), at(8.4, 6.0), at(-8.4, 6.0)], stroke));
+            p.line_segment([at(0.0, -2.6), at(0.0, 1.0)], stroke);
+            p.circle_filled(at(0.0, 3.5), 0.8 * unit, ink);
+        }
     }
 }
 
@@ -2592,7 +2626,7 @@ mod tests {
                                 date: None,
                                 reserve_date_strip: false,
                             },
-                            Some(true),
+                            Some(LibraryDeckMark::Verified),
                             true,
                             Some(download),
                             true,

@@ -6186,10 +6186,11 @@ struct LiveLibraryBadges {
 /// rows never show a guessed count or progress, and installation does not imply compatibility.
 fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleItem) -> LiveLibraryBadges {
     let group_count = u8::try_from(item.family_copy_count(state)).ok().filter(|&n| n >= 2);
-    let steam_os_compatible = !item.soundtrack
+    let steam_os_compatible = !item.soundtrack && item.app_id != 0
+        && !model::art::is_shortcut_app_id(item.app_id)
         && state
             .and_then(|s| s.apps.as_ref()?.get(&item.app_id))
-            .is_some_and(|o| o.steamos_compat == 2);
+            .is_some_and(|o| o.app_id == item.app_id && o.steamos_compat == 2);
     // Steam's real DemoBanner requires typed demo metadata and a parent.
     // A cached title, install bit, non-Steam shortcut or old account row is
     // not that evidence. The catalogue witness is read-only: never used to
@@ -6230,11 +6231,14 @@ fn live_card_badges(state: Option<&client::state::State>, item: &LibraryCapsuleI
     }
 }
 
-fn live_deck_status(item: &LibraryCapsuleItem) -> Option<bool> {
-    if item.soundtrack { return None; }
+fn live_deck_status(item: &LibraryCapsuleItem) -> Option<gallery_paint::LibraryDeckMark> {
+    if item.soundtrack || item.app_id == 0 || model::art::is_shortcut_app_id(item.app_id) {
+        return None;
+    }
     match item.deck_badge {
-        CapsuleDeckBadge::Verified => Some(true),
-        CapsuleDeckBadge::Playable | CapsuleDeckBadge::Unsupported => Some(false),
+        CapsuleDeckBadge::Verified => Some(gallery_paint::LibraryDeckMark::Verified),
+        CapsuleDeckBadge::Playable => Some(gallery_paint::LibraryDeckMark::Playable),
+        CapsuleDeckBadge::Unsupported => Some(gallery_paint::LibraryDeckMark::Unsupported),
         CapsuleDeckBadge::None => None,
     }
 }
@@ -18015,6 +18019,215 @@ mod tests {
                 assert!(!txt.eq_ignore_ascii_case("Play"));
                 assert!(!txt.eq_ignore_ascii_case("Uninstall"));
             }
+        }
+    }
+
+
+    #[test]
+    fn w53_library_focused_badges_distinguish_deck_from_steamos_across_cover_states() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        const A: AppId = 4_291_530;
+        const B: AppId = 4_291_531;
+        const C: AppId = 4_291_532;
+        const NONE: u8 = 0;
+        const STEAMOS: u8 = 1;
+        const VERIFIED: u8 = 2;
+        const PLAYABLE: u8 = 4;
+        const UNSUPPORTED: u8 = 8;
+
+        fn mark(color: Color32) -> u8 {
+            // SteamOS keeps the existing sheen/AA, so its blue may be
+            // premultiplied. Deck's clean-room strokes use the detail colors.
+            if color == SpPalette::PLAY_GREEN { VERIFIED }
+            else if color == SpPalette::AMBER { PLAYABLE }
+            else if color == SpPalette::DESTRUCTIVE_RED { UNSUPPORTED }
+            else if color.b() > color.r().saturating_add(45)
+                && color.g() > color.r().saturating_add(20) { STEAMOS }
+            else { NONE }
+        }
+
+        fn corner(rect: Rect) -> Rect {
+            // Relative to the interactive tile, including the focus raster
+            // overhang. Left copy count and top-right downloads are excluded.
+            Rect::from_min_max(rect.center(), rect.max + vec2(20.0, 20.0))
+        }
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5] {
+                    for tab in [LibraryTab::AllGames, LibraryTab::Installed] {
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        let (cover, waiting) = install_fixture_covers(&ctx, &[
+                            (A, FixtureArt::Ready, FixtureArt::Missing),
+                            (B, FixtureArt::PendingThenReady, FixtureArt::Missing),
+                            (C, FixtureArt::Missing, FixtureArt::Missing),
+                        ]);
+                        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+                        let view = Rect::from_min_max(pos2(0.0, 60.0), pos2(1600.0, 930.0));
+                        let theme = Theme::midnight();
+                        let mut model = sample_model(tab);
+                        model.games.truncate(3);
+                        for (i, item) in model.games.iter_mut().enumerate() {
+                            let app_id = [A, B, C][i];
+                            item.app_id = app_id;
+                            item.focus_id = Id::new(("w53-library-proof", app_id));
+                            item.title = if lang == i18n::Lang::SimplifiedChinese {
+                                ["甲", "乙", "丙"][i].into()
+                            } else { ["Alpha", "Beta", "Gamma"][i].into() };
+                            item.installed = true;
+                            item.running = false;
+                            item.update_pending = false;
+                            item.full_controller = i == 0;
+                        }
+                        let mut state = client::state::State::default();
+                        state.apply(&client::Event::LoggedIn { steam_id: 7, account: "w53-fixture".into() });
+                        state.apply(&client::Event::Link(client::Link::Online));
+                        state.apply(&client::Event::Apps(vec![
+                            model::OwnedApp { app_id: A, steamos_compat: 1, ..Default::default() },
+                            model::OwnedApp { app_id: B, steamos_compat: 2, ..Default::default() },
+                            model::OwnedApp { app_id: C, steamos_compat: 0, ..Default::default() },
+                        ]));
+
+                        let mut bp = BigPicture::default();
+                        bp.tab = Tab::Library;
+                        bp.stack.clear();
+
+                        let mut frame = |bp: &mut BigPicture, model: &LibraryModel, state: &client::state::State,
+                                         focus_app, expected, expected_art: Option<FixtureArt>, events| {
+                            let item = model.games.iter().find(|item| item.app_id == focus_app).unwrap();
+                            bp.focus.current = Some(item.focus_id);
+                            let mut action = None;
+                            let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+                            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                            let mut out = ctx.run_ui(input, |ui| {
+                                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                                child.set_clip_rect(view);
+                                bp.focus.begin(&child, None, false);
+                                bp.focus.changed_at = -1.0;
+                                let mut input = base_draw_input(view, &theme);
+                                input.scale = scale;
+                                input.family_state = Some(state);
+                                action = draw_inner(bp, &mut child, input, model).1;
+                            });
+                            textures.finish(&mut out);
+                            assert_eq!(bp.focus.current, Some(item.focus_id), "{tab:?} {lang:?} {scale} {focus_app}");
+                            let shapes = flatten_clipped_shapes(&out.shapes);
+                            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+
+                            for row in &model.games {
+                                let rect = ctx.read_response(row.focus_id).expect("real capsule hit").interact_rect;
+                                let roi = corner(rect);
+                                let mut raw = NONE;
+                                let mut green_check = false;
+                                let mut amber_info = false;
+                                let mut red_warning = false;
+                                let mut controller = false;
+                                for shape in &shapes {
+                                    let bounds = shape.visual_bounding_rect();
+                                    if !roi.contains(bounds.center())
+                                        || bounds.width() > 48.0 || bounds.height() > 48.0 { continue; }
+                                    match shape {
+                                        Shape::Mesh(m) => {
+                                            raw |= m.vertices.iter().fold(NONE, |bits, v| bits | mark(v.color));
+                                            controller |= m.vertices.iter().any(|v| v.color.r() >= 180
+                                                && v.color.r().abs_diff(v.color.g()) <= 5
+                                                && v.color.r().abs_diff(v.color.b()) <= 5);
+                                        }
+                                        Shape::Path(p) => {
+                                            if let egui::epaint::ColorMode::Solid(ink) = p.stroke.color {
+                                                raw |= mark(ink);
+                                                green_check |= ink == SpPalette::PLAY_GREEN && !p.closed && p.points.len() == 3;
+                                                red_warning |= ink == SpPalette::DESTRUCTIVE_RED && p.closed && p.points.len() == 3;
+                                            }
+                                        }
+                                        Shape::Circle(c) => {
+                                            raw |= mark(c.stroke.color) | mark(c.fill);
+                                            amber_info |= c.stroke.color == SpPalette::AMBER && c.fill == Color32::TRANSPARENT;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let mut tessellated = NONE;
+                                for part in &meshes {
+                                    if let egui::epaint::Primitive::Mesh(m) = &part.primitive
+                                        && m.texture_id == egui::TextureId::Managed(0)
+                                    {
+                                        tessellated |= m.vertices.iter().filter(|v| roi.contains(v.pos))
+                                            .fold(NONE, |bits, v| bits | mark(v.color));
+                                    }
+                                }
+                                let focused = row.app_id == focus_app;
+                                let want = if focused { expected } else { NONE };
+                                assert_eq!((raw, tessellated), (want, want),
+                                    "{tab:?} {scale} {lang:?} focus={focus_app} row={}", row.app_id);
+                                assert_eq!(controller, focused && row.full_controller);
+                                assert_eq!((green_check, amber_info, red_warning),
+                                    (want == VERIFIED, want == PLAYABLE, want == UNSUPPORTED));
+                                if focused && let Some(art) = expected_art {
+                                    let picture = shapes.iter().any(|s| s.texture_id() == cover.id()
+                                        && s.visual_bounding_rect().contains(rect.center()));
+                                    let title = shapes.iter().any(|s| matches!(s, Shape::Text(t)
+                                        if t.galley.text() == row.title && rect.contains(t.pos)));
+                                    assert_eq!(picture, matches!(art, FixtureArt::Ready));
+                                    assert_eq!(title, matches!(art, FixtureArt::Missing));
+                                }
+                            }
+                            let hit = ctx.read_response(item.focus_id).unwrap().interact_rect;
+                            (hit, action)
+                        };
+
+                        model.games[0].deck_badge = CapsuleDeckBadge::Verified;
+                        model.games[1].deck_badge = CapsuleDeckBadge::Unsupported;
+                        model.games[2].deck_badge = CapsuleDeckBadge::None;
+                        // Same frame owner across Ready, Loading -> Ready, Missing and A -> B -> A.
+                        for (app, want, art) in [
+                            (A, VERIFIED, FixtureArt::Ready), (B, STEAMOS, FixtureArt::PendingThenReady),
+                            (A, VERIFIED, FixtureArt::Ready), (C, NONE, FixtureArt::Missing),
+                        ] {
+                            assert_eq!(frame(&mut bp, &model, &state, app, want, Some(art), vec![]).1, None);
+                        }
+                        waiting.store(true, Relaxed);
+                        let (hit, _) = frame(&mut bp, &model, &state, B, STEAMOS, Some(FixtureArt::Ready), vec![]);
+                        model.games[1].deck_badge = CapsuleDeckBadge::None;
+                        assert_eq!(frame(&mut bp, &model, &state, B, STEAMOS,
+                            Some(FixtureArt::Ready), vec![]), (hit, None), "missing/disabled Deck cannot erase proof");
+
+                        // Same visible item, exact hit/title, independent SteamOS unknown.
+                        state.apply(&client::Event::Apps(vec![
+                            model::OwnedApp { app_id: A, steamos_compat: 1, ..Default::default() },
+                            model::OwnedApp { app_id: B, steamos_compat: 0, ..Default::default() },
+                            model::OwnedApp { app_id: C, steamos_compat: 0, ..Default::default() },
+                        ]));
+                        for (deck, want) in [(CapsuleDeckBadge::None, NONE),
+                            (CapsuleDeckBadge::Playable, PLAYABLE), (CapsuleDeckBadge::Unsupported, UNSUPPORTED)] {
+                            model.games[1].deck_badge = deck;
+                            assert_eq!(frame(&mut bp, &model, &state, B, want,
+                                Some(FixtureArt::Ready), vec![]), (hit, None));
+                        }
+                        model.games[2].deck_badge = CapsuleDeckBadge::Playable;
+                        assert_eq!(frame(&mut bp, &model, &state, C, PLAYABLE,
+                            Some(FixtureArt::Missing), vec![]).1, None);
+
+                        // Feed the canonical post-filter set to the same draw route, not an
+                        // independently painted badge. Former neighbors cannot keep glyphs.
+                        model.games.retain(|g| g.app_id == B);
+                        model.active_filter_count = 1;
+                        let (hit, _) = frame(&mut bp, &model, &state, B, UNSUPPORTED,
+                            Some(FixtureArt::Ready), vec![]);
+                        let point = pos2(hit.center().x, hit.bottom() - 15.0);
+                        let button = |pressed| egui::Event::PointerButton {
+                            pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+                        };
+                        for events in [vec![egui::Event::PointerMoved(point)], vec![button(true)]] {
+                            assert_eq!(frame(&mut bp, &model, &state, B, UNSUPPORTED, None, events).1, None);
+                        }
+                        assert_eq!(frame(&mut bp, &model, &state, B, UNSUPPORTED, None, vec![button(false)]).1,
+                            Some(LibraryAction::OpenGame(B)));
+                    }
+                }
+            });
         }
     }
 
