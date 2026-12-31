@@ -997,6 +997,32 @@ fn take_nested_collection_return(
     Some(id)
 }
 
+fn focus_nested_collection_return(bp: &mut BigPicture, id: Id) {
+    bp.focus.pause_frame();
+    bp.focus.suppress_drawer_pointer();
+    bp.focus.current = Some(id);
+    bp.focus.by_pointer = false;
+}
+
+fn reveal_nested_collection_return(scroll: &mut Scroller, rect: Rect, body: Rect) {
+    if !primitives::rect_is_finite(rect) || !primitives::rect_is_finite(body)
+        || !rect.is_positive() || !body.is_positive()
+    {
+        return;
+    }
+    // An unusually tall card can already be readable without fitting its
+    // whole body. Never tug a still-visible manual position in that case.
+    let clipped = if rect.height() > body.height() {
+        !rect.intersect(body).is_positive()
+    } else {
+        rect.top() < body.top() || rect.bottom() > body.bottom()
+    };
+    if clipped {
+        let start = scroll.pos + rect.top() - body.top();
+        scroll.reveal(start, start + rect.height(), body.height(), 0.0);
+    }
+}
+
 fn record_nested_collection_action(
     bp: &mut BigPicture, ui: &Ui, model: &LibraryModel,
     owner: model::SteamId, login: u64, action: Option<&LibraryAction>,
@@ -2103,6 +2129,7 @@ struct LibraryDrawInput<'a> {
     wall_unix: Option<u64>,
     model_source: Option<&'a std::sync::Arc<LibraryModel>>,
     root_collections: Option<RootCollectionView<'a>>,
+    returned_collection: Option<Id>,
     theme: &'a Theme,
     // Frame-local UI intent: never leaks into another tab/identity or into the default skin.
     create_program: Option<&'a std::cell::Cell<bool>>,
@@ -2722,10 +2749,7 @@ pub(crate) fn draw(
         live_collection_scope.and_then(|(owner, login)| take_nested_collection_return(bp, ui, model, owner, login, root_collections))
     } else { None };
     let top = if let Some(id) = returned_collection {
-        bp.focus.pause_frame();
-        bp.focus.suppress_drawer_pointer();
-        bp.focus.current = Some(id);
-        bp.focus.by_pointer = false;
+        focus_nested_collection_return(bp, id);
         f.view.top() - bp.scroller("page").pos
     } else if returned_hidden.is_some() {
         f.view.top() - bp.scroller("page").pos
@@ -2797,7 +2821,8 @@ pub(crate) fn draw(
     if keyboard_options {
         bp.gap6_keyboard_edge();
     }
-    let motion = (steam_layout && !covered && returned_hidden.is_none() && !reduced_motion && !model.search_open
+    let motion = (steam_layout && !covered && returned_hidden.is_none() && returned_collection.is_none()
+        && !reduced_motion && !model.search_open
         && bp.slide.abs() < 0.001 && super::super::handoff::focused(ui.ctx()))
         .then(|| {
             let scope = Id::new(("mt14-library", f.app.state.steam_id, bp.page_since.to_bits(),
@@ -2828,6 +2853,7 @@ pub(crate) fn draw(
                 .duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs()),
             model_source: Some(model),
             root_collections,
+            returned_collection,
             theme: &f.t,
             create_program: Some(&create_program),
             hidden_root: hidden_root.as_ref(),
@@ -2855,6 +2881,13 @@ pub(crate) fn draw(
         },
         model,
     );
+    if let Some(id) = returned_collection {
+        if bp.focus.current != Some(id) || !bp.focus.exists(id) {
+            bp.focus.current = None;
+        }
+        ui.ctx().request_repaint();
+        return (height, None); // Retired member input cannot reopen the collection.
+    }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     if let Some(target) = returned_hidden {
         let mut target = target;
@@ -2981,22 +3014,6 @@ pub(crate) fn draw(
                 && model.shortcuts.iter().any(|shortcut| shortcut.focus_id == *id && shortcut.owner == view.owner)
         });
         w08_store_view(ui, view);
-    }
-    if let Some(id) = returned_collection {
-        if bp.focus.exists(id) && let Some((rect, Place::Page)) = bp.focus.focused() {
-            let clip = f.view.intersect(ui.clip_rect());
-            if clip.is_positive() && rect.is_positive()
-                && (rect.top() < clip.top() || rect.bottom() > clip.bottom())
-            {
-                let scroll = bp.scroller("page");
-                let start = scroll.pos + rect.top() - clip.top();
-                scroll.reveal(start, start + rect.height(), clip.height(), 0.0);
-            }
-        } else {
-            bp.focus.current = None;
-        }
-        ui.ctx().request_repaint();
-        return (height, None); // Retired member input cannot reopen the collection.
     }
     if let Some((owner, login)) = live_collection_scope {
         record_nested_collection_action(bp, ui, model, owner, login, action.as_ref());
@@ -3221,6 +3238,9 @@ fn draw_inner(
         }
     } else { None };
     let collection_reference = input.strip_unit.filter(|_| root_collections.is_some_and(|cards| cards.plan.supports_responsive));
+    let collection_sort = root_collections.and_then(|cards| cards.plan.sort);
+    let show_collection_order = collection_sort.is_some_and(|sort|
+        collection_reference.is_none() || sort != CollectionSort::default());
     let recent_group = show_recent_gallery(model);
     let (before_recent, after_recent) = recent_gallery_padding(view, s, recent_group);
     let y = tab_bar_full.bottom() + 4.0 * s + before_recent;
@@ -3240,7 +3260,9 @@ fn draw_inner(
     } else if model.active_tab.has_gap16_filter_sheet() && model.ready_only && model.active_filter_count == 1 {
         Some(t!("Ready to play").to_owned())
     } else { None };
-    if let Some(label) = local_filter.or_else(|| applied_filter_label(model)) {
+    let filter_label = local_filter.or_else(|| applied_filter_label(model));
+    let has_filter_label = filter_label.is_some();
+    if let Some(label) = filter_label {
         // Only committed, explicit filter state creates a chip. Visiting a
         // drawer, canceling with Esc or browsing Installed is not a change.
         let chip_left = cover_left.clamp(filter_header_rect.left(),
@@ -3270,16 +3292,24 @@ fn draw_inner(
         let order=model.shortcut_view.sort.label();
         let status=if model.shortcut_view.active_count()>0 {format!("{order} · {}",model.shortcut_view.scope.label())} else {order.to_string()};
         filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status, model.shortcut_view.active_count()>0, s);
-    } else if let Some(sort) = root_collections.and_then(|cards| cards.plan.sort) {
-        if collection_reference.is_none() {
-            let mode = sort.label();
-            let status = t!("Sorted by {mode}", mode = mode).to_uppercase();
-            filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status, false, s);
-        }
-    } else if collection_reference.is_none() && uses_steam_facets(model.active_tab)
+    } else if collection_sort.is_none() && collection_reference.is_none() && uses_steam_facets(model.active_tab)
         && (!ordinary_game_gallery(model.active_tab) || model.active_filter_count != 0 || sort != LibrarySortMode::Title) {
         let status_text = format_filter_header_status(sort, model.active_filter_count);
         filter_header_rect = paint_filter_header(ui.painter(), filter_header_rect, &status_text, model.active_filter_count > 0, s);
+    }
+    if let Some(sort) = collection_sort
+        && show_collection_order && (!has_filter_label || sort != CollectionSort::default())
+    {
+        // A committed facet chip can coexist with a non-default collection
+        // order. Both bands take space before the actual first card.
+        let mut band = filter_header_rect;
+        if has_filter_label {
+            band.min.y = filter_header_rect.bottom() + 2.0 * s;
+            band.max.y = band.top() + filter_header_h;
+        }
+        let mode = sort.label();
+        let status = t!("Sorted by {mode}", mode = mode).to_uppercase();
+        filter_header_rect.max.y = paint_filter_header(ui.painter(), band, &status, false, s).bottom();
     }
     let extra_filter_height = filter_header_rect.height() - filter_header_h;
     let mut y = shelf.map_or(filter_header_rect.bottom() + 8.0 * s + after_recent,
@@ -3356,12 +3386,17 @@ fn draw_inner(
 
             } else {
                 let cards = root_collections.expect("collection root has a projection");
-                let recovered = if action.is_none() { recover_missing_root_collection(bp, ui, cards) } else { None };
+                let recovered = if action.is_none() && input.returned_collection.is_none() {
+                    recover_missing_root_collection(bp, ui, cards)
+                } else { None };
                 let source = if collection_reference.is_some() { "responsive-collections" } else { "collections" };
                 let mut activation = LibraryCardActivation::begin(bp, ui, &input, model, source, false);
                 let result = if let Some(u) = collection_reference {
-                    super::gap14::collections(bp, ui, view, super::gap14::collection_body_top(top, tab_bar_h, u),
-                        clip, cards, &mut activation, u, s)
+                    let top = super::gap14::collection_body_top(top, tab_bar_h, u);
+                    // Keep the reference default geometry; only a displayed
+                    // sort label may require room before the first row.
+                    let top = if show_collection_order { top.max(y) } else { top };
+                    super::gap14::collections(bp, ui, view, top, clip, cards, &mut activation, u, s)
                 } else {
                     draw_collections_grid(
                         bp,
@@ -3406,7 +3441,18 @@ fn draw_inner(
                         if let Some(proof)=proof{d.insert_temp(id,proof);} });
                 }
                 activation.finish(ui);
-                follow_root_collection_order(bp, ui, cards, body);
+                if let Some(id) = input.returned_collection {
+                    // The freshly registered card may still be obscured by
+                    // the pinned tab rail inside the outer page viewport.
+                    if bp.focus.current == Some(id)
+                        && grid_focus_interactive(ui, model, body)
+                        && let Some((rect, Place::Page)) = bp.focus.focused()
+                    {
+                        reveal_nested_collection_return(bp.scroller("page"), rect, body);
+                    }
+                } else {
+                    follow_root_collection_order(bp, ui, cards, body);
+                }
                 if recovered.is_some() && recovered == bp.focus.current
                     && let Some((rect, Place::Page)) = bp.focus.focused()
                     && body.is_positive() && rect.is_positive() && !body.contains_rect(rect)
@@ -4084,7 +4130,8 @@ impl LibraryCardActivation {
             (sc.pos - sc.target).abs()
         };
         let active = ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
-            && super::super::handoff::focused(ui.ctx()) && bp.library_filter_drawer.is_none();
+            && super::super::handoff::focused(ui.ctx()) && bp.library_filter_drawer.is_none()
+            && input.returned_collection.is_none();
         let resting = scrolling < 0.5 && !manual && !paging;
         if !active || !resting || ambiguous || press.is_some() {
             history.pointer = None;
@@ -12910,6 +12957,7 @@ mod tests {
             wall_unix: None,
             model_source: None,
             root_collections: None,
+            returned_collection: None,
             theme,
             create_program: None,
             hidden_root: None,
@@ -17550,6 +17598,227 @@ mod tests {
         result.expect("root projection")
     }
 
+    fn w53_small_mixed_root_collections() -> LibraryModel {
+        let mut model = w52_synthetic_root_collections();
+        model.collections.truncate(24);
+        model.counts.collections = model.collections.len() as _;
+        for (i, card) in model.collections.iter_mut().enumerate() {
+            card.name = format!("{i:02} 集合长标题 – A long collection name");
+            card.count = (i * 7) % 13;
+        }
+        model
+    }
+
+    #[test]
+    fn w53_nested_collection_return_uses_the_pinned_body_after_a_member_hop() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 1080.0));
+        let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(1280.0, 1003.0));
+        let theme = Theme::default();
+        let scale = 1.5;
+        let mut root = w53_small_mixed_root_collections();
+        root.collections[11].count = 10;
+        let owner = root.filter_scope.unwrap().owner;
+        let login = 19;
+        set_root_collection_sort(&ctx, owner, CollectionSort::CountDescending);
+        let card = root.collections[11].clone();
+        let id = collection_card_id(&card.key);
+        let mut reordered = root.clone();
+        reordered.collections[11].count = 123;
+        assert_ne!(root_collection_order(&root.collections, CollectionSort::CountDescending)[0], 11);
+        assert_eq!(root_collection_order(&reordered.collections, CollectionSort::CountDescending)[0], 11);
+        let current = reordered.filter_scope.as_mut().unwrap();
+        current.epoch += 2;
+        let bar_h = recent_rail_flow_height(view.width() / gallery_paint::RECENT_REFERENCE_WIDTH);
+        let (_, body) = super::super::gap14::strip(
+            Rect::from_min_size(view.min, vec2(view.width(), bar_h)), view, view, Some(scale),
+        );
+        let mut bp = BigPicture::default();
+        let mut landing = None;
+        let mut out = ctx.run_ui(w52_root_raw_input(screen, 1.5), |ui| {
+            ui.set_clip_rect(view);
+            bp.focus.current = Some(id);
+            bp.focus.begin(ui, None, false);
+            let mut input = base_draw_input(view, &theme);
+            input.scale = scale;
+            input.strip_unit = Some(scale);
+            let _ = draw_inner(&mut bp, ui, input, &reordered);
+            landing = bp.focus.focused().map(|hit| hit.0);
+        });
+        textures.finish(&mut out);
+        let landing = landing.expect("first reordered card was registered");
+        let saved_pos = landing.top() - body.top() + 8.0;
+        assert!(saved_pos > 8.0);
+        assert!(view.contains_rect(landing.translate(vec2(0.0, -saved_pos))));
+        assert!(!body.contains_rect(landing.translate(vec2(0.0, -saved_pos))));
+
+        for (exit_with_back_animation, keep_visible, delete, wrong_login) in [
+            (true, false, false, false),   // B from the drilled collection
+            (false, true, false, false),   // breadcrumb, old offset still visible
+            (false, false, true, false),   // missing key cannot resurrect
+            (true, false, false, true),    // another login cannot take the ticket
+        ] {
+            let mut returned = reordered.clone();
+            if delete {
+                returned.collections.retain(|c| c.key != card.key);
+            }
+            let mut drilled = root.clone();
+            drilled.drilled_collection = Some((card.key.clone(), card.name.clone()));
+            bp = BigPicture::default();
+            bp.page_focus_epoch = 15;
+            let offset = if keep_visible { 1.0 } else { saved_pos };
+            let mut result = None;
+            let mut opener_geometry = None;
+
+            // One shared real Context texture consumer spans the full route.
+            for stage in 0..3 {
+                let mut raw = w52_root_raw_input(screen, 1.5);
+                raw.focused = true;
+                if stage == 2 {
+                    raw.events.push(egui::Event::PointerButton {
+                        pos: landing.center() - vec2(0.0, offset),
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(raw, |ui| {
+                    ui.set_clip_rect(view);
+                    match stage {
+                        0 => {
+                            bp.focus.current = Some(id);
+                            bp.scroller("page").pos = offset;
+                            bp.scroller("page").target = offset;
+                            bp.focus.begin(ui, None, false);
+                            let mut input = base_draw_input(view, &theme);
+                            input.top = view.top() - offset;
+                            input.scale = scale;
+                            input.strip_unit = Some(scale);
+                            let _ = draw_inner(&mut bp, ui, input, &root);
+                            opener_geometry = bp.focus.focused().map(|hit| hit.0);
+                            let open = LibraryAction::OpenCollection(card.key.clone(), card.name.clone());
+                            record_nested_collection_action(&mut bp, ui, &root, owner, login, Some(&open));
+                            let open_member = LibraryAction::OpenGame(1091500);
+                            record_nested_collection_action(&mut bp, ui, &drilled, owner, login, Some(&open_member));
+                        }
+                        1 => {
+                            bp.page_focus_epoch = 17;
+                            bp.slide = -1.0;
+                            let _ = take_nested_collection_return(&mut bp, ui, &drilled, owner, login, None);
+                        }
+                        _ => {
+                            bp.slide = if exit_with_back_animation { -1.0 } else { 0.0 };
+                            bp.focus.begin(ui, None, true);
+                            let plan = RootCollectionPlan::build(&returned, Some(CollectionSort::CountDescending));
+                            let cards = RootCollectionView { model: &returned, plan: &plan };
+                            let receipt = take_nested_collection_return(&mut bp, ui, &returned, owner,
+                                login + u64::from(wrong_login), Some(cards));
+                            if let Some(target) = receipt {
+                                focus_nested_collection_return(&mut bp, target);
+                            }
+                            let mut input = base_draw_input(view, &theme);
+                            input.top = view.top() - bp.scroller("page").pos;
+                            input.scale = scale;
+                            input.strip_unit = Some(scale);
+                            input.root_collections = Some(cards);
+                            input.returned_collection = receipt;
+                            let (_, action) = draw_inner(&mut bp, ui, input, &returned);
+                            result = Some((receipt, action, bp.focus.focused(), *bp.scroller("page")));
+                        }
+                    }
+                });
+                textures.finish(&mut out);
+            }
+            assert!(opener_geometry.is_some_and(|r| body.intersect(r).is_positive()));
+            let (receipt, action, geometry, scroll) = result.expect("real collection body drawn");
+            assert!(action.is_none(), "stale confirm/release must not reopen a card");
+            if wrong_login {
+                assert_eq!(receipt, None);
+                assert_eq!(scroll.target, 0.0);
+            } else if delete {
+                assert_ne!(receipt, Some(id));
+                assert!(receipt.is_some(), "existing valid fallback remains reachable");
+                assert_eq!(scroll.target, 0.0);
+            } else {
+                assert_eq!(receipt, Some(id));
+                let (rect, Place::Page) = geometry.expect("exact card registered") else {
+                    panic!("returned collection must be a page card");
+                };
+                assert_eq!(scroll.pos, offset, "reveal leaves existing smooth scroll in charge");
+                if keep_visible {
+                    assert!(body.contains_rect(rect));
+                    assert_eq!(scroll.target, offset);
+                } else {
+                    assert!(view.contains_rect(rect) && !body.contains_rect(rect));
+                    assert!(scroll.target < offset, "outer visibility does not prove unoccluded paint");
+                    let next = rect.translate(vec2(0.0, offset - scroll.target));
+                    assert!(body.expand(0.1).contains_rect(next));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_root_collection_count_order_is_painted_in_both_layouts() {
+        let theme = Theme::default();
+        let model = w53_small_mixed_root_collections();
+        let owner = model.filter_scope.unwrap().owner;
+        let chosen = CollectionSort::CountDescending;
+        let get_label = |sort: CollectionSort| {
+            let mode = sort.label();
+            t!("Sorted by {mode}", mode = mode).to_uppercase()
+        };
+        for (width, scale, strip) in [(1920.0, 1.0, Some(1.0)), (940.0, 1.5, None),
+            (1280.0, 1.5, Some(1.5)), (940.0, 1.0, None)]
+        {
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 1080.0));
+            let view = Rect::from_min_max(pos2(0.0, 76.0), pos2(width, 1003.0));
+            for sort in [chosen, CollectionSort::default()] {
+                // An isolated real draw cannot observe last frame's response
+                // from a card that moved offscreen at another breakpoint.
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                set_root_collection_sort(&ctx, owner, sort);
+                let expected = root_collection_order(&model.collections, sort);
+                let mut bp = BigPicture::default();
+                let mut actual_rects = None;
+                let mut out = ctx.run_ui(w52_root_raw_input(screen, scale), |ui| {
+                    ui.set_clip_rect(view);
+                    bp.focus.begin(ui, None, false);
+                    let mut input = base_draw_input(view, &theme);
+                    input.scale = scale;
+                    input.strip_unit = strip;
+                    let _ = draw_inner(&mut bp, ui, input, &model);
+                    actual_rects = Some((bp.preferred, model.collections.iter().filter_map(|card| {
+                        ctx.read_response(collection_card_id(&card.key))
+                            .map(|r| (r.rect, collection_card_id(&card.key)))
+                    }).collect::<Vec<_>>()));
+                });
+                textures.finish(&mut out);
+                let (first, mut visible) = actual_rects.expect("painted collection projection");
+                let expected_ids: Vec<_> = expected.iter().map(|&i| collection_card_id(&model.collections[i].key)).collect();
+                assert_eq!(first, expected_ids.first().copied());
+                visible.sort_by(|(a, _), (b, _)| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
+                assert!(visible.len() > 2);
+                assert!(visible.iter().map(|(_, id)| id).eq(expected_ids.iter().take(visible.len())));
+                let label = get_label(sort);
+                let labels = flatten_clipped_shapes(&out.shapes);
+                let headings: Vec<_> = labels.iter().filter_map(|shape| match shape {
+                    Shape::Text(t) if t.galley.text() == label.as_str() => Some(t.pos.y + t.galley.size().y),
+                    _ => None,
+                }).collect();
+                if strip.is_some() && sort == CollectionSort::default() {
+                    assert!(headings.is_empty(), "default wide geometry has no new line");
+                } else {
+                    assert_eq!(headings.len(), 1);
+                    assert!(headings[0] <= visible[0].0.top(), "measured status never overlays the first card");
+                }
+            }
+        }
+    }
+
+
     #[test]
     fn w52_root_collection_projection_reuses_exact_arc_and_rejects_same_size_replacement() {
         use std::sync::Arc;
@@ -19095,6 +19364,7 @@ fn m27a_library_download_ring_compat_controller_focus_zoom_and_no_black_flash() 
             wall_unix: None,
             model_source: None,
             root_collections: None,
+            returned_collection: None,
             theme: &theme,
             create_program: None,
             hidden_root: None,
@@ -19286,6 +19556,7 @@ fn m27a_library_ultra_long_title_tiny_cells_and_every_scale_keep_valid_click() {
                     wall_unix: None,
                     model_source: None,
                     root_collections: None,
+                    returned_collection: None,
                     theme: &theme,
                     create_program: None,
                     hidden_root: None,
@@ -19471,6 +19742,7 @@ mod m29l_library_facets_tests {
                         wall_unix: None,
                         model_source: None,
                         root_collections: None,
+                        returned_collection: None,
                         theme: &theme,
                         create_program: None,
                         hidden_root: None,
