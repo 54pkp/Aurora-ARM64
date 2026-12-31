@@ -8807,7 +8807,7 @@ fn draw_panel(
                 state.reanchor_layout_navigation(Some(emoji_page_focus_intent(next)));
                 state.cancel_confirm();
                 // A later egui pass must not replay A or a release on the new page.
-                state.layer_transition_on = Some(overlay_frame);
+                state.layer_transition_on = Some((ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
             } else {
                 // Keep inventory drag/wheel turns on their existing rail anchor.
                 state.reanchor_layout_navigation(Some(emoji_category_id(emoji_category)));
