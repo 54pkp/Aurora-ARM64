@@ -14552,6 +14552,11 @@ mod tests {
     }
 
     #[test]
+    fn m32h_beta_private_presentation_lease_multiframe() {
+        run_properties_frames_fixture(PropertiesFixture::BetaVisit);
+    }
+
+    #[test]
     fn w105_general_cloud_real_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::Cloud);
     }
@@ -14799,6 +14804,7 @@ mod tests {
         Cloud,
         DlcReflow,
         RailRefresh,
+        BetaVisit,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -14813,6 +14819,7 @@ mod tests {
                 PropertiesFixture::RailRefresh => "w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced",
                 PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
+                PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -14897,6 +14904,10 @@ mod tests {
             }
             app.local.games.clear();
             app.local.libraries.clear();
+            if case == PropertiesFixture::BetaVisit {
+                exercise_beta_private_presentation(&mut app, id);
+                break;
+            }
             if case == PropertiesFixture::RailRefresh {
                 exercise_properties_rail_refresh(&mut app, id);
                 break;
@@ -15162,6 +15173,143 @@ mod tests {
             );
         }
         println!("{DONE}");
+    }
+
+    fn exercise_beta_private_presentation(app: &mut crate::app::SteamApp, id: AppId) {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        let catalogue = app.state.apps.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // Primary proof that the real row admitted a fresh Check is the real
+        // immediate Unavailable response. A Custom client cannot queue a
+        // CheckAppBeta; only the isolated source fixture supplies one-shots.
+        app.client = client::Client::from_sender(tx);
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang); // This runs only in the isolated child.
+            let unavailable = if lang == i18n::Lang::English {
+                "Could not check the code."
+            } else {
+                "暂时无法检查代码"
+            };
+            for pct in [100, 130, 150] {
+                let scale = pct as f32 / 100.0;
+                for (width, height) in [(1920.0, 1080.0), (1280.0, 720.0)] {
+                    app.state.apps = catalogue.clone();
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts(&ctx);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+                    let view = screen.shrink2(vec2(0.0, 36.0));
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.sync_skin_with_ctx(&ctx);
+                    bp.open(Page::Game(id), 0.2);
+                    bp.open(Page::GameManage(id), 0.4);
+                    bp.manage.property_tab = GamePropertiesTab::Betas;
+                    bp.settings.ensure_accessibility_loaded();
+                    bp.settings.accessibility_cfg.set_ui_text_scale_pct(pct);
+                    let rail = GamePropertiesTab::Betas.id();
+                    bp.focus.current = Some(rail);
+                    let mut tick = |app: &mut crate::app::SteamApp, bp: &mut BigPicture,
+                                    scroll: f32, dpr: f32, events: Vec<egui::Event>| {
+                        let mut raw = egui::RawInput {
+                            screen_rect: Some(screen), focused: true, events,
+                            time: Some(1.0 + ctx.cumulative_frame_nr() as f64 / 60.0),
+                            ..Default::default()
+                        };
+                        raw.viewports.get_mut(&raw.viewport_id).unwrap().native_pixels_per_point = Some(dpr);
+                        let mut actions = Vec::new();
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            bp.focus.begin(ui, None, false);
+                            let mut content = menu::clipped_child(ui, view, view);
+                            let now = ui.input(|i| i.time);
+                            let mut f = Frame {
+                                app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                                s: scale, view, pad: 16.0, now,
+                                x: false, y: false, lb: false, rb: false, lt: false, rt: false,
+                                start: false, stick_scroll: 0.0,
+                            };
+                            draw_properties(bp, &mut content, &mut f, view.top() - scroll, id);
+                            bp.focus.end(&[bp.preferred.unwrap_or(rail)], rail);
+                        });
+                        textures.finish(&mut out);
+                        assert!(actions.is_empty(), "this isolated draw must not dispatch application actions");
+                        assert!((ctx.pixels_per_point() - dpr).abs() < 0.005);
+                        let owner = app.state.steam_id;
+                        let epoch = app.state.launch_epoch;
+                        let slot = Id::unique(("w13-private-beta", (
+                            owner, epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch,
+                        )));
+                        let row = |name| ctx.read_response(slot.with(name)).map(|r| r.interact_rect);
+                        let editing = private_beta_editor_active(bp, &ctx, Some(owner), epoch);
+                        let unavailable = collect_text_strings(&out.shapes)
+                            .iter().any(|line| line.contains(unavailable));
+                        (row("field"), row("check"), editing, unavailable)
+                    };
+                    let button = |p, pressed| egui::Event::PointerButton {
+                        pos: p, button: egui::PointerButton::Primary, pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    let (scroll, field) = (0..48).find_map(|i| {
+                        let scroll = i as f32 * 22.0;
+                        let (field, _, _, _) = tick(app, &mut bp, scroll, 1.0, vec![]);
+                        field.filter(|rect| rect.height() >= (40.0 * scale)
+                                && view.shrink2(vec2(0.0, 100.0)).contains_rect(*rect))
+                            .map(|r| (scroll, r))
+                    }).expect("a full real private field must be reachable");
+                    let point = field.center();
+                    tick(app, &mut bp, scroll, 1.0, vec![egui::Event::PointerMoved(point)]);
+                    tick(app, &mut bp, scroll, 1.0, vec![button(point, true)]);
+                    assert!(tick(app, &mut bp, scroll, 1.0, vec![button(point, false)]).2);
+                    tick(app, &mut bp, scroll, 1.0, vec![egui::Event::Text("synthetic-code".into())]);
+
+                    // Neither synthetic ownership removal nor a compatibility
+                    // skin can leave this visit's editor alive.
+                    app.state.apps = None;
+                    assert!(!tick(app, &mut bp, scroll, 1.0, vec![]).2);
+                    bp.skin.set_skin(ActiveSkin::LegacyCompatibility);
+                    bp.sync_skin_with_ctx(&ctx);
+                    app.state.apps = catalogue.clone();
+                    assert!(!tick(app, &mut bp, scroll, 1.0, vec![]).2);
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.sync_skin_with_ctx(&ctx);
+                    let (field, check, editing, dispatched) = tick(app, &mut bp, scroll, 1.0, vec![]);
+                    assert!(!editing && !dispatched && check.is_none(), "the old draft cannot return");
+                    let point = field.unwrap().center();
+                    tick(app, &mut bp, scroll, 1.0, vec![egui::Event::PointerMoved(point)]);
+                    tick(app, &mut bp, scroll, 1.0, vec![button(point, true)]);
+                    assert!(tick(app, &mut bp, scroll, 1.0, vec![button(point, false)]).2);
+                    tick(app, &mut bp, scroll, 1.0, vec![egui::Event::Text("synthetic-code".into())]);
+                    let enter = egui::Event::Key {
+                        key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    };
+                    tick(app, &mut bp, scroll, 1.0, vec![enter]);
+                    let (_, check, editing, dispatched) = tick(app, &mut bp, scroll, 1.0, vec![]);
+                    assert!(!editing && !dispatched, "editor Done never submits");
+                    let point = check.expect("a finished fresh draft offers Check").center();
+                    tick(app, &mut bp, scroll, 1.0, vec![egui::Event::PointerMoved(point)]);
+                    tick(app, &mut bp, scroll, 1.0, vec![button(point, true)]);
+                    let (_, changed, _, _) = tick(app, &mut bp, scroll, 1.42, vec![]);
+                    assert!(changed.is_some_and(|rect| rect.contains(point)));
+                    assert!(!tick(app, &mut bp, scroll, 1.42, vec![button(point, false)]).3,
+                        "stale physical release stays silent");
+                    let (_, check, _, _) = tick(app, &mut bp, scroll, 1.42, vec![]);
+                    let point = check.expect("a stale release leaves the draft unconsumed").center();
+                    tick(app, &mut bp, scroll, 1.42, vec![egui::Event::PointerMoved(point), button(point, true)]);
+                    assert!(tick(app, &mut bp, scroll, 1.42, vec![button(point, false)]).3,
+                        "only the fresh complete Check reaches the isolated client");
+                    assert!(tick(app, &mut bp, scroll, 1.42, vec![]).1.is_none(),
+                        "the submitted draft is consumed once");
+                    while let Ok(command) = rx.try_recv() {
+                        assert!(!matches!(command, Command::CheckAppBeta(_)),
+                            "there is no Engine transport in this fixture");
+                    }
+                }
+            }
+        }
+        app.state.apps = catalogue;
     }
 
     fn exercise_properties_rail_refresh(app: &mut crate::app::SteamApp, id: AppId) {
