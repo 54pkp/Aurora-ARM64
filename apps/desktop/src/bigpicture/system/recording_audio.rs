@@ -708,6 +708,24 @@ struct PcmSourceSnapshot {
     anchor:u64,
 }
 
+// Read-only timing evidence for one previously proved same-source rejoin.
+// It is not a receipt, a permission to read, or a new watchdog epoch.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ProvedRejoinBlock {
+    pub(super) generation:u64,
+    pub(super) anchor_ns:u64,
+    pub(super) end_ns:u64,
+    pub(super) deadline_ns:u64,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl ProvedRejoinBlock {
+    pub(super) fn matches_first(self,generation:u64,pts:u64,end:u64)->bool {
+        self.generation==generation && self.anchor_ns==pts && self.end_ns==end
+    }
+}
+
 #[derive(Default)]
 struct PcmSourceFence(Mutex<PcmSourceSnapshot>);
 
@@ -764,6 +782,25 @@ impl PcmSourceFence {
             PcmSourceState::Current => current_is_proven(),
             _ => false,
         }
+    }
+
+    // Only resume() can publish a nonzero anchor on the next generation,
+    // and only after a proved bounded pause. No probe/refresh, lock wait or
+    // subsequent observation can move that anchor. Use the existing first
+    // SampleClock block/drift bound, not an added grace or rolling timeout.
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn proved_rejoin_block(&self,previous_generation:u64,now:u64,
+        current_is_proven:impl FnOnce()->bool)->Option<ProvedRejoinBlock> {
+        let state=self.0.try_lock().ok()?;
+        if state.state!=PcmSourceState::Current || previous_generation.checked_add(1)!=Some(state.generation)
+            || state.anchor==0 || now<state.anchor || !current_is_proven() {
+            return None;
+        }
+        let end_ns=state.anchor.checked_add(pcm_frames_ns(CHUNK_BYTES/FRAME_BYTES)?)?;
+        let deadline_ns=end_ns.checked_add(MAX_FIRST_CLOCK_DRIFT_NS)?;
+        (now<deadline_ns).then_some(ProvedRejoinBlock {
+            generation:state.generation,anchor_ns:state.anchor,end_ns,deadline_ns,
+        })
     }
 
     fn observed_reason(&self) -> Option<&'static str> {
@@ -949,6 +986,15 @@ impl PcmSourceFence {
             }
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn proved_rejoin_block_fixture(pause_ns:u64,anchor_ns:u64,now:u64,
+    previous_generation:u64,proved_pause:bool,fresh_proof:bool)->Option<ProvedRejoinBlock> {
+    let fence=PcmSourceFence::default();
+    fence.pause(pause_ns,proved_pause,Some(0),||true).ok()?;
+    fence.resume(anchor_ns).ok()?;
+    fence.proved_rejoin_block(previous_generation,now,||fresh_proof)
 }
 
 struct Admission {
@@ -1492,6 +1538,25 @@ impl GameAudio {
             return false;
         }
         true
+    }
+
+    // Sample the actual admission-local proof, not a display status or a
+    // stale packet. Authorization is checked outside the source mutex both
+    // before and after the nonblocking readback. All actual reads/writes still
+    // pass the original authority, freshness and generation fences.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn proved_rejoin_block(&self,epoch:u64,previous_generation:u64,now:u64)
+        ->Option<ProvedRejoinBlock> {
+        #[cfg(target_endian = "little")]
+        {
+            if !self.grant.current(epoch) {return None;}
+            let proof=self.grant.source_fence.proved_rejoin_block(previous_generation,now,||
+                !self.grant.stopped.load(Ordering::Acquire)
+                    && evidence::fresh(self.grant.route_evidence.load(),now))?;
+            self.grant.current(epoch).then_some(proof)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {let _=(epoch,previous_generation,now);None}
     }
 
     pub(crate) fn next_pcm(&mut self, deadline: Instant) -> io::Result<Option<TimestampedPcm>> {
@@ -3921,6 +3986,51 @@ mod tests {
         assert_eq!(fresh.pts_ns-old.end_ns().unwrap(),290_000_000);
         assert!(grant.source_fence.submit_generation(0,true,||->io::Result<()>{panic!("late old packet enters new episode")}).is_err());
         grant.source_fence.submit_generation(1,false,||Ok(())).unwrap();
+    }
+
+    #[test]
+    fn w53_proved_rejoin_window_stays_bound_to_one_fresh_same_source_anchor() {
+        let ms=1_000_000;
+        let pause=1100*ms;
+        let anchor=3995*ms;
+        let now=4008*ms;
+        let fence=PcmSourceFence::default();
+        assert!(fence.proved_rejoin_block(0,now,||true).is_none());
+        assert!(fence.pause(pause,false,Some(0),||true).unwrap());
+        assert!(fence.proved_rejoin_block(0,now,||true).is_none(),"unknown idle is not a resumed source");
+        assert!(fence.resume(anchor).is_err());
+        assert!(fence.pause(pause+ms,true,None,||true).unwrap());
+        assert!(fence.proved_rejoin_block(0,now,||panic!("paused source does not read current proof")).is_none());
+        // Re-observing the very same pause cannot defer its original limit.
+        assert!(fence.pause(pause+200*ms,true,None,||true).unwrap());
+        let expired_pause=PcmSourceFence::default();
+        assert!(expired_pause.pause(pause,true,Some(0),||true).unwrap());
+        assert!(expired_pause.pause(pause+200*ms,true,None,||true).unwrap());
+        assert!(expired_pause.resume(pause+AUDIO_REJOIN_LIMIT_NS+1).is_err());
+        fence.resume(anchor).unwrap();
+        let proof=fence.proved_rejoin_block(0,now,||true).unwrap();
+        assert_eq!((proof.generation,proof.anchor_ns,proof.end_ns,proof.deadline_ns),
+            (1,anchor,4015*ms,4055*ms));
+        assert_eq!(fence.proved_rejoin_block(0,4015*ms,||true),Some(proof));
+        assert!(fence.proved_rejoin_block(1,4015*ms,||true).is_none(),"already completed generation cannot reopen");
+        assert!(fence.proved_rejoin_block(0,4015*ms,||false).is_none(),"new source evidence unavailable");
+        assert!(fence.resume(4016*ms).is_err(),"active episode is not a new anchor");
+        assert_eq!(fence.proved_rejoin_block(0,4020*ms,||true),Some(proof));
+        assert!(fence.submit_generation(0,true,||->io::Result<()>{panic!("late old block")}).is_err());
+        assert!(fence.proved_rejoin_block(0,proof.deadline_ns,||true).is_none());
+        assert!(fence.pause(4060*ms,true,Some(1),||true).unwrap());
+        fence.resume(4061*ms).unwrap();
+        assert!(fence.proved_rejoin_block(0,4062*ms,||true).is_none(),"a second episode cannot skip uncompleted first");
+        fence.retire_observed_source_loss("fixture route lost");
+        assert!(fence.proved_rejoin_block(1,4062*ms,||true).is_none());
+
+        let stopped=PcmSourceFence::default();
+        assert!(stopped.pause(pause,true,Some(0),||true).unwrap());
+        stopped.resume(anchor).unwrap();
+        stopped.retire(false);
+        assert!(stopped.proved_rejoin_block(0,now,||panic!("Stop cannot borrow a live deadline")).is_none());
+        stopped.retire_observed_source_loss("fixture hard loss");
+        assert!(stopped.proved_rejoin_block(0,now,||true).is_none());
     }
 
     #[test]
