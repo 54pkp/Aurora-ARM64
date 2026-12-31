@@ -355,7 +355,7 @@ pub(super) fn collect_items(state: &client::State) -> Vec<PickerItem> {
 /// Insert an emoticon or emoji token at `osk.caret` without splitting UTF-8.
 /// Adds a leading space before `:emoticon:` if the character immediately before
 /// the caret is ASCII alphanumeric (matching `steam_text::parse` word boundary rules).
-fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, bool)> {
+fn insertion_capacity(osk: &OskState, text: &str) -> (usize, usize, bool) {
     let len = text.chars().count();
     // The physical composer may have a directional selection. Its insertion
     // point is the left boundary, not necessarily the active OSK caret.
@@ -366,12 +366,22 @@ fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, boo
     } else {
         (super::super::chat_drafts::snap_draft_caret(text, osk.caret), len)
     };
-    let needs_space = token.starts_with([':', 'ː']) && caret > 0
-        && text.chars().nth(caret - 1).is_some_and(|c| c.is_ascii_alphanumeric());
+    let after_word = caret > 0 && text.chars().nth(caret - 1).is_some_and(|c| c.is_ascii_alphanumeric());
+    (caret, MAX_DRAFT_CHARS.saturating_sub(count), after_word)
+}
+
+fn insertion_plan_with((caret, remaining, after_word): (usize, usize, bool), token: &str)
+    -> Option<(usize, bool)>
+{
+    let needs_space = token.starts_with([':', 'ː']) && after_word;
     // The generic text editor truncates at the scalar limit. Picker tokens
     // must be all-or-nothing; a partial delimiter/selector changes meaning.
-    if count + usize::from(needs_space) + token.chars().count() > MAX_DRAFT_CHARS || token.is_empty() { return None; }
+    if usize::from(needs_space) + token.chars().count() > remaining || token.is_empty() { return None; }
     Some((caret, needs_space))
+}
+
+fn insertion_plan(osk: &OskState, text: &str, token: &str) -> Option<(usize, bool)> {
+    insertion_plan_with(insertion_capacity(osk, text), token)
 }
 
 #[cfg(test)]
@@ -1590,8 +1600,6 @@ pub(super) fn draw_tray(
         (false, InventoryRead::Unavailable) => t!("Unavailable"),
         _ => t!("Emoticons"),
     };
-    paint::line(&p, pos2(left + pad_x, header_y), Align2::LEFT_CENTER, title,
-        w::font_semibold(17.0 * s), title_col, (grid_w * 0.42).max(1.0));
 
     let activation_ok = neutral_pass && !shoulder && wheel.is_none() && bp.focus.last_dir.is_none();
     let header_action = Rect::from_min_size(pos2(right - pad_x - grid_w * 0.48, tray.top() + pad_y),
@@ -1624,13 +1632,18 @@ pub(super) fn draw_tray(
         else { toolbar_top + if layout.search { search_h + gap } else { 0.0 } };
     let cell_w = ((grid_w - gap * (cols - 1) as f32) / cols as f32).max(1.0);
     let cell_rad = paint::radius(if steam_skin { zoo::CARD_RADIUS_CSS * s } else { 10.0 * s });
+    let draft_capacity = insertion_capacity(&bp.osk, &bp.drafts.text);
     let cell_rects = (0..visible_count).map(|pos| {
         let item = &items[start + pos];
         let cell = Rect::from_min_size(
             pos2(left + pad_x + (pos % cols) as f32 * (cell_w + gap),
                 grid_top + (pos / cols) as f32 * (cell_h + gap)),
             vec2(cell_w, cell_h));
-        (cell_id(cell_scope, tab, item), cell, item)
+        // The base emoji can still open its family for inspection. Actual
+        // insertions (including the variants inside that family) must fit.
+        let can_activate = (variants.is_none() && item.variant_base().is_some())
+            || insertion_plan_with(draft_capacity, &item.token()).is_some();
+        (cell_id(cell_scope, tab, item), cell, item, can_activate)
     }).collect::<Vec<_>>();
 
     // Current, fully visible geometry authorizes both the keyboard target and
@@ -1643,7 +1656,7 @@ pub(super) fn draw_tray(
             .chain(tab_rects.iter().map(|(_, id, rect)| (*id, *rect)))
             .chain(search_rects.iter().flatten().filter(|(_, _, _, enabled)| *enabled)
                 .map(|(id, rect, _, _)| (*id, *rect)))
-            .chain(cell_rects.iter().map(|(id, rect, _)| (*id, *rect)))
+            .chain(cell_rects.iter().map(|(id, rect, _, _)| (*id, *rect)))
             .filter(|(_, rect)| popup_fully_visible(*rect, clip)));
     }
     let selected_cell = selected.as_ref().map(|item| cell_id(cell_scope, tab, item));
@@ -1673,9 +1686,14 @@ pub(super) fn draw_tray(
         bp.focus.redirect_direction(id);
         bp.preferred = Some(id);
     }
+    // Keep unavailable cells in the browse/focus geometry, never in the
+    // tap witness. Composition changes invalidate all preceding arm records.
+    let tap_targets = controls.iter().copied().filter(|(id, _)| {
+        !cell_rects.iter().any(|(cell, _, _, can_activate)| cell == id && !can_activate)
+    }).collect::<Vec<_>>();
     let mut tap = stable.map_or_else(VisibleTap::default, |p| p.tap);
     let released = if activation_ok && stable.is_some() {
-        tap.release(ui, &controls)
+        tap.release(ui, &tap_targets)
     } else {
         tap = VisibleTap::default();
         None
@@ -1685,7 +1703,7 @@ pub(super) fn draw_tray(
         let _ = bp.focus.take_press();
     }
     let mut native_target = None;
-    let mut register = |bp: &mut BigPicture, id: Id, rect: Rect| {
+    let mut register = |bp: &mut BigPicture, id: Id, rect: Rect, ui: &Ui| {
         if !controls.contains(&(id, rect)) { return false; }
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
         let exact_native = native_release == Some(id)
@@ -1693,14 +1711,38 @@ pub(super) fn draw_tray(
         if exact_native { native_target = Some(id); }
         can_input && !restored && (exact_native || current_popup_activation(&hit, id, released))
     };
-    let back_control = variant_back_rect.map(|rect| (rect, register(bp, variant_back, rect)));
-    let favorite = favorite.map(|(id, rect, item)| (id, rect, register(bp, id, rect), item));
-    let tab_controls = tab_rects.into_iter().map(|(t, id, rect)| (t, id, rect, register(bp, id, rect)))
+    let back_control = variant_back_rect.map(|rect| (rect, register(bp, variant_back, rect, ui)));
+    let favorite = favorite.map(|(id, rect, item)| (id, rect, register(bp, id, rect, ui), item));
+    let tab_controls = tab_rects.into_iter().map(|(t, id, rect)| (t, id, rect, register(bp, id, rect, ui)))
         .collect::<Vec<_>>();
     let search_controls = search_rects.into_iter().flatten().map(|(id, rect, label, enabled)|
-        (id, rect, label, enabled, register(bp, id, rect))).collect::<Vec<_>>();
-    let cells = cell_rects.into_iter().map(|(id, rect, item)| (id, rect, register(bp, id, rect), item))
-        .collect::<Vec<_>>();
+        (id, rect, label, enabled, register(bp, id, rect, ui))).collect::<Vec<_>>();
+    let mut inspected = None;
+    let inspect_pointer = activation_ok && stable.is_some() && !restored && ui.input(|i|
+        !i.pointer.any_down() && !i.pointer.any_pressed() && !i.pointer.any_released()
+            && i.pointer.delta().length_sq() > 1.0);
+    let cells = cell_rects.into_iter().map(|(id, rect, item, can_activate)| {
+        let visible = controls.contains(&(id, rect));
+        let hit = if can_activate {
+            register(bp, id, rect, ui)
+        } else {
+            if visible {
+                let disabled = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).disabled());
+                let _ = bp.focus.item(&disabled, id, rect, clip, Place::Page);
+                // Hover can inspect / select an item for favoriting, but cannot
+                // arm a press, claim a confirm or turn into a later insertion.
+                if inspect_pointer && ui.rect_contains_pointer(rect) {
+                    inspected = Some(id);
+                }
+            }
+            false
+        };
+        (id, rect, hit, item, can_activate)
+    }).collect::<Vec<_>>();
+    if let Some(id) = inspected {
+        bp.focus.current = Some(id);
+        bp.focus.by_pointer = true;
+    }
     // Seal the scoped navigation/restoration or exact native target after
     // registration; a later hover cannot replace its focus in this frame.
     if let Some(id) = variant_restore.or(restore_id).or(directed).or(reflowed).or(native_target) {
@@ -1757,8 +1799,22 @@ pub(super) fn draw_tray(
         }
     }
     let mut picked = None;
-    for (id, cell, hit, item) in cells {
-        let (focused, select) = chosen_cell(final_focus, id, hit, allow(id, cell));
+    // Native-only touch need not project an egui pointer. Read its local
+    // position for feedback only; disabled cells never enter VisibleTap.
+    let attempted_touch = if activation_ok && stable.is_some() {
+        let global = ui.input(|input| input.raw.events.iter().rev().find_map(|event| match event {
+            egui::Event::Touch { phase: egui::TouchPhase::Start | egui::TouchPhase::End, pos, .. } => Some(*pos),
+            _ => None,
+        }));
+        global.filter(|&pos| ui.ctx().layer_id_at(pos).is_none_or(|layer| layer == ui.layer_id()))
+            .map(|pos| ui.ctx().layer_transform_from_global(ui.layer_id()).map_or(pos, |tr| tr * pos))
+    } else { None };
+    let mut capacity_blocked = false;
+    for (id, cell, hit, item, can_activate) in cells {
+        let (focused, select) = chosen_cell(final_focus, id, hit, can_activate && allow(id, cell));
+        capacity_blocked |= !can_activate && popup_fully_visible(cell, clip)
+            && (focused || (can_input && ui.rect_contains_pointer(cell))
+                || attempted_touch.is_some_and(|pos| cell.contains(pos)));
         if focused && !changed_tab { selected = Some(item.clone()); }
         apply_cell_focus_ring(bp, cell, s, steam_skin, focused);
         let cell_fill = if steam_skin {
@@ -1768,20 +1824,27 @@ pub(super) fn draw_tray(
         if steam_skin && !focused {
             p.rect_stroke(cell, cell_rad, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8), StrokeKind::Inside);
         }
-        let fg = emoticon_cell_fg(steam_skin, focused, &f.t);
+        let fg = if can_activate { emoticon_cell_fg(steam_skin, focused, &f.t) } else { hint_col };
+        let dimmed_art = (!can_activate).then(|| {
+            let mut child = ui.new_child(egui::UiBuilder::new().id_salt(("capacity-art", id)).max_rect(cell));
+            child.set_clip_rect(clip);
+            child.set_opacity(ui.opacity() * 0.45);
+            child
+        });
+        let art_ui = dimmed_art.as_ref().unwrap_or(ui);
         let icon_side = (cell_h - 14.0 * s).min(cell.width() - 8.0 * s).max(1.0);
         let icon_rect = Rect::from_center_size(cell.center(), vec2(icon_side, icon_side));
         match item {
             PickerItem::Emoticon { name } => {
                 let url = steam_text::emoticon_url(name, true);
-                if !popup_fully_visible(icon_rect, clip) || !w::paint_contain(ui, icon_rect, &url, Align2::CENTER_CENTER) {
+                if !popup_fully_visible(icon_rect, clip) || !w::paint_contain(art_ui, icon_rect, &url, Align2::CENTER_CENTER) {
                     paint::line(&p, cell.center(), Align2::CENTER_CENTER, &format!(":{name}:"),
                         w::font(14.0 * s), fg, (cell.width() - 8.0 * s).max(1.0));
                 }
             }
             PickerItem::Emoji { glyph, file } => {
                 let painted = popup_fully_visible(icon_rect, clip) && file.as_ref().is_some_and(|file|
-                    w::paint_contain(ui, icon_rect, &steam_text::emoji_url(file), Align2::CENTER_CENTER));
+                    w::paint_contain(art_ui, icon_rect, &steam_text::emoji_url(file), Align2::CENTER_CENTER));
                 if !painted {
                     paint::line(&p, cell.center(), Align2::CENTER_CENTER, glyph,
                         w::font(24.0 * s), fg, cell.width().max(1.0));
@@ -1795,6 +1858,17 @@ pub(super) fn draw_tray(
         if select && picked.is_none() && !back_chosen && !changed_tab && !favorite_changed && !open_search && !clear_search {
             picked = Some(item);
         }
+    }
+    let title_pos = pos2(left + pad_x, header_y);
+    let title_w = (grid_w * 0.46).max(1.0);
+    if capacity_blocked {
+        paint::line(&p, title_pos - vec2(0.0, 7.0 * s), Align2::LEFT_CENTER, title,
+            w::font_semibold(13.0 * s), title_col, title_w);
+        paint::line(&p, title_pos + vec2(0.0, 7.0 * s), Align2::LEFT_CENTER, t!("Character limit"),
+            w::font(12.0 * s), title_col, title_w);
+    } else {
+        paint::line(&p, title_pos, Align2::LEFT_CENTER, title,
+            w::font_semibold(17.0 * s), title_col, (grid_w * 0.42).max(1.0));
     }
     if visible_count == 0 {
         let label = if tab == TrayTab::All && read == InventoryRead::Pending {
@@ -3080,6 +3154,225 @@ mod tests {
             assert_eq!(tray_grid_height(1, 18, 6, h, gap), h);
         }
     }
+
+    #[test]
+    fn w53_friend_emoticon_full_draft_reports_capacity_without_arm() {
+        use super::super::super::Page;
+        use egui::{Event, Key, Modifiers, TouchPhase};
+
+        // Real app/frame fixture in an isolated profile. The only command
+        // receiver is a local channel; no account, inventory request or send.
+        const CHILD: &str = "AURORA_W53_M33C_EMOJI_ROOM_CHILD";
+        const DONE: &str = "W53_M33C_EMOJI_ROOM_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_friend_emoticon_full_draft_reports_capacity_without_arm");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "STEAM_ROOT"] {
+                child.env(key, home.path());
+            }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{out:?}");
+            return;
+        }
+
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let app_ctx = egui::Context::default();
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(app_ctx), None);
+        assert!(app.demo);
+        app.demo = false;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.client = client::Client::from_sender(tx);
+        let owner = 76_561_000_000_000_042;
+        app.state = client::State::default();
+        app.state.steam_id = owner;
+        app.state.launch_epoch = 37;
+        app.state.phase = client::state::Phase::LoggedIn;
+        assert!(!app.state.online());
+        let target = ChatTarget::Friend(76_561_000_000_000_043);
+        let steam = PickerItem::Emoticon { name: "steamhappy".to_owned() };
+        let base = "\u{1f44d}";
+        let tone = "\u{1f44d}\u{1f3fd}";
+        let english = i18n::Lang::English;
+        let chinese = i18n::Lang::SimplifiedChinese;
+        let text_has = |out: &egui::FullOutput, expected: &str| {
+            fn contains(shape: &egui::Shape, expected: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text == expected
+                        && text.galley.rows.iter().any(|row| row.text() == expected),
+                    egui::Shape::Vec(children) => children.iter().any(|s| contains(s, expected)),
+                    _ => false,
+                }
+            }
+            out.shapes.iter().any(|clipped| contains(&clipped.shape, expected))
+        };
+        let touch = |phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(13), phase, pos, force: None,
+        };
+        let enter = |pressed| Event::Key {
+            key: Key::Enter, physical_key: Some(Key::Enter), pressed, repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let new_picker = |draft: String| {
+            let mut bp = BigPicture::default();
+            bp.active = true;
+            bp.open(Page::Chat(target), 0.0);
+            bp.chat_for = Some(target);
+            bp.drafts.bind(owner);
+            bp.drafts.select(Some(target));
+            bp.drafts.text = draft;
+            bp.osk.sync_target(Id::unique(("bp-osk-chat", target)), &bp.drafts.text);
+            bp.osk.caret = 50;
+            bp.chat_emoticon_picker = true;
+            bp.focus.current = Some(first_item_id());
+            bp
+        };
+
+        for language in [english, chinese] {
+            i18n::set_language(language);
+            let limit = t!("Character limit");
+            for scale in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = FrameTextures::default();
+                let bounds = Rect::from_min_size(Pos2::ZERO, vec2(360.0, 380.0));
+                let step = |bp: &mut BigPicture, textures: &mut FrameTextures, app: &mut crate::app::SteamApp,
+                    events: Vec<Event>, pad_confirm: bool| {
+                    let now = 1.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
+                    let mut actions = Vec::new();
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(bounds),
+                        time: Some(now), focused: true, events, ..Default::default() }, |ui| {
+                        let login = app.qam_identity_epochs().0;
+                        let visit = bp.page_focus_epoch;
+                        bp.drafts.observe_reader(ui.ctx(), &app.state, login, visit, target, app.state.online());
+                        let confirm = pad_confirm || ui.input(|i| i.key_pressed(Key::Enter));
+                        bp.focus.begin(ui, None, confirm);
+                        let f = Frame { app, actions: &mut actions, t: ui::Theme::default(),
+                            s: scale, view: bounds, pad: 0.0, now, x: false, y: false, lb: false, rb: false,
+                            lt: false, rt: false, start: false, stick_scroll: 0.0 };
+                        draw_tray(bp, ui, &f, bounds.left(), bounds.right(), bounds.bottom(), bounds.top(), true);
+                        bp.focus.end(&[], button_id());
+                    });
+                    textures.finish(&mut output);
+                    assert!(actions.is_empty());
+                    output
+                };
+                let cursor = |bp: &BigPicture| ctx.data(|d| d.get_temp::<TrayCursor>(
+                    Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT)))).unwrap();
+                let rect = |c: &TrayCursor, id| c.painted.iter().find(|(key, _)| *key == id).unwrap().1;
+                let enabled = |id| ctx.read_response(id).is_some_and(|r| r.enabled());
+
+                let mut bp = new_picker("a".repeat(MAX_DRAFT_CHARS - 1));
+                let original = bp.drafts.text.clone();
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let output = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let c = cursor(&bp);
+                let sid = cell_id(c.scope, TrayTab::All, &steam);
+                let at = rect(&c, sid).center();
+                assert_eq!(bp.focus.current, Some(sid)); // still browsable
+                assert!(text_has(&output, limit) && !enabled(sid));
+                // Both controller confirm and physical Enter hit the actual tray.
+                for (events, pad) in [(vec![], true), (vec![enter(true)], false),
+                    (vec![enter(false)], false)]
+                {
+                    let output = step(&mut bp, &mut textures, &mut app, events, pad);
+                    assert!(text_has(&output, limit));
+                    assert_eq!(bp.drafts.text, original);
+                    assert!(bp.chat_emoticon_picker && cursor(&bp).tap.armed.is_none());
+                }
+
+                // Favorites are independent of inserting the selected item.
+                bp.focus.current = Some(favorite_id(c.scope, &steam));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], true);
+                let key = Id::unique(("bp-chat-picker-history", egui::ViewportId::ROOT));
+                assert!(ctx.data(|d| d.get_temp::<TrayHistory>(key)).unwrap().favorites.contains(&steam));
+                bp.focus.current = Some(sid);
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                // The bare token would now fit exactly, but its required
+                // separator still keeps this insertion disabled.
+                bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len());
+                let out = step(&mut bp, &mut textures, &mut app, vec![], false);
+                assert!(text_has(&out, limit) && !enabled(sid));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::Start, at)], false);
+                assert!(cursor(&bp).tap.armed.is_none());
+                bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len() - 1);
+                let has_room = bp.drafts.text.clone();
+                let output = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::End, at)], false);
+                assert!(enabled(sid) && !text_has(&output, limit));
+                assert_eq!(bp.drafts.text, has_room);
+                assert!(bp.chat_emoticon_picker);
+                // No old release may activate a now-fitting cell. A fresh
+                // complete touch does, atomically including the separator.
+                let _ = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::Start, at)], false);
+                assert!(cursor(&bp).tap.armed.is_some());
+                let _ = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::End, at)], false);
+                assert_eq!(bp.drafts.text, format!("{} {}{}", &has_room[..50], steam.token(), &has_room[50..]));
+                assert_eq!(bp.drafts.text.chars().count(), MAX_DRAFT_CHARS);
+                assert!(!bp.chat_emoticon_picker);
+
+                // A full 4096-scalar draft still permits an exact physical
+                // selection replacement at the left boundary, separator included.
+                let mut bp = new_picker("a".repeat(MAX_DRAFT_CHARS));
+                bp.osk.observe_chat_selection_surface(&ctx, target);
+                ctx.input_mut(|i| i.events = vec![Event::Key {
+                    key: Key::ArrowRight, physical_key: Some(Key::ArrowRight), pressed: true,
+                    repeat: false, modifiers: Modifiers::SHIFT,
+                }; steam.token().len() + 1]);
+                osk::edit_chat_physical(&mut bp.osk, &mut bp.drafts.text, &ctx, false, target);
+                assert_eq!(bp.osk.chat_selection_range(&bp.drafts.text), Some(50..50 + steam.token().len() + 1));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let c = cursor(&bp);
+                assert!(enabled(cell_id(c.scope, c.tab, &steam)));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], true);
+                assert!(!bp.chat_emoticon_picker);
+                assert_eq!(bp.drafts.text.chars().count(), MAX_DRAFT_CHARS);
+                assert_eq!(&bp.drafts.text[50..50 + steam.token().len() + 1], " :steamhappy:");
+
+                // One remaining scalar is enough for the base glyph, never
+                // for a two-scalar tone. The family opener stays functional.
+                let mut bp = new_picker("a".repeat(MAX_DRAFT_CHARS - 1));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                assert!(cursor(&bp).layout.0.search);
+                bp.drafts.emoticon_search.query = base.into();
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let c = cursor(&bp);
+                let base_id = cell_id(c.scope, c.tab, &picker_emoji(base));
+                bp.focus.current = Some(base_id);
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                assert!(enabled(base_id));
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], true);
+                assert!(bp.drafts.emoticon_variants.is_some());
+                let _ = step(&mut bp, &mut textures, &mut app, vec![], false);
+                let c = cursor(&bp);
+                let variants = c.scope.with(("variants", base));
+                let tone_id = cell_id(variants, c.tab, &picker_emoji(tone));
+                let tone_center = rect(&c, tone_id).center();
+                let touch_out = step(&mut bp, &mut textures, &mut app,
+                    vec![touch(TouchPhase::Start, tone_center)], false);
+                assert!(text_has(&touch_out, limit) && cursor(&bp).tap.armed.is_none());
+                let _ = step(&mut bp, &mut textures, &mut app,
+                    vec![touch(TouchPhase::End, tone_center)], false);
+                bp.focus.current = Some(tone_id);
+                let out = step(&mut bp, &mut textures, &mut app, vec![], true);
+                assert!(!enabled(tone_id) && text_has(&out, limit));
+                assert!(enabled(cell_id(variants, c.tab, &picker_emoji(base))));
+                assert!(bp.chat_emoticon_picker && bp.drafts.emoticon_variants.is_some());
+                assert_eq!(bp.drafts.text, original);
+                assert!(rx.try_recv().is_err(), "picker must not dispatch a client command");
+            }
+        }
+        println!("{DONE}");
+    }
+
 
     #[test]
     fn w52_picker_missing_emoji_mapping_retains_the_atomic_multiline_edit() {
