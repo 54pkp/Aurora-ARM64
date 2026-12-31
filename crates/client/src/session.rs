@@ -2405,7 +2405,7 @@ fn download_action(command: &Command) -> bool {
         | Command::ReorderDownloadsChecked(_)
         | Command::CancelMove { .. } | Command::CancelMoveScoped { .. } | Command::CancelVerify { .. }
         | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
-        | Command::RetryQueueSave | Command::MoveGame { .. } | Command::VerifyGame { .. }
+        | Command::RetryQueueSave | Command::MoveGame { .. } | Command::MoveGameReviewed(_) | Command::VerifyGame { .. }
         | Command::BackupGame { .. } | Command::CancelBackup { .. }
         | Command::RestoreGame { .. } | Command::CancelRestore)
 }
@@ -4460,6 +4460,68 @@ pub(crate) fn ui_w18_move_fixture(job: u64, login_epoch: u64) -> crate::odin_sto
 
 #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
 #[test]
+fn w53_move_actor_admits_exact_request_or_rejects_only_its_cell() {
+    use crate::{MoveAdmissionDenial as Denial, MoveAdmissionPhase, MoveAdmissionRequest};
+    let base = ui_w18_move_fixture(8, 3);
+    let game = model::InstalledGame { app_id: base.app(), name: "Fixture".into(),
+        library: base.source_library().into(), install_dir: base.source_path().into(),
+        size_on_disk: 32, last_updated: Some(1), last_update_bytes: None, last_played: None,
+        playtime_minutes: None, state: model::InstallState::Installed };
+    let selection = base.selection().clone();
+    let make = |attempt, login_epoch| MoveAdmissionRequest {
+        owner: base.owner(), login_epoch, attempt, game: game.clone(),
+        destination: selection.destination_requested().into(), selection: selection.clone(),
+        phase: Arc::new(std::sync::Mutex::new(MoveAdmissionPhase::Queued)),
+    };
+    let events = Arc::new(std::sync::Mutex::new(Vec::<Event>::new()));
+    let sink: Sink = {
+        let events = Arc::clone(&events);
+        Arc::new(move |event| events.lock().unwrap().push(event))
+    };
+    let jobs: SharedStorageJobs = Default::default();
+    jobs.lock().unwrap().move_scope = Some((base.owner(), 3));
+
+    // These branches stop before the worker/ticker or any disk operation.
+    let running = make(1, 3);
+    assert!(handle_storage_command(Command::MoveGameReviewed(running.clone()), Some(base.owner()), 3,
+        &jobs, |_| true, |_| panic!("must stop at running"), |_| false, &sink).is_none());
+    assert!(matches!(*running.phase.lock().unwrap(), MoveAdmissionPhase::Rejected(Denial::Running)));
+    let wrong_login = make(2, 2);
+    assert!(handle_storage_command(Command::MoveGameReviewed(wrong_login.clone()), Some(base.owner()), 3,
+        &jobs, |_| panic!("old login cannot reach worker gate"), |_| false, |_| false, &sink).is_none());
+    assert!(matches!(*wrong_login.phase.lock().unwrap(), MoveAdmissionPhase::Rejected(Denial::StorageChanged)));
+    assert!(events.lock().unwrap().is_empty());
+
+    // Exercise the actual native actor's atomic reserve/MoveAccepted
+    // publication without executing its subsequently spawned transfer.
+    let request = make(3, 3);
+    assert!(request.claim());
+    let worker = Arc::new(local::manage::Progress::default());
+    let ticket = reserve_move_holder(&jobs, base.owner(), 3, &game, &selection, &worker, Some(&request), &sink).unwrap();
+    assert!(matches!(&*request.phase.lock().unwrap(), MoveAdmissionPhase::Accepted(accepted) if accepted == &ticket));
+    assert!(matches!(events.lock().unwrap().as_slice(),
+        [Event::MoveAccepted(snapshot)] if snapshot.ticket == ticket));
+    assert!(current_move_holder(&jobs.lock().unwrap(), &ticket, &worker));
+
+    let duplicate = make(4, 3);
+    assert!(handle_storage_command(Command::MoveGameReviewed(duplicate.clone()), Some(base.owner()), 3,
+        &jobs, |_| panic!("duplicate cannot reach worker gate"), |_| false, |_| false, &sink).is_none());
+    assert!(matches!(*duplicate.phase.lock().unwrap(), MoveAdmissionPhase::Rejected(Denial::FileBusy)));
+    assert!(current_move_holder(&jobs.lock().unwrap(), &ticket, &worker));
+    assert_eq!(events.lock().unwrap().len(), 1);
+    assert_eq!(worker.move_phase(), local::manage::MovePhase::Preparing);
+    // Existing stop transition keeps the actual accepted ticket/Arc, not a
+    // pending or rejected admission cell.
+    assert!(worker.request_move_cancel());
+    assert!(!worker.request_move_cancel());
+    assert_eq!(worker.move_phase(), local::manage::MovePhase::StopRequested);
+    assert!(current_move_holder(&jobs.lock().unwrap(), &ticket, &worker));
+}
+
+
+
+#[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+#[test]
 fn ui_w18_scoped_move_actor_rejects_previous_job_login_and_arc() {
     use std::sync::Arc;
     let a = ui_w18_move_fixture(9, 3);
@@ -4569,6 +4631,47 @@ fn storage_permit(owner: Option<SteamId>, app: AppId, moving: Option<&std::path:
     Ok(Some(guard))
 }
 
+/// Reserve exactly one accepted native mover and publish its real ticket.
+/// No file operation occurs here: the caller starts ticker/worker only after
+/// this atomic admission, so offline tests can exercise the genuine boundary.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[allow(clippy::too_many_arguments)]
+fn reserve_move_holder(
+    jobs: &SharedStorageJobs, owner: SteamId, login_epoch: u64,
+    game: &model::InstalledGame, selected: &crate::odin_storage::Selection,
+    progress: &Arc<local::manage::Progress>,
+    admission: Option<&crate::MoveAdmissionRequest>, sink: &Sink,
+) -> Option<crate::odin_storage::MoveTicket> {
+    use crate::MoveAdmissionDenial as Denial;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_MOVE: AtomicU64 = AtomicU64::new(0);
+    let Ok(old_job) = NEXT_MOVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
+        if let Some(request) = admission { request.reject(Denial::Unavailable); }
+        return None;
+    };
+    let app_id = game.app_id;
+    let ticket = crate::odin_storage::MoveTicket::new(owner, login_epoch, app_id, old_job + 1, selected.clone(), game);
+    let mut held = jobs.lock().unwrap();
+    if held.move_scope != Some((owner, login_epoch)) {
+        if let Some(request) = admission { request.reject(Denial::StorageChanged); }
+        return None;
+    }
+    if held.moving.contains_key(&app_id) {
+        if let Some(request) = admission { request.reject(Denial::FileBusy); }
+        return None;
+    }
+    if let Some(request) = admission && !request.accept(&ticket) {
+        request.reject(Denial::StorageChanged);
+        return None;
+    }
+    // The one accepted ticket owns exactly the same Arc used
+    // by the worker, ticker, cancellation and terminal receipt.
+    held.moving.insert(app_id, progress.clone());
+    held.move_tickets.insert(app_id, (ticket.clone(), progress.clone()));
+    sink(Event::MoveAccepted(crate::odin_storage::MoveSnapshot::read(ticket.clone(), progress)));
+    Some(ticket)
+}
+
 fn handle_storage_command(
     cmd: Command,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4581,6 +4684,28 @@ fn handle_storage_command(
     is_verifying: impl FnOnce(AppId) -> bool,
     sink: &Sink,
 ) -> Option<Command> {
+    use crate::MoveAdmissionDenial as Denial;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    let (cmd, admission) = match cmd {
+        Command::MoveGameReviewed(request) => {
+            if !request.claim() { return None; }
+            if owner.is_none_or(|owner| owner == 0) || login_epoch == 0 {
+                request.reject(Denial::SignIn);
+                return None;
+            }
+            if owner != Some(request.owner) || login_epoch != request.login_epoch
+                || request.game.app_id == 0 || request.selection.destination_requested() != request.destination.as_path()
+            {
+                request.reject(Denial::StorageChanged);
+                return None;
+            }
+            (Command::MoveGame {
+                game: request.game.clone(), dest_library: request.destination.clone(),
+                selection: Ok(request.selection.clone()),
+            }, Some(request))
+        }
+        command => (command, None),
+    };
     match cmd {
         Command::MoveGame {
             game, dest_library,
@@ -4588,21 +4713,32 @@ fn handle_storage_command(
             selection,
         } => {
             let app_id = game.app_id;
+            let reject = |reason: Denial, message: &str| {
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                if let Some(request) = admission.as_ref() {
+                    request.reject(reason);
+                    return;
+                }
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let _ = reason;
+                sink(Event::MoveFinished { app_id, result: Err(message.into()) });
+            };
             // A second press is not a terminal event for the first job.
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if jobs.lock().unwrap().moving.contains_key(&app_id) {
+                if let Some(request) = admission.as_ref() { request.reject(Denial::FileBusy); }
                 return None;
             }
             if is_running(app_id) {
-                sink(Event::MoveFinished { app_id, result: Err("Close the game before moving it.".into()) });
+                reject(Denial::Running, "Close the game before moving it.");
                 return None;
             }
             if is_downloading(app_id) {
-                sink(Event::MoveFinished { app_id, result: Err("Wait for the download to finish or cancel it before moving this game.".into()) });
+                reject(Denial::Downloading, "Wait for the download to finish or cancel it before moving this game.");
                 return None;
             }
             if is_verifying(app_id) || storage_busy(jobs, app_id) {
-                sink(Event::MoveFinished { app_id, result: Err("Another file operation is already in progress for this game.".into()) });
+                reject(Denial::FileBusy, "Another file operation is already in progress for this game.");
                 return None;
             }
             let progress = std::sync::Arc::new(local::manage::Progress::default());
@@ -4610,29 +4746,14 @@ fn handle_storage_command(
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let ticket = {
                 let Some(owner) = owner.filter(|owner| *owner != 0 && login_epoch != 0) else {
-                    sink(Event::MoveFinished { app_id, result: Err("Sign in before moving this game.".into()) });
+                    reject(Denial::SignIn, "Sign in before moving this game.");
                     return None;
                 };
                 let Ok(selected) = &selection else {
-                    sink(Event::MoveFinished { app_id, result: Err("Choose a valid storage library.".into()) });
+                    reject(Denial::StorageChanged, "Choose a valid storage library.");
                     return None;
                 };
-                static NEXT_MOVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                use std::sync::atomic::Ordering;
-                let Ok(old_job) = NEXT_MOVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1)) else {
-                    return None;
-                };
-                let ticket = crate::odin_storage::MoveTicket::new(owner, login_epoch, app_id, old_job + 1, selected.clone(), &game);
-                let mut held = jobs.lock().unwrap();
-                if held.move_scope != Some((owner, login_epoch)) || held.moving.contains_key(&app_id) {
-                    return None;
-                }
-                // The one accepted ticket owns exactly the same Arc used
-                // by the worker, ticker, cancellation and terminal receipt.
-                held.moving.insert(app_id, progress.clone());
-                held.move_tickets.insert(app_id, (ticket.clone(), progress.clone()));
-                sink(Event::MoveAccepted(crate::odin_storage::MoveSnapshot::read(ticket.clone(), &progress)));
-                ticket
+                reserve_move_holder(jobs, owner, login_epoch, &game, selected, &progress, admission.as_ref(), sink)?
             };
             #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
             {
@@ -4886,11 +5007,16 @@ pub(super) async fn run(rx: mpsc::UnboundedReceiver<Queued>, sink: Sink, cloud: 
             Some(c) => (c, false),
             None => match cmds.recv().await {
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::CancelMove { .. } | Command::CancelMoveScoped { .. }
+                Some(c) if matches!(c.command, Command::MoveGame { .. } | Command::MoveGameReviewed(_) | Command::CancelMove { .. } | Command::CancelMoveScoped { .. }
                     | Command::VerifyGame { .. } | Command::CancelVerify { .. }
                     | Command::VerifyGameScoped { .. } | Command::CancelVerifyScoped { .. }
                     | Command::BackupGame { .. } | Command::CancelBackup { .. }
-                    | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => continue,
+                    | Command::RestoreGame { .. } | Command::CancelRestore) && c.issued <= storage_floor => {
+                        if let Command::MoveGameReviewed(request) = &c.command {
+                            request.reject(crate::MoveAdmissionDenial::StorageChanged);
+                        }
+                        continue;
+                    },
                 Some(c) => (c.command, c.auto_connect),
                 None => return,
             },
@@ -11874,7 +12000,12 @@ async fn online(
                     }
                 }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                Some(ref cmd) if download_action(cmd) && issued <= download_login => continue,
+                Some(ref cmd) if download_action(cmd) && issued <= download_login => {
+                    if let Command::MoveGameReviewed(request) = cmd {
+                        request.reject(crate::MoveAdmissionDenial::StorageChanged);
+                    }
+                    continue;
+                },
                 // Always consume the envelope here, including on platforms without a
                 // published authoritative worker id. Never fall through to manual control.
                 Some(_) if sleep_grant.is_some() => {
@@ -14666,15 +14797,24 @@ async fn online(
                         let transfer = match &other {
                             Command::RestoreGame { selection: (_, info), .. } => Some(info.app_id),
                             Command::BackupGame { game, .. } | Command::MoveGame { game, .. } => Some(game.app_id),
+                            Command::MoveGameReviewed(request) => Some(request.game.app_id),
                             _ => None,
                         };
                         if transfer.is_some_and(|id| st.held.has(id)) {
-                            sink(Event::StoreError("Review the pending task in Downloads first.".into()));
+                            if let Command::MoveGameReviewed(request) = &other {
+                                request.reject(crate::MoveAdmissionDenial::PendingTask);
+                            } else {
+                                sink(Event::StoreError("Review the pending task in Downloads first.".into()));
+                            }
                             continue;
                         }
                         if transfer.is_some_and(|id| st.cloud_files_busy(id) || st.cloud_active.contains_key(&id)
                             || st.cloud_reviews.contains_key(&id)) {
-                            sink(Event::StoreError("Another file operation is already in progress for this game.".into()));
+                            if let Command::MoveGameReviewed(request) = &other {
+                                request.reject(crate::MoveAdmissionDenial::FileBusy);
+                            } else {
+                                sink(Event::StoreError("Another file operation is already in progress for this game.".into()));
+                            }
                             continue;
                         }
                     }
