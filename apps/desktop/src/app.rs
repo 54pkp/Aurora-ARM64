@@ -16159,8 +16159,9 @@ mod steam_handoff_fallback_tests {
             child
                 .arg("--exact")
                 .arg("app::steam_handoff_fallback_tests::w53_overlay_players_dialog_selects_recent_players_only_after_admission")
-                .arg("--nocapture")
-                .env(CHILD_ENV, "1");
+                .args(["--nocapture", "--", "--demo", "--no-local", "--no-auto-login"])
+                .env(CHILD_ENV, "1")
+                .env_remove("AURORA_ODIN_SESSION").env_remove("AURORA_SWAY_PID").env_remove("SWAYSOCK");
             for key in [
                 "HOME",
                 "USERPROFILE",
@@ -16169,7 +16170,7 @@ mod steam_handoff_fallback_tests {
                 "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME",
                 "XDG_CACHE_HOME",
-                "STEAM_ROOT",
+                "STEAM_ROOT", "TMP", "TEMP", "TMPDIR",
             ] {
                 child.env(key, home.path());
             }
@@ -16181,13 +16182,17 @@ mod steam_handoff_fallback_tests {
             return;
         }
 
-        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        // Use the subprocess's real argv both for the preview store and SteamApp::new.
+        // Injecting flags into only begin_demo_preview would still start the ordinary client.
+        let _profile = client::store::begin_demo_preview(std::env::args_os())
+            .expect("create isolated preview profile").expect("child requires all three preview flags");
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
         ctx.set_embed_viewports(true);
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
         let mut textures = crate::test_textures::FrameTextures::default();
         let mut app = super::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        assert!(app.demo, "never construct a live client for this fixture");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         app.client = client::Client::from_sender(tx);
         app.state = client::State::default();
@@ -16242,7 +16247,9 @@ mod steam_handoff_fallback_tests {
         app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
         assert!(app.overlay.open);
         pump_overlay(&mut app);
-        assert!(drain_loads(&mut rx) >= 1, "admitted players dialog must trigger LoadRecentPlayers");
+        assert_eq!(drain_loads(&mut rx), 1, "one load for the admitted Players visit");
+        pump_overlay(&mut app);
+        assert_eq!(drain_loads(&mut rx), 0, "ordinary repaint must not re-enter Players");
 
         // B / close overlay returns to game.
         app.overlay.toggle();
@@ -16259,10 +16266,7 @@ mod steam_handoff_fallback_tests {
         app.handle_game_overlay(&ctx, active_app, "players", "", &mut actions);
         assert!(app.overlay.open);
         pump_overlay(&mut app);
-        assert!(
-            drain_loads(&mut rx) >= 1,
-            "admitted players dialog from Invites must re-enter Players and trigger LoadRecentPlayers"
-        );
+        assert_eq!(drain_loads(&mut rx), 1, "fresh admission from Invites must re-enter Players");
 
         // B / close overlay returns to game again.
         app.overlay.toggle();

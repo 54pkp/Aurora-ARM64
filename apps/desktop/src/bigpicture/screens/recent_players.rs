@@ -850,31 +850,57 @@ mod tests {
 
         let owner = Some(76561198000000001);
         let live_ids: Vec<_> = rows.iter().map(|r| r.steam_id).collect();
-        open_profile(&mut bp, &ctx, 1.0, owner, 3, sid_b, live_ids.clone());
+        use crate::bigpicture::focus::Dir;
+        // Drive the real page-focus and prior-paint admission before interpreting A or a
+        // direction. In particular, moved on the very first Back frame also requests that
+        // the opener be revealed; it is not evidence that a directional action was accepted.
+        let mut row_frame = |bp: &mut BigPicture, dir: Option<Dir>, press: bool| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0))),
+                ..Default::default()
+            }, |ui| {
+                if ui.ctx().current_pass_index() != 0 { return; }
+                bp.focus.begin(ui, dir, press);
+                let returned = restore_return(bp, ui, owner, 3, &live_ids);
+                let scope = Id::new(("native-recent-players-visit", owner, 3u64, bp.page_focus_epoch, bp.in_game()));
+                let mut gate = friend_categories::InputGate::begin(ui, scope, true, !returned);
+                let clip = ui.clip_rect();
+                let mut opened = None;
+                for (index, &sid) in live_ids.iter().enumerate() {
+                    let rect = Rect::from_min_size(pos2(16.0, 64.0 + 60.0 * index as f32), vec2(328.0, 56.0));
+                    let id = row_id(sid);
+                    let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+                    if gate.allow(id, rect, clip, &hit) { opened = Some(sid); }
+                }
+                gate.finish(ui);
+                result = Some((returned, opened, bp.focus.direction_source_id()));
+            });
+            textures.finish(&mut out);
+            result.expect("retained first pass")
+        };
+        assert_eq!(row_frame(&mut bp, None, false), (false, None, None));
+        let (_, opened, _) = row_frame(&mut bp, None, true);
+        assert_eq!(opened, Some(sid_b));
+        open_profile(&mut bp, &ctx, 1.0, owner, 3, opened.unwrap(), live_ids.clone());
         assert_eq!(bp.page(), Page::Profile(sid_b));
 
         bp.back(2.0);
         assert_eq!(bp.page(), Page::Tab(Tab::Friends));
         assert_eq!(bp.focus.current, Some(row_id(sid_b)));
-
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(480.0, 720.0))),
-                ..Default::default()
-            },
-            |ui| {
-                if ui.ctx().current_pass_index() != 0 {
-                    return;
-                }
-                assert!(restore_return(&mut bp, ui, owner, 3, &live_ids));
-                assert_eq!(bp.focus.current, Some(row_id(sid_b)));
-                assert_eq!(bp.scroller("page").pos, 184.0);
-                assert_eq!(bp.scroller("page").target, 184.0);
-                assert!(!bp.focus.moved);
-            },
-        );
-        textures.finish(&mut out);
+        assert_eq!(row_frame(&mut bp, Some(Dir::Down), true), (true, None, None));
+        assert_eq!(bp.focus.current, Some(row_id(sid_b)));
+        assert_eq!(bp.scroller("page").pos, 184.0);
+        assert_eq!(bp.scroller("page").target, 184.0);
+        // The receipt is single-use. After a neutral pass there is no residual move;
+        // a genuinely fresh Down can then leave the original B row for C (and Up returns).
+        assert_eq!(row_frame(&mut bp, None, false), (false, None, None));
+        assert!(!bp.focus.moved);
+        assert_eq!(row_frame(&mut bp, Some(Dir::Down), false), (false, None, Some(row_id(sid_b))));
+        assert_eq!(bp.focus.current, Some(row_id(sid_c)));
+        assert_eq!(row_frame(&mut bp, Some(Dir::Up), false), (false, None, Some(row_id(sid_c))));
+        assert_eq!(bp.focus.current, Some(row_id(sid_b)));
 
         // 4) Refresh removes sid_b while on Profile -> B falls back to real neighbor sid_c,
         //    and retires any just-pressed A so it cannot activate sid_c.
@@ -892,7 +918,9 @@ mod tests {
                 if ui.ctx().current_pass_index() != 0 {
                     return;
                 }
+                bp.focus.begin(ui, None, true);
                 assert!(restore_return(&mut bp, ui, owner, 3, &shrunk_ids));
+                assert!(!bp.focus.take_press(), "a retired row cannot activate its replacement");
                 assert_eq!(bp.focus.current, Some(row_id(sid_c)));
                 assert!(bp.focus.moved);
             },
@@ -912,7 +940,9 @@ mod tests {
                 if ui.ctx().current_pass_index() != 0 {
                     return;
                 }
+                bp.focus.begin(ui, None, true);
                 assert!(restore_return(&mut bp, ui, owner, 3, &[]));
+                assert!(!bp.focus.take_press(), "the tab fallback must not inherit A");
                 assert_eq!(bp.focus.current, Some(tab_id()));
                 assert!(bp.focus.moved);
             },
@@ -926,58 +956,27 @@ mod tests {
         let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 640.0));
         let target_id = row_id(sid_a);
 
-        // Frame 1: focused, presented -> arms previous state.
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                screen_rect: Some(clip),
-                ..Default::default()
-            },
-            |ui| {
-                let mut gate = friend_categories::InputGate::begin(ui, scope, true, true);
+        bp.focus.current = Some(target_id);
+        // The formerly focused row is visible again. Compare loss, first refocus and a
+        // fresh A on the retained row with actual hit responses (a None response can
+        // never pass the gate, even if its admission checks are broken).
+        for (focused, press, expected) in [
+            (true, false, false), (false, true, false), (true, true, false), (true, true, true),
+        ] {
+            let mut allowed = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused, screen_rect: Some(clip), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let presentable = crate::bigpicture::handoff::focused(ui.ctx());
+                let mut gate = friend_categories::InputGate::begin(ui, scope, presentable, true);
                 let hit = bp.focus.item(ui, target_id, row_rect, clip, Place::Page);
-                let _ = gate.allow(target_id, row_rect, clip, &hit);
+                allowed = Some(gate.allow(target_id, row_rect, clip, &hit));
                 gate.finish(ui);
-            },
-        );
-        textures.finish(&mut out);
-
-        // Frame 2: loses focus (focused = false) -> clears prior armed state.
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                focused: false,
-                screen_rect: Some(clip),
-                ..Default::default()
-            },
-            |ui| {
-                let mut gate = friend_categories::InputGate::begin(ui, scope, false, true);
-                let hit = Hit {
-                    focused: true,
-                    activated: true,
-                    glow: 1.0,
-                    response: None,
-                };
-                assert!(!gate.allow(target_id, row_rect, clip, &hit));
-                gate.finish(ui);
-            },
-        );
-        textures.finish(&mut out);
-
-        // Frame 3: regains focus -> first frame back still cannot fire stale A.
-        let mut out = ctx.run_ui(
-            egui::RawInput {
-                focused: true,
-                screen_rect: Some(clip),
-                ..Default::default()
-            },
-            |ui| {
-                let mut gate = friend_categories::InputGate::begin(ui, scope, true, true);
-                let hit = bp.focus.item(ui, target_id, row_rect, clip, Place::Page);
-                assert!(!gate.allow(target_id, row_rect, clip, &hit));
-                gate.finish(ui);
-            },
-        );
-        textures.finish(&mut out);
+            });
+            textures.finish(&mut out);
+            assert_eq!(allowed, Some(expected), "focused={focused} press={press}");
+        }
 
         // Verify zh-CN 1.42 and fr 1.5 narrow-screen text layout bounds do not panic or overflow.
         let saved_lang = i18n::language();
