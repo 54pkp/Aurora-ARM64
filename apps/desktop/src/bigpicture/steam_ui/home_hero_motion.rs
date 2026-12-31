@@ -4277,7 +4277,15 @@ mod tests {
             assert!(poll_other_vp(&mut textures, uri, t).0.is_none());
             if !cold {
                 w53_drive_cache(&rt, &cache, url);
-                assert!(poll_other_vp(&mut textures, uri, t + 0.01).0.is_none());
+                // Deliver the child's byte-completion tick as in C2. While
+                // it is outstanding egui coalesces the resize wake with it.
+                let (pending, uploads, wake) = poll_other_vp(&mut textures, uri, t + 0.01);
+                assert!(pending.is_none() && !uploads.contains(uri));
+                assert_eq!(wake, Duration::ZERO);
+                let (pending, uploads, delay) = poll_other_vp(&mut textures, uri, t + 0.015);
+                assert!(pending.is_none() && !uploads.contains(uri));
+                assert!(delay > Duration::ZERO && delay <= Duration::from_millis(325));
+                assert_eq!(sized.test_queued_jobs(), 1);
                 assert_eq!(sized.test_pending_waiters(uri), Some(1));
             }
             let child_pass = ctx.cumulative_pass_nr_for(other_vp);
