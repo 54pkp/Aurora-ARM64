@@ -9,7 +9,7 @@ use std::{
     io::{self, Read, Write},
     os::{fd::{AsRawFd, FromRawFd, OwnedFd, RawFd}, unix::{fs::FileExt, process::CommandExt}},
     path::{Path, PathBuf}, process::{Child, Stdio},
-    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}},
+    sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering}},
     thread::{self, JoinHandle}, time::{Duration, Instant},
 };
 
@@ -72,13 +72,40 @@ fn finish_child(child: &mut Child, wait: Duration) -> bool {
 }
 
 
-fn join_capture_frames(worker: JoinHandle<Result<u64>>) -> Option<u64> {
-    worker.join().ok()?.ok().filter(|&frames| frames > 0)
+// This is evidence about one worker, not authority to save its output. Never
+// expose paths, stderr, or turn an arbitrary encoder exit into a storage fault.
+type CaptureEnd = std::result::Result<std::num::NonZeroU64, Option<&'static str>>;
+
+fn capture_end_receipt(result: Result<u64>) -> CaptureEnd {
+    match result {
+        Ok(frames) => std::num::NonZeroU64::new(frames).ok_or(None),
+        Err(error) => {
+            let reason = super::recording_volume_error(&error)
+                .filter(|why| super::recording_volume_exhausted(why))
+                .or_else(|| matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut)
+                    .then_some("Recording process exited unexpectedly"));
+            Err(reason)
+        }
+    }
+}
+
+// Only the actual, already-started manual worker can fill this slot. Replay
+// retains its own ledger; passive polling never joins a thread or sets Stop.
+fn report_worker_end(result: Result<u64>, first_seen: bool, manual: Option<&OnceLock<&'static str>>) -> CaptureEnd {
+    let end = capture_end_receipt(result);
+    if let (true, Some(cell)) = (first_seen, manual) {
+        if let Err(Some(reason)) = end { let _ = cell.set(reason); }
+        end
+    } else {
+        // Startup and the replay worker keep their existing fallback classes.
+        end.map_err(|_| None)
+    }
 }
 
 pub(super) struct Capture {
-    stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<Result<u64>>>,
-    finalized_frames:Option<u64>,expects_audio:bool,wake:WakeFence,
+    stop:Arc<AtomicBool>,ready:Arc<AtomicBool>,worker:Option<JoinHandle<CaptureEnd>>,
+    joined:Option<CaptureEnd>,manual_fault:Option<Arc<OnceLock<&'static str>>>,expects_audio:bool,wake:WakeFence,
     actual_encoder:Arc<AtomicU8>,
 }
 impl Capture {
@@ -94,11 +121,14 @@ impl Capture {
         let bin=path.to_owned();
         let expects_audio=grant.audio.is_some()||grant.audio_intent.is_some();
         let ledger = target.replay().cloned();
+        let manual_fault = ledger.is_none().then(|| Arc::new(OnceLock::new()));
+        let report_fault = manual_fault.clone();
         let worker=thread::Builder::new().name("aurora-rec-game".into())
             .spawn(move || {
                 // Covers early errors before record() enters its common
                 // finalizer, without copying raw io errors or path text.
-                let result = record(flag.clone(), &bin, video, target, &ack, &report_encoder, &grant, wake);
+                let mut first_seen = false;
+                let result = record(flag.clone(), &bin, video, target, &ack, &report_encoder, &grant, wake, &mut first_seen);
                 if let (Err(error), Some(ledger)) = (&result, ledger)
                     && !flag.load(Ordering::Acquire) && grant.valid()
                 {
@@ -111,9 +141,9 @@ impl Capture {
                     };
                     ledger.fail(why);
                 }
-                result
+                report_worker_end(result, first_seen, report_fault.as_deref())
             })?;
-        Ok(Self{stop,ready,worker:Some(worker),finalized_frames:None,expects_audio,wake,actual_encoder})
+        Ok(Self{stop,ready,worker:Some(worker),joined:None,manual_fault,expects_audio,wake,actual_encoder})
     }
     pub(super) fn start(path:&Path,encoder:VideoEncoder,video:RecordingVideo,target:Target,grant:CaptureGrant)->Result<Self>{
         let ledger = target.replay().cloned();
@@ -153,17 +183,39 @@ impl Capture {
     pub(super) fn running(&self)->bool{
         self.worker.as_ref().is_some_and(|h|!h.is_finished()) && self.wake.ensure_current().is_ok()
     }
-    pub(super) fn finish(&mut self)->bool{
+    #[cfg(test)]
+    pub(super) fn synthetic_started_worker(
+        work: impl FnOnce(Arc<AtomicBool>) -> Result<u64> + Send + 'static,
+    ) -> Self {
+        // No capture, encoder, display or game is opened. Only the worker's
+        // source is synthetic; report, join, manager and Stop paths are real.
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let ready = Arc::new(AtomicBool::new(true));
+        let ack = ready.clone();
+        let fault = Arc::new(OnceLock::new());
+        let observed = fault.clone();
+        let worker = thread::spawn(move || {
+            let result = work(flag);
+            ack.store(false, Ordering::Release);
+            report_worker_end(result, true, Some(&observed))
+        });
+        Self { stop, ready, worker: Some(worker), joined: None, manual_fault: Some(fault),
+            expects_audio: false, wake: WakeFence::current().expect("read local monotonic clocks"),
+            actual_encoder: Arc::new(AtomicU8::new(2)) }
+    }
+    pub(super) fn manual_terminal_fault(&self) -> Option<&'static str> {
+        self.manual_fault.as_ref()?.get().copied()
+    }
+    pub(super) fn finish_frames(&mut self) -> std::result::Result<u64, &'static str> {
         self.stop.store(true,Ordering::Release);
-        // Keep the capture count across the join. A clean process exit
-        // cannot establish that the muxer retained every submitted picture.
-        *self.finalized_frames.get_or_insert_with(|| {
-            self.worker.take().and_then(join_capture_frames).unwrap_or(0)
-        }) > 0
+        let end = *self.joined.get_or_insert_with(|| {
+            self.worker.take().and_then(|worker| worker.join().ok()).unwrap_or(Err(None))
+        });
+        end.map(std::num::NonZeroU64::get)
+            .map_err(|reason| reason.unwrap_or("Recording encoder could not finalize the stream"))
     }
-    pub(super) fn finalized_frames(&self) -> Option<u64> {
-        self.finalized_frames.filter(|&count| count > 0)
-    }
+    pub(super) fn finish(&mut self)->bool { self.finish_frames().is_ok() }
 }
 impl Drop for Capture {fn drop(&mut self){self.finish();}}
 
@@ -1074,11 +1126,13 @@ impl EncodeChildren {
 
     fn live_ready(&mut self) -> Result<bool> {
         if Self::status(&mut self.video)?.is_some() {
-            return Err(io::Error::other("video encoder stopped"));
+            // try_wait observed a terminal child before normal finalization;
+            // this is an early exit, not evidence of any storage errno.
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "video encoder stopped"));
         }
         if let Some(mux) = self.remux.as_mut() {
             if Self::status(mux)?.is_some() {
-                return Err(io::Error::other("Iris TS consumer stopped"));
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Iris TS consumer stopped"));
             }
         }
         self.read_report()?;
@@ -1793,7 +1847,7 @@ fn claim_live_source<T>(grant: &CaptureGrant, stop: &AtomicBool,
 }
 
 fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
-    ready:&AtomicBool,actual_encoder:&AtomicU8,grant:&CaptureGrant,wake:WakeFence)->Result<u64>{
+    ready:&AtomicBool,actual_encoder:&AtomicU8,grant:&CaptureGrant,wake:WakeFence,first_seen:&mut bool)->Result<u64>{
     if !grant.valid(){return Err(cancelled());}
     wake.ensure_current()?;
     let frames = ring_stage(claim_live_source(grant, &stop, || wake.ensure_current(), open_game_frames),
@@ -1832,6 +1886,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if let Some(enc)=encoder.as_mut() {
                 let admitted=enc.live_ready()?;
                 if frames!=0&&admitted&&audio.as_ref().is_none_or(PcmFeed::ready){
+                    *first_seen = true;
                     ready.store(true,Ordering::Release);
                 }
             }
@@ -2019,7 +2074,7 @@ fn record(stop:Arc<AtomicBool>,path:&Path,video:RecordingVideo,target:Target,
             if manual_tail {break;}
             let admitted=encoder.as_mut().ok_or_else(||io::Error::other("missing video encoder"))?
                 .live_ready()?;
-            if admitted&&audio.as_ref().is_none_or(PcmFeed::ready){ready.store(true,Ordering::Release);}
+            if admitted&&audio.as_ref().is_none_or(PcmFeed::ready){*first_seen=true;ready.store(true,Ordering::Release);}
             if let Some(delay)=(tick+Duration::from_nanos(1_000_000_000/FPS as u64)).checked_duration_since(Instant::now()){
                 thread::sleep(delay);
             }
@@ -2234,16 +2289,26 @@ mod tests{
     }
 
     #[test]
+    fn native_manual_untyped_exit_does_not_guess_storage_or_replace_startup_failure() {
+        let slot = OnceLock::new();
+        assert_eq!(report_worker_end(Err(io::Error::other("ENOSPC: private path")), true, Some(&slot)), Err(None));
+        assert_eq!(report_worker_end(Ok(0), true, Some(&slot)), Err(None));
+        assert_eq!(report_worker_end(Err(io::ErrorKind::StorageFull.into()), false, Some(&slot)), Err(None));
+        assert_eq!(report_worker_end(Err(io::ErrorKind::StorageFull.into()), true, None), Err(None));
+        assert!(slot.get().is_none());
+    }
+
+    #[test]
     fn w52_manual_close_transfers_only_the_complete_worker_count() {
         let worker = |flushed, frames| thread::spawn(move || {
-            capture_end(Err(cancelled()), true, true, flushed).map(|()| frames)
+            capture_end_receipt(capture_end(Err(cancelled()), true, true, flushed).map(|()| frames))
         });
-        assert_eq!(join_capture_frames(worker(true, 31)), Some(31));
-        assert_eq!(join_capture_frames(worker(true, 0)), None);
-        assert_eq!(join_capture_frames(worker(false, 31)), None);
-        assert_eq!(join_capture_frames(thread::spawn(|| {
+        assert_eq!(worker(true, 31).join().unwrap().unwrap().get(), 31);
+        assert_eq!(worker(true, 0).join().unwrap(), Err(None));
+        assert_eq!(worker(false, 31).join().unwrap(), Err(None));
+        assert_eq!(thread::spawn(|| capture_end_receipt(
             capture_end(Err(io::ErrorKind::UnexpectedEof.into()), true, true, true).map(|()| 31)
-        })), None);
+        )).join().unwrap(), Err(Some("Recording process exited unexpectedly")));
     }
 
     #[test]

@@ -1636,18 +1636,21 @@ impl Capture {
             Self::FrozenFixture => false,
         }
     }
+    fn manual_terminal_fault(&self) -> Option<&'static str> {
+        match self {
+            #[cfg(target_arch = "aarch64")]
+            Self::Native(worker) => worker.manual_terminal_fault(),
+            _ => None,
+        }
+    }
     fn close_manual(&mut self) -> Result<ManualCaptureReceipt, &'static str> {
         let audio = self.audio_expected();
+        #[cfg(target_arch = "aarch64")]
+        if let Self::Native(worker) = self {
+            return Ok(ManualCaptureReceipt { audio, frames: Some(worker.finish_frames()?) });
+        }
         if !self.finish() { return Err("Recording encoder could not finalize the stream"); }
-        let frames = match self {
-            #[cfg(target_arch = "aarch64")]
-            Self::Native(worker) => Some(worker.finalized_frames()
-                .ok_or("Recording source frame count unavailable")?),
-            Self::External(_) => None,
-            #[cfg(test)]
-            Self::FrozenFixture => None,
-        };
-        Ok(ManualCaptureReceipt { audio, frames })
+        Ok(ManualCaptureReceipt { audio, frames: None })
     }
     fn finish(&mut self) -> bool {
         match self {
@@ -4582,7 +4585,8 @@ impl RecordingManager {
                     let mut child = self.child.try_lock().ok()?;
                     match child.as_mut() {
                         Some(c) => {
-                            if !c.running() { RecordingReadbackPhase::Failed { reason: exited_reason() } }
+                            if let Some(reason) = c.manual_terminal_fault() { RecordingReadbackPhase::Failed { reason } }
+                            else if !c.running() { RecordingReadbackPhase::Failed { reason: exited_reason() } }
                             else if c.ready() { RecordingReadbackPhase::Healthy { started_unix_secs } }
                             else { RecordingReadbackPhase::Starting }
                         },
@@ -5649,12 +5653,13 @@ impl RecordingManager {
                 #[cfg(target_os = "linux")]
                 {
                     let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(child) = child_guard.as_mut()
-                        && !child.running()
-                    {
-                        return RecordingState::Unavailable {
-                            reason: capture_exited_reason(),
-                        };
+                    if let Some(child) = child_guard.as_mut() {
+                        if let Some(reason) = child.manual_terminal_fault() {
+                            return RecordingState::Unavailable { reason };
+                        }
+                        if !child.running() {
+                            return RecordingState::Unavailable { reason: capture_exited_reason() };
+                        }
                     }
                     if child_guard.as_ref().is_some_and(|child| !child.ready()) {
                         return RecordingState::Unavailable { reason: "Waiting for the approved game stream" };
@@ -5693,11 +5698,13 @@ impl RecordingManager {
             if !matches!(self.state, RecordingState::Recording { .. }) {
                 return None;
             }
-            let exited = {
+            let (exited, fault) = {
                 let mut child_guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
-                // Keep the stopped capture until the finalize worker consumes
-                // its real terminal status; never publish a failed capture as OK.
-                child_guard.as_mut().is_some_and(|c| !c.running())
+                let child = child_guard.as_mut()?;
+                let fault = child.manual_terminal_fault();
+                // Keep the stopped capture until the original denied finalizer
+                // consumes the join. A peek is not a new publication right.
+                (fault.is_some() || !child.running(), fault)
             };
             if !exited {
                 return None;
@@ -5711,7 +5718,7 @@ impl RecordingManager {
                 let _=preserve_capture_dir(self.capture_dir.take());
                 self.state=RecordingState::Idle;
             }
-            let reason = capture_exited_reason();
+            let reason = fault.unwrap_or_else(capture_exited_reason);
             self.async_save.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(reason);
             Some(reason)
         }
@@ -6013,7 +6020,14 @@ impl RecordingManager {
         // Only this check can produce Busy; the unchanged actual stop/save
         // attempt below may have stopped or even admitted publication. Any
         // error there is terminal for this key, never rearmed or retried.
-        self.manual_key_stop_check(scope,attempt,epoch,||{})?;
+        if let Err(error) = self.manual_key_stop_check(scope,attempt,epoch,||{}) {
+            if matches!(error,ManualKeyStopError::Failed(_)) && epoch != 0
+                && self.manual_key_attempt_current(scope,attempt) == ManualKeyReadiness::Ready
+                && let Some(reason) = self.take_current_manual_fault(scope) {
+                return Err(ManualKeyStopError::Failed(reason));
+            }
+            return Err(error);
+        }
         self.stop_and_save_scoped_with_close_notice(scope,epoch).map_err(ManualKeyStopError::Failed)
     }
 
@@ -6088,11 +6102,28 @@ impl RecordingManager {
         Ok(admission)
     }
 
+    /// A worker may have failed after its first frame but before Stop was
+    /// polled. Consume that original attempt through the same no-publish
+    /// reconciliation; never relax active_scope() to admit an exited source.
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    fn take_current_manual_fault(&mut self, scope: &RecordingScope) -> Option<&'static str> {
+        if self.capture_scope.as_ref() != Some(scope) || self.running_scope().as_ref() != Some(scope)
+            || !self.consent.as_ref().is_some_and(|g| &g.scope == scope && g.mode == Some(RecordingMode::Manual) && g.valid()) {
+            return None;
+        }
+        self.child.get_mut().unwrap_or_else(|error| error.into_inner()).as_ref()?.manual_terminal_fault()?;
+        self.reconcile_early_exit()
+    }
+
     fn stop_and_save_scoped_observed(
         &mut self, scope: &RecordingScope, close_observer: Option<std::sync::mpsc::SyncSender<u64>>,
     ) -> Result<Option<RecordingSaveAdmission>, &'static str> {
         if self.capture_scope.as_ref()!=Some(scope){return Err("Recording scope changed");}
-        if self.active_scope().as_ref()!=Some(scope){return Err("No first approved recording frame");}
+        if self.active_scope().as_ref()!=Some(scope){
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
+            if let Some(reason) = self.take_current_manual_fault(scope) { return Err(reason); }
+            return Err("No first approved recording frame");
+        }
         let stopped=self.stop_and_save_with_close_observer(true, close_observer)?;
         Ok(stopped.map(|(job_id,expected_path)|RecordingSaveAdmission{job_id,expected_path,scope:scope.clone()}))
     }
@@ -14925,6 +14956,102 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn native_manual_terminal_fault_survives_stop_order() {
+        for (errno, reason) in [
+            (Some(libc::ENOSPC), RECORDING_VOLUME_FULL),
+            (Some(libc::EDQUOT), RECORDING_FILESYSTEM_QUOTA),
+            (Some(libc::EPIPE), "Recording process exited unexpectedly"),
+            (None, "Recording process exited unexpectedly"), // child observed exited by live_ready
+        ] {
+            // 0: worker ended, exit poll first. 1: worker ended, Stop first.
+            // 2: Stop admitted while healthy; real failure arrives during close.
+            // 3: the keyed Stop must reject an old attempt before consuming this one.
+            for order in 0..4 {
+                let (mut manager, scope) = fixture();
+                let mut grant = CaptureGrant::new(scope.clone(), Instant::now());
+                grant.mode = Some(RecordingMode::Manual);
+                manager.consent = Some(grant);
+                manager.capture_scope = Some(scope.clone());
+                manager.manual_attempt_serial = 9;
+                manager.state = RecordingState::Recording { started_unix_secs: 12, app_id: Some(scope.app_id) };
+                manager.active_output = Some(PathBuf::from("synthetic-not-created.mp4"));
+                let (release, gate) = std::sync::mpsc::channel();
+                let worker = screencopy::Capture::synthetic_started_worker(move |_| {
+                    gate.recv_timeout(Duration::from_secs(3)).expect("bounded synthetic release");
+                    Err(errno.map_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "synthetic early exit"),
+                        io::Error::from_raw_os_error))
+                });
+                *manager.child.lock().unwrap() = Some(Capture::Native(worker));
+                assert_eq!(manager.active_scope(), Some(scope.clone()));
+                let other = RecordingScope { session: scope.session + 1, ..scope.clone() };
+                if order == 2 {
+                    assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).unwrap().is_some());
+                    release.send(()).unwrap();
+                } else {
+                    release.send(()).unwrap();
+                    let until = Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let fault = manager.child.lock().unwrap().as_ref().and_then(Capture::manual_terminal_fault);
+                        if fault == Some(reason) { break; }
+                        assert!(Instant::now() < until, "missing worker fault");
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(manager.reconcile_current_capture_exit(Some(&other)), None);
+                    assert!(manager.stop_and_save_scoped(&other).is_err());
+                    assert_eq!(manager.try_state_for_scope(&scope), Some(RecordingState::Unavailable { reason }));
+                    if order == 0 {
+                        assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), Some(reason));
+                        assert!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).is_err());
+                    } else if order == 1 {
+                        assert_eq!(manager.stop_and_save_scoped_with_close_notice(&scope, 1).err(), Some(reason));
+                    } else {
+                        assert!(matches!(manager.stop_manual_key(&scope, 8, 1),
+                            Err(ManualKeyStopError::Failed("Recording scope changed or expired"))));
+                        assert!(matches!(manager.stop_manual_key(&scope, 9, 1),
+                            Err(ManualKeyStopError::Failed(actual)) if actual == reason));
+                    }
+                }
+                manager.wait_for_save_for_test(Duration::from_secs(2));
+                assert_eq!(manager.reconcile_current_capture_exit(Some(&scope)), None);
+                let receipt = manager.take_completed_save_receipt().expect("one original terminal receipt");
+                assert_eq!(receipt.scope.as_ref(), Some(&scope));
+                assert_eq!(receipt.result.err(), Some(reason));
+                assert!(receipt.duration_ms.is_none() && receipt.recovery_path.is_none());
+                assert!(manager.take_completed_save_receipt().is_none());
+                assert!(manager.take_manual_closed(Some(&scope), 1).is_none());
+                assert!(manager.take_manual_closed(Some(&other), 1).is_none());
+                assert!(manager.last_completed_clip().is_none());
+                assert!(manager.async_save.lock().unwrap().save_permits.is_empty());
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn native_manual_clean_stop_keeps_exact_frame_receipt() {
+        let (_, scope) = fixture();
+        let mut capture = Capture::Native(screencopy::Capture::synthetic_started_worker(|stop| {
+            let until = Instant::now() + Duration::from_secs(2);
+            while !stop.load(Ordering::Acquire) {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            Ok(37)
+        }));
+        let receipt = capture.close_manual().unwrap();
+        assert_eq!(receipt.frames, Some(37));
+        assert!(receipt.accepts_decode(37));
+        assert!(!receipt.accepts_decode(36) && !receipt.accepts_decode(0));
+        assert_eq!(capture.close_manual().unwrap().frames, receipt.frames); // cached join
+        assert_eq!(capture.manual_terminal_fault(), None);
+        let (send, closed) = std::sync::mpsc::sync_channel(1);
+        record_explicit_manual_close(Some(send), receipt, &PublicationPermit::new(), Some(&scope), 9);
+        assert_eq!(closed.try_recv(), Ok(9));
+        assert!(closed.try_recv().is_err());
     }
 
     #[test]
