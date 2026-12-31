@@ -2437,7 +2437,7 @@ fn compatibility_catalog_labels(tools: &[client::runtime_config::DiscoveredTool]
         // prefix. Keep the original 88-character presentation bound.
         let prefix = format!("#{}{arch}{hint} · ", ranks[index]);
         let rest: String = label.chars().take(88usize.saturating_sub(prefix.chars().count())).collect();
-        prefix + &rest
+        prefix + rest.as_str()
     }).collect()
 }
 
