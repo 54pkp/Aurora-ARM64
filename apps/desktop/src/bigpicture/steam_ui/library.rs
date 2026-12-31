@@ -13579,7 +13579,13 @@ mod tests {
                 };
                 let keys = model.shortcuts.iter().map(|row| row.focus_id).collect::<Vec<_>>();
                 assert_eq!(frame(&mut bp, vec![Event::PointerMoved(card(0).center())], keys[0], [1, 2, 0]), None);
-                assert_eq!(frame(&mut bp, vec![Event::PointerMoved(card(1).center())], keys[1], [0, 2, 1]), None);
+                // The native opening guard requires actual motion after 0.6s.
+                // Neither an early crossing (+0.25s) nor a stationary pointer
+                // (+0.50s) can change the cover's controller focus or Z order.
+                assert_eq!(frame(&mut bp, vec![Event::PointerMoved(card(1).center())], keys[0], [1, 2, 0]), None);
+                assert_eq!(frame(&mut bp, vec![], keys[0], [1, 2, 0]), None);
+                let fresh_move = card(1).center() + vec2(4.0, 0.0);
+                assert_eq!(frame(&mut bp, vec![Event::PointerMoved(fresh_move)], keys[1], [0, 2, 1]), None);
                 // Later footer registration displaces that same card's focused
                 // bit. It must leave BOTH covers drawn with their own pixels.
                 let label_y = card(1).bottom() + 8.0 * scale;
@@ -18035,6 +18041,7 @@ mod tests {
             let offset = if keep_visible { 1.0 } else { saved_pos };
             let mut result = None;
             let mut opener_geometry = None;
+            let mut late_receipt = None;
 
             // One shared real Context texture consumer spans the full route.
             for stage in 0..3 {
@@ -18064,6 +18071,11 @@ mod tests {
                             opener_geometry = bp.focus.focused().map(|hit| hit.0);
                             let open = LibraryAction::OpenCollection(card.key.clone(), card.name.clone());
                             record_nested_collection_action(&mut bp, ui, &root, owner, login, Some(&open));
+                            // dispatch_library_action(OpenCollection) captures the
+                            // root first, then enters the drilled body at its top.
+                            // The old offset must survive only in the real ticket.
+                            *bp.scroller("page") = Scroller::default();
+                            bp.focus.current = None;
                             let open_member = LibraryAction::OpenGame(1091500);
                             record_nested_collection_action(&mut bp, ui, &drilled, owner, login, Some(&open_member));
                         }
@@ -18074,11 +18086,21 @@ mod tests {
                         }
                         _ => {
                             bp.slide = if exit_with_back_animation { -1.0 } else { 0.0 };
+                            // ExitCollection also drops the drilled page offset and
+                            // focus before the root consumes a valid return ticket.
+                            *bp.scroller("page") = Scroller::default();
+                            bp.focus.current = None;
                             bp.focus.begin(ui, None, true);
                             let plan = RootCollectionPlan::build(&returned, Some(CollectionSort::CountDescending));
                             let cards = RootCollectionView { model: &returned, plan: &plan };
                             let receipt = take_nested_collection_return(&mut bp, ui, &returned, owner,
                                 login + u64::from(wrong_login), Some(cards));
+                            if wrong_login {
+                                // Scope loss retires, not merely hides, the old
+                                // ticket even if the prior login is seen again.
+                                late_receipt = take_nested_collection_return(
+                                    &mut bp, ui, &returned, owner, login, Some(cards));
+                            }
                             if let Some(target) = receipt {
                                 focus_nested_collection_return(&mut bp, target);
                             }
@@ -18100,7 +18122,8 @@ mod tests {
             assert!(action.is_none(), "stale confirm/release must not reopen a card");
             if wrong_login {
                 assert_eq!(receipt, None);
-                assert_eq!(scroll.target, 0.0);
+                assert_eq!(late_receipt, None, "a stale retry cannot resurrect the retired opener");
+                assert_eq!((scroll.pos, scroll.target), (0.0, 0.0));
             } else if delete {
                 assert_ne!(receipt, Some(id));
                 assert!(receipt.is_some(), "existing valid fallback remains reachable");
@@ -19016,6 +19039,7 @@ mod tests {
                             let item = model.games.iter().find(|item| item.app_id == focus_app).unwrap();
                             bp.focus.current = Some(item.focus_id);
                             let mut action = None;
+                            let mut presented = std::collections::HashMap::new();
                             let mut input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
                             input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
                             let mut out = ctx.run_ui(input, |ui| {
@@ -19027,6 +19051,16 @@ mod tests {
                                 input.scale = scale;
                                 input.family_state = Some(state);
                                 action = draw_inner(bp, &mut child, input, model).1;
+                                // end_pass swaps this/previous widget buffers.
+                                // Sample the responses immediately after the real
+                                // grid registers them, not after a filtered row
+                                // has moved columns and its old bounds can win.
+                                presented.clear();
+                                for row in &model.games {
+                                    if let Some(hit) = child.ctx().read_response(row.focus_id) {
+                                        presented.insert(row.focus_id, hit.interact_rect);
+                                    }
+                                }
                             });
                             textures.finish(&mut out);
                             assert_eq!(bp.focus.current, Some(item.focus_id), "{tab:?} {lang:?} {scale} {focus_app}");
@@ -19034,7 +19068,7 @@ mod tests {
                             let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
 
                             for row in &model.games {
-                                let rect = ctx.read_response(row.focus_id).expect("real capsule hit").interact_rect;
+                                let rect = *presented.get(&row.focus_id).expect("current pass real capsule hit");
                                 let roi = corner(rect);
                                 let mut raw = NONE;
                                 let mut green_check = false;
@@ -19091,8 +19125,7 @@ mod tests {
                                     assert_eq!(title, matches!(art, FixtureArt::Missing));
                                 }
                             }
-                            let hit = ctx.read_response(item.focus_id).unwrap().interact_rect;
-                            (hit, action)
+                            (presented[&item.focus_id], action)
                         };
 
                         model.games[0].deck_badge = CapsuleDeckBadge::Verified;
@@ -19129,10 +19162,20 @@ mod tests {
 
                         // Feed the canonical post-filter set to the same draw route, not an
                         // independently painted badge. Former neighbors cannot keep glyphs.
+                        let previous_hit = hit;
+                        let old_contact = |pressed| egui::Event::PointerButton {
+                            pos: previous_hit.center(), pressed, button: egui::PointerButton::Primary,
+                            modifiers: egui::Modifiers::NONE,
+                        };
+                        assert_eq!(frame(&mut bp, &model, &state, B, UNSUPPORTED, None,
+                            vec![egui::Event::PointerMoved(previous_hit.center()), old_contact(true)]).1, None);
                         model.games.retain(|g| g.app_id == B);
                         model.active_filter_count = 1;
-                        let (hit, _) = frame(&mut bp, &model, &state, B, UNSUPPORTED,
-                            Some(FixtureArt::Ready), vec![]);
+                        let (hit, stale_action) = frame(&mut bp, &model, &state, B, UNSUPPORTED,
+                            Some(FixtureArt::Ready), vec![old_contact(false)]);
+                        assert!(hit.center().x < previous_hit.center().x && !hit.contains(previous_hit.center()),
+                            "the filtered card must move away from its old column");
+                        assert_eq!(stale_action, None, "the old column cannot authorize the moved row");
                         let point = pos2(hit.center().x, hit.bottom() - 15.0);
                         let button = |pressed| egui::Event::PointerButton {
                             pos: point, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
