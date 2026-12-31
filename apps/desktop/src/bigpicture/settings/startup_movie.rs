@@ -2129,8 +2129,37 @@ mod tests {
             let off = saved.next(11, catalog, &Change::Shuffle(false)).unwrap();
             assert_eq!(off, Selection { shuffle: false, ..saved });
             assert!(off.next(11, catalog, &Change::Shuffle(true)).is_none());
-            assert!(off.next(11, catalog, &Change::Resume(false)).is_none());
+            assert_eq!(off.next(11, catalog, &Change::Resume(true)), None);
+            let wake_off = Selection { resume: false, ..off };
+            assert_eq!(
+                off.next(11, catalog, &Change::Resume(false)),
+                Some(wake_off),
+                "the owner can disable saved wake without granting playback"
+            );
+            assert_eq!(wake_off.next(11, catalog, &Change::Resume(false)), None);
+            assert_eq!(wake_off.next(11, catalog, &Change::Resume(true)), None);
+            assert_eq!(off.next(22, catalog, &Change::Resume(false)), None);
+            assert_eq!(off.effective(11, catalog).resume, false);
             assert_eq!(off.effective(11, &available), off, "same fixed choice becomes playable again");
+            assert_eq!(
+                wake_off.effective(11, &available),
+                wake_off,
+                "return of the verified clip cannot re-enable explicitly disabled wake"
+            );
+
+            let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+            for (saved, on, enabled) in [(off, true, true), (wake_off, false, false)] {
+                let mut rows = Vec::new();
+                append_online_movie_rows(
+                    &mut rows, "Fixture startup movie".into(), scope, catalog,
+                    catalog.stamp(), LoadGate::default(), saved, 0.0, None,
+                    false, true, &HashMap::new(),
+                );
+                assert!(matches!(&rows[2], Row::Toggle {
+                    key, on: actual_on, enabled: actual_enabled, ..
+                } if key == &fixed_movie_control_key(scope, "resume")
+                    && *actual_on == on && *actual_enabled == enabled));
+            }
         }
         let only_shuffle = Selection { id: 0, ..saved };
         assert_eq!(only_shuffle.next(11, &missing, &Change::Shuffle(false)),
