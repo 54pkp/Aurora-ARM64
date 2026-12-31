@@ -1502,8 +1502,16 @@ mod tests {
         target
     }
 
+    // Write directly to unbuffered stderr (not libtest's print capture). Fixed
+    // bytes only: no formatting, payload data, deferred logger, or panic on I/O.
     #[inline(never)]
-    fn synthetic_detail_reader_env(
+    fn retire_phase(line: &'static [u8]) {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(line);
+    }
+
+    #[inline(never)]
+    fn synthetic_detail_reader_env<const TRACE_RETIRE: bool>(
         ctx: &Context,
         app_id: u32,
         _scale: f32,
@@ -1516,18 +1524,25 @@ mod tests {
         let lang = detail_language();
         let viewer = model::account_to_steam_id(21);
         let actor = model::account_to_steam_id(22);
+        if TRACE_RETIRE { retire_phase(b"m38g app/new\n"); }
         let mut app = boxed_reader_app(ctx);
+        if TRACE_RETIRE { retire_phase(b"m38g app/ready\n"); }
         i18n::set_language(locale);
         client::ipc::set_preferred_steam_ui_language(preferred);
         assert_eq!(detail_language(), lang);
         app.demo = false;
+        if TRACE_RETIRE { retire_phase(b"m38g state/reset\n"); }
         reset_reader_state(&mut app.state);
+        if TRACE_RETIRE { retire_phase(b"m38g state/seed\n"); }
         let target = seed_reader_news(&mut app.state, app_id, viewer, actor, lang);
 
+        if TRACE_RETIRE { retire_phase(b"m38g second-page/new\n"); }
         let mut bp = boxed_reader_bigpicture();
         bp.active = true;
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        if TRACE_RETIRE { retire_phase(b"m38g second-page/open\n"); }
         bp.open(Page::Game(app_id), 1.0);
+        if TRACE_RETIRE { retire_phase(b"m38g second-page/opened\n"); }
         bp.steam_detail_tab = DetailTab::Activity;
 
         let nav = DetailNavScope {
@@ -1632,7 +1647,7 @@ mod tests {
                         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                         let mut textures = crate::test_textures::FrameTextures::default();
                         ui::install_fonts(&ctx);
-                        let (mut app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, scale);
+                        let (mut app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
                         let intent = DetailNavIntent { scope: origin.nav,
                             target: DetailNavTarget::Comments(origin.target) };
                         let focus = origin.focus();
@@ -1711,7 +1726,7 @@ mod tests {
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 let mut textures = crate::test_textures::FrameTextures::default();
                 ui::install_fonts(&ctx);
-                let (mut app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, open_scale);
+                let (mut app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, open_scale);
                 let intent = DetailNavIntent { scope: origin.nav,
                     target: DetailNavTarget::Comments(origin.target) };
                 let focus = origin.focus();
@@ -1876,7 +1891,7 @@ mod tests {
             crate::builtin::with_language(lang, || {
                 for scale in [1.0_f32, 1.42, 1.5] {
                     let ctx = Context::default();
-                    let (app, mut bp, origin, _) = synthetic_detail_reader_env(&ctx, 42, scale);
+                    let (app, mut bp, origin, _) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
                     let draft = "本地草稿 · local draft";
                     let (stored, cursor) = install_synthetic_reader(&ctx, &app, origin, scale, draft, false, true);
                     let mut reader = stored.lock().unwrap();
@@ -1916,13 +1931,20 @@ mod tests {
         let view = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
         let draft = "本地草稿 reply draft";
         for scale in [1.0_f32, 1.42, 1.5] {
+            retire_phase(if scale == 1.0 { b"m38g scale/100\n" }
+                else if scale == 1.42 { b"m38g scale/142\n" } else { b"m38g scale/150\n" });
             let ctx = Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
-            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env(&ctx, 42, scale);
+            retire_phase(b"m38g env/enter\n");
+            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env::<true>(&ctx, 42, scale);
+            retire_phase(b"m38g replay/enter\n");
             replay(&ctx, &mut textures, &mut bp, &mut app, origin, family, scale, view, draft);
+            // The next scale marker (or done) follows the original implicit drops.
+            retire_phase(b"m38g fixtures/drop\n");
         }
+        retire_phase(b"m38g done\n");
 
         // The host constructor may use a sizeable return slot. Build both
         // boxed fixtures before entering the nine-frame replay, not below it.
@@ -1969,14 +1991,18 @@ mod tests {
                         start: false,
                         stick_scroll: 0.0,
                     };
+                    retire_phase(b"m38g retire/enter\n");
                     retired = retire_elsewhere(bp, ui, &mut f);
+                    retire_phase(b"m38g retire/returned\n");
                 });
                 textures.finish(&mut out);
+                retire_phase(b"m38g frame/consumed\n");
                 retired
             };
 
             // 1. Focused editor -> focus_only_blur holds editor/draft/cursor while retiring ParkedReply -> refocus keeps draft/cursor.
             let (stored, expected_cursor) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
+            retire_phase(b"m38g frame/1\n");
             assert!(run_retire(ctx, textures, bp, app, true, false, 1.0).is_none());
             assert!(saved(ctx).is_some());
 
@@ -1989,6 +2015,7 @@ mod tests {
                 target: 24.0,
                 scale,
             });
+            retire_phase(b"m38g frame/2\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 2.0).is_none());
             assert!(saved(ctx).is_some(), "focus_only_blur must hold active detail editor at scale={scale}");
             assert!(take_parked(ctx, origin, Some(family)).is_none(), "ParkedReply must still retire on blur");
@@ -2001,6 +2028,7 @@ mod tests {
                     "losing focus must not submit the draft");
             }
             // Refocus back to window: draft and cursor remain intact.
+            retire_phase(b"m38g frame/3\n");
             assert!(run_retire(ctx, textures, bp, app, true, false, 3.0).is_none());
             assert!(saved(ctx).is_some());
             {
@@ -2013,34 +2041,43 @@ mod tests {
             }
 
             // 2. Minimized while editing -> retires immediately and clears draft.
+            retire_phase(b"m38g frame/4\n");
             assert!(run_retire(ctx, textures, bp, app, false, true, 4.0).is_some());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 3. Lost access while focus_only_blur -> retires immediately.
             let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, false);
+            retire_phase(b"m38g frame/5\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 5.0).is_some());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 4. Non-editing blur -> retires immediately.
             let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, false, true);
+            retire_phase(b"m38g frame/6\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 6.0).is_some());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
 
             // 5. Popup occlusion (QAM) while blurred editor -> retires immediately.
             let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
+            retire_phase(b"m38g qam/open\n");
             bp.open_quick_access(ctx, crate::bigpicture::quick_access::Section::System, 7.0);
+            retire_phase(b"m38g qam/opened\n");
             assert!(bp.quick_access.is_some(), "the observed blur is actually occluded by QAM");
+            retire_phase(b"m38g frame/7\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 7.0).is_some());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
+            retire_phase(b"m38g qam/clear\n");
             clear_qam(bp);
+            retire_phase(b"m38g qam/cleared\n");
 
             // 6. Tab switch while blurred editor -> retires immediately.
             let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
             bp.steam_detail_tab = DetailTab::GameInfo;
+            retire_phase(b"m38g frame/8\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 8.0).is_some());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
@@ -2048,10 +2085,13 @@ mod tests {
 
             // 7. Game switch while blurred editor -> retires immediately.
             let (stored, _) = install_synthetic_reader(ctx, app, origin, scale, draft, true, true);
+            retire_phase(b"m38g game/switch\n");
             bp.open(Page::Game(99), 9.0);
+            retire_phase(b"m38g frame/9\n");
             assert!(run_retire(ctx, textures, bp, app, false, false, 9.0).is_none());
             assert!(saved(ctx).is_none());
             assert!(stored.lock().unwrap().actions.draft.is_empty());
+            retire_phase(b"m38g replay/drop\n");
         }
 
         // QuickAccess embeds the native panels by value. At opt-level 0 an
@@ -2072,7 +2112,7 @@ mod tests {
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             let mut textures = crate::test_textures::FrameTextures::default();
             ui::install_fonts(&ctx);
-            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env(&ctx, 42, scale);
+            let (mut app, mut bp, origin, family) = synthetic_detail_reader_env::<false>(&ctx, 42, scale);
             let screen = origin.screen();
 
             let mut step_frame = |now: f64| {
