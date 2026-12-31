@@ -14,22 +14,58 @@ fn w24_mode_snapshot(generation:u64, current:dock_profile::OutputMode, automatic
 #[test]
 fn w181_display_resolution_rows_gate_manual_choice_but_keep_game_cap() {
     use crate::app::{DisplayResolutionPrefs, ResolutionPreset};
-    let prefs=DisplayResolutionPrefs{automatic:false,manual:ResolutionPreset::Uhd,..Default::default()};
-    let current=dock_profile::OutputMode{width:1920,height:1080,mhz:60000};
-    let automatic=w24_mode_snapshot(7,current,true);
-    let rows=display_resolution_rows(prefs,&automatic,true);
-    assert!(matches!(&rows[0],Row::Toggle{key,on:true,enabled:true,..} if key=="disp-auto-resolution"));
-    assert!(matches!(&rows[1],Row::Choice{key,value,step,..} if key=="disp-resolution"
-        && value.contains("60.000 Hz") && step.menu.as_ref().unwrap().selected==Some(0)));
-    assert!(matches!(&rows[2],Row::Choice{key,step,..} if key=="disp-max-game-resolution" && step.menu.as_ref().unwrap().selected==Some(0)));
-    let manual=w24_mode_snapshot(7,current,false); let rows=display_resolution_rows(prefs,&manual,true);
-    assert!(matches!(&rows[0],Row::Toggle{key,on:false,enabled:true,..} if key=="disp-auto-resolution"));
-    assert!(matches!(&rows[1],Row::Choice{key,value,step,..} if key=="disp-resolution" && value.contains("60.000 Hz")
-        && step.menu.as_ref().unwrap().entries.len()==4 && step.menu.as_ref().unwrap().selected==Some(3)));
-    let unavailable=display::unavailable_display_modes(); let rows=display_resolution_rows(prefs,&unavailable,false);
-    assert!(matches!(&rows[0],Row::Toggle{enabled:false,..}));
-    assert!(matches!(&rows[1],Row::Choice{key,step,at_start:true,at_end:true,..} if key=="disp-resolution" && step.menu.is_none()));
-    assert!(matches!(&rows[2],Row::Choice{key,..} if key=="disp-max-game-resolution"));
+    let prefs = DisplayResolutionPrefs {
+        automatic: false, manual: ResolutionPreset::Uhd, ..Default::default()
+    };
+    let current = dock_profile::OutputMode { width: 1920, height: 1080, mhz: 60000 };
+    let automatic = w24_mode_snapshot(7, current, true);
+    let manual = w24_mode_snapshot(7, current, false);
+    let unavailable = display::unavailable_display_modes();
+
+    for (snap, editable, observed) in [
+        (&automatic, true, Some(true)), (&manual, true, Some(false)),
+        (&automatic, false, Some(true)), (&manual, false, Some(false)),
+        (&unavailable, false, None), (&unavailable, true, None),
+    ] {
+        for game_max in [ResolutionPreset::Default, ResolutionPreset::Hd] {
+            let rows = display_resolution_rows(DisplayResolutionPrefs { game_max, ..prefs }, snap, editable);
+            let [auto, physical, cap] = &rows;
+            if let Some(expected) = observed {
+                assert!(matches!(auto, Row::Toggle { key, on, enabled, .. }
+                    if key == "disp-auto-resolution" && *on == expected && *enabled == editable));
+            } else {
+                // No current mode is different from a confirmed Manual mode.
+                assert!(matches!(auto, Row::Choice { key, value, at_start: true, at_end: true, step, .. }
+                    if key == "disp-auto-resolution" && value == t!("Unknown") && step.menu.is_none()));
+            }
+            let Row::Choice { key, value, at_start, at_end, step, .. } = physical else {
+                panic!("missing physical mode selector");
+            };
+            assert_eq!(key, "disp-resolution");
+            if observed.is_some() {
+                assert!(value.contains("60.000 Hz"));
+            } else {
+                assert_eq!(value, t!("Unavailable"));
+            }
+            if editable && observed.is_some() {
+                let menu = step.menu.as_ref().expect("editable output modes");
+                assert_eq!(menu.entries.len(), 4);
+                assert_eq!(menu.selected, Some(if observed == Some(true) { 0 } else { 3 }));
+            } else {
+                assert!(*at_start && *at_end && step.menu.is_none());
+            }
+
+            // The game resolution cap remains independently selectable even without an output.
+            let Row::Choice { key, step, .. } = cap else { panic!("missing game cap") };
+            assert_eq!(key, "disp-max-game-resolution");
+            let menu = step.menu.as_ref().expect("game cap selector");
+            assert!(menu.denied.is_none());
+            assert_eq!(menu.entries[0].0, "game-cap:default");
+            let hd = menu.entries.iter().position(|e| e.0 == "game-cap:1280x720").expect("HD cap");
+            assert_ne!(hd, 0);
+            assert_eq!(menu.selected, Some(if game_max == ResolutionPreset::Default { 0 } else { hd }));
+        }
+    }
 }
 
 #[test]
@@ -6260,7 +6296,10 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
         let auto = V::Auto { restore: 1.50 };
         for (mode, density, text, root_px, chrome_px, css_px) in [
             (V::Manual(1.0), &verified, 100, 1.0, 1.0, 1.06),
-            (auto, &no_provider, 100, 1.0, 1.42, 1.06),
+            // At stock text the live ROOT ruler is independent of both
+            // the density provider and the saved Manual restore value.
+            (auto, &no_provider, 100, 1.0, 1.42, 1.42),
+            (V::Auto { restore: 1.0 }, &no_provider, 100, 1.0, 1.42, 1.42),
             (auto, &verified, 100, 1.38, 1.42, 1.42),
             (V::Manual(1.50), &verified, 100, 1.50, 1.50, 1.59),
             (auto, &verified, 150, 1.38, 1.42, 1.4628),
@@ -6286,6 +6325,7 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             let preview = osk_position_dropdown::theme_preview_focus_id();
             let shop = Id::unique(("bp-set-row", KEYBOARD, "osk-points-shop"));
             let mut now = 1.0;
+            let publish_root = std::cell::Cell::new(true);
             let mut frame = |bp: &mut BigPicture, dir: Option<Dir>, b: bool, events, viewer: FixtureViewer| {
                 now += 0.1;
                 app.demo = viewer == FixtureViewer::Demo;
@@ -6307,17 +6347,18 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
                     );
                     let (s, text_pct) = bp.finalize_root_view_scale_paint(&mut paint);
                     settings_paint::publish_native_text_scale(ctx, text_pct);
-                    chrome::publish_root_launcher_geometry_with_text(
-                        ctx, screen, paint.committed, paint.picture,
-                        settings_paint::text_scale_factor(text_pct),
-                    );
+                    if publish_root.get() {
+                        chrome::publish_root_launcher_geometry_with_text(
+                            ctx, screen, paint.committed, paint.picture,
+                            settings_paint::text_scale_factor(text_pct),
+                        );
+                    }
                     let glass = chrome::root_launcher_glass_scale(ctx);
-                    // Supply the same reserved bands used by standard launcher chrome.
-                    let view = match glass {
-                        Some(u) => Rect::from_min_max(pos2(0.0, 40.0 * u),
-                            pos2(screen.right(), screen.bottom() - 41.5 * u)),
-                        None => screen,
-                    };
+                    // Hold the reserved bands fixed when withholding the new
+                    // ROOT sample. Only its presence should change the rail.
+                    let u = glass.unwrap_or(chrome_px);
+                    let view = Rect::from_min_max(pos2(0.0, 40.0 * u),
+                        pos2(screen.right(), screen.bottom() - 41.5 * u));
                     let input = capture_settings_dropdown(bp, ctx, &mut presses, true, true);
                     if input.blocks_background {
                         bp.focus.pause_frame();
@@ -6363,6 +6404,34 @@ fn m33g_real_keyboard_settings_distinguishes_auto_density_from_manual_and_text()
             let rail = ctx.read_response(category).expect("painted Keyboard rail target").rect;
             assert!(view.expand(0.5).contains_rect(rail), "{mode:?}, T={text}: {rail:?}");
             assert!((40.0 * css_px - 1.0..=42.0 * css_px + 1.0).contains(&rail.height()));
+            if matches!(density, Density::Unavailable(_)) {
+                // The immediately preceding ROOT sample must expire on a
+                // pass with the same viewport but no fresh publication.
+                publish_root.set(false);
+                let ((saved, neutral, stale, read, same_view), focus, opened) =
+                    frame(&mut bp, None, false, vec![], FixtureViewer::Current);
+                assert_eq!((saved, stale, same_view), (Some(mode), None, view));
+                assert_eq!((focus, opened), (Some(category), false));
+                assert!((neutral - root_px).abs() < 0.001);
+                let (pct, _, fallback, draft) = read.expect("painted without a fresh ROOT sample");
+                assert_eq!((pct, draft), (100, false));
+                assert!((fallback - 1.06).abs() < 0.001);
+                let small = ctx.read_response(category).expect("fallback rail").rect;
+                assert!(view.expand(0.5).contains_rect(small));
+                assert!(small.height() < rail.height());
+
+                publish_root.set(true);
+                let ((_, _, fresh, read, current_view), focus, opened) =
+                    frame(&mut bp, None, false, vec![], FixtureViewer::Current);
+                assert_eq!((current_view, focus, opened), (view, Some(category), false));
+                assert!((fresh.expect("renewed ROOT sample") - chrome_px).abs() < 0.001);
+                let (pct, _, restored, draft) = read.expect("restored Settings paint");
+                assert_eq!((pct, draft), (100, false));
+                assert!((restored - css_px).abs() < 0.001);
+                let renewed = ctx.read_response(category).expect("restored rail").rect;
+                assert!(view.expand(0.5).contains_rect(renewed));
+                assert!((renewed.height() - rail.height()).abs() < 0.1);
+            }
             assert_eq!(frame(&mut bp, Some(Dir::Right), false, vec![], FixtureViewer::Current).1, Some(theme));
             frame(&mut bp, None, false, vec![], FixtureViewer::Current);
             let button = ctx.read_response(preview).expect("visible native preview button").rect;
