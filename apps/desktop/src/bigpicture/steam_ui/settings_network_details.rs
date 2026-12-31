@@ -47,9 +47,124 @@ pub(super) struct ReturnFocus {
 struct LeafScroll {
     presented: Option<(egui::ViewportId, u64, Rect)>,
     retired_contact: bool,
+    contact: Option<ScrollContact>,
+    lost_contact: bool,
+    aggregate_detached: bool,
     dragging: bool,
     manual_frame: bool,
     block_frame: bool,
+}
+
+// Winit sends each identified touch first, followed (only for its pointer
+// touch) by compatibility pointer events. Advance a single owner in order;
+// egui's aggregate press_origin is shared even with non-primary buttons.
+type Finger = (egui::TouchDeviceId, egui::TouchId);
+
+#[derive(Clone, Copy)]
+struct ScrollContact {
+    finger: Option<Finger>,
+    last: egui::Pos2,
+}
+
+#[derive(Default)]
+struct ContactFrame {
+    dy: f32,
+    began: bool,
+    end: Option<egui::Pos2>,
+    cancelled: bool,
+    outside: bool,
+}
+
+enum ContactEdge {
+    Down(ScrollContact),
+    Move(ScrollContact),
+    Up(ScrollContact),
+    Cancel,
+}
+
+fn scroll_contact_frame(
+    owner: &mut Option<ScrollContact>, mut events: &[egui::Event], visible: Rect,
+) -> ContactFrame {
+    use egui::{Event, PointerButton::Primary, TouchPhase};
+    let mut sample = ContactFrame::default();
+    while let Some((event, rest)) = events.split_first() {
+        events = rest;
+        let edge = match *event {
+            Event::Touch { device_id, id, phase, pos, .. } => {
+                let contact = ScrollContact { finger: Some((device_id, id)), last: pos };
+                match phase {
+                    TouchPhase::Start => {
+                        // Only the finger actually projected onto primary can
+                        // acquire this body. Other fingers do not reset it.
+                        if let [Event::PointerMoved(at), Event::PointerButton {
+                            pos: down, button: Primary, pressed: true, ..
+                        }, tail @ ..] = events
+                            && *at == pos && *down == pos
+                        {
+                            events = tail;
+                            ContactEdge::Down(contact)
+                        } else { continue; }
+                    }
+                    TouchPhase::Move => {
+                        if let [Event::PointerMoved(at), tail @ ..] = events && *at == pos {
+                            events = tail;
+                        }
+                        ContactEdge::Move(contact)
+                    }
+                    TouchPhase::End => {
+                        // Winit's projected up can carry its cached cursor
+                        // position, not this native terminal position.
+                        if let [Event::PointerButton { button: Primary, pressed: false, .. },
+                            Event::PointerGone, tail @ ..] = events
+                        {
+                            events = tail;
+                        }
+                        ContactEdge::Up(contact)
+                    }
+                    TouchPhase::Cancel => {
+                        if owner.is_some_and(|old| old.finger == contact.finger) {
+                            ContactEdge::Cancel
+                        } else { continue; }
+                    }
+                }
+            }
+            Event::PointerButton { pos, button: Primary, pressed, .. } => {
+                let contact = ScrollContact { finger: None, last: pos };
+                if pressed { ContactEdge::Down(contact) } else { ContactEdge::Up(contact) }
+            }
+            Event::PointerMoved(pos) => ContactEdge::Move(ScrollContact { finger: None, last: pos }),
+            Event::PointerGone if owner.is_some() => ContactEdge::Cancel,
+            _ => continue,
+        };
+        match edge {
+            ContactEdge::Down(at) if owner.is_none() && sample.end.is_none() => {
+                if !visible.contains(at.last) { sample.outside = true; break; }
+                *owner = Some(at);
+                sample.began = true;
+            }
+            ContactEdge::Down(_) | ContactEdge::Cancel => {
+                // Never join two gestures in the same batch.
+                *owner = None;
+                sample.cancelled = true;
+                break;
+            }
+            ContactEdge::Move(at) | ContactEdge::Up(at) => {
+                let Some(old) = *owner else { continue };
+                if old.finger != at.finger { continue; }
+                if !visible.contains(at.last) {
+                    *owner = None;
+                    sample.outside = true;
+                    break;
+                }
+                sample.dy += at.last.y - old.last.y;
+                if matches!(edge, ContactEdge::Up(_)) {
+                    sample.end = Some(at.last);
+                    *owner = None;
+                } else { *owner = Some(at); }
+            }
+        }
+    }
+    sample
 }
 
 #[derive(Default)]
@@ -140,6 +255,9 @@ impl Navigation {
         self.scroll.presented = None;
         self.scroll.retired_contact = true;
         self.scroll.dragging = false;
+        self.scroll.contact = None;
+        self.scroll.lost_contact = false;
+        self.scroll.aggregate_detached = false;
     }
 
     pub(super) fn scroll_body(
@@ -180,30 +298,60 @@ impl Navigation {
         let continuous = state.presented.is_some_and(|(v, old, rect)|
             v == viewport && frame.checked_sub(old) == Some(1) && rect == body);
         state.presented = Some(key);
-        // A contact leaving the clipped body is retired for its whole
-        // lifetime, including re-entry and the up event over a moved row.
-        if !continuous || !pointer_in_body {
-            state.retired_contact |= down || released;
-            state.retired_contact |= state.dragging;
+        let was_dragging = state.dragging;
+        if !continuous {
+            state.retired_contact |= down || released || was_dragging;
+            state.contact = None;
+            state.lost_contact = false;
+        }
+        let layer = ui.layer_id();
+        let clipped = body.intersect(ui.clip_rect());
+        let visible = ctx.layer_transform_to_global(layer).map_or(clipped, |t| t * clipped);
+        let sample = if continuous && !state.retired_contact {
+            ui.input(|i| scroll_contact_frame(&mut state.contact, &i.events, visible))
+        } else { ContactFrame::default() };
+        if sample.began { state.lost_contact = false; }
+        state.lost_contact |= sample.cancelled;
+        let lost = state.lost_contact;
+        let end_visible = sample.end.is_some_and(|p| ctx.layer_id_at(p) == Some(layer));
+        if sample.outside || (!pointer_in_body && !end_visible && !lost) {
+            state.retired_contact |= down || released || was_dragging;
+            state.contact = None;
         }
         let retired = state.retired_contact;
-        let was_dragging = state.dragging;
-        state.dragging = continuous && !retired && down && pointer_in_body
-            && response.dragged_by(egui::PointerButton::Primary);
-        // A drag-only body can acquire the pointer on the down frame.
-        // The frame delta then includes travel from the previous release.
-        // Count only motion after this press, including a coalesced move.
-        let drag = state.dragging.then(|| {
-            if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
-                response.total_drag_delta().unwrap_or_default().y
-            } else {
-                response.drag_delta().y
-            }
-        })
-            .filter(|delta| delta.is_finite());
-        let block_contact = retired && (down || released) || was_dragging || state.dragging;
+        // egui clears the aggregate drag id for any button release, even
+        // when our admitted primary is still held. Remember only this known
+        // loss of the aggregate witness, never acquire a new drag this way.
+        let (auxiliary_up, escape) = ui.input(|i| (
+            i.events.iter().any(|e| matches!(e, egui::Event::PointerButton {
+                button, pressed: false, .. } if *button != egui::PointerButton::Primary)),
+            i.key_pressed(egui::Key::Escape),
+        ));
+        let aggregate = ctx.dragged_id();
+        let detached = was_dragging && !sample.began && !escape
+            && (state.aggregate_detached || auxiliary_up)
+            && aggregate.is_none();
+        // A released contact must have been accepted before this frame;
+        // don't promote a coalesced down/move/up packet to a drag.
+        let final_segment = continuous && !retired && !lost && !escape && was_dragging
+            && !sample.began && end_visible && sample.dy != 0.0 && released
+            && (response.drag_stopped_by(egui::PointerButton::Primary) || detached);
+        if escape {
+            state.contact = None;
+            state.retired_contact |= down;
+        }
+        state.dragging = continuous && !retired && !lost && !escape && down
+            && state.contact.is_some() && pointer_in_body
+            && (response.dragged_by(egui::PointerButton::Primary) || detached);
+        state.aggregate_detached = state.dragging && detached;
+        let drag = (state.dragging || final_segment).then(|| {
+            sample.dy * ctx.layer_transform_from_global(layer).map_or(1.0, |t| t.scaling)
+        }).filter(|dy| dy.is_finite());
+        let block_contact = (retired || lost) && (down || released) || was_dragging || state.dragging;
         if !down {
             state.retired_contact = false;
+            state.lost_contact = false;
+            state.contact = None;
             state.dragging = false;
         }
         // No first/return paint consumes a stick or wheel packet from
@@ -215,12 +363,12 @@ impl Navigation {
         // Keep semantic focus during the down-to-drag arbitration. An
         // independent click still resolves normally on its unretired up.
         let block_actions = manual || down && pointer_in_body;
-        let delta = stick - wheel;
+        let delta = if lost || (was_dragging && end_visible) { stick } else { stick - wheel };
         state.manual_frame = manual;
         state.block_frame = block_actions;
         LeafScrollSample {
             interactive: true,
-            delta: if continuous && !retired && drag.is_none() && !block_contact
+            delta: if continuous && !retired && drag.is_none() && (!block_contact || lost || end_visible)
                 && delta.is_finite() { delta } else { 0.0 },
             drag, manual, block_actions,
         }
@@ -1519,6 +1667,178 @@ mod tests {
 
     use super::super::super::{BigPicture, Page};
     use super::*;
+
+    // One real egui body, navigation visit and texture consumer for the whole sequence.
+    fn owned_drag_frames() -> impl FnMut(Vec<egui::Event>, f32) -> LeafScrollSample {
+        let mut nav = Navigation::default();
+        assert!(nav.enter(true, None, 24.0, 38.0));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 360.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        move |events, stick| {
+            let mut sample = LeafScrollSample::default();
+            let mut out = ctx.run_ui(egui::RawInput {
+                events, screen_rect: Some(screen), ..Default::default()
+            }, |ui| { sample = nav.scroll_body(ui, screen, true, stick); });
+            textures.finish(&mut out);
+            sample
+        }
+    }
+
+    fn owned_at(y: f32) -> Pos2 { egui::pos2(160.0, y) }
+    fn owned_pointer_edge(y: f32, button: egui::PointerButton, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: owned_at(y), button, pressed, modifiers: egui::Modifiers::NONE,
+        }
+    }
+    fn owned_native_touch(finger: u64, phase: egui::TouchPhase, y: f32) -> egui::Event {
+        egui::Event::Touch {
+            device_id: egui::TouchDeviceId(1), id: egui::TouchId(finger),
+            phase, pos: owned_at(y), force: None,
+        }
+    }
+
+    #[test]
+    fn w53_m36f_primary_segments_ignore_secondary_origin_and_keep_the_last_move() {
+        use egui::{Event::{PointerGone, PointerMoved}, PointerButton::{Primary, Secondary}};
+        let mut frame = owned_drag_frames();
+        frame(vec![], 0.0);
+        let held = frame(vec![PointerMoved(owned_at(300.0)),
+            owned_pointer_edge(300.0, Primary, true), PointerMoved(owned_at(260.0)),
+            owned_pointer_edge(260.0, Secondary, true), PointerMoved(owned_at(240.0))], 55.0);
+        assert_eq!((held.drag, held.delta, held.block_actions), (Some(-60.0), 0.0, true));
+        let held = frame(vec![owned_pointer_edge(240.0, Secondary, false),
+            PointerMoved(owned_at(250.0))], 55.0);
+        assert_eq!((held.drag, held.delta, held.block_actions), (Some(10.0), 0.0, true));
+        let up = frame(vec![PointerMoved(owned_at(220.0)),
+            owned_pointer_edge(220.0, Primary, false), PointerGone], 55.0);
+        assert_eq!((up.drag, up.delta, up.block_actions), (Some(-30.0), 0.0, true));
+        let next = frame(vec![], 55.0);
+        assert_eq!((next.drag, next.delta), (None, 55.0));
+        let unclaimed = frame(vec![PointerMoved(owned_at(300.0)),
+            owned_pointer_edge(300.0, Primary, true), PointerMoved(owned_at(260.0)),
+            owned_pointer_edge(260.0, Primary, false)], 0.0);
+        assert_eq!((unclaimed.drag, unclaimed.delta), (None, 0.0));
+        // In a different visit/Context no secondary release is necessary
+        // to recognize the already accepted primary's final segment.
+        let mut normal = owned_drag_frames();
+        normal(vec![], 0.0);
+        normal(vec![PointerMoved(owned_at(300.0)), owned_pointer_edge(300.0, Primary, true)], 0.0);
+        assert_eq!(normal(vec![PointerMoved(owned_at(250.0))], 0.0).drag, Some(-50.0));
+        let up = normal(vec![PointerMoved(owned_at(220.0)),
+            owned_pointer_edge(220.0, Primary, false)], 55.0);
+        assert_eq!((up.drag, up.delta, up.block_actions), (Some(-30.0), 0.0, true));
+    }
+
+    #[test]
+    fn w53_m36f_network_page_consumes_terminal_segment_without_reflowing_parent() {
+        use super::super::system::{apply_network_transition_focus, close_network_details,
+            draw_cached_network_details, enter_network_details, network_details_open};
+        use egui::{Event::{PointerMoved, PointerGone}, PointerButton::{Primary, Secondary}};
+        let ctx = egui::Context::default();
+        ::ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 360.0));
+        let dns = (1..=8).map(|i| format!("2001:db8:abcd:ffff:eeee:dddd:cccc:{i:x}")).collect::<Vec<_>>();
+        let cache = fixture(&dns);
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = INTERNET;
+        bp.scroller("rows").pos = 24.0;
+        bp.scroller("rows").target = 38.0;
+        assert!(enter_network_details(&mut bp));
+        let mut paint = |bp: &mut BigPicture, events: Vec<egui::Event>, press: bool| {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events, screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, press);
+                apply_network_transition_focus(bp);
+                draw_cached_network_details(bp, ui, screen, 12.0, 1.0, &cache);
+            });
+            textures.finish(&mut out);
+        };
+        paint(&mut bp, vec![], false);
+        let focus = info_id("dns");
+        bp.focus.current = Some(focus);
+        paint(&mut bp, vec![PointerMoved(owned_at(300.0)),
+            owned_pointer_edge(300.0, Primary, true), PointerMoved(owned_at(260.0)),
+            owned_pointer_edge(260.0, Secondary, true), PointerMoved(owned_at(240.0))], false);
+        let pose = bp.scroller("network-details");
+        assert_eq!((pose.pos, pose.target), (60.0, 60.0));
+        paint(&mut bp, vec![owned_pointer_edge(240.0, Secondary, false),
+            PointerMoved(owned_at(250.0))], false);
+        let pose = bp.scroller("network-details");
+        assert_eq!((pose.pos, pose.target), (50.0, 50.0));
+        paint(&mut bp, vec![PointerMoved(owned_at(220.0)),
+            owned_pointer_edge(220.0, Primary, false), PointerGone], true);
+        let pose = bp.scroller("network-details");
+        assert_eq!((pose.pos, pose.target), (80.0, 80.0));
+        assert!(network_details_open(&bp));
+        assert_eq!(bp.focus.current, Some(focus));
+        let rows = bp.scroller("rows");
+        assert_eq!((rows.pos, rows.target), (24.0, 38.0));
+        assert!(close_network_details(&mut bp));
+        let rows = bp.scroller("rows");
+        assert_eq!((rows.pos, rows.target), (24.0, 38.0));
+    }
+
+    #[test]
+    fn w53_m36f_touch_owner_deduplicates_projection_and_uses_native_end_position() {
+        use egui::{Event::{PointerMoved, PointerGone}, PointerButton::Primary, TouchPhase::{Start, Move, End}};
+        let mut frame = owned_drag_frames();
+        frame(vec![], 0.0);
+        frame(vec![owned_native_touch(1, Start, 300.0), PointerMoved(owned_at(300.0)),
+            owned_pointer_edge(300.0, Primary, true)], 0.0);
+        let moved = frame(vec![owned_native_touch(1, Move, 260.0), PointerMoved(owned_at(260.0)),
+            owned_native_touch(2, Start, 180.0), owned_native_touch(2, Move, 170.0),
+            owned_native_touch(1, Move, 250.0), PointerMoved(owned_at(250.0))], 55.0);
+        assert_eq!((moved.drag, moved.delta, moved.block_actions), (Some(-50.0), 0.0, true));
+        let up = frame(vec![owned_native_touch(1, End, 220.0),
+            owned_pointer_edge(250.0, Primary, false), PointerGone], 55.0);
+        assert_eq!((up.drag, up.delta, up.block_actions), (Some(-30.0), 0.0, true));
+        let next = frame(vec![owned_native_touch(2, Move, 160.0),
+            PointerMoved(owned_at(160.0))], 55.0);
+        assert_eq!((next.drag, next.delta), (None, 55.0));
+    }
+
+    #[test]
+    fn w53_m36f_cancelled_touch_or_cursor_leave_cannot_steal_the_stick() {
+        use egui::{Event::{PointerGone, PointerMoved}, PointerButton::Primary, TouchPhase::{Start, Move, Cancel, End}};
+        for touch in [false, true] {
+            let mut frame = owned_drag_frames();
+            frame(vec![], 0.0);
+            let mut down = vec![PointerMoved(owned_at(300.0)), owned_pointer_edge(300.0, Primary, true)];
+            if touch { down.insert(0, owned_native_touch(1, Start, 300.0)); }
+            frame(down, 0.0);
+            let mut held = vec![PointerMoved(owned_at(260.0))];
+            if touch {
+                held = vec![owned_native_touch(2, Start, 200.0),
+                    owned_native_touch(1, Move, 260.0), PointerMoved(owned_at(260.0))];
+            }
+            assert_eq!(frame(held, 55.0).drag, Some(-40.0));
+            let mut cancelled = vec![PointerGone, PointerMoved(owned_at(200.0))];
+            if touch {
+                cancelled = vec![owned_native_touch(1, Cancel, 260.0), PointerGone,
+                    owned_native_touch(2, Move, 200.0), PointerMoved(owned_at(200.0))];
+            }
+            let cancelled = frame(cancelled, 55.0);
+            assert_eq!((cancelled.drag, cancelled.delta, cancelled.block_actions), (None, 55.0, true));
+            let mut late = vec![PointerMoved(owned_at(170.0))];
+            if touch { late.insert(0, owned_native_touch(2, Move, 170.0)); }
+            let late = frame(late, 35.0);
+            assert_eq!((late.drag, late.delta, late.block_actions), (None, 35.0, true));
+            let mut release = vec![owned_pointer_edge(170.0, Primary, false)];
+            if touch {
+                release.insert(0, owned_native_touch(2, End, 170.0));
+                release.push(PointerGone);
+            }
+            let release = frame(release, 0.0);
+            assert!(release.drag.is_none() && release.block_actions);
+            frame(vec![PointerMoved(owned_at(300.0)), owned_pointer_edge(300.0, Primary, true)], 0.0);
+            assert_eq!(frame(vec![PointerMoved(owned_at(280.0))], 0.0).drag, Some(-20.0));
+        }
+    }
 
     #[test]
     fn w53_network_repeated_contact_excludes_motion_before_press() {
