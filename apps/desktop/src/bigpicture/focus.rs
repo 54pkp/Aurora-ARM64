@@ -86,6 +86,9 @@ pub struct Focus {
     last_steppable: Vec<Id>,
     press: bool,
     input_frame: Option<(u64, egui::ViewportId, u64)>,
+    // Lens-only witness of the accepted controller/keyboard arbitration.
+    // Retain it through action consumption and a retained repeated paint.
+    lens_controller_frame: Option<(u64, egui::ViewportId, u64)>,
     registration_pass: Option<(u64, egui::ViewportId, u64)>,
     activation_claimed: bool,
     pointer_return_fence: bool,
@@ -162,6 +165,7 @@ impl Default for Focus {
             last_steppable: Vec::new(),
             press: false,
             input_frame: None,
+            lens_controller_frame: None,
             registration_pass: None,
             activation_claimed: false,
             pointer_return_fence: false,
@@ -299,6 +303,7 @@ impl Focus {
         let replay = self.input_frame == Some((owner, viewport, frame));
         if !replay {
             self.input_frame = Some((owner, viewport, frame));
+            self.lens_controller_frame = None;
             self.activation_claimed = false;
         } else {
             // Repeated paint registers geometry, but cannot replay an action.
@@ -468,6 +473,11 @@ impl Focus {
             // very frame; its retired contact still cannot lend a confirm.
             self.press = false;
         }
+        // A genuine direction or confirm that survived the contact fence is
+        // still its controller's modality after item()/take_press() consumes it.
+        if !replay && ui.is_enabled() && ui.is_visible() && (dir.is_some() || self.press) {
+            self.lens_controller_frame = self.input_frame;
+        }
         // Movement under a covered parent becomes the new baseline, never a
         // reason to steal its restored controller focus.
         self.pointer_moved = !resumed && !changed_scope && !replay
@@ -492,6 +502,7 @@ impl Focus {
     /// input and the current frame's item buffer without discarding `current` or `last`.
     pub fn pause_frame(&mut self) {
         self.registration_pass = None;
+        self.lens_controller_frame = None;
         self.drawer_press = None;
         // Only the transition from an active pass may publish its geometry.
         // A disabled background is still painted on successive overlay frames;
@@ -972,6 +983,13 @@ impl Focus {
         }
         let id = self.current?;
         reader_visible_registered(&self.items, id).then_some(id)
+    }
+
+    /// Read the already arbitrated input source, not raw edges or an old
+    /// direction. A discarded/repeated pass may register fresh current geometry.
+    pub(super) fn lens_controller_owned(&self, ctx: &egui::Context) -> bool {
+        self.registration_is_current(ctx)
+            && self.lens_controller_frame == Some((input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr()))
     }
 
     /// Unlike speech, the lens can anchor to the actual painted intersection

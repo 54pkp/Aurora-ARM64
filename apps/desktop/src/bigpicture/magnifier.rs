@@ -21,17 +21,45 @@ pub(super) struct PublicPage {
     menu: bool,
 }
 
+/// Host lifetime, independent of the current public page/temporary cover.
+/// Keep the actual owner and both existing login generations, including a
+/// departure to an unsigned launcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LauncherSession {
+    owner: Option<u64>,
+    login: u64,
+    login_generation: u64,
+    playing: Option<model::AppId>,
+    playing_revision: u64,
+}
+
+pub(super) fn launcher_session(app: &SteamApp) -> Option<LauncherSession> {
+    (!app.demo && !app.exiting).then(|| LauncherSession {
+        owner: crate::offline_ui::session_owner(&app.state),
+        login: app.state.launch_epoch,
+        login_generation: app.qam_identity_epochs().0,
+        playing: app.state.playing,
+        playing_revision: app.state.playing_revision,
+    })
+}
+
+/// Host-side covers have no presented launcher lens, even while armed.
+fn host_permits_page(bp: &BigPicture, ctx: &Context) -> bool {
+    bp.active && !bp.in_game()
+        && bp.quick_access.is_none() && bp.embedded.is_none() && !bp.video_on
+        && bp.detail_status.is_none() && bp.launcher_achievement_edit.is_none()
+        && !bp.search_osk_open && !bp.reader_sensitive_cover(ctx)
+        && !settings::quick_chat_host::private_surface(bp, ctx)
+        && !input::menu_chords::modal_fenced(ctx)
+}
+
 /// A page change, opening/closing an editor or a new account cancels the
 /// entire offer. Never carry a frame, texture or input event into the next pass.
 pub(super) fn public_page(bp: &BigPicture, app: &SteamApp, ctx: &Context) -> Option<PublicPage> {
-    if !bp.active || bp.in_game() || app.exiting || app.demo || app.overlay.is_visible()
+    if ctx.viewport_id() != ViewportId::ROOT || !handoff::focused(ctx)
+        || ctx.text_edit_focused() || app.exiting || app.demo || app.overlay.is_visible()
         || app.recording_private_surface() || app.launch_popup.is_some()
-        || ctx.viewport_id() != ViewportId::ROOT || !handoff::focused(ctx)
-        || ctx.text_edit_focused() || bp.reader_sensitive_cover(ctx)
-        || bp.quick_access.is_some() || bp.embedded.is_some() || bp.video_on
-        || bp.detail_status.is_some() || bp.launcher_achievement_edit.is_some()
-        || bp.search_osk_open || settings::quick_chat_host::private_surface(bp, ctx)
-        || input::menu_chords::modal_fenced(ctx)
+        || !host_permits_page(bp, ctx)
     {
         return None;
     }
@@ -226,7 +254,7 @@ struct LauncherLens {
 
 impl LauncherLens {
     fn anchor(&mut self, surface: Surface, focused: Option<Pos2>, pointer: Option<Pos2>,
-        activity: PointerActivity, directional: bool) -> Option<Pos2>
+        activity: PointerActivity, controller_owned: bool) -> Option<Pos2>
     {
         if activity == PointerActivity::Retired || self.last_surface.is_some_and(|old|
             old.page != surface.page || old.screen != surface.screen
@@ -238,7 +266,10 @@ impl LauncherLens {
         }
         self.last_surface = Some(surface);
         let retired = self.retired_pointer_frame == Some(surface.frame);
-        if directional || pointer.is_none() || retired {
+        if controller_owned {
+            self.using_pointer = false;
+            self.retired_pointer_frame = Some(surface.frame);
+        } else if pointer.is_none() || retired {
             self.using_pointer = false;
         } else if activity == PointerActivity::Edge {
             self.using_pointer = true;
@@ -287,6 +318,44 @@ impl egui::plugin::Plugin for LauncherLens {
     }
 }
 
+/// Revoke the compositor offer and modality before a different host can paint.
+pub(super) fn retire(ctx: &Context) {
+    let frame = ctx.cumulative_frame_nr();
+    *ctx.plugin_or_default::<LauncherLens>().lock() = LauncherLens {
+        retired_pointer_frame: Some(frame), ..Default::default()
+    };
+}
+
+/// A view-local cover does not close Guide+LB intent, but no offer or old
+/// pointer is allowed to survive it, even during this same pass.
+pub(super) fn suspend(ctx: &Context) {
+    let frame = ctx.cumulative_frame_nr();
+    let plugin = ctx.plugin_or_default::<LauncherLens>();
+    let mut lens = plugin.lock();
+    lens.pending = None;
+    lens.using_pointer = false;
+    lens.retired_pointer_frame = Some(frame);
+}
+
+/// Other color owners retain their own admission. The lens can only veto a
+/// conflicting actual offer, never grant a color session by itself.
+pub(super) fn allows_other_color_owner(normally_admitted: bool, lens_offered: bool) -> bool {
+    normally_admitted && !lens_offered
+}
+
+/// Actual same-pass offer, never the user's armed toggle alone. The output
+/// hook still runs its final privacy, callback and clipping checks.
+pub(super) fn has_offer(ctx: &Context, page: PublicPage) -> bool {
+    if ctx.viewport_id() != ViewportId::ROOT { return false; }
+    let frame = ctx.cumulative_frame_nr();
+    let pass = ctx.cumulative_pass_nr();
+    let ppp = ctx.pixels_per_point();
+    let plugin = ctx.plugin_or_default::<LauncherLens>();
+    let lens = plugin.lock();
+    lens.last_surface.is_some_and(|surface| surface.frame == frame && surface.page == page)
+        && lens.pending.is_some_and(|offer| offer.frame == frame && offer.pass == pass && offer.ppp == ppp)
+}
+
 pub(super) fn present(ctx: &Context, screen: Rect, placement: Rect, focus: &Focus, zoom: f32, page: PublicPage) {
     let focused = focus.magnifier_focus_rect(ctx)
         .map(|rect| rect.intersect(screen))
@@ -300,9 +369,10 @@ pub(super) fn present(ctx: &Context, screen: Rect, placement: Rect, focus: &Focu
     let pointer = pointer.filter(|&pos| pos.is_finite() && screen.contains(pos));
     let surface = Surface {page,screen,placement,ppp:ctx.pixels_per_point(),zoom,frame:ctx.cumulative_frame_nr()};
     let pass=ctx.cumulative_pass_nr();
+    let controller_owned = focus.lens_controller_owned(ctx);
     let plugin = ctx.plugin_or_default::<LauncherLens>();
     let mut plugin = plugin.lock();
-    let anchor=plugin.anchor(surface,focused,pointer,activity,focus.last_dir.is_some());
+    let anchor=plugin.anchor(surface,focused,pointer,activity,controller_owned);
     plugin.pending = anchor.and_then(|pos| Lens::new_in(screen, placement, pos, zoom))
         .map(|lens|Offer{lens,frame:surface.frame,pass,ppp:surface.ppp});
 }
@@ -650,10 +720,8 @@ mod tests {
                 ..Default::default()
             };
             let mut out = ctx.run_ui(raw, |ui| {
-                focus.begin(ui, None, false);
+                focus.begin(ui, (!use_pointer).then_some(Dir::Down), false);
                 focus.current = Some(id);
-                focus.by_pointer = use_pointer;
-                focus.last_dir = (!use_pointer).then_some(Dir::Down);
                 assert!(!focus.item(ui, id, row, screen, Place::Page).activated);
                 ui.painter().rect_filled(screen, 0.0, Color32::BLACK);
                 present(&ctx, screen, screen, &focus, 1.5, fixture_page());
@@ -786,6 +854,285 @@ mod tests {
         assert!(has(&changed,row.center()) && !has(&changed,pointer));
         assert_eq!(focus.current,Some(id));
     }
+
+    #[test]
+    fn w53_lens_confirm_switches_anchor_without_direction() {
+        use super::super::focus::Place;
+        use egui::{Event, Key, Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
+        let screen = viewport();
+        // UI label/size and lens factor are varied independently.
+        for (label, text_scale, zoom) in [
+            ("Confirm", 1.0, 1.5), ("Confirm", 1.5, 2.0), ("Confirm", 1.0, 3.0),
+            ("确认", 1.5, 1.5), ("确认", 1.0, 2.0), ("确认", 1.5, 3.0),
+        ] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let original_zoom = ctx.zoom_factor();
+            let id = egui::Id::new("confirm-source");
+            let row = Rect::from_center_size(pos2(552.0, 330.0), vec2(144.0, 56.0));
+            let old = pos2(170.0, 130.0);
+            let fresh = pos2(210.0, 140.0);
+            let click = row.center() + vec2(20.0, 6.0);
+            let touch = pos2(225.0, 155.0);
+            let pointer = |pos, pressed| Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            };
+            let key = |pressed| Event::Key {
+                key: Key::Enter, physical_key: Some(Key::Enter),
+                pressed, repeat: false, modifiers: Modifiers::NONE,
+            };
+            let touch_event = |phase| Event::Touch{
+                device_id: TouchDeviceId(1), id: TouchId(2), phase, pos: touch, force: None,
+            };
+            let mut focus = Focus::default();
+            focus.current = Some(id);
+            let mut hits = 0usize;
+            let mut take_hits = 0usize;
+            let steps = [
+                ("warm", vec![Event::PointerMoved(old)], false, false, Some(old), false),
+                ("pad-A", vec![], true, false, Some(row.center()), true),
+                ("fresh-hover", vec![Event::PointerMoved(fresh)], false, false, Some(fresh), false),
+                ("Enter+hover", vec![Event::PointerMoved(old), key(true)], false, false, Some(row.center()), true),
+                ("key-release", vec![key(false)], false, false, Some(row.center()), false),
+                ("pointer-rearms", vec![Event::PointerMoved(fresh)], false, false, Some(fresh), false),
+                ("hit-down+A", vec![Event::PointerMoved(click), pointer(click, true)], true, false, Some(click), false),
+                ("hit-up+A", vec![pointer(click, false)], true, false, Some(click), false),
+                ("take-A", vec![], true, true, Some(row.center()), true),
+                ("cover", vec![Event::PointerMoved(old)], false, false, None, false),
+                ("unowned-return-A", vec![], true, false, Some(row.center()), false),
+                ("fresh-touch", vec![touch_event(TouchPhase::Start), Event::PointerMoved(touch), pointer(touch, true)],
+                    false, false, Some(touch), false),
+                ("retire-touch", vec![touch_event(TouchPhase::End), pointer(touch, false), Event::PointerGone],
+                    false, false, Some(row.center()), false),
+            ];
+            for (index, (step, events, pad, take, expected, owned)) in steps.into_iter().enumerate() {
+                let raw = egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + index as f64 * 0.10),
+                    events, ..Default::default() };
+                let mut out = ctx.run_ui(raw, |ui| {
+                    let pressed = pad || ui.input(|i| i.key_pressed(Key::Enter));
+                    focus.begin(ui, None, pressed);
+                    if take && focus.take_press() { take_hits += 1; }
+                    if focus.item(ui,id,row,screen,Place::Page).activated { hits += 1; }
+                    if focus.take_press() {
+                        // Only the explicit transfer step may consume a press.
+                        take_hits += 100;
+                    }
+                    if step == "cover" {
+                        focus.pause_frame();
+                        suspend(ui.ctx());
+                    } else {
+                        assert_eq!(focus.lens_controller_owned(ui.ctx()), owned, "{label} {step}");
+                        assert!(focus.last_dir.is_none());
+                        ui.painter().rect_filled(row, 0.0, Color32::BLACK);
+                        ui.painter().text(row.center(), egui::Align2::CENTER_CENTER, label,
+                            egui::FontId::proportional(16.0 * text_scale), Color32::WHITE);
+                        present(ui.ctx(), screen, screen, &focus, zoom, fixture_page());
+                    }
+                });
+                textures.finish(&mut out);
+                let has_anchor = |pos| {
+                    let lens = Lens::new(screen, pos, zoom).unwrap();
+                    out.shapes.iter().any(|shape| shape.transform_after_tessellation == lens.transform)
+                };
+                if let Some(pos) = expected {
+                    assert!(has_anchor(pos), "{label} / {zoom} / {step}");
+                    for other in [row.center(), old, fresh, click, touch] {
+                        if other != pos { assert!(!has_anchor(other), "{step} inherited {other:?}"); }
+                    }
+                } else {
+                    assert!(out.shapes.iter().all(|s| s.transform_after_tessellation.scaling != zoom), "{step}");
+                }
+                assert_eq!(focus.current, Some(id), "{step}");
+                assert_eq!(ctx.zoom_factor(), original_zoom);
+            }
+            // Two controller confirmations and one confirmed click reached the
+            // actual registered item, one transfer only; no lens action replay.
+            assert_eq!(hits, 3, "{label} / {zoom}");
+            assert_eq!(take_hits, 1);
+        }
+    }
+
+    #[test]
+    fn w53_lens_confirm_witness_survives_discard_without_replaying_the_action() {
+        use super::super::focus::Place;
+        let ctx = Context::default();
+        ctx.options_mut(|o| o.max_passes = 2.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = viewport();
+        let id = egui::Id::new("lens-repeat-confirm");
+        let row = Rect::from_center_size(pos2(540.0, 340.0), vec2(128.0, 40.0));
+        let hover = pos2(180.0, 130.0);
+        let mut focus = Focus::default();
+        focus.current = Some(id);
+        let mut hits = 0;
+        for confirm in [false, true] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(if confirm { 1.1 } else { 1.0 }),
+                events: if confirm { vec![] } else { vec![egui::Event::PointerMoved(hover)] },
+                ..Default::default()
+            }, |ui| {
+                focus.begin(ui, None, confirm);
+                if focus.item(ui, id, row, screen, Place::Page).activated { hits += 1; }
+                assert_eq!(focus.lens_controller_owned(ui.ctx()), confirm);
+                assert!(!focus.take_press());
+                ui.painter().rect_filled(row, 0.0, Color32::BLACK);
+                present(ui.ctx(), screen, screen, &focus, 2.0, fixture_page());
+                if confirm && ui.ctx().current_pass_index() == 0 {
+                    ui.ctx().request_discard("check consumed lens-confirm witness on retained pass");
+                }
+            });
+            textures.finish(&mut out);
+            let expected = Lens::new(screen, if confirm { row.center() } else { hover }, 2.0).unwrap();
+            assert!(out.shapes.iter().any(|shape| shape.transform_after_tessellation == expected.transform));
+            assert_eq!(focus.current, Some(id));
+        }
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn w53_launcher_magnifier_hard_exit_retires_mode_and_pending_offer() {
+        use super::super::{focus::Place, Playback, PictureSurface, quick_access};
+        use egui::Event;
+        let screen = viewport();
+        let session = LauncherSession { owner: Some(11), login: 2, login_generation: 3,
+            playing: None, playing_revision: 0 };
+        let changed_owner = LauncherSession { owner: Some(12), ..session };
+        let changed_login = LauncherSession { login_generation: 4, ..changed_owner };
+        let row = Rect::from_center_size(pos2(565.0, 350.0), vec2(128.0, 50.0));
+        let pointer = pos2(170.0, 130.0);
+        let id = egui::Id::new("lens-host-current-focus");
+        for (label, text_scale, zoom) in [
+            ("Focus", 1.0, 1.5), ("Focus", 1.5, 3.0),
+            ("焦点", 1.0, 3.0), ("焦点", 1.5, 1.5),
+        ] {
+            let ctx = Context::default();
+            ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture { windowed: true, ..Default::default() };
+            let mut live = session;
+            let page = fixture_page();
+            let steps = [
+                ("open", None, true, false),
+                ("active", Some(pointer), false, true),
+                ("cover", None, false, false),
+                ("cover-return", None, false, true),
+                ("scope-retire-midpass", None, false, false),
+                ("same-host-after-scope", None, false, true),
+                ("hard-leave-midpass", None, false, false),
+                ("reenter", None, false, false),
+                ("fresh-chord", None, true, false),
+                ("fresh-chord-paint", None, false, true),
+                ("account-owner", None, false, false),
+                ("owner-fresh-chord", None, true, false),
+                ("owner-chord-paint", None, false, true),
+                ("same-owner-login", None, false, false),
+                ("login-fresh-chord", None, true, false),
+                ("login-chord-paint", None, false, true),
+                ("game-launch", None, false, false),
+                ("root-return", None, false, false),
+                ("game-return-fresh-chord", None, true, false),
+                ("game-chord-paint", None, false, true),
+                ("account-departure", None, false, false),
+            ];
+            for (idx, (step, moved, chord, should_lens)) in steps.into_iter().enumerate() {
+                let mut raw = egui::RawInput { screen_rect: Some(screen), time: Some(1.0 + idx as f64),
+                    ..Default::default() };
+                if let Some(pos) = moved { raw.events.push(Event::PointerMoved(pos)); }
+                let mut out = ctx.run_ui(raw, |ui| {
+                    match step {
+                        "open" | "reenter" => bp.enter(ui.ctx()),
+                        "cover" => bp.quick_access = Some(quick_access::QuickAccess::new(3.0, quick_access::Section::System)),
+                        "cover-return" => bp.quick_access = None,
+                        "root-return" => {
+                            assert!(!bp.update_playback(Playback::Idle, ui.ctx()));
+                            bp.surface = PictureSurface::Launcher;
+                        }
+                        _ => {}
+                    }
+                    bp.sync_magnifier_lifetime(ui.ctx(), Some(live));
+                    // Opening the host deliberately resets ordinary focus. Its
+                    // real row registration restores focus, not the lens.
+                    if matches!(step, "open" | "reenter") { bp.focus.current = Some(id); }
+                    let before = bp.focus.current;
+                    let visible_page = |bp: &BigPicture, ctx: &Context, live: LauncherSession| {
+                        host_permits_page(bp, ctx).then_some(PublicPage {
+                            owner: live.owner.unwrap_or(0), login: live.login, ..page
+                        })
+                    };
+                    let start_page = bp.scoped_magnifier_page(Some(live), visible_page(&bp, ui.ctx(), live));
+                    if chord {
+                        let public = visible_page(&bp, ui.ctx(), live).map(|_| live);
+                        assert!(bp.toggle_launcher_magnifier(ui.ctx(), public));
+                    }
+                    bp.focus.begin(ui, None, false);
+                    bp.focus.item(ui, id, row, screen, Place::Page);
+                    ui.painter().rect_filled(row, 0.0, Color32::BLACK);
+                    ui.painter().text(row.center(), egui::Align2::CENTER_CENTER, label,
+                        egui::FontId::proportional(16.0 * text_scale), Color32::WHITE);
+                    if step == "cover" { bp.focus.pause_frame(); }
+                    // Same public page must be valid before and after input;
+                    // a fresh chord opens intent first and paints next pass.
+                    if let Some(scope) = start_page
+                        && bp.scoped_magnifier_page(Some(live), visible_page(&bp, ui.ctx(), live)) == Some(scope)
+                    {
+                        present(ui.ctx(), screen, screen, &bp.focus, zoom, scope);
+                    }
+                    let mut final_page = visible_page(&bp, ui.ctx(), live);
+                    match step {
+                        "scope-retire-midpass" => {
+                            final_page = Some(PublicPage { visit: page.visit+1, ..page });
+                        }
+                        "hard-leave-midpass" => bp.leave(ui.ctx()),
+                        "account-owner" => {
+                            live = changed_owner;
+                            bp.sync_magnifier_lifetime(ui.ctx(), Some(live));
+                        }
+                        "same-owner-login" => {
+                            live = changed_login;
+                            bp.sync_magnifier_lifetime(ui.ctx(), Some(live));
+                        }
+                        "game-launch" => {
+                            assert!(bp.update_playback(Playback::Steam(17), ui.ctx()));
+                            bp.surface = PictureSurface::Drawer;
+                        }
+                        "account-departure" => bp.leave_for_account_change(ui.ctx()),
+                        _ => {}
+                    }
+                    let final_page = bp.scoped_magnifier_page(Some(live), final_page);
+                    let offered = bp.retained_magnifier_offer(ui.ctx(), final_page);
+                    assert_eq!(offered, should_lens, "{step}");
+                    // Shared late gate used by ambient and night: a covered
+                    // armed lens cannot veto them, or grant an unproved owner.
+                    assert_eq!(allows_other_color_owner(true, offered), !should_lens, "{step}");
+                    assert!(!allows_other_color_owner(false, offered));
+                    assert_eq!(bp.magnifier_active, bp.magnifier_session.is_some());
+                    if matches!(step,"cover"|"scope-retire-midpass") {
+                        assert!(bp.magnifier_session.is_some());
+                    }
+                    if matches!(step,"reenter"|"hard-leave-midpass"|"account-owner"|"same-owner-login"|"game-launch"|"root-return"|"account-departure") {
+                        assert!(bp.magnifier_session.is_none());
+                    }
+                    if !matches!(step, "hard-leave-midpass"|"account-departure") {
+                        assert_eq!(bp.focus.current, before, "lens changed focus: {step}");
+                    }
+                });
+                textures.finish(&mut out);
+                let transformed = out.shapes.iter().any(|s| s.transform_after_tessellation.scaling == zoom);
+                assert_eq!(transformed, should_lens, "{label} / {zoom} / {step}");
+                if matches!(step,"cover-return"|"same-host-after-scope"|"fresh-chord-paint"|"owner-chord-paint"|"login-chord-paint"|"game-chord-paint") {
+                    let expected = Lens::new(screen,row.center(),zoom).unwrap();
+                    assert!(out.shapes.iter().any(|s| s.transform_after_tessellation == expected.transform), "{step}");
+                }
+                if !should_lens && step != "open" {
+                    let plugin=ctx.plugin_or_default::<LauncherLens>();
+                    let lens=plugin.lock();
+                    assert!(lens.pending.is_none() && !lens.using_pointer, "{step}");
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn w52_launcher_lens_reaches_the_final_pass_once_and_does_not_change_zoom_or_focus() {

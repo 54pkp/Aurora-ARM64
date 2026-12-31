@@ -1584,7 +1584,11 @@ pub struct BigPicture {
     frame_pacer: frame_pacer::FramePacerState,
     /// Unified foreground layer stack & InputPlumber intercept arbitrator (Hard-6 Topic 4A).
     pub(crate) focus_arbitrator: focus_arbitrator::FocusArbitratorState,
-    /// Guide + LB screen magnifier toggle state.
+    /// Guide+LB launcher intent is bound to one host/account lifetime, not
+    /// to every transient public page or private cover on that host.
+    magnifier_session: Option<magnifier::LauncherSession>,
+    // Compatibility projection for the existing saver activity gate. Only
+    // the two host lifetime operations write this flag.
     magnifier_active: bool,
     /// Hold-Guide shortcut chord cheat-sheet overlay visibility (event-driven from `input.rs`).
     guide_chord_sheet: bool,
@@ -1875,10 +1879,63 @@ impl BigPicture {
         bp
     }
 
+    fn retire_launcher_magnifier(&mut self, ctx: &egui::Context) {
+        self.magnifier_session = None;
+        self.magnifier_active = false;
+        magnifier::retire(ctx);
+    }
+
+    fn sync_magnifier_lifetime(&mut self, ctx: &egui::Context, session: Option<magnifier::LauncherSession>) {
+        if self.magnifier_active != self.magnifier_session.is_some()
+            || (self.magnifier_session.is_some() && (self.magnifier_session != session
+                || !self.active || self.in_game())) {
+            self.retire_launcher_magnifier(ctx);
+        }
+    }
+
+    fn toggle_launcher_magnifier(&mut self, ctx: &egui::Context, public_session: Option<magnifier::LauncherSession>) -> bool {
+        if self.magnifier_session.is_some() {
+            self.retire_launcher_magnifier(ctx);
+            true
+        } else if self.active && !self.in_game()
+            && let Some(session) = public_session
+        {
+            self.magnifier_session = Some(session);
+            self.magnifier_active = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn scoped_magnifier_page(&self, session: Option<magnifier::LauncherSession>, page: Option<magnifier::PublicPage>)
+        -> Option<magnifier::PublicPage>
+    {
+        if !self.active || self.in_game() {
+            return None;
+        }
+        self.magnifier_session.filter(|armed| Some(*armed) == session)?;
+        page
+    }
+
+    fn current_magnifier_page(&self, app: &SteamApp, ctx: &egui::Context) -> Option<magnifier::PublicPage> {
+        if self.magnifier_session.is_none() { return None; }
+        self.scoped_magnifier_page(magnifier::launcher_session(app), magnifier::public_page(self, app, ctx))
+    }
+
+    fn retained_magnifier_offer(&self, ctx: &egui::Context, page: Option<magnifier::PublicPage>) -> bool {
+        let offered = self.magnifier_session.is_some() && page.is_some_and(|p| magnifier::has_offer(ctx, p));
+        if self.magnifier_session.is_some() && !offered {
+            magnifier::suspend(ctx);
+        }
+        offered
+    }
+
     pub fn enter(&mut self, ctx: &egui::Context) {
         if self.active {
             return;
         }
+        self.retire_launcher_magnifier(ctx);
         // Returning from a hidden in-game surface must not discard a full
         // parked edit cache. If it cannot be parked, reopen its existing page.
         let keep_draft_page = !self.try_chat_navigation(None);
@@ -3172,6 +3229,7 @@ impl BigPicture {
     }
 
     fn leave_unchecked(&mut self, ctx: &egui::Context) {
+        self.retire_launcher_magnifier(ctx);
         self.chat_tab_restore_view = None;
         self.chat_tab_restore_open = None;
         self.chat_tab_restore_input = None;
@@ -4899,8 +4957,14 @@ impl BigPicture {
     }
 
     /// Also observes shortcut launches, which do not emit the Steam GameStarted event.
-    fn update_playback(&mut self, target: Playback) -> bool {
+    fn update_playback(&mut self, target: Playback, ctx: &egui::Context) -> bool {
         let launched = self.playback == Playback::Idle && target != Playback::Idle;
+        if self.playback != target {
+            // Every actual game/shortcut session transition retires old lens
+            // intent. A later genuine Launcher may still receive a new chord;
+            // the original public_page rules, not a background game, admit it.
+            self.retire_launcher_magnifier(ctx);
+        }
         if launched {
             self.qam_return_section = None;
             self.qam_support_return = None;
@@ -5605,6 +5669,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     let shortcuts = Vec::new();
     let force_quit_identity = menu::ForceQuitIdentity::current(app);
     let reader_scope_before=focused.then(||app.bigpicture.reader_view_scope(ctx,app,false)).flatten();
+    let lens_session = magnifier::launcher_session(app);
     let bp = &mut app.bigpicture;
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     let drawer_owner = bp.odin.unbridged_pad_owner();
@@ -5649,7 +5714,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     };
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.refresh_decky_target(target, &shortcuts);
-    if bp.update_playback(target) {
+    if bp.update_playback(target, ctx) {
         // P-P1-10: Trim decoded cover textures from GPU/RAM when launching a game.
         crate::image_cache::trim_for_game_launch(ctx);
     }
@@ -5661,6 +5726,8 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
     }
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     bp.guard_launcher(ctx, visible, &app.state);
+    // Poll also runs when ROOT is hidden and therefore has no paint to retire.
+    bp.sync_magnifier_lifetime(ctx, lens_session);
     let playing = bp.playback != Playback::Idle;
     let reader_scope_before=reader_scope_before.filter(|_|!playing&&!drawer_handoff);
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -11306,7 +11373,7 @@ impl BigPicture {
             drawer.ambient_settings_presented(ctx, true)
                 || (drawer.ambient_settings_in_motion(ctx) && self.system.ambient_session_enabled())
         });
-        self.ambient_owner_on_surface(app, ctx, qam).ok()
+        self.ambient_owner_on_surface(app, ctx, qam, self.current_magnifier_page(app, ctx).is_some()).ok()
     }
 
     /// Same foreground/identity authority as ambient_owner, but expose why
@@ -11314,24 +11381,26 @@ impl BigPicture {
     pub(in crate::bigpicture) fn ambient_owner_view(&self,app:&SteamApp,ctx:&egui::Context)
         ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
     {
-        self.ambient_owner_on_surface(app, ctx, false)
+        self.ambient_owner_on_surface(app, ctx, false, self.current_magnifier_page(app, ctx).is_some())
     }
 
-    fn ambient_owner_on_surface(&self, app: &SteamApp, ctx: &egui::Context, quick_settings: bool)
+    fn ambient_owner_on_surface(&self, app: &SteamApp, ctx: &egui::Context, quick_settings: bool, lens_busy: bool)
         ->Result<(u64,u64,u64,u64),system::display_ergonomics::AmbientOwnerIssue>
     {
         use system::display_ergonomics::AmbientOwnerIssue as Issue;
         let owner=signed_recording_owner(app).ok_or(Issue::OnlineSessionRequired)?;
         let login=app.qam_identity_epochs().0;
         if app.resume.as_ref().is_some_and(|m|m.has_pending()) {return Err(Issue::Resuming);}
-        if !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
+        let foreground_blocked = !app.ambient_root_foreground(ctx) || login==0 || !self.active || !self.is_steam_skin()
             || self.in_game() || self.playback!=Playback::Idle || app.state.playing.is_some()
-            || app.state.launching.is_some() || self.is_shortcut_running() || self.magnifier_active
+            || app.state.launching.is_some() || self.is_shortcut_running()
             || self.menu.is_some() || (self.quick_access.is_some() && !quick_settings)
             || (quick_settings && !quick_access::native_qam_uncovered(self, ctx))
             || self.reader_private_owner(ctx,app)
-            || app.recording_private_surface()
-        {return Err(Issue::ForegroundRequired);}
+            || app.recording_private_surface();
+        if !magnifier::allows_other_color_owner(!foreground_blocked, lens_busy) {
+            return Err(Issue::ForegroundRequired);
+        }
         if qa_state::ui_enabled(ctx) {return Err(Issue::TestSession);}
         Ok((owner,app.state.launch_epoch,login,crate::odin_resume::recovery::global_wake_epoch()))
     }
@@ -11342,6 +11411,9 @@ pub(crate) fn retire_saver_shots(ctx:&egui::Context){screen_saver::retire_shots(
 
 /// Draw Big Picture over the whole window.
 pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
+    // Actor/account state may have changed since poll, even on a covered frame.
+    let lens_session = magnifier::launcher_session(app);
+    app.bigpicture.sync_magnifier_lifetime(ui.ctx(), lens_session);
     install_accessibility_reader_retained_pass(ui.ctx());
     publish_accessibility_reader_boundary(
         ui.ctx(), app.state.link, accessibility_reader_output_generation(&app.bigpicture.sys_status),
@@ -11363,6 +11435,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         retire_saver_shots(ui.ctx());
     }
     if app.bigpicture.pin_session_scope==saver_pin_scope && screen_saver::intercept(app,ui) {
+        if app.bigpicture.magnifier_session.is_some() { magnifier::suspend(ui.ctx()); }
         #[cfg(target_os = "linux")]
         settings::cancel_recording_recovery_view(ui.ctx());
         app.bigpicture.retire_group_visit();
@@ -11415,15 +11488,19 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     let launcher_night = |bp: &BigPicture, app: &SteamApp| {
         bp.active && !bp.in_game() && bp.playback == Playback::Idle
             && app.state.playing.is_none() && app.state.launching.is_none()
-            && !app.demo && !app.exiting && !bp.magnifier_active
+            && !app.demo && !app.exiting
     };
     let night_at_start = launcher_night(&bp, app);
-    if !night_at_start {
+    // An eligible lens retires the prior night receipt before controls read
+    // it. The late paint gate below uses the actual same-pass offer instead.
+    if !night_at_start || bp.current_magnifier_page(app, ui.ctx()).is_some() {
         color_pass::retire_root_night(ui.ctx());
     }
     #[cfg(all(target_os="linux",target_arch="aarch64"))]
     ui.ctx().data_mut(|d|d.remove::<(u64,u64)>(ambient_frame_key()));
     bp.frame(app, ui, actions);
+    bp.sync_magnifier_lifetime(ui.ctx(), magnifier::launcher_session(app));
+    let lens_offered = bp.retained_magnifier_offer(ui.ctx(), bp.current_magnifier_page(app, ui.ctx()));
     // Covers/early returns cannot retain a previous page presentation.
     input::retire_unpainted_reader_view(ui.ctx());
     client::voice::local_monitor::retain_scope(bp.local_mic_test_scope(app, ui.ctx()).as_ref());
@@ -11449,7 +11526,8 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     }
     if bp.active {
         let plan = bp.active_color_pass_plan(ui.ctx());
-        color_pass::paint_root_color_pass(ui.ctx(), &plan, night_at_start && launcher_night(&bp, app));
+        color_pass::paint_root_color_pass(ui.ctx(), &plan,
+            magnifier::allows_other_color_owner(night_at_start && launcher_night(&bp, app), lens_offered));
     }
     if !bp.active {
         color_pass::retire_root_night(ui.ctx());
@@ -11469,7 +11547,7 @@ pub fn show(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
         let transitioning = retained && !quick_settings && bp.system.ambient_session_enabled()
             && bp.quick_access.as_ref().is_some_and(|drawer| drawer.ambient_settings_in_motion(ctx));
         let owner = if retained {
-            bp.ambient_owner_on_surface(app, ctx, quick_settings || transitioning).ok()
+            bp.ambient_owner_on_surface(app, ctx, quick_settings || transitioning, lens_offered).ok()
         } else { None };
         let show_controls = quick_settings
             || (bp.quick_access.is_none() && matches!(bp.page(),Page::Settings) && bp.settings.is_section(settings::DISPLAY));
@@ -12921,7 +12999,7 @@ impl BigPicture {
         self.observe_reader_privacy(&ctx, app);
         // A sensitive owner can close midway through a pass. Require the
         // same public launcher page on both sides of all input handling.
-        let lens_start = if self.magnifier_active { magnifier::public_page(self, app, &ctx) } else { None };
+        let lens_start = self.current_magnifier_page(app, &ctx);
         let t = steam_skin_switch::resolved_frame_theme(&app.prefs.theme, self.skin.active_skin());
         let screen = ui.max_rect();
         let current_density = self.system.current_output_density();
@@ -13782,8 +13860,9 @@ impl BigPicture {
         // navigation. Closing the lens never depends on a still-public page.
         if presses.iter().any(|(key, _)| *key == Press::ToggleMagnifier) {
             presses.retain(|(key, _)| *key != Press::ToggleMagnifier);
-            if self.magnifier_active || magnifier::public_page(self, app, &ctx).is_some() {
-                self.magnifier_active = !self.magnifier_active;
+            let public_session = magnifier::public_page(self, app, &ctx)
+                .and_then(|_| magnifier::launcher_session(app));
+            if self.toggle_launcher_magnifier(&ctx, public_session) {
                 ctx.request_repaint();
                 nav_sound::play_with_policy(nav_sound::Cue::Confirm, nav_sounds);
             }
@@ -15790,11 +15869,11 @@ impl BigPicture {
             settings::apply_reader_view(ticket,self,&mut f,&ctx);
         }
         input::publish_reader_view(&ctx,reader_view.and_then(|_|self.reader_view_scope(&ctx,f.app,true)));
-        if self.magnifier_active && let Some(scope)=lens_start
+        if let Some(scope)=lens_start
             && !speech_sensitive_at_start && !modal_covers_drawers && !osk_active
             && !view_layout_transition && !private_beta_fenced
             && self.page_focus_frame_current(&painted_page, painted_focus_epoch)
-            && magnifier::public_page(self, f.app, &ctx) == Some(scope)
+            && self.current_magnifier_page(f.app, &ctx) == Some(scope)
         {
             let prefs = self.settings.ensure_accessibility_loaded();
             let zoom = system::accessibility::effective_magnifier_zoom(prefs);
@@ -18421,9 +18500,10 @@ mod guide_tests {
         bp.switch_tab(Tab::Library, 2.0, true);
         assert!(bp.stack.is_empty() && bp.qam_return_section.is_none());
         arm(&mut bp);
-        assert!(bp.update_playback(Playback::Steam(570)));
+        let ctx = egui::Context::default();
+        assert!(bp.update_playback(Playback::Steam(570), &ctx));
         assert!(bp.qam_return_section.is_none());
-        assert!(!bp.update_playback(Playback::Idle));
+        assert!(!bp.update_playback(Playback::Idle, &ctx));
         bp.back(3.0);
         assert!(bp.quick_access.is_none());
         arm(&mut bp);
