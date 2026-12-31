@@ -190,7 +190,16 @@ impl Navigation {
         let was_dragging = state.dragging;
         state.dragging = continuous && !retired && down && pointer_in_body
             && response.dragged_by(egui::PointerButton::Primary);
-        let drag = state.dragging.then(|| response.drag_delta().y)
+        // A drag-only body can acquire the pointer on the down frame.
+        // The frame delta then includes travel from the previous release.
+        // Count only motion after this press, including a coalesced move.
+        let drag = state.dragging.then(|| {
+            if ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary)) {
+                response.total_drag_delta().unwrap_or_default().y
+            } else {
+                response.drag_delta().y
+            }
+        })
             .filter(|delta| delta.is_finite());
         let block_contact = retired && (down || released) || was_dragging || state.dragging;
         if !down {
@@ -1510,6 +1519,57 @@ mod tests {
 
     use super::super::super::{BigPicture, Page};
     use super::*;
+
+    #[test]
+    fn w53_network_repeated_contact_excludes_motion_before_press() {
+        use egui::{Event, Modifiers, PointerButton, pos2};
+        let mut nav = Navigation::default();
+        assert!(nav.enter(true, None, 24.0, 38.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 360.));
+        let mut paint = |events: Vec<Event>| {
+            let mut delta = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    delta = nav.scroll_body(ui, screen, true, 0.).drag;
+                },
+            );
+            textures.finish(&mut output);
+            delta
+        };
+        let start = pos2(160., 300.);
+        let end = pos2(160., 125.);
+        let edge = |pos, pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        let mut log = vec![];
+        let _ = paint(vec![]);
+        for _ in 0..3 {
+            log.push(paint(vec![Event::PointerMoved(start), edge(start, true)]));
+            log.push(paint(vec![Event::PointerMoved(end)]));
+            log.push(paint(vec![edge(end, false)]));
+        }
+
+        assert_eq!(log[1], Some(-175.));
+        assert_eq!(log[4], Some(-175.));
+        assert_eq!(log[3], Some(0.));
+        assert_eq!(log[6], Some(0.));
+        let delta = paint(vec![
+            Event::PointerMoved(start),
+            edge(start, true),
+            Event::PointerMoved(pos2(160., 280.)),
+        ]);
+        assert_eq!(delta, Some(-20.));
+    }
 
     #[test]
     fn w51_wireless_status_rejects_old_identity_and_keeps_only_current_proxy() {
