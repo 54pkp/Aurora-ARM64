@@ -484,12 +484,12 @@ pub(super) struct Editor {
     physical: DraftTextInput,
     physical_backspace: Option<GameBackspaceDomain>,
     // egui may replay the same RawInput across layout passes.
-    retired_native_frame: Option<u64>,
-    // A native viewport can lose keyboard focus before the text protocol
-    // reports a field change. Retire its held input and the first refocus
-    // frame (including repeated egui passes), without transferring a draft.
-    native_blurred: bool,
-    native_refocus_frame: Option<u64>,
+    retired_game_frame: Option<u64>,
+    // A game viewport can lose keyboard focus without a destination change.
+    // Retire held input and the first refocus frame (including its repeat
+    // passes) without transferring a modal, native or fallback draft.
+    game_blurred: bool,
+    game_refocus_frame: Option<u64>,
     draft: String,
     status: Status,
     fallback: bool,
@@ -530,9 +530,9 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             physical_backspace: None,
-            retired_native_frame: None,
-            native_blurred: false,
-            native_refocus_frame: None,
+            retired_game_frame: None,
+            game_blurred: false,
+            game_refocus_frame: None,
             draft: String::new(),
             status: Status::Waiting,
             fallback: false,
@@ -595,9 +595,9 @@ impl Editor {
             prefs_cache: OskPrefsCache::new(),
             physical: DraftTextInput::default(),
             physical_backspace: None,
-            retired_native_frame: None,
-            native_blurred: false,
-            native_refocus_frame: None,
+            retired_game_frame: None,
+            game_blurred: false,
+            game_refocus_frame: None,
             draft,
             status: Status::Waiting,
             fallback: false,
@@ -762,15 +762,8 @@ impl Editor {
         self.osk.alt = false;
     }
 
-    // Steamworks modal callbacks and the compatibility fallback keep their
-    // own lifecycle. This fence belongs to a verified native text field.
-    fn owns_native_draft(&self) -> bool {
-        self.osk.game_layer_back_cancels() && self.status == Status::Active
-            && !self.fallback && !self.is_steamworks_modal()
-    }
-
-    fn retire_native_frame(&mut self, ctx: &egui::Context) {
-        self.retired_native_frame = Some(ctx.cumulative_frame_nr());
+    fn retire_game_frame(&mut self, ctx: &egui::Context) {
+        self.retired_game_frame = Some(ctx.cumulative_frame_nr());
         self.release_input();
         self.physical.take_frame(ctx, false);
         osk::drain_closed_draft_edges(ctx);
@@ -794,9 +787,9 @@ impl Editor {
         };
         self.osk.discard_presses();
         self.physical = DraftTextInput::default();
-        self.retired_native_frame = None;
-        self.native_blurred = false;
-        self.native_refocus_frame = None;
+        self.retired_game_frame = None;
+        self.game_blurred = false;
+        self.game_refocus_frame = None;
         self.prefs_cache.last_applied = None;
         self.fallback = false;
         self.fallback_opened_at = None;
@@ -1259,67 +1252,65 @@ impl Editor {
         // A waiting, dismissed, invalid-surface or private editor must never
         // reuse the preceding painted keyboard's public focus witness.
         super::super::qa_state::clear_keyboard_focus(ui.ctx());
-        let native = self.owns_native_draft();
+        // Input belongs to the game drawer, regardless of its delivery backend.
+        // Unbound editors retain their independent draft/preedit behavior.
+        let game_layer = self.osk.game_layer_back_cancels();
         if self.closed {
             keys.clear();
-            if native {
-                self.retire_native_frame(ui.ctx());
+            if game_layer {
+                self.retire_game_frame(ui.ctx());
             }
             return;
         }
-        // The active protocol field and the native layer's keyboard focus
+        // The destination field and the game layer's keyboard focus
         // are independent witnesses. Retire blur before even Cancel can
         // consume an old queued edge. Consult raw events too: another pass
         // may have removed the WindowFocused(false) from processed events.
         let frame = ui.ctx().cumulative_frame_nr();
-        if native && (!super::super::handoff::focused(ui.ctx())
+        if game_layer && (!super::super::handoff::focused(ui.ctx())
             || ui.input(|i| i.raw.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false)))))
         {
-            self.native_blurred = true;
+            self.game_blurred = true;
             let had_preedit = self.osk.composing();
             self.osk.accepts_input(ui.ctx());
             self.osk.retire_for_physical_text();
             if had_preedit { self.too_long = false; }
-            self.retire_native_frame(ui.ctx());
+            self.retire_game_frame(ui.ctx());
             keys.clear();
             return;
         }
-        let refocus = native && (std::mem::take(&mut self.native_blurred)
-            || self.native_refocus_frame == Some(frame));
+        let refocus = game_layer && (std::mem::take(&mut self.game_blurred)
+            || self.game_refocus_frame == Some(frame));
         if refocus {
             // Releases and queued presses can arrive together on regain.
             // Keep the same local draft, but require a later frame for input.
-            self.native_refocus_frame = Some(frame);
-            self.retire_native_frame(ui.ctx());
+            self.game_refocus_frame = Some(frame);
+            self.retire_game_frame(ui.ctx());
             keys.clear();
             ui.ctx().request_repaint();
         }
 
         // Retired raw edges cannot cancel any more than they can submit,
         // even if another layout pass has usable geometry.
-        let frame_retired = native && self.retired_native_frame == Some(frame);
+        let frame_retired = game_layer && self.retired_game_frame == Some(frame);
 
         // B dismisses the game-owned request, even during preedit, opening
         // animation or a transient empty layer configure. Do this before
         // candidate selection (RT may arrive in the same controller batch).
         // Manual Guide+X and recovered drafts use the same real game-layer
         // policy. Only an unbound editor keeps the local preedit behavior.
-        if !frame_retired && self.osk.game_layer_back_cancels()
+        if !frame_retired && game_layer
             && (keys.iter().any(|key| matches!(key, Press::B | Press::Guide | Press::QuickAccess | Press::ToggleOsk))
                 || ui.input(|i| i.events.iter().any(osk::draft_escape_edge)))
         {
-            if native {
-                self.retire_native_frame(ui.ctx());
-            } else {
-                self.physical.take_frame(ui.ctx(), false);
-            }
+            self.retire_game_frame(ui.ctx());
             keys.clear();
             self.cancel();
             return;
         }
         if !screen.is_finite() || !screen.is_positive() || !s.is_finite() || s <= 0.0 {
-            if native {
-                self.retire_native_frame(ui.ctx());
+            if game_layer {
+                self.retire_game_frame(ui.ctx());
             } else {
                 self.physical.take_frame(ui.ctx(), false);
                 self.release_input();
@@ -1329,9 +1320,9 @@ impl Editor {
             keys.clear();
             return;
         }
-        let composing_before_refresh = native && self.osk.composing();
+        let composing_before_refresh = game_layer && self.osk.composing();
         let input_geometry_changed = self.sync_osk_preferences(ui.ctx());
-        let retired = frame_retired || (native && input_geometry_changed);
+        let retired = frame_retired || (game_layer && input_geometry_changed);
         if retired {
             // Removing Pinyin can cancel "choose a word" before an old RT
             // or Enter is dispatched. It is NOT then permission to submit
@@ -1340,7 +1331,7 @@ impl Editor {
             if composing_before_refresh && !self.osk.composing() {
                 self.too_long = false;
             }
-            self.retire_native_frame(ui.ctx());
+            self.retire_game_frame(ui.ctx());
             self.osk.reserve_physical_draft_frame(ui.ctx());
         }
         let steam_skin = is_steam_skin_ctx(ui.ctx());
@@ -1487,7 +1478,6 @@ impl Editor {
         };
         let dock_top = osk::overlay_dock_at_top_for_ctx(ui.ctx(), screen, overlay_s, &self.osk);
         let mut draft_hit = None;
-        let game_layer = self.osk.game_layer_back_cancels();
         let caret_allowed = game_layer && !self.is_password() && !self.fallback && self.exercise.is_none()
             && matches!(self.status, Status::Active | Status::Waiting)
             && (self.status == Status::Active || self.is_steamworks_modal())
@@ -1691,7 +1681,7 @@ impl Editor {
         if captured_frame {
             input.rt = false;
         }
-        let language = native.then(|| self.osk.qa_language());
+        let language = game_layer.then(|| self.osk.qa_language());
         let mut actions = osk::draw_overlay(&mut self.osk, ui, t, overlay_s, screen, now, t!("Insert text"), input);
         if retired || language.is_some_and(|old| old != self.osk.qa_language()) {
             // The in-panel toggle already cancels the old spelling. Keep
@@ -1700,7 +1690,7 @@ impl Editor {
             if spelling.is_some() && !self.osk.composing() {
                 self.too_long = false;
             }
-            self.retire_native_frame(ui.ctx());
+            self.retire_game_frame(ui.ctx());
             ui.ctx().request_repaint();
             return;
         }
@@ -3230,6 +3220,184 @@ mod tests {
         }
     }
 
+    // Each case reuses its Context and texture consumer, including warm-up and
+    // replay frames. The fixture supplies preferences; it never opens a backend.
+    struct W53GameFrames {
+        ctx: egui::Context,
+        textures: crate::test_textures::FrameTextures,
+        scale: f32,
+        focused: bool,
+        now: f64,
+    }
+
+    impl W53GameFrames {
+        fn new(scale: f32, lang: OskInputLanguage) -> Self {
+            use crate::bigpicture::steam_skin_switch::ActiveSkin;
+            let ctx = egui::Context::default();
+            ctx.data_mut(|d| {
+                d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+                d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                    current_layout: Some(lang),
+                    enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+                    ..Default::default()
+                });
+            });
+            Self { ctx, textures: Default::default(), scale, focused: true, now: 0.75 }
+        }
+
+        fn draw(&mut self, events: Vec<egui::Event>, mut draw: impl FnMut(&Ui, Rect, f64)) {
+            self.now += 0.25;
+            let now = self.now;
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen), time: Some(now), focused: self.focused, events, ..Default::default()
+            };
+            let vp = raw.viewports.entry(egui::ViewportId::ROOT).or_default();
+            vp.native_pixels_per_point = Some(self.scale);
+            vp.focused = Some(self.focused);
+            let mut out = self.ctx.run_ui(raw, |ui| draw(ui, screen, now));
+            self.textures.finish(&mut out);
+            assert_eq!(out.pixels_per_point, self.scale);
+        }
+
+        fn press(&mut self, ed: &mut Editor, mut keys: Vec<Press>, events: Vec<egui::Event>) {
+            self.draw(events, |ui, screen, now| ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys));
+        }
+    }
+
+    #[test]
+    fn w53_steamworks_modal_blur_and_close_retire_held_releases() {
+        use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        for scale in [1.0, 1.5] {
+            for by_escape in [false, true] {
+                let mut frames = W53GameFrames::new(scale, if by_escape { ZhCnPinyin } else { EnUsQwerty });
+                let req = SteamworksTextInputRequest {
+                    app_id: 17, token: "synthetic".into(), pid: 4, request_id: 11,
+                    floating: false, password: false, multiline: false, description: String::new(),
+                    char_max: 64, existing_text: "seed".into(), rect: None,
+                };
+                let key = req.key();
+                let mut ed = Editor::for_steamworks(req);
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                frames.press(&mut ed, vec![], vec![]);
+                frames.press(&mut ed, vec![], vec![]);
+                let cap = frames.ctx.read_response(Id::unique(("bp-osk-k", 4usize, 6usize)))
+                    .expect("painted game Cancel cap").rect.center();
+                frames.press(&mut ed, vec![], g11_touch(cap, true));
+                assert!(ed.cancel_touch.is_some());
+
+                // A raw lose/regain in one batch is a blur even though the
+                // viewport's final focused bit is true.
+                frames.focused = by_escape;
+                let blur = if by_escape {
+                    vec![egui::Event::WindowFocused(false), egui::Event::WindowFocused(true), w47_enter(true)]
+                } else { vec![w47_enter(true)] }; // viewport blur with no processed focus event
+                frames.press(&mut ed, vec![Press::Rt, Press::B], blur);
+                frames.focused = true;
+                assert!(ed.cancel_touch.is_none() && !ed.closed && ed.take_submission().is_none());
+                let mut release = g11_touch(cap, false);
+                release.push(egui::Event::Text("stale".into()));
+                frames.draw(release, |ui, screen, now| {
+                    for _ in 0..2 {
+                        ui.ctx().input_mut(|i| i.events.push(w47_enter(true)));
+                        let mut stale = vec![Press::B, Press::Rt];
+                        ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut stale);
+                        assert!(stale.is_empty() && !ed.closed && ed.take_submission().is_none());
+                        assert_eq!(ed.draft, "seed");
+                    }
+                });
+
+                let touch = |phase| egui::Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos: cap, force: None,
+                };
+                let mut held = g11_touch(cap, true);
+                held.push(touch(egui::TouchPhase::Start));
+                frames.press(&mut ed, vec![], held);
+                let mut close = g11_touch(cap, false);
+                close.extend([w47_enter(false), touch(egui::TouchPhase::End)]);
+                if by_escape {
+                    close.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None,
+                        pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+                }
+                let mut keys = if by_escape { vec![Press::Rt] } else { vec![Press::B, Press::Rt] };
+                frames.draw(close, |ui, screen, now| {
+                    ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
+                    assert!(ed.closed && keys.is_empty());
+                    assert!(!ui.input(|i| i.events.iter().any(|e| matches!(e,
+                        egui::Event::PointerButton { .. } | egui::Event::Touch { .. } | egui::Event::Key { .. }))));
+                });
+                let reply = if by_escape {
+                    let s = ed.take_submission().expect("one modal dismissal");
+                    assert!(s.wayland_commit.is_none() && s.virtual_keyboard_commit.is_none());
+                    s.steamworks_reply.unwrap()
+                } else {
+                    ed.cancel_steamworks_reply().expect("one cancel callback")
+                };
+                assert_eq!(reply.key, key);
+                assert!(!reply.submitted && !reply.floating);
+                assert_eq!(reply.text, "seed");
+                assert!(ed.take_submission().is_none() && ed.cancel_steamworks_reply().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn w53_fallback_geometry_change_and_globe_retire_stale_rt() {
+        use crate::bigpicture::osk_prefs::OskPositionMode::DockTop;
+        use OskInputLanguage::{EnUsQwerty, ZhCnPinyin};
+        // 0: remove active Pinyin, 1: move the English dock, 2: select the real Globe cap.
+        for scale in [1.0, 1.5] {
+            for change in 0..3 {
+                let mut frames = W53GameFrames::new(scale, if change == 1 { EnUsQwerty } else { ZhCnPinyin });
+                let mut ed = Editor::for_game_layer();
+                ed.change(Status::Unsupported);
+                assert!(ed.try_enable_fallback(FALLBACK_WAIT_SECS, true));
+                assert!(ed.apply_actions(&[osk::OverlayAction::Char('x')]));
+                ed.osk.instant_menus = true;
+                ed.osk.nav_sounds = false;
+                frames.press(&mut ed, vec![], vec![]);
+                if change != 1 {
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 2usize, 3usize)));
+                    frames.press(&mut ed, vec![Press::A], vec![]);
+                    assert!(ed.osk.composing());
+                    ed.too_long = true; // belongs to the outgoing spelling
+                }
+                if change == 2 {
+                    ed.osk.focus.current = Some(Id::unique(("bp-osk-k", 4usize, 1usize)));
+                } else {
+                    frames.ctx.data_mut(|d| d.insert_temp(Id::unique(OSK_PREFS_CTX_KEY), OskPreferences {
+                        current_layout: Some(EnUsQwerty),
+                        enabled_languages: if change == 0 { vec![EnUsQwerty] } else { vec![ZhCnPinyin, EnUsQwerty] },
+                        overlay_position: (change == 1).then_some(DockTop),
+                        ..Default::default()
+                    }));
+                }
+                // Globe A+RT is a genuine cap activation; do not insert a
+                // physical Enter before it, which would choose another owner.
+                let edges = if change == 2 { vec![] } else { vec![w47_enter(true)] };
+                let mut keys = if change == 2 { vec![Press::A, Press::Rt] } else { vec![Press::Rt] };
+                frames.draw(edges, |ui, screen, now| {
+                    ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut keys);
+                    assert_eq!(ed.qa_language(), "EnUsQwerty");
+                    assert!(!ed.osk.composing() && !ed.too_long && !ed.closed);
+                    // A later pass can see processed input again, even though
+                    // the preference cache and the language are already current.
+                    ui.ctx().input_mut(|i| i.events.extend([w47_enter(false), w47_enter(true)]));
+                    let mut replay = vec![Press::Rt];
+                    ed.frame(ui, screen, 1.0, &Theme::default(), now, &mut replay);
+                    assert!(replay.is_empty() && !ed.closed && ed.take_submission().is_none());
+                    assert_eq!(ed.draft, "x");
+                });
+                frames.press(&mut ed, vec![], vec![w47_enter(false)]);
+                frames.press(&mut ed, vec![Press::Rt], vec![]);
+                let s = ed.take_submission().expect("fresh fallback RT");
+                assert_eq!(s.virtual_keyboard_commit.as_deref(), Some("x"));
+                assert!(s.wayland_commit.is_none() && s.steamworks_reply.is_none() && ed.take_submission().is_none());
+            }
+        }
+    }
+
     #[test]
     fn w51_native_blur_retires_held_cancel_and_refocus_frame() {
         for final_cancel in [false, true] {
@@ -3248,7 +3416,7 @@ mod tests {
             ctx.run_unrendered(raw, |ui| {
                 let mut stale = vec![Press::B, Press::Rt];
                 editor.frame(ui, screen, 1.0, &Theme::default(), 1.4, &mut stale);
-                assert!(stale.is_empty() && editor.native_blurred);
+                assert!(stale.is_empty() && editor.game_blurred);
                 assert!(editor.cancel_touch.is_none() && !editor.osk.composing());
                 assert_eq!(editor.draft, "seed");
                 assert!(!editor.closed && editor.take_submission().is_none());
@@ -3278,7 +3446,7 @@ mod tests {
             ctx.run_unrendered(raw, |ui| {
                 let mut stale = vec![Press::Rt, Press::B];
                 editor.frame(ui, screen, 1.0, &Theme::default(), 1.6, &mut stale);
-                assert!(stale.is_empty() && !editor.native_blurred);
+                assert!(stale.is_empty() && !editor.game_blurred);
                 assert_eq!(editor.draft, "seed");
                 assert!(!editor.closed && editor.take_submission().is_none());
                 ui.ctx().input_mut(|i| i.events.push(w47_enter(true)));
