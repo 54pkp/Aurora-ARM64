@@ -3264,6 +3264,16 @@ pub struct OskInventory {
     ready: Option<Arc<OwnedOskAssets>>,
 }
 
+/// Actor-issued identity for an admitted Recent Players read. The
+/// reducer only accepts this ticket from the current authenticated login
+/// and its latest started turn; it is not a permission or write token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecentPlayersReadTicket {
+    pub owner: SteamId,
+    pub epoch: u64,
+    pub ordinal: u64,
+}
+
 /// Exact actor-owned read identity; a room id alone cannot authorize a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupHistoryReadTicket {
@@ -3534,7 +3544,8 @@ pub enum Event {
     GameServerList { request_id: u64, result: Result<Vec<model::GameServerEntry>, String> },
     LanServerList { request_id: u64, servers: Vec<model::GameServerEntry> },
     BrowserServerPart { request_id: u64, addr: String, part: game_servers::BrowserServerPart },
-    RecentPlayers(Result<Vec<model::RecentPlayer>, String>),
+    RecentPlayersStarted { ticket: RecentPlayersReadTicket },
+    RecentPlayers { ticket: RecentPlayersReadTicket, result: Result<Vec<model::RecentPlayer>, String> },
     CoplayRecorded { steam_id: SteamId, app_id: AppId, time: u64 },
     Blocked { steam_id: SteamId, result: Result<bool, String> },
     Badges { steam_id: SteamId, result: Result<model::Badges, String> },

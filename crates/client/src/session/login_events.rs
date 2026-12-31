@@ -215,6 +215,22 @@ impl LoginEvents {
         }))
     }
 
+    /// The phase and exact actor ticket are checked before one terminal is
+    /// forwarded. The dedicated LoginEvents lease owns synchronous enqueue,
+    /// so replacing the lane cannot be raced by an old worker.
+    pub(super) fn recent_players_terminal(&self, ticket: crate::RecentPlayersReadTicket) -> Sink {
+        let sink = self.chat.clone();
+        let consumed = std::sync::atomic::AtomicBool::new(false);
+        Arc::new(move |event| {
+            if !matches!(&event, Event::RecentPlayers { ticket: t, .. } if *t == ticket)
+                || consumed.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                return;
+            }
+            sink(event);
+        })
+    }
+
     /// One terminal per original startup-movie read; replacing or dropping
     /// this LoginEvents revokes it before the next request reaches the UI.
     pub(super) fn startup_movie_terminal(&self, ticket: model::StartupMovieTicket) -> Sink {
@@ -358,7 +374,8 @@ fn account_event(event: &Event) -> bool {
             | DownloadFinished { .. }
             | Friends(_)
             | Personas(_)
-            | RecentPlayers(_)
+            | RecentPlayersStarted { .. }
+            | RecentPlayers { .. }
             | CoplayRecorded { .. }
             | Blocked { .. }
             | Message(_)
