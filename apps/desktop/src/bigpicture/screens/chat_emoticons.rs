@@ -699,9 +699,18 @@ struct PopupGesture {
     retired_native: bool,
 }
 
+// A disabled, fully painted grid cell can lend its native contact to paging,
+// never to insertion. Keep the absolute slot as well as the exact paint box.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PageContact {
+    slot: usize,
+    origin: (Id, Rect, TapSource),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct VisibleTap {
     armed: Option<(Id, Rect, TapSource)>,
+    page_only: Option<PageContact>,
     last_frame: Option<(egui::ViewportId, egui::LayerId, u64)>,
     motion: Option<TouchMotion>,
 }
@@ -741,6 +750,38 @@ impl VisibleTap {
             targets, &input.raw.events, local,
             input.pointer.primary_down(), input.pointer.interact_pos(), touch,
         ))
+    }
+
+    fn keep_page_only(&mut self, slot: Option<usize>) {
+        let origin = self.armed.take();
+        self.page_only = slot.zip(origin).and_then(|(slot, origin)| {
+            matches!(origin.2, TapSource::Touch(..)).then_some(PageContact { slot, origin })
+        });
+    }
+
+    // Reuse exactly the same native motion thresholds, excursion and contact
+    // cancellation rules, but do not expose the tracker's tap release.
+    fn tray_gesture(
+        &mut self, ui: &Ui, targets: &[(Id, Rect)], mode: PopupTouch,
+        same_slot: impl FnOnce(usize, Id) -> bool,
+    ) -> PopupGesture {
+        let Some(contact) = self.page_only.take() else {
+            return self.gesture(ui, targets, mode);
+        };
+        let (id, rect, _) = contact.origin;
+        let mut result = PopupGesture { retired_native: true, ..Default::default() };
+        if matches!(mode, PopupTouch::Page(grid) if grid.contains(rect.center()))
+            && targets.contains(&(id, rect)) && same_slot(contact.slot, id)
+        {
+            let mut tracker = Self { armed: Some(contact.origin), ..*self };
+            result.next_page = tracker.gesture(ui, targets, mode).next_page;
+            if tracker.armed == Some(contact.origin) {
+                self.page_only = Some(contact);
+                self.last_frame = tracker.last_frame;
+                self.motion = tracker.motion;
+            }
+        }
+        result
     }
 
     #[cfg(test)]
@@ -1589,11 +1630,13 @@ pub(super) fn draw_tray(
     let gesture_owner = prior.as_ref().filter(|old| neutral_pass && !shoulder && fresh
         && bp.focus.last_dir.is_none() && old.layout == (layout, s) && old.tab == tab);
     let mut tap = gesture_owner.map_or_else(VisibleTap::default, |old| old.tap);
+    let pageable = variants.is_none() && items.len() > capacity && grid.is_positive();
     let gesture = gesture_owner.map_or_else(PopupGesture::default, |old| {
-        let mode = if variants.is_none() && items.len() > capacity && grid.is_positive() {
-            PopupTouch::Page(grid)
-        } else { PopupTouch::Tap };
-        tap.gesture(ui, &old.painted, mode)
+        let mode = if pageable { PopupTouch::Page(grid) } else { PopupTouch::Tap };
+        tap.tray_gesture(ui, &old.painted, mode, |slot, id| {
+            slot / capacity == index / capacity
+                && items.get(slot).is_some_and(|item| cell_id(cell_scope, tab, item) == id)
+        })
     });
     let wheel = gesture_owner.filter(|old| items.len() > capacity
         && selected.as_ref().is_some_and(|item| {
@@ -1812,8 +1855,10 @@ pub(super) fn draw_tray(
     let actionable = |id: Id| !cell_rects.iter()
         .any(|(cell, _, _, can_activate)| *cell == id && !can_activate);
     let released = if activation_ok && stable.is_some() {
-        if tap.armed.is_some_and(|(id, _, _)| !actionable(id)) {
-            tap = VisibleTap::default();
+        if let Some((id, rect, _)) = tap.armed && !actionable(id) {
+            let slot = cell_rects.iter().position(|(cell, painted, _, _)| (*cell, *painted) == (id, rect))
+                .filter(|_| pageable).map(|offset| start + offset);
+            tap.keep_page_only(slot);
         }
         gesture.released.filter(|id| actionable(*id))
     } else {
@@ -3278,6 +3323,8 @@ mod tests {
         app.state.steam_id = 41;
         app.state.launch_epoch = 17;
         let collection = collect_items(&app.state);
+        let (capture, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        let demo_client = std::mem::replace(&mut app.client, client::Client::from_sender(capture));
         for (lang, scale, target) in [
             (i18n::Lang::English, 1.0, ChatTarget::Friend(42)),
             (i18n::Lang::SimplifiedChinese, 1.42, ChatTarget::Group(43, 44)),
@@ -3369,7 +3416,12 @@ mod tests {
             assert_eq!(bp.focus.current, Some(super::super::chat_input_id()));
             assert!(!bp.chat_emoticon_picker);
             assert!(bp.drafts.take_send(41, target, true, false).is_none());
+
+            disabled_steam_grid_contact_cases(&mut bp, &ctx, 41, target, &collection,
+                |bp, events| paint(bp, events).0);
+            assert!(commands.try_recv().is_err(), "paging must not dispatch a client command");
         }
+        app.client = demo_client;
         // Switch only the UI fixture flag, not the offline demo client. Drive
         // the sibling's real Quick Chat painter with the synthetic reader.
         app.demo = false;
@@ -3511,6 +3563,112 @@ mod tests {
             let (h, gap) = (52.0 * s, 6.0 * s);
             assert_eq!(tray_grid_height(19, 18, 6, h, gap), 3.0 * h + 2.0 * gap);
             assert_eq!(tray_grid_height(1, 18, 6, h, gap), h);
+        }
+    }
+
+    // Runs inside the isolated real draw_tray drag fixture. Every call to
+    // paint is a distinct frame, including the native Move and the late End.
+    fn disabled_steam_grid_contact_cases(
+        bp: &mut BigPicture, ctx: &egui::Context, owner: u64, target: ChatTarget,
+        collection: &[PickerItem], mut paint: impl FnMut(&mut BigPicture, Vec<egui::Event>) -> Option<TrayCursor>,
+    ) {
+        use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase::*};
+        let steam = PickerItem::Emoticon { name: "steamhappy".into() };
+        assert_eq!(collection.first(), Some(&steam));
+        let full = "a".repeat(MAX_DRAFT_CHARS);
+        let recent = || ctx.data(|d| d.get_temp::<TrayHistory>(
+            Id::unique(("bp-chat-picker-history", egui::ViewportId::ROOT)))).unwrap().recent;
+        let contact = |id, phase, pos| Event::Touch {
+            device_id: egui::TouchDeviceId(7), id: egui::TouchId(id), phase, pos, force: None,
+        };
+        let projected = |pressed, pos| Event::PointerButton {
+            pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        for case in ["swipe", "stationary", "draft", "selection", "back", "reopen", "wheel", "second-contact"] {
+            bp.chat_emoticon_picker = true;
+            bp.focus.current = Some(first_item_id());
+            bp.drafts.text.clone_from(&full);
+            bp.osk.caret = 50;
+            bp.osk.selected_all = false;
+            paint(bp, vec![]);
+            let c = paint(bp, vec![]).unwrap();
+            let capacity = c.layout.0.cols * c.layout.0.max_rows;
+            assert!(collection.len() > capacity);
+            assert_eq!(c.item.as_ref(), Some(&steam));
+            let sid = cell_id(c.scope, c.tab, &steam);
+            let rect = c.painted.iter().find(|(id, _)| *id == sid).unwrap().1;
+            let at = pos2(rect.center().x, rect.bottom() - 4.0);
+            let up = at - vec2(0.0, 24.0);
+            assert!(popup_fully_visible(rect, c.layout.0.bounds));
+            let key = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT))
+                .with("test-registration-receipt");
+            let receipt = ctx.data(|d| d.get_temp::<TrayRegistrationReceipt>(key)).unwrap();
+            assert_eq!((receipt.scope, receipt.frame), (c.scope, c.frame));
+            assert!(receipt.controls.iter().any(|(id, r, branch, response)|
+                *id == sid && *r == rect && !branch && *response != Some(true)));
+            assert!(insertion_plan(&bp.osk, &bp.drafts.text, &steam.token()).is_none());
+            let before = recent();
+            let start = paint(bp, vec![contact(13, Start, at), projected(true, at)]).unwrap();
+            assert!(start.tap.armed.is_none(), "disabled Steam cell armed for insertion: {case}");
+            assert_eq!(start.item.as_ref(), Some(&steam));
+            if case != "stationary" {
+                let moved = paint(bp, vec![contact(13, Move, up)]).unwrap();
+                assert_eq!(moved.item.as_ref(), Some(&steam), "a Move cannot turn the page");
+                assert!(moved.tap.armed.is_none());
+            }
+            match case {
+                "draft" => bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len() - 1),
+                "selection" => bp.osk.selected_all = true,
+                "back" => {
+                    // The host publishes this exact frame fence before drawing the tray.
+                    let frame = ctx.cumulative_frame_nr();
+                    ctx.data_mut(|d| d.insert_temp(Id::unique("bp-chat-back-frame"), frame));
+                }
+                "reopen" => {
+                    close_picker(bp, ctx, target, true);
+                    assert!(!bp.chat_emoticon_picker);
+                    bp.chat_emoticon_picker = true;
+                    bp.focus.current = Some(first_item_id());
+                }
+                "wheel" => {
+                    let c = paint(bp, vec![Event::PointerMoved(at), Event::MouseWheel {
+                        unit: MouseWheelUnit::Line, delta: vec2(0.0, -1.0), source: MouseWheelSource::Wheel,
+                        phase: Move, modifiers: Modifiers::NONE,
+                    }]).unwrap();
+                    assert_eq!(c.item.as_ref(), collection.get(capacity));
+                }
+                "second-contact" => {
+                    paint(bp, vec![contact(19, Start, at)]);
+                    paint(bp, vec![contact(19, End, at)]);
+                }
+                _ => {}
+            }
+            let expected = bp.drafts.text.clone();
+            let end_at = if case == "stationary" { at } else { up };
+            let c = paint(bp, vec![contact(13, End, end_at), projected(false, end_at)]).unwrap();
+            let destination = if matches!(case, "swipe" | "wheel") { capacity } else { 0 };
+            assert_eq!(c.item.as_ref(), collection.get(destination), "{case}");
+            assert!(c.tap.armed.is_none() && c.tap.page_only.is_none());
+            assert_eq!(bp.drafts.text, expected, "{case}");
+            assert!(bp.chat_emoticon_picker && bp.drafts.take_send(owner, target, true, false).is_none());
+            assert_eq!(recent(), before, "{case}");
+            if case == "swipe" {
+                let settled = paint(bp, vec![contact(13, End, end_at)]).unwrap();
+                assert_eq!(settled.item.as_ref(), collection.get(capacity));
+                assert_eq!(bp.drafts.text, full);
+                assert!(bp.chat_emoticon_picker && recent() == before);
+            }
+            if case == "draft" {
+                // The stale End was a no-op although the replacement now fits.
+                // One fresh native tap inserts one whole token and its separator.
+                paint(bp, vec![contact(14, Start, at)]);
+                paint(bp, vec![contact(14, End, at)]);
+                assert_eq!(bp.drafts.text, format!("{} {}{}", &expected[..50], steam.token(), &expected[50..]));
+                assert_eq!(bp.drafts.text.chars().count(), MAX_DRAFT_CHARS);
+                assert!(!bp.chat_emoticon_picker);
+                assert_eq!(recent().first(), Some(&steam));
+                assert!(bp.drafts.take_send(owner, target, true, false).is_none());
+            }
         }
     }
 
