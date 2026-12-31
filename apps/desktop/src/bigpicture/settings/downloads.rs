@@ -3216,6 +3216,9 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                     RootStorageState::Ready | RootStorageState::Refreshing | RootStorageState::Preview => unreachable!(),
                 }.into(),
             });
+            if other == RootStorageState::Empty {
+                append_confirmed_empty_volume_notice(&mut out, bp, f, ctx);
+            }
             let note = if other == RootStorageState::Scanning {
                 t!("Scanning…").to_owned()
             } else {
@@ -3973,9 +3976,9 @@ fn append_first_storage_volume(out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, c
     let scope = storage_volume_visit(bp, f, ctx);
     if bp.is_steam_skin() {
         let labeled: Vec<_> = keys.iter().map(|(i, key)| (key.clone(), options[*i].1.clone())).collect();
-        remember_storage_volume_labels(ctx, scope, &labeled);
+        remember_storage_volume_labels(ctx, scope, &labeled, bp.settings.storage_volume_view.as_ref());
     }
-    let (chosen, unavailable_notice) = presented_storage_volume_with_availability(bp, f, ctx, &keys, default);
+    let (chosen, unavailable_notice) = presented_storage_volume_with_availability(bp, f, ctx, &keys, default, None);
     let Some((index, selected)) = chosen
         else {
             let value = unavailable_notice.map_or_else(
@@ -4084,8 +4087,12 @@ fn append_storage_volume(
     let (index, key, compat_fallback) = if bp.is_steam_skin() {
         let scope = storage_volume_visit(bp, f, ctx);
         let labeled: Vec<_> = indexed.iter().map(|(i, key)| (key.clone(), options[*i].1.clone())).collect();
-        remember_storage_volume_labels(ctx, scope, &labeled);
-        let (chosen, unavailable_notice) = presented_storage_volume_with_availability(bp, f, ctx, &indexed, default);
+        remember_storage_volume_labels(ctx, scope, &labeled, bp.settings.storage_volume_view.as_ref());
+        // A visible subset or retained preview cannot prove a missing mount.
+        let completed = (retained.is_none() && indexed.len() == entries.len()
+            && storage_notice_receipt_current(ctx, receipt)).then_some(receipt);
+        let (chosen, unavailable_notice) =
+            presented_storage_volume_with_availability(bp, f, ctx, &indexed, default, completed);
         let Some(chosen) = chosen else {
             let value = unavailable_notice.map_or_else(
                 || if retained.is_some() { t!("Scanning…").into() } else { t!("Drive unavailable").into() },
@@ -4737,38 +4744,48 @@ fn storage_volume_label_id(scope: storage_details::StorageRootFocusScope) -> Id 
     Id::unique(("w53-storage-volume-labels", scope.viewport))
 }
 
+// A pathname can be reused by a different mount. Remember the label of
+// the exact presented instance, and only keep this visit's current labels
+// plus an actually painted/explicitly requested/unavailable predecessor.
+type StorageVolumeLabels=(storage_details::StorageRootFocusScope, Vec<(storage_details::VolumeKey,String)>);
 fn remember_storage_volume_labels(
     ctx: &egui::Context,
     scope: storage_details::StorageRootFocusScope,
     entries: &[(storage_details::VolumeKey, String)],
+    painted: Option<&storage_details::VolumeKey>,
 ) {
-    let mut map = ctx.data(|data| {
-        data.get_temp::<(storage_details::StorageRootFocusScope, std::collections::BTreeMap<PathBuf, String>)>(
-            storage_volume_label_id(scope),
-        )
-    })
-    .filter(|(saved, _)| *saved == scope)
-    .map(|(_, map)| map)
-    .unwrap_or_default();
+    let mut labels = if painted.is_some() {
+        ctx.data(|data| data.get_temp::<StorageVolumeLabels>(storage_volume_label_id(scope)))
+            .filter(|(saved, _)| *saved == scope).map(|(_, labels)| labels).unwrap_or_default()
+    } else { Vec::new() };
+    let intent = painted.and_then(|_| storage_volume_intent(ctx, scope));
+    let notice = painted.and_then(|_| storage_volume_unavailable(ctx, scope));
+    labels.retain(|(old, _)| entries.iter().any(|(key, _)| key.same_instance(old))
+        || painted.is_some_and(|key| key.same_instance(old))
+        || intent.as_ref().is_some_and(|key| key.same_instance(old))
+        || notice.as_ref().is_some_and(|notice| notice.origin.same_instance(old)));
     for (key, label) in entries {
-        map.insert(key.root.clone(), label.clone());
+        if let Some(existing) = labels.iter_mut().find(|(old, _)| old.same_instance(key)) {
+            *existing = (key.clone(), label.clone());
+        } else {
+            labels.push((key.clone(), label.clone()));
+        }
     }
-    ctx.data_mut(|data| data.insert_temp(storage_volume_label_id(scope), (scope, map)));
+    ctx.data_mut(|data| data.insert_temp(storage_volume_label_id(scope), (scope, labels)));
 }
 
 fn remembered_storage_volume_label(
     ctx: &egui::Context,
     scope: storage_details::StorageRootFocusScope,
     key: &storage_details::VolumeKey,
-) -> String {
-    ctx.data(|data| {
-        data.get_temp::<(storage_details::StorageRootFocusScope, std::collections::BTreeMap<PathBuf, String>)>(
-            storage_volume_label_id(scope),
-        )
-    })
-    .filter(|(saved, _)| *saved == scope)
-    .and_then(|(_, map)| map.get(&key.root).cloned())
-    .unwrap_or_else(|| key.root.display().to_string())
+) -> Option<String> {
+    // A stale host view or a namesake replacement must not create a label,
+    // especially across owner/visit changes. Only previously observed labels.
+    let (_, labels) = ctx.data(|data| data.get_temp::<StorageVolumeLabels>(storage_volume_label_id(scope)))
+        .filter(|(saved, _)| *saved == scope)?;
+    let mut matches = labels.into_iter().filter(|(prior, _)| prior.same_instance(key));
+    let (_, label) = matches.next()?;
+    matches.next().is_none().then_some(label)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4812,46 +4829,111 @@ fn choose_presented_storage_volume<'a>(
     resolve_presented_storage_volume(keys, intent, preferred, painted).chosen
 }
 
+// This is only a read of the probe already accepted during storage_rows;
+// do not refresh mountinfo, start a probe or infer authority from a path.
+fn storage_notice_ticket_matches(phase:&ProbePhase,ticket:Instant,receipt:Instant)->bool{
+    matches!(phase,ProbePhase::Ready{..}) && ticket==receipt
+}
+
+fn storage_notice_receipt_current(ctx: &egui::Context, receipt: Instant) -> bool {
+    storage_probe_state(ctx).is_some_and(|probe| {
+        let scan = probe.lock().unwrap_or_else(|e| e.into_inner());
+        storage_notice_ticket_matches(&scan.phase,scan.ticket,receipt)
+    })
+}
+
+fn empty_storage_notice_row(notice:&StorageVolumeUnavailableNotice)->Row {
+    Row::Info { label: t!("Storage volume").into(),
+        value: format!("{} · {}", notice.label, t!("Drive unavailable")) }
+}
+
+fn append_confirmed_empty_volume_notice(
+    out:&mut Vec<Row>, bp:&BigPicture, f:&Frame, ctx:&egui::Context,
+) {
+    if !bp.is_steam_skin() {return;}
+    let Some((receipt,entries))=usable_storage_cache(&bp.settings,&f.app.local.libraries,Instant::now())
+        else{return;};
+    if !entries.is_empty() || !storage_notice_receipt_current(ctx,receipt){return;}
+    // Same decision as a populated settled receipt, but with no fallback
+    // tab whatsoever. The original Library folders/None found row stays.
+    let (_,notice)=presented_storage_volume_with_availability(bp,f,ctx,&[],None,Some(receipt));
+    if let Some(notice)=notice {out.push(empty_storage_notice_row(&notice));}
+}
+
+// Exact passive row identity for its real Storage renderer. A text match
+// alone cannot convert a cold/failing/retained scan, or another visit, into
+// a last-volume notice.
+pub(super) fn confirmed_empty_volume_notice_matches(
+    bp:&BigPicture, f:&Frame, ctx:&egui::Context, label:&str, value:&str,
+)->bool {
+    if !bp.is_steam_skin() || label!=t!("Storage volume"){return false;}
+    let Some((receipt,entries))=usable_storage_cache(&bp.settings,&f.app.local.libraries,Instant::now()) else{return false;};
+    if !entries.is_empty() || !storage_notice_receipt_current(ctx,receipt){return false;}
+    let Some(notice)=storage_volume_unavailable(ctx,storage_volume_visit(bp,f,ctx)) else{return false;};
+    if receipt<=notice.origin.receipt{return false;}
+    matches!(empty_storage_notice_row(&notice),Row::Info{label:expected_label,value:expected_value}
+        if label==expected_label.as_str() && value==expected_value.as_str())
+}
+
 fn presented_storage_volume_with_availability<'a>(
     bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     keys: &'a [(usize, storage_details::VolumeKey)], preferred: Option<usize>,
+    completed_receipt: Option<Instant>,
 ) -> (Option<&'a (usize, storage_details::VolumeKey)>, Option<StorageVolumeUnavailableNotice>) {
     let painted = bp.settings.storage_volume_view.as_ref();
     if !bp.is_steam_skin() {
         return (choose_volume(keys, painted, preferred), None);
     }
     let scope = storage_volume_visit(bp, f, ctx);
-    // The shared Settings host clears its view when opening a section.
+    // Keep the existing read-only copy/detail return on its mount while its
+    // origin is still pending. The exact receipt and copy checks remain.
+    let returning = bp.settings.storage_copy_return.as_ref()
+        .filter(|origin| origin.matches(scope))
+        .and_then(|origin| origin.returning_volume());
+    storage_volume_availability_in_visit(ctx,scope,keys,preferred,painted,returning,completed_receipt)
+}
+
+fn storage_volume_availability_in_visit<'a>(
+    ctx:&egui::Context, scope:storage_details::StorageRootFocusScope,
+    keys:&'a [(usize,storage_details::VolumeKey)], preferred:Option<usize>,
+    painted:Option<&storage_details::VolumeKey>, returning:Option<&storage_details::VolumeKey>,
+    completed_receipt:Option<Instant>,
+)->(Option<&'a (usize,storage_details::VolumeKey)>,Option<StorageVolumeUnavailableNotice>){
+    // Opening a new section clears its host view, even for the same page.
     let intent = if painted.is_some() {
         storage_volume_intent(ctx, scope)
     } else {
         ctx.data_mut(|data| data.remove::<(storage_details::StorageRootFocusScope, storage_details::VolumeKey)>(
             storage_volume_intent_id(scope)));
         clear_storage_volume_unavailable(ctx, scope);
-        None
-    };
-    // Keep the existing read-only copy/detail return on its mount while its
-    // origin is still pending. The exact receipt and copy checks remain.
-    let returning = bp.settings.storage_copy_return.as_ref()
-        .filter(|origin| origin.matches(scope))
-        .and_then(|origin| origin.returning_volume());
-    let decision = resolve_presented_storage_volume(keys, returning.or(intent.as_ref()), preferred, painted);
-    let notice = if let Some(lost) = decision.unavailable_origin {
-        let label = remembered_storage_volume_label(ctx, scope, &lost);
-        remember_storage_volume_unavailable(ctx, scope, &lost, label.clone());
-        Some(StorageVolumeUnavailableNotice { scope, origin: lost, label })
-    } else if let Some(existing) = storage_volume_unavailable(ctx, scope) {
-        let restored_same = keys.iter().filter(|(_, key)| key.same_instance(&existing.origin)).count() == 1;
-        if restored_same {
-            clear_storage_volume_unavailable(ctx, scope);
-            None
-        } else {
-            Some(existing)
+        if keys.is_empty() && returning.is_none(){
+            ctx.data_mut(|data|data.remove::<StorageVolumeLabels>(storage_volume_label_id(scope)));
         }
-    } else {
         None
     };
-    (decision.chosen, notice)
+    let decision=resolve_presented_storage_volume(keys,returning.or(intent.as_ref()),preferred,painted);
+    // Preview/retained/incomplete and failed scans do not prove an absence
+    // or a recovery. Hide any old notice until another complete receipt.
+    let Some(receipt)=completed_receipt.filter(|receipt|keys.iter().all(|(_,key)|
+        key.receipt==*receipt && keys.iter().filter(|(_,other)|other.same_instance(key)).count()==1))
+        else{return (decision.chosen,None);};
+    let existing=storage_volume_unavailable(ctx,scope);
+    if let Some(lost)=decision.unavailable_origin.filter(|key|receipt>key.receipt) {
+        let label=remembered_storage_volume_label(ctx,scope,&lost)
+            .or_else(||existing.as_ref().filter(|notice|notice.origin.same_instance(&lost)).map(|notice|notice.label.clone()));
+        if let Some(label)=label {
+            remember_storage_volume_unavailable(ctx,scope,&lost,label.clone());
+            return (decision.chosen,Some(StorageVolumeUnavailableNotice{scope,origin:lost,label}));
+        }
+    }
+    let notice=existing.and_then(|notice|{
+        let returned=keys.iter().filter(|(_,key)|key.same_instance(&notice.origin)).count()==1;
+        if returned {
+            clear_storage_volume_unavailable(ctx,scope);
+            None
+        }else if receipt>notice.origin.receipt{Some(notice)}else{None}
+    });
+    (decision.chosen,notice)
 }
 
 #[cfg(test)]
@@ -4901,6 +4983,9 @@ fn w52_storage_ready_restores_preferred_after_preview_and_hotplug() {
     let fallback = resolve_presented_storage_volume(&unplugged, None, None, Some(&preferred));
     assert_eq!(fallback.chosen, Some(&unplugged[0]), "remaining drive A stays browsable when B disappears");
     assert_eq!(fallback.unavailable_origin, Some(preferred.clone()), "fallback preserves unavailable B origin");
+    let last=resolve_presented_storage_volume(&[],None,None,Some(&preferred));
+    assert!(last.chosen.is_none(),"settled last loss cannot invent any fallback tab");
+    assert_eq!(last.unavailable_origin,Some(preferred.clone()));
     let replacement = test_volume_key("/fixture/card", 22, complete);
     let returned = [(7, internal.clone()), (3, replacement.clone())];
     assert_eq!(choose_presented_storage_volume(&returned, None, Some(3), Some(&first)), Some(&returned[1]));
@@ -5026,9 +5111,75 @@ fn w52_storage_explicit_tab_intent_is_scoped_and_not_a_receipt() {
     assert!(!selected_volume_matches(&with_replacement, Some(&lost_b), Some(0), &lost_b));
     assert!(!selected_volume_matches(&with_replacement, Some(&lost_b), Some(0), &replaced_b));
 
+    // The remembered label is keyed by exact physical mount, not path or
+    // the replacement's newer receipt.
+    remember_storage_volume_labels(&ctx,origin,&[(lost_b.clone(),"Old label".into())],Some(&lost_b));
+    remember_storage_volume_labels(&ctx,origin,&[(replaced_b.clone(),"Replacement label".into())],Some(&lost_b));
+    assert_eq!(remembered_storage_volume_label(&ctx,origin,&lost_b).as_deref(),Some("Old label"));
+    assert_eq!(remembered_storage_volume_label(&ctx,origin,&replaced_b).as_deref(),Some("Replacement label"));
+    assert!(remembered_storage_volume_label(&ctx,storage_details::StorageRootFocusScope{owner:Some(33),..origin},&lost_b).is_none());
+
     // Explicit live selection clears the scoped unavailable notice.
     clear_storage_volume_unavailable(&ctx, origin);
     assert!(storage_volume_unavailable(&ctx, origin).is_none());
+}
+
+#[test]
+fn w53_storage_last_volume_notice_requires_settled_exact_same_visit_and_keeps_no_fallback() {
+    let ctx=egui::Context::default();
+    let scope=storage_details::StorageRootFocusScope{visit:7,opened:2,owner:Some(9),
+        login:10,connection:Some(12),viewport:egui::ViewportId::ROOT};
+    let at=Instant::now();
+    let later=at+Duration::from_millis(20);
+    let restored_at=later+Duration::from_millis(20);
+    let old=test_volume_key("/fixture/card",7,at);
+    let same=test_volume_key("/fixture/card",7,restored_at);
+    let replacement=test_volume_key("/fixture/card",8,restored_at);
+    let prior_label="Synthetic old drive";
+    remember_storage_volume_labels(&ctx,scope,&[(old.clone(),prior_label.into())],Some(&old));
+    remember_storage_volume_intent(&ctx,scope,&old);
+    // Partial/failed/preview path is deliberately not a completed receipt.
+    assert!(storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,None).1.is_none());
+    assert!(storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,Some(at)).1.is_none());
+    assert!(storage_volume_unavailable(&ctx,scope).is_none());
+
+    let (selected,notice)=storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,Some(later));
+    assert!(selected.is_none());
+    let notice=notice.expect("successfully settled missing last exact mount");
+    assert_eq!(notice.origin,old);
+    assert_eq!(notice.label,prior_label);
+    let Row::Info{label,value}=empty_storage_notice_row(&notice)else{panic!("passive readout only");};
+    assert_eq!(label,t!("Storage volume"));
+    assert!(value.contains(prior_label) && value.contains(t!("Drive unavailable")));
+    assert_eq!(storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,Some(later)).1,Some(notice.clone()));
+    assert!(storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,None).1.is_none(),
+        "failed/retrying scan hides old loss claim, not a fresh absent receipt");
+
+    remember_storage_volume_labels(&ctx,scope,&[(replacement.clone(),"Different drive same path".into())],Some(&old));
+    let replacements=[(0,replacement.clone())];
+    let (pick,still_old)=storage_volume_availability_in_visit(&ctx,scope,&replacements,None,Some(&old),None,Some(restored_at));
+    assert_eq!(pick,Some(&replacements[0]));
+    assert_eq!(still_old,Some(notice.clone()),"replacement cannot clear or rename the old loss");
+    assert!(!replacement.same_instance(&old));
+    let ambiguous=[(0,replacement.clone()),(1,replacement.clone())];
+    assert!(storage_volume_availability_in_visit(&ctx,scope,&ambiguous,None,Some(&old),None,Some(restored_at)).1.is_none(),
+        "ambiguous or incomplete current projection cannot publish absence");
+    let fresh=[(0,same.clone())];
+    let (pick,cleared)=storage_volume_availability_in_visit(&ctx,scope,&fresh,None,Some(&replacement),None,Some(restored_at));
+    assert_eq!(pick,Some(&fresh[0]));
+    assert!(cleared.is_none() && storage_volume_unavailable(&ctx,scope).is_none());
+
+    // Actual explicit live selection uses the same existing clear helper.
+    let _=storage_volume_availability_in_visit(&ctx,scope,&[],None,Some(&old),None,Some(later));
+    remember_storage_volume_intent(&ctx,scope,&replacement);
+    clear_storage_volume_unavailable(&ctx,scope);
+    assert!(storage_volume_availability_in_visit(&ctx,scope,&replacements,None,Some(&replacement),None,Some(restored_at)).1.is_none());
+    // Neither a different owner nor a newly opened (painted=None) section
+    // can reuse a historical exact label as its own unavailable origin.
+    let other=storage_details::StorageRootFocusScope{owner:Some(99),..scope};
+    assert!(storage_volume_availability_in_visit(&ctx,other,&[],None,Some(&old),None,Some(later)).1.is_none());
+    let (_,cold)=storage_volume_availability_in_visit(&ctx,scope,&[],None,None,None,Some(later));
+    assert!(cold.is_none());
 }
 
 #[test]
@@ -7786,7 +7937,14 @@ pub(super) fn restore_storage_copy_anchor(bp: &mut BigPicture, f: &Frame,
         remember_storage_volume_intent(ctx, scope, selected);
     }
     if projected.selected.is_none() {
-        bp.settings.storage_volume_view = None;
+        let exact_notice_shown=valid && storage_volume_unavailable(ctx,scope).is_some_and(|notice|{
+            let Row::Info{label:expected_label,value:expected_value}=empty_storage_notice_row(&notice) else{return false;};
+            rows.iter().any(|row|matches!(row,Row::Info{label,value} if label==&expected_label && value==&expected_value))
+        });
+        // The historical view is not a current tab/action ticket. Retain
+        // only if this exact return and settled passive loss are visible,
+        // so repeated empty paints retain their same-visit label.
+        if !exact_notice_shown {bp.settings.storage_volume_view = None;}
     }
     let scroll = bp.scroller("rows");
     if keep_volume && pos.is_finite() && target.is_finite() {
@@ -8735,6 +8893,11 @@ mod volume_snapshot_tests {
         assert_eq!(root_storage_state(&ready, None), RootStorageState::Scanning);
         assert_eq!(root_storage_state(&ready, Some(&[])), RootStorageState::Empty);
         assert_eq!(root_storage_state(&ready, Some(&[entry(std::path::Path::new("/fixture/internal"))])), RootStorageState::Ready);
+        let ticket=Instant::now();
+        assert!(storage_notice_ticket_matches(&ready,ticket,ticket));
+        assert!(!storage_notice_ticket_matches(&ProbePhase::Failed,ticket,ticket));
+        assert!(!storage_notice_ticket_matches(&idle,ticket,ticket));
+        assert!(!storage_notice_ticket_matches(&ready,ticket,ticket+Duration::from_millis(1)));
     }
 
     #[test]

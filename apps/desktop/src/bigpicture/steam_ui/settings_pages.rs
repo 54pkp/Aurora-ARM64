@@ -421,6 +421,21 @@ fn same_storage_edge(old: &StorageFooterStamp, now: &StorageFooterStamp) -> bool
         && storage_row_whole(old.rect, old.clip) && storage_row_whole(now.rect, now.clip)
 }
 
+// A now-empty selected mount cannot give a tentative body direction or
+// stale A to an unrelated surviving action. No tab is fabricated; the
+// caller's existing focus_current_section_rail path is the actual target.
+fn storage_root_retarget_after_change(last_selected_retired:bool,has_current_selection:bool,
+    other:impl FnOnce()->Option<egui::Id>)->Option<egui::Id>{
+    if last_selected_retired && !has_current_selection{None}else{other()}
+}
+
+fn storage_last_notice_galley(p:&egui::Painter,label:&str,value:&str,font:egui::FontId,width:f32)
+    ->std::sync::Arc<egui::Galley>{
+    // The same full measured text is used for height and paint; a long
+    // former drive name must remain readable without changing a tab's hit.
+    host::storage_details::storage_text_galley(p,&format!("{label}\n{value}"),font,width.max(1.0))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StorageShortcut { Uninstall, Move }
 
@@ -667,6 +682,78 @@ fn w52_storage_volume_tabs_compact_overflow_without_changing_identity_or_whole_t
                 assert_eq!(storage_tab_step_destination(Some((1,true)),Some(true),None,Some(1)),Some(1));
                 assert_eq!(storage_tab_step_destination(None,Some(true),Some(1),None),Some(1));
                 assert_eq!(storage_tab_step_destination(None,Some(false),None,None),None);
+            }
+        });
+    }
+}
+
+#[test]
+fn w53_storage_last_volume_lost_focus_retreats_to_rail_without_replaying_confirm(){
+    use crate::bigpicture::focus::{Focus,Place};
+    use egui::{Color32,Event,Id,Modifiers,PointerButton,RawInput,Rect,pos2,vec2};
+    for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese]{
+        crate::builtin::with_language(lang,||for scale in [1.0,1.42,1.5]{
+            let ctx=egui::Context::default();ui::install_fonts(&ctx);
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();
+            let old=Id::new("synthetic exact lost volume tab");
+            let rail=Id::new("synthetic live Storage category rail");
+            let unrelated=Id::new("synthetic existing Refresh action");
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(420.0,360.0));
+            let tab=Rect::from_min_size(pos2(158.0,20.0),vec2(230.0,52.0*scale));
+            let rail_rect=Rect::from_min_size(pos2(4.0,20.0),vec2(140.0,52.0*scale));
+            let notice=Rect::from_min_size(pos2(158.0,110.0),vec2(238.0,220.0));
+            let text=t!("Storage volume");
+            let value=format!("Synthetic exact long drive label {} · {}", "A".repeat(12),t!("Drive unavailable"));
+            let mut now=1.0;
+            let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,time:Some(now),..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                focus.item(ui,rail,rail_rect,screen,Place::Bar);
+                focus.item(ui,old,tab,screen,Place::Page);
+                focus.end(&[rail,old],old);
+                focus.current=Some(old);
+            });
+            textures.finish(&mut out);
+
+            // Last physical selection disappears with no survivor. Existing
+            // refresh could be rendered but must not inherit the old edge.
+            let retarget=storage_root_retarget_after_change(true,false,||Some(unrelated));
+            assert!(retarget.is_none());
+            assert_eq!(storage_root_retarget_after_change(false,true,||Some(unrelated)),Some(unrelated));
+            let pointer=tab.center();
+            for pressed in [true,false]{
+                now+=0.1;
+                let mut retargeted=false;
+                let mut pressed_rail=false;
+                let mut readout=None;
+                let mut out=ctx.run_ui(RawInput{screen_rect:Some(screen),focused:true,time:Some(now),
+                    events:vec![Event::PointerMoved(pointer),Event::PointerButton{pos:pointer,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE}],..Default::default()},|ui|{
+                    focus.begin(ui,None,pressed);
+                    focus.take_press();
+                    focus.retire_drawer_pointer_for_repaint();
+                    focus.redirect_direction(rail);
+                    let hit=focus.item(ui,rail,rail_rect,screen,Place::Bar);
+                    pressed_rail=hit.activated;
+                    let g=storage_last_notice_galley(ui.painter(),text,&value,
+                        egui::FontId::proportional(14.0*scale),(notice.width()-12.0).max(1.0));
+                    let r=Rect::from_min_size(notice.min,vec2(notice.width(),g.size().y+12.0));
+                    ui.painter().with_clip_rect(r.intersect(screen)).galley(r.min+vec2(6.0,6.0),g,Color32::WHITE);
+                    readout=Some(r);
+                    // No StorageTabs item is registered when no survivor.
+                    focus.end(&[rail],rail);
+                    retargeted=focus.current==Some(rail);
+                });
+                textures.with_frame(&mut out,|_,output|{
+                    assert!(retargeted && !pressed_rail);
+                    let r=readout.unwrap();
+                    assert!(output.shapes.iter().any(|shape| match &shape.shape{
+                        egui::Shape::Text(t) if t.galley.job.text.contains(value.as_str()) && !t.galley.elided=>{
+                            let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                            r.contains_rect(bounds) && shape.clip_rect.contains_rect(bounds)
+                        }
+                        _=>false,
+                    }),"actual passive full readout, locale {lang:?}, scale {scale}");
+                });
             }
         });
     }
@@ -8325,7 +8412,14 @@ mod row_renderer {
                             };
                             let use_tall_update_card = take_tall_system_card(&mut update_card_remaining)
                                 && !update_status;
-                            let (h, status_galley) = if let Some(status) = system_status.as_ref() {
+                            let last_notice=if storage_info && steam_skin
+                                && downloads::confirmed_empty_volume_notice_matches(bp,f,ctx,&label,&value)
+                            {
+                                Some(storage_last_notice_galley(&q,&label,&value,field_label_font.clone(),full))
+                            }else{None};
+                            let (h, status_galley) = if let Some(g)=last_notice.as_ref(){
+                                ((g.size().y+20.0*status_s).max(64.0*status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX),None)
+                            }else if let Some(status) = system_status.as_ref() {
                                 (if use_tall_update_card { gap2_system_card_height(status.height, control_scale, false) } else { status.height }, None)
                             } else if storage_info && text == 1.0 {
                                 (if calibrated { (64.0 * status_s).max(steam_skin_settings::MIN_TOUCH_TARGET_PX) } else { 98.0 * s }, None)
@@ -8365,7 +8459,12 @@ mod row_renderer {
                                 body_input.active && child.is_enabled() && hit.focused,
                                 r, row_clip.intersect(q.clip_rect()), &label, &value,
                             );
-                            if storage_info {
+                            if let Some(g)=last_notice{
+                                let ink=if hit.focused{SpPalette::HIGH_EMPHASIS}else{text_col};
+                                let clip=r.intersect(row_clip).intersect(q.clip_rect());
+                                if clip.is_positive(){q.with_clip_rect(clip).galley(
+                                    pos2(r.left()+pad,r.center().y-g.size().y*0.5),g,ink);}
+                            }else if storage_info {
                                 // The right-hand column clipped both free-space values
                                 // at 1080p in Chinese. Keep the amount on its own line.
                                 if calibrated {
@@ -13398,7 +13497,10 @@ mod columns {
                                     current
                                 } else { previous_body.or(current) };
                                 storage_retargeted = true;
-                                if let Some(id) = projected.focus_after_change(old, requested) {
+                                let last_selected_retired=prior.as_ref().is_some_and(|p|
+                                    p.scope==scope && p.rows.selected.is_some()) && projected.selected.is_none();
+                                if let Some(id) = storage_root_retarget_after_change(last_selected_retired,projected.selected.is_some(),
+                                    ||projected.focus_after_change(old,requested)) {
                                     bp.focus.redirect_direction(id);
                                     bp.settings.last_focus = Some(id);
                                 } else {
