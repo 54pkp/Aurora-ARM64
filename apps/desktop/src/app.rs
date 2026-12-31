@@ -10630,6 +10630,10 @@ impl SteamApp {
             notice.exit == drawn.exit && notice.owner == drawn.owner
                 && notice.app_id == drawn.app_id && notice.request_id == drawn.request_id
         }) else { return };
+        if !handoff::launch_notices_uncovered(&self.bigpicture) {
+            notice.consent = Default::default();
+            return;
+        }
         let Some(allow) = notice.consent.decide_for_request(
             drawn.request_id, input, &drawn.modal, drawn.focus_accent,
         ) else { return };
@@ -13345,13 +13349,13 @@ impl eframe::App for SteamApp {
         } else {
             (false, false)
         };
+        let launch_notices_were_uncovered = handoff::launch_notices_uncovered(&self.bigpicture);
         let handoff = self.steam_handoffs.front_mut().and_then(|notice| {
-            if signed_in_now && !self.exiting && !self.confirm_exit && !launch_dialog && !cloud_hold_pending && self.anti_cheat_notices.is_empty() {
-                Some(handoff::Input::take(&mut self.bigpicture))
-            } else {
-                notice.consent = Default::default();
-                None
-            }
+            handoff::Input::take_for_notice(
+                &mut self.bigpicture, &mut notice.consent,
+                signed_in_now && !self.exiting && !self.confirm_exit && !launch_dialog
+                    && !cloud_hold_pending && self.anti_cheat_notices.is_empty(),
+            )
         });
         let launch_dialog = launch_dialog || !self.anti_cheat_notices.is_empty() || !self.steam_handoffs.is_empty() || self.confirm_exit;
         let bp_failure = self.bigpicture.active && signed_in_now && !launch_dialog && !cloud_hold_pending
@@ -13671,9 +13675,17 @@ impl eframe::App for SteamApp {
         let mut drawn_handoff = None;
         if signed_in {
             self.registry.with_ext::<crate::builtin::library::Library, _>("library", env, |lib, cx| lib.background_dialogs_for(ui, cx, big_picture));
+            // A higher owner can open or close during the main draw. Its
+            // inputs still belong to that pass, not to a notice just exposed.
+            let launch_notices_uncovered = launch_notices_were_uncovered
+                && handoff::launch_notices_uncovered(&self.bigpicture);
             if let Some(input) = handoff.as_mut() {
-                drawn_handoff = self.draw_steam_handoff_notice(&ctx, input);
-            } else if !self.anti_cheat_notices.is_empty() {
+                if launch_notices_uncovered {
+                    drawn_handoff = self.draw_steam_handoff_notice(&ctx, input);
+                } else if let Some(notice) = self.steam_handoffs.front_mut() {
+                    notice.consent = Default::default();
+                }
+            } else if launch_notices_uncovered && !self.anti_cheat_notices.is_empty() {
                 self.anti_cheat_notice(&ctx);
             } else if bp_failure {
                 crate::launch_popup::show_failure(self, &ctx, dismiss_failure);

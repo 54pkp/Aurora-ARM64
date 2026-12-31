@@ -79,7 +79,27 @@ enum Button {
     Pointer,
 }
 
+// These higher scopes own the pad and keyboard, including a locked session
+// whose PIN prompt has not yet painted. ROOT uses this before and after draw.
+pub(crate) fn launch_notices_uncovered(bp: &BigPicture) -> bool {
+    !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.is_lock_screen_active()
+}
+
 impl Input {
+    pub(crate) fn take_for_notice(
+        bp: &mut BigPicture, consent: &mut Consent, eligible: bool,
+    ) -> Option<Self> {
+        if eligible && launch_notices_uncovered(bp) {
+            Some(Self::take(bp))
+        } else {
+            *consent = Consent::default();
+            // Retire only the handoff release, not the higher owner's queue,
+            // modal keys or pointer hint.
+            bp.handoff_tap = None;
+            None
+        }
+    }
+
     fn press(&mut self, button: Button) {
         // Input is reduced to one press and one release per frame. Never
         // pair a release left over from an earlier press with a later down.
@@ -119,10 +139,15 @@ impl Input {
     }
 
     fn keys(&mut self, open: &Response, selected: bool) {
-        open.ctx.input(|i| {
-            for event in &i.events {
+        open.ctx.input_mut(|i| {
+            i.events.retain(|event| {
+                if matches!(*event, Event::Key {
+                    key: Key::Escape, physical_key: Some(_), pressed: true, repeat: false, modifiers,
+                } if !modifiers.any()) {
+                    self.back = true;
+                    return false;
+                }
                 match *event {
-                    Event::Key { key: Key::Escape, pressed: true, .. } => self.back = true,
                     // Native arrows, Tab and action keys have a physical key.
                     // BigPicture::feed_input injects synthetic keys without one.
                     Event::Key { key, physical_key: Some(_), pressed, repeat, modifiers } => match key {
@@ -151,7 +176,8 @@ impl Input {
                     }
                     _ => {}
                 }
-            }
+                true
+            });
         });
         if self.tap.is_some() {
             self.release(Button::Pad);
@@ -236,24 +262,29 @@ impl ActionLayout {
             return None;
         }
 
+        Some(Self {
+            viewport, pixels_per_point, layer,
+            cancel: (cancel.id, cancel.rect),
+            open: (open.id, open.rect),
+        })
+    }
+
+    fn covered(cancel: &Response, open: &Response) -> bool {
+        let ctx = &open.ctx;
+        let layer = open.layer_id;
         // Egui's top-modal flag uses the previous frame. Also look at paint
         // already present in this pass, including non-interactive overlays.
         // At equal ordering, treat potentially overlapping layers as
         // obscurers rather than guessing whether focus still grants consent.
         let foreground = ctx.memory(|m| m.areas().visible_layer_ids());
         let targets = [cancel.rect, open.rect];
-        let covered = foreground.into_iter().filter(|l| *l != layer && l.order >= layer.order).any(|l| {
+        foreground.into_iter().filter(|l| *l != layer && l.order >= layer.order).any(|l| {
             let to_global = ctx.layer_transform_to_global(l);
             ctx.graphics(|g| g.get(l).is_some_and(|paint| paint.all_entries().any(|entry| {
                 let bounds = entry.clip_rect.intersect(entry.shape.visual_bounding_rect());
                 let bounds = to_global.map_or(bounds, |t| t * bounds);
                 targets.iter().any(|r| r.intersect(bounds).is_positive())
             })))
-        });
-        (!covered).then_some(Self {
-            viewport, pixels_per_point, layer,
-            cancel: (cancel.id, cancel.rect),
-            open: (open.id, open.rect),
         })
     }
 }
@@ -314,6 +345,9 @@ impl Consent {
     ) -> Option<bool> {
         let cancel = &modal.inner.0;
         let ctx = &cancel.ctx;
+        if !self.owns_pass(modal) {
+            return None;
+        }
         let login = input.login.as_ref().map(|s| (s.owner_steam_id, s.login_generation));
         let key = RequestKey { login, request_id };
         let revoked = input.login.as_ref().is_some_and(|s| s.owner_steam_id == 0
@@ -351,7 +385,7 @@ impl Consent {
             .filter(|time| !time.is_zero());
         let decision = if let Some(remaining) = remaining {
             ctx.request_repaint_after(remaining);
-            self.decide(input, modal, accent)
+            self.decide_owned(input, modal, accent)
         } else {
             // Check before consuming a same-frame click or A/Enter release.
             cancel.request_focus();
@@ -374,7 +408,32 @@ impl Consent {
         self.held = None;
     }
 
-    pub(crate) fn decide(
+    fn owns_pass(&mut self, modal: &ModalResponse<(Response, Response)>) -> bool {
+        let (cancel, open) = &modal.inner;
+        let ctx = &open.ctx;
+        // Egui has no previous modal on a genuine first frame. Permit its
+        // safe Back only if no current pass paint or popup superseded it.
+        let top_or_first = modal.is_top_modal || ctx.memory(|m| m.top_modal_layer().is_none());
+        if !top_or_first || modal.any_popup_open || egui::Popup::is_any_open(ctx)
+            || ctx.will_discard() || !focused(ctx) || ActionLayout::covered(cancel, open)
+        {
+            self.reset_interaction();
+            return false;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    fn decide(
+        &mut self, input: Input, modal: &ModalResponse<(Response, Response)>, accent: Color32,
+    ) -> Option<bool> {
+        if !self.owns_pass(modal) {
+            return None;
+        }
+        self.decide_owned(input, modal, accent)
+    }
+
+    fn decide_owned(
         &mut self,
         mut input: Input,
         modal: &ModalResponse<(Response, Response)>,
@@ -389,14 +448,14 @@ impl Consent {
         if first_pass && self.last_frame.is_some_and(|last| frame > last.saturating_add(1)) {
             self.reset_interaction();
         }
-        input.keys(open, self.selected.is_some());
-        let close = modal.should_close();
-        if input.back || close || cancel.clicked_by(PointerButton::Primary) {
-            return Some(false);
-        }
-        if !focused(ctx) || !modal.is_top_modal || modal.any_popup_open || ctx.will_discard() {
-            self.reset_interaction();
-            return None;
+        if first_pass {
+            input.keys(open, self.selected.is_some());
+            // ModalResponse::should_close also consumes untyped Escape,
+            // including synthetic Escape from the previous modal owner.
+            let close = modal.backdrop_response.clicked() || modal.response.should_close();
+            if input.back || close || cancel.clicked_by(PointerButton::Primary) {
+                return Some(false);
+            }
         }
         let Some(layout) = ActionLayout::visible(cancel, open) else {
             self.reset_interaction();
@@ -737,6 +796,242 @@ mod tests {
         }
         assert_eq!(request_frame(&ctx, &mut fresh, 9,
             Input { down: Some(Button::Pad), ..Default::default() }, now), Some(false));
+    }
+
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum W53Cover { None, Popup, Higher, Discard }
+
+    struct W53Notice {
+        ctx: Context,
+        textures: crate::test_textures::FrameTextures,
+        screen: Rect,
+        text_pct: u8,
+        zh: bool,
+        time: f64,
+    }
+
+    impl W53Notice {
+        fn new(zh: bool, text_pct: u8) -> Self {
+            let ctx = Context::default();
+            ui::install_fonts(&ctx);
+            let zoom = f32::from(text_pct) / 100.0;
+            ctx.set_zoom_factor(zoom);
+            Self {
+                ctx, textures: Default::default(),
+                screen: Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1353.5, 761.5) / zoom),
+                text_pct, zh, time: 0.0,
+            }
+        }
+
+        // The real Steam notice and egui owner stack, not a fabricated ModalResponse.
+        // Return observations only after this Context's texture cache has consumed the output.
+        fn frame(
+            &mut self, gate: &mut Consent, mut input: Input,
+            mut raw: egui::RawInput, cover: W53Cover,
+        ) -> (Option<bool>, bool, bool) {
+            use super::super::steam_ui::{modals::draw_handoff_modal, settings_paint::publish_native_text_scale};
+            let ctx = &self.ctx;
+            let popup = egui::Id::new("w53-handoff-owner-popup");
+            let higher = egui::Id::new("w53-handoff-higher-modal");
+            raw.screen_rect = Some(self.screen);
+            raw.time = Some(self.time);
+            self.time += 0.1;
+            let mut decision = None;
+            let mut saw_cover = false;
+            let mut escape_left = false;
+            let mut output = ctx.run_ui(raw, |_| {
+                publish_native_text_scale(ctx, self.text_pct);
+                if cover == W53Cover::Popup {
+                    egui::Popup::open_id(ctx, popup);
+                } else {
+                    egui::Popup::close_id(ctx, popup);
+                }
+                let (title, body, cancel, confirm) = if self.zh {
+                    ("打开 Steam 官方客户端？", "仅为这一次启动请求确认。", "取消", "仅这次打开 Steam")
+                } else {
+                    ("Open the official Steam client?", "Approval applies only to this launch.", "Cancel", "Open Steam this time")
+                };
+                let mut pass_input = std::mem::take(&mut input);
+                let modal = draw_handoff_modal(
+                    ctx, egui::Id::new("w53-handoff-owner-notice"), title, body, None,
+                    cancel, confirm, &mut pass_input,
+                );
+                match cover {
+                    W53Cover::Popup => {
+                        let shown = egui::Popup::new(popup, ctx.clone(), modal.inner.0.rect.center(), modal.inner.0.layer_id)
+                            .open_memory(None)
+                            .show(|ui| ui.label("Existing popup"));
+                        saw_cover |= modal.any_popup_open && shown.is_some();
+                    }
+                    W53Cover::Higher => {
+                        let top = egui::Modal::new(higher)
+                            .area(egui::Modal::default_area(higher).order(egui::Order::Tooltip))
+                            .show(ctx, |ui| ui.label("Higher-priority notice"));
+                        saw_cover |= top.response.layer_id != modal.response.layer_id;
+                    }
+                    W53Cover::Discard if ctx.current_pass_index() == 0 => {
+                        ctx.request_discard("w53 abandoned owner pass");
+                        saw_cover |= ctx.will_discard();
+                    }
+                    _ => {}
+                }
+                decision = decision.or(gate.decide_for_request(71, pass_input, &modal, Color32::WHITE));
+                if ctx.current_pass_index() == 0 {
+                    escape_left = ctx.input(|i| i.events.iter().any(|event| {
+                        matches!(event, Event::Key { key: Key::Escape, pressed: true, .. })
+                    }));
+                }
+            });
+            self.textures.finish(&mut output);
+            (decision, saw_cover, escape_left)
+        }
+
+        fn warm(&mut self, gate: &mut Consent) {
+            for _ in 0..6 {
+                assert_eq!(self.frame(gate, Input::default(), Default::default(), W53Cover::None).0, None);
+            }
+        }
+    }
+
+    fn w53_escape(physical: bool, modifiers: egui::Modifiers) -> egui::RawInput {
+        let pressed = Event::Key {
+            key: Key::Escape, physical_key: physical.then_some(Key::Escape),
+            pressed: true, repeat: false, modifiers,
+        };
+        let released = Event::Key {
+            key: Key::Escape, physical_key: physical.then_some(Key::Escape),
+            pressed: false, repeat: false, modifiers,
+        };
+        egui::RawInput { events: vec![pressed, released], ..Default::default() }
+    }
+
+    #[test]
+    fn w53_handoff_covered_by_popup_or_higher_modal_does_not_consume_escape_or_b() {
+        for zh in [false, true] {
+            for scale in [100, 150] {
+                for cover in [W53Cover::Popup, W53Cover::Higher, W53Cover::Discard] {
+                    for physical in [false, true] {
+                        let mut view = W53Notice::new(zh, scale);
+                        let mut gate = Consent::default();
+                        view.warm(&mut gate);
+                        let next = Input { next: Some(true), ..Default::default() };
+                        assert_eq!(view.frame(&mut gate, next, Default::default(), W53Cover::None).0, None);
+                        let press = Input { down: Some(Button::Pad), ..Default::default() };
+                        assert_eq!(view.frame(&mut gate, press, Default::default(), W53Cover::None).0, None);
+                        assert!(gate.selected.is_some() && gate.held.is_some());
+                        let back = Input { back: !physical, ..Default::default() };
+                        let raw = if physical { w53_escape(true, egui::Modifiers::NONE) } else { Default::default() };
+                        let (decision, observed_cover, escape_left) = view.frame(&mut gate, back, raw, cover);
+                        assert!(observed_cover);
+                        assert_eq!(decision, None);
+                        assert!(!physical || escape_left, "lower notice must not consume Escape");
+                        assert!(gate.selected.is_none() && gate.held.is_none());
+                        view.warm(&mut gate);
+                        // The old release cannot answer. A new top-owner B may cancel once.
+                        let late = Input { tap: Some(Instant::now()), ..Default::default() };
+                        assert_eq!(view.frame(&mut gate, late, Default::default(), W53Cover::None).0, None);
+                        for expected in [Some(false), None] {
+                            let back = Input { back: true, ..Default::default() };
+                            assert_eq!(view.frame(&mut gate, back, Default::default(), W53Cover::None).0, expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_handoff_ignores_synthetic_modal_escape_and_yields_to_pin_or_cloud_conflict() {
+        use super::super::{
+            cloud_conflict::DriveLocation, pin_modal::PinModalPurpose,
+            system::family_pin::{LockScreenPolicy, PinCode, PinLockController, PinLockRecord},
+        };
+        for zh in [false, true] {
+            for scale in [100, 150] {
+                for cover in ["pin", "cloud", "lock-screen"] {
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    match cover {
+                        "pin" => bp.open_pin_modal(PinModalPurpose::ConfigureNew, 100),
+                        "cloud" => {
+                            let report = model::CloudReport {
+                                app_id: 440, review: Some(std::sync::Arc::new(())),
+                                conflicts: vec![model::CloudConflict {
+                                    name: "fixture.sav".into(), local_time: 30, cloud_time: 25,
+                                    local_size: 9, cloud_size: 8,
+                                }],
+                                ..Default::default()
+                            };
+                            bp.cloud_conflict.open_manual(7, 440, "synthetic/install".into(), report, DriveLocation::Internal, 1);
+                            assert!(bp.cloud_conflict.is_open());
+                        }
+                        _ => {
+                            let code = PinCode::from_digits("1234").unwrap();
+                            let record = PinLockRecord::with_salt(&code, "w53-synthetic-handoff", LockScreenPolicy::default());
+                            bp.pin_controller = Some(PinLockController::from_record(record));
+                            assert!(bp.is_lock_screen_active() && !bp.pin_modal_open());
+                        }
+                    }
+                    let prior = vec![Press::Move(Dir::Right), Press::A, Press::B];
+                    bp.queued = prior.clone();
+                    bp.modal_keys.push((Key::Escape, egui::Modifiers::NONE));
+                    bp.pointer_hint = Some(Press::Move(Dir::Down));
+                    let now = Instant::now();
+                    bp.handoff_tap = Some(now);
+                    let mut gate = Consent { selected: Some(now), held: Some((Button::Pad, 0.0)), ..Default::default() };
+                    assert!(Input::take_for_notice(&mut bp, &mut gate, true).is_none());
+                    assert_eq!(bp.queued, prior);
+                    assert_eq!(bp.modal_keys, [(Key::Escape, egui::Modifiers::NONE)]);
+                    assert_eq!(bp.pointer_hint, Some(Press::Move(Dir::Down)));
+                    assert!(gate.selected.is_none() && gate.held.is_none() && bp.handoff_tap.is_none());
+                    // The old owner consumes its own actions. Its queued synthetic Escape
+                    // is then delivered by the real BigPicture key injection path.
+                    let mut raw = egui::RawInput::default();
+                    bp.feed_input(&mut raw);
+                    assert!(raw.events.iter().any(|e| matches!(e, Event::Key {
+                        key: Key::Escape, pressed: true, physical_key: None, ..
+                    })));
+                    bp.queued.clear();
+                    bp.close_pin_modal();
+                    bp.cloud_conflict.close();
+                    bp.pin_controller = None;
+                    let mut view = W53Notice::new(zh, scale);
+                    view.warm(&mut gate);
+                    let input = Input::take_for_notice(&mut bp, &mut gate, true).unwrap();
+                    assert_eq!(view.frame(&mut gate, input, raw, W53Cover::None), (None, false, true));
+                    let mut modified = w53_escape(true, egui::Modifiers::ALT);
+                    modified.events.truncate(1); // hold Escape while Alt is subsequently released
+                    assert_eq!(view.frame(&mut gate, Input::default(), modified, W53Cover::None), (None, false, true));
+                    let repeated = w53_escape(true, egui::Modifiers::NONE);
+                    assert_eq!(view.frame(&mut gate, Input::default(), repeated, W53Cover::None), (None, false, true));
+                    bp.queued.push(Press::Move(Dir::Right));
+                    let input = Input::take_for_notice(&mut bp, &mut gate, true).unwrap();
+                    assert_eq!(view.frame(&mut gate, input, Default::default(), W53Cover::None).0, None);
+                    assert!(gate.selected.is_some());
+                    let start = Instant::now();
+                    bp.queued.push(Press::A);
+                    let input = Input::take_for_notice(&mut bp, &mut gate, true).unwrap();
+                    assert_eq!(view.frame(&mut gate, input, Default::default(), W53Cover::None).0, None);
+                    for expected in [Some(true), None] {
+                        bp.handoff_tap = Some(start);
+                        let input = Input::take_for_notice(&mut bp, &mut gate, true).unwrap();
+                        assert_eq!(view.frame(&mut gate, input, Default::default(), W53Cover::None).0, expected);
+                    }
+                }
+
+                // Fresh physical Escape (or pad B) is legal on the first
+                // presented frame with no other owner, even before layout arms A.
+                for physical in [false, true] {
+                    let mut view = W53Notice::new(zh, scale);
+                    view.ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+                    let mut gate = Consent::default();
+                    let back = Input { back: !physical, ..Default::default() };
+                    let raw = if physical { w53_escape(true, egui::Modifiers::NONE) } else { Default::default() };
+                    assert_eq!(view.frame(&mut gate, back, raw, W53Cover::None), (Some(false), false, false));
+                }
+            }
+        }
     }
 
     #[test]
