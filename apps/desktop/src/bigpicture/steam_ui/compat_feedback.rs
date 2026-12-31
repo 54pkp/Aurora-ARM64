@@ -965,6 +965,124 @@ fn feedback_ui_clear(ui: &Ui) -> bool {
     ui.is_enabled() && ui.is_visible() && ui.opacity() >= 0.99
         && ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard()
 }
+// An opt-in probe on the fixture's original actor queue. Only these two
+// producers call View::open (directly or via recover_initial_discovery).
+// The enum also carries writes: never treat its discriminant as read authority.
+#[cfg(test)]
+pub(super) mod discovery_probe {
+    use super::{AppId, Scope};
+    use std::sync::{Arc, Mutex, Weak};
+    use tokio::sync::mpsc::{UnboundedReceiver, error::TryRecvError};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Origin { First, Recover }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Read {
+        pub origin: Origin, pub app: AppId, pub owner: model::SteamId,
+        pub login: u64, pub launch: u64, pub visit: u64,
+        pub viewport: egui::ViewportId, pub frame: u64,
+    }
+
+    struct Tape {
+        rx: UnboundedReceiver<client::Command>,
+        sends: Vec<(Read, usize, usize)>,
+        verified: (usize, usize), // first, recovered
+    }
+    #[derive(Clone)]
+    pub struct Probe(Arc<Mutex<Tape>>);
+
+    impl Probe {
+        pub fn install(ctx: &egui::Context, rx: UnboundedReceiver<client::Command>) -> Self {
+            let probe = Self(Arc::new(Mutex::new(Tape { rx, sends: Vec::new(), verified: (0, 0) })));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("m39h-properties-discovery-probe"), Arc::downgrade(&probe.0)));
+            probe
+        }
+
+        pub fn verified_counts(&self) -> (usize, usize) { self.0.lock().unwrap().verified }
+
+        // Called after consuming the egui frame, before the next input. No
+        // filtering/draining; every unexpected source, position or command fails.
+        pub fn check(&self, expected: Option<Read>) -> Result<(), &'static str> {
+            let mut tape = self.0.lock().unwrap();
+            let Tape { rx, sends, verified } = &mut *tape;
+            verify_frame(expected, sends, rx.len(), || match rx.try_recv() {
+                Ok(client::Command::CompatibilityFeedback(_)) => Entry::Feedback,
+                Ok(_) => Entry::Other,
+                Err(TryRecvError::Empty) => Entry::Empty,
+                Err(TryRecvError::Disconnected) => Entry::Disconnected,
+            })?;
+            if let Some((read, _, _)) = sends.pop() {
+                match read.origin { Origin::First => verified.0 += 1, Origin::Recover => verified.1 += 1 }
+            }
+            Ok(())
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Entry { Feedback, Other, Empty, Disconnected }
+
+    // The queue kind alone cannot distinguish READ from SET. Require exactly
+    // the prescribed read-only sender, its actual queue slot, and no residue.
+    fn verify_frame<R: Copy + Eq>(
+        expected: Option<R>, sends: &[(R, usize, usize)], queued: usize,
+        mut receive: impl FnMut() -> Entry,
+    ) -> Result<(), &'static str> {
+        match expected {
+            Some(read) if sends != [(read, 0, 1)] || queued != 1 =>
+                return Err("missing, duplicate, out-of-scope or uncorrelated discovery"),
+            Some(_) if receive() != Entry::Feedback => return Err("wrong discovery command"),
+            None if !sends.is_empty() || queued != 0 => return Err("unexpected actor command"),
+            _ => {}
+        }
+        if receive() != Entry::Empty { return Err("actor not connected and empty"); }
+        Ok(())
+    }
+
+    #[test]
+    fn m39h_updates_actor_frame_rejects_unexpected_and_duplicate_commands() {
+        use Entry::{Disconnected, Empty, Feedback, Other};
+        let read = (43u64, 7, 19); // frame, app, visit
+        let witness = (read, 0, 1);
+        let run = |expected, sends: &[_], queue: &[Entry]| {
+            let mut it = queue.iter().copied();
+            verify_frame(expected, sends, queue.len(), || it.next().unwrap_or(Empty))
+        };
+        assert!(run(None, &[], &[]).is_ok());
+        assert!(run(Some(read), &[witness], &[Feedback]).is_ok());
+        assert!(run(None, &[], &[Other]).is_err());
+        assert!(run(None, &[], &[Feedback]).is_err()); // same enum, wrong sender
+        assert!(run(Some(read), &[], &[Feedback]).is_err());
+        assert!(run(Some(read), &[witness], &[]).is_err());
+        assert!(run(Some(read), &[witness], &[Other]).is_err());
+        assert!(run(Some(read), &[witness], &[Feedback, Feedback]).is_err());
+        assert!(run(Some(read), &[witness, witness], &[Feedback, Feedback]).is_err());
+        assert!(run(Some(read), &[(read, 1, 1)], &[Feedback]).is_err()); // unrelated queued item
+        assert!(run(Some(read), &[(read, 0, 0)], &[Feedback]).is_err()); // later replacement
+        assert!(run(Some(read), &[((42, 7, 19), 0, 1)], &[Feedback]).is_err()); // stale frame
+        assert!(run(Some(read), &[((43, 8, 19), 0, 1)], &[Feedback]).is_err()); // wrong game
+        assert!(run(Some(read), &[((43, 7, 18), 0, 1)], &[Feedback]).is_err()); // retired visit
+        assert!(verify_frame::<u8>(None, &[], 0, || Disconnected).is_err());
+    }
+
+    pub(super) fn before(ctx: &egui::Context, origin: Origin, scope: Scope) -> Option<(Probe, Read, usize)> {
+        let weak = ctx.data(|d| d.get_temp::<Weak<Mutex<Tape>>>(egui::Id::new("m39h-properties-discovery-probe")))?;
+        let probe = Probe(weak.upgrade()?);
+        let prior = probe.0.lock().unwrap().rx.len();
+        let read = Read { origin, app: scope.app, owner: scope.owner, login: scope.login,
+            launch: scope.launch, visit: scope.visit, viewport: scope.viewport,
+            frame: ctx.cumulative_frame_nr() };
+        Some((probe, read, prior))
+    }
+
+    pub(super) fn after(pending: Option<(Probe, Read, usize)>) {
+        if let Some((probe, read, prior)) = pending {
+            let mut tape = probe.0.lock().unwrap();
+            let after = tape.rx.len();
+            tape.sends.push((read, prior, after));
+        }
+    }
+}
 pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>, app: AppId, allowed: bool) -> bool {
     reconcile_properties(bp, f.app, ui.ctx());
     if !allowed || !ui.is_enabled() || !ui.is_visible() || ui.opacity() < 0.99 { pause_properties(bp); }
@@ -978,7 +1096,11 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
             eligible: false, selected: false, blocked: false, surface_clear: true,
             initial_discovery: InitialDiscovery::Pending,
         });
+        #[cfg(test)]
+        let pending = discovery_probe::before(ui.ctx(), discovery_probe::Origin::First, scope);
         f.app.client.send(command); // read-only discovery, no choice or write
+        #[cfg(test)]
+        discovery_probe::after(pending);
     }
     let active = bp.manage.property_tab == GamePropertiesTab::Feedback;
     let scope = Scope::properties(bp, f.app, ui.ctx(), app);
@@ -991,7 +1113,11 @@ pub(super) fn prepare_properties(bp: &mut BigPicture, ui: &Ui, f: &mut Frame<'_>
         && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)
         && let Some(command) = visit.recover_initial_discovery(&f.app.state, scope)
     {
+        #[cfg(test)]
+        let pending = discovery_probe::before(ui.ctx(), discovery_probe::Origin::Recover, visit.flow.scope);
         f.app.client.send(command); // fresh READ only; old View and input were revoked
+        #[cfg(test)]
+        discovery_probe::after(pending);
     }
     if visit.surface_clear && active && visit.selected && visit.flow.unverified
         && properties_live(bp, f.app, ui.ctx(), visit.flow.scope)
