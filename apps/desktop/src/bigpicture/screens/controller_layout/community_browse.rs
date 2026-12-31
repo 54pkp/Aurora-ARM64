@@ -623,12 +623,16 @@ mod tests {
             ui_login: 4, visit: visit.opened };
         let token = Arc::new(());
         let retired = Arc::downgrade(&token);
+        const SEARCH: &str = "Twin";
+        let sort = client::CommunitySort::Recent;
+        let query = client::CommunityQuery::new(SEARCH, sort);
         let item = Item { choice: BindingChoice::Community(21), title: "Twin".into(), kind: "pad".into() };
         let device = CalDevice { id: "fixture".into(), name: "Synthetic".into(), backend: "SDL3",
             vendor: 1, product: 2, slot: Some(0), transport: client::ConnectionKind::Unknown, key: "fixture".into() };
         let mut picker = Picker { view: View::CachedCommunity, choose_tab: 3,
             pads: Some(1), input_roster: Some(Some(vec![(device.clone(), Some(7))])),
-            live_community: Some(LiveBrowse { scope, token, failed_request: None }),
+            live_community: Some(LiveBrowse { scope, token, query: query.clone(), failed_request: None }),
+            catalog_search: super::super::CatalogSearch { query: SEARCH.into(), community_sort: sort, ..Default::default() },
             catalog_opener: Some(CatalogOpener { item: item.clone(), visit, login: (3, 4), tab: 3, scroll: 120.0 }),
             ..Default::default() };
         assert!(picker.back() && picker.catalog_refresh_pending);
@@ -638,11 +642,15 @@ mod tests {
         picker.after_catalog_tab = Some(3);
         picker.reload_return_catalog(|p| { p.switch(View::Loading); p.pending = Some(rx); });
         assert!(retired.upgrade().is_some(), "same visit retains accumulated broker pages");
+        let restored = picker.live_community.as_ref().expect("live page survives the reload");
+        assert_eq!(restored.query, query, "the retained page keeps its non-default search and sort");
+        assert!(retired.ptr_eq(&Arc::downgrade(&restored.token)), "same broker ticket");
         tx.send(Reply::Items(vec![item.clone()], game_input::CommunityCache::Present)).unwrap_or_else(|_| panic!("local reload"));
         picker.poll();
         assert!(picker.view == View::Templates);
         assert_eq!(picker.return_catalog.as_ref().unwrap().return_position(&picker.selection.items), (Some(0), 120.0));
         assert!(retired.upgrade().is_some());
+        assert_eq!(picker.live_community.as_ref().map(|live| &live.query), Some(&query));
         assert!(picker.sync_device_roster(1, Some(vec![(device, Some(8))])));
         assert!(retired.upgrade().is_none(), "late page from old controller has no live ticket");
         assert!(picker.return_catalog.is_none() && picker.live_community.is_none());
