@@ -429,13 +429,17 @@ fn covered_stop_review_caption(lang: i18n::Lang) -> &'static str {
     }
 }
 
-fn keyboard_help_lines() -> Vec<String> {
+fn keyboard_help_lines() -> impl Iterator<Item = (&'static str, String)> {
     use super::super::super::input::{self, Press};
-    input::key_map(false).into_iter().filter_map(|(key, action)| match (key, action) {
-        (egui::Key::F2, Press::QuickAccess) => Some(format!("F2 · {}", t!("Quick Access"))),
-        (egui::Key::Escape, Press::B) => Some(format!("Esc · {}", t!("Back"))),
-        _ => None,
-    }).collect()
+    input::key_map(false)
+        .into_iter()
+        .filter_map(|(key, action)| match (key, action) {
+            (egui::Key::F2, Press::QuickAccess) => {
+                Some(("help-key-quick-access", format!("F2 · {}", t!("Quick Access"))))
+            }
+            (egui::Key::Escape, Press::B) => Some(("help-key-back", format!("Esc · {}", t!("Back")))),
+            _ => None,
+        })
 }
 
 /// Content-only renderer. Returns the end of its viewport content, never an
@@ -499,17 +503,33 @@ fn draw_help_sheet(
             focus.retire_drawer_pointer_for_repaint();
             ui.ctx().request_repaint();
         }
-        // This is text from the real keyboard mapper, not actionable rows
-        // or a guessed Steam client chord. Only the real Back owns a hit.
-        for line in keyboard_help_lines() {
+        // The real mapper owns the labels, and the real Back is still the
+        // only button. Register measured text independently of paint clipping
+        // so keyboard Up/Down can reveal it without granting Select.
+        for (key, line) in keyboard_help_lines() {
             let label = help_label(&body, &line, inner_w, s);
             let rect = Rect::from_min_size(pos2(span.min, y), vec2(width, label.size().y + 10.0 * s));
+            let origin = pos2(span.min + pad, y + 5.0 * s) - label.rect.min.to_vec2();
+            for (start, top, bottom) in text_reveal_pages(&label, clip.height() * 0.7) {
+                let id = guide_row_id(key).with(start);
+                let anchor = Rect::from_min_max(
+                    pos2(span.min, origin.y + top),
+                    pos2(end_x, origin.y + bottom),
+                );
+                if active && focus.current == Some(id) {
+                    focus.take_press();
+                }
+                if focus.item(ui, id, anchor, Rect::NOTHING, place).focused {
+                    focus.hide_ring();
+                    let highlight = anchor.intersect(clip);
+                    if highlight.is_positive() {
+                        body.rect_filled(highlight, CornerRadius::same(2), SpPalette::GREYNEUTRAL_8);
+                    }
+                }
+            }
             let visible = rect.intersect(clip);
             if visible.is_positive() {
-                body.with_clip_rect(visible).galley(
-                    pos2(span.min + pad, y + 5.0 * s) - label.rect.min.to_vec2(),
-                    label, SpPalette::HIGH_EMPHASIS,
-                );
+                body.with_clip_rect(visible).galley(origin, label, SpPalette::HIGH_EMPHASIS);
             }
             y = rect.bottom();
         }
@@ -1203,13 +1223,22 @@ mod tests {
             },
         );
         textures.finish(&mut out);
-        assert_eq!(y, 40.0, "no empty Guide header or reserved row");
+        assert!(y > 40.0 && y < screen.bottom(), "keyboard sheet is not empty");
         assert!((0..7).all(|i| !focus.exists(id(i))));
-        assert!(
-            !out.shapes
-                .iter()
-                .any(|shape| has_text(&shape.shape, "Guide") || has_text(&shape.shape, t!("STEAM Shortcuts")))
-        );
+        assert!(!focus.exists(guide_row_id(SAVE_CLIP_UNAVAILABLE)));
+        assert!(!out.shapes.iter().any(|shape| has_text(&shape.shape, "Guide")));
+        for label in [
+            t!("STEAM Shortcuts").to_owned(),
+            format!("F2 · {}", t!("Quick Access")),
+            format!("Esc · {}", t!("Back")),
+        ] {
+            assert!(out.shapes.iter().any(|shape| has_text(&shape.shape, &label)), "missing {label}");
+        }
+        for key in ["help-key-quick-access", "help-key-back"] {
+            let anchor = guide_row_id(key).with(0);
+            assert!(focus.exists(anchor), "missing passive keyboard read stop");
+            assert!(ctx.read_response(anchor).is_none(), "passive read stop offered Select");
+        }
     }
 
     #[test]
@@ -1409,12 +1438,13 @@ mod tests {
         assert_eq!(focus.current, Some(back_id));
         assert!(focus.moved);
         assert!(
-            !shapes.iter().any(|s| has_text(&s.shape, t!("STEAM Shortcuts"))),
-            "Keyboard family must not paint Guide header"
+            !shapes.iter().any(|s| has_text(&s.shape, "Guide")),
+            "Keyboard family must not paint a controller Guide badge"
         );
         let (back_rect, _) = focus.focused().expect("redirected Back row geometry");
         assert!(!short_clip.contains_rect(back_rect));
-        assert!(bottom < short_clip.top());
+        assert!(bottom > back_rect.bottom(), "keyboard text still occupies scrollable content");
+        assert!(focus.exists(guide_row_id("help-key-back").with(0)));
 
         let mut scroller = Scroller::default();
         scroller.pos = 180.0;
