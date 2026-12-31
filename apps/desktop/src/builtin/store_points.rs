@@ -362,6 +362,9 @@ pub(super) struct Points {
     painted:Option<Painted>,
     contact:Option<Contact>,
     last_frame:Option<(egui::ViewportId,u64)>,
+    // The last admitted native paint owns observation across locale-only
+    // retirements. The second event of an ABA may arrive before another paint.
+    native_market_scope: Option<NativeScope>,
     theme_visit: Option<(NativeScope, u64)>,
     page_reveal: Option<PageReveal>,
     page_restoring: bool,
@@ -428,6 +431,7 @@ impl Points {
         self.key=None;self.generation=self.generation.wrapping_add(1);
         self.pages.clear();self.retire_view();self.last_frame=None;
         if transport {
+            self.native_market_scope=None;
             self.balance_scope=None;self.balance_asked=false;
             if self.theme_visit.take().is_some() {self.shelf=Shelf::Featured;}
         }
@@ -552,8 +556,51 @@ impl Store {
     pub(crate) fn native_points_allowed(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.active&&!n.restricted)}
     pub(crate) fn native_points_restricted(ctx:&egui::Context)->bool{native_frame(ctx).is_some_and(|n|n.restricted)}
     pub(crate) fn native_points_visit(ctx:&egui::Context)->Option<u64>{native_frame(ctx).map(|n|n.scope.visit)}
-    pub(super) fn retire_points_visit(&mut self) {self.points.retire_view();self.points.last_frame=None;}
+    pub(super) fn retire_points_visit(&mut self) {
+        self.points.native_market_scope=None;
+        self.points.retire_view();self.points.last_frame=None;
+    }
     pub(super) fn retire_points_context(&mut self,transport:bool) {self.points.retire_context(transport);}
+
+    pub(super) fn reconcile_native_points_market(&mut self, ctx: &Ctx) -> bool {
+        let Some(scope) = self.points.native_market_scope else { return false; };
+        if self.view != View::Points || !ctx.state.online()
+            || crate::offline_ui::session_owner(ctx.state) != Some(scope.owner)
+            || ctx.state.launch_epoch != scope.login
+        {
+            return false;
+        }
+        let input = native_input_key();
+        if !self.egui.data(|d| d.get_temp::<NativeFrame>(input))
+            .is_some_and(|n| n.scope == scope && n.active && !n.restricted)
+        {
+            return false;
+        }
+        let country = model::store_country(ctx.state.wallet.map(|w| w.1), ctx.state.country.trim());
+        if country.as_deref().unwrap_or_default() == self.locale.0.as_str() {
+            return false;
+        }
+
+        // Existing locale retirement drops old weak publishers and the
+        // generation's focus, pointer and detail. No fetch in this observer.
+        let _ = self.sync_locale(ctx);
+        let preview = native_preview_key();
+        self.egui.data_mut(|d| {
+            if d.get_temp::<NativePreviewPaint>(preview).is_some_and(|p| p.scope == scope) {
+                d.remove::<NativePreviewPaint>(preview);
+            }
+            if let Some(mut frame) = d.get_temp::<NativeFrame>(input).filter(|n| n.scope == scope) {
+                // Keep the route marker (and access restrictions), only
+                // revoke input previously routed to the retired generation.
+                frame.dir = None;
+                frame.confirm = false;
+                frame.back = false;
+                d.insert_temp(input, frame);
+            }
+        });
+        self.egui.request_repaint_of(scope.viewport);
+        true
+    }
 
     pub(super) fn points_page(&mut self, ui: &mut Ui, t: &Theme, ctx: &mut Ctx) {
         let native=native_frame(ui.ctx());
@@ -565,7 +612,10 @@ impl Store {
             self.points.retire_view();
         }
         self.points.last_frame=Some((vp,frame));
-        if native.is_some_and(|n|!n.active){self.points.retire_view();return;}
+        if native.is_some_and(|n|!n.active){
+            self.points.native_market_scope=None;
+            self.points.retire_view();return;
+        }
         let owner=ctx.state.steam_id;let login=ctx.state.launch_epoch;
         let connection=ctx.state.connection_attempt;
         let session=Self::native_theme_points_session(ctx.state);
@@ -599,6 +649,7 @@ impl Store {
         let native = if selected_entry {
             native.map(|n| NativeFrame { dir:None, confirm:false, back:false, ..n })
         } else { native };
+        self.points.native_market_scope = native.filter(|_| active).map(|n| n.scope);
         if self.points.balance_scope!=Some((owner,login,connection)){
             self.points.balance_scope=Some((owner,login,connection));self.points.balance_asked=false;
         }
@@ -891,6 +942,228 @@ fn reward_card(ui: &mut Ui, t: &Theme, state: &client::State, it: &RewardItem, w
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn native_points_market_a_b_a_events_retire_preview() {
+        use egui::{Color32, Shape, TextureId, epaint::Primitive};
+        use extensions::Extension;
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        fn has_brush(shape: &Shape, id: TextureId) -> bool {
+            match shape {
+                Shape::Rect(rect) => rect.brush.as_ref().is_some_and(|brush| brush.fill_texture_id == id),
+                Shape::Vec(shapes) => shapes.iter().any(|shape| has_brush(shape, id)),
+                _ => false,
+            }
+        }
+
+        let account = |country: &str| client::Event::AccountInfo {
+            persona_name: "fixture".into(), country: country.into(),
+        };
+        let wallet = |currency| client::Event::Wallet { balance: 0, currency, pending: 0 };
+        let url = "bytes://m33j-market-fixture.gif";
+        let mut gif = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+            encoder.set_repeat(image::codecs::gif::Repeat::Infinite).unwrap();
+            for color in [[255, 0, 0, 255], [0, 0, 255, 255]] {
+                let mut pixels = image::RgbaImage::from_pixel(16, 9, image::Rgba(color));
+                pixels.put_pixel(15, 8, image::Rgba([0, 255, 0, 255]));
+                encoder.encode_frame(image::Frame::from_parts(
+                    pixels, 0, 0, image::Delay::from_numer_denom_ms(800, 1),
+                )).unwrap();
+            }
+        }
+
+        for (lang, dpr, via_wallet, away) in [
+            (i18n::Lang::English, 1.0, false, "de"),
+            (i18n::Lang::English, 1.42, false, ""),
+            (i18n::Lang::SimplifiedChinese, 1.0, true, "de"),
+            (i18n::Lang::SimplifiedChinese, 1.42, false, ""),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let gui = egui::Context::default();
+                ui::install_fonts(&gui);
+                gui.style_mut(|s| s.scroll_animation = egui::style::ScrollAnimation::none());
+                gui.include_bytes(url, gif.clone());
+                let requests = Arc::new(Mutex::new(Vec::new()));
+                let repaint_log = Arc::clone(&requests);
+                gui.set_repaint_observer(move |info| repaint_log.lock().unwrap().push(info.delay));
+
+                let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+                // Never poll this runtime: a real catalog Loading slot is
+                // published, but no fixture can perform HTTP or use an account.
+                let mut store = Store::new(rt.handle().clone(), gui.clone());
+                let mut state = theme_session_fixture(7, 9, 0);
+                state.apply(&account("US"));
+                if via_wallet { state.apply(&wallet(1)); }
+                store.on_navigate("store", Some("points"));
+                store.points.balance_scope = Some((7, 9, state.connection_attempt));
+                store.points.balance_asked = true;
+
+                let local = local::LocalState::default();
+                let theme = Theme::default();
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let client = client::Client::from_sender(tx);
+                let update = |store: &mut Store, state: &mut client::State, event| {
+                    state.apply(&event);
+                    let mut registry = extensions::Registry::default();
+                    let mut actions = Vec::new();
+                    let mut cx = Ctx::new(state, &local, &theme, dpr, &client, &mut registry, &mut actions);
+                    store.on_event(&event, &mut cx);
+                    assert!(actions.is_empty());
+                };
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut time = 0.0;
+                let mut paint = |store: &mut Store, state: &client::State, input: &[Press]| {
+                    requests.lock().unwrap().clear();
+                    time += 0.08;
+                    let mut raw = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 920.0))),
+                        time: Some(time), ..Default::default()
+                    };
+                    raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(dpr);
+                    let mut presses = Vec::new();
+                    let mut out = gui.run_ui(raw, |ui| {
+                        presses = input.iter().map(|&press| (press, false)).collect();
+                        Store::route_native_points_input(ui.ctx(), 7, 9, 11, true, false, &mut presses);
+                        let mut registry = extensions::Registry::default();
+                        let mut actions = Vec::new();
+                        let mut cx = Ctx::new(state, &local, &theme, dpr, &client, &mut registry, &mut actions);
+                        store.page("store", ui, &mut cx);
+                        assert!(actions.is_empty());
+                    });
+                    let art = textures.with_frame(&mut out, |frame, output| {
+                        assert!((output.pixels_per_point - dpr).abs() < 0.001);
+                        let mut seen = 0;
+                        for p in gui.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                            if let Primitive::Mesh(mesh) = p.primitive
+                                && let Some(image) = frame.image(mesh.texture_id)
+                                && image.size == [16, 9] && image.pixels[143] == Color32::GREEN
+                            {
+                                assert!(output.shapes.iter().any(|s| has_brush(&s.shape, mesh.texture_id)));
+                                seen |= match image.pixels[0] {
+                                    Color32::RED => 1,
+                                    Color32::BLUE => 2,
+                                    other => panic!("unexpected synthetic GIF pixel: {other:?}"),
+                                };
+                            }
+                        }
+                        seen
+                    });
+                    let delays = requests.lock().unwrap();
+                    let sale_delay = delays.iter().any(|d| (1000..=1200).contains(&d.as_secs()));
+                    let animation_delay = delays.iter().any(|d| (650..=800).contains(&d.as_millis()));
+                    (presses, art, sale_delay, animation_delay)
+                };
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+                let old = RewardItem {
+                    defid: 42, app_id: 440, class: class::BACKGROUND, name: "Old market quote".into(),
+                    cost: Some(100), available_end: Some(u32::try_from(now + 1200).unwrap()),
+                    animated: true, image: url.into(), ..Default::default()
+                };
+                let fresh = RewardItem {
+                    name: "New market quote".into(), cost: Some(350), available_end: None,
+                    animated: false, image: String::new(), ..old.clone()
+                };
+                let target = Target::Item(old.key().unwrap());
+                let page = |item: &RewardItem| Load::Ready(Arc::new(RewardPage {
+                    items: vec![item.clone()], total: 1, next: None,
+                }));
+
+                paint(&mut store, &state, &[]);
+                assert_eq!(store.locale.0, "us");
+                let old_key = store.points.key.clone().unwrap();
+                let old_ready = Arc::downgrade(&store.points.pages[0]);
+                *store.points.pages[0].lock().unwrap() = page(&old);
+                store.points_more(Some("old-market-cursor".into()));
+                let old_pending = Arc::downgrade(&store.points.pages[1]);
+                paint(&mut store, &state, &[Press::Move(Dir::Right)]);
+                for _ in 0..3 { paint(&mut store, &state, &[]); }
+                assert_eq!(store.points.focus, Some(target));
+                paint(&mut store, &state, &[Press::A]);
+                assert_eq!(store.points.preview.as_ref().map(|p| &p.item), Some(&old));
+
+                let mut old_art = 0;
+                let mut animation_timer = false;
+                for _ in 0..150 {
+                    let (_, art, sale, animation) = paint(&mut store, &state, &[]);
+                    assert!(sale, "the old visible catalog really schedules a sale-window repaint");
+                    old_art |= art;
+                    animation_timer |= animation && art != 0;
+                    if old_art == 3 && animation_timer { break; }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(old_art, 3, "both frames of the real local GIF were painted");
+                assert!(animation_timer);
+                assert!(gui.data(|d| d.get_temp::<NativePreviewPaint>(native_preview_key())).unwrap().detail);
+                assert!(store.wish_items.is_none() && store.full_search.is_none() && store.native_shelf.is_none());
+
+                let original = store.points.generation;
+                update(&mut store, &mut state, account(if via_wallet { "DE" } else { " us " }));
+                assert_eq!(store.points.generation, original, "same effective market");
+                // Preserve a pending native A witness, then deliver *both*
+                // applied events before the next actual Store paint.
+                Store::route_native_points_input(&gui, 7, 9, 11, true, false, &mut vec![(Press::A, false)]);
+                assert!(native_frame(&gui).unwrap().confirm);
+                update(&mut store, &mut state, if via_wallet { wallet(3) } else { account(away) });
+                assert_eq!(store.locale.0, away);
+                assert_eq!(store.points.generation, original.wrapping_add(1));
+                assert!(store.points.key.is_none() && store.points.pages.is_empty() && store.points.preview.is_none()
+                    && store.points.painted.is_none() && store.points.contact.is_none()
+                    && store.points.focus.is_none() && store.points.restore.is_none());
+                assert!(old_ready.upgrade().is_none() && old_pending.upgrade().is_none());
+                assert!(gui.data(|d| d.get_temp::<NativePreviewPaint>(native_preview_key())).is_none());
+                let routed = native_frame(&gui).unwrap();
+                assert!(routed.active && !routed.restricted && !routed.confirm && !routed.back && routed.dir.is_none());
+
+                update(&mut store, &mut state, if via_wallet { wallet(1) } else { account("US") });
+                let returned = store.points.generation;
+                assert_eq!(returned, original.wrapping_add(2), "return observed without a paint");
+                update(&mut store, &mut state, if via_wallet { wallet(1) } else { account("uS") });
+                assert_eq!(store.points.generation, returned);
+                assert!(store.points.pages.is_empty(), "the event path must not load the catalog");
+                assert!(matches!(gui.try_load_bytes(url),
+                    Ok(egui::load::BytesPoll::Ready { bytes, .. }) if &bytes[..] == gif.as_slice()),
+                    "shared public bytes were not flushed");
+
+                // An old detail cannot consume B; A on a newly loading view
+                // cannot activate any previous cell. The test retains the
+                // route when B is forwarded to the launcher.
+                let entry = if via_wallet { Press::B } else { Press::A };
+                let (left, art, sale, animation) = paint(&mut store, &state, &[entry]);
+                assert_eq!(left.contains(&(Press::B, false)), via_wallet);
+                assert_eq!(art, 0);
+                assert!(!sale && !animation);
+                assert!(store.points.preview.is_none());
+                assert!(store.points.key.as_ref() == Some(&old_key), "the market key can be identical");
+                assert_ne!(store.points.generation, original);
+                assert!(matches!(*store.points.pages[0].lock().unwrap(), Load::Loading));
+
+                *store.points.pages[0].lock().unwrap() = page(&fresh);
+                let (_, art, sale, animation) = paint(&mut store, &state, &[Press::Move(Dir::Right)]);
+                assert_eq!(art, 0);
+                assert!(!sale && !animation && store.points.preview.is_none());
+                for _ in 0..3 { paint(&mut store, &state, &[]); }
+                assert!(store.points.painted.as_ref().unwrap().cells.iter()
+                    .any(|cell| cell.target == target && cell.item.as_ref() == Some(&fresh)));
+                paint(&mut store, &state, &[Press::A]);
+                let preview = store.points.preview.as_ref().unwrap();
+                assert_eq!((&preview.item, preview.generation), (&fresh, store.points.generation));
+                paint(&mut store, &state, &[]);
+                let (left, art, sale, animation) = paint(&mut store, &state, &[Press::B]);
+                assert!(left.is_empty() && store.points.preview.is_none());
+                assert_eq!(store.points.restore, Some(target));
+                assert_eq!(art, 0);
+                assert!(!sale && !animation);
+                paint(&mut store, &state, &[]);
+                assert_eq!(store.points.focus, Some(target));
+                assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+            });
+        }
+    }
 
     #[test]
     fn w52_points_preview_drops_old_account_epoch_and_failed_ownership_readback() {
