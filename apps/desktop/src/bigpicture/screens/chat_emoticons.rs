@@ -3526,6 +3526,8 @@ mod tests {
         app.client = client::Client::from_sender(tx);
         let owner = 76_561_000_000_000_042;
         app.state = client::State::default();
+        // State defaults to Online; exercise the offline picker with a synthetic link event.
+        app.state.apply(&client::Event::Link(client::Link::Offline));
         app.state.steam_id = owner;
         app.state.launch_epoch = 37;
         app.state.phase = client::state::Phase::LoggedIn;
