@@ -80,7 +80,8 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
         let frame = downloads.native_queue_frame(state);
         let held = &state.held;
         let show_bits = downloads.tv_settings().show_bits;
-        read_snapshot_with_results_and_waiting(
+        let cancelled_history=downloads.native_cancelled_history(state);
+        read_snapshot_with_cancelled_history(
             state,
             super::super::security::personal_scope(state).is_some(),
             frame.as_ref(),
@@ -102,6 +103,7 @@ pub(super) fn read(downloads: &Downloads, state: &client::State, demo: bool) -> 
             |job| downloads.native_throughput(state, job).and_then(|view| view.rates),
             |app| downloads.native_queue_terminal_result(state, app),
             |app| held.free_tool_waiting_membership(state.steam_id, state.launch_epoch, app),
+            &cancelled_history,
         )
     }
     #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
@@ -154,7 +156,7 @@ fn read_snapshot_with_results(
     )
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn read_snapshot_with_results_and_waiting(
     state: &client::State,
@@ -167,6 +169,25 @@ fn read_snapshot_with_results_and_waiting(
     fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
     receipt: impl Fn(AppId) -> Option<crate::builtin::downloads::NativeTransferResult>,
     waiting_membership: impl Fn(AppId) -> bool,
+) -> Vec<Row> {
+    read_snapshot_with_cancelled_history(state,account_confirmed,frame,warning,held_rows,
+        pause,rate,fresh_rates,receipt,waiting_membership,&[])
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn read_snapshot_with_cancelled_history(
+    state: &client::State,
+    account_confirmed: bool,
+    frame: Option<&crate::builtin::downloads::NativeQueueFrame>,
+    warning: Option<&str>,
+    held_rows: impl FnOnce() -> BTreeMap<AppId, HoldTag>,
+    pause: impl FnOnce(AppId) -> PauseHint,
+    rate: impl Fn(u64) -> String,
+    fresh_rates: impl FnOnce(&crate::builtin::downloads::NativeTransfer) -> Option<(u64, u64)>,
+    receipt: impl Fn(AppId) -> Option<crate::builtin::downloads::NativeTransferResult>,
+    waiting_membership: impl Fn(AppId) -> bool,
+    cancelled_history: &[crate::builtin::downloads::NativeCancelledObservation],
 ) -> Vec<Row> {
     // A Held event carries an owner, not an authentication generation. Before
     // the new account receipt, it could be mistaken for the old same-owner
@@ -194,7 +215,7 @@ fn read_snapshot_with_results_and_waiting(
         pause: pause(id).qualified(sampled),
     });
     let held = held_rows();
-    let rows = project_with_terminal_and_waiting(state, &held, worker, mode, &frame.upcoming, |d| {
+    let rows = project_with_cancelled_history(state, &held, worker, mode, &frame.upcoming, |d| {
         let r = receipt(d.app_id)?;
         if r.job == 0 || state.steam_id == 0 || state.launch_epoch == 0
             || (r.owner, r.login_epoch, r.app) != (state.steam_id, state.launch_epoch, d.app_id)
@@ -212,7 +233,7 @@ fn read_snapshot_with_results_and_waiting(
                     format!("{} · {}", t!("The last download did not finish."), issue.label())),
             Outcome::Cancelled => t!("Download canceled.").to_owned(),
         })
-    }, rate, sampled, waiting_membership);
+    }, rate, sampled, waiting_membership, cancelled_history, frame.worker);
     disclose_warning(rows, warning, mode == SnapshotMode::Ready, state.online())
 }
 
@@ -815,13 +836,27 @@ fn project_with_terminal(
     project_with_terminal_and_waiting(state, held, worker, mode, queue_order, terminal, rate, sampled, |_| false)
 }
 
-#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn project_with_terminal_and_waiting(
     state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
     mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<String>,
     rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
     waiting_membership: impl Fn(AppId) -> bool,
+) -> Vec<Row> {
+    project_with_cancelled_history(state,held,worker,mode,queue_order,terminal,rate,sampled,
+        waiting_membership,&[],None)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[allow(clippy::too_many_arguments)]
+fn project_with_cancelled_history(
+    state: &client::State, held: &BTreeMap<AppId, HoldTag>, worker: Option<WorkerView>,
+    mode: SnapshotMode, queue_order: &[AppId], terminal: impl Fn(&DownloadStatus) -> Option<String>,
+    rate: impl Fn(u64) -> String, sampled: Option<TransferReadback>,
+    waiting_membership: impl Fn(AppId) -> bool,
+    cancelled_history: &[crate::builtin::downloads::NativeCancelledObservation],
+    worker_ticket: Option<(AppId,u64)>,
 ) -> Vec<Row> {
     // Held wins the ordinary row's display precedence, not the authority to
     // claim a complete queue. Check both observed queue views before either
@@ -912,21 +947,26 @@ fn project_with_terminal_and_waiting(
     for (id, tag) in suspended.into_iter().take(LIMIT) {
         out.push(app_readout(state, id, tag.label()));
     }
-    let mut results: Vec<_> = state.downloads.iter()
-        .filter_map(|(&id, d)| {
-            if id == 0 || id != d.app_id || !matches!(d.phase, Phase::Done | Phase::Failed) {
-                return None;
-            }
-            let label = terminal(d)?;
-            visible.insert(id).then_some((d, label))
-        }).collect();
-    results.sort_unstable_by_key(|(d, _)| d.app_id);
+    // Current typed cancellation observations deliberately have no State
+    // download row. Revalidate their scope, reserve only retired app IDs and
+    // prefer one independent historical result to a compatible legacy row.
+    let mut results: Vec<(AppId,String)> = cancelled_history.iter().filter_map(|h| {
+        let app=h.receipt.app;
+        (h.current_for(state,worker_ticket) && !held.contains_key(&app) && !queue_order.contains(&app)
+            && visible.insert(app)).then(||(app,h.label()))
+    }).collect();
+    results.extend(state.downloads.iter().filter_map(|(&id,d)| {
+        if id==0 || id!=d.app_id || !matches!(d.phase,Phase::Done | Phase::Failed) {return None;}
+        let label=terminal(d)?;
+        visible.insert(id).then_some((id,label))
+    }));
+    results.sort_unstable_by_key(|(id,_)|*id);
     // A history result is not needed to describe a pending catalog and
     // could look like a new success before current-session readiness.
     if mode == SnapshotMode::Ready {
-        for (d, label) in results.into_iter().take(LIMIT) {
+        for (id,label) in results.into_iter().take(LIMIT) {
             // Never echo a provider's raw error, URL, install path, or notes.
-            out.push(app_readout(state, d.app_id, label));
+            out.push(app_readout(state,id,label));
         }
     }
     let unresolved = snapshot_conflict || state.downloads.iter().any(|(&id, d)| {
@@ -1875,6 +1915,55 @@ mod tests {
         assert_eq!(rows[1], (t!("Status"), "fixture warning"));
         assert!(rows[2].1.contains("50%") && rows[2].1.contains(t!("Downloads paused while you play")));
     }
+
+
+    #[test]
+    fn w53_cancelled_observed_history_is_independent_of_the_live_row_and_read_only() {
+        use crate::builtin::downloads::cancelled_observation_readout_fixture;
+        let (mut state,mut frame,observations)=cancelled_observation_readout_fixture();
+        assert_eq!(observations.len(),1);
+        assert!(!state.downloads.contains_key(&91));
+        assert_eq!(frame.current.unwrap().app,92);
+        let render=|state:&client::State,frame:&crate::builtin::downloads::NativeQueueFrame,held| {
+            read_snapshot_with_cancelled_history(state,true,Some(frame),None,||held,|_|PauseHint::None,
+                |_|panic!("no observed history rate"), |_|None, |_|None, |_|false,&observations)
+        };
+        let rows=render(&state,&frame,BTreeMap::new());
+        let values=read(&rows);
+        assert_eq!(values.iter().filter(|(app,_)|*app=="#91").count(),1);
+        let observed=observations[0].label();
+        assert!(values.contains(&("#91",observed.as_str())));
+        assert!(observed.contains(t!("Download canceled.")));
+        assert!(observed.contains(ui::bytes(96).as_str()) && observed.contains(ui::bytes(32).as_str()));
+        assert!(!observed.contains("/s") && !observed.contains('%'));
+        let current=values.iter().find(|(app,_)|*app=="#92").unwrap().1;
+        assert!(!current.contains(t!("Download canceled.")));
+        assert!(current.contains(ui::bytes(11).as_str()) && current.contains(ui::bytes(2).as_str()),
+            "B shows its own separately admitted network/disk amounts");
+        assert!(rows.iter().any(|row|matches!(row,Row::DownloadReadout{identity,..}
+            if identity.app==91 && identity.owner==state.steam_id && identity.login_epoch==state.launch_epoch)));
+        // Defense at consumption too: the independently retained proof cannot
+        // out-rank a real held/requeued/verify/live replacement observation.
+        let held=render(&state,&frame,BTreeMap::from([(91,HoldTag::Generic)]));
+        let held=read(&held);
+        assert!(held.contains(&("#91",t!("On hold"))));
+        assert!(!held.contains(&("#91",observed.as_str())));
+        state.download_queue.push(91);
+        frame.upcoming.push(91);
+        let queued=render(&state,&frame,BTreeMap::new());
+        assert!(read(&queued).contains(&("#91",t!("Queued"))));
+        assert!(!read(&queued).contains(&("#91",observed.as_str())));
+        state.download_queue.clear();
+        frame.upcoming.clear();
+        state.downloads.insert(91,DownloadStatus {app_id:91,phase:Phase::Verifying,..Default::default()});
+        let verify=render(&state,&frame,BTreeMap::new());
+        assert!(!read(&verify).contains(&("#91",observed.as_str())));
+        state.downloads.remove(&91);
+        state.launch_epoch+=1;
+        let next_epoch=render(&state,&frame,BTreeMap::new());
+        assert!(!read(&next_epoch).iter().any(|(app,_)|*app=="#91"));
+    }
+
 
     #[test]
     fn w52_queue_readout_uses_each_typed_current_owner_terminal_receipt() {

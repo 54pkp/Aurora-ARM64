@@ -446,6 +446,86 @@ impl NativeTransferResult {
     }
 }
 
+
+
+/// Historical, observed counters only. This has no rate, ETA, command
+/// eligibility, file-survival or resumability claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeCancelledAmount {
+    pub done: u64,
+    pub total: Option<u64>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NativeObservedCancelProgress {
+    network: Option<NativeCancelledAmount>,
+    disk: Option<NativeCancelledAmount>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NativeCancelledObservation {
+    pub receipt: NativeTransferResult,
+    pub network: Option<NativeCancelledAmount>,
+    pub disk: Option<NativeCancelledAmount>,
+}
+
+impl NativeCancelledObservation {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(crate) fn current_for(self, state: &client::State, worker: Option<(model::AppId,u64)>) -> bool {
+        let r = self.receipt;
+        native_queue_scope(state) == Some((r.owner,r.login_epoch))
+            && r.app != 0 && r.job != 0 && r.outcome == NativeTransferOutcome::Cancelled
+            && !state.download_queue.contains(&r.app) && !state.download_held(r.app)
+            && !worker.is_some_and(|(app,job)| app==r.app && job!=r.job)
+            // Cancellation normally removes this row altogether. A later
+            // independent Verify or contradictory live/result row retires it.
+            && state.downloads.get(&r.app).is_none_or(|d| r.matches_terminal(d))
+    }
+
+    pub(crate) fn label(self) -> String {
+        use i18n::Lang;
+        let mut text = t!("Download canceled.").to_owned();
+        if self.network.is_none() && self.disk.is_none() { return text; }
+        // The words concern past observation, not bytes still on the drive.
+        let observed = match i18n::language() {
+            Lang::SimplifiedChinese => "取消前的观测进度",
+            Lang::French => "Progression observée avant l’annulation",
+            Lang::Spanish => "Progreso observado antes de cancelar",
+            Lang::Russian => "Прогресс, наблюдавшийся до отмены",
+            _ => "Progress observed before cancellation",
+        };
+        text.push_str(&format!("\n{observed}"));
+        for (axis, amount) in [(t!("Network"),self.network),(t!("Disk"),self.disk)] {
+            if let Some(amount) = amount {
+                let done = ui::bytes(amount.done);
+                let count = amount.total.map_or_else(|| format!("{done} · {}", t!("Total unknown")), |total| {
+                    let finished = ui::bytes(total);
+                    if amount.done < total && done == finished {
+                        format!("{} / {} {}",amount.done,total,t!("B"))
+                    } else {
+                        format!("{done} / {finished}")
+                    }
+                });
+                text.push_str(&format!("\n{axis} {count}"));
+            }
+        }
+        text
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl NativeCancelledAmount {
+    fn from_observed(amount: client::download::TransferAmount, raw_total: u64) -> Option<Self> {
+        // The producer qualifies the denominator. An unknown denominator can
+        // carry a real nonzero measured numerator; a contradictory positive
+        // denominator or the uninitialized (0,0) pair proves no new amount.
+        let total = amount.total;
+        (total.is_some() || (raw_total==0 && amount.done>0))
+            .then_some(Self { done:amount.done, total })
+    }
+}
+
 #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
 fn native_upcoming(
     queue: &[model::AppId], worker: Option<model::AppId>,
@@ -723,6 +803,8 @@ struct CapsuleEvidence {
     // terminal rows have independent current-session receipts.
     result: Option<NativeTransferResult>,
     retained_results: std::collections::BTreeMap<model::AppId, NativeTransferResult>,
+    cancel_progress: NativeObservedCancelProgress,
+    cancelled_observed: std::collections::VecDeque<NativeCancelledObservation>,
     announced: Option<CapsuleWorker>,
     sampled: Option<CapsuleWorker>,
     graph: NativeThroughputHistory,
@@ -755,6 +837,16 @@ impl CapsuleEvidence {
         let result = NativeTransferResult { owner, login_epoch, app: worker.app, job: worker.job, outcome };
         self.result = Some(result);
         self.retained_results.insert(worker.app, result);
+        if outcome == NativeTransferOutcome::Cancelled {
+            // Separate from row-backed terminal receipts; an actual cancel
+            // deletes the State row before this event is observed.
+            const LIMIT: usize = 16;
+            self.cancelled_observed.retain(|h| h.receipt.app!=worker.app);
+            if self.cancelled_observed.len()>=LIMIT { self.cancelled_observed.pop_front(); }
+            self.cancelled_observed.push_back(NativeCancelledObservation {
+                receipt:result, network:self.cancel_progress.network, disk:self.cancel_progress.disk,
+            });
+        }
     }
 
     fn announce(&mut self, worker: Option<CapsuleWorker>) {
@@ -763,6 +855,7 @@ impl CapsuleEvidence {
         }
         self.announced = worker;
         self.sampled = None;
+        self.cancel_progress=NativeObservedCancelProgress::default();
         self.graph = NativeThroughputHistory::default();
         // A new worker supersedes the short error indication of a retired one.
         if let Some(worker) = worker {
@@ -770,6 +863,7 @@ impl CapsuleEvidence {
             self.result = None;
             // A newly announced worker supersedes only its own app's result.
             self.retained_results.remove(&worker.app);
+            self.cancelled_observed.retain(|h| h.receipt.app!=worker.app);
         }
     }
 
@@ -791,6 +885,12 @@ impl CapsuleEvidence {
         // Permanently revoke, rather than just filtering a frame: a later
         // Done-looking cache cannot resurrect an invalidated receipt.
         self.retained_results.retain(|_, result| Self::terminal_still_owned(scope, state, worker, *result));
+        let active=worker.map(|w|(w.app,w.job));
+        self.cancelled_observed.retain(|h| h.current_for(state,active));
+        if let Some(w)=worker && (state.download_queue.contains(&w.app) || state.download_held(w.app)
+            || state.downloads.get(&w.app).is_some_and(|d| d.verifying())) {
+            self.cancel_progress=NativeObservedCancelProgress::default();
+        }
     }
 
     fn retained_result(&self, scope: (model::SteamId, u64), state: &client::State,
@@ -816,10 +916,111 @@ impl CapsuleEvidence {
             // certify it, or the old sample previously held under that AppID.
             Verifying | Queued => {
                 self.sampled = None;
+                self.cancel_progress=NativeObservedCancelProgress::default();
                 self.graph = NativeThroughputHistory::default();
             }
             _ => {}
         }
+    }
+
+
+
+    // Exact transfer-event reducer used after State has accepted the event and
+    // the actor publication supplies current worker identity. The synthetic
+    // replay supplies a typed worker explicitly, never an old same-App tick.
+    fn observe_transfer_event(&mut self,event:&client::Event,state:&client::State,
+        scope:(model::SteamId,u64),worker:Option<CapsuleWorker>,
+        pause:Option<client::download::TransferPause>,now:std::time::Instant) {
+        use client::Event;
+        self.prune_results(scope,state,worker);
+        if self.scope!=Some(scope) || self.announced!=worker {return;}
+        match event {
+            Event::Download(d) if worker.is_some() => {
+                self.sample(d);
+                if scope.1 != 0
+                    && let Some(w) = worker.filter(|w| self.ready(*w) && w.app == d.app_id)
+                    && !state.download_held(w.app) && !state.download_queue.contains(&w.app)
+                    && d.error.is_none()
+                    && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
+                        | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing)
+                    && let Some(current)=state.downloads.get(&w.app)
+                {
+                    let event_metrics=client::download::transfer_readback(d,state.online(),pause);
+                    let live=client::download::transfer_readback(current,state.online(),pause);
+                    if current.app_id==w.app && current.install_dir==d.install_dir && live==event_metrics {
+                        self.observe_cancel_progress(w,current,live);
+                        self.graph.record_status(now,current,(live.network_bps,live.disk_bps),
+                            matches!(live.phase,client::download::TransferActivity::Paused(_)));
+                    }
+                }
+            }
+            Event::DownloadFinished{app_id,result} => {
+                if let Some(w)=worker.filter(|w|w.app==*app_id) {
+                    let outcome=match result {
+                        Ok(_)=>NativeTransferOutcome::Completed,
+                        Err(client::DownloadFinishError::Cancelled)=>NativeTransferOutcome::Cancelled,
+                        Err(client::DownloadFinishError::Failed(_))=>NativeTransferOutcome::Failed,
+                    };
+                    self.observe_result(w,outcome);
+                    self.terminal(*app_id,outcome==NativeTransferOutcome::Failed,now);
+                    self.prune_results(scope,state,worker);
+                }
+            }
+            _=>{}
+        }
+    }
+
+
+    /// Called only from the real, admitted event/live equality branch, using
+    /// the same worker identity as graph.record_status. Observe each axis
+    /// independently; do not inject the other axis or pair new bytes with an
+    /// obsolete denominator when a producer no longer qualifies one.
+    fn observe_cancel_progress(&mut self, worker: CapsuleWorker, status: &model::DownloadStatus,
+        metrics: client::download::TransferReadback) {
+        if !self.ready(worker) || self.scope.is_none_or(|(owner,epoch)| owner!=worker.owner || epoch==0)
+            || worker.app!=status.app_id || status.error.is_some()
+            || status.phase!=model::DownloadPhase::Downloading {
+            return;
+        }
+        if let Some(network)=NativeCancelledAmount::from_observed(metrics.network,status.download_total) {
+            self.cancel_progress.network=Some(network);
+        }
+        if let Some(disk)=NativeCancelledAmount::from_observed(metrics.disk,status.disk_total) {
+            self.cancel_progress.disk=Some(disk);
+        }
+    }
+
+
+    fn queue_frame(&self,state:&client::State,scope:(model::SteamId,u64),
+        native:Option<CapsuleWorker>,pause:Option<client::download::TransferPause>,
+        catalog_ready:bool)->Option<NativeQueueFrame> {
+        if self.scope!=Some(scope) {return None;}
+        let worker=native.map(|w|(w.app,w.job));
+        let current=native.filter(|w|self.ready(*w)).and_then(|w|{
+            if state.download_held(w.app) || state.download_queue.contains(&w.app) {return None;}
+            let d=state.downloads.get(&w.app).filter(|d|d.app_id==w.app && d.error.is_none()
+                && matches!(d.phase,model::DownloadPhase::Preparing | model::DownloadPhase::Checking
+                    | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing))?;
+            let metrics=client::download::transfer_readback(d,state.online(),pause);
+            let controls=transfer_controls(d,worker,true);
+            Some(NativeTransfer {owner:scope.0,login_epoch:scope.1,app:w.app,job:w.job,metrics,
+                cancellable:controls.can_cancel,pausable:pause.is_none()&&controls.can_pause,
+                resumable:controls.can_cancel&&(pause.is_some()||controls.can_resume)})
+        });
+        let queue_published=self.queue_scope==Some(scope);
+        let upcoming=if queue_published {
+            native_upcoming(&state.download_queue,native.map(|w|w.app),|id|state.download_held(id))
+        } else {Vec::new()};
+        let last_result=self.result.and_then(|r|self.retained_result(scope,state,native,r.app));
+        Some(NativeQueueFrame {worker,current,upcoming,queue_published,catalog_ready,last_result})
+    }
+
+
+    fn cancelled_history(&self, scope: (model::SteamId, u64), state: &client::State,
+        worker: Option<CapsuleWorker>) -> Vec<NativeCancelledObservation> {
+        if self.scope!=Some(scope) { return Vec::new(); }
+        let worker=worker.map(|w|(w.app,w.job));
+        self.cancelled_observed.iter().rev().copied().filter(|h|h.current_for(state,worker)).collect()
     }
 
     fn ready(&self, worker: CapsuleWorker) -> bool {
@@ -830,6 +1031,7 @@ impl CapsuleEvidence {
         if let Some(worker) = self.announced.filter(|w| w.app == id) {
             self.failure = (failed && self.ready(worker)).then_some((worker, now));
             self.sampled = None;
+            self.cancel_progress=NativeObservedCancelProgress::default();
             self.graph = NativeThroughputHistory::default();
         }
     }
@@ -962,6 +1164,206 @@ fn capsule_worker(state: &client::State) -> Option<CapsuleWorker> {
     native_queue_scope(state)?;
     let (app, job) = state.held.worker()?;
     (app != 0 && job != 0).then_some(CapsuleWorker { owner: state.steam_id, app, job })
+}
+
+
+
+#[cfg(test)]
+fn cancelled_observation_replay() -> (client::State,CapsuleEvidence,NativeQueueFrame,NativeCancelledObservation) {
+    use model::{DownloadPhase as Phase, DownloadStatus};
+    use client::Event;
+    let scope=(7,3);
+    let a=CapsuleWorker {owner:7,app:91,job:5};
+    let b=CapsuleWorker {owner:7,app:92,job:6};
+    let mut state=client::State::default();
+    state.apply(&Event::LoggedIn{steam_id:scope.0,account:"synthetic-cancel-observed".into()});
+    state.apply(&Event::LaunchEpoch{owner:scope.0,epoch:scope.1});
+    state.apply(&Event::Link(client::Link::Online));
+    assert_eq!(native_queue_scope(&state),Some(scope));
+    let mut e=CapsuleEvidence::default();
+    e.set_scope(scope);
+    // This is the actual event/live reducer with an explicit synthetic typed
+    // worker publication. held::Queue::dispatch/matches_cancel are client-only
+    // private actor operations; do not manufacture a live held or Arc.
+    state.apply(&Event::DownloadQueue(vec![]));
+    e.queue_scope=Some(scope);
+    e.announce(Some(a));
+    let now=std::time::Instant::now();
+    let apply=|e:&mut CapsuleEvidence,state:&mut client::State,w:CapsuleWorker,event:Event| {
+        state.apply(&event);
+        e.observe_transfer_event(&event,state,scope,Some(w),None,now);
+    };
+    let sample=|w:CapsuleWorker,n,d| Event::Download(DownloadStatus {
+        app_id:w.app,phase:Phase::Downloading,downloaded:n,download_total:256,
+        disk_done:d,disk_total:100,speed:0,disk_speed:0,..Default::default()
+    });
+    apply(&mut e,&mut state,a,sample(a,64,20));
+    let active=e.queue_frame(&state,scope,Some(a),None,true).unwrap().current.unwrap();
+    assert_eq!((active.app,active.job,active.metrics.network.done),(a.app,a.job,64));
+    assert!(active.cancellable);
+    let review=DesktopCancelReview::current_with_worker(&state,a.app,CancelRow::Transfer{paused:false},
+        10,Some((a.app,a.job)),true).unwrap();
+    assert_eq!((review.owner,review.login_epoch,review.id),(scope.0,scope.1,a.app));
+    assert!(review_actionable(review.opened,review.last,11));
+    assert!(DesktopCancelReview::current_with_worker(&state,a.app,CancelRow::Transfer{paused:false},
+        10,Some((b.app,b.job)),true).is_none());
+    #[cfg(all(target_os="linux",target_arch="aarch64"))]
+    assert!(matches!(review.command(),client::Command::CancelReviewedDownload {
+        owner:7,app_id:91,expected:client::download::held::CancelTarget::Active {job:5,paused:false},online:true
+    }));
+    // A mismatched event/state observation is not a new accepted amount.
+    e.observe_transfer_event(&sample(a,200,90),&state,scope,Some(a),None,now);
+    assert_eq!(e.cancel_progress.network,Some(NativeCancelledAmount{done:64,total:Some(256)}));
+    assert_eq!(e.cancel_progress.disk,Some(NativeCancelledAmount{done:20,total:Some(100)}));
+    // A real same-worker final ticker sample after the reviewed cancel; no
+    // live command is sent. The actor stops/joins it before typed completion
+    // (session.rs), then State applies Cancelled and removes the live row.
+    apply(&mut e,&mut state,a,sample(a,96,32));
+    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    assert!(!state.downloads.contains_key(&a.app));
+    assert!(e.queue_frame(&state,scope,Some(a),None,true).unwrap().current.is_none());
+    assert!(e.retained_result(scope,&state,Some(a),a.app).is_none());
+    let history=e.cancelled_history(scope,&state,Some(a));
+    assert_eq!(history.len(),1);
+    let observation=history[0];
+    assert_eq!(observation.receipt,NativeTransferResult {owner:7,login_epoch:3,app:91,job:5,outcome:NativeTransferOutcome::Cancelled});
+    assert_eq!(observation.network,Some(NativeCancelledAmount {done:96,total:Some(256)}));
+    assert_eq!(observation.disk,Some(NativeCancelledAmount {done:32,total:Some(100)}));
+    // Defense only, before reannouncement: actual actor stops the old ticker
+    // and matches the terminal Arc. Do not publish an invented unscoped old
+    // Event::Download after a same-App A' has been announced.
+    let stale=DownloadStatus {app_id:a.app,phase:Phase::Downloading,downloaded:220,download_total:256,..Default::default()};
+    e.sample(&stale);
+    e.observe_cancel_progress(a,&stale,client::download::transfer_readback(&stale,true,None));
+    assert!(!e.ready(a));
+    apply(&mut e,&mut state,a,Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    assert_eq!(e.cancelled_history(scope,&state,Some(a)),vec![observation]);
+    e.announce(Some(b));
+    apply(&mut e,&mut state,b,sample(b,11,2));
+    let frame=e.queue_frame(&state,scope,Some(b),None,true).unwrap();
+    let current=frame.current.unwrap();
+    assert_eq!((current.app,current.job,current.metrics.network.done,current.metrics.disk.done),(b.app,b.job,11,2));
+    assert_eq!(e.cancelled_history(scope,&state,Some(b)),vec![observation]);
+    assert!(!state.downloads.contains_key(&a.app));
+    (state,e,frame,observation)
+}
+
+#[cfg(test)]
+pub(crate) fn cancelled_observation_readout_fixture()->(client::State,NativeQueueFrame,Vec<NativeCancelledObservation>) {
+    let (state,e,frame,_)=cancelled_observation_replay();
+    let worker=frame.worker.map(|(app,job)|CapsuleWorker {owner:state.steam_id,app,job});
+    let observations=e.cancelled_history((state.steam_id,state.launch_epoch),&state,worker);
+    (state,frame,observations)
+}
+
+#[cfg(test)]
+#[test]
+fn downloads_typed_cancel_retains_only_same_worker_observed_progress() {
+    use model::{DownloadPhase as Phase,DownloadStatus};
+    use client::Event;
+    let scope=(7,3);
+    let a=CapsuleWorker {owner:7,app:91,job:5};
+    let b=CapsuleWorker {owner:7,app:92,job:6};
+    let (mut state,mut evidence,_,observed)=cancelled_observation_replay();
+    state.apply(&Event::DownloadQueue(vec![a.app]));
+    assert!(evidence.cancelled_history(scope,&state,Some(b)).is_empty());
+    evidence.prune_results(scope,&state,Some(b));
+    state.apply(&Event::DownloadQueue(vec![]));
+    assert!(evidence.cancelled_history(scope,&state,Some(b)).is_empty(),"requeue permanently retires history");
+
+    let (mut state,mut evidence,_,_)=cancelled_observation_replay();
+    let second=CapsuleWorker {job:9,..a};
+    evidence.announce(Some(second));
+    assert!(evidence.cancelled_history(scope,&state,Some(second)).is_empty());
+    // A genuine new same-App job's current tick must not borrow the old
+    // result; then an old *typed worker* terminal is a defensive negative.
+    // The real actor rejects that obsolete Arc before emitting an AppID event.
+    let new_sample=Event::Download(DownloadStatus{app_id:second.app,phase:Phase::Downloading,
+        downloaded:3,download_total:8,..Default::default()});
+    state.apply(&new_sample);
+    evidence.observe_transfer_event(&new_sample,&state,scope,Some(second),None,std::time::Instant::now());
+    assert!(evidence.ready(second));
+    evidence.observe_result(a,NativeTransferOutcome::Cancelled);
+    assert!(evidence.result.is_none());
+    evidence.announce(None);
+    assert!(evidence.cancelled_history(scope,&state,None).is_empty());
+    state.launch_epoch=4;
+    evidence.set_scope((7,4));
+    assert!(evidence.cancelled_history((7,4),&state,None).is_empty());
+
+    let (mut state,mut evidence,_,_)=cancelled_observation_replay();
+    state.apply(&Event::Download(DownloadStatus {app_id:a.app,phase:Phase::Verifying,..Default::default()}));
+    evidence.prune_results(scope,&state,Some(b));
+    state.apply(&Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    assert!(state.downloads[&a.app].verifying());
+    assert!(evidence.cancelled_history(scope,&state,Some(b)).is_empty());
+
+    let now=std::time::Instant::now();
+    let mut state=client::State::default();
+    state.phase=client::state::Phase::LoggedIn;
+    state.steam_id=7;
+    state.launch_epoch=3;
+    state.account="synthetic-cancel-observed".into();
+    state.link=client::Link::Online;
+    let mut evidence=CapsuleEvidence::default();
+    evidence.set_scope(scope);
+    let apply=|e:&mut CapsuleEvidence,s:&mut client::State,w:Option<CapsuleWorker>,event:Event|{
+        s.apply(&event);
+        e.observe_transfer_event(&event,s,scope,w,None,now);
+    };
+    apply(&mut evidence,&mut state,None,Event::DownloadQueue(vec![a.app]));
+    apply(&mut evidence,&mut state,None,Event::DownloadQueue(vec![]));
+    assert!(evidence.cancelled_history(scope,&state,None).is_empty());
+    evidence.announce(Some(a));
+    apply(&mut evidence,&mut state,Some(a),Event::Download(DownloadStatus {
+        app_id:a.app,phase:Phase::Downloading,downloaded:64,download_total:256,..Default::default()
+    }));
+    apply(&mut evidence,&mut state,Some(a),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Failed("cancelled".into()))});
+    assert!(evidence.cancelled_history(scope,&state,Some(a)).is_empty());
+    assert_eq!(evidence.retained_result(scope,&state,Some(a),a.app).unwrap().outcome,NativeTransferOutcome::Failed);
+
+    // Each axis keeps only its latest independently qualified value. A final
+    // zero/unusable network denominator cannot erase the last valid network
+    // measurement or donate a made-up disk denominator.
+    let next=CapsuleWorker {job:11,..a};
+    evidence.announce(Some(next));
+    apply(&mut evidence,&mut state,Some(next),Event::Download(DownloadStatus {
+        app_id:a.app,phase:Phase::Downloading,downloaded:64,download_total:256,
+        disk_done:10,disk_total:80,..Default::default()
+    }));
+    apply(&mut evidence,&mut state,Some(next),Event::Download(DownloadStatus {
+        app_id:a.app,phase:Phase::Downloading,downloaded:0,download_total:0,
+        disk_done:20,disk_total:80,..Default::default()
+    }));
+    apply(&mut evidence,&mut state,Some(next),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    let h=evidence.cancelled_history(scope,&state,Some(next))[0];
+    assert_eq!(h.network,Some(NativeCancelledAmount {done:64,total:Some(256)}));
+    assert_eq!(h.disk,Some(NativeCancelledAmount {done:20,total:Some(80)}));
+    assert_ne!(h,observed);
+
+    let empty=CapsuleWorker {job:12,..a};
+    evidence.announce(Some(empty));
+    apply(&mut evidence,&mut state,Some(empty),Event::Download(DownloadStatus {
+        app_id:a.app,phase:Phase::Preparing,..Default::default()
+    }));
+    apply(&mut evidence,&mut state,Some(empty),Event::DownloadFinished{app_id:a.app,result:Err(client::DownloadFinishError::Cancelled)});
+    let h=evidence.cancelled_history(scope,&state,Some(empty))[0];
+    assert_eq!((h.network,h.disk),(None,None));
+    assert_eq!(h.label(),t!("Download canceled."));
+    // Bounded and independent: distinct jobs do not enlarge a session's
+    // presentation cache without limit, and a retired app cannot reappear.
+    for job in 20..40 {
+        let w=CapsuleWorker {owner:7,app:job as model::AppId,job};
+        evidence.announce(Some(w));
+        apply(&mut evidence,&mut state,Some(w),Event::Download(DownloadStatus {
+            app_id:w.app,phase:Phase::Downloading,downloaded:1,download_total:2,..Default::default()
+        }));
+        apply(&mut evidence,&mut state,Some(w),Event::DownloadFinished{app_id:w.app,result:Err(client::DownloadFinishError::Cancelled)});
+    }
+    let history=evidence.cancelled_history(scope,&state,None);
+    assert_eq!(history.len(),16);
+    assert_eq!(history.first().unwrap().receipt.app,39);
+    assert_eq!(history.last().unwrap().receipt.app,24);
 }
 
 
@@ -1855,14 +2257,19 @@ struct DesktopCancelReview {
 
 impl DesktopCancelReview {
     fn current(state: &client::State, id: model::AppId, row: CancelRow, frame: u64) -> Option<Self> {
-        if id == 0 || state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn
-            || state.account == "demo" || state.download_held(id) {
-            return None;
-        }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let worker = state.held.worker();
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let worker = None;
+        Self::current_with_worker(state,id,row,frame,worker,cfg!(all(target_os="linux",target_arch="aarch64")))
+    }
+
+    fn current_with_worker(state:&client::State,id:model::AppId,row:CancelRow,frame:u64,
+        worker:Option<(model::AppId,u64)>,require_worker:bool)->Option<Self> {
+        if id == 0 || state.steam_id == 0 || state.phase != client::state::Phase::LoggedIn
+            || state.account == "demo" || state.download_held(id) {
+            return None;
+        }
         let status = state.downloads.get(&id);
         let valid = match row {
             CancelRow::Queued => state.download_queue.contains(&id)
@@ -1870,7 +2277,7 @@ impl DesktopCancelReview {
                 && !status.is_some_and(is_running),
             CancelRow::Verify => status.is_some_and(model::DownloadStatus::verifying),
             CancelRow::Transfer { paused } => status.is_some_and(|d| {
-                let c = transfer_controls(d, worker, cfg!(all(target_os = "linux", target_arch = "aarch64")));
+                let c = transfer_controls(d, worker, require_worker);
                 c.can_cancel && !c.cancel_verify && d.error.is_none() && d.paused == paused
             }) && !state.download_queue.contains(&id),
         };
@@ -3095,49 +3502,16 @@ impl Downloads {
             return;
         }
         if matches!(event, Event::DownloadQueue(_)) { self.capsule.queue_scope = Some(scope); }
-        self.capsule.prune_results(scope, state, worker);
-        if self.capsule.scope != Some(scope) || self.capsule.announced != worker { return; }
-        match event {
-            // A connection transition cannot reuse a pre-transition speed or
-            // resurrect a click. Offline may still display the same observed
-            // job, but reconnect must see a fresh post-link sample.
-            Event::Link(link) => self.capsule.on_link(std::time::Instant::now(), *link),
-            Event::Download(d) if worker.is_some() => {
-                self.capsule.sample(d);
-                if scope.1 != 0
-                    && let Some(w) = worker.filter(|w| self.capsule.ready(*w) && w.app == d.app_id)
-                    && !state.download_held(w.app) && !state.download_queue.contains(&w.app)
-                    && d.error.is_none()
-                    && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
-                        | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing)
-                    && let Some(current) = state.downloads.get(&w.app)
-                {
-                    let pause = native_transfer_pause(state, w.app);
-                    let event_metrics = client::download::transfer_readback(d, state.online(), pause);
-                    let live = client::download::transfer_readback(current, state.online(), pause);
-                    if current.app_id == w.app && current.install_dir == d.install_dir && live == event_metrics {
-                        self.capsule.graph.record_status(std::time::Instant::now(), current,
-                            (live.network_bps, live.disk_bps),
-                            matches!(live.phase, client::download::TransferActivity::Paused(_)));
-                    }
-                }
+        let now=std::time::Instant::now();
+        if let Event::Link(link)=event {
+            self.capsule.prune_results(scope,state,worker);
+            if self.capsule.scope==Some(scope) && self.capsule.announced==worker {
+                self.capsule.on_link(now,*link);
             }
-            Event::DownloadFinished { app_id, result } => {
-                if let Some(w) = worker.filter(|w| w.app == *app_id) {
-                    let outcome = match result {
-                        Ok(_) => NativeTransferOutcome::Completed,
-                        Err(client::DownloadFinishError::Cancelled) => NativeTransferOutcome::Cancelled,
-                        Err(client::DownloadFinishError::Failed(_)) => NativeTransferOutcome::Failed,
-                    };
-                    self.capsule.observe_result(w, outcome);
-                    self.capsule.terminal(*app_id, outcome == NativeTransferOutcome::Failed, std::time::Instant::now());
-                    // Cancellation can remove the row immediately. Never
-                    // expose a receipt without a retained terminal record.
-                    self.capsule.prune_results(scope, state, worker);
-                }
-            }
-            _ => {}
+            return;
         }
+        let pause=worker.and_then(|w|native_transfer_pause(state,w.app));
+        self.capsule.observe_transfer_event(event,state,scope,worker,pause,now);
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -3292,39 +3666,26 @@ impl Downloads {
     pub(crate) fn native_queue_frame(&self, state: &client::State) -> Option<NativeQueueFrame> {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            let scope = native_queue_scope(state)?;
-            if self.capsule.scope != Some(scope) { return None; }
-            let native = capsule_worker(state);
-            let worker = native.map(|w| (w.app, w.job));
-            let current = native.filter(|w| self.capsule_worker_seen(state, w.app)).and_then(|w| {
-                if state.download_held(w.app) || state.download_queue.contains(&w.app) { return None; }
-                let d = state.downloads.get(&w.app).filter(|d| d.app_id == w.app && d.error.is_none()
-                    && matches!(d.phase, model::DownloadPhase::Preparing | model::DownloadPhase::Checking
-                        | model::DownloadPhase::Downloading | model::DownloadPhase::Finishing))?;
-                let pause = native_transfer_pause(state, w.app);
-                let metrics = client::download::transfer_readback(d, state.online(), pause);
-                let controls = transfer_controls(d, worker, true);
-                Some(NativeTransfer { owner: scope.0, login_epoch: scope.1, app: w.app, job: w.job,
-                    metrics, cancellable: controls.can_cancel,
-                    pausable: pause.is_none() && controls.can_pause,
-                    resumable: controls.can_cancel && (pause.is_some() || controls.can_resume) })
-            });
-            let queue_published = self.capsule.queue_scope == Some(scope);
-            let upcoming = if queue_published {
-                native_upcoming(&state.download_queue, native.map(|w| w.app), |id| state.download_held(id))
-            } else { Vec::new() };
-            // Keep the frame ABI for native consumers; Settings queries the
-            // per-app projection instead of this one latest receipt.
-            let last_result = self.capsule.result.and_then(|r|
-                self.capsule.retained_result(scope, state, native, r.app));
-            Some(NativeQueueFrame { worker, current, upcoming, queue_published,
-                catalog_ready: state.held.catalog_ready, last_result })
+            let scope=native_queue_scope(state)?;
+            let native=capsule_worker(state);
+            let pause=native.and_then(|w|native_transfer_pause(state,w.app));
+            self.capsule.queue_frame(state,scope,native,pause,state.held.catalog_ready)
         }
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _=state; None }
+    }
+
+    /// Independent, bounded, read-only cancellation history, newest first.
+    /// Consumers must not derive a transfer, pause/retry, retained file or
+    /// resumed byte claim from an observation. Scope is checked at read time.
+    pub(crate) fn native_cancelled_history(&self,state:&client::State)->Vec<NativeCancelledObservation> {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         {
-            let _ = state;
-            None
+            let Some(scope)=native_queue_scope(state) else {return Vec::new()};
+            self.capsule.cancelled_history(scope,state,capsule_worker(state))
         }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { let _=state; Vec::new() }
     }
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -4243,14 +4604,32 @@ impl Downloads {
             let worker = false;
             is_finished_result(d, &ctx.state.download_queue, ctx.state.download_held(d.app_id), worker)
         }).cloned().collect();
+        let cancelled_history=self.native_cancelled_history(ctx.state);
+        // A compatible terminal row and the independent typed history can
+        // describe the same app. Paint one result, with observed bytes.
+        finished.retain(|d|!cancelled_history.iter().any(|h| h.receipt.app==d.app_id));
         finished.sort_by_key(|d| d.app_id);
-        if !finished.is_empty() {
+        if !finished.is_empty() || !cancelled_history.is_empty() {
             ui.add_space(12.0);
             w::section(ui, t, t!("Download results"), None);
+            for observation in cancelled_history {
+                let app=observation.receipt.app;
+                let name=ctx.state.app_name(app).map(|name|name.to_string()).unwrap_or_else(||format!("#{app}"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(w::text(ui::icons::X, 16.0, t.text_dim));
+                    ui.label(w::text_medium(name,14.0,t.text));
+                    ui.label(w::text(observation.label(),12.5,t.text_dim));
+                });
+            }
             for d in finished {
                 let name = ctx.state.app_name(d.app_id).unwrap_or_default().to_string();
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                let typed = self.native_queue_terminal_result(ctx.state,d.app_id).map(|r|r.outcome);
+                #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+                let typed = None::<NativeTransferOutcome>;
                 ui.horizontal_wrapped(|ui| {
-                    let cancelled = d.error.as_deref().is_some_and(cancelled_result);
+                    let cancelled = typed.map_or_else(||d.error.as_deref().is_some_and(cancelled_result),
+                        |outcome|outcome==NativeTransferOutcome::Cancelled);
                     let failed = !cancelled && (d.phase == model::DownloadPhase::Failed || d.error.is_some());
                     let (icon, color) = if cancelled { (ui::icons::X, t.text_dim) } else if failed { (ui::icons::WARNING, t.danger) } else { (ui::icons::CHECK, t.play) };
                     ui.label(w::text(icon, 16.0, color));
@@ -4268,7 +4647,9 @@ impl Downloads {
                     }
                     if let Some(e) = &d.error {
                         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-                        let detail = held_ui::failure_detail(e);
+                        let detail = if typed==Some(NativeTransferOutcome::Failed) && cancelled_result(e) {
+                            t!("The last download did not finish.").to_owned()
+                        } else { held_ui::failure_detail(e) };
                         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
                         let detail = format_download_error(e);
                         ui.label(w::text(detail, 12.5, if cancelled { t.text_dim } else { t.danger }));
