@@ -28,12 +28,28 @@ struct View{
     painted_order: Option<PaintedOrder>,
 }
 
-#[derive(Clone, Copy)]
 struct PaintedOrder {
     frame: u64,
     copy: Id,
+    sort: Sort,
+    query: String,
     child: AppId,
     index: usize,
+}
+
+impl PaintedOrder {
+    fn remains_current(&self, copy: Option<Id>, frame: u64, sort: Sort, query: &str) -> bool {
+        Some(self.copy) == copy && self.frame.checked_add(1) == Some(frame)
+            && self.sort == sort && self.query == query
+    }
+}
+
+fn unique_child_rank(rows: &[(AppId, String)], indices: &[usize], child: AppId) -> Option<usize> {
+    let mut matches = indices.iter().enumerate().filter_map(|(slot, &row)| {
+        rows.get(row).filter(|row| row.0 == child).map(|_| slot)
+    });
+    let rank = matches.next()?;
+    matches.next().is_none().then_some(rank)
 }
 
 struct Editor{
@@ -468,19 +484,15 @@ pub(super) fn reveal_reordered_child(
     let h = handle(ctx);
     let mut v = h.lock().unwrap_or_else(|e| e.into_inner());
     let previous = v.painted_order.take();
-    let Some(previous) = previous.filter(|old| Some(old.copy) == copy
-        && old.frame.checked_add(1) == Some(frame) && v.sort == Sort::DiskDesc
+    let Some(previous) = previous.filter(|old| old.remains_current(copy, frame, v.sort, &v.query)
         && v.editor.is_none() && !bp.focus.by_pointer && !bp.focus.moved
         && bp.focus.last_dir.is_none()) else { return false; };
     let target = dlc_payload_row_id(app, previous.child);
     if bp.focus.current != Some(target) {
         return false;
     }
-    let mut matches = indices.iter().enumerate().filter_map(|(slot, &row)| {
-        rows.get(row).filter(|row| row.0 == previous.child).map(|_| slot)
-    });
-    let moved = matches.next().is_some_and(|slot| slot != previous.index)
-        && matches.next().is_none();
+    let moved = unique_child_rank(rows, indices, previous.child)
+        .is_some_and(|slot| slot != previous.index);
     if moved {
         drop(v);
         restore_focus(bp, ctx, target);
@@ -509,17 +521,63 @@ pub(super) fn remember_painted_child(ctx:&egui::Context,bp:&BigPicture,app:AppId
 
     let frame = ctx.cumulative_frame_nr();
     v.painted_order = copy.zip(v.focused_child)
-        .filter(|_| v.sort == Sort::DiskDesc && !bp.focus.by_pointer
+        .filter(|_| !bp.focus.by_pointer
             && bp.focus.focused().is_some_and(|(rect, place)| {
                 place == Place::Page && complete_row_clip(rect, clip)
             }))
         .and_then(|(copy, child)| {
-            let mut slots = indices.iter().enumerate().filter_map(|(slot, &row)| {
-                rows.get(row).filter(|row| row.0 == child).map(|_| slot)
-            });
-            let index = slots.next()?;
-            slots.next().is_none().then_some(PaintedOrder { frame, copy, child, index })
+            let index = unique_child_rank(rows, indices, child)?;
+            Some(PaintedOrder { frame, copy, sort: v.sort, query: v.query.clone(), child, index })
         });
+}
+
+#[cfg(test)]
+#[test]
+fn m34d_passive_name_rank_receipt_preserves_exact_child_and_boundaries() {
+    let selected = 201;
+    let copy = Id::new(7u32);
+    let query = "Pack";
+    for sort in [Sort::NameAsc, Sort::NameDesc] {
+        let mut rows = vec![(selected, "Pack 000".to_owned()), (202, "Pack 500".to_owned()),
+            (203, "Pack 500".to_owned()), (204, "Other".to_owned())];
+        let (front, end) = if sort == Sort::NameAsc { ("Pack 000", "Pack 999") }
+            else { ("Pack 999", "Pack 000") };
+        rows[0].1 = front.to_owned();
+        let mut projection = ProjectionCache::default();
+        let before = projection.project(&rows, &[], query, sort);
+        let index = unique_child_rank(&rows, &before, selected).unwrap();
+        assert_eq!(index, 0);
+        let receipt = PaintedOrder { copy, frame: 20, sort, query: query.to_owned(),
+            child: selected, index };
+        rows[0].1 = end.to_owned();
+        let after = projection.project(&rows, &[], query, sort);
+        assert!(receipt.remains_current(Some(copy), 21, sort, query));
+        assert_eq!(unique_child_rank(&rows, &after, receipt.child), Some(2));
+        assert_eq!(after.iter().map(|&i| rows[i].0).collect::<Vec<_>>(), [202, 203, 201]);
+        assert!(!receipt.remains_current(Some(Id::new(8u32)), 21, sort, query));
+        assert!(!receipt.remains_current(None, 21, sort, query));
+        assert!(!receipt.remains_current(Some(copy), 22, sort, query));
+        assert!(!receipt.remains_current(Some(copy), 21, sort.next(), query));
+        assert!(!receipt.remains_current(Some(copy), 21, sort, "500"));
+        rows[0].1 = "Outside".to_owned();
+        let filtered = projection.project(&rows, &[], query, sort);
+        assert_eq!(unique_child_rank(&rows, &filtered, receipt.child), None);
+        rows[0].1 = front.to_owned();
+        rows.push((selected, end.to_owned()));
+        let duplicate = projection.project(&rows, &[], query, sort);
+        assert_eq!(unique_child_rank(&rows, &duplicate, receipt.child), None);
+        rows.pop();
+        let returned = projection.project(&rows, &[], query, sort);
+        assert_eq!(unique_child_rank(&rows, &returned, receipt.child), Some(receipt.index));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_committed_name_order_for_fixture(ctx: &egui::Context, query: &str, sort: Sort) {
+    let h = handle(ctx);
+    let mut view = h.lock().unwrap_or_else(|e| e.into_inner());
+    view.query = query.into();
+    view.sort = sort;
 }
 
 #[cfg(test)]
