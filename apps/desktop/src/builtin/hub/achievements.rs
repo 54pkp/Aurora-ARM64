@@ -445,6 +445,30 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
     if detail_page {
         apply_detail_projection(&mut list, &matched, &hv.ach_page, hv.ach_sort, presentation.show_rarity);
     }
+    // Use exactly the same row identity for prior/current membership and
+    // actual paint. Ambiguous or masked rows remain non-interactive.
+    let row_id = |ui:&Ui,a:&Achievement,key:AchievementKey<'_>| {
+        let id=ui.make_persistent_id(AchievementRowSalt((
+            "achievement-row",detail_scope,key,a.icon_gray.as_str(),a.description.as_str(),
+        )));
+        if detail_page {id.with(AchievementRowSalt((
+            &hv.ach_page.scope,hv.ach_page.global,&hv.ach_page.query,hv.ach_filter,hv.ach_sort,
+        )))} else {id}
+    };
+    // The running overlay has a separate native control allowlist. This is a
+    // read-only inline detail, not a new controller action on that surface.
+    let allow_details = running.is_none() && detail_scope.is_bound()
+        && (!detail_page || !hv.ach_page.editing)
+        && launcher.is_none_or(|input|!input.compare_open);
+    let counts = if allow_details { achievement_key_counts(&mine) } else { HashMap::new() };
+    if allow_details && launcher.is_some_and(|input|input.allowed&&!input.compare_open) && online
+        && detail_scope.is_bound() && friend.is_none() && hv.ach_filter==2 && !hv.ach_page.global
+        && !hv.ach_page.editing && !io.state.achievement_refresh_failed.contains(&app)
+    {
+        let unlocked:Vec<_>=mine.iter().filter(|a|a.unlocked&&!a.hidden)
+            .filter_map(|a|detail_key(a,None,&counts).map(|key|row_id(ui,a,key))).collect();
+        bp::launcher_achievement_locked_refresh(ui,&unlocked,list.is_empty());
+    }
     if hv.ach_filter != 0 || (detail_page && !hv.ach_page.query.is_empty()) {
         // The bar above is the whole game's completion, not a falsely perfect
         // filtered subset. Make the displayed subset's denominator explicit.
@@ -469,12 +493,6 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         return;
     }
-    // The running overlay has a separate native control allowlist. This is a
-    // read-only inline detail, not a new controller action on that surface.
-    let allow_details = running.is_none() && detail_scope.is_bound()
-        && (!detail_page || !hv.ach_page.editing)
-        && launcher.is_none_or(|input|!input.compare_open);
-    let counts = if allow_details { achievement_key_counts(&mine) } else { HashMap::new() };
     let frame = ui.ctx().cumulative_frame_nr();
     let held = ui.ctx().data(|d| d.get_temp::<AchievementSelection>(selection_id));
     let selected = held.as_ref().filter(|_| allow_details).and_then(|held| {
@@ -503,15 +521,8 @@ pub(super) fn show(hv: &mut HubView, ui: &mut Ui, t: &Theme, io: &mut Io, app: A
         }
         let other = matched[idx];
         let key = detail_key(a, other, &counts);
-        let button_id = key.map(|key| {
-            let id = ui.make_persistent_id(AchievementRowSalt((
-                "achievement-row", detail_scope, key, a.icon_gray.as_str(), a.description.as_str(),
-            )));
-            // The old pressed result cannot follow a new filter/tab/query.
-            if detail_page { id.with(AchievementRowSalt((
-                &hv.ach_page.scope, hv.ach_page.global, &hv.ach_page.query, hv.ach_filter, hv.ach_sort,
-            ))) } else { id }
-        });
+        // The old pressed result cannot follow a new filter/tab/query.
+        let button_id = key.map(|key|row_id(ui,a,key));
         if row(ui, t, a, other, friend.is_some(), button_id, expanded, launcher.is_some(), presentation) {
             if let Some((name, icon)) = key {
                 row_activated = true;
