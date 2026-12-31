@@ -855,9 +855,8 @@ fn controller_root_rows(bp: &mut BigPicture, ctx: &egui::Context, steam_skin: bo
     // A detected controller belongs to the connected inventory, not below the
     // global reset/desktop rows. Preserve the original capability-bound action.
     if steam_skin {
-        let cards = pad_details::inventory_devices(&devices.controllers)
-            .map(|pad| personalized_inventory_card(ctx, pad, &devices.controllers))
-            .chain(gap18_inventory::root_actions());
+        let pads = &devices.controllers;
+        let cards = personalized_inventory_cards(ctx, pads).into_iter().chain(gap18_inventory::root_actions());
         out.splice(2..2, cards);
         return out;
     }
@@ -1000,20 +999,54 @@ fn w49_inventory_transport_uses_observed_bus_not_names_or_old_keys() {
     assert_eq!(origin_label(TransportOrigin::Unknown), t!("Unknown"));
 }
 
-fn personalized_inventory_card(ctx: &egui::Context, pad: &client::DetectedController, pads: &[client::DetectedController]) -> Row {
-    let label = pad_details::personalized_label(ctx, pad, pads);
+// Allocate display-only ordinals once per snapshot. Preserve distinct literal
+// names (including ones that already look numbered), and never display the
+// internal endpoint token or use a player slot/visible row index as identity.
+fn disambiguate_inventory_labels(labels: &mut [String], source_order: &[(&str, &str)]) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let mut occupied: BTreeSet<_> = labels.iter().cloned().collect();
+    let literal_ordinals: BTreeSet<_> = labels.iter().filter_map(|label| {
+        let (prefix, _) = label.strip_prefix('#')?.split_once(" · ")?;
+        prefix.parse::<usize>().ok().filter(|n| n.to_string() == prefix)
+    }).collect();
+    let mut groups = BTreeMap::<String, Vec<usize>>::new();
+    for (index, label) in labels.iter().enumerate() {
+        groups.entry(label.clone()).or_default().push(index);
+    }
+    for (label, mut indices) in groups.into_iter().filter(|(_, indices)| indices.len() > 1) {
+        // Ties are not distinct addressable endpoints. They still get separate
+        // captions, but the card's existing guard keeps them non-interactive.
+        indices.sort_by_key(|&index| source_order[index]);
+        let mut ordinal = 0usize;
+        for index in indices {
+            loop {
+                ordinal += 1;
+                if literal_ordinals.contains(&ordinal) { continue; }
+                let candidate = format!("#{ordinal} · {label}");
+                if occupied.insert(candidate.clone()) {
+                    labels[index] = candidate;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn personalized_inventory_cards(ctx: &egui::Context, pads: &[client::DetectedController]) -> Vec<Row> {
+    let inventory: Vec<_> = pad_details::inventory_devices(pads).collect();
+    let mut labels: Vec<_> = inventory.iter().map(|pad| pad_details::personalized_label(ctx, pad, pads)).collect();
+    let source_order: Vec<_> = inventory.iter().map(|pad| (pad.backend, pad.id.as_str())).collect();
+    disambiguate_inventory_labels(&mut labels, &source_order);
+    inventory.into_iter().zip(labels).map(|(pad, label)| personalized_inventory_card(pad, pads, label)).collect()
+}
+
+fn personalized_inventory_card(pad: &client::DetectedController, pads: &[client::DetectedController], label: String) -> Row {
     let Some(endpoint) = pad_details::DetailEndpoint::select(pads, pad) else {
         return Row::Info { label, value: t!("Input unavailable").into() };
     };
     let Some(instance) = pad_details::ControllerInstance::current(pads, pad) else {
         return Row::Info { label, value: t!("Input unavailable").into() };
     };
-    let (mut ordinal, mut same_count) = (1, 0);
-    for other in pad_details::inventory_devices(pads).filter(|other| pad_details::personalized_label(ctx, other, pads) == label) {
-        same_count += 1;
-        if other.id == pad.id { ordinal = same_count; }
-    }
-    let label = if same_count > 1 { format!("#{ordinal} · {label}") } else { label };
     let source = DetailSourceStamp::capture(pad);
     if native_source_required() && !source.proven() && !source.fallback_current(pad) {
         return Row::Info { label, value: t!("Input unavailable").into() };
@@ -2447,6 +2480,91 @@ mod ui_w06_settings_controller {
             family: client::ControllerFamily::Xbox, vendor_id: 0, product_id: 0,
             connection: client::ConnectionKind::Wired, slot: None, battery_percent: None,
             has_rumble: false, has_gyro: false, live: Default::default(),
+        }
+    }
+
+    #[test]
+    fn m34u_inventory_final_labels_avoid_literal_prefixes() {
+        let names = ["Twin", "Twin", "#1 · Twin", "#2 · Another", "Solo"];
+        let keys = [("SDL3", "private-a"), ("SDL3", "private-b"), ("SDL3", "private-c"),
+            ("evdev", "private-d"), ("SDL3", "private-e")];
+        let mut first = names.map(str::to_owned);
+        disambiguate_inventory_labels(&mut first, &keys);
+        assert_eq!(first, ["#3 · Twin", "#4 · Twin", "#1 · Twin", "#2 · Another", "Solo"]);
+        assert!(!first.iter().any(|s| s.contains("private") || s.contains("SDL3")));
+        assert_eq!(first.iter().collect::<std::collections::BTreeSet<_>>().len(), names.len());
+        for order in [[4, 3, 2, 1, 0], [1, 3, 0, 2, 4], [2, 4, 1, 0, 3]] {
+            let mut reordered = order.map(|i| names[i].to_owned());
+            disambiguate_inventory_labels(&mut reordered, &order.map(|i| keys[i]));
+            assert_eq!(reordered, order.map(|i| first[i].clone()));
+        }
+    }
+
+    #[test]
+    fn m34u_inventory_cards_keep_render_order_and_exact_action_keys() {
+        let ctx = egui::Context::default();
+        let mut a = fixture_pad("private-a");
+        a.slot = Some(4);
+        let mut b = fixture_pad("private-b");
+        b.slot = Some(0);
+        let mut literal = fixture_pad("private-c");
+        literal.name = "#1 · Twin".into();
+        let mut unknown = fixture_pad("");
+        unknown.name = "Twin".into();
+        let mut pads = [b, a, literal, unknown];
+        let expected = ["#4 · Twin", "#3 · Twin", "#1 · Twin", "#2 · Twin"];
+        let read_cards = |pads: &[client::DetectedController]| {
+            personalized_inventory_cards(&ctx, pads).into_iter().map(|row| match row {
+                Row::Button { key, label, .. } => (Some(key), label),
+                Row::Info { label, .. } => (None, label),
+                _ => panic!("not a connected-inventory card"),
+            }).collect::<Vec<_>>()
+        };
+        let before = read_cards(&pads);
+        assert_eq!(before.iter().map(|(_, label)| label.as_str()).collect::<Vec<_>>(), expected);
+        assert!(before[3].0.is_none(), "display ordinal must not confer an action");
+        if !native_source_required() {
+            for (pad, (key, _)) in pads[..3].iter().zip(&before[..3]) {
+                let expected = pad_details::ControllerInstance::current(&pads, pad).unwrap().row_key();
+                assert_eq!(key.as_deref(), Some(expected.as_str()));
+            }
+        }
+        pads.swap(0, 1);
+        assert_eq!(read_cards(&pads), [before[1].clone(), before[0].clone(), before[2].clone(), before[3].clone()]);
+    }
+
+    #[test]
+    fn m34u_inventory_long_visible_prefix_survives_settings_card_wrap() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let base = if lang == i18n::Lang::English {
+                    "Twin Controller ".repeat(5).trim_end().to_owned()
+                } else {
+                    "并排的同名控制器".repeat(9)
+                };
+                let mut labels = [base.clone(), base.clone(), format!("#1 · {base}")];
+                disambiguate_inventory_labels(&mut labels, &[("SDL3", "a"), ("SDL3", "b"), ("SDL3", "c")]);
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                for scale in [1.0, 1.5] {
+                    let row = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(520.0, 96.0 * scale));
+                    let field = gap3::gap18_inventory_field(row, scale, None).expect("inventory field");
+                    let (field, _) = gap3::inventory_transport_field(field, 80.0 * scale, scale);
+                    let mut painted = Vec::new();
+                    let mut output = ctx.run_ui(Default::default(), |ui| {
+                        for (i, label) in labels.iter().enumerate() {
+                            let galley = layout_wrapped(ui.painter(), label, egui::FontId::proportional(16.0 * scale),
+                                egui::Color32::WHITE, field.title.width(), 2);
+                            painted.push(galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect::<String>());
+                            ui.painter().galley(egui::pos2(field.title.left(), 24.0 + i as f32 * 96.0 * scale), galley, egui::Color32::WHITE);
+                        }
+                    });
+                    textures.finish(&mut output);
+                    for (text, expected) in painted.iter().zip(["#2", "#3", "#1"]) {
+                        assert!(text.starts_with(expected), "{lang:?}/{scale}: {text:?}");
+                    }
+                }
+            });
         }
     }
 
