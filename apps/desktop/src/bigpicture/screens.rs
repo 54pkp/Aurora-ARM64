@@ -6164,6 +6164,13 @@ fn news_video_request(
 }
 
 #[derive(Clone)]
+struct NewsLinkAnchor {
+    link: Id,
+    target: store::html::ArticleLink,
+    fragment: Id,
+}
+
+#[derive(Clone)]
 struct NewsVideoFrame {
     visit: Id,
     frame: u64,
@@ -6171,7 +6178,12 @@ struct NewsVideoFrame {
     notice: Option<(Id, &'static str)>,
     issued: bool,
     // Separate from video notice; never carry a review to another visit.
-    link_review: Option<(Id, store::html::ArticleLink)>,
+    link_review: Option<NewsLinkAnchor>,
+    restore_link: Option<NewsLinkAnchor>,
+    restore_seen: bool,
+    review_back_fence: bool,
+    review_pointer_fence: bool,
+    reader_present: bool,
     review_seen: bool,
     link_actions: Vec<Id>,
 }
@@ -6179,6 +6191,34 @@ struct NewsVideoFrame {
 impl NewsVideoFrame {
     fn immediately_before(&self, current: &Self) -> bool {
         self.visit == current.visit && self.frame.checked_add(1) == Some(current.frame)
+    }
+
+    fn accepts_review_back(&self, visit: Id, frame: u64) -> bool {
+        self.visit == visit && (self.frame.checked_add(1) == Some(frame) || self.frame == frame)
+            && self.reader_present && (self.review_seen || self.review_back_fence)
+            && (self.link_review.is_some() || self.review_back_fence)
+    }
+
+    fn inherit_link_state(&mut self, old: &Self, focused_reader: bool) {
+        if !(old.immediately_before(self) || (old.visit == self.visit && old.frame == self.frame)) {
+            return;
+        }
+        self.link_review = old.link_review.clone();
+        self.restore_link = old.restore_link.clone();
+        self.issued = old.review_back_fence || self.restore_link.is_some() || old.review_pointer_fence;
+        self.review_pointer_fence = old.review_pointer_fence;
+        self.review_back_fence = old.review_back_fence && (!focused_reader || old.frame == self.frame);
+    }
+
+    // This is only an inline review dismissal; no URL or action is executed.
+    fn dismiss_link_review(&mut self) -> bool {
+        if self.review_back_fence { return true; }
+        let Some(anchor) = self.link_review.take() else { return false; };
+        self.restore_link = Some(anchor);
+        self.review_back_fence = true;
+        self.review_pointer_fence = true;
+        self.issued = true;
+        true
     }
 
     fn approve(
@@ -6208,6 +6248,33 @@ impl NewsVideoFrame {
 
 fn news_video_frame_store() -> Id {
     Id::unique("bp-news-video-last-paint")
+}
+
+pub(super) fn consume_news_link_review_back(bp: &mut BigPicture, ctx: &egui::Context, app: &SteamApp) -> bool {
+    let Page::News(id, index) = bp.page() else { return false; };
+    if app.demo || app.exiting || bp.launch_dialog || bp.menu.is_some() || bp.quick_access.is_some()
+        || !super::handoff::focused(ctx) { return false; }
+    let scope = news_scope(app);
+    let Some(visit) = bp.news_visit().filter(|visit| visit.app == id && visit.index == index
+        && scope.as_ref().is_some_and(|scope| visit.in_scope(scope))) else { return false; };
+    let Some(event) = visit.published.as_ref().filter(|event| event.gid == visit.gid) else { return false; };
+    let visit_id = private_ui_id(("bp-news-video", bp.page_state_key(), bp.page_focus_epoch,
+        &scope, id, event.gid.as_str(), event.time));
+    let frame = ctx.cumulative_frame_nr();
+    let consumed = ctx.data_mut(|data| {
+        let key = news_video_frame_store();
+        let Some(mut last) = data.get_temp::<NewsVideoFrame>(key) else { return false; };
+        if !last.accepts_review_back(visit_id, frame) || !last.dismiss_link_review() {
+            return false;
+        }
+        data.insert_temp(key, last);
+        true
+    });
+    if consumed {
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+    }
+    consumed
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6331,9 +6398,93 @@ mod w26_news_sources {
 
     fn frame(visit: Id, frame: u64) -> NewsVideoFrame {
         NewsVideoFrame { visit, frame, visible: Vec::new(), notice: None, issued: false,
-            link_review: None, review_seen: false, link_actions: Vec::new() }
+            link_review: None, restore_link: None, restore_seen: false, review_back_fence: false,
+            review_pointer_fence: false, reader_present: true,
+            review_seen: false, link_actions: Vec::new() }
     }
 
+    #[test]
+    fn w53_news_inline_review_back_anchor_uses_actual_fragment_and_one_return_edge() {
+        use crate::builtin::store::{article_link_job, article_link_rects};
+        use store::html::{ArticleLink, ArticleRun, ArticleTextKind};
+        let visit = Id::unique("synthetic-reader-visit-gid");
+        let target = ArticleLink::from_explicit("https://example.invalid/synthetic").unwrap();
+        let removed = ArticleLink::from_explicit("https://example.invalid/other").unwrap();
+        let screen = Rect::from_min_size(pos2(0., 0.), vec2(640., 360.));
+        let clip = Rect::from_min_size(pos2(20., 20.), vec2(220., 140.));
+        for scale in [1.0, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut bp = BigPicture::default();
+            bp.tab = Tab::Home;
+            bp.open(Page::News(11, 2), 1.0);
+            let runs = [ArticleRun { text: "A long synthetic link 这是一条很长的合成链接".repeat(8),
+                bold: true, link: Some(target.clone()) }];
+            let (job, spans) = article_link_job(ArticleTextKind::Bullet, &runs, clip.width(),
+                21.0 * scale, 27.0 * scale, Color32::WHITE, Color32::LIGHT_BLUE);
+            let link = visit.with(("article-link", 0, 0, &job.text, &target));
+            let fragment = link.with(0_usize);
+            let mut before = frame(visit, 100);
+            let mut open = frame(visit, 101);
+            let mut rect = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let galley = p.layout_job(job.clone());
+                rect = article_link_rects(&galley, clip.min, &spans[0]).first().copied();
+                p.galley(clip.min, galley, Color32::WHITE);
+            });
+            textures.finish(&mut out);
+            let rect = rect.expect("real typed fragment geometry");
+            assert!(clip.contains_rect(rect));
+            assert!(!before.approve(None, fragment, rect, true, true, true));
+            assert!(open.approve(Some(&before), fragment, rect, true, true, true));
+            open.link_review = Some(NewsLinkAnchor { link, target: target.clone(), fragment });
+            open.review_seen = true;
+            assert!(!open.accepts_review_back(visit.with("new-gid"), 102));
+            assert!(!open.accepts_review_back(visit, 103));
+            assert!(open.accepts_review_back(visit, 102));
+            assert!(open.dismiss_link_review());
+            assert!(open.dismiss_link_review(), "duplicate B consumed before the parent paint");
+            assert!(open.link_review.is_none());
+            let mut returning = frame(visit, 102);
+            returning.inherit_link_state(&open, true);
+            assert!(returning.issued && returning.review_pointer_fence);
+            assert!(!returning.accepts_review_back(visit, 103), "next B after parent paint can leave article");
+            let mut changed = frame(visit.with("other-visit"), 102);
+            changed.inherit_link_state(&open, true);
+            assert!(changed.restore_link.is_none());
+            // Missing/replaced typed target never gets the opener.
+            restore_news_link_fragment(&mut bp, &ctx, &mut returning, link, &removed, fragment, rect, clip, true);
+            assert!(!returning.restore_seen);
+            let old_scroll = 200.0;
+            bp.scroller("page").pos = old_scroll;
+            bp.scroller("page").target = old_scroll;
+            // Late reflow puts the exact link below the clip; reveal uses the
+            // measured fragment, not the old review button or old coordinates.
+            restore_news_link_fragment(&mut bp, &ctx, &mut returning, link, &target, fragment,
+                rect.translate(vec2(0., 180.)), clip, true);
+            assert!(returning.restore_seen && returning.restore_link.is_some());
+            let moved = bp.scroller("page").target;
+            assert!(moved > old_scroll);
+            let mut next = frame(visit, 103);
+            next.inherit_link_state(&returning, true);
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                let p = ui.painter().with_clip_rect(clip);
+                let galley = p.layout_job(job.clone());
+                let at = clip.min;
+                let live = article_link_rects(&galley, at, &spans[0])[0];
+                restore_news_link_fragment(&mut bp, ui.ctx(), &mut next, link, &target, fragment, live, clip, true);
+                p.galley(at, galley, Color32::WHITE);
+            });
+            textures.finish(&mut out);
+            assert_eq!(bp.page(), Page::News(11, 2));
+            assert_eq!(bp.focus.current, Some(fragment));
+            assert!(next.restore_link.is_none());
+            assert!(!next.approve(Some(&before), fragment, rect, true, true, true));
+            bp.back(2.0);
+            assert_eq!(bp.page(), Page::Tab(Tab::Home));
+        }
+    }
     #[test]
     fn w26_card_requires_exact_painted_source_on_same_visit_and_new_press() {
         let same_gid = "post-a";
@@ -6486,6 +6637,34 @@ fn news_reading_galley(p: &egui::Painter, at: egui::Pos2, job: egui::text::Layou
 /// fully visible line segments as source/visit-bound actions. A first press
 /// reviews the literal target; a distinct later press may open or copy it.
 #[allow(clippy::too_many_arguments)]
+fn restore_news_link_fragment(
+    bp: &mut BigPicture, ctx: &egui::Context, current: &mut NewsVideoFrame,
+    link: Id, target: &store::html::ArticleLink, fragment: Id, rect: Rect, clip: Rect, focused_reader: bool,
+) {
+    if !focused_reader || !current.restore_link.as_ref().is_some_and(|anchor|
+        anchor.link == link && &anchor.target == target && anchor.fragment == fragment)
+        || !rect.is_finite() || !rect.is_positive() { return; }
+    current.restore_seen = true;
+    bp.focus.take_press();
+    bp.focus.suppress_drawer_pointer();
+    if clip.contains_rect(rect) {
+        // The exact fragment is registered by the caller immediately after this.
+        bp.focus.current = Some(fragment);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = false;
+        current.restore_link = None;
+    } else if rect.height() <= clip.height() && clip.left() <= rect.left() && clip.right() >= rect.right() {
+        // Use actual geometry, not opening coordinates or old review-row offset.
+        let sc = bp.scroller("page");
+        let start = sc.pos + rect.top() - clip.top();
+        sc.reveal(start, start + rect.height(), clip.height(), 0.0);
+        bp.focus.moved = false;
+        ctx.request_repaint();
+    } else {
+        current.restore_link = None;
+    }
+}
+#[allow(clippy::too_many_arguments)]
 fn news_linked_paragraph(
     bp: &mut BigPicture, ui: &Ui, f: &Frame, at: egui::Pos2, width: f32,
     kind: store::html::ArticleTextKind, runs: &[store::html::ArticleRun], ordinal: usize,
@@ -6500,20 +6679,22 @@ fn news_linked_paragraph(
     let clip = ui.clip_rect().intersect(f.view);
     let ready = focused_reader && !f.app.demo && !bp.focus.moved && bp.focus.last_dir.is_none()
         && !ui.input(|input| input.key_pressed(egui::Key::Escape))
-        && !super::reader_frame_marked(ui.ctx(), "news-drag");
+        && !super::reader_frame_marked(ui.ctx(), "news-drag")
+        && !current.review_back_fence && current.restore_link.is_none();
     let mut review = None;
     for (index, span) in spans.iter().enumerate() {
         let Some(url) = article_review_url(&span.target) else { continue; };
         // Bind exact source caption, ordinal and typed target in this visit.
         // Layout movement also changes the previous-paint rectangle proof.
         let link_id = current.visit.with(("article-link", ordinal, index, &galley.job.text, &span.target));
-        if current.link_review.as_ref().is_some_and(|(id, target)| *id == link_id && target == &span.target) {
+        if current.link_review.as_ref().is_some_and(|anchor| anchor.link == link_id && anchor.target == span.target) {
             current.review_seen = true;
             review = Some((link_id, span.target.clone(), url.clone()));
         }
         for (line, rect) in article_link_rects(&galley, at, span).into_iter().enumerate() {
             let id = link_id.with(line);
             let shown = focused_reader && rect.is_positive() && clip.contains_rect(rect);
+            restore_news_link_fragment(bp, ui.ctx(), current, link_id, &span.target, id, rect, clip, focused_reader);
             let hit = shelf_hit(shown, || bp.focus.item(ui, id, rect, clip, Place::Page));
             if hit.focused {
                 bp.focus.ring_around_clipped(rect, 2.0 * s, clip);
@@ -6521,7 +6702,7 @@ fn news_linked_paragraph(
             if shown { current.link_actions.push(id); }
             if current.approve(previous, id, rect, shown, ready, hit.activated) {
                 // Never follow the address on the inline activation itself.
-                current.link_review = Some((link_id, span.target.clone()));
+                current.link_review = Some(NewsLinkAnchor { link: link_id, target: span.target.clone(), fragment: id });
                 current.review_seen = true;
                 review = Some((link_id, span.target.clone(), url.clone()));
                 ui.ctx().request_repaint();
@@ -6529,7 +6710,7 @@ fn news_linked_paragraph(
         }
     }
     let Some((link_id, target, url)) = review.filter(|(id, target, _)|
-        current.link_review.as_ref().is_some_and(|(active, active_target)| active == id && active_target == target))
+        current.link_review.as_ref().is_some_and(|anchor| anchor.link == *id && &anchor.target == target))
     else { return (bottom + 16.0 * s, galley); };
     let y = bottom + 10.0 * s;
     let title = news_reading_text(t!("Open in browser"), w::font_semibold(22.0 * s), f.t.text, width);
@@ -6574,7 +6755,11 @@ fn news_linked_paragraph(
                     crate::links::open_http(&safe);
                 }
             }
-            "cancel" => {}
+            "cancel" => {
+                current.dismiss_link_review();
+                bp.focus.take_press();
+                bp.focus.suppress_drawer_pointer();
+            }
             _ => unreachable!(),
         }
         current.link_review = None;
@@ -6995,6 +7180,11 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         notice: None,
         issued: false,
         link_review: None,
+        restore_link: None,
+        restore_seen: false,
+        review_back_fence: false,
+        review_pointer_fence: false,
+        reader_present: false,
         review_seen: false,
         link_actions: Vec::new(),
     };
@@ -7025,9 +7215,21 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         .filter(|old| old.immediately_before(&video)
             || (old.visit == video.visit && old.frame == video.frame))
         .and_then(|old| old.notice);
-    video.link_review = last.as_ref().filter(|old| old.immediately_before(&video)
-        || (old.visit == video.visit && old.frame == video.frame))
-        .and_then(|old| old.link_review.clone());
+    if let Some(old) = last.as_ref() {
+        // The dismissal edge cannot be reused by another action this paint.
+        // A later separate B, after a complete parent paint, leaves the article.
+        video.inherit_link_state(old, focused_reader);
+    }
+    video.reader_present = focused_reader;
+    if video.review_pointer_fence {
+        // Do not replay a contact that began in the dismissed review. Drain
+        // the old up, then allow a truly independent contact after neutral.
+        bp.focus.take_press();
+        bp.focus.suppress_drawer_pointer();
+        if focused_reader && !ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
+            video.review_pointer_fence = false;
+        }
+    }
     let previous = last.filter(|old| old.immediately_before(&video));
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -7051,7 +7253,8 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
     bp.preferred = Some(game_id);
     let game_ready = focused_reader && !bp.focus.moved && bp.focus.last_dir.is_none()
         && !ui.input(|input| input.key_pressed(egui::Key::Escape))
-        && !super::reader_frame_marked(ui.ctx(), "news-drag");
+        && !super::reader_frame_marked(ui.ctx(), "news-drag")
+        && !video.review_back_fence && video.restore_link.is_none();
     if video.approve(previous.as_ref(), game_id, r,
         focused_reader && super::recording_full_rect(r, clip), game_ready, open_hit.activated)
     {
@@ -7169,6 +7372,7 @@ fn news_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, id: AppI
         flow.apply(bp, ui.ctx(), Id::new("bp-home-news-flow"), same_reader);
     }
     if !video.review_seen { video.link_review = None; }
+    if !video.restore_seen && !video.review_back_fence { video.restore_link = None; }
     if ui.ctx().current_pass_index() == 0 {
         ui.ctx().data_mut(|data| data.insert_temp(news_video_frame_store(), video));
     }
