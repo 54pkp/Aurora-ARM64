@@ -523,7 +523,10 @@ pub(super) struct Host<E> {
 }
 pub(super) type Live = Host<Timed>;
 
-use super::super::audio_mixer::{AudioOutputDevice, AudioUiPrefs, ReplugPlan, clamp_volume_to_ceiling, hotplug_volume, same_returned_output};
+use super::super::audio_mixer::{
+    AudioOutputDevice, AudioUiPrefs, ReplugPlan, USB_WITNESS_MARKER, clamp_volume_to_ceiling,
+    hotplug_volume, same_returned_output, usb_physical_witness,
+};
 #[cfg(not(test))]
 use super::super::audio_mixer::{HeadphoneUnplugGuard, HotplugWork};
 
@@ -549,11 +552,37 @@ fn settings_output_peer() -> Option<(String,u64,u64)> {
     if !root.is_dir() || !meta.file_type().is_socket() || meta.uid()!=root.uid(){return None;}
     Some((format!("unix:{}",socket.to_str()?),meta.dev(),meta.ino()))
 }
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum PhysicalWitness {
+    None,
+    Unique(String),
+    Ambiguous(String),
+}
+
+struct AudioObservation {
+    audio: Audio,
+    current_witness: PhysicalWitness,
+    witnesses: Vec<PhysicalWitness>,
+}
+
+impl AudioObservation {
+    fn unwitnessed(audio: Audio) -> Self {
+        let len = audio.outputs.len();
+        Self {
+            audio,
+            current_witness: PhysicalWitness::None,
+            witnesses: vec![PhysicalWitness::None; len],
+        }
+    }
+}
+
 struct RouteSample {
     active: AudioOutputDevice,
     epoch: u64,
     inventory: Vec<Output>,
+    witnesses: Vec<PhysicalWitness>,
     target: Target,
+    target_witness: PhysicalWitness,
 }
 thread_local! {
     static OUTPUT_SAMPLE: std::cell::RefCell<Option<RouteSample>> = const { std::cell::RefCell::new(None) };
@@ -564,26 +593,41 @@ fn same_physical_analog_sink(a: &Target, b: &Target) -> bool {
         Target::PulsePort { name: bn, index: bi, port: bp }) if an == bn && ai == bi && ap != bp)
 }
 
-// Device identity includes the Pulse index and port, or the Wire serial. Never
-// restore to a numeric node that was recycled under the same display label.
+// Device identity includes the Pulse index and port, or the Wire serial, plus
+// any verified unique USB physical witness. Never restore to a recycled node
+// under the same display label or non-unique USB Pulse name.
 fn route_key(target: &Target) -> String { format!("{target:?}") }
+
+fn route_key_with_witness(target: &Target, witness: &PhysicalWitness) -> String {
+    match witness {
+        PhysicalWitness::Unique(token) => format!("{target:?}{USB_WITNESS_MARKER}{token}"),
+        PhysicalWitness::None | PhysicalWitness::Ambiguous(_) => route_key(target),
+    }
+}
 
 // None means the inventory is incomplete/ambiguous, not "unplugged".
 fn returning_target(
     outputs: &[Output],
+    witnesses: &[PhysicalWitness],
     current: &Target,
     previous: &AudioOutputDevice,
     old_key: &str,
 ) -> Option<Option<Target>> {
-    if !outputs.iter().any(|o| &o.target == current) {
+    if outputs.len() != witnesses.len() || !outputs.iter().any(|o| &o.target == current) {
         return None;
     }
+    let old_usb = usb_physical_witness(old_key);
     let mut found = None;
-    for o in outputs {
+    for (o, witness) in outputs.iter().zip(witnesses) {
+        if let PhysicalWitness::Ambiguous(token) = witness
+            && old_usb == Some(token.as_str())
+        {
+            return None;
+        }
         // Only identity fields of this conversion are consulted. Volume and
         // mute are read separately from the live endpoint before any mutation.
         let identity = super::output_to_mixer_device(o, 0, false);
-        if same_returned_output(previous, &identity, old_key, &route_key(&o.target)) {
+        if same_returned_output(previous, &identity, old_key, &route_key_with_witness(&o.target, witness)) {
             if found.is_some() {
                 return None;
             }
@@ -599,7 +643,8 @@ impl HeadphoneUnplugGuard {
         let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
         OUTPUT_SAMPLE.with(|sample| sample.borrow().as_ref()
             .filter(|s| &s.active == output && s.epoch == epoch)
-            .map(|s| (route_key(&s.target), s.epoch)).unwrap_or_else(|| (String::new(), epoch)))
+            .map(|s| (route_key_with_witness(&s.target, &s.target_witness), s.epoch))
+            .unwrap_or_else(|| (String::new(), epoch)))
     }
 
     pub(in crate::bigpicture::system) fn return_presence(
@@ -614,7 +659,8 @@ impl HeadphoneUnplugGuard {
             if &sample.active != speaker || sample.epoch != epoch {
                 return None;
             }
-            returning_target(&sample.inventory, &sample.target, previous, old_key).map(|t| t.is_some())
+            returning_target(&sample.inventory, &sample.witnesses, &sample.target, previous, old_key)
+                .map(|t| t.is_some())
         })
     }
 
@@ -677,12 +723,12 @@ impl<E: Executor> Host<E> {
         if !fresh() {
             return (false, None);
         }
-        let Some(before) = self.pulse().or_else(|| self.wire()) else {
+        let Some(before) = self.pulse_detailed().or_else(|| self.wire_detailed()) else {
             return (false, None);
         };
-        let target = &before.current.target;
-        let dev = super::output_to_mixer_device(&before.current, before.volume, before.muted);
-        if route_key(target) != key
+        let target = &before.audio.current.target;
+        let dev = super::output_to_mixer_device(&before.audio.current, before.audio.volume, before.audio.muted);
+        if route_key_with_witness(target, &before.current_witness) != key
             || dev != *observed
             || dev.device_kind != super::super::audio_mixer::AudioDeviceKind::BuiltInSpeakers
         {
@@ -690,8 +736,8 @@ impl<E: Executor> Host<E> {
         }
         let mut changed = false;
         let mut receipt = None;
-        let mut level = before.volume;
-        if want_mute && !before.muted && preferences().auto_mute_on_unplug && fresh() {
+        let mut level = before.audio.volume;
+        if want_mute && !before.audio.muted && preferences().auto_mute_on_unplug && fresh() {
             let muted = self.write(target, "set-sink-mute", "1");
             changed = muted;
             // Even if muting was refused, lower an unsafe level on the still
@@ -703,7 +749,7 @@ impl<E: Executor> Host<E> {
                 return (changed, None);
             }
             level = after.volume;
-            if muted && after.muted && after.volume == before.volume {
+            if muted && after.muted && after.volume == before.audio.volume {
                 receipt = Some(target.clone());
             }
         }
@@ -732,23 +778,37 @@ impl<E: Executor> Host<E> {
         if !fresh() || !prefs.auto_mute_on_unplug || route_key(owned) != speaker_key {
             return false;
         }
-        let Some(before) = self.pulse().or_else(|| self.wire()) else {
+        let Some(before) = self.pulse_detailed().or_else(|| self.wire_detailed()) else {
             return false;
         };
-        let speaker = &before.current.target;
+        let speaker = &before.audio.current.target;
         if speaker != owned
-            || !before.muted
-            || super::output_to_mixer_device(&before.current, before.volume, before.muted).device_kind
+            || !before.audio.muted
+            || super::output_to_mixer_device(&before.audio.current, before.audio.volume, before.audio.muted).device_kind
                 != super::super::audio_mixer::AudioDeviceKind::BuiltInSpeakers
         {
             return false;
         }
-        let Some(Some(target)) = returning_target(&before.outputs, speaker, previous, old_key) else {
+        let Some(Some(target)) = returning_target(
+            &before.audio.outputs,
+            &before.witnesses,
+            speaker,
+            previous,
+            old_key,
+        ) else {
             return false;
         };
         if target == *speaker {
             return false;
         }
+        let target_witness = before
+            .audio
+            .outputs
+            .iter()
+            .zip(&before.witnesses)
+            .find(|(o, _)| o.target == target)
+            .map(|(_, w)| w.clone())
+            .unwrap_or(PhysicalWitness::None);
         let shared = same_physical_analog_sink(speaker, &target);
         let read = |host: &mut Self| -> Option<u16> {
             if shared {
@@ -760,8 +820,9 @@ impl<E: Executor> Host<E> {
                     let data = host
                         .exec
                         .command("pactl", &["--format=json", "list", "sinks"])?;
-                    let a = pulse_snapshot(name, &data)?;
-                    (a.current.target == target).then_some(a.volume)
+                    let a = pulse_snapshot_detailed(name, &data)?;
+                    (a.audio.current.target == target && a.current_witness == target_witness)
+                        .then_some(a.audio.volume)
                 }
                 Target::Wire { id, .. } => {
                     let id = id.to_string();
@@ -796,13 +857,18 @@ impl<E: Executor> Host<E> {
         {
             return changed;
         }
-        let Some(check) = self.pulse().or_else(|| self.wire()) else {
+        let Some(check) = self.pulse_detailed().or_else(|| self.wire_detailed()) else {
             return changed;
         };
-        if !check.muted
-            || check.current.target != *speaker
-            || returning_target(&check.outputs, speaker, previous, old_key)
-                != Some(Some(target.clone()))
+        if !check.audio.muted
+            || check.audio.current.target != *speaker
+            || returning_target(
+                &check.audio.outputs,
+                &check.witnesses,
+                speaker,
+                previous,
+                old_key,
+            ) != Some(Some(target.clone()))
             || !fresh()
         {
             return changed;
@@ -828,24 +894,27 @@ impl<E: Executor> Host<E> {
         fresh: impl Fn() -> bool, mut preferences: impl FnMut() -> AudioUiPrefs) -> bool
     {
         if !fresh() { return false; }
-        let Some(actual) = self.pulse().or_else(|| self.wire()) else { return false; };
-        let dev = super::output_to_mixer_device(&actual.current, actual.volume, actual.muted);
-        let target = &actual.current.target;
-        if route_key(target) != plan.personal_key || dev != plan.observed || !dev.device_kind.protects_speaker_fallback() {
+        let Some(actual) = self.pulse_detailed().or_else(|| self.wire_detailed()) else { return false; };
+        let dev = super::output_to_mixer_device(&actual.audio.current, actual.audio.volume, actual.audio.muted);
+        let target = &actual.audio.current.target;
+        if route_key_with_witness(target, &actual.current_witness) != plan.personal_key
+            || dev != plan.observed
+            || !dev.device_kind.protects_speaker_fallback()
+        {
             return false;
         }
         let owned_port_mute = last_mute.is_some_and(|old|
             route_key(old) == plan.speaker_key && same_physical_analog_sink(old, target));
         let prefs = preferences();
         let (volume, unmute) = plan.levels(prefs.max_safe_volume_pct, owned_port_mute, prefs.auto_mute_on_unplug);
-        let ceiling = hotplug_volume(actual.volume, prefs.max_safe_volume_pct);
-        let volume = volume.or_else(|| (u16::from(ceiling) < actual.volume).then_some(ceiling));
+        let ceiling = hotplug_volume(actual.audio.volume, prefs.max_safe_volume_pct);
+        let volume = volume.or_else(|| (u16::from(ceiling) < actual.audio.volume).then_some(ceiling));
         let mut changed = false;
         if owned_port_mute && plan.protected && prefs.auto_mute_on_unplug && plan.previous.muted && !dev.muted && fresh() {
             if !self.write(target, "set-sink-mute", "1") { return false; }
             changed = true;
             let after = self.pulse().or_else(|| self.wire());
-            if !after.is_some_and(|a| a.current.target == *target && a.muted && a.volume == actual.volume) { return true; }
+            if !after.is_some_and(|a| a.current.target == *target && a.muted && a.volume == actual.audio.volume) { return true; }
         }
         if let Some(level) = volume {
             if !fresh() || !self.write(target, "set-sink-volume", &format!("{level}%")) { return false; }
@@ -857,7 +926,7 @@ impl<E: Executor> Host<E> {
             let Some(now) = self.pulse().or_else(|| self.wire()) else { return changed; };
             let prefs = preferences();
             if prefs.auto_mute_on_unplug && now.current.target == *target && now.muted
-                && now.volume == volume.map(u16::from).unwrap_or(actual.volume)
+                && now.volume == volume.map(u16::from).unwrap_or(actual.audio.volume)
                 && now.volume <= u16::from(hotplug_volume(u16::MAX, prefs.max_safe_volume_pct))
                 && fresh()
             {
@@ -981,6 +1050,434 @@ mod hotplug_tests {
             assert!(h.exec.writes.is_empty(), "no action on a different route");
         }
     }
+
+    #[test]
+    fn w53_usb_replug_requires_physical_witness_before_route_or_gain() {
+        use super::super::super::audio_mixer::HeadphoneUnplugGuard;
+        use serde_json::{Value, json};
+
+        const SPEAKER_NAME: &str = "alsa_output.platform-sound.stereo";
+        const USB_NAME: &str = "alsa_output.usb-Acme_DAC-00.analog-stereo";
+
+        struct UsbSynthetic {
+            default: String,
+            sinks: Vec<Value>,
+            writes: Vec<String>,
+            swap_on_list_call: Option<(usize, Vec<Value>)>,
+            list_calls: usize,
+        }
+        impl UsbSynthetic {
+            fn new(default: &str, sinks: Vec<Value>) -> Self {
+                Self {
+                    default: default.into(),
+                    sinks,
+                    writes: Vec::new(),
+                    swap_on_list_call: None,
+                    list_calls: 0,
+                }
+            }
+        }
+        impl Executor for UsbSynthetic {
+            fn command(&mut self, tool: &str, args: &[&str]) -> Option<String> {
+                if tool != "pactl" {
+                    return None;
+                }
+                match args {
+                    ["get-default-sink"] => Some(self.default.clone()),
+                    ["--format=json", "list", "sinks"] => {
+                        self.list_calls += 1;
+                        if let Some((trigger, replacement)) = self.swap_on_list_call.take() {
+                            if self.list_calls >= trigger {
+                                self.sinks = replacement;
+                            } else {
+                                self.swap_on_list_call = Some((trigger, replacement));
+                            }
+                        }
+                        Some(Value::Array(self.sinks.clone()).to_string())
+                    }
+                    ["set-default-sink", name] => {
+                        self.default = (*name).to_owned();
+                        self.writes.push(format!("route:{name}"));
+                        Some(String::new())
+                    }
+                    ["set-sink-mute", name, level] => {
+                        if let Some(sink) = self.sinks.iter_mut().find(|s| s["name"] == *name) {
+                            sink["mute"] = Value::Bool(*level == "1");
+                        }
+                        self.writes.push(format!("mute:{name}:{level}"));
+                        Some(String::new())
+                    }
+                    ["set-sink-volume", name, level] => {
+                        let pct: u16 = level.strip_suffix('%')?.parse().ok()?;
+                        if let Some(sink) = self.sinks.iter_mut().find(|s| s["name"] == *name) {
+                            sink["volume"] = json!({"mono": {"value_percent": format!("{pct}%")}});
+                        }
+                        self.writes.push(format!("volume:{name}:{level}"));
+                        Some(String::new())
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let speaker_sink = |volume: u16, mute: bool| {
+            json!({
+                "index": 7,
+                "name": SPEAKER_NAME,
+                "active_port": "analog-output-speaker",
+                "description": "Built-in Speakers",
+                "mute": mute,
+                "ports": [{"name": "analog-output-speaker", "availability": "yes"}],
+                "volume": {"mono": {"value_percent": format!("{volume}%")}},
+                "properties": {"device.bus": "platform", "object.serial": 10}
+            })
+        };
+        let usb_sink = |index: u32, name: &str, volume: u16, mute: bool, props: Value| {
+            json!({
+                "index": index,
+                "name": name,
+                "description": "Acme USB DAC Analog Stereo",
+                "mute": mute,
+                "volume": {"mono": {"value_percent": format!("{volume}%")}},
+                "properties": props
+            })
+        };
+        let usb_props_a = || {
+            json!({
+                "device.bus": "usb",
+                "device.vendor.id": "0x1234",
+                "device.product.id": "0x5678",
+                "device.vendor.name": "Acme",
+                "device.product.name": "USB DAC",
+                "device.bus_path": "platform-a600000.usb-usb-0:1:1.0",
+                "ID_SERIAL_SHORT": "DAC-A-001",
+                "device.serial": "Acme_USB_DAC_DAC-A-001",
+                "object.serial": 401
+            })
+        };
+        let usb_props_b_different = || {
+            json!({
+                "device.bus": "usb",
+                "device.vendor.id": "0x1234",
+                "device.product.id": "0x5678",
+                "device.vendor.name": "Acme",
+                "device.product.name": "USB DAC",
+                "device.bus_path": "platform-a600000.usb-usb-0:1:1.0",
+                "ID_SERIAL_SHORT": "DAC-B-002",
+                "device.serial": "Acme_USB_DAC_DAC-B-002",
+                "object.serial": 702
+            })
+        };
+        let usb_props_no_serial = || {
+            json!({
+                "device.bus": "usb",
+                "device.vendor.id": "0x1234",
+                "device.product.id": "0x5678",
+                "device.vendor.name": "Acme",
+                "device.product.name": "USB DAC",
+                "device.bus_path": "platform-a600000.usb-usb-0:1:1.0",
+                "sysfs.path": "/devices/platform/a600000.usb/usb1/1-1/1-1:1.0/sound/card1",
+                "device.serial": "Acme_USB_DAC",
+                "object.serial": 703
+            })
+        };
+        let prefs = || AudioUiPrefs {
+            auto_mute_on_unplug: true,
+            max_safe_volume_pct: 75,
+            ..Default::default()
+        };
+
+        // 1 & 2. A(index=41, witnessed or unwitnessed) -> built-in speaker + real absence ->
+        // B(index=72, same Pulse name, different or missing physical witness):
+        // no route, no cap-for-return, no restore, no unmute.
+        for (a_props, b_props, label) in [
+            (usb_props_a(), usb_props_b_different(), "witnessed A vs different B"),
+            (usb_props_a(), usb_props_no_serial(), "witnessed A vs unwitnessed B"),
+            (usb_props_no_serial(), usb_props_no_serial(), "unwitnessed A vs unwitnessed B"),
+        ] {
+            let mut h = Host {
+                exec: UsbSynthetic::new(
+                    USB_NAME,
+                    vec![
+                        speaker_sink(60, false),
+                        usb_sink(41, USB_NAME, 65, false, a_props),
+                    ],
+                ),
+            };
+            let obs_a = h.pulse_detailed().unwrap();
+            let dev_a = super::super::output_to_mixer_device(
+                &obs_a.audio.current,
+                obs_a.audio.volume,
+                obs_a.audio.muted,
+            );
+            let key_a = route_key_with_witness(&obs_a.audio.current.target, &obs_a.current_witness);
+            let mut guard = HeadphoneUnplugGuard::default();
+            assert_eq!(
+                guard.test_observe_with_witness(&dev_a, &key_a, 10, true, None),
+                (false, None, false),
+                "{label}: initial USB A"
+            );
+
+            // Unplug A -> built-in speakers active and protected.
+            h.exec.default = SPEAKER_NAME.into();
+            h.exec.sinks = vec![speaker_sink(90, false)];
+            let obs_sp = h.pulse_detailed().unwrap();
+            let dev_sp = super::super::output_to_mixer_device(
+                &obs_sp.audio.current,
+                obs_sp.audio.volume,
+                obs_sp.audio.muted,
+            );
+            let key_sp =
+                route_key_with_witness(&obs_sp.audio.current.target, &obs_sp.current_witness);
+            assert_eq!(
+                guard.test_observe_with_witness(&dev_sp, &key_sp, 10, true, Some(false)),
+                (true, None, false),
+                "{label}: unplug A must mute speakers"
+            );
+            let (changed, receipt) = h.protect_speakers(&key_sp, &dev_sp, true, || true, prefs);
+            assert!(changed && receipt.is_some(), "{label}: speaker protection receipt");
+            h.exec.writes.clear();
+
+            // Observe real absence window while built-in speakers are muted.
+            let obs_absent = h.pulse_detailed().unwrap();
+            let dev_sp_muted = super::super::output_to_mixer_device(
+                &obs_absent.audio.current,
+                obs_absent.audio.volume,
+                obs_absent.audio.muted,
+            );
+            assert_eq!(
+                returning_target(
+                    &obs_absent.audio.outputs,
+                    &obs_absent.witnesses,
+                    &obs_absent.audio.current.target,
+                    &dev_a,
+                    &key_a,
+                ),
+                Some(None),
+                "{label}: real absence window"
+            );
+            assert_eq!(
+                guard.test_observe_with_witness(&dev_sp_muted, &key_sp, 11, true, Some(false)),
+                (false, None, false),
+                "{label}: absence must not return"
+            );
+
+            // Plug B at index=72 with same Pulse name and high volume (135%).
+            h.exec.sinks = vec![
+                speaker_sink(75, true),
+                usb_sink(72, USB_NAME, 135, false, b_props),
+            ];
+            let obs_b_present = h.pulse_detailed().unwrap();
+            assert_eq!(
+                returning_target(
+                    &obs_b_present.audio.outputs,
+                    &obs_b_present.witnesses,
+                    &obs_b_present.audio.current.target,
+                    &dev_a,
+                    &key_a,
+                ),
+                Some(None),
+                "{label}: B must not match A"
+            );
+            assert_eq!(
+                guard.test_observe_with_witness(&dev_sp_muted, &key_sp, 11, true, Some(false)),
+                (false, None, false),
+                "{label}: guard must not queue Return for B"
+            );
+            assert!(
+                !h.restore_route(&dev_a, &key_a, &key_sp, receipt.as_ref(), || true, prefs),
+                "{label}: restore_route must refuse B"
+            );
+            assert!(
+                h.exec.writes.is_empty(),
+                "{label}: no route/cap-for-return/restore/unmute writes for B"
+            );
+
+            // Even if OS auto-switches default to B, guard must not emit ReplugPlan.
+            h.exec.default = USB_NAME.into();
+            let obs_b_default = h.pulse_detailed().unwrap();
+            let dev_b = super::super::output_to_mixer_device(
+                &obs_b_default.audio.current,
+                obs_b_default.audio.volume,
+                obs_b_default.audio.muted,
+            );
+            let key_b = route_key_with_witness(
+                &obs_b_default.audio.current.target,
+                &obs_b_default.current_witness,
+            );
+            assert_eq!(
+                guard.test_observe_with_witness(&dev_b, &key_b, 11, true, None),
+                (false, None, false),
+                "{label}: OS-selected B must not trigger replug restore"
+            );
+            assert!(h.exec.writes.is_empty(), "{label}: still no writes on B");
+        }
+
+        // 3. Same verifiable A returns from index 41 -> 85, plus transient duplicate rows,
+        // late A receipt, and real manual re-selection control.
+        let mut h = Host {
+            exec: UsbSynthetic::new(
+                USB_NAME,
+                vec![
+                    speaker_sink(60, false),
+                    usb_sink(41, USB_NAME, 65, false, usb_props_a()),
+                ],
+            ),
+        };
+        let obs_a = h.pulse_detailed().unwrap();
+        let dev_a = super::super::output_to_mixer_device(
+            &obs_a.audio.current,
+            obs_a.audio.volume,
+            obs_a.audio.muted,
+        );
+        let key_a = route_key_with_witness(&obs_a.audio.current.target, &obs_a.current_witness);
+        let mut guard = HeadphoneUnplugGuard::default();
+        assert_eq!(
+            guard.test_observe_with_witness(&dev_a, &key_a, 20, true, None),
+            (false, None, false)
+        );
+
+        // Unplug A -> speaker protected.
+        h.exec.default = SPEAKER_NAME.into();
+        h.exec.sinks = vec![speaker_sink(90, false)];
+        let obs_sp = h.pulse_detailed().unwrap();
+        let dev_sp = super::super::output_to_mixer_device(
+            &obs_sp.audio.current,
+            obs_sp.audio.volume,
+            obs_sp.audio.muted,
+        );
+        let key_sp = route_key_with_witness(&obs_sp.audio.current.target, &obs_sp.current_witness);
+        assert_eq!(
+            guard.test_observe_with_witness(&dev_sp, &key_sp, 20, true, Some(false)),
+            (true, None, false)
+        );
+        let (changed, receipt) = h.protect_speakers(&key_sp, &dev_sp, true, || true, prefs);
+        assert!(changed && receipt.is_some());
+        h.exec.writes.clear();
+
+        // Real absence window.
+        let obs_absent = h.pulse_detailed().unwrap();
+        let dev_sp_muted = super::super::output_to_mixer_device(
+            &obs_absent.audio.current,
+            obs_absent.audio.volume,
+            obs_absent.audio.muted,
+        );
+        assert_eq!(
+            guard.test_observe_with_witness(&dev_sp_muted, &key_sp, 21, true, Some(false)),
+            (false, None, false)
+        );
+
+        // Transient duplicate rows with same USB physical witness A -> ambiguous (None),
+        // must neither route nor cap.
+        h.exec.sinks = vec![
+            speaker_sink(75, true),
+            usb_sink(85, USB_NAME, 130, false, usb_props_a()),
+            usb_sink(86, "alsa_output.usb-Acme_DAC-01.analog-stereo", 130, false, usb_props_a()),
+        ];
+        let obs_dup = h.pulse_detailed().unwrap();
+        assert_eq!(
+            returning_target(
+                &obs_dup.audio.outputs,
+                &obs_dup.witnesses,
+                &obs_dup.audio.current.target,
+                &dev_a,
+                &key_a,
+            ),
+            None,
+            "transient duplicate witness rows must be ambiguous"
+        );
+        assert_eq!(
+            guard.test_observe_with_witness(&dev_sp_muted, &key_sp, 21, true, None),
+            (false, None, false)
+        );
+        assert!(!h.restore_route(&dev_a, &key_a, &key_sp, receipt.as_ref(), || true, prefs));
+        assert!(h.exec.writes.is_empty());
+
+        // Late / stale A receipt (fresh == false, or no owned mute receipt, or mid-flight swap to B).
+        h.exec.sinks = vec![
+            speaker_sink(75, true),
+            usb_sink(85, USB_NAME, 130, false, usb_props_a()),
+        ];
+        assert!(!h.restore_route(&dev_a, &key_a, &key_sp, receipt.as_ref(), || false, prefs));
+        assert!(!h.restore_route(&dev_a, &key_a, &key_sp, None, || true, prefs));
+        assert!(h.exec.writes.is_empty());
+
+        // Mid-flight swap: A@85 vanishes and B@72 takes its name before closing check -> no route!
+        h.exec.list_calls = 0;
+        h.exec.swap_on_list_call = Some((
+            3,
+            vec![
+                speaker_sink(75, true),
+                usb_sink(72, USB_NAME, 75, false, usb_props_b_different()),
+            ],
+        ));
+        h.exec.sinks = vec![
+            speaker_sink(75, true),
+            usb_sink(85, USB_NAME, 70, false, usb_props_a()),
+        ];
+        assert!(!h.restore_route(&dev_a, &key_a, &key_sp, receipt.as_ref(), || true, prefs));
+        assert!(
+            !h.exec.writes.iter().any(|w| w.starts_with("route:")),
+            "late A receipt must not route after B replaces A"
+        );
+        h.exec.writes.clear();
+        h.exec.swap_on_list_call = None;
+
+        // Legitimate same A returns uniquely at index 85 with volume 130% (> 75% ceiling).
+        h.exec.sinks = vec![
+            speaker_sink(75, true),
+            usb_sink(85, USB_NAME, 130, false, usb_props_a()),
+        ];
+        let obs_a_back = h.pulse_detailed().unwrap();
+        let returned = returning_target(
+            &obs_a_back.audio.outputs,
+            &obs_a_back.witnesses,
+            &obs_a_back.audio.current.target,
+            &dev_a,
+            &key_a,
+        );
+        assert_eq!(
+            returned,
+            Some(Some(Target::Pulse { name: USB_NAME.into(), index: 85 }))
+        );
+        assert_eq!(
+            guard.test_observe_with_witness(&dev_sp_muted, &key_sp, 21, true, Some(true)),
+            (false, None, true)
+        );
+        assert!(h.restore_route(&dev_a, &key_a, &key_sp, receipt.as_ref(), || true, prefs));
+        assert_eq!(
+            h.exec.writes,
+            [format!("volume:{USB_NAME}:75%"), format!("route:{USB_NAME}")]
+        );
+        h.exec.writes.clear();
+
+        // Next default observation confirms A@85 -> guard emits ReplugPlan, independent USB stays un-unmuted.
+        let obs_a_active = h.pulse_detailed().unwrap();
+        let dev_a_active = super::super::output_to_mixer_device(
+            &obs_a_active.audio.current,
+            obs_a_active.audio.volume,
+            obs_a_active.audio.muted,
+        );
+        let key_a_active = route_key_with_witness(
+            &obs_a_active.audio.current.target,
+            &obs_a_active.current_witness,
+        );
+        let (_, plan, _) = guard.test_observe_with_witness(&dev_a_active, &key_a_active, 22, true, None);
+        let plan = plan.expect("same physical USB A must produce ReplugPlan");
+        assert!(!h.restore_replug(&plan, receipt.as_ref(), || true, prefs));
+        assert!(h.exec.writes.is_empty(), "already at safe 75% and not muted");
+
+        // Real manual re-selection control: user explicitly selects unwitnessed B@72.
+        h.exec.default = SPEAKER_NAME.into();
+        h.exec.sinks = vec![
+            speaker_sink(75, true),
+            usb_sink(72, USB_NAME, 70, false, usb_props_no_serial()),
+        ];
+        let target_b = Target::Pulse { name: USB_NAME.into(), index: 72 };
+        assert!(h.select(&target_b));
+        assert_eq!(h.exec.writes, [format!("route:{USB_NAME}")]);
+        assert_eq!(h.exec.default, USB_NAME);
+    }
 }
 
 impl Live {
@@ -1015,12 +1512,165 @@ fn label(desc: Option<&str>, name: &str) -> String {
     super::super::friendly_audio_sink_name(desc, name)
 }
 
-fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
+fn norm_usb_token(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut sep = true;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            sep = false;
+        } else if !sep {
+            out.push('_');
+            sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+fn valid_usb_serial_token(raw: &str) -> bool {
+    if raw.is_empty() || raw.len() > 128 || raw.chars().any(char::is_control) {
+        return false;
+    }
+    if !raw.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return false;
+    }
+    if raw.chars().all(|c| matches!(c, '0' | 'f' | 'F' | '-' | '_' | ':' | ' ')) {
+        return false;
+    }
+    let low = raw.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "none" | "null" | "unknown" | "n/a" | "na" | "default" | "generic"
+            | "usb" | "audio" | "serial" | "0x0" | "0x0000" | "undefined" | "empty"
+    )
+}
+
+fn normalize_usb_hex_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    (!hex.is_empty() && hex.len() <= 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+// Extract a cross-replug physical USB witness from Pulse/PipeWire sink
+// properties. Sink names, vendor/product models, USB port paths, display
+// descriptions and ephemeral object.serial values are never unique hardware
+// identity across distinct units of the same model.
+fn pulse_usb_physical_witness(sink: &serde_json::Value, name: &str) -> Option<String> {
+    if !name.starts_with("alsa_output.usb-") {
+        return None;
+    }
+    let props = sink.get("properties")?.as_object()?;
+    if let Some(bus) = props.get("device.bus") {
+        if !bus.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("usb")) {
+            return None;
+        }
+    }
+    let object_serial = props.get("object.serial").and_then(|v| {
+        v.as_str()
+            .map(|s| s.trim().to_owned())
+            .or_else(|| v.as_u64().map(|n| n.to_string()))
+    });
+    let mut non_identity = Vec::new();
+    for key in [
+        "device.bus_path",
+        "device.bus-path",
+        "device.bus-id",
+        "sysfs.path",
+        "device.string",
+        "alsa.id",
+        "alsa.name",
+        "alsa.card_name",
+        "alsa.long_card_name",
+        "device.description",
+        "device.product.name",
+        "device.vendor.name",
+        "node.name",
+        "node.description",
+    ] {
+        if let Some(val) = props.get(key).and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+            non_identity.push(val.to_owned());
+        }
+    }
+    if let Some(desc) = sink.get("description").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        non_identity.push(desc.to_owned());
+    }
+    if let (Some(vendor), Some(product)) = (
+        props.get("device.vendor.name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+        props.get("device.product.name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        non_identity.push(format!("{vendor}_{product}"));
+    }
+    let norm_name = norm_usb_token(name);
+    let conflicts = |candidate: &str, check_desc_prefix: bool| -> bool {
+        let norm = norm_usb_token(candidate);
+        if norm.is_empty() || norm == norm_name || object_serial.as_deref() == Some(candidate) {
+            return true;
+        }
+        let prefix = format!("{norm}_");
+        non_identity.iter().any(|field| {
+            let nf = norm_usb_token(field);
+            !nf.is_empty() && (nf == norm || (check_desc_prefix && nf.starts_with(&prefix)))
+        })
+    };
+
+    let explicit_keys = [
+        "ID_SERIAL_SHORT",
+        "usb.serial",
+        "device.serial.short",
+        "api.alsa.usb.serial",
+    ];
+    let serial = if let Some(key) = explicit_keys.iter().find(|k| props.contains_key(**k)) {
+        let raw = props.get(*key)?.as_str()?.trim();
+        if !valid_usb_serial_token(raw) || conflicts(raw, false) {
+            return None;
+        }
+        raw
+    } else {
+        let raw = props.get("device.serial")?.as_str()?.trim();
+        if !valid_usb_serial_token(raw) || conflicts(raw, true) {
+            return None;
+        }
+        raw
+    };
+
+    let vid = match props.get("device.vendor.id") {
+        None => None,
+        Some(v) => Some(normalize_usb_hex_id(v.as_str()?)?),
+    };
+    let pid = match props.get("device.product.id") {
+        None => None,
+        Some(v) => Some(normalize_usb_hex_id(v.as_str()?)?),
+    };
+    let mut witness = String::new();
+    if let Some(v) = vid {
+        witness.push_str("vid=");
+        witness.push_str(&v);
+        witness.push(':');
+    }
+    if let Some(p) = pid {
+        witness.push_str("pid=");
+        witness.push_str(&p);
+        witness.push(':');
+    }
+    witness.push_str("sn=");
+    witness.push_str(serial);
+    Some(witness)
+}
+
+fn pulse_snapshot_detailed(default: &str, json: &str) -> Option<AudioObservation> {
     let sinks: serde_json::Value = serde_json::from_str(json).ok()?;
-    let mut outputs = vec![];
+    let mut staged = vec![];
     let mut active = None;
     let mut names = std::collections::HashSet::new();
     let mut indices = std::collections::HashSet::new();
+    let mut witness_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for sink in sinks.as_array()? {
         let name = sink.get("name")?.as_str()?;
         if !sane_name(name) {
@@ -1029,6 +1679,10 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
         let index = u32::try_from(sink.get("index")?.as_u64()?).ok()?;
         if !names.insert(name) || !indices.insert(index) {
             return None;
+        }
+        let raw_witness = pulse_usb_physical_witness(sink, name);
+        if let Some(ref token) = raw_witness {
+            *witness_counts.entry(token.clone()).or_insert(0) += 1;
         }
         let sink_desc = sink.get("description").and_then(|v| v.as_str());
         let target = match sink.get("active_port") {
@@ -1082,13 +1736,13 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
                     current_output = item.clone();
                     found_active = true;
                 }
-                outputs.push(item);
+                staged.push((item, raw_witness.clone()));
             }
             if !found_active {
-                outputs.push(fallback_output);
+                staged.push((fallback_output, raw_witness.clone()));
             }
         } else {
-            outputs.push(fallback_output);
+            staged.push((fallback_output, raw_witness.clone()));
         }
         if name == default {
             if active.is_some() {
@@ -1103,11 +1757,38 @@ fn pulse_snapshot(default: &str, json: &str) -> Option<Audio> {
                 )?;
                 volume = Some(volume.unwrap_or(0).max(v));
             }
-            active = Some((current_output, volume?, muted));
+            active = Some((current_output, raw_witness, volume?, muted));
         }
     }
-    let (current, volume, muted) = active?;
-    Some(Audio { current, outputs, volume, muted })
+    let resolve = |target: &Target, raw: Option<String>| -> PhysicalWitness {
+        let Some(base) = raw else {
+            return PhysicalWitness::None;
+        };
+        let ambiguous = witness_counts.get(&base).copied().unwrap_or(0) > 1;
+        let full = match target {
+            Target::PulsePort { port, .. } => format!("{base}:port={port}"),
+            _ => base,
+        };
+        if ambiguous {
+            PhysicalWitness::Ambiguous(full)
+        } else {
+            PhysicalWitness::Unique(full)
+        }
+    };
+    let (current, current_raw, volume, muted) = active?;
+    let current_witness = resolve(&current.target, current_raw);
+    let mut outputs = Vec::with_capacity(staged.len());
+    let mut witnesses = Vec::with_capacity(staged.len());
+    for (item, raw) in staged {
+        let w = resolve(&item.target, raw);
+        outputs.push(item);
+        witnesses.push(w);
+    }
+    Some(AudioObservation {
+        audio: Audio { current, outputs, volume, muted },
+        current_witness,
+        witnesses,
+    })
 }
 
 fn wire_output(text: &str) -> Option<Output> {
@@ -1432,7 +2113,7 @@ impl<E: Executor> Host<E> {
         if self.exec.track_output_policy() { settings_output_epoch() } else { 0 }
     }
 
-    fn pinned_qam_pulse(&mut self) -> Option<(Audio, super::QamPulseRoute)> {
+    fn pinned_qam_pulse_detailed(&mut self) -> Option<(AudioObservation, super::QamPulseRoute)> {
         use super::super::audio_mixer::{self, SettingsAudioServer};
         let sampled_at = Instant::now();
         let epoch = self.qam_pulse_epoch();
@@ -1451,15 +2132,19 @@ impl<E: Executor> Host<E> {
         }
         let server = SettingsAudioServer { cookie, socket_device: dev, socket_inode: ino };
         let sinks = qam_pulse_sinks(&raw, server)?;
-        let audio = pulse_snapshot(default, &raw)?;
-        let route = super::QamPulseRoute { peer, server, epoch, sampled_at, current: audio.current.target.clone(), sinks };
+        let obs = pulse_snapshot_detailed(default, &raw)?;
+        let route = super::QamPulseRoute { peer, server, epoch, sampled_at, current: obs.audio.current.target.clone(), sinks };
         let source = route.endpoint(&route.current)?;
         let current_port = match &route.current {
             Target::PulsePort { port, .. } => Some(port),
             Target::Pulse { .. } => None,
             Target::Wire { .. } => return None,
         };
-        (source.active_port.as_ref() == current_port).then_some((audio, route))
+        (source.active_port.as_ref() == current_port).then_some((obs, route))
+    }
+
+    fn pinned_qam_pulse(&mut self) -> Option<(Audio, super::QamPulseRoute)> {
+        self.pinned_qam_pulse_detailed().map(|(obs, route)| (obs.audio, route))
     }
 
     fn qam_pulse_peer_is(&self, switch: &super::QamPulseSwitch) -> bool {
@@ -1602,7 +2287,7 @@ impl<E: Executor> Host<E> {
     /// Only Settings' slow, read-only request uses the pinned local peer
     /// and exact JSON row for both managed Audio and its stronger evidence.
     /// Never equate a Wire numeric node id with a Pulse index.
-    fn pinned_settings_output(&mut self) -> Option<(Audio,super::SettingsOutputWitness)> {
+    fn pinned_settings_output(&mut self) -> Option<(AudioObservation,super::SettingsOutputWitness)> {
         use super::super::audio_mixer::{self,SettingsAudioKind,SettingsAudioServer};
         let epoch=settings_output_epoch();
         let (peer,dev,ino)=settings_output_peer()?;
@@ -1620,36 +2305,44 @@ impl<E: Executor> Host<E> {
         let node=defaults.next()?;
         if defaults.next().is_some(){return None;}
         let port=super::Controls::settings_output_port(&raw,&node.target)?;
-        let audio=pulse_snapshot(default,&raw)?;
-        let same=match (&audio.current.target,&port) {
+        let obs=pulse_snapshot_detailed(default,&raw)?;
+        let same=match (&obs.audio.current.target,&port) {
             (Target::Pulse{name,index},None)=>name==&node.target.name && *index==node.target.index,
             (Target::PulsePort{name,index,port:active},Some(port))=>
                 name==&node.target.name && *index==node.target.index && active==port,
             _=>false,
         };
-        if !same || node.volume.map(u16::from)!=Some(audio.volume) || node.mute!=Some(audio.muted)
+        if !same || node.volume.map(u16::from)!=Some(obs.audio.volume) || node.mute!=Some(obs.audio.muted)
             || settings_output_epoch()!=epoch {return None;}
         let observed_at=Instant::now();
         let proof=super::SettingsOutputWitness{target:node.target.clone(),port,
-            managed:audio.current.target.clone(),host_epoch:epoch,observed_at};
-        Some((audio,proof))
+            managed:obs.audio.current.target.clone(),host_epoch:epoch,observed_at};
+        Some((obs,proof))
     }
 
-    fn pulse(&mut self) -> Option<Audio> {
+    fn pulse_detailed(&mut self) -> Option<AudioObservation> {
         let before = self.exec.command("pactl", &["get-default-sink"])?;
         let default = before.trim();
         if !sane_name(default) {
             return None;
         }
-        let audio = match self.exec.command("pactl", &["--format=json", "list", "sinks"]) {
-            Some(data) => pulse_snapshot(default, &data),
-            None => self.pulse_text(default),
+        let obs = match self.exec.command("pactl", &["--format=json", "list", "sinks"]) {
+            Some(data) => pulse_snapshot_detailed(default, &data),
+            None => self.pulse_text(default).map(AudioObservation::unwitnessed),
         };
         let after = self.exec.command("pactl", &["get-default-sink"])?;
         if default != after.trim() {
             return None;
         }
-        audio
+        obs
+    }
+
+    fn pulse(&mut self) -> Option<Audio> {
+        self.pulse_detailed().map(|obs| obs.audio)
+    }
+
+    fn wire_detailed(&mut self) -> Option<AudioObservation> {
+        self.wire().map(AudioObservation::unwitnessed)
     }
 
     fn wire_choices(&mut self, current: &Output) -> Option<Vec<Output>> {
@@ -3157,21 +3850,25 @@ impl<E: Executor> Backend for Host<E> {
     }
     fn audio(&mut self) -> Option<Audio> {
         let epoch = OUTPUT_EPOCH.load(Ordering::Acquire);
-        let audio = self.pulse().or_else(|| self.wire());
+        let obs = self.pulse_detailed().or_else(|| self.wire_detailed());
         if self.exec.track_output_policy() {
-            OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = audio.as_ref()
+            OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = obs.as_ref()
                 .filter(|_| epoch == OUTPUT_EPOCH.load(Ordering::Acquire))
-                .map(|a| RouteSample {
-                    active: super::output_to_mixer_device(&a.current, a.volume, a.muted),
-                    target: a.current.target.clone(), inventory: a.outputs.clone(), epoch,
+                .map(|o| RouteSample {
+                    active: super::output_to_mixer_device(&o.audio.current, o.audio.volume, o.audio.muted),
+                    target: o.audio.current.target.clone(),
+                    target_witness: o.current_witness.clone(),
+                    inventory: o.audio.outputs.clone(),
+                    witnesses: o.witnesses.clone(),
+                    epoch,
                 }));
         }
-        audio
+        obs.map(|o| o.audio)
     }
     fn qam_pulse_read(&mut self) -> (Option<Audio>, Option<super::QamPulseRoute>) {
         // Join the scoped, pinned graph to the same default daemon used by
         // ordinary output readback before publishing it to the existing UI.
-        if let Some((audio, proof)) = self.pinned_qam_pulse()
+        if let Some((obs, proof)) = self.pinned_qam_pulse_detailed()
             && self.exec.command("pactl", &["info"]).as_deref()
                 .and_then(super::super::audio_mixer::settings_audio_server_info)
                 .is_some_and(|(cookie, default, _)| cookie == proof.server.cookie
@@ -3180,11 +3877,15 @@ impl<E: Executor> Backend for Host<E> {
         {
             if self.exec.track_output_policy() {
                 OUTPUT_SAMPLE.with(|sample| *sample.borrow_mut() = Some(RouteSample {
-                    active: super::output_to_mixer_device(&audio.current, audio.volume, audio.muted),
-                    target: audio.current.target.clone(), inventory: audio.outputs.clone(), epoch: proof.epoch,
+                    active: super::output_to_mixer_device(&obs.audio.current, obs.audio.volume, obs.audio.muted),
+                    target: obs.audio.current.target.clone(),
+                    target_witness: obs.current_witness,
+                    inventory: obs.audio.outputs.clone(),
+                    witnesses: obs.witnesses,
+                    epoch: proof.epoch,
                 }));
             }
-            return (Some(audio), Some(proof));
+            return (Some(obs.audio), Some(proof));
         }
         (self.audio(), None)
     }
@@ -3196,13 +3897,17 @@ impl<E: Executor> Backend for Host<E> {
     }
 
     fn settings_audio_read(&mut self) -> (Option<Audio>,Option<super::SettingsOutputWitness>) {
-        if self.exec.track_output_policy() && let Some((audio,proof))=self.pinned_settings_output()
+        if self.exec.track_output_policy() && let Some((obs,proof))=self.pinned_settings_output()
             && settings_output_epoch()==proof.host_epoch
         {
             OUTPUT_SAMPLE.with(|sample|*sample.borrow_mut()=Some(RouteSample{
-                active:super::output_to_mixer_device(&audio.current,audio.volume,audio.muted),
-                target:audio.current.target.clone(),inventory:audio.outputs.clone(),epoch:proof.host_epoch}));
-            return (Some(audio),Some(proof));
+                active:super::output_to_mixer_device(&obs.audio.current,obs.audio.volume,obs.audio.muted),
+                target:obs.audio.current.target.clone(),
+                target_witness:obs.current_witness,
+                inventory:obs.audio.outputs.clone(),
+                witnesses:obs.witnesses,
+                epoch:proof.host_epoch}));
+            return (Some(obs.audio),Some(proof));
         }
         // Preserve the existing ordinary read/fallback for other controls.
         // An unsupported or unproved namespace carries no Settings authority.
