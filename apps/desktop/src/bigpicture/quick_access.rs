@@ -2298,6 +2298,8 @@ impl SectionState {
         }
         self.scroll.reveal(row.top(), row.bottom(), view, STEAM_QAM_REVEAL_MARGIN * scale);
         self.scroll.clamp(height, view);
+        // This was an intentional reveal, not a continuation of the prior pan.
+        self.steam_manual_row = None;
         true
     }
 
@@ -9402,8 +9404,13 @@ fn show_with_geometry(
     let actual_aperture = viewport.intersect(body_ui.clip_rect()).intersect(body_ui.painter().clip_rect());
     let stock_owner = stock_owner.filter(|_| actual_aperture.is_finite() && actual_aperture.is_positive());
     let pan_viewport = if stock_owner.is_some() { actual_aperture } else { viewport };
+    let pan_inset = (pan_viewport.top() - viewport.top()).max(0.0);
     let (pan_manual, pan_blocked) = drawer.stock_pan.frame(&body_ui, &mut section.focus, &mut section.scroll, body_clip, stock_owner);
     let manual_scroll = !perf_owner_changed && !native_recalling && !settings_recalling && (pan_manual || input.stick != 0.0 || wheel_in_body);
+    // Stock pan marks even an unshifted primary down/up as manual to stop
+    // focus following the finger. Only a real/drained pan, wheel or stick
+    // is a scroll fence for the Performance edit receipt.
+    let perf_scroll_gesture = pan_blocked || input.stick != 0.0 || wheel_in_body;
     let mut pending_row_reveal = None;
     let mut revealed_row_focused = false;
     let body_active = qam_body_input_active(&mut body_ui, active, pan_blocked || body_input_blocked || !scoped_input_active || perf_owner_changed);
@@ -9782,13 +9789,19 @@ fn show_with_geometry(
                     .with((s.to_bits(), ppp.to_bits(), rows.ui.ctx().viewport_id()));
                     let settled = rows.active && !animating && modal_clear && !native_recalling
                         && bp.shortcut_picker.is_none() && !f.app.exiting && !preset_owns_frame
-                        && drawer.tab_motion.slide.is_none() && !manual_scroll
+                        && drawer.tab_motion.slide.is_none() && !perf_scroll_gesture
                         && section.scroll.pos == section.scroll.target
                         && rows.ui.opacity() >= 0.99;
                     let repeated_a = rows.ui.input(|i| i.raw.events.iter().any(|e| matches!(e,
                         egui::Event::Key { key: egui::Key::Enter | egui::Key::Space,
                             pressed: true, repeat: true, .. })));
-                    let mut edit_input = QamPerfEditInput::from_pending(&input, settled, prev_focus, repeated_a);
+                    let mut edit_input = QamPerfEditInput::from_pending(
+                        &input, settled && !manual_scroll, prev_focus, repeated_a,
+                    );
+                    // An unshifted stock-row tap still has to prove the same
+                    // complete geometry on down/up. Do not reopen sliders,
+                    // destructive reset, or directional writes during a hold.
+                    edit_input.stock_row_tap = settled && pan_manual && !input.block_activate;
                     // The independent Odin drawer has a different context
                     // and bridge queue; it cannot borrow the ROOT SDL proof.
                     edit_input.track_pad = !drawer_surface;
@@ -9889,7 +9902,7 @@ fn show_with_geometry(
                 if steam_skin
                     && let Some((id, rect)) = end_qam_perf_edits(rows.ui.ctx())
                 {
-                    pending_row_reveal = Some((id, rect.translate(vec2(0.0, -top))));
+                    pending_row_reveal = Some((id, rect.translate(vec2(0.0, -top - pan_inset))));
                 }
                 close_performance
             }
@@ -10082,7 +10095,7 @@ fn show_with_geometry(
         drawer.steam_recording.cancel_review(f.app);
     }
     let height = rows.y - top + if steam_skin { STEAM_QAM_BOTTOM_SPACE * s } else { 16.0 * s };
-    let pan_height = (height - (pan_viewport.top()-viewport.top()).max(0.0)).max(0.0);
+    let pan_height = (height - pan_inset).max(0.0);
     if stock_owner.is_some() { drawer.stock_pan.measured(pan_height); }
     if !close && bp.active && bp.page_focus_epoch == motion_epoch && let Some(wait) = rail_icon_wake {
         ui.ctx().request_repaint_after(wait);
@@ -10217,10 +10230,11 @@ fn show_with_geometry(
         }
         ui.ctx().request_repaint();
     }
-    let did_reveal = steam_skin && body_active && !close && !manual_scroll && !native_recalling && !settings_recalling && !ui.ctx().will_discard()
+    let did_reveal = steam_skin && body_active && !close && !perf_scroll_gesture
+        && !native_recalling && !settings_recalling && !ui.ctx().will_discard()
         && pending_row_reveal.is_some_and(|(_id, row)| {
             let target = section.scroll.target;
-            let accepted = section.reveal_pending_steam_row(viewport, height, s, row);
+            let accepted = section.reveal_pending_steam_row(pan_viewport, pan_height, s, row);
             if accepted && section.scroll.target != target {
                 ui.ctx().request_repaint();
             }
@@ -11458,6 +11472,7 @@ struct QamPerfEditInput {
     focus: Option<Id>,
     a: bool,
     touch: bool,
+    stock_row_tap: bool,
     track_pad: bool,
     pad_dir: Option<Dir>,
     pad_boundary: bool,
@@ -11473,6 +11488,7 @@ impl QamPerfEditInput {
             focus,
             a: input.press && !input.block_activate && input.dir.is_none() && !repeated_a,
             touch: !input.block_activate,
+            stock_row_tap: false,
             track_pad: false,
             pad_dir: input.dir.filter(|d| input.dir_from_pad && matches!(d, Dir::Left | Dir::Right)),
             pad_boundary: input.fps_navigation_boundary,
@@ -11777,7 +11793,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
     let reset = item == qa_id("perf-profile-reset");
     let reset_surface = !reset || (rows.ui.is_visible() && super::handoff::focused(ctx));
     let now = ctx.cumulative_frame_nr();
-    let (number, capture_owner, field, stable, touch_enabled, wake, a, delta, prior_contact) = ctx.data_mut(|data| {
+    let (number, capture_owner, field, stable, touch_enabled, wake, accept_pad, a, delta, prior_contact) = ctx.data_mut(|data| {
         let gate = data.get_temp_mut_or_default::<QamPerfEditGate>(qam_perf_edit_key());
         let frame = gate.current.as_mut()?;
         // The field paint intentionally bleeds past the pane by one scaled
@@ -11791,7 +11807,8 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let is_color = item == qa_id("display-color-preset");
         let is_gpu = is_gpu_perf_edit(item);
         let is_half_rate = is_half_rate_perf_edit(item);
-        let eligible = full && frame.input.eligible && !discard && reset_surface
+        let stock_row_tap = frame.input.stock_row_tap && is_stock_performance_switch(item);
+        let eligible = full && (frame.input.eligible || stock_row_tap) && !discard && reset_surface
             && (!reset || (frame.number == now && frame.profile.is_some_and(|(_, basic, _)| !basic)))
             && (!is_half_rate || frame.half_rate_proof.is_some())
             && (!is_color || frame.color_revision.is_some())
@@ -11811,7 +11828,9 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let focused = hit.focused && frame.input.focus == Some(item);
         let a = frame.input.a && focused && hit.activated && !clicked;
         let delta = if focused && !frame.input.a { step.for_item(item, false) } else { 0 };
-        if a && !full && rows.active && !discard {
+        // An explicit action on a clipped control only brings it into view.
+        // It never becomes a write or carries into the next settled paint.
+        if !full && enabled && !discard && (a || (primary && frame.input.touch) || delta != 0) {
             gate.reveal = Some((item, field));
         }
         let wake = eligible && !stable && (hit.focused || clicked || down);
@@ -11819,7 +11838,8 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
         let owner = if is_color { owner.with(frame.color_revision) } else { owner };
         let owner = if is_half_rate { owner.with(frame.half_rate_proof) } else { owner };
         Some((frame.number, owner, field, stable,
-            frame.input.touch, wake, a, delta, gate.previous.as_ref().and_then(|f| f.reset_contact)))
+            frame.input.touch, wake, frame.input.eligible, a, delta,
+            gate.previous.as_ref().and_then(|f| f.reset_contact)))
     })?;
     if wake {
         ctx.request_repaint();
@@ -11845,7 +11865,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
             rows.ui, capture_owner, field, clip, stable && touch_enabled, primary, down,
         ).0
     };
-    if !stable || !(a || touch || delta != 0) {
+    if !stable || !(touch || (accept_pad && (a || delta != 0))) {
         return Some(0);
     }
     Some(ctx.data_mut(|data| {
@@ -11854,7 +11874,7 @@ fn qam_perf_row_edit(rows: &DrawerRows<'_>, step: Step, item: Id, rect: Rect, hi
             return 0;
         }
         gate.used_frame = Some(number);
-        if delta != 0 { delta } else { 2 }
+        if accept_pad && delta != 0 { delta } else { 2 }
     }))
 }
 
@@ -23993,7 +24013,7 @@ fn w52_launcher_performance_previews_gpu_above_footer_and_reveals_whole_switch_o
         let mut drawer = QuickAccess::new(0.0, Section::Performance);
         let state = &mut drawer.sections[Section::Performance.index()];
         state.focus.current = Some(previous);
-        for frame in 0..3 {
+        for frame in 0..4 {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(full), ..Default::default() }, |ui| {
                 let page = clipped_child(ui, view, view);
                 state.focus.begin_drawer(&page, (frame == 1).then_some(Dir::Down), false, |_| false, false);
@@ -24023,24 +24043,221 @@ fn w52_launcher_performance_previews_gpu_above_footer_and_reveals_whole_switch_o
                     state.reveal_steam_row(view, height, s, false, None);
                     scroll_body(&page, &state.focus, &mut state.scroll, view, height, 0.0, true);
                 }
-                if frame == 2 {
+                if frame >= 2 {
                     let row = state.focus.focused().unwrap().0;
                     assert!(row.top() >= view.top());
                     assert!(row.bottom() <= view.bottom() - STEAM_QAM_FADE * s);
                 }
             });
             crate::test_textures::finish_frame(&ctx, &mut out);
-            if frame == 2 || (frame == 0 && auto_view && pct == 100) {
+            if frame >= 2 || (frame == 0 && auto_view && pct == 100) {
                 let (ink, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
                     egui::Shape::Text(text) if text.galley.text() == "手动 GPU 频率" =>
                         Some((shape.shape.visual_bounding_rect(), shape.clip_rect)),
                     _ => None,
                 }).expect("GPU label painted");
                 assert!(clip.bottom() <= body.bottom() && clip.contains(ink.center()));
-                if frame == 2 {
+                if frame >= 2 {
                     assert!(view.contains_rect(ink));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m31n_clipped_perf_manual_gpu_click_step_touch_and_150_reveal() {
+    use super::{focus::QamStockPan, steam_skin_switch::ActiveSkin};
+    use egui::{Event, Modifiers, PointerButton, RawInput, TouchPhase};
+
+    #[derive(Clone, Copy)]
+    struct Observed {
+        row: Rect,
+        focus: Option<Id>,
+        by_pointer: bool,
+        scroll: f32,
+        revealed: bool,
+        manual: bool,
+        blocked: bool,
+        edit: Option<bool>,
+        step: i32,
+    }
+
+    let full = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+    let body = Rect::from_min_max(pos2(0.0, 57.0), pos2(1920.0, 1021.0));
+    let button = |pos, pressed| Event::PointerButton {
+        pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE,
+    };
+    let touch = |phase, pos| Event::Touch {
+        device_id: egui::TouchDeviceId(5), id: egui::TouchId(7), phase, pos, force: None,
+    };
+    let gpu = qa_id("perf-manual-gpu");
+    let tearing = qa_id("perf-profile-tearing");
+    let tab = SteamRailTab::Performance.tab_id();
+    let prior = qa_id("m31n-preceding-row");
+
+    for (auto_view, pct) in [(true, 100), (true, 150), (false, 150)] {
+        let (layout, s) = rail::LauncherQamFrame { full, body, picture_scale: 1.5, auto_view }
+            .layout(1.0, pct, false, 1.0);
+        let (base, _) = qam_body_viewport(
+            layout.content_pane, body.bottom(), layout.viewport.top(), 0.0, s, true,
+        );
+        let view = steam_body_viewport(base, layout, true);
+        assert_eq!(view.bottom(), body.bottom(), "keep the idle edge preview");
+        let aperture = Rect::from_min_max(
+            pos2(view.left(), view.top() + 6.0 * s),
+            pos2(view.right(), view.bottom() - 4.0 * s),
+        );
+        let inset = aperture.top() - view.top();
+        let idle_y = aperture.bottom() - 22.0 * s;
+        let fully_revealed = |row: Rect| {
+            row.top() >= aperture.top() - 0.01
+                && row.bottom() <= aperture.bottom() - STEAM_QAM_FADE * s + 0.01
+        };
+
+        for (item, icon, label) in [
+            (gpu, icons::CLOCK, "手动 GPU 频率"),
+            (gpu, icons::CLOCK, "Manual GPU clock"),
+            (tearing, icons::SWAP, "允许撕裂"),
+            (tearing, icons::SWAP, "Allow tearing"),
+        ] {
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+            paint::set_reduced_motion_ctx(&ctx, true);
+            let theme = Theme::daylight();
+            let owner = Id::new(("m31n-perf-aperture", item));
+            let mut state = SectionState::default();
+            state.focus.current = Some(prior);
+            let mut pan = QamStockPan::default();
+            let mut time = 1.0;
+            let mut on = false;
+            let mut frame = |events: Vec<Event>, dir: Option<Dir>| {
+                time += 1.0 / 60.0;
+                let mut seen = None;
+                let mut out = ctx.run_ui(RawInput {
+                    screen_rect: Some(full), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    let (prev, step, _) = begin_quick_access_focus(ui, &mut state.focus, true,
+                        rail::RailInput { preferred_entry: &[prior], visible_tabs: &[tab],
+                            active_tab: tab, decky_subpage: false, dir, pressed: false, active: true });
+                    let mut page = clipped_child(ui, view, aperture);
+                    let (manual, blocked) =
+                        pan.frame(&page, &mut state.focus, &mut state.scroll, aperture, Some(owner));
+                    let active = qam_body_input_active(&mut page, true, blocked);
+                    let pending = PendingInput {
+                        dir, dir_from_pad: dir.is_some(), block_activate: dir.is_some(), ..Default::default()
+                    };
+                    let settled = active && !blocked && state.scroll.pos == state.scroll.target;
+                    let mut edit_input =
+                        QamPerfEditInput::from_pending(&pending, settled && !manual, prev, false);
+                    edit_input.stock_row_tap = settled && manual && !pending.block_activate;
+                    begin_qam_perf_edits(page.ctx(), owner, view, edit_input);
+                    qam_perf_edit_profile(page.ctx(), client::perf_profile::ProfileScope::Global, false, false);
+                    let top = view.top() - state.scroll.pos;
+                    let y = idle_y - state.scroll.pos;
+                    let pad = steam_skin_panels::QAM_CONTENT_PAD_X * s;
+                    let mut rows = DrawerRows {
+                        ui: &page, theme: &theme, focus: &mut state.focus, clip: aperture,
+                        span: Rangef::new(view.left() + pad, view.right() - pad),
+                        y, s, active, place: Place::Page, open_style: true,
+                    };
+                    rows.focus.item(&page, prior, Rect::from_min_size(
+                        pos2(view.left(), y - 76.0 * s), vec2(view.width(), 42.0 * s),
+                    ), aperture, Place::Page);
+                    let edit = qa_toggle(&mut rows, step, item, icon, label, on);
+                    let row = Rect::from_min_max(
+                        pos2(view.left(), y), pos2(view.right(), rows.y),
+                    );
+                    let height = rows.y - top + view.height() + STEAM_QAM_BOTTOM_SPACE * s - inset;
+                    pan.measured(height);
+                    let pending_reveal = end_qam_perf_edits(page.ctx());
+                    let revealed = active && !blocked && pending_reveal.is_some_and(|(target, field)| {
+                        target == item && state.reveal_pending_steam_row(
+                            aperture, height, s, field.translate(vec2(0.0, -top - inset)),
+                        )
+                    });
+                    if !revealed {
+                        state.focus.end(&[prior], prior);
+                        state.reveal_steam_row(aperture, height, s, manual, None);
+                    }
+                    scroll_body_with_follow(&page, &state.focus, &mut state.scroll,
+                        aperture, height, 0.0, active, !manual && !revealed);
+                    seen = Some(Observed {
+                        row, focus: state.focus.current, by_pointer: state.focus.by_pointer,
+                        scroll: state.scroll.pos, revealed, manual, blocked, edit, step: step.delta,
+                    });
+                });
+                textures.finish(&mut out);
+                let seen = seen.expect("one retained paint");
+                if let Some(next) = seen.edit { on = next; }
+                seen
+            };
+
+            let idle = frame(vec![], None);
+            assert_eq!(idle.scroll, 0.0);
+            assert!(idle.row.top() < aperture.bottom() && idle.row.bottom() > aperture.bottom());
+            let point = pos2(aperture.center().x, idle.row.top() + 8.0 * s);
+            let hovered = frame(vec![Event::PointerMoved(point)], None);
+            assert_eq!(hovered.focus, Some(item));
+            assert!(hovered.by_pointer && hovered.scroll == 0.0 && !hovered.revealed);
+            assert_eq!(frame(vec![button(point, true)], None).edit, None);
+            let first_tap = frame(vec![button(point, false)], None);
+            assert!(first_tap.manual && !first_tap.blocked && first_tap.revealed);
+            assert_eq!(first_tap.edit, None, "clipped click is navigation only");
+
+            let settled = frame(vec![], None);
+            assert!(fully_revealed(settled.row), "whole row and footer fade clearance");
+            assert_eq!(settled.edit, None, "the original click was not replayed");
+            let point = settled.row.center();
+            assert_eq!(frame(vec![Event::PointerMoved(point), button(point, true)], None).edit, None);
+            let fresh = frame(vec![button(point, false)], None);
+            assert_eq!(fresh.edit, (item == tearing).then_some(true),
+                "only a fresh stable eligible click may edit; GPU without proof stays read-only");
+
+            // Real projected touchscreen drag (native Touch plus Primary) moves
+            // the same row to the opposite edge. The up must not bounce/commit.
+            let low = pos2(aperture.center().x, aperture.bottom() - 8.0 * s);
+            let delta = settled.row.top() - aperture.top() + 12.0 * s;
+            let high = low - vec2(0.0, delta);
+            assert!(aperture.contains(high) && delta > 8.0);
+            frame(vec![touch(TouchPhase::Start, low), Event::PointerMoved(low), button(low, true)], None);
+            let drag = frame(vec![touch(TouchPhase::Move, high), Event::PointerMoved(high)], None);
+            let up = frame(vec![touch(TouchPhase::End, high), button(high, false)], None);
+            assert!(drag.blocked && up.blocked && !up.revealed && up.edit.is_none());
+            assert!((drag.scroll - up.scroll).abs() < 0.05, "touch up must not bounce");
+            let after_up = frame(vec![], None);
+            assert!((up.scroll - after_up.scroll).abs() < 0.05);
+            assert!(after_up.row.top() < aperture.top() && after_up.row.bottom() > aperture.top());
+            assert_eq!(after_up.focus, Some(item));
+
+            let left = frame(vec![], Some(Dir::Left));
+            assert_eq!(left.step, -1);
+            assert!(left.revealed && left.edit.is_none(), "left only reveals the top-cropped row");
+            assert!(fully_revealed(frame(vec![], None).row));
+
+            let up = frame(vec![], Some(Dir::Up));
+            assert_eq!(up.focus, Some(prior));
+            let down = frame(vec![], Some(Dir::Down));
+            assert_eq!(down.focus, Some(item));
+            assert!(fully_revealed(frame(vec![], None).row));
+
+            // Drag down to the idle offset. Right must now reveal the bottom
+            // edge without reusing the preceding action or changing its value.
+            let high = pos2(aperture.center().x, aperture.top() + 8.0 * s);
+            let low = pos2(high.x, aperture.bottom() - 8.0 * s);
+            frame(vec![touch(TouchPhase::Start, high), Event::PointerMoved(high), button(high, true)], None);
+            frame(vec![touch(TouchPhase::Move, low), Event::PointerMoved(low)], None);
+            frame(vec![touch(TouchPhase::End, low), button(low, false)], None);
+            let bottom = frame(vec![], None);
+            assert!(bottom.row.bottom() > aperture.bottom() && bottom.row.top() < aperture.bottom());
+            assert_eq!(bottom.focus, Some(item));
+            let right = frame(vec![], Some(Dir::Right));
+            assert_eq!(right.step, 1);
+            assert!(right.revealed && right.edit.is_none());
+            assert!(fully_revealed(frame(vec![], None).row));
         }
     }
 }
