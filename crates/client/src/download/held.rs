@@ -732,6 +732,26 @@ impl Queue {
         self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::GameplayPolicy) && !w.games.is_empty())
     }
 
+    /// A live storage failure belongs to the currently tracked worker only.
+    /// It is independent of the transient network/game/sleep pause flags.
+    pub(crate) fn active_storage_pause(&self, id: AppId) -> Option<&StorageError> {
+        self.worker().filter(|(app, _)| *app == id)?;
+        self.paused.as_ref().filter(|(app, _)| *app == id).map(|(_, error)| error)
+    }
+
+    /// Once the original active worker accepted a cancellation, retire its
+    /// pause ownership without creating a dismissed release or a retry row.
+    /// Frozen content is explicitly reviewed again, not suppressed as an update.
+    pub(crate) fn retire_cancelled_worker_pause(&mut self, id: AppId) {
+        let Some((_, job)) = self.worker().filter(|(app, _)| *app == id) else { return; };
+        self.manual_control(id, false);
+        if self.paused.as_ref().is_some_and(|(app, _)| *app == id) { self.paused = None; }
+        if let Some(batch) = &mut self.reconnect && batch.worker == Some((id, job)) {
+            batch.worker = None;
+        }
+        self.prune_reconnect();
+    }
+
     pub(crate) fn manually_paused(&self, id: AppId) -> bool {
         self.worker.as_ref().is_some_and(|w| w.app_id == id && w.pause_origin == Some(PauseOrigin::Manual))
     }
@@ -988,7 +1008,14 @@ impl Queue {
         let mut list = Vec::new();
         if let Some(req) = active {
             let mut item = serde_json::to_value(req)?;
-            if paused {
+            if let Some(error) = self.active_storage_pause(req.app_id) {
+                // Use the same typed, non-reconnectable on-disk form as the
+                // existing terminal paused failure. Even if another controller
+                // owned the old paused bit, this exact disk error holds recovery.
+                item["held"] = "paused_failed".into();
+                item["pause_cause"] = "storage".into();
+                item["pause_storage"] = error.to_string().into();
+            } else if paused {
                 item["held"] = "paused".into();
             }
             list.push(item);
@@ -2828,6 +2855,81 @@ mod tests {
         assert!(q.manually_paused(17));
         assert!(!q.sync_game_pause(job, false, []));
         assert!(q.manually_paused(17));
+    }
+
+    #[test]
+    fn m30b_active_storage_pause_survives_restart_without_reconnect_authority() {
+        // Simulate the actual resume / sleep-wake storage refusal while the
+        // original worker still owns its request (no terminal Failure yet).
+        for (error, manual, paused_bit) in [(StorageError::Full, true, true),
+            (StorageError::Unavailable, false, false)] {
+            let mut q = live();
+            let mut req = request("public");
+            let game = app("public", 13);
+            q.pin(&mut req, Some(&game));
+            assert!(q.dispatch(&mut req, &game));
+            if manual { q.manual_control(17, true); }
+            q.paused = Some((17, error));
+            assert_eq!(q.active_storage_pause(17), Some(&error));
+            assert!(!q.has(17), "still an active worker, not a terminal held row");
+            let encoded = q.encode(Some(&req), paused_bit, &VecDeque::new()).unwrap();
+            let items: Vec<Value> = serde_json::from_slice(&encoded).unwrap();
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].get("held").and_then(Value::as_str), Some("paused_failed"));
+            assert_eq!(items[0].get("pause_cause").and_then(Value::as_str), Some("storage"));
+            assert_eq!(items[0].get("pause_storage").and_then(Value::as_str), Some(error.to_string().as_str()));
+            assert!(items[0].get("retry_on_reconnect").is_none());
+            let mut reopened = Queue::load(Ok(encoded));
+            assert!(reopened.worker().is_none());
+            assert_eq!(reopened.rows.len(), 1);
+            assert_eq!(reopened.rows[0].paused_failure_cause(), Some(PausedFailureCause::Storage));
+            assert_eq!(reopened.rows[0].reason.paused_failure_detail(), Some(error.to_string().as_str()));
+            assert!(reopened.rows[0].reconnect_ticket().is_none());
+            let mut queue = VecDeque::new();
+            reopened.restore(&mut queue, |_| true);
+            assert!(queue.is_empty(), "even an otherwise eligible release must not auto-resume");
+            let again = Queue::load(Ok(reopened.encode(None, false, &queue).unwrap()));
+            assert_eq!(again.rows[0].reason.paused_failure_detail(), Some(error.to_string().as_str()));
+            assert!(again.rows[0].reconnect_ticket().is_none());
+        }
+
+        // A stale marker for another AppID cannot taint the plain current pause.
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &app("public", 13)));
+        q.paused = Some((18, StorageError::Full));
+        assert!(q.active_storage_pause(17).is_none());
+        let saved = Queue::load(Ok(q.encode(Some(&req), true, &VecDeque::new()).unwrap()));
+        assert!(matches!(&saved.rows[0].reason, Reason::Paused));
+        assert!(!saved.rows[0].is_storage_paused_failure());
+    }
+
+    #[test]
+    fn m30b_frozen_cancel_retires_pause_without_suppressing_new_language() {
+        let game = app("public", 13);
+        let mut q = live();
+        let mut req = request("public");
+        assert!(q.dispatch(&mut req, &game));
+        q.set_worker_frozen(Some(FrozenWorkerStage::Accepted));
+        q.manual_control(17, true);
+        q.paused = Some((17, StorageError::Unavailable));
+        let old = q.worker().unwrap();
+        q.retire_cancelled_worker_pause(18);
+        assert!(q.manually_paused(17) && q.paused.is_some());
+        q.retire_cancelled_worker_pause(17);
+        assert!(!q.manually_paused(17) && q.paused.is_none());
+        assert_eq!(q.worker(), Some(old), "retain the worker until its terminal");
+        let cancelled = super::super::Failure::from(depot::Error::Cancelled);
+        q.complete(17, None, Err(&cancelled)); // frozen terminal does not persist the request
+        assert!(q.worker().is_none() && q.rows.is_empty());
+        assert!(!q.has_skip(17), "a cancelled language review is not a dismissed release");
+        let mut next = request("public");
+        next.language = "english".into();
+        assert!(q.admit_manual(&mut next, Some(&game)));
+        assert!(q.dispatch(&mut next, &game));
+        assert_ne!(q.worker(), Some(old));
+        assert_eq!(next.language, "english");
+        assert!(!q.manually_paused(17) && q.paused.is_none());
     }
 
     #[test]
