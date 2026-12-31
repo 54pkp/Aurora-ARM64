@@ -187,18 +187,73 @@ struct SdrResult {
     result: std::io::Result<DisplayColorPersist>,
     refresh: Option<DisplayColorPersist>,
 }
+// The UI thread may retain a value-free completion bit, never a retired
+// worker's readback or write capability, for another current consumer.
+#[derive(Default)]
+struct SdrReply {
+    value: std::sync::OnceLock<SdrResult>,
+    settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl SdrReply {
+    fn get(&self) -> Option<&SdrResult> { self.value.get() }
+    fn set(&self, value: SdrResult) -> std::result::Result<(), SdrResult> {
+        let result = self.value.set(value);
+        self.settled.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+}
+struct PendingSdrReload {
+    root: std::path::PathBuf,
+    visit: std::sync::Weak<()>,
+    wake: u64,
+    revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    settled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl PendingSdrReload {
+    fn settled_if_retired(&self, root: &std::path::Path, wake: u64) -> Option<bool> {
+        use std::sync::atomic::Ordering::Acquire;
+        if self.root.as_path() != root ||
+            (self.visit.strong_count() != 0 && self.wake == wake && !self.revoked.load(Acquire)) {
+            return None;
+        }
+        Some(self.settled.load(Acquire))
+    }
+}
 #[derive(Clone)]
 struct SdrJob {
     owner: SdrSession, painted: ColorEditWitness, work: SdrWork,
-    reply: std::sync::Arc<std::sync::OnceLock<SdrResult>>,
+    reply: std::sync::Arc<SdrReply>,
     revoked: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 thread_local! {
+    static PENDING_SDR_RELOADS: std::cell::RefCell<Vec<PendingSdrReload>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     // The same UI thread already owns the shared Settings/QAM color receipt. A later
     // publication (including A -> B -> A between editor frames) revokes the pending
     // worker's compare before replacing the file. No receipt is read off-thread.
     static SDR_RECEIPT_LEASE: std::cell::RefCell<std::sync::Weak<std::sync::atomic::AtomicBool>> =
         const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+// The original editor alone can consume the result. Once it has retired,
+// watch only the barrier, and let the currently visible drawer read its own
+// configuration. Waiting costs no reads and is bounded by the existing retry.
+pub(super) fn retired_save_requires_read(ctx: &egui::Context) -> bool {
+    let (dirty, waiting) = PENDING_SDR_RELOADS.with(|slot| {
+        let mut watches = slot.borrow_mut();
+        if watches.is_empty() { return (false, false); }
+        let root = client::store::config_dir_for_read();
+        let wake = current_wake_epoch();
+        let (mut dirty, mut waiting) = (false, false);
+        watches.retain(|w| match w.settled_if_retired(&root, wake) {
+            None => true,
+            Some(false) => { waiting = true; true }
+            Some(true) => { dirty = true; false }
+        });
+        (dirty, waiting)
+    });
+    if waiting { ctx.request_repaint_after(COLOR_READ_RETRY); }
+    dirty
 }
 
 pub(super) fn revoke_sdr_receipt_lease() {
@@ -269,6 +324,10 @@ fn launch_sdr(ctx: &egui::Context, key: Id, f: &Frame, session: &SdrSession, pai
     if let Some(job) = job {
         if matches!(job.work, SdrWork::Save { .. }) {
             SDR_RECEIPT_LEASE.with(|slot| *slot.borrow_mut() = std::sync::Arc::downgrade(&job.revoked));
+            PENDING_SDR_RELOADS.with(|slot| slot.borrow_mut().push(PendingSdrReload {
+                root: job.owner.root.clone(), wake: job.owner.wake, visit: job.owner.lease.clone(),
+                revoked: job.revoked.clone(), settled: job.reply.settled.clone(),
+            }));
         }
         dispatch(f, ctx.clone(), key, job); true
     } else { false }
@@ -306,10 +365,16 @@ fn sdr_frame(editor: &mut Editor, bp: &mut BigPicture, ctx: &egui::Context, key:
                 display_save_error(f.actions, t!("Could not save display settings."), e.kind().into());
             }
             if let Some(observed) = observed {
+                if matches!(job.work, SdrWork::Save { .. }) {
+                    PENDING_SDR_RELOADS.with(|slot| slot.borrow_mut().retain(|w|
+                        !std::sync::Arc::ptr_eq(&w.settled, &job.reply.settled)));
+                }
                 publish_display_readback(&mut bp.settings, ctx, observed);
                 bp.settings.color_loaded = true; editor.verified = true;
             } else {
-                // Do not authorize edits or present a cached value as a new read.
+                // No confirmed result, including the case of a failed read after a
+                // rename. Release this job as a basis for the independent reader.
+                job.revoked.store(true, std::sync::atomic::Ordering::Release);
                 editor.verified = false; editor.read_after = now + COLOR_READ_RETRY;
                 ctx.request_repaint_after(COLOR_READ_RETRY);
             }
@@ -3243,6 +3308,133 @@ mod tests {
                 assert_eq!(bp.settings.color_edit_witness().settings,desired.color_settings);
                 assert!(jobs.is_empty());
                 close(bp,ctx);
+            }
+        });
+    }
+
+    #[test]
+    fn w53_retired_sdr_barrier_is_value_free_and_scoped_to_current_root_and_visit() {
+        use std::{path::Path, sync::{Arc, atomic::Ordering::Release}};
+        let (home, other) = (Path::new("profile-a"), Path::new("profile-b"));
+        let visit = Arc::new(());
+        let watch = PendingSdrReload { root: home.to_owned(), visit: Arc::downgrade(&visit),
+            wake: 7, revoked: Default::default(), settled: Default::default() };
+        assert_eq!(watch.settled_if_retired(home, 7), None);
+        assert_eq!(watch.settled_if_retired(home, 8), Some(false));
+        watch.settled.store(true, Release);
+        assert_eq!(watch.settled_if_retired(home, 7), None, "original editor still owns its receipt");
+        assert_eq!(watch.settled_if_retired(other, 8), None);
+        assert_eq!(watch.settled_if_retired(home, 8), Some(true), "new wake can only request its own read");
+        drop(visit);
+        assert_eq!(watch.settled_if_retired(other, 7), None);
+        assert_eq!(watch.settled_if_retired(home, 7), Some(true));
+    }
+
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    #[test]
+    fn w53_retired_sdr_save_refreshes_qam_and_drawer_without_reopening_editor() {
+        isolated_color_fixture(module_path!(), "w53_retired_sdr_save_refreshes_qam_and_drawer_without_reopening_editor", |ctx,app,bp| {
+            let root = client::store::config_dir_for_read();
+            assert_eq!(Some(root.as_path()), client::store::preview_root(), "never use a real profile");
+            let path = root.join(DISPLAY_COLOR_FILENAME);
+            let key = editor_id(ctx);
+            let qam_ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for path_case in ["saved", "cancel-before-replace", "newer-current", "read-failure"] {
+                let mut initial = DisplayColorPersist::default();
+                initial.night_mode.enabled = false;
+                initial.night_mode.use_schedule = false;
+                initial.night_mode.advanced = None;
+                display_ergonomics::save_json_atomic_private(&path, &serde_json::to_string(&initial).unwrap()).unwrap();
+                publish_display_readback(&mut bp.settings, ctx, initial);
+                let a = bp.settings.color_edit_witness();
+                let mut jobs = Vec::new();
+                macro_rules! paint { ($opening:expr, $ev:expr) => {{
+                    let actions = color_fixture_frame(ctx, &mut textures, app, bp, $ev, |bp,ui,f| {
+                        if $opening { open(bp,f,ui.ctx()); }
+                        // Expose the temperature rail before generating the actual press.
+                        if let Some(prior) = ctx.data(|d|d.get_temp::<Editor>(key)).and_then(|e|e.gate.prior) {
+                            let y = (prior.geometry.cards[Control::Temperature.index()].center().y - f.view.center().y).max(0.0);
+                            let scroll=bp.scroller("rows"); scroll.pos=y; scroll.target=y;
+                        }
+                        draw_with(bp, ui, f, |_,_,_,job| match job.work {
+                            SdrWork::Read => assert!(job.reply.set(job.perform(||read_display_color_from_path(&path),
+                                |_,_|panic!("read attempted write"))).is_ok()),
+                            SdrWork::Save {..} => jobs.push(job),
+                        });
+                    });
+                    assert!(actions.is_empty(), "no toast or speculative action");
+                }}; }
+                paint!(true, vec![]);
+                for _ in 0..5 { paint!(false, vec![]); }
+                let shown=ctx.data(|d|d.get_temp::<Editor>(key)).unwrap().gate.prior.unwrap();
+                let i=Control::Temperature.index();
+                assert!(shown.active && shown.witness.editable && shown.visible[i]);
+                let (pos,_,_) = rail_segment(shown.targets[i], shown.geometry.unit);
+                let edge = |pressed| egui::Event::PointerButton {pos, button:egui::PointerButton::Primary,
+                    pressed, modifiers:Default::default()};
+                paint!(false, vec![egui::Event::PointerMoved(pos)]);
+                paint!(false, vec![edge(true)]);
+                paint!(false, vec![edge(false)]);
+                assert_eq!(jobs.len(),1,"one release, one save");
+                let job=jobs.pop().unwrap();
+                let SdrWork::Save {expected,desired,..} = job.work else {panic!("save")};
+                assert_eq!(expected, initial);
+                assert_ne!(desired.color_settings.temperature_k, initial.color_settings.temperature_k);
+                let mut disk = initial;
+                let mut writes = 0usize;
+                let reply = if path_case == "cancel-before-replace" {
+                    assert!(consume_active_settings_back(bp));
+                    let reply=job.perform(||Err(std::io::ErrorKind::WouldBlock.into()),
+                        |old,new| persist_display_color_at(&path,old,new,||job.editor_current(ctx,key)));
+                    assert!(reply.result.is_err());
+                    reply
+                } else {
+                    let reply=job.perform(||panic!("successful save needs no recovery"), |old,new| {
+                        writes+=1;
+                        persist_display_color_at(&path,old,new,||job.editor_current(ctx,key))
+                    });
+                    disk=*reply.result.as_ref().unwrap(); // rename complete; result delivery still held
+                    assert!(consume_active_settings_back(bp));
+                    reply
+                };
+                assert!(!job.editor_current(ctx,key));
+                assert!(bp.settings.display_color_readout_parent.is_none());
+                let mut drawer=SettingsState::default();
+                drawer.accessibility_loaded=true;
+                assert_eq!(drawer.qam_color_preference(&qam_ctx).0,Some(a),
+                    "the pending barrier itself cannot transfer the writer's value");
+                if path_case=="newer-current" {
+                    let mut c=disk; c.color_settings.set_temperature_k(8000);
+                    disk=persist_display_color_at(&path,&disk,&c,||true).unwrap();
+                    publish_display_readback(&mut drawer,&qam_ctx,disk);
+                }
+                assert!(job.reply.set(reply).is_ok()); // never pump the retired editor again
+                if path_case=="read-failure" {
+                    // Inject a future clock so real QAM paints stay inside the retry
+                    // interval regardless of how slowly the fixture is scheduled.
+                    let now=Instant::now()+std::time::Duration::from_secs(60);
+                    ensure_display_color_loaded_at(&mut drawer,&qam_ctx,now,||Err(std::io::ErrorKind::PermissionDenied.into()));
+                    assert!(current_color_receipt().is_none());
+                    assert!(drawer.qam_color_preference(&qam_ctx).0.is_none(), "no last-confirmed A as a new read");
+                    ensure_display_color_loaded_at(&mut drawer,&qam_ctx,now,||panic!("busy read before retry"));
+                    ensure_display_color_loaded_at(&mut drawer,&qam_ctx,now+COLOR_READ_RETRY,||read_display_color_from_path(&path));
+                }
+                let seen=drawer.qam_color_preference(&qam_ctx).0.expect("independent current QAM read");
+                assert_eq!(seen.settings, disk.color_settings.sanitized());
+                assert_eq!(seen.night_mode, disk.night_mode);
+                assert_ne!(seen.revision(),a.revision(), "old release is invalid, including A -> A");
+                assert_eq!(seen.settings.preset.label_en(), if path_case=="cancel-before-replace" {
+                    color_pass::ColorPreset::Native.label_en()
+                } else {color_pass::ColorPreset::Custom.label_en()});
+                assert!(commit_confirmed_display(&mut drawer,&qam_ctx,a,|_,_|panic!("stale edit"),|_,_|panic!("stale write")).is_err());
+                let actual=drawer.confirmed_color_pass_plan(&qam_ctx,false); // native drawer's common plan entry
+                let params=color_pass::DisplayColorEngine {settings:disk.color_settings,..Default::default()}.to_pass_params(false,0.0);
+                assert_eq!(actual,color_pass::evaluate_color_pipeline_for_scanout(&params,false,
+                    color_pass::live_compositor_supports_ctm(),false));
+                assert_eq!(read_display_color_from_path(&path).unwrap(),disk, "no rollback or retry write");
+                assert_eq!(writes,if path_case=="cancel-before-replace"{0}else{1});
+                assert!(PENDING_SDR_RELOADS.with(|w|w.borrow().is_empty()));
             }
         });
     }

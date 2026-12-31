@@ -4282,7 +4282,7 @@ fn accessibility_save_failure_warns_without_rolling_back_scale() {
 
 pub(super) fn ensure_display_color_loaded(settings: &mut SettingsState, ctx: &egui::Context) {
     ensure_display_color_loaded_at(settings, ctx, Instant::now(), || {
-        read_display_color_from_path(&client::store::config_dir().join(DISPLAY_COLOR_FILENAME))
+        read_display_color_from_path(&client::store::config_dir_for_read().join(DISPLAY_COLOR_FILENAME))
     });
 }
 
@@ -4296,6 +4296,11 @@ fn color_read_unavailable() -> bool {
 
 fn ensure_display_color_loaded_at(settings: &mut SettingsState, ctx: &egui::Context, now: Instant,
     read: impl FnOnce() -> std::io::Result<DisplayColorPersist>) {
+    if color_editor::retired_save_requires_read(ctx) && !color_read_unavailable() {
+        // Preserve the old monotonic revision, but do not serve its values or
+        // authorize a gesture until this surface reads the settled file itself.
+        COLOR_READ_RETRY_AT.set(Some((client::store::preview_root(), now)));
+    }
     if let Some(receipt) = current_color_receipt() {
         settings.color_loaded = true;
         settings.color_engine.settings = receipt.settings;
@@ -4309,6 +4314,9 @@ fn ensure_display_color_loaded_at(settings: &mut SettingsState, ctx: &egui::Cont
                 return;
             }
             COLOR_READ_RETRY_AT.set(Some((profile, now + COLOR_READ_RETRY)));
+        }
+        if let Some((_, retry)) = COLOR_READ_RETRY_AT.get() {
+            ctx.request_repaint_after(retry.saturating_duration_since(now));
         }
         // Do not apply a previous profile's tint or publish neutral fallback as
         // a confirmed setting. Only the ordinary visible frame retries the read.
@@ -4364,16 +4372,17 @@ thread_local! {
 }
 
 fn current_color_receipt() -> Option<ColorEditWitness> {
-    COLOR_PREFERENCE_RECEIPT.get().filter(|p| p.profile == client::store::preview_root())
+    COLOR_PREFERENCE_RECEIPT.get().filter(|p| p.profile == client::store::preview_root() && !color_read_unavailable())
 }
 
 fn publish_color_receipt(observed: DisplayColorPersist) {
+    let invalidated = color_read_unavailable();
     COLOR_READ_RETRY_AT.set(None);
     let settings = observed.color_settings.sanitized();
     let night_mode = observed.night_mode;
     let profile = client::store::preview_root();
     let old = COLOR_PREFERENCE_RECEIPT.get();
-    if old.is_some_and(|p| p.profile == profile && p.settings == settings && p.night_mode == night_mode) { return; }
+    if !invalidated && old.is_some_and(|p| p.profile == profile && p.settings == settings && p.night_mode == night_mode) { return; }
     color_editor::revoke_sdr_receipt_lease();
     let revision = old.map_or(1, |p| p.revision.wrapping_add(1));
     COLOR_PREFERENCE_RECEIPT.set(Some(ColorEditWitness { settings, night_mode, profile, revision }));
@@ -4703,7 +4712,7 @@ enum QamNightRuntime {
     ViewportTint,
 }
 
-fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+fn qam_night_runtime_from(day: u32, cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
     supported: bool, hdr: bool, ctm: bool, direct_scanout: bool, viewport_tint: bool) -> QamNightRuntime {
     use color_pass::ColorPassPlan;
     use QamNightRuntime::*;
@@ -4716,11 +4725,23 @@ fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<Nigh
         night_mode_strength: strength.unwrap_or_default(),
         ..Default::default()
     };
-    let plan = color_pass::evaluate_color_pipeline_for_scanout(&night_only, hdr, ctm, direct_scanout);
-    if plan == ColorPassPlan::BypassedForHdr { return Hdr; }
+    if hdr { return Hdr; }
     if configured.is_none() { return AwaitingClock; }
     if strength.is_none() { return OutsideSchedule; }
-    match plan {
+    let params = if cfg.advanced.is_none() {
+        // Night feedback is about the *increment*, not the independent daytime
+        // tint. Use the renderer's absolute-target rule before considering CTM
+        // or direct scanout, neither of which is an applied-color receipt.
+        let basic = color_pass::DisplayColorParams { temperature_k: day, ..night_only }
+            .with_confirmed_night_target(cfg.clamped_kelvin());
+        if basic.temperature_k == day { return Neutral; }
+        basic
+    } else {
+        // Advanced curves have their own applied receipt; preserve the
+        // existing QAM projection without preparing the root's curve pass.
+        night_only
+    };
+    match color_pass::evaluate_color_pipeline_for_scanout(&params, false, ctm, direct_scanout) {
         ColorPassPlan::BypassedForDirectScanout => DirectScanout,
         ColorPassPlan::Identity => Neutral,
         ColorPassPlan::Tier2ViewportOverlay { tint_rgba: [_, _, _, a], .. } if viewport_tint && a > 0 => ViewportTint,
@@ -4730,14 +4751,20 @@ fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<Nigh
     }
 }
 
-fn qam_night_feedback_from(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+#[cfg(test)]
+fn qam_night_runtime(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+    supported: bool, hdr: bool, ctm: bool, direct_scanout: bool, viewport_tint: bool) -> QamNightRuntime {
+    qam_night_runtime_from(color_pass::TEMPERATURE_DEFAULT_K, cfg, time, supported, hdr, ctm, direct_scanout, viewport_tint)
+}
+
+fn qam_night_feedback_at_day(day: u32, cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
     supported: bool, feedback: RuntimeOutputFeedback, protection: NightOutputProtection,
     ctm: bool, legacy_direct_scanout: bool, viewport_tint: bool) -> (Option<&'static str>, Option<String>) {
     let label = t!("Night mode");
     let paused = t!("Paused");
     if !supported { return (Some(t!("Unavailable")), Some(format!("{label} · {}", t!("Unavailable")))); }
     if let Some(reason) = protection.reason() { return (Some(reason), Some(reason.into())); }
-    let runtime = qam_night_runtime(cfg, time, supported, false, ctm,
+    let runtime = qam_night_runtime_from(day, cfg, time, supported, false, ctm,
         direct_scanout_protected(feedback, legacy_direct_scanout), viewport_tint);
     let notice = match runtime {
         QamNightRuntime::Unavailable | QamNightRuntime::Hdr => Some(format!("{label} · {}", t!("Unavailable"))),
@@ -4753,6 +4780,29 @@ fn qam_night_feedback_from(cfg: display_ergonomics::NightModeConfig, time: Optio
         QamNightRuntime::Off | QamNightRuntime::Neutral | QamNightRuntime::ViewportTint => None,
     };
     (None, notice)
+}
+
+fn confirmed_qam_night_feedback(painted: ColorEditWitness, cfg: display_ergonomics::NightModeConfig,
+    time: Option<NightWallTime>, supported: bool, feedback: RuntimeOutputFeedback,
+    protection: NightOutputProtection, ctm: bool, legacy_direct_scanout: bool, viewport_tint: bool,
+) -> (Option<&'static str>, Option<String>) {
+    let Some(receipt) = current_color_receipt().filter(|r| *r == painted && r.night_mode == cfg) else {
+        if !supported {
+            return (Some(t!("Unavailable")), Some(format!("{} · {}", t!("Night mode"), t!("Unavailable"))));
+        }
+        let reason = protection.reason().unwrap_or(t!("Readback unavailable"));
+        return (Some(reason), Some(reason.to_owned()));
+    };
+    qam_night_feedback_at_day(receipt.settings.temperature_k, receipt.night_mode, time, supported,
+        feedback, protection, ctm, legacy_direct_scanout, viewport_tint)
+}
+
+#[cfg(test)]
+fn qam_night_feedback_from(cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
+    supported: bool, feedback: RuntimeOutputFeedback, protection: NightOutputProtection,
+    ctm: bool, legacy_direct_scanout: bool, viewport_tint: bool) -> (Option<&'static str>, Option<String>) {
+    qam_night_feedback_at_day(color_pass::TEMPERATURE_DEFAULT_K, cfg, time, supported, feedback, protection,
+        ctm, legacy_direct_scanout, viewport_tint)
 }
 
 pub(super) fn dock_scaling_label(scaling: dock_profile::ScalingMode) -> &'static str {
@@ -9874,13 +9924,11 @@ impl SettingsState {
         cfg: display_ergonomics::NightModeConfig, time: Option<NightWallTime>,
         supported: bool, viewport_tint: bool, wake: u64,
     ) -> (Option<&'static str>, Option<String>) {
-        let feedback = scoped_output_feedback();
+        let feedback = scoped_output_feedback_for_wake(wake);
         let protection = self.night_mode_protection(feedback).at_wake(wake, current_wake_epoch());
-        if color_read_unavailable() {
-            let reason = protection.reason().unwrap_or(t!("Readback unavailable"));
-            return (Some(reason), Some(reason.to_owned()));
-        }
-        qam_night_feedback_from(cfg, time, supported, feedback, protection,
+        // Take both halves from ONE confirmed profile/revision. A receipt-less
+        // local SettingsState or a stale caller's draft is not a daytime basis.
+        confirmed_qam_night_feedback(self.color_edit_witness(), cfg, time, supported, feedback, protection,
             color_pass::live_compositor_supports_ctm(), color_pass::live_direct_scanout_active(), viewport_tint)
     }
 
@@ -10172,6 +10220,65 @@ mod w27_night_mode_tests {
             }
         }
         COLOR_PREFERENCE_RECEIPT.set(None);
+    }
+
+    #[test]
+    fn w53_qam_basic_night_compares_the_current_confirmed_daytime_receipt() {
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        COLOR_READ_RETRY_AT.set(None);
+        let ctx = egui::Context::default();
+        let mut state = SettingsState::default();
+        let time = test_night_sample(23 * 60);
+        let sample = RuntimeOutputFeedback { managed: true, hdr: Some(false),
+            direct_scanout: Some(true), ..Default::default() };
+        let label = |painted: ColorEditWitness, cfg, ctm, direct: bool, protection| {
+            confirmed_qam_night_feedback(painted, cfg, time, true,
+                RuntimeOutputFeedback { direct_scanout: Some(direct), ..sample },
+                protection, ctm, false, false)
+        };
+        let clear = NightOutputProtection::Clear;
+        let mut disk = DisplayColorPersist::default();
+        disk.night_mode.enabled = true;
+        disk.night_mode.use_schedule = true;
+        disk.night_mode.schedule = display_ergonomics::NightModeSchedule::from_hm(22,0,6,0);
+        disk.night_mode.color_temp_kelvin = 4000;
+        disk.night_mode.advanced = None;
+        disk.color_settings.set_temperature_k(3500);
+        publish_display_readback(&mut state, &ctx, disk);
+        let warm = state.color_edit_witness();
+        // A cancelled draft is never an observation.
+        state.color_engine.settings.set_temperature_k(8000);
+        for direct in [false, true] { for ctm in [false, true] {
+            assert_eq!(label(warm, disk.night_mode, ctm, direct, clear), (None, None));
+        }}
+        disk.color_settings.set_temperature_k(8000);
+        publish_display_readback(&mut state, &ctx, disk);
+        let cool = state.color_edit_witness();
+        assert_ne!(warm.revision(), cool.revision());
+        assert_eq!(label(warm, disk.night_mode, true, true, clear).0, Some(t!("Readback unavailable")));
+        assert_eq!(label(cool, disk.night_mode, true, true, clear).1,
+            Some(t!("Night Mode has no confirmed effect on this screen.").into()));
+        assert_eq!(label(cool, disk.night_mode, false, true, clear).1.unwrap(),
+            format!("{} · {} · {}", t!("Night mode"), t!("Paused"), t!("Hardware direct scanout")));
+        let mut uncommitted = disk.night_mode;
+        uncommitted.color_temp_kelvin = 3200;
+        assert_eq!(label(cool, uncommitted, false, false, clear).0, Some(t!("Readback unavailable")));
+        let stale_wake = clear.at_wake(2, 3);
+        assert_eq!(label(cool, disk.night_mode, true, false, stale_wake).0, stale_wake.reason());
+        let other = ColorEditWitness { profile: Some(std::path::Path::new("other-synthetic-profile")), ..cool };
+        assert_eq!(label(other, disk.night_mode, false, false, clear).0, Some(t!("Readback unavailable")));
+        COLOR_READ_RETRY_AT.set(Some((client::store::preview_root(), Instant::now() + COLOR_READ_RETRY)));
+        assert_eq!(label(cool, disk.night_mode, false, true, clear).0, Some(t!("Readback unavailable")));
+        publish_display_readback(&mut state, &ctx, disk);
+        let recovered = state.color_edit_witness();
+        assert_ne!(cool.revision(), recovered.revision());
+        assert!(label(recovered, disk.night_mode, false, true, clear).0.is_none());
+        // Advanced curves are not the basic white-point delta; do not infer a
+        // neutral or applied advanced pass just because the daytime base is warm.
+        let advanced = display_ergonomics::NightModeConfig { advanced: Some(NightTint::default()), ..disk.night_mode };
+        assert_eq!(qam_night_runtime_from(3500, advanced, time, true, false, false, true, false), DirectScanout);
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        COLOR_READ_RETRY_AT.set(None);
     }
 
     #[test]
