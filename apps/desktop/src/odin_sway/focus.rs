@@ -1136,7 +1136,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
         let workspace = unique_game_workspace(root, game)?;
         if !std::ptr::eq(focus_search_root(root)?, workspace) { return None; }
         let output = workspace["output"].as_str()?;
-        if !matches!(output, "DSI-1" | "HEADLESS-1") || size(&workspace["rect"])? != (1920, 1080) {
+        if !is_managed_focus_output(output) || size(&workspace["rect"]).is_none() {
             return None;
         }
         // Only the game workspace participates in the correction. Foreign
@@ -1456,6 +1456,28 @@ pub(super) fn surface_role(node: &Value) -> Option<SurfaceRole> {
     }
 }
 
+/// Physical DRM connector names managed by the Odin 3 Sway session.
+/// Rejects nested (`WL-`), X11 (`X11-`), virtual, unknown, malformed, and empty names.
+fn is_managed_physical_output(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && ["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"]
+            .into_iter()
+            .any(|prefix| {
+                name.strip_prefix(prefix)
+                    .is_some_and(|rest| rest.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric()))
+            })
+}
+
+/// Managed physical outputs plus the private `HEADLESS-1` harness output.
+/// Shared by presentation, late native admission, and refocus recovery.
+fn is_managed_focus_output(name: &str) -> bool {
+    name == "HEADLESS-1" || is_managed_physical_output(name)
+}
+
 /// A foreground native, fully covering, owned top-level *candidate* for
 /// recording. GET_TREE plus GET_OUTPUTS/GET_SEATS cannot account for layers,
 /// popups outside the tree or the content of a presented framebuffer.
@@ -1482,8 +1504,7 @@ pub(super) fn recording_candidate(
     if live.next().is_some() || output["active"] != true || output["power"] != true
         || !output["aurora_before_menu"].is_null() { return None; }
     let name = output["name"].as_str()?;
-    if name.is_empty() || name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        || !["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter().any(|p| name.starts_with(p))
+    if !is_managed_physical_output(name)
         || outputs.iter().filter(|o| o["name"].as_str() == Some(name)).count() != 1
     { return None; }
     let mode = super::feedback::current_mode_fields(output)?;

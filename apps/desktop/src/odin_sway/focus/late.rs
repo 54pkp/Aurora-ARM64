@@ -198,7 +198,7 @@ impl<F: Fn(u32) -> Option<Process>> Watch<F> {
     fn late_scene<'a>(&self, root: &'a Value, m: &Mapping, initial: bool) -> Option<(u64, &'a Value)> {
         let ws = super::unique_game_workspace(root, m.view)?;
         if !std::ptr::eq(ws, super::focus_search_root(root)?)
-            || !matches!(ws["output"].as_str(), Some("DSI-1" | "HEADLESS-1"))
+            || !ws["output"].as_str().is_some_and(super::is_managed_focus_output)
         { return None; }
         let id = ws["id"].as_u64().filter(|&id| id != 0)?;
         if m.workspace.is_some_and(|old| old != id) { return None; }
