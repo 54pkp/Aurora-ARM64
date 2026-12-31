@@ -467,6 +467,7 @@ struct SearchTabExt {
     submitted_scope: Option<SearchImeScope>,
     tab: SearchTab,
     grid_focus: Option<GridFocusStamp>,
+    all_store_focus: Option<(u64, u64, GridFocusStamp)>,
     grid_back: Option<GridFocusStamp>,
     local_detail: Option<LocalDetailExit>,
     ime: SearchIme,
@@ -557,6 +558,7 @@ impl SearchTabExt {
         self.library_partition = None;
         self.all_rank.clear();
         self.grid_focus = None;
+        self.all_store_focus = None;
         self.continuation_focus = None;
         self.library_games_count = None;
         self.friends_count = None;
@@ -919,6 +921,24 @@ fn grid_focus_change(
         Some((_, anchor)) => GridFocusChange::Reveal(anchor),
         None => GridFocusChange::Retire,
     }
+}
+
+/// All deduplicates a Steam AppID to its admitted Library row. Carry only
+/// the selection, never the outgoing Store action or a positional identity.
+fn promoted_all_library_anchor(
+    stamp: GridFocusStamp, visit: &Visit, owner: &Owner, query: &str, epoch: u64,
+    anchors: impl IntoIterator<Item = (usize, FocusAnchor)>,
+) -> Option<FocusAnchor> {
+    let FocusAnchor::Row(old) = stamp.anchor else { return None };
+    if stamp.tab != SearchTab::All || visit.scope != Scope::All
+        || old.source != Source::Store || !visit.current(old, owner, query, epoch)
+    {
+        return None;
+    }
+    let new = visit.key(Source::Library, old.app);
+    let replacement = FocusAnchor::Row(new);
+    (visit.current(new, owner, query, epoch)
+        && anchors.into_iter().any(|(_, anchor)| anchor == replacement)).then_some(replacement)
 }
 
 /// Only Back can leave a missing result's position as a *focus* hint. Stay in
@@ -4118,6 +4138,8 @@ impl Entry {
 
         let browse = browse && !switched && !block_pointer;
         let mut activate = browse && self.accepts_inputs();
+        let frame = ui.ctx().cumulative_frame_nr();
+        let previous_all_store_focus = self.ext.all_store_focus.take();
         let previous_anchor = self.visit.focus_anchor();
         let mut focus_candidates: [Option<FocusAnchor>; 3] = [None, None, None];
         // Standard pill bottom is y86 CSS. If a long localized label
@@ -4274,14 +4296,27 @@ impl Entry {
                     GridFocusChange::Unchanged => None,
                     GridFocusChange::Reveal(anchor) => Some(focus_id(anchor)),
                     GridFocusChange::Retire => {
-                        let neighbor = grid_back.and_then(|old| returned_grid_neighbor(&self.visit, old, anchors()));
-                        if neighbor.is_some() {
+                        // Retire means the still-selected old row actually
+                        // disappeared. An overlay/IME frame records no active
+                        // selection, and a Back remains same-source.
+                        let promoted = self.ext.grid_focus.filter(|old| {
+                            activate && active_search && !query_empty && bp.submitted == query
+                                && self.ext.tab == SearchTab::All && grid_back.is_none()
+                                && self.visit.session_current(session)
+                                && previous_all_store_focus.is_some_and(|(prior_frame, visit, stamp)|
+                                    prior_frame.checked_add(1) == Some(frame)
+                                        && visit == bp.page_focus_epoch && stamp == *old)
+                        }).and_then(|old| promoted_all_library_anchor(old, &self.visit,
+                            &live_owner, &query, epoch, anchors()));
+                        let replacement = promoted.or_else(|| grid_back.and_then(|old|
+                            returned_grid_neighbor(&self.visit, old, anchors())));
+                        if replacement.is_some() {
                             // A new focus target cannot inherit the old result's
                             // click/confirm receipt, including a held contact.
                             bp.focus.suppress_drawer_pointer();
                             activate = false;
                         }
-                        Some(neighbor.map_or_else(|| tab_focus_id(self.ext.tab), focus_id))
+                        Some(replacement.map_or_else(|| tab_focus_id(self.ext.tab), focus_id))
                     }
                 };
                 if let Some(id) = preferred {
@@ -4860,6 +4895,13 @@ impl Entry {
             if browse {
                 self.ext.grid_focus = painted_grid_focus.filter(|stamp|
                     bp.focus.current == Some(focus_id(stamp.anchor)));
+                // Selection proof does not require an activation-ready rect:
+                // the old exact row might have been partly clipped or scrolling.
+                self.ext.all_store_focus = self.ext.grid_focus.filter(|stamp| {
+                    activate && active_search && !query_empty && bp.submitted == query
+                        && stamp.tab == SearchTab::All
+                        && matches!(stamp.anchor, FocusAnchor::Row(row) if row.source == Source::Store)
+                }).map(|stamp| (frame, bp.page_focus_epoch, stamp));
             }
             card_activation.save(ui);
         }
@@ -6017,6 +6059,45 @@ mod tests {
         assert!(paint.shown(old, old_rect).is_some());
         assert!(paint.shown(newcomer, old_rect).is_none());
         assert!(paint.shown(old, moved_rect).is_none());
+    }
+
+    #[test]
+    fn w53_all_owned_promotion_keeps_only_exact_current_steam_identity() {
+        let (mut visit, owner) = w19_friend_visit(42);
+        visit.sync(owner.clone(), "alpha", 2, 1, false);
+        let old = FocusAnchor::Row(visit.key(Source::Store, 10));
+        let local = FocusAnchor::Row(visit.key(Source::Library, 10));
+        let unrelated = FocusAnchor::Row(visit.key(Source::Library, 11));
+        let stamp = GridFocusStamp { tab: SearchTab::All, anchor: old, slot: 0 };
+        let mut friend = w19_friend(10);
+        friend.name = "Alpha".into();
+        let shortcut = ShortcutRow { key: Id::new(10u32), name: "Alpha".into(),
+            running: false, custom_cover: None };
+        let typed = [
+            (0, unrelated),
+            (1, UnifiedCard::Shortcut(&shortcut).retained_grid_anchor(&visit, 1).unwrap()),
+            (2, UnifiedCard::Friend(&friend).retained_grid_anchor(&visit, 2).unwrap()),
+        ];
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, typed), None);
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, [(0, local)]), Some(local));
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, [(24, local)]), Some(local));
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, []), None);
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "beta", 2, [(0, local)]), None);
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 3, [(0, local)]), None);
+        let mut other_owner = owner.clone();
+        other_owner.account += 1;
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &other_owner, "alpha", 2, [(0, local)]), None);
+        let reverse = GridFocusStamp { anchor: local, ..stamp };
+        assert_eq!(promoted_all_library_anchor(reverse, &visit, &owner, "alpha", 2, [(0, old)]), None);
+        assert_eq!(grid_focus_change(Some(stamp), SearchTab::All, Some(top_search_id()), [(0, local)]),
+            GridFocusChange::Unchanged);
+        visit.scope = Scope::Store;
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, [(0, local)]), None);
+        visit.sync_session((1, 1));
+        assert!(visit.sync_session((2, 1)));
+        visit.sync(owner.clone(), "alpha", 2, 1, false);
+        let current = FocusAnchor::Row(visit.key(Source::Library, 10));
+        assert_eq!(promoted_all_library_anchor(stamp, &visit, &owner, "alpha", 2, [(0, current)]), None);
     }
 
     pub(super) fn w19_friend_visit(account: u64) -> (Visit, Owner) {
@@ -8214,21 +8295,22 @@ mod w53_search_frames {
         textures: crate::test_textures::FrameTextures,
         now: f64,
         stale_release: bool,
+        width: f32,
     }
     impl Frames {
         fn new(pct: u8) -> Self {
             let ctx = egui::Context::default();
             ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
             crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, pct);
-            Self { ctx, textures: Default::default(), now: 10.0, stale_release: false }
+            Self { ctx, textures: Default::default(), now: 10.0, stale_release: false, width: 1280.0 }
         }
         fn frame(&mut self, app: &mut crate::app::SteamApp, bp: &mut BigPicture,
             press: bool, mut paint: impl FnMut(&mut BigPicture, &mut Ui, &mut Frame),
         ) -> Vec<String> {
             self.now += 1.0;
             let now = self.now;
-            let screen = Rect::from_min_size(pos2(0., 0.), vec2(1280., 800.));
-            let view = Rect::from_min_max(pos2(0., 64.), pos2(1280., 750.));
+            let screen = Rect::from_min_size(pos2(0., 0.), vec2(self.width, 800.));
+            let view = Rect::from_min_max(pos2(0., 64.), pos2(self.width, 750.));
             let events = if std::mem::take(&mut self.stale_release) {
                 vec![egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
                     phase: egui::TouchPhase::End, pos: pos2(300., 260.), force: None }]
@@ -8394,6 +8476,101 @@ mod w53_search_frames {
     fn item(id: AppId) -> store::Item {
         store::Item { app_id: id, name: format!("Synthetic {id}"), header: String::new(),
             large: None, price: Default::default(), windows: false }
+    }
+
+    #[test]
+    fn w53_search_all_owned_promotion_retires_old_press_and_opens_only_library() {
+        isolated("w53_search_all_owned_promotion_retires_old_press_and_opens_only_library", |app| {
+            for (lang, pct, width, keep_header, cover) in [
+                (i18n::Lang::English, 100, 1280.0, false, false),
+                (i18n::Lang::SimplifiedChinese, 150, 660.0, false, false),
+                (i18n::Lang::English, 100, 660.0, true, false),
+                (i18n::Lang::SimplifiedChinese, 150, 660.0, false, true),
+            ] {
+                w53_seed_collection(app, &[]);
+                app.state.link = client::Link::Online;
+                app.state.country = "CN".into();
+                app.state.apps = None;
+                app.apps_rev += 1;
+                i18n::set_language(lang);
+                let target = 26;
+                let mut bp = BigPicture::default();
+                bp.active = true;
+                bp.open(Page::Search, 1.0);
+                bp.search_osk_open = false;
+                bp.query = "Fixture".into();
+                bp.query_changed = 1.0;
+                bp.submitted = bp.query.clone();
+                let mut frames = Frames::new(pct);
+                frames.width = width;
+                let draw = |frames: &mut Frames, app: &mut crate::app::SteamApp,
+                            bp: &mut BigPicture, press, browse| {
+                    frames.frame(app, bp, press, |bp, ui, f| {
+                        let e = Entry::prepare(bp, ui, f);
+                        if browse {
+                            let clip = ui.clip_rect();
+                            bp.focus.item(ui, top_search_id(),
+                                Rect::from_min_max(pos2(40.0, 8.0), pos2(240.0, 46.0)),
+                                clip, Place::Bar);
+                        }
+                        let top = f.view.top() - bp.scroller("page").pos;
+                        e.draw_visible(bp, ui, f, top, browse, |_, _, _, _| {
+                            let mut result = item(target);
+                            result.name = "Fixture".into();
+                            Some(Ok(store::query::SearchPage {
+                                items: vec![result], store_total: Some(1), ..Default::default()
+                            }))
+                        }, |_, _| Some(true));
+                        if browse && bp.page() == Page::Search {
+                            bp.focus.end(&[tab_focus_id(SearchTab::All)], top_search_id());
+                        }
+                    });
+                };
+                draw(&mut frames, app, &mut bp, false, true);
+                let old = FocusAnchor::Row(frames.visit().key(Source::Store, target));
+                bp.focus.current = Some(focus_id(old));
+                draw(&mut frames, app, &mut bp, false, true);
+                let paint = frames.ctx.data(|d| d.get_temp::<SearchCardPaint>(SearchCardActivation::cache())).unwrap();
+                assert!(paint.cards.iter().any(|card| card.anchor == old.into() && card.focused_since.is_some()));
+                if keep_header {
+                    bp.focus.current = Some(top_search_id());
+                } else {
+                    // A registered selection during inertial movement cannot
+                    // authorize A/click yet, but can still carry focus.
+                    bp.scroller("page").target = 10.0;
+                    draw(&mut frames, app, &mut bp, false, true);
+                    let paint = frames.ctx.data(|d| d.get_temp::<SearchCardPaint>(SearchCardActivation::cache())).unwrap();
+                    assert!(!paint.cards.iter().any(|card| card.anchor == old.into()));
+                    let scroller = bp.scroller("page");
+                    scroller.target = scroller.pos;
+                }
+                app.state.apps = Some([(target, owned(target, "Fixture".into()))].into_iter().collect());
+                app.apps_rev += 1;
+                frames.stale_release = true;
+                draw(&mut frames, app, &mut bp, !keep_header, !cover);
+                assert_eq!(bp.page(), Page::Search, "the old press/release cannot open either action");
+                if cover {
+                    assert_eq!(bp.focus.current, Some(focus_id(old)));
+                    draw(&mut frames, app, &mut bp, true, true);
+                    assert_eq!(bp.page(), Page::Search);
+                    assert_eq!(bp.focus.current, Some(tab_focus_id(SearchTab::All)));
+                    continue;
+                }
+                if keep_header {
+                    assert_eq!(bp.focus.current, Some(top_search_id()));
+                    continue;
+                }
+                let local = FocusAnchor::Row(frames.visit().key(Source::Library, target));
+                assert_eq!(frames.visit().focus_anchor(), Some(local));
+                assert_eq!(bp.focus.current, Some(focus_id(local)));
+                draw(&mut frames, app, &mut bp, false, true);
+                let paint = frames.ctx.data(|d| d.get_temp::<SearchCardPaint>(SearchCardActivation::cache())).unwrap();
+                assert!(!paint.cards.iter().any(|card| card.anchor == old.into()));
+                assert!(paint.cards.iter().any(|card| card.anchor == local.into() && card.focused_since.is_some()));
+                draw(&mut frames, app, &mut bp, true, true);
+                assert_eq!(bp.page(), Page::Game(target), "fresh A uses the current Library action");
+            }
+        });
     }
 
     #[test]
