@@ -9190,14 +9190,15 @@ impl SettingsState {
     }
 
     pub(in crate::bigpicture) fn qam_color_preference(&mut self, ctx: &egui::Context)
-        -> (ColorEditWitness, Option<&'static str>)
+        -> (Option<ColorEditWitness>, Option<&'static str>)
     {
         ensure_display_color_loaded(self, ctx);
         refresh_display_feedback(ctx);
         let feedback = scoped_output_feedback();
         let notice = current_color_guard_notice(feedback, self.independent_display_hdr_protection(),
             color_pass::live_output_hdr_active());
-        (self.color_edit_witness(), notice.or_else(|| color_read_unavailable().then(|| t!("Readback unavailable"))))
+        let observed = current_color_receipt();
+        (observed, notice.or_else(|| observed.is_none().then(|| t!("Readback unavailable"))))
     }
 
     pub(in crate::bigpicture) fn edit_confirmed_color(
@@ -9522,11 +9523,18 @@ mod w27_night_mode_tests {
         let fixture = tempfile::tempdir().unwrap();
         let path = fixture.path().join(DISPLAY_COLOR_FILENAME);
         assert_eq!(read_display_color_from_path(&path).unwrap(), DisplayColorPersist::default());
+        let mut first = SettingsState::default();
+        ensure_display_color_loaded_at(&mut first, &left_ctx, now, || read_display_color_from_path(&path));
+        assert_eq!(current_color_receipt().map(|receipt| receipt.settings), Some(DisplayColorPersist::default().color_settings),
+            "missing file is a confirmed first-run QAM default, unlike an unreadable file");
+        COLOR_PREFERENCE_RECEIPT.set(None);
+        let first_key = Id::unique("aurora_night_mode_config");
+        left_ctx.data_mut(|data| data.remove::<display_ergonomics::NightModeConfig>(first_key));
         std::fs::write(&path, b"{").unwrap();
         ensure_display_color_loaded_at(&mut left, &left_ctx, now, || read_display_color_from_path(&path));
         let stale = left.color_edit_witness();
         assert!(color_read_unavailable());
-        assert!(current_color_receipt().is_none());
+        assert!(current_color_receipt().is_none(), "QAM presentation cannot use the neutral engine fallback");
         assert!(left_ctx.data(|d| d.get_temp::<display_ergonomics::NightModeConfig>(key)).is_none());
         ensure_display_color_loaded_at(&mut right, &right_ctx, now, || panic!("the other surface must not re-read in the same frame"));
         assert!(!commit_confirmed_display(&mut right, &right_ctx, stale, |_, _| panic!("failed read admitted edit"),
@@ -9538,6 +9546,8 @@ mod w27_night_mode_tests {
         assert!(!color_read_unavailable());
         assert_eq!(left.color_edit_witness(), right.color_edit_witness());
         assert_eq!(left.color_edit_witness().settings, restored.color_settings);
+        assert_eq!(current_color_receipt().map(|receipt| receipt.settings), Some(restored.color_settings),
+            "QAM presentation resumes with the recovered shared receipt");
         assert_eq!(left.night_mode_config(), restored.night_mode);
         assert_eq!(left_ctx.data(|d| d.get_temp::<display_ergonomics::NightModeConfig>(key)), Some(restored.night_mode));
         assert!(commit_confirmed_display(&mut left, &left_ctx, stale, |_, _| panic!("stale paint after recovery"),
