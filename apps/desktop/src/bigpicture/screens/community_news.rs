@@ -402,8 +402,10 @@ fn bounded(raw: &str, max_bytes: usize) -> &str {
     &raw[..end]
 }
 
+const ARTICLE_BODY_LIMIT: usize = 32 * 1024;
+
 fn article_body_source(raw: &str) -> (&str, bool) {
-    let prefix = bounded(raw, 32 * 1024);
+    let prefix = bounded(raw, ARTICLE_BODY_LIMIT);
     if prefix.len() == raw.len() {
         return (prefix, false);
     }
@@ -641,31 +643,47 @@ fn body(blocks: &[Block], links: &[String], reveal: bool) -> (String, bool) {
 }
 
 fn items(list: &[News]) -> impl Iterator<Item = (u64, &News)> {
-    items_preferring(list,None)
+    items_preferring(list, None)
 }
 
-fn items_preferring(list:&[News],preferred:Option<u64>)->impl Iterator<Item=(u64,&News)> {
-    // Reposts sharing title/time already collapse into one row. While the
-    // exact selected GID still exists, retain that representative rather
-    // than letting an earlier alias steal the return after feed reordering.
-    let preferred=preferred.and_then(|gid|list.iter().find(|post|gid!=0&&post.id.parse::<u64>().ok()==Some(gid))
-        .map(|post|(gid,post.title.trim(),post.time)))
-        .filter(|(_,title,time)|!title.is_empty()&&*time!=0);
+fn repost_key(news: &News) -> Option<(&str, u64, &str)> {
+    // Only collapse a repost when we have the full matching body and
+    // a known feed for each row. A reader preview is not identity evidence.
+    let title = news.title.trim();
+    let contents = news.contents.as_str();
+    if title.is_empty() || news.time == 0 || news.feed.trim().is_empty()
+        || contents.len() > ARTICLE_BODY_LIMIT || contents.trim().is_empty()
+    {
+        return None;
+    }
+    Some((title, news.time, contents))
+}
+
+fn items_preferring(list: &[News], preferred: Option<u64>) -> impl Iterator<Item = (u64, &News)> {
+    // When a verified alias remains in the list, keep the exact opener
+    // instead of letting the first matching repost take its row on return.
+    let preferred = preferred.filter(|&gid| gid != 0).and_then(|gid| {
+        list.iter()
+            .find(|post| post.id.parse::<u64>().ok() == Some(gid))
+            .and_then(repost_key)
+            .map(|key| (gid, key))
+    });
     let mut seen = std::collections::HashSet::new();
-    // Steam republishes one announcement under several feeds with distinct
-    // gids; show it once when title and timestamp both match.
-    let mut same = std::collections::HashSet::new();
+    // The feed has at most NEWS_LIST rows. Comparing the title and time
+    // first avoids hashing every full body on each paint.
+    let mut reposts = Vec::new();
     list.iter().filter_map(move |news| {
         let gid = news.id.parse::<u64>().ok()?;
         if gid == 0 || !seen.insert(gid) {
             return None;
         }
-        let title = news.title.trim();
-        if preferred.is_some_and(|(selected,key,time)|gid!=selected&&title==key&&news.time==time) {
-            return None;
-        }
-        if !title.is_empty() && news.time != 0 && !same.insert((title.to_owned(), news.time)) {
-            return None;
+        if let Some(key) = repost_key(news) {
+            if preferred.is_some_and(|(selected, selected_key)| gid != selected && key == selected_key)
+                || reposts.contains(&key)
+            {
+                return None;
+            }
+            reposts.push(key);
         }
         Some((gid, news))
     })
@@ -2460,14 +2478,122 @@ mod tests {
 
     #[test]
     fn w52_news_repost_alias_cannot_replace_the_actual_return_gid() {
-        let post=|gid:u64|News{id:gid.to_string(),title:"Synthetic repost".into(),time:12,..Default::default()};
-        let list=[post(32),post(31),News{id:"34".into(),..Default::default()}];
-        assert_eq!(items(&list).map(|(gid,_)|gid).collect::<Vec<_>>(),[32,34]);
-        assert_eq!(items_preferring(&list,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
-        let changed=[post(31),post(32),News{id:"34".into(),..Default::default()}];
-        assert_eq!(items_preferring(&changed,Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[31,34]);
-        assert_eq!(items_preferring(&list[..1],Some(31)).map(|(gid,_)|gid).collect::<Vec<_>>(),[32]);
+        let post = |gid: u64, feed: &str| News {
+            id: gid.to_string(),
+            title: "Synthetic repost".into(),
+            time: 12,
+            contents: "The full syndicated announcement.".into(),
+            feed: feed.into(),
+            ..Default::default()
+        };
+        let list = [post(32, "Feed A"), post(31, "Feed B"), News { id: "34".into(), ..Default::default() }];
+        assert_eq!(items(&list).map(|(gid, _)| gid).collect::<Vec<_>>(), [32, 34]);
+        assert_eq!(items_preferring(&list, Some(31)).map(|(gid, _)| gid).collect::<Vec<_>>(), [31, 34]);
+        let changed = [post(31, "Feed B"), post(32, "Feed A"), News { id: "34".into(), ..Default::default() }];
+        assert_eq!(items_preferring(&changed, Some(31)).map(|(gid, _)| gid).collect::<Vec<_>>(), [31, 34]);
+        assert_eq!(items_preferring(&list[..1], Some(31)).map(|(gid, _)| gid).collect::<Vec<_>>(), [32]);
+
+        // If source, full body, or publication time is unavailable, do not
+        // treat the two distinct GIDs as aliases, even with a preferred GID.
+        let missing_source = [post(32, " "), post(31, "Feed B")];
+        let mut missing_contents = [post(32, "Feed A"), post(31, "Feed B")];
+        missing_contents.iter_mut().for_each(|row| row.contents.clear());
+        let mut unknown_date = [post(32, "Feed A"), post(31, "Feed B")];
+        unknown_date.iter_mut().for_each(|row| row.time = 0);
+        let mut overlong = [post(32, "Feed A"), post(31, "Feed B")];
+        overlong.iter_mut().for_each(|row| row.contents = "a".repeat(ARTICLE_BODY_LIMIT + 1));
+        overlong[1].contents.push('b');
+        for rows in [missing_source, missing_contents, unknown_date, overlong] {
+            let gids = |preferred| items_preferring(&rows, preferred).map(|(gid, _)| gid).collect::<Vec<_>>();
+            assert_eq!(gids(None), [32, 31]);
+            assert_eq!(gids(Some(31)), [32, 31]);
+        }
     }
+
+    #[test]
+    fn w53_news_same_second_different_payloads_survive_scoped_refresh_and_back() {
+        use client::hub::{Cache, Request, Response};
+
+        let (owner, app, visit, second) = (7, 42, 11, 32);
+        let language = "english";
+        let opener = post_row_id(owner, app, second);
+        let post = |gid: u64, contents: &str, feed: &str| News {
+            id: gid.to_string(),
+            title: "Two updates at the same time".into(),
+            time: 123,
+            contents: contents.into(),
+            feed: feed.into(),
+            ..Default::default()
+        };
+
+        for second_feed in ["", "Another Feed"] {
+            let mut cache = Cache::default();
+            let first = post(31, "The first readable article.", "News Feed");
+            let other = post(second, "The second readable article.", second_feed);
+            let Request::ScopedNews(ticket) = cache.request_news(owner, app, language, NEWS_LIST, false).unwrap() else {
+                panic!("expected a scoped request");
+            };
+            cache.apply(&Response::ScopedNews { ticket, result: Ok(vec![first.clone(), other.clone()]) });
+            let read = cache.news_read(owner, app, language, NEWS_LIST, false);
+            let rows = headline_rows(&read);
+            let gids = rows.iter().map(|&(gid, _)| gid).collect::<Vec<_>>();
+            assert_eq!(gids, [31, second]);
+            assert_ne!(post_row_id(owner, app, gids[0]), opener);
+            let mut bp = BigPicture::default();
+            let list = Page::CommunityNews(owner, View::Headlines(app));
+            bp.open(list.clone(), 1.0);
+            anchor_post(&mut bp, owner, app, second);
+            bp.scroller("page").pos = 73.0;
+            let article = View::article(app, second, rows[1].1, 1, cache.news_scope(), language);
+            assert!(matches!(&article, View::Article { gid, text, .. }
+                if *gid == second && text.as_ref() == "The second readable article."));
+            bp.open(Page::CommunityNews(owner, article), 2.0);
+
+            let Request::ScopedNews(ticket) = cache.request_news(owner, app, language, NEWS_LIST, true).unwrap() else {
+                panic!("expected a scoped refresh");
+            };
+            cache.apply(&Response::ScopedNews { ticket, result: Ok(vec![other, first]) });
+            // Back is the same stack operation used by the controller.
+            bp.back(3.0);
+            assert_eq!(bp.page(), list);
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(bp.scroller("page").pos, 73.0);
+            let settled = cache.news_read(owner, app, language, NEWS_LIST, false);
+            let back_rows = headline_rows_preferring(&settled, Some(second));
+            let gids = back_rows.iter().map(|&(gid, _)| gid).collect::<Vec<_>>();
+            assert_eq!(gids, [second, 31]);
+            assert_eq!(back_rows[1].1.contents.as_str(), "The first readable article.");
+
+            let mut session = NewsSession { post_anchor: Some((owner, app, second, Some(31))), ..Default::default() };
+            session.remember_post_position(owner, app, second, 82.0);
+            session.retain_post_return(owner, app, visit, bp.focus.current, false, true);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 360.0));
+            let (target, gap) = session.take_visible_return(owner, app, visit, &gids, false, screen).unwrap();
+            assert_eq!((target, gap), (opener, Some(82.0)));
+            let ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let opener_rect = Rect::from_min_size(pos2(16.0, 16.0), vec2(560.0, 44.0));
+            let mut warm = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                bp.focus.item(ui, opener, opener_rect, screen, Place::Page);
+                bp.focus.end(&[opener], opener);
+            });
+            textures.finish(&mut warm);
+            let mut press = None;
+            let mut restored = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, true);
+                let arrived = bp.focus.controller_press_on(opener);
+                reveal_news_anchor(&mut bp, target);
+                let pending = bp.focus.take_press();
+                if press.is_none() { press = Some((arrived, pending)); }
+            });
+            textures.finish(&mut restored);
+            assert_eq!(press, Some((true, false)));
+            assert_eq!(bp.focus.current, Some(opener));
+            assert_eq!(session.take_visible_return(owner, app, visit, &gids, false, screen), None);
+        }
+    }
+
 
     #[test]
     fn community_news_reader_keeps_tail_and_hides_spoilers_and_targets() {
