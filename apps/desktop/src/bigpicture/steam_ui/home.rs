@@ -725,6 +725,15 @@ impl HomeRailInput {
             bp.focus.take_press();
         }
         home_pane_observe_row(ui, id, rect, self.clip);
+        // A drag release must not activate or focus this card. Egui picks the
+        // next down from the previous pass, though: keep the settled rail's
+        // clipped widgets registered so an immediately following tap can land.
+        if self.manual && self.released && !self.moving && visible.is_positive()
+            && primitives::rect_is_finite(visible) && ui.is_visible()
+            && home_art_interaction_allowed(bp, ui)
+        {
+            let _ = ui.interact(visible, id, egui::Sense::click());
+        }
         let hit = bp.focus.item(ui, id, rect, if blocked { Rect::NOTHING } else { self.clip }, Place::Page);
         if ui.is_enabled() && !self.manual
             && (hit.focused && bp.focus.moved || reveal_only && offscreen_x)
@@ -14307,9 +14316,15 @@ mod tests {
                 assert_eq!(draw(&mut bp, 1.3, page_scroll, pointer(pos, true)).0, None);
                 assert_eq!(draw(&mut bp, 1.4, page_scroll, pointer(game_pos, false)).0, None,
                     "crossing from the player to the game cannot open either destination");
+                let game_id = home_friend_row_id(friend);
+                assert!(ctx.read_response(game_id).is_some_and(|r| r.interact_rect.contains(game_pos)),
+                    "cancelled release must still present the banner for the next down");
                 assert_eq!(draw(&mut bp, 1.5, page_scroll, pointer(game_pos, true)).0, None);
+                assert!(ctx.read_response(game_id).is_some_and(|r| r.is_pointer_button_down_on()),
+                    "fresh press without an idle frame must hit the banner");
                 assert_eq!(draw(&mut bp, 1.6, page_scroll, pointer(game_pos, false)).0,
                     Some(HomeAction::OpenStoreApp(friend.game_app_id.unwrap())), "only the unowned game banner opens the store");
+                assert_eq!(draw(&mut bp, 1.7, page_scroll, Vec::new()).0, None, "one action per tap");
             }
         }
     }
