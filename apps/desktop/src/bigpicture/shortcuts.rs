@@ -5508,15 +5508,17 @@ fn shortcut_detail_key_survives_reorder_and_rejects_duplicate_or_removed() {
 type ShortcutDetailSample = (
     crate::builtin::library::ShortcutRow,
     crate::builtin::library::ResolvedShortcutLaunch,
+    Option<u64>, // exact failed read of this row's saved choice, never derived from URI absence
 );
 
 fn scoped_detail(f: &mut Frame, owner: u64, key: Id) -> Option<ShortcutDetailSample> {
     if f.app.demo || owner == 0 || super::identity::viewer(&f.app.state) != Some(owner) { return None; }
     with_library(f.app, f.actions, |lib, ctx| {
         active_shortcut_count(lib, ctx.state, owner)?;
-        let row = unique_shortcut_row(lib.shortcut_rows(ctx), key)?;
+        let (rows, failure) = lib.shortcut_rows_for_detail(ctx, key);
+        let row = unique_shortcut_row(rows, key)?;
         let target = lib.resolve_shortcut_launch_by_key(key)?;
-        (target.key == row.key).then_some((row, target))
+        (target.key == row.key).then_some((row, target, failure))
     }).flatten()
 }
 
@@ -5602,7 +5604,7 @@ fn w30_running_shortcut_rejects_ambiguous_and_stale_instances() {
 pub(super) fn scoped_shortcut_row(f: &mut Frame, owner: u64, key: Id)
     -> Option<crate::builtin::library::ShortcutRow>
 {
-    scoped_detail(f, owner, key).map(|(row, _)| row)
+    scoped_detail(f, owner, key).map(|(row, _, _)| row)
 }
 
 fn detail_input_allowed(bp: &BigPicture, ui: &Ui, f: &Frame) -> bool {
@@ -5631,7 +5633,7 @@ fn sample_shortcut_visit(
         None
     };
     let front = shortcut_detail_active_pass(bp, ui, arg);
-    if !bound.observe(sample.as_ref().map(|(_, target)| target), front) {
+    if !bound.observe(sample.as_ref().map(|(_, target, _)| target), front) {
         if front && had_target {
             if stage == "properties" {
                 discard_shortcut_properties(bp, ui.ctx());
@@ -5665,7 +5667,7 @@ fn sample_shortcut_visit(
 
 pub(super) fn open_shortcut_detail(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, owner: u64, key: Id) -> bool {
     if !detail_input_allowed(bp, ui, f) { return false; }
-    let Some((_, target)) = scoped_detail(f, owner, key) else { return false; };
+    let Some((_, target, _)) = scoped_detail(f, owner, key) else { return false; };
     let visit = ShortcutVisit { owner, key, nonce: ui.ctx().cumulative_frame_nr(),
         login: f.app.qam_identity_epochs().0, launch_epoch: f.app.state.launch_epoch };
     let page = visit.route("detail");
@@ -7092,6 +7094,7 @@ fn read_detail_lepton_stop(
 }
 
 struct ShortcutDetailUi<'a> {
+    cover_failure: Option<u64>,
     theme: &'a ui::Theme,
     scale: f32,
     view: Rect,
@@ -7220,7 +7223,7 @@ fn draw_shortcut_detail_body(
                 target: (
                     target.clone(),
                     if name == "properties" { properties_source.cloned() } else { None },
-                    if name == "stop" { ready_stop_launch } else { None },
+                    match name { "stop" => ready_stop_launch, "clear" => ui_ctx.cover_failure, _ => None },
                 ),
                 name: row.name.clone(),
                 cover: row.custom_cover.clone(),
@@ -7247,7 +7250,9 @@ fn draw_shortcut_detail_body(
             add(bp, t!("Properties"), icons::GEAR, "properties", Kind::Secondary);
             if !row.running {
                 add(bp, t!("Custom cover"), icons::CAMERA, "cover", Kind::Secondary);
-                if row.custom_cover.is_some() { add(bp, t!("Clear"), icons::X, "clear", Kind::Secondary); }
+                if row.custom_cover.is_some() || ui_ctx.cover_failure.is_some() {
+                    add(bp, t!("Clear"), icons::X, "clear", Kind::Secondary);
+                }
             }
         }
         _ => {}
@@ -7265,6 +7270,11 @@ fn draw_shortcut_detail_body(
                 ui::widgets::font(32.0 * s), SpPalette::LABEL_SUBTEXT);
         }
         y = rect.bottom() + 22.0 * s;
+        if ui_ctx.cover_failure.is_some() {
+            let reason = paint::wrapped(&p, pos2(left, y), t!("Could not read the selected image"),
+                ui::widgets::font(18.0 * s), ui_ctx.theme.text_dim, width, 3);
+            y = reason.bottom() + 16.0 * s;
+        }
         if row.running {
             let status = detail_stop.status_label();
             let r = paint::wrapped(&p, pos2(left, y), status, ui::widgets::font(18.0 * s), ui_ctx.theme.text_dim, width, 2);
@@ -7285,7 +7295,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     let left = f.view.left() + f.pad;
     let width = (f.view.width() - 2.0 * f.pad).max(1.0);
     let mut y = top + 20.0 * s;
-    let Some((visit, stage, (row, target))) = sample_shortcut_visit(bp, ui, f, arg) else {
+    let Some((visit, stage, (row, target, cover_failure))) = sample_shortcut_visit(bp, ui, f, arg) else {
         // A detached or replaced row leaves only a route-local Back action.
         let active = shortcut_detail_active_pass(bp, ui, arg);
         if active {
@@ -7330,6 +7340,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
         bp,
         ui,
         ShortcutDetailUi {
+            cover_failure,
             theme: &f.t,
             scale: s,
             view: f.view,
@@ -7351,7 +7362,7 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
     if let Some(action) = rendered.action && shortcut_action_scope_open(bp, ui, f, &visit, stage) {
         if action == "back" {
             bp.back(f.now);
-        } else if let Some((checked_visit, checked_stage, (fresh, fresh_target))) =
+        } else if let Some((checked_visit, checked_stage, (fresh, fresh_target, fresh_failure))) =
             sample_shortcut_visit(bp, ui, f, arg)
             && checked_visit == visit && checked_stage == stage && fresh.key == row.key
             && fresh.name == row.name && fresh.custom_cover == row.custom_cover && fresh_target == target
@@ -7400,8 +7411,9 @@ pub(super) fn shortcut_detail_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fra
                         bp.focus.pause_frame();
                     }
                 }
-                "clear" if !fresh.running && fresh.custom_cover.is_some() => {
-                    let receipt = commit_shortcut_cover_clear(f, fresh.key);
+                "clear" if !fresh.running && fresh_failure == cover_failure
+                    && (fresh.custom_cover.is_some() || fresh_failure.is_some()) => {
+                    let receipt = commit_shortcut_cover_clear(f, fresh.key, fresh_failure);
                     focus_after_manage_cover_clear(bp, ui, rendered.cover_control, rendered.clip, receipt);
                 }
                 _ => {}
@@ -7705,18 +7717,19 @@ pub(crate) fn open_cover_browser(
 
 /// Clear a custom cover from an imported non-Steam shortcut row.
 pub(crate) fn clear_shortcut_cover(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, key: Id) {
-    if commit_shortcut_cover_clear(f, key).is_some() {
+    if commit_shortcut_cover_clear(f, key, None).is_some() {
         // This entry is invoked from the Library: its card still exists on clear.
         bp.focus.current = Some(key);
         ui.ctx().request_repaint();
     }
 }
 
-fn commit_shortcut_cover_clear(f: &mut Frame, key: Id) -> Option<bool> {
+fn commit_shortcut_cover_clear(f: &mut Frame, key: Id, expected_failure: Option<u64>) -> Option<bool> {
     let owner = super::identity::viewer(&f.app.state).filter(|_| !f.app.demo)?;
     Some(with_library(f.app, f.actions, |lib, ctx| {
         if active_shortcut_count(lib, ctx.state, owner).is_none() { return false; }
-        match apply_cover_update(lib, key, None) {
+        let Some(result) = guarded_shortcut_cover_clear(lib, ctx, key, expected_failure) else { return false; };
+        match result {
             Ok(_) => {
                 ctx.toast(t!("Custom cover cleared."));
                 true
@@ -7728,6 +7741,17 @@ fn commit_shortcut_cover_clear(f: &mut Frame, key: Id) -> Option<bool> {
             }
         }
     }).unwrap_or(false))
+}
+
+fn guarded_shortcut_cover_clear(lib: &mut crate::builtin::library::Library, ctx: &extensions::Ctx,
+    key: Id, expected_failure: Option<u64>) -> Option<Result<Option<String>, &'static str>>
+{
+    if let Some(stamp) = expected_failure {
+        let (rows, current) = lib.shortcut_rows_for_detail(ctx, key);
+        if current != Some(stamp) || !unique_shortcut_row(rows, key)
+            .is_some_and(|row| !row.running && row.custom_cover.is_none()) { return None; }
+    }
+    Some(apply_cover_update(lib, key, None))
 }
 
 fn focus_after_manage_cover_clear(
@@ -8620,6 +8644,129 @@ mod tests {
         }
     }
 
+    #[test]
+    fn m35p_saved_cover_read_failure_reopen_rename_clear_and_replacement() {
+        use crate::builtin::library::{Library, ShortcutRow};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let props = root.join("properties");
+        std::fs::create_dir(&props).unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&props, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut lib = Library::default();
+        let owner = model::account_to_steam_id(3514);
+        lib.synthetic_shortcut_cover_owner(owner, root);
+        for (id, name, exe) in [(35141, "Before rename", "/synthetic/one"), (35142, "Other", "/synthetic/two")] {
+            assert_eq!(lib.import_shortcuts(vec![Shortcut { app_id: id, name: name.into(),
+                exe: exe.into(), ..Default::default() }]), 1);
+        }
+        let key = lib.resolve_shortcut_launch_by_app_id(35141).unwrap().key;
+        let other = lib.resolve_shortcut_launch_by_app_id(35142).unwrap().key;
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = owner;
+        state.account = "synthetic".into();
+        state.launch_epoch = 14;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = client::Client::from_sender(tx);
+        let local = local::LocalState { steam_root: root.join("steam"), ..Default::default() };
+        let theme = ui::Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        let cx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+
+        let sample = |lib: &mut Library, key, ready: bool, failed: bool| {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let (rows, receipt) = lib.shortcut_rows_for_detail(&cx, key);
+                let row = unique_shortcut_row(rows, key).unwrap();
+                if lib.synthetic_shortcut_cover_settled(key) && row.custom_cover.is_some() == ready
+                    && receipt.is_some() == failed { break (row, receipt); }
+                assert!(Instant::now() < deadline, "expected ready={ready}, failed={failed}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        fn has_label(shape: &egui::Shape, label: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text == label,
+                egui::Shape::Vec(children) => children.iter().any(|s| has_label(s, label)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+        crate::local_art::install(&ctx);
+        crate::sized_images::SizedLoader::install(&ctx);
+        crate::image_cache::install_bounded_texture_loader(&ctx);
+        let mut textures = FrameTextures::default();
+        let mut show = |lib: &Library, row: &ShortcutRow, receipt, nonce, stage| {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 720.0));
+            let target = lib.resolve_shortcut_launch_by_key(row.key).unwrap();
+            let visit = ShortcutVisit { owner, key: row.key, nonce, login: 4, launch_epoch: state.launch_epoch };
+            let mut bp = BigPicture::default();
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, false);
+                draw_shortcut_detail_body(&mut bp, ui, ShortcutDetailUi { cover_failure: receipt,
+                    theme: &theme, scale: 1.0, view: screen, pad: 12.0, stick_scroll: 0.0,
+                    online: false, scope_open: false }, 12.0, 20.0, &visit, stage, row, &target, None, DetailLeptonStop::NONE);
+            });
+            textures.with_frame(&mut out, |_, output| {
+                let shown = |label: &str| output.shapes.iter().any(|s| has_label(&s.shape, label));
+                assert_eq!(shown(t!("Could not read the selected image")), receipt.is_some());
+                assert_eq!(shown(t!("Clear")), stage == "manage" && !row.running
+                    && (row.custom_cover.is_some() || receipt.is_some()));
+                if row.custom_cover.is_none() { assert!(shown(icons::CONTROLLER), "standard placeholder retained"); }
+            });
+        };
+
+        let (unset, none) = sample(&mut lib, other, false, false);
+        show(&lib, &unset, none, 1, "manage");
+        let missing = root.join("m35p-private-choice.png");
+        let replacement = root.join("m35p-new-choice.png");
+        image::RgbImage::new(4, 5).save(&missing).unwrap();
+        image::RgbImage::new(6, 7).save(&replacement).unwrap();
+        lib.set_shortcut_cover(key, missing.to_str()).unwrap();
+        std::fs::rename(&missing, root.join("parked.png")).unwrap();
+        let (old, old_receipt) = sample(&mut lib, key, false, true);
+        assert_eq!(old.name, "Before rename");
+        show(&lib, &old, old_receipt, 2, "manage");
+
+        let old_draft = lib.shortcut_property_draft(owner, key).unwrap();
+        let mut renamed = old_draft.values.clone();
+        renamed.name = "After rename".into();
+        let new_key = lib.commit_shortcut_properties(&old_draft, renamed).unwrap();
+        let (row, receipt) = sample(&mut lib, new_key, false, true);
+        assert_eq!(row.name, "After rename");
+        assert_ne!(receipt, old_receipt, "rename cannot reuse the old error or clear receipt");
+        show(&lib, &row, receipt, 3, "detail");
+        show(&lib, &row, receipt, 3, "manage");
+        let mut running = row.clone(); running.running = true;
+        show(&lib, &running, receipt, 3, "manage");
+        assert!(guarded_shortcut_cover_clear(&mut lib, &cx, new_key, old_receipt).is_none());
+        assert!(guarded_shortcut_cover_clear(&mut lib, &cx, other, receipt).is_none());
+        let saved = lib.shortcut_property_draft(owner, new_key).unwrap();
+        assert_eq!(saved.values.cover, old_draft.values.cover, "neither the failure nor a stale action clears storage");
+
+        lib.set_shortcut_cover(new_key, replacement.to_str()).unwrap();
+        let (ready, healthy) = sample(&mut lib, new_key, true, false);
+        show(&lib, &ready, healthy, 4, "manage");
+        assert!(guarded_shortcut_cover_clear(&mut lib, &cx, new_key, receipt).is_none());
+        // A new saved selection that corrupts before the first read gets its
+        // own receipt. Only the current receipt may exercise the existing clear.
+        std::fs::write(&missing, b"corrupt synthetic PNG").unwrap();
+        lib.set_shortcut_cover(new_key, missing.to_str()).unwrap();
+        let (_, latest) = sample(&mut lib, new_key, false, true);
+        assert_ne!(latest, receipt);
+        assert!(matches!(guarded_shortcut_cover_clear(&mut lib, &cx, new_key, latest), Some(Ok(None))));
+        assert_eq!(lib.shortcut_property_draft(owner, new_key).unwrap().values.cover, Some(None));
+        let (cleared, none) = sample(&mut lib, new_key, false, false);
+        show(&lib, &cleared, none, 5, "manage");
+        assert!(guarded_shortcut_cover_clear(&mut lib, &cx, new_key, latest).is_none());
+    }
+
     // Production native bytes/image/texture loaders, synthetic files only. Neither
     // renderer gets a texture handle, filesystem URL, or picker preview from the test.
     #[test]
@@ -8726,7 +8873,7 @@ mod tests {
                                     login: state.launch_epoch, launch_epoch: state.launch_epoch };
                                 bp.focus.begin(ui, None, false);
                                 let _ = draw_shortcut_detail_body(&mut bp, ui, ShortcutDetailUi {
-                                    theme: &theme, scale: 1.0, view: screen, pad: 12.0,
+                                    cover_failure: None, theme: &theme, scale: 1.0, view: screen, pad: 12.0,
                                     stick_scroll: 0.0, online: false, scope_open: false,
                                 }, 12.0, 20.0, &visit, "detail", row, &target, None, DetailLeptonStop::NONE);
                             }
@@ -9960,6 +10107,7 @@ mod m31m_lepton_options_tests {
                         bp,
                         ui,
                         ShortcutDetailUi {
+                            cover_failure: None,
                             theme: &theme,
                             scale,
                             view,
