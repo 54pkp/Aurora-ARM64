@@ -11397,6 +11397,80 @@ mod tests {
     }
 
     #[test]
+    fn w53_publisher_pending_receipt_preserves_real_activity_bottom_and_return() {
+        use super::super::super::focus::{Dir, Place, Scroller};
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 235.0));
+        let clip = Rect::from_min_max(pos2(0.0, 60.0), view.max);
+        let mut model = sample_game_model(DetailTab::Activity);
+        model.friends_playing.clear();
+        model.full_game = None;
+        model.has_community_news_page = true;
+        let news = Id::unique(("bp-steam-detail-activity-news", model.app_id));
+        let stale = Id::new("m34n-retired-publisher");
+        let readonly = DetailActivityItem {
+            title: "Synthetic activity".into(), subtitle: String::new(),
+            open_news_index: None, news_focus: None, event_time: None, image: None,
+        };
+        model.activities = vec![DetailActivityItem {
+            title: "Stale publisher".into(), open_news_index: Some(9), news_focus: Some(stale),
+            ..readonly.clone()
+        }];
+        model.activities.extend(std::iter::repeat_n(readonly, 20));
+        let mut bp = BigPicture::default();
+        let mut sc = Scroller::default();
+        let mut frame = |bp: &mut BigPicture, sc: &mut Scroller, dir, press| {
+            let mut input = Some((dir, press));
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), ..Default::default() }, |ui| {
+                let Some((dir, press)) = input.take() else { return; };
+                let g = DetailReveal { app: model.app_id, pass: ui.ctx().cumulative_pass_nr(),
+                    viewport: ui.ctx().viewport_id(), epoch: bp.page_focus_epoch, foreground: view,
+                    body: clip, pinned_body_top: clip.top(), pinned: true, painted_scroll: sc.pos, scale: 1.5 };
+                ui.ctx().data_mut(|d| d.insert_temp(Id::unique("native-detail-reveal"), g));
+                bp.focus.begin(ui, dir, press);
+                let area = Rect::from_min_size(pos2(32.0, 60.0 - sc.pos), vec2(840.0, 1.0));
+                let mut aux = None;
+                let (height, action) = draw_activity_tab_observed(bp, ui, area, clip, &model,
+                    1.5, true, true, None, None, false, DetailNavView {
+                        publisher_read: Some(PublisherNewsRead::Pending), interactive: true,
+                        tab_scope: Some(Id::new("fixture-news-tab")), ..Default::default()
+                    }, &mut aux);
+                if bp.focus.moved && let (Some(id), Some((rect, Place::Page))) = (bp.focus.current, bp.focus.focused()) {
+                    g.reveal(sc, id, rect);
+                }
+                sc.clamp(height + 60.0, view.height());
+                sc.pos = sc.target;
+                result = Some((action, aux.is_some(), bp.focus.exists(stale)));
+            });
+            textures.finish(&mut out);
+            let (action, aux, stale_focus) = result.unwrap();
+            assert!(!aux && !stale_focus);
+            action
+        };
+        bp.focus.current = Some(news);
+        assert!(frame(&mut bp, &mut sc, None, false).is_none());
+        for ordinal in 0usize..20 {
+            assert!(frame(&mut bp, &mut sc, Some(Dir::Down), false).is_none());
+            assert_eq!(bp.focus.current, Some(Id::new(("detail-activity-read-stop", model.app_id,
+                bp.page_focus_epoch, ordinal, None::<u64>))));
+        }
+        assert!(sc.pos > view.height() * 5.0);
+        assert!(frame(&mut bp, &mut sc, None, true).is_none());
+        // A parked old article or offscreen real link cannot own the press.
+        bp.focus.current = Some(news);
+        assert!(frame(&mut bp, &mut sc, None, true).is_none());
+        bp.focus.current = Some(Id::new(("detail-activity-read-stop", model.app_id,
+            bp.page_focus_epoch, 19usize, None::<u64>)));
+        for _ in 0..20 {
+            assert!(frame(&mut bp, &mut sc, Some(Dir::Up), false).is_none());
+        }
+        assert_eq!(bp.focus.current, Some(news));
+        assert!(sc.pos < view.height());
+    }
+
+    #[test]
     fn w19_activity_read_tail_reaches_bottom_and_returns_to_real_news() {
         use super::super::super::focus::{Dir, Place, Scroller};
         let ctx = egui::Context::default();
