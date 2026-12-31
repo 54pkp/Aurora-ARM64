@@ -115,8 +115,17 @@ struct Surface {
     mixed_frame: Option<u64>,
     drag: Option<(egui::Pos2,egui::Pos2,bool)>,
     scroll_settle: bool,
+    inspect_frame: Option<u64>,
+    // Only an exact ID and viewport offset, never a name or galley.
+    detail: Option<CategoryDetail>,
     #[cfg(test)]
     visible_rows: Vec<(Choice,Rect)>,
+}
+
+struct CategoryDetail {
+    id: u64,
+    version: u64,
+    scroll: f32,
 }
 
 impl Surface {
@@ -267,6 +276,15 @@ pub(super) fn capture(bp:&mut BigPicture,ctx:&egui::Context,
     let escape=ctx.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::Key{
         key:egui::Key::Escape,pressed:true,repeat:false,..})));
     let (back,out)=input_batch(presses,escape);
+    if valid && back
+        && let Some(picker)=bp.settings.listed_dropdown.wishlist_categories.as_mut()
+        && picker.surface.detail.take().is_some()
+    {
+        picker.surface.readback.suspend();
+        picker.surface.retire_contact(ctx.cumulative_frame_nr());
+        ctx.request_repaint();
+        return SettingsDropdownFrame{blocks_background:true,..Default::default()};
+    }
     if !valid||back {
         cancel(bp,ctx);
         SettingsDropdownFrame{blocks_background:true,..Default::default()}
@@ -280,6 +298,7 @@ pub(super) fn capture(bp:&mut BigPicture,ctx:&egui::Context,
         if let Some(picker)=bp.settings.listed_dropdown.wishlist_categories.as_mut() {
             let frame=ctx.cumulative_frame_nr();
             picker.surface.observe_reselection(frame,presses);
+            picker.surface.inspect_frame=matches!(presses,[(Press::Y,false)]).then_some(frame);
             if mixed {picker.surface.mixed_frame=Some(frame);}
         }
         if mixed {return SettingsDropdownFrame { blocks_background: true, ..Default::default() };}
@@ -309,6 +328,7 @@ fn suspend_list(surface: &mut Surface, ui: &Ui) {
     // Preserve only the last confirmed logical focus and scroll. A status
     // or recovery paint offers neither stale private data nor a write witness.
     surface.readback.suspend();
+    surface.detail=None;
     surface.focus.take_press();
     surface.focus.retire_drawer_pointer_for_repaint();
     surface.drag=None;
@@ -404,6 +424,80 @@ fn duplicate_visual_ordinals<'a>(
     ordinals
 }
 
+// Compare the glyphs that survived the very layout used by the row,
+// including font fallback. Source text and cropped suffixes are not keys.
+fn painted_label_key(galley:&egui::Galley, clip:egui::Vec2) -> Vec<(u32,u32,[u16;2],[u16;2])> {
+    let top=(clip.y-galley.size().y)*0.5;
+    galley.rows.iter().flat_map(|row| {
+        row.glyphs.iter().filter_map(move |glyph| {
+            let uv=glyph.uv_rect;
+            let x=row.pos.x+glyph.pos.x+uv.offset.x;
+            let y=top+row.pos.y+glyph.pos.y+uv.offset.y;
+            (!uv.is_nothing() && x<clip.x && x+uv.size.x>0.0 && y<clip.y && y+uv.size.y>0.0)
+                .then_some((x.to_bits(),y.to_bits(),uv.min,uv.max))
+        })
+    }).collect()
+}
+
+fn row_label(p:&egui::Painter, label:&str, font:&FontId, ink:Color32, rect:Rect)
+    -> std::sync::Arc<egui::Galley>
+{
+    let lines=(rect.height()/(font.size*1.22)).floor().max(1.0) as usize;
+    visible_label(p,label,font.clone(),ink,rect.width(),lines)
+}
+
+fn draw_category_detail(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, font:FontId,
+    label:&str, input:&SettingsDropdownFrame, frame:u64, accept_input:bool)
+{
+    let ctx=ui.ctx();
+    let card=screen.shrink((12.0*scale).min(screen.width().min(screen.height())*0.08));
+    let pad=(12.0*scale).min(card.width()*0.06);
+    let title_h=(font.size*2.0).min(card.height()*0.25);
+    let title=Rect::from_min_max(card.min,pos2(card.right(),card.top()+title_h));
+    let inner=Rect::from_min_max(title.left_bottom(),card.max).shrink(pad);
+    let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,scale);
+    let p=ui.painter();
+    let heading=visible_label(p,&format!("Y  ·  {}",t!("Back")),font.clone(),
+        Color32::WHITE,(title.width()-2.0*pad).max(1.0),1);
+    p.with_clip_rect(title).galley(pos2(title.left()+pad,title.center().y-heading.size().y*0.5),
+        heading,Color32::WHITE);
+    let (back,wheel,drag)=ui.input(|i| {
+        let pointer=&i.pointer;
+        let origin=pointer.press_origin();
+        (pointer.primary_clicked()&&pointer.interact_pos().is_some_and(|pt|title.contains(pt)),
+         if pointer.hover_pos().is_some_and(|pt|inner.contains(pt)){i.smooth_scroll_delta.y}else{0.0},
+         if pointer.primary_down()&&origin.is_some_and(|pt|inner.contains(pt)){pointer.delta().y}else{0.0})
+    });
+    if accept_input && (surface.inspect_frame==Some(frame)||back) {
+        suspend_list(surface,ui);
+        surface.retire_contact(frame);
+        ctx.request_repaint();
+    } else {
+        if inner.is_positive() {
+            let mut job=egui::text::LayoutJob::simple(label.to_owned(),font.clone(),Color32::WHITE,inner.width());
+            job.wrap.break_anywhere=true;
+            let g=p.layout_job(job);
+            if let Some(detail)=surface.detail.as_mut() {
+                let maximum=(g.size().y-inner.height()).max(0.0);
+                // Overlap successive pages by a line; no hidden gap in the full name.
+                let step=(inner.height()-font.size*1.5).max(1.0);
+                let navigation=match input.dir {Some(Dir::Up)=>-step,Some(Dir::Down)=>step,_=>0.0};
+                detail.scroll=(detail.scroll+if accept_input{navigation-wheel-drag}else{0.0}).clamp(0.0,maximum);
+                if maximum>0.0 {
+                    let thumb=(inner.height()*inner.height()/g.size().y).clamp(2.0_f32.min(inner.height()),inner.height());
+                    let top=inner.top()+(inner.height()-thumb)*detail.scroll/maximum;
+                    p.with_clip_rect(inner).rect_filled(
+                        Rect::from_min_size(pos2(inner.right()-2.0,top),vec2(2.0,thumb)),1,Color32::GRAY);
+                }
+                p.with_clip_rect(inner).galley(pos2(inner.left(),inner.top()-detail.scroll),g,Color32::WHITE);
+            }
+        }
+        surface.painted=Some(frame);
+    }
+    #[cfg(test)]
+    surface.visible_rows.clear();
+}
+
 fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u64, version:u64,
     items:Vec<RowModel>, name:impl Fn(u64)->Option<&'a str>, input:&SettingsDropdownFrame,
     title_text:&str, recovery:bool) -> Option<Choice> {
@@ -414,6 +508,19 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let s=primitives::sanitize_scale(scale);
     let text_pct=crate::bigpicture::steam_ui::settings_paint::native_text_scale_pct(ctx) as f32/100.0;
     let font=FontId::proportional(18.0*s*text_pct);
+    if let Some(detail)=surface.detail.as_ref() {
+        if surface.continuous(frame) && !recovery && detail.version==version
+            && items.iter().any(|row|row.choice==Choice::Category(detail.id))
+            && let Some(label)=name(detail.id)
+        {
+            draw_category_detail(surface,ui,screen,s,font,label,input,frame,fresh);
+            return None;
+        }
+        // Invalidate before painting or accepting input for a replacement list.
+        suspend_list(surface,ui);
+        surface.retire_contact(frame);
+        ctx.request_repaint();
+    }
     let width=(720.0*s).min(screen.width()*0.94);
     let pad=(12.0*s).min(width*0.05);
     let check=(24.0*s).min(width*0.12);
@@ -436,6 +543,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let _=primitives::sp_modal_shell(ui,screen,card,1.0,None,s);
     let p=ui.painter();
     let header=Rect::from_min_max(card.min,pos2(card.right(),body.top()));
+    let title_width=title.size().x;
     p.with_clip_rect(header).galley(pos2(card.left()+pad,card.top()+(title_h-title.size().y)*0.5),title,Color32::WHITE);
     let (wheel,pos,pressed,down,released,contact,cancelled)=ui.input(|i| {
         let pointer=&i.pointer;
@@ -464,9 +572,11 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     let allowed=fresh&&!changed&&!geom_changed&&!retired&&surface.blocked_contact.is_none();
     let mut drag_delta=0.0;
     let mut scrolling=false;
+    let mut contact_start=None;
     if allowed {
         if pressed {surface.drag=pos.filter(|pt|body.contains(*pt)).map(|pt|(pt,pt,false));}
         if let Some((start,last,dragging))=surface.drag.as_mut() {
+            contact_start=Some(*start);
             if let Some(pos)=pos {
                 // A coalesced touch can first cross the drag threshold in
                 // its release frame. That contact is still a scroll, not A.
@@ -553,6 +663,39 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
     surface.visible_rows.clear();
     let mut picked=None;
     let duplicates = duplicate_visual_ordinals(&items, &name);
+    let row_rect=|i:usize|Rect::from_min_size(
+        pos2(body.left(),body.top()+i as f32*row_h-surface.offset),vec2(body.width(),row_h));
+    let mut by_paint=std::collections::HashMap::<_,Vec<(u64,&str)>>::new();
+    for (i,row) in items.iter().enumerate() {
+        let rect=row_rect(i);
+        let Choice::Category(id)=row.choice else {continue;};
+        if !body.expand(0.5).contains_rect(rect) {continue;}
+        let Some(label)=name(id) else {continue;};
+        let count_width=p.layout_no_wrap(row.count.to_string(),font.clone(),Color32::WHITE).size().x;
+        let label_rect=row_columns(rect,pad,check,stacked,count_width).label;
+        if !label_rect.is_positive() {continue;}
+        let decorated=duplicates.get(&id).map(|(ordinal,total)|format!("{ordinal}/{total}  {label}"));
+        let g=row_label(p,decorated.as_deref().unwrap_or(label),&font,Color32::WHITE,label_rect);
+        by_paint.entry(painted_label_key(&g,label_rect.size())).or_default().push((id,label.trim()));
+    }
+    let mut colliding=std::collections::HashSet::new();
+    for group in by_paint.into_values() {
+        if let Some((_,first))=group.first() && group.iter().any(|(_,label)|label!=first) {
+            colliding.extend(group.into_iter().map(|(id,_)|id));
+        }
+    }
+    let mut stable_ids=if colliding.is_empty(){Vec::new()}else{
+        items.iter().filter_map(|row|match row.choice {Choice::Category(id)=>Some(id),_=>None}).collect::<Vec<_>>()
+    };
+    stable_ids.sort_unstable();
+    if !colliding.is_empty() {
+        let cue=format!("Y  ·  {}",t!("Details"));
+        let cue=p.layout_no_wrap(cue,FontId::proportional(font.size*0.65),Color32::GRAY);
+        if title_width + cue.size().x + 3.0*pad <= header.width() {
+            p.with_clip_rect(header).galley(pos2(header.right()-pad-cue.size().x,header.center().y-cue.size().y*0.5),
+                cue,Color32::GRAY);
+        }
+    }
     for (i,row) in items.iter().enumerate() {
         let rect=Rect::from_min_size(pos2(body.left(),body.top()+i as f32*row_h-surface.offset),vec2(body.width(),row_h));
         let visible=rect.intersect(body).intersect(ui.clip_rect());
@@ -564,7 +707,32 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
             // Deliberately static class label and checked bit only.
             response.widget_info(||category_widget_info(*row,ui.is_enabled()));
         }
-        if actionable&&!input.raw_move&&hit.activated {
+        let is_collision=matches!(row.choice,Choice::Category(id) if colliding.contains(&id));
+        let category=matches!(row.choice,Choice::Category(_));
+        let count_width=if category {p.layout_no_wrap(row.count.to_string(),font.clone(),Color32::WHITE).size().x}else{0.0};
+        let cols=row_columns(rect,pad,check,stacked,count_width);
+        // Keep the details target at the trailing edge of the label only.
+        let info_w=(22.0*s).min(cols.label.width()*0.22).max(0.0);
+        let info=Rect::from_min_max(pos2(cols.label.right()-info_w,cols.label.top()),cols.label.right_bottom());
+        let started_on_info=contact_start.is_some_and(|pt|info.contains(pt));
+        let ended_on_info=pos.is_some_and(|pt|info.contains(pt));
+        let info_contact=is_collision && released && (started_on_info||ended_on_info);
+        let inspect_by_touch=hit.activated && released && started_on_info && ended_on_info;
+        let inspect_by_pad=!contact && surface.inspect_frame==Some(frame)
+            && surface.focus.current==Some(row.choice.id(root));
+        if actionable && full && is_collision && !input.raw_move
+            && let Choice::Category(id)=row.choice
+            && (inspect_by_touch||inspect_by_pad)
+        {
+            surface.detail=Some(CategoryDetail{id,version,scroll:0.0});
+            surface.focus.current=Some(row.choice.id(root));
+            surface.retire_contact(frame);
+            surface.painted=Some(frame);
+            ctx.request_repaint();
+            return None;
+        }
+        // A tap that crosses the info boundary is neither a read nor a flip.
+        if actionable&&!input.raw_move&&hit.activated&&!info_contact {
             if full && picked.is_none() {
                 picked=Some(row.choice);
                 if surface.choice_retired {
@@ -583,19 +751,37 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         let ink=if focus{Color32::from_rgb(35,38,46)}else{Color32::from_rgb(220,222,223)};
         let painter=p.with_clip_rect(visible);
         if focus {painter.rect_filled(rect,0,Color32::WHITE);}
-        let category=matches!(row.choice,Choice::Category(_));
         let count=category.then(||painter.layout_no_wrap(row.count.to_string(),font.clone(),ink));
-        let cols=row_columns(rect,pad,check,stacked,count.as_ref().map_or(0.0,|g|g.size().x));
-        let label_rect=if category{cols.label}else{
+        let mut label_rect=if category{cols.label}else{
             Rect::from_min_max(rect.min+vec2(pad,0.0),rect.max-vec2(pad,0.0))
         };
         if label_rect.is_positive() {
-            let lines=(label_rect.height()/(font.size*1.22)).floor().max(1.0) as usize;
             let decorated;
             let label=match row.choice {
                 Choice::Category(id)=>{
                     let label = name(id).unwrap_or("");
-                    if let Some((ordinal,total)) = duplicates.get(&id) {
+                    if is_collision {
+                        // A distinct badge cannot be spoofed by a category's text.
+                        let rank=stable_ids.partition_point(|other|*other<id)+1;
+                        let mut badge_font=FontId::proportional(font.size*0.72);
+                        let mut badge=painter.layout_no_wrap(rank.to_string(),badge_font.clone(),ink);
+                        let limit=(label_rect.width()*0.35).max(1.0);
+                        if badge.size().x>limit {
+                            badge_font.size*=limit/badge.size().x;
+                            badge=painter.layout_no_wrap(rank.to_string(),badge_font,ink);
+                        }
+                        let badge_rect=Rect::from_min_size(pos2(label_rect.left(),label_rect.center().y-badge.size().y*0.5),
+                            badge.size()+vec2(pad*0.5,0.0));
+                        let label_p=painter.with_clip_rect(label_rect);
+                        label_p.rect_filled(badge_rect,2,if focus {Color32::from_gray(217)} else {Color32::from_gray(58)});
+                        label_p.galley(badge_rect.min+vec2(pad*0.25,0.0),badge,ink);
+                        label_rect.min.x=(badge_rect.right()+pad*0.45).min(label_rect.right());
+                        painter.rect_stroke(info.shrink(1.0),3,Stroke::new(1.0,ink),StrokeKind::Inside);
+                        painter.with_clip_rect(info).text(info.center(),egui::Align2::CENTER_CENTER,"i",
+                            FontId::proportional(font.size*0.68),ink);
+                        label_rect.max.x=(info.left()-pad*0.2).max(label_rect.left());
+                        label
+                    } else if let Some((ordinal,total)) = duplicates.get(&id) {
                         // Prefix the hint so long names cannot truncate away
                         // their only distinct part.
                         decorated = format!("{ordinal}/{total}  {label}");
@@ -605,9 +791,11 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
                 Choice::DisableAll=>t!("Disable all category notifications"),
                 Choice::Refresh=>t!("Refresh"),
             };
-            let g=visible_label(&painter,label,font.clone(),ink,label_rect.width(),lines);
-            painter.with_clip_rect(label_rect.intersect(visible)).galley(
-                pos2(label_rect.left(),label_rect.center().y-g.size().y*0.5),g,ink);
+            if label_rect.is_positive() {
+                let g=row_label(&painter,label,&font,ink,label_rect);
+                painter.with_clip_rect(label_rect.intersect(visible)).galley(
+                    pos2(label_rect.left(),label_rect.center().y-g.size().y*0.5),g,ink);
+            }
         }
         if let Some(mut count)=count {
             if cols.count.is_positive() {
@@ -1052,6 +1240,101 @@ mod tests {
         assert!(label.bottom()<=count.top(), "narrow count must stack, not crowd the label");
         assert!(label.right()<=check.left()&&count.right()<=check.left());
         assert_eq!(mark,2);
+    }
+
+    #[test]
+    fn w53_wishlist_clipped_category_names_keep_distinct_painted_identity() {
+        for (scale,prefix) in [
+            (1.0,"synthetic category for long wishlist names "),
+            (1.42,"合成愿望单类别名称用于长标题核对"),
+            (1.5,"синтетическая категория для списка желаемого "),
+        ] {
+            let a=format!("{}-A",prefix.repeat(9));
+            let b=format!("{}-B",prefix.repeat(9));
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(320.0,620.0));
+            let opened=ctx.cumulative_frame_nr();
+            let root_id=opener().with(("wishlist-checklist",opened));
+            let mut surface=Surface::default();
+            let original=project_values([(81,424,false),(19,424,false)]).unwrap();
+            let reordered=project_values([(19,424,false),(81,424,false)]).unwrap();
+            let replacement=project_values([(77,424,false)]).unwrap();
+            let mut time=0.0;
+            let mut pass=|surface:&mut Surface, version:u64, items:&[RowModel], presses:&[(Press,bool)],
+                          events:Vec<egui::Event>| {
+                time+=1.0/120.0;
+                let (_,input)=input_batch(presses,false);
+                let mut choice=None;
+                let mut out=ctx.run_ui(egui::RawInput{focused:true,screen_rect:Some(screen),
+                    time:Some(time),events,..Default::default()},|ui|{
+                    crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,150);
+                    surface.inspect_frame=matches!(presses,[(Press::Y,false)]).then(||ctx.cumulative_frame_nr());
+                    choice=draw_ready(surface,ui,screen,scale,opened,version,items.to_vec(),|id|match id{
+                        81=>Some(a.as_str()),19=>Some(b.as_str()),77=>Some("Replacement"),_=>None,
+                    },&input);
+                });
+                textures.finish(&mut out);
+                let metadata=format!("{:?}",out.platform_output.events);
+                assert!(!metadata.contains(a.as_str())&&!metadata.contains(b.as_str()));
+                (choice,out)
+            };
+            let rank=|out:&egui::FullOutput,rect:Rect,n:&str|out.shapes.iter().any(|shape|
+                rect.contains_rect(shape.clip_rect)&&matches!(&shape.shape,egui::Shape::Text(text)
+                    if text.galley.job.text==n && !text.galley.elided));
+            let detail_name=|out:&egui::FullOutput,name:&str|out.shapes.iter().any(|shape|
+                matches!(&shape.shape,egui::Shape::Text(text)
+                    if text.galley.job.text==name && !text.galley.elided));
+            let row=|surface:&Surface,id:u64|surface.visible_rows.iter()
+                .find(|(choice,_)|*choice==Choice::Category(id)).unwrap().1;
+            let (picked,paint)=pass(&mut surface,1,&original,&[],vec![]);
+            assert_eq!(picked,None);
+            assert!(rank(&paint,row(&surface,81),"2")&&rank(&paint,row(&surface,19),"1"));
+            assert!(rank(&paint,row(&surface,81),"424")&&rank(&paint,row(&surface,19),"424"));
+            assert_eq!(pass(&mut surface,1,&original,&[(Press::Move(Dir::Down),false)],vec![]).0,None);
+            assert_eq!(pass(&mut surface,1,&original,&[],vec![]).0,None);
+            assert_eq!(surface.focus.current,Some(Choice::Category(19).id(root_id)));
+            assert_eq!(pass(&mut surface,1,&original,&[(Press::Y,false)],vec![]).0,None);
+            let (picked,detail)=pass(&mut surface,1,&original,&[(Press::A,false)],vec![]);
+            assert_eq!(picked,None,"inspection must never offer an edit");
+            assert!(detail_name(&detail,&b)&&!detail_name(&detail,&a));
+            for _ in 0..8 {
+                assert_eq!(pass(&mut surface,1,&original,&[(Press::Move(Dir::Down),false)],vec![]).0,None);
+            }
+            let (_,bottom)=pass(&mut surface,1,&original,&[],vec![]);
+            assert!(bottom.shapes.iter().any(|shape|{
+                let egui::Shape::Text(text)=&shape.shape else{return false;};
+                text.galley.job.text==b && text.galley.rows.last().is_some_and(|line|{
+                    let rect=line.rect().translate(text.pos.to_vec2());
+                    shape.clip_rect.expand(1.0).contains(rect.center())
+                })
+            }),"controller can bring the exact final line into view");
+            let (picked,_)=pass(&mut surface,1,&original,&[(Press::Y,false)],vec![]);
+            assert_eq!(picked,None);
+            assert!(surface.detail.is_none());
+            let (picked,paint)=pass(&mut surface,2,&reordered,&[],vec![]);
+            assert_eq!(picked,None);
+            assert!(rank(&paint,row(&surface,81),"2")&&rank(&paint,row(&surface,19),"1"));
+            let (_picked,paint)=pass(&mut surface,2,&reordered,&[],vec![]);
+            let target=row(&surface,81);
+            let tap=paint.shapes.iter().find_map(|shape|{
+                (target.contains_rect(shape.clip_rect)&&matches!(&shape.shape,egui::Shape::Text(text)
+                    if text.galley.job.text=="i")).then_some(shape.clip_rect.center())
+            }).unwrap();
+            let edge=|pos,pressed|vec![egui::Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(1),
+                phase:if pressed{egui::TouchPhase::Start}else{egui::TouchPhase::End},pos,force:None},
+                egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                    pressed,modifiers:egui::Modifiers::NONE}];
+            assert_eq!(pass(&mut surface,2,&reordered,&[],edge(tap,true)).0,None);
+            assert_eq!(pass(&mut surface,2,&reordered,&[],edge(tap,false)).0,None);
+            let (picked,detail)=pass(&mut surface,2,&reordered,&[],vec![]);
+            assert_eq!(picked,None);
+            assert!(detail_name(&detail,&a)&&!detail_name(&detail,&b));
+            let (picked,paint)=pass(&mut surface,3,&replacement,&[(Press::A,false)],vec![]);
+            assert_eq!(picked,None);
+            assert!(surface.detail.is_none()&&!detail_name(&paint,&a)&&!detail_name(&paint,&b));
+            assert!(!rank(&paint,row(&surface,77),"1"),"no badge without a current collision");
+        }
     }
 
     #[test]
