@@ -583,9 +583,25 @@ fn draw_context_menu_modal(
             backdrop.rect_filled(flat_bounds, CornerRadius::ZERO,
                 Color32::from_black_alpha((188.0 * opacity).round() as u8));
         } else {
-            // This D01 viewport is independent of ModalPosition and its hit
-            // strips. Draw one veil before the sharp card; do not reuse for Gear.
-            super::modal_backdrop_gl::paint_power_backdrop(ui.painter(), screen, s, extent, active);
+            // A launcher ROOT drawer excludes the global footer. Its D01
+            // material belongs underneath that translucent footer too, but
+            // the list, caption and outside hit strips keep their aperture.
+            // Never widen a local/cropped canvas or a secondary viewport.
+            let p = ui.painter();
+            let full_root = ui.ctx().content_rect();
+            let material = if ui.ctx().viewport_id() == egui::ViewportId::ROOT
+                && full_root.is_finite() && full_root.is_positive()
+                && full_root.contains_rect(screen)
+                && screen.min == full_root.min && screen.right() == full_root.right()
+                && p.clip_rect().contains_rect(full_root)
+            {
+                full_root
+            } else {
+                screen
+            };
+            // One original D01 submission (dim, blur and opacity policy
+            // unchanged) before the sharp card, not a second footer veil.
+            super::modal_backdrop_gl::paint_power_backdrop(p, material, s, extent, active);
         }
     } else {
         let opacity = if extent.is_finite() { extent.clamp(0.0, 1.0) } else { 1.0 };
@@ -6025,6 +6041,153 @@ mod tests {
         textures.finish(&mut out);
         assert!(flat_shapes(&out).iter().any(|shape| matches!(shape, egui::Shape::Rect(r)
             if r.fill == Color32::from_black_alpha(188) && r.rect.top() == 60.0 && r.rect.bottom() == viewport.bottom())));
+    }
+
+    #[test]
+    fn m33a_power_d01_extends_beneath_root_footer_without_expanding_card_or_hits() {
+        use egui::{Event, Modifiers, PointerButton};
+        let d01 = Color32::from_black_alpha(217);
+        let contrast = Color32::from_black_alpha(188);
+        let footer_ink = Color32::from_black_alpha(128);
+
+        for size in [vec2(1353.5, 761.5), vec2(761.5, 1353.5)] {
+            let root = Rect::from_min_size(Pos2::ZERO, size);
+            let drawer = Rect::from_min_max(root.min, pos2(root.right(), root.bottom() - 42.0));
+            let footer = Rect::from_min_max(pos2(root.left(), drawer.bottom()), root.max);
+            for s in [1.0, 1.42, 1.5] {
+                // The official screenshot has more lifecycle rows; use the
+                // actual smaller supported model so every row fits all scales.
+                for (high_contrast, in_game, crop, nested) in [
+                    (false, false, false, false),
+                    (true, false, false, false),
+                    (false, true, false, false),
+                    (false, false, true, false),
+                    (false, false, false, true),
+                ] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    ctx.data_mut(|d| d.insert_temp(
+                        Id::unique("aurora_decky_live_high_contrast"), high_contrast,
+                    ));
+                    let screen = if nested {
+                        Rect::from_min_max(drawer.min + vec2(12.0, 12.0), drawer.max - vec2(12.0, 0.0))
+                    } else {
+                        drawer
+                    };
+                    let model = PowerModalModel {
+                        in_game, power_supported: true, sleep_available: true, shutdown_available: true,
+                        restart_available: true, show_exit_big_picture: false,
+                        show_unavailable_client_lifecycle: false,
+                        desktop_switch_available: true, status_notes: Vec::new(),
+                    };
+                    let mut focus = Focus::default();
+                    let mut scroll = Scroller::default();
+                    let cancel = if in_game { menu_id("leave") } else { menu_id("power-cancel") };
+                    focus.current = Some(cancel);
+                    let full_material = !high_contrast && !in_game && !crop && !nested;
+                    let footer_point = footer.center();
+                    let button = |pressed| Event::PointerButton {
+                        pos: footer_point, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                    };
+                    let mut old_rows: Option<(Rect, Option<Rect>)> = None;
+
+                    // Include actual footer down/up, not just static geometry.
+                    for events in [
+                        vec![],
+                        vec![Event::PointerMoved(footer_point), button(true)],
+                        vec![button(false)],
+                    ] {
+                        let mut action = None;
+                        let mut observed = None;
+                        let mut strips = Vec::new();
+                        let mut live_root = Rect::NOTHING;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(root), events, focused: true, ..Default::default()
+                        }, |ui| {
+                            super::super::settings_paint::publish_native_text_scale(ui.ctx(), 100);
+                            live_root = ui.ctx().content_rect();
+                            if crop { ui.set_clip_rect(drawer); }
+                            focus.begin(ui, None, false);
+                            action = Some(draw_power_modal(
+                                ui, &mut focus, &mut scroll, screen, s, s,
+                                1.0, 0.0, true, &model,
+                            ));
+                            observed = ui.ctx().read_response(cancel).map(|last| (
+                                last.interact_rect,
+                                ui.ctx().read_response(power_row_id(PowerAction::Sleep))
+                                    .map(|first| first.interact_rect),
+                            ));
+                            if !in_game {
+                                strips = (0usize..4).filter_map(|i| ui.ctx().read_response(
+                                    Id::unique(("steam-flat-context-outside", i)),
+                                ).map(|r| r.interact_rect)).collect();
+                            }
+                            if !crop {
+                                // A later transparent footer is composited over
+                                // the real modal shapes without enrolling new hits.
+                                ui.painter().rect_filled(footer, CornerRadius::ZERO, footer_ink);
+                            }
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(live_root, root);
+                        assert_eq!(action, Some((None, false)), "footer cannot dismiss or activate Power");
+                        assert_eq!(focus.current, Some(cancel));
+                        let (last, first) = observed.expect("live complete safe row");
+                        assert!(screen.contains_rect(last));
+                        assert_eq!(*old_rows.get_or_insert((last, first)), (last, first));
+                        if let Some(first) = first {
+                            assert!(screen.contains_rect(first));
+                            assert!((first.center().x - screen.center().x).abs() < 0.01);
+                            assert!(strips.len() == 4 && strips.iter().all(|r| screen.contains_rect(*r)));
+                            let header_h = super::super::chrome::header_height(screen, s);
+                            let flat = Rect::from_min_max(
+                                pos2(screen.left(), screen.top() + header_h), screen.max,
+                            );
+                            let list = FlatContextList::new(flat, s);
+                            let specs = build_power_modal_rows(&model);
+                            let groups = specs.iter().take(specs.len()-1).filter(|row| row.divider_after).count();
+                            let card = list.centered(flat, list.body_height(specs.len(), groups));
+                            assert!((first.top() - card.top()).abs() < 0.5);
+                            assert!((first.width() - card.width()).abs() < 0.5);
+                            assert!((last.bottom() - card.bottom()).abs() < 0.5);
+                        } else {
+                            assert!(in_game, "launcher Sleep row cannot disappear");
+                            assert!(strips.is_empty());
+                        }
+
+                        let veils: Vec<_> = out.shapes.iter().enumerate().filter_map(|(i, e)| match &e.shape {
+                            egui::Shape::Rect(r) if r.fill == d01 => Some((i, r.rect, e.clip_rect)),
+                            _ => None,
+                        }).collect();
+                        if high_contrast || in_game {
+                            assert!(veils.is_empty(), "legacy contrast or in-game paths do not use D01");
+                            let ink = if high_contrast { contrast } else { SpPalette::MODAL_SCRIM_40 };
+                            let draws: Vec<_> = out.shapes.iter().filter_map(|e| match &e.shape {
+                                egui::Shape::Rect(r) if r.fill == ink => Some(r.rect.intersect(e.clip_rect)),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(draws.len(), 1);
+                            assert!(screen.contains_rect(draws[0]) && !footer.intersect(draws[0]).is_positive());
+                        } else {
+                            let expected = if full_material { root } else { screen };
+                            assert_eq!(veils.len(), 1, "one D01 material, never a second dim pass");
+                            let (at, rect, clip) = veils[0];
+                            assert_eq!(rect, expected);
+                            assert!(clip.contains_rect(expected), "material must be painted, not merely sized");
+                            if full_material {
+                                assert!(rect.contains_rect(footer));
+                                assert!(out.shapes.iter().enumerate().any(|(i,e)| i > at && matches!(&e.shape,
+                                    egui::Shape::Rect(r) if r.rect == footer && r.fill == footer_ink
+                                )), "D01 remains beneath the later footer");
+                            } else {
+                                assert!(!rect.intersect(footer).is_positive());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
