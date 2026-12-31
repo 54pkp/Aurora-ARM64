@@ -970,6 +970,19 @@ fn download_legend_stats(data: &ActiveTopSectionData) -> [(String, &str); 3] {
     ]
 }
 
+/// The estimate is provided by the current transfer projection. A paused
+/// face must never present a lingering estimate, even if a caller retained it.
+pub(crate) fn download_eta_readout(data: &ActiveTopSectionData) -> Option<&str> {
+    (!data.paused).then_some(data.eta_text.as_deref()).flatten()
+        .filter(|text| !text.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DownloadTopReadoutNeeds {
+    pub legend: bool,
+    pub eta: bool,
+}
+
 /// Exact read-only copy for the active transfer's existing controller Options.
 pub(crate) fn download_legend_readout(data: &ActiveTopSectionData) -> String {
     let [(network, net), (peak, max), (disk, io)] = download_legend_stats(data);
@@ -1098,6 +1111,38 @@ pub(crate) fn paint_downloads_active_right_column(
     paint_downloads_top_progress(p, layout, data, action_focused, scale, preparing_motion, None);
 }
 
+// Preserve the wide single-line face. On narrow layouts try complete wrapped
+// galleys within the original ETA lane; the Pause/Play face never moves.
+// Return a readout requirement rather than painting a unitless/partial number.
+fn paint_download_eta(p: &Painter, lane: Rect, data: &ActiveTopSectionData, s: f32) -> bool {
+    let Some(text) = download_eta_readout(data) else { return false; };
+    let visible = lane.intersect(p.clip_rect());
+    if !rect_is_finite(lane) || !visible.is_positive() || visible.width() <= 4.0 {
+        return true;
+    }
+    let row_p = p.with_clip_rect(visible);
+    for size in [12.0_f32, 11.0, 10.0] {
+        let font = w::font(size * s);
+        for wrapped in [false, true] {
+            let galley = if wrapped {
+                paint::wrapped_galley(&row_p, text, font.clone(), STEAM_TEXT_SECONDARY, lane.width(), 2)
+            } else {
+                row_p.layout_no_wrap(text.to_owned(), font.clone(), STEAM_TEXT_SECONDARY)
+            };
+            if galley.elided { continue; }
+            let bounds = Align2::LEFT_CENTER.anchor_size(lane.left_center(), galley.size());
+            let origin = bounds.min - galley.rect.min.to_vec2();
+            let ink = galley.mesh_bounds.translate(origin.to_vec2());
+            if visible.contains_rect(bounds) && visible.contains_rect(ink) {
+                paint::line_galley(&row_p, lane.left_center(), Align2::LEFT_CENTER,
+                    text, galley, STEAM_TEXT_SECONDARY);
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub(crate) fn paint_downloads_top_progress(
     p: &Painter,
     layout: &ActiveTopSectionLayout,
@@ -1106,9 +1151,9 @@ pub(crate) fn paint_downloads_top_progress(
     scale: f32,
     preparing_motion: Option<f64>,
     paused_percent: Option<u8>,
-) -> bool {
+) -> DownloadTopReadoutNeeds {
     if !rect_is_finite(layout.right_rect) || !layout.right_rect.is_positive() {
-        return false;
+        return DownloadTopReadoutNeeds { legend: false, eta: download_eta_readout(data).is_some() };
     }
     let s = clamp_scale(scale);
 
@@ -1237,20 +1282,7 @@ pub(crate) fn paint_downloads_top_progress(
     }
 
     // 4. Bottom row: `#Downloads_Time_Remaining` + ONLY a single `36×36 CSS` SVG icon button.
-    if let Some(eta) = data.eta_text.as_deref()
-        && !eta.is_empty()
-        && layout.eta_rect.width() > 4.0
-    {
-        paint::line(
-            p,
-            layout.eta_rect.left_center(),
-            Align2::LEFT_CENTER,
-            eta,
-            w::font(12.0 * s),
-            STEAM_TEXT_SECONDARY,
-            layout.eta_rect.width(),
-        );
-    }
+    let eta_needs_readout = paint_download_eta(p, layout.eta_rect, data, s);
     if layout.action_btn.is_positive() {
         let (fill, ink) = if action_focused {
             (SpPalette::FOCUS_BG, SpPalette::FOCUS_INK)
@@ -1267,7 +1299,7 @@ pub(crate) fn paint_downloads_top_progress(
         };
         paint_download_action_icon(p, icon_rect, icon, ink);
     }
-    legend_needs_readout
+    DownloadTopReadoutNeeds { legend: legend_needs_readout, eta: eta_needs_readout }
 }
 
 /// Paint the official right-column paused mini-progress bar (`Fe` in `sp.js:14031200`,
@@ -3455,7 +3487,7 @@ mod tests {
                                 }),
                                 fallback_status: None, eta_text: Some("3 min".into()), paused,
                             };
-                            let mut needs_readout = false;
+                            let mut needs_readout = DownloadTopReadoutNeeds::default();
                             let mut out = ctx.run_ui(egui::RawInput {
                                 screen_rect: Some(screen), ..Default::default()
                             }, |ui| {
@@ -3482,7 +3514,7 @@ mod tests {
                                 assert!(!layout.eta_rect.intersects(*bound));
                                 assert!(rate_bounds[..i].iter().all(|other| !other.intersects(*bound)));
                             }
-                            assert!(!needs_readout, "supported width must paint all three rates");
+                            assert!(!needs_readout.legend, "supported width must paint all three rates");
                             // A clipped sliver cannot draw an intact number plus unit.
                             // Require the real painter to signal the existing Options fallback.
                             let mut clipped_fallback = false;
@@ -3506,6 +3538,86 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn w53_download_qualified_eta_is_complete_or_uses_existing_options_without_clipping() {
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 720.0));
+        let mut compact_fallback = false;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let duration = ui::playtime(751);
+                let eta = i18n::steam_loc_args("#Downloads_Time_Remaining",
+                    "Estimated %1$s remaining", &[&duration]);
+                let normalized = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                for scale in [1.0, 1.42, 1.5] {
+                    for width in [320.0, 420.0, 540.0, 1400.0] {
+                        let top = Rect::from_min_size(pos2(13.0, 42.0),
+                            vec2(width, DOWNLOADS_BANNER_HEIGHT_CSS * scale));
+                        let layout = layout_downloads_active_top_section(top, true, true, false, true, scale);
+                        let mut data = ActiveTopSectionData {
+                            net_rate_text: "850.0 Mbps".into(), peak_rate_text: "925.3 Mbps".into(),
+                            disk_rate_text: "34.7 MB/s".into(), throttle_text: None,
+                            net_bar: Some(ActiveNetBarData { label: "Download".into(),
+                                bytes_text: "8 MB / 30 MB".into(), fraction: 0.28 }),
+                            disk_bar: Some(ActiveDiskBarData { label: "Install".into(),
+                                percent: 28, fraction: 0.28, indeterminate: false }),
+                            fallback_status: None, eta_text: Some(eta.clone()), paused: false,
+                        };
+                        let mut needs = DownloadTopReadoutNeeds::default();
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            needs = paint_downloads_top_progress(ui.painter(), &layout, &data, true, scale, None, None);
+                        });
+                        textures.finish(&mut out);
+                        let actual_eta = out.shapes.iter().find_map(|shape| {
+                            let Shape::Text(text) = &shape.shape else { return None; };
+                            if text.galley.text() != eta { return None; }
+                            let glyphs: String = text.galley.rows.iter().flat_map(|row|
+                                row.row.glyphs.iter().map(|g| g.chr)).collect();
+                            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            assert!(!text.galley.elided);
+                            assert_eq!(normalized(&glyphs), normalized(&eta));
+                            assert!(normalized(&glyphs).contains(normalized(&duration).as_str()));
+                            assert_contains_rect(shape.clip_rect, ink, "complete ETA glyphs inside its clip");
+                            assert_contains_rect(layout.eta_rect, ink, "ETA inside original bottom lane");
+                            assert!(!layout.action_btn.intersects(ink), "do not move or cover Pause/Play");
+                            Some(ink)
+                        });
+                        assert_eq!(actual_eta.is_none(), needs.eta, "either intact ETA or passive readout");
+                        if width == 1400.0 { assert!(!needs.eta, "wide layout retains original inline ETA"); }
+                        else { compact_fallback |= needs.eta; }
+
+                        // A clipped lane cannot pretend that a partial localized
+                        // duration is a readable estimate; Options is signalled.
+                        let mut clipped = DownloadTopReadoutNeeds::default();
+                        let mut clipped_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            let sliver = Rect::from_min_size(layout.eta_rect.min, vec2(9.0, layout.eta_rect.height()));
+                            let p = ui.painter().with_clip_rect(sliver);
+                            clipped = paint_downloads_top_progress(&p, &layout, &data, true, scale, None, None);
+                        });
+                        textures.finish(&mut clipped_out);
+                        assert!(clipped.eta);
+                        assert!(!clipped_out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            Shape::Text(text) if text.galley.text() == eta)));
+
+                        // Even a stale caller string cannot be revived on a paused face.
+                        data.paused = true;
+                        let mut paused = DownloadTopReadoutNeeds::default();
+                        let mut paused_out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                            paused = paint_downloads_top_progress(ui.painter(), &layout, &data, false, scale, None, None);
+                        });
+                        textures.finish(&mut paused_out);
+                        assert!(!paused.eta && download_eta_readout(&data).is_none());
+                        assert!(!paused_out.shapes.iter().any(|shape| matches!(&shape.shape,
+                            Shape::Text(text) if text.galley.text() == eta)));
+                    }
+                }
+            });
+        }
+        assert!(compact_fallback, "at least one narrow localized duration requires the passive menu");
     }
 
     #[test]

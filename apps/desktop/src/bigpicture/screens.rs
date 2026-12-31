@@ -25954,6 +25954,21 @@ fn qualify_top_rates(
     (qualified, drawn)
 }
 
+// Use the already qualified worker's own ETA; never estimate from an expired
+// rate, or use a disk/verification phase as wire remaining time.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn re5_native_eta_minutes(net: Option<u64>, sample: Option<client::download::TransferReadback>) -> Option<u64> {
+    net.filter(|&rate| rate > 0)
+        .and_then(|rate| sample.filter(|sample|
+            sample.phase == client::download::TransferActivity::Downloading && sample.network_bps == rate))
+        .and_then(|sample| sample.eta_seconds)
+        .map(|seconds| seconds.saturating_add(59) / 60)
+}
+
+fn re5_eta_caption(minutes: u64) -> String {
+    i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(minutes)])
+}
+
 fn cancel_transfer(bp: &mut BigPicture, ui: &Ui, f: &Frame, id: AppId, verifying: bool) {
     if verifying {
         f.app.client.send(Command::CancelVerify { app_id: id });
@@ -26318,6 +26333,7 @@ struct Re5DownloadRow {
     // Read-only measurements on the exact active hero's existing Options.
     // Unlike review details, this never admits or grants a command.
     legend_readout: Option<String>,
+    eta_readout: Option<String>,
 }
 
 // The QA snapshot represents the exact full rendered model, not what happens
@@ -26373,12 +26389,27 @@ impl Re5DownloadRow {
             steam_os_compatible: false,
             detail: None,
             legend_readout: None,
+            eta_readout: None,
         }
     }
 
     fn option(&mut self, action: Re5DownloadAction, label: &str) {
         self.options.push((action, label.to_owned()));
     }
+}
+
+// The readouts are rebuilt from the just-painted hero each pass, never
+// captured in an action lease or kept across replacement/login/phase change.
+// Only the current native hero has the job-scoped proof for the ETA fallback.
+fn re5_top_passive_readouts(row: &mut Re5DownloadRow, menu: Option<Re5DownloadMenu>,
+    data: &super::steam_skin_views::ActiveTopSectionData,
+    needs: super::steam_skin_views::DownloadTopReadoutNeeds, scoped_eta: bool,
+) {
+    use super::steam_skin_views as ssv;
+    let same_target = menu.is_some_and(|m| m.target == row.key);
+    row.legend_readout = (same_target && needs.legend).then(|| ssv::download_legend_readout(data));
+    row.eta_readout = (same_target && scoped_eta && needs.eta)
+        .then(|| ssv::download_eta_readout(data).map(str::to_owned)).flatten();
 }
 
 // Receipt identity follows the exact displayed history rows, including native
@@ -27705,18 +27736,30 @@ fn re5_download_menu_ui(
         let label_min=items.iter().map(|(_,label)|re5_menu_galley(ui.painter(),label,w::font(16.0*s),
             Color32::WHITE,label_width).size().y+12.0*s).fold(paint::MIN_HIT_TARGET_PX,f32::max);
         let base = re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,title_needed);
-        if let Some(text) = row.legend_readout.as_deref() {
-            let ink = Color32::from_rgb(220, 222, 223);
-            let g = re5_menu_galley(ui.painter(), text, w::font(13.0 * s), ink, (width - 28.0 * s).max(1.0));
+        let ink = Color32::from_rgb(220, 222, 223);
+        let measure = |text: &str, size: f32| {
+            let g = re5_menu_galley(ui.painter(), text, w::font(size * s), ink, (width - 28.0 * s).max(1.0));
             let needed = g.size().y + 8.0 * s;
             let with_legend = re5_ordinary_menu_geometry_measured(
                 screen.height(), s, items.len(), label_min, base.0 + needed);
-            // At least one command must remain fully visible; never trade
-            // Back/Pause/Via Details for a read-only measurement.
-            if !g.elided && with_legend.0 >= base.0 + needed && with_legend.2 > 0 {
-                legend = Some((g, ink));
-                legend_h = needed;
-            }
+            // At least one command must remain fully visible. Never trade
+            // Back/Pause/Via Details or the existing exact rates for a fragment.
+            (!g.elided && g.size().x <= (width - 28.0 * s).max(1.0)
+                && with_legend.0 >= base.0 + needed && with_legend.2 > 0)
+                .then_some((g, needed))
+        };
+        let both = row.legend_readout.as_deref().zip(row.eta_readout.as_deref())
+            .map(|(rates, eta)| format!("{rates}\n{eta}"));
+        let fit = both.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
+                .find_map(|size| measure(text, size)))
+            // On exceptionally short surfaces preserve the previous rate
+            // fallback before considering ETA alone; no command gets hidden.
+            .or_else(|| row.legend_readout.as_deref().and_then(|text| measure(text, 13.0)))
+            .or_else(|| row.eta_readout.as_deref().and_then(|text| [13.0, 12.0, 11.0].into_iter()
+                .find_map(|size| measure(text, size))));
+        if let Some((g, needed)) = fit {
+            legend = Some((g, ink));
+            legend_h = needed;
         }
         if legend.is_some() {
             re5_ordinary_menu_geometry_measured(screen.height(),s,items.len(),label_min,base.0+legend_h)
@@ -28621,14 +28664,10 @@ fn steam_downloads(
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let storage_pause_reason: Option<String> = None;
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let eta = net.filter(|&rate| rate > 0)
-            .and_then(|_| current_metrics.and_then(|sample| sample.eta_seconds))
-            .map(|seconds| seconds.saturating_add(59)/60);
+        let eta = re5_native_eta_minutes(net, current_metrics);
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let eta = net.and_then(|rate| download_minutes_left(d, rate));
-        let eta_text = eta.map(|mins| {
-            i18n::steam_loc_args("#Downloads_Time_Remaining", "Estimated %1$s remaining", &[&ui::playtime(mins)])
-        });
+        let eta_text = eta.map(re5_eta_caption);
         let toggle = re5_worker_toggle(d, can_control(d));
         let controls = toggle.is_some();
         let layout = ssv::layout_downloads_active_top_section(
@@ -28719,14 +28758,13 @@ fn steam_downloads(
             bar.fraction = re5_shown_width(ui.ctx(), hero_key.with(("disk-fill", d.disk_total)),
                 bar.fraction, f.now, frame, disk_motion);
         }
-        if ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s, preparing_motion, re5_paused_head_percent(bar_source)) {
-            // Paint only within the Options shell when the inline legend cannot
-            // show every rate. The row's existing owner/job lease still gates
-            // the exact current hero; no readout entry can activate a command.
-            if menu.is_some_and(|m| m.target == row.key) {
-                row.legend_readout = Some(ssv::download_legend_readout(&data));
-            }
-        }
+        let readouts = ssv::paint_downloads_top_progress(&p, &progress_layout, &data, hero_focused, s,
+            preparing_motion, re5_paused_head_percent(bar_source));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let scoped_eta = native_current.is_some();
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        let scoped_eta = false; // raw compatibility data has no native job proof
+        re5_top_passive_readouts(&mut row, menu, &data, readouts, scoped_eta);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let (Some(probe), Some(start)) = (&mut extra, action_start) {
             probe.action(start, &p, layout.action_btn);
@@ -30484,6 +30522,137 @@ mod re5_download_tests {
             Some(!text.galley.elided && shape.clip_rect.expand(0.1).contains_rect(ink))
         });
         assert_eq!(readout, Some(true), "exact read-only values have native Options ink");
+    }
+
+    #[test]
+    fn w53_download_qualified_eta_options_updates_same_job_and_retires_unknown_or_replaced() {
+        use client::download::{TransferActivity, TransferAmount, TransferPause, TransferReadback};
+        use super::super::steam_skin_views as ssv;
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let owner = 7;
+        let login = 9;
+        let app = 17;
+        let job = 29;
+        let key = detail_download_hero_key(owner, app, login, job);
+        let rate = 106_250_000u64;
+        let disk = 34_700_000u64;
+        let sample = |seconds| TransferReadback {
+            phase: TransferActivity::Downloading,
+            network: TransferAmount { done: 10, total: Some(10 + seconds * rate) },
+            disk: TransferAmount { done: 9, total: Some(30) },
+            network_bps: rate, disk_bps: disk, reused_bytes: 0, eta_seconds: Some(seconds),
+        };
+        let render_data = |raw, observed_rates, lang| {
+            let (current, drawn) = qualify_top_rates(raw, observed_rates);
+            let eta_text = re5_native_eta_minutes(drawn.map(|pair| pair.0), Some(current)).map(re5_eta_caption);
+            let label = |value: u64| crate::builtin::downloads::download_rate::observed_rate_label_in(value, true, lang);
+            ssv::ActiveTopSectionData {
+                net_rate_text: drawn.map(|pair| label(pair.0)).unwrap_or_else(|| "—".into()),
+                peak_rate_text: label(115_662_500),
+                disk_rate_text: drawn.map(|pair| label(pair.1)).unwrap_or_else(|| "—".into()),
+                throttle_text: None, net_bar: None, disk_bar: None,
+                fallback_status: None, eta_text, paused: matches!(current.phase, TransferActivity::Paused(_)),
+            }
+        };
+        let normalized = |text: &str| text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
+            crate::builtin::with_language(lang, || {
+                let fresh = render_data(sample(45_060), Some((rate, disk)), lang);
+                let newer = render_data(sample(40_020), Some((rate, disk)), lang);
+                let expected = re5_eta_caption(751);
+                let updated = re5_eta_caption(667);
+                assert_eq!(fresh.eta_text.as_deref(), Some(expected.as_str()));
+                assert_eq!(newer.eta_text.as_deref(), Some(updated.as_str()));
+                assert_ne!(expected, updated);
+                let mut bp = BigPicture::default();
+                for s in [1.0, 1.42, 1.5] {
+                    for width in [320.0, 420.0, 540.0] {
+                        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 540.0));
+                        let mut row = Re5DownloadRow::new(key, Some(app), "Synthetic transfer".into(), String::new());
+                        row.primary = Some((Re5DownloadAction::Pause(app), "Pause".into()));
+                        row.option(Re5DownloadAction::Details(app), "Game details");
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            ..Default::default() }, |ui| {
+                            let frame = ui.ctx().cumulative_frame_nr();
+                            bp.focus.current = Some(key);
+                            bp.focus.begin(ui, None, false);
+                            let mut menu = None;
+                            let mut chosen = None;
+                            let top = Rect::from_min_size(pos2(8.0, 20.0), vec2(width-16.0, 240.0 * s));
+                            let layout = ssv::layout_downloads_active_top_section(top, false, false, false, true, s);
+                            re5_download_top_input(&mut bp, ui, top, &row, Some(layout.action_btn),
+                                true, true, frame, &mut menu, &mut chosen);
+                            let menu = menu.expect("existing real Options for the current hero");
+                            assert!(chosen.is_none());
+                            // The same real painter detects a partially clipped
+                            // ETA/legend. No readout can create its own action.
+                            let p = ui.painter().with_clip_rect(Rect::from_min_size(layout.eta_rect.min,
+                                vec2(9.0, layout.eta_rect.height())));
+                            let needs = ssv::paint_downloads_top_progress(&p, &layout, &fresh, true, s, None, None);
+                            assert!(needs.eta && needs.legend);
+                            let identity = Id::unique((owner, login));
+                            let scope = Id::unique((owner, login, app, job));
+                            let lease = Re5LowerMenuLease::capture(identity, scope, menu, &row);
+                            re5_top_passive_readouts(&mut row, Some(menu), &fresh, needs, true);
+                            assert_eq!(row.eta_readout.as_deref(), Some(expected.as_str()));
+                            re5_top_passive_readouts(&mut row, Some(menu), &newer, needs, true);
+                            assert_eq!(row.eta_readout.as_deref(), Some(updated.as_str()));
+                            assert!(lease.permits(&Re5LowerMenuLease::capture(identity, scope, menu, &row)));
+                            assert!(!lease.permits(&Re5LowerMenuLease::capture(identity, scope.with("replacement"), menu, &row)));
+                            assert!(!lease.permits(&Re5LowerMenuLease::capture(identity.with("login"), scope, menu, &row)));
+                            assert_eq!(re5_download_menu_entries(&row, false).len(), 2);
+                            assert_eq!(re5_download_menu_ui(&mut bp, ui, false, false, s, &row, menu,
+                                false, |_| false, |_| false), (Re5DownloadMenuOutcome::Open, None));
+                            // Still in the same visit, a missing fresh pair or
+                            // phase transition removes the ETA instead of holding it.
+                            for raw in [
+                                sample(45_060),
+                                TransferReadback { phase: TransferActivity::Paused(TransferPause::Storage), ..sample(45_060) },
+                                TransferReadback { phase: TransferActivity::Offline, ..sample(45_060) },
+                                TransferReadback { phase: TransferActivity::LocalVerify, ..sample(45_060) },
+                            ] {
+                                let stale = render_data(raw, None, lang);
+                                assert!(stale.eta_text.is_none());
+                                re5_top_passive_readouts(&mut row, Some(menu), &stale, needs, true);
+                                assert!(row.eta_readout.is_none());
+                            }
+                            re5_top_passive_readouts(&mut row, Some(menu), &newer, needs, false);
+                            assert!(row.eta_readout.is_none(), "raw unscoped compatibility state cannot enter Options");
+                            let replacement_key = detail_download_hero_key(owner, app, login, job + 1);
+                            let mut replacement = Re5DownloadRow::new(replacement_key, Some(app),
+                                "Replacement transfer".into(), String::new());
+                            re5_top_passive_readouts(&mut replacement, Some(menu), &newer, needs, true);
+                            assert!(replacement.eta_readout.is_none() && replacement.legend_readout.is_none());
+                            re5_top_passive_readouts(&mut row, None, &newer, needs, true);
+                            assert!(row.eta_readout.is_none(), "idle/closed menu retains no estimate");
+                        });
+                        textures.finish(&mut out);
+                        let readout = out.shapes.iter().find_map(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else { return None; };
+                            let glyphs: String = text.galley.rows.iter().flat_map(|r| r.row.glyphs.iter().map(|g| g.chr)).collect();
+                            let glyphs = normalized(&glyphs);
+                            if !glyphs.contains(normalized(&updated).as_str()) { return None; }
+                            for expected_rate in [&newer.net_rate_text, &newer.peak_rate_text, &newer.disk_rate_text] {
+                                assert!(glyphs.contains(normalized(expected_rate).as_str()), "existing complete legend preserved");
+                            }
+                            assert!(!glyphs.contains(normalized(&expected).as_str()), "same job shows only the newest ETA");
+                            let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            assert!(!text.galley.elided && shape.clip_rect.expand(0.1).contains_rect(ink));
+                            Some(ink)
+                        }).expect("actual native Options paints current number and unit");
+                        for shape in &out.shapes {
+                            if let egui::Shape::Text(text) = &shape.shape
+                                && matches!(text.galley.text(), "Pause" | "Game details") {
+                                let ink = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                                assert!(!ink.intersects(readout), "passive readout must not overlap commands");
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     #[test]
