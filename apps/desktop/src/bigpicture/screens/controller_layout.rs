@@ -3762,6 +3762,7 @@ struct ConfigReview {
     virtual_pref:Option<game_input::VirtualReviewSnapshot>,
     deadzone:DeadzoneReadback,
     trigger_committed:bool,
+    gyro_activation:gyro_scope::ActivationReview,
 }
 // A native popup's write proof and its later focus proof are different.
 // Save may legitimately change the command program, but returning to a
@@ -4095,7 +4096,9 @@ impl ConfigReview {
     fn gyro_choice_admission(&self) -> Option<Vec<bool>> {
         if self.kind != ReviewKind::Gyro { return None; }
         let ticket = self.axis_ticket.as_ref()?;
-        Some(gyro_picker_admission(ticket.gyro_targets.len(), &gyro_scope::choices(ticket)))
+        if self.gyro_activation.has_draft() {
+            Some(self.gyro_activation.rows(ticket).intents.iter().map(Option::is_some).collect())
+        } else { Some(gyro_picker_admission(ticket.gyro_targets.len(), &gyro_scope::choices(ticket))) }
     }
 
     fn capture(kind:ReviewKind,origin:ReviewOrigin,scope:Visit,saved:&BindingChoice,bp:&BigPicture,f:&Frame,endpoint:Option<&NativeEndpoint>)->Option<Self> {
@@ -4139,7 +4142,7 @@ impl ConfigReview {
         }else{None};
         if route_review && native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return None;}
         Some(Self{kind,origin,scope,saved:saved.clone(),revision,expected,devices,document,sets,native_scope,endpoint:endpoint.cloned(),axis_ticket:None,
-            native_epochs,virtual_pref,deadzone,trigger_committed})
+            native_epochs,virtual_pref,deadzone,trigger_committed,gyro_activation:Default::default()})
     }
     fn options(&self)->(&'static str,Vec<String>,usize) {
         let c=&self.expected;
@@ -4189,12 +4192,9 @@ impl ConfigReview {
             ReviewKind::Deadzone=>(t!("Stick deadzone"),STICK_DEADZONES.iter().map(|v|format!("{v}%")).collect(),self.deadzone.selected()),
             ReviewKind::Gyro=>{
                 if let Some(ticket)=self.axis_ticket.as_ref(){
-                    let mut labels=gyro_scope::target_labels(ticket);
-                    let start=labels.len();
-                    labels.extend(gyro_scope::choices(ticket).into_iter().map(|(label,_)|label));
-                    let selected=GyroBehaviorMode::from_scoped(ticket.tuning.gyro_mode);
-                    return (t!("Per-controller gyro mode (saved)"),labels,
-                        GyroBehaviorMode::CHOICES.iter().position(|v|*v==selected).map_or(usize::MAX,|i|start+i));
+                    let rows=self.gyro_activation.rows(ticket);
+                    return (if self.gyro_activation.has_draft(){t!("Activation")}else{t!("Per-controller gyro mode (saved)")},
+                        rows.labels,rows.selected);
                 }
                 (t!("Gyro behavior"),GyroBehaviorMode::CHOICES.iter().map(|v|v.label().into()).collect(),
                     GyroBehaviorMode::CHOICES.iter().position(|v|*v==c.gyro_behavior).unwrap_or(usize::MAX))
@@ -4395,8 +4395,15 @@ impl ConfigReview {
         if self.kind==ReviewKind::Gyro && client::STANDALONE_ARM{
             if self.native_epochs!=(f.app.state.launch_epoch,f.app.qam_identity_epochs().0,client::preferences_revision()){return false;}
             let Some(ticket)=self.axis_ticket.as_ref().filter(|t|t.gyro)else{return false;};
-            let Some(index)=index.checked_sub(ticket.gyro_targets.len())else{return false;};
-            let Some(next)=gyro_scope::choices(ticket).get(index).and_then(|(_,next)|*next)else{return false;};
+            let rows=self.gyro_activation.rows(ticket);
+            let Some(intent)=rows.intents.get(index).copied().flatten()else{return false;};
+            let next=match intent {
+                gyro_scope::ActivationPick::Direct(choice)=>gyro_scope::choices(ticket).get(choice).and_then(|(_,next)|*next),
+                gyro_scope::ActivationPick::Save=>self.gyro_activation.save_candidate(ticket,ui.ctx().cumulative_frame_nr()),
+                // A target or activation row is never a write authority.
+                _=>None,
+            };
+            let Some(next)=next else{return false;};
             return scoped_axis_tuning_compare_write(bp,ui,f,scope.game,selected,ticket,next);
         }
         if self.kind==ReviewKind::ActionSet {
@@ -13135,8 +13142,9 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
             if review.kind.menu().is_some() || (review.kind==ReviewKind::Gyro && review.axis_ticket.is_some()){
+                let pending=review.axis_ticket.as_ref().and_then(|ticket|review.gyro_activation.status(ticket));
                 paint::wrapped(ui.painter(),f.view.left_top()+vec2(f.pad,12.0*s),
-                    t!("Saved for this controller and game copy; output is not confirmed."),
+                    pending.as_deref().unwrap_or(t!("Saved for this controller and game copy; output is not confirmed.")),
                     w::font(16.0*s),f.t.text_dim,(f.view.width()-2.0*f.pad).max(1.0),3);
             }
             if matches!(review.kind,ReviewKind::Axis(_)|ReviewKind::Stick(_)|ReviewKind::TriggerAnalog(..)|ReviewKind::TouchMode(_)){
@@ -13170,8 +13178,10 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 return Some(f.view.height());
             }
             let mut owner=Id::unique(("bp-scoped-controller-choice",scope.owner,id,scope.opened,epoch));
-            if let Some(t)=review.axis_ticket.as_ref().filter(|t|t.gyro && !t.gyro_targets.is_empty()) {
-                owner=owner.with(("gyro-edit-target",t.scope["gyro_layer"].as_str()));
+            if let Some(t)=review.axis_ticket.as_ref().filter(|t|t.gyro) {
+                // Separate every stage/retarget from the preceding contact or
+                // A edge. Do not revive a prior owner when returning to Current.
+                owner=owner.with(("gyro-edit-target",t.scope["gyro_layer"].as_str(),review.gyro_activation.revision()));
             }
             let cancel = if let Some(confirm) = confirmation {
                 let remove = match confirm.loss {
@@ -13209,14 +13219,34 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                     let index = confirmation.map_or_else(|| proposed.unwrap_or(i), |confirm| confirm.choice);
                     let loss = review.menu_loss(index);
                     let requested = i != cancel;
-                    if requested && is_native_gyro && confirmation.is_none() &&
-                        let Some(target)=review.axis_ticket.as_ref().and_then(|ticket|ticket.gyro_targets.get(i)).cloned() {
-                        // Change only this open review. Selection is not a config
-                        // write, layer activation, or game-output authorization.
-                        if let Some(ticket)=picker.config_review.as_mut().and_then(|r|r.axis_ticket.as_mut()) {
-                            gyro_scope::pick(ticket,&target);
+                    let gyro_intent=if requested && is_native_gyro && confirmation.is_none() {
+                        review.axis_ticket.as_ref().and_then(|ticket|review.gyro_activation.rows(ticket).intents.get(i).copied().flatten())
+                    } else { None };
+                    if let Some(gyro_scope::ActivationPick::Target(target_index))=gyro_intent {
+                        // Select another exact local review target; never activate
+                        // a game layer or carry a proposal to another scope.
+                        if let Some(current)=picker.config_review.as_mut() {
+                            if let Some(ticket)=current.axis_ticket.as_mut() {
+                                if let Some(target)=ticket.gyro_targets.get(target_index).cloned() {
+                                    if gyro_scope::pick(ticket,&target) { current.gyro_activation.retarget(); }
+                                }
+                            }
                         }
-                        bp.focus.current=None; bp.focus.take_press(); bp.focus.moved=true;
+                        bp.focus.current=None; bp.focus.take_press(); bp.focus.retire_drawer_pointer_for_repaint(); bp.focus.moved=true;
+                        ui.ctx().request_repaint();
+                    } else if let Some(gyro_scope::ActivationPick::Stage(choice))=gyro_intent {
+                        // This is only a local candidate. The saved ticket and
+                        // persistence writer remain untouched until distinct Save.
+                        if let Some(current)=picker.config_review.as_mut() {
+                            if let Some(ticket)=current.axis_ticket.as_ref() {
+                                current.gyro_activation.stage(ticket,choice,frame);
+                            }
+                        }
+                        bp.focus.current=None; bp.focus.take_press(); bp.focus.retire_drawer_pointer_for_repaint(); bp.focus.moved=true;
+                        ui.ctx().request_repaint();
+                    } else if requested && is_native_gyro && gyro_intent.is_none() {
+                        // Invalid/stale/disabled UI rows never reach apply.
+                        bp.focus.take_press(); bp.focus.retire_drawer_pointer_for_repaint();
                     } else if requested && confirmation.is_none() && let Some(loss) = loss {
                         // The count picker makes a proposal only; do not touch the writer.
                         picker.virtual_menu_confirm = Some(VirtualMenuConfirm { choice: index, loss, opened_frame: frame });
@@ -16808,7 +16838,7 @@ mod tests {
         let mut p=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::Stick(field),origin,scope:visit,saved:saved.clone(),revision:1,expected:Default::default(),
             devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,
-            native_epochs:(4,6,2),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+            native_epochs:(4,6,2),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default(),
         }),..Default::default()};
         assert!(p.back() && p.view==View::Browse && p.config_review.is_none());
         assert!(p.config_return.is_none() && p.private_return_drain && p.private_save.is_none());
@@ -16894,7 +16924,7 @@ mod tests {
                     kind:ReviewKind::TriggerAnalog(field,proof),origin,scope:visit,saved:saved.clone(),revision:1,
                     expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
                     axis_ticket:None,native_epochs:(4,6,2),virtual_pref:None,
-                    deadzone:DeadzoneReadback::Unavailable,trigger_committed:false
+                    deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default()
                 }),..Default::default()};
                 assert!(picker.back() && picker.view==View::Browse && picker.config_review.is_none());
                 assert!(picker.config_return.is_none() && picker.trigger_return.is_some() && picker.private_return_drain);
@@ -20513,7 +20543,7 @@ mod w11_checked_controller_tests {
         let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::Target,origin,scope,saved:BindingChoice::Auto,revision:0,expected:Default::default(),
             devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,
-            native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,
+            native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default(),
         }),..Default::default()};
         assert!(picker.back());
         assert!(picker.config_review.is_none() && picker.view==View::Browse);
@@ -20546,7 +20576,7 @@ mod w25_native_card_tests {
                     let mut p=Picker{view:View::ConfigChoice, config_review:Some(ConfigReview{
                         kind:ReviewKind::Native(s,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                         expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
-                        virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
+                        virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default()}),..Default::default()};
                     assert!(p.back() && p.view==View::Browse);
                     assert!(p.config_review.is_none()); // Back retires the review, not just its view.
                     if tab==Tab::Triggers {
@@ -20595,7 +20625,7 @@ mod w25_native_card_tests {
         let mut picker=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
             kind:ReviewKind::DpadMode,origin,scope:visit,saved:BindingChoice::Auto,revision:0,
             expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,
-            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false
+            axis_ticket:None,native_epochs:(0,0,0),virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default()
         }),..Default::default()};
         assert!(picker.back());
         assert_eq!(picker.config_return.unwrap().id(visit,10),origin.id(visit,10));
@@ -21278,7 +21308,7 @@ fn w52_stick_ring_dual_card_focus_return_and_scaled_long_text(){
                 let mut p=Picker{view:View::ConfigChoice,config_review:Some(ConfigReview{
                     kind:ReviewKind::Native(source,gear),origin,scope:visit,saved:BindingChoice::Auto,revision:0,
                     expected:Default::default(),devices:vec![],document:None,sets:None,native_scope:None,endpoint:None,axis_ticket:None,native_epochs:(0,0,0),
-                    virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false}),..Default::default()};
+                    virtual_pref:None,deadzone:DeadzoneReadback::Unavailable,trigger_committed:false,gyro_activation:Default::default()}),..Default::default()};
                 assert!(p.back() && p.view==View::Browse);
                 assert!(p.config_review.is_none());
                 assert_eq!(p.config_return.unwrap().id(visit,9),origin.id(visit,9));
@@ -21426,7 +21456,7 @@ mod m29e_command_recall_tests {
             kind: ReviewKind::Native(source, true), origin, scope: visit, saved: BindingChoice::Auto,
             revision: 0, expected: Default::default(), devices: vec![], document: None, sets: None,
             native_scope: None, endpoint: None, axis_ticket: None, native_epochs: (0, 0, 0),
-            virtual_pref: None, deadzone: DeadzoneReadback::Unavailable, trigger_committed: false,
+            virtual_pref: None, deadzone: DeadzoneReadback::Unavailable, trigger_committed:false,gyro_activation:Default::default(),
         };
         let mut picker = Picker {
             view: View::ConfigChoice,
