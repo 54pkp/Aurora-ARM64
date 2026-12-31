@@ -183,7 +183,8 @@ fn draw_inner(bp:&mut BigPicture,ui:&mut Ui,launch_epoch:u64,frame_theme:&ui::Th
     clip:Rect,left:f32,y:&mut f32,width:f32,s:f32)->Projection{
     let ctx=ui.ctx().clone();let frame=ctx.cumulative_frame_nr();
     let scope=binding(bp,owner,launch_epoch);
-    let h=handle(&ctx);let mut v=h.lock().unwrap_or_else(|e|e.into_inner());
+    let h=handle(&ctx);let mut guard=h.lock().unwrap_or_else(|e|e.into_inner());
+    let v=&mut *guard;
     if v.scope!=scope{
         if v.editor.is_some(){
             let _=take_enter(&ctx);
