@@ -1995,6 +1995,29 @@ mod tests {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
+    fn m30zb_reconnect_republish_after_launch_epoch_keeps_queue_readout_and_warnings() {
+        use client::{Event, Link};
+        let mut downloads = Downloads::new(Default::default());
+        let mut state = client::State::default();
+        fixture_login(&mut downloads, &mut state, 5, 17);
+        fixture_event(&mut downloads, &mut state, Event::DownloadQueue(vec![71, 72]));
+        fixture_event(&mut downloads, &mut state, Event::Link(Link::Reconnecting { attempt: 1, retry_in: 1 }));
+        fixture_held(&mut downloads, &mut state, false, false, true); // ReconnectSweep sees this first
+        fixture_event(&mut downloads, &mut state, Event::Link(Link::Online));
+        fixture_event(&mut downloads, &mut state, Event::LoggedIn { steam_id: 5, account: "fixture".into() });
+        fixture_event(&mut downloads, &mut state, Event::LaunchEpoch { owner: 5, epoch: 18 });
+        assert_eq!(read(&super::read(&downloads, &state, false)), vec![(t!("Downloads"), t!("Loading…"))]);
+        fixture_held(&mut downloads, &mut state, false, false, true);
+        fixture_event(&mut downloads, &mut state, Event::DownloadQueue(vec![71, 72]));
+        let warning = crate::builtin::downloads::held_ui::warning(&state.held).unwrap();
+        assert_eq!(snapshot_mode(&state, state.held.catalog_ready), Ok(SnapshotMode::CatalogPending));
+        assert_eq!(read(&super::read(&downloads, &state, false)),
+            vec![(t!("Downloads"), t!("Loading…")), (t!("Status"), warning),
+                 ("#71", t!("Queued")), ("#72", t!("Queued"))]);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
     fn production_catalog_refresh_reconnect_and_account_gate_are_distinct() {
         let mut downloads = Downloads::new(Default::default());
         let mut state = client::State::default();

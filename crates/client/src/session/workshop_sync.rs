@@ -12,6 +12,7 @@ pub(super) struct Worker {
     pub(super) steam_root: Option<PathBuf>,
     pub(super) options: workshop::SyncOptions,
     pub(super) source: Weak<super::login_events::LoginEvents>,
+    pub(super) item_attempt: Option<workshop::ItemAttempt>,
 }
 
 impl Worker {
@@ -49,17 +50,27 @@ impl Worker {
         self.run(ticket, None, output).await;
     }
 
+    pub(super) fn item_live(&self) -> bool { self.item_attempt.as_ref().is_none_or(|a| a.live()) }
+
+    fn emit(&self, emit: impl FnOnce()) {
+        match &self.item_attempt { Some(attempt) => attempt.emit(emit), None => emit() }
+    }
+
     pub(super) async fn run(self, ticket: SyncTicket, item: Option<u64>, output: Sink) {
+        let _writer = match &self.item_attempt { Some(attempt) => Some(attempt.writer().await), None => None };
+        if !self.item_live() { return; }
         if matches!(ticket.trigger(), SyncTrigger::Subscription(_)) {
-            output(Event::WorkshopSyncStarted { ticket: ticket.clone() });
+            self.emit(|| output(Event::WorkshopSyncStarted { ticket: ticket.clone() }));
         }
         let result = self.result(&ticket, item).await;
-        if ticket.trigger().is_native() {
-            output(Event::WorkshopSyncScoped { ticket, result });
-        } else {
-            output(Event::WorkshopSync { app_id: ticket.app_id(),
-                result: result.map_err(|block| block.message().into()) });
-        }
+        self.emit(|| {
+            if ticket.trigger().is_native() {
+                output(Event::WorkshopSyncScoped { ticket, result });
+            } else {
+                output(Event::WorkshopSync { app_id: ticket.app_id(),
+                    result: result.map_err(|block| block.message().into()) });
+            }
+        });
     }
 
     async fn result(&self, ticket: &SyncTicket, item: Option<u64>) -> workshop::SyncResult {
@@ -83,7 +94,7 @@ impl Worker {
         })).with_scan(Arc::new(move || {
             if SyncCopy::scan(&root, app)? != same_copy { return Err(SyncBlock::Stale); }
             Ok(())
-        }));
+        })).with_item(self.item_attempt.as_ref());
         workshop::sync_guarded(&self.connection, self.owner, app, original.library(),
             self.cell, item.into_iter().collect(), self.options.clone(), &gate).await
     }

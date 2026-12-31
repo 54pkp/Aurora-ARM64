@@ -416,8 +416,59 @@ pub fn resolve_inside(dir: &Path, rel: &str) -> Result<PathBuf> {
     Ok(cur)
 }
 
+/// Revocable authority for a caller whose write can be superseded while the
+/// transfer is in flight. The short publish section and revocation serialize;
+/// never hold this lock while awaiting network, chunks or verification.
+#[derive(Clone)]
+pub struct PublicationLease(Arc<Mutex<PublicationState>>);
+
+struct PublicationState { live: bool, transfer: std::sync::Weak<Progress> }
+
+impl PublicationLease {
+    pub fn issue() -> Self {
+        Self(Arc::new(Mutex::new(PublicationState { live: true, transfer: Default::default() })))
+    }
+
+    pub fn retire(&self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.live = false;
+        if let Some(worker) = state.transfer.upgrade() { worker.cancel.store(true, Ordering::Release); }
+    }
+
+    pub fn while_current<T>(&self, operation: impl FnOnce() -> T) -> Option<T> {
+        let state = self.0.lock().ok()?;
+        if !state.live { return None; }
+        let value = operation();
+        drop(state);
+        Some(value)
+    }
+
+    fn bind(&self, worker: &Arc<Progress>) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| Error::Cancelled)?;
+        if !state.live { return Err(Error::Cancelled); }
+        state.transfer = Arc::downgrade(worker);
+        Ok(())
+    }
+}
+
+fn publish_checked<T>(lease: Option<&PublicationLease>, publish: impl FnOnce() -> Result<T>) -> Result<T> {
+    match lease {
+        Some(lease) => lease.while_current(publish).ok_or(Error::Cancelled)?,
+        None => publish(),
+    }
+}
+
+pub async fn install_with_lease(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
+    lease: PublicationLease) -> Result<Report>
+{
+    lease.bind(&progress)?;
+    install_inner(cdn, dir, jobs, progress, Some(lease), None, None,
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None,
+    ).await
+}
+
 pub async fn install(cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, None, None,
+    install_inner(cdn, dir, jobs, progress, None, None, None,
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))] None,
     ).await
 }
@@ -431,7 +482,7 @@ pub async fn install_checked(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), None, None).await
+    install_inner(cdn, dir, jobs, progress, None, Some(Box::new(preflight)), None, None).await
 }
 
 /// Keep the locked directory descriptor and its FD-relative paths valid
@@ -441,7 +492,7 @@ pub async fn install_pinned(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
     writer: Arc<File>, preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
 ) -> Result<Report> {
-    install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer), None).await
+    install_inner(cdn, dir, jobs, progress, None, Some(Box::new(preflight)), Some(writer), None).await
 }
 
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
@@ -465,7 +516,7 @@ pub async fn install_recorded_finishing(
     preflight: impl FnOnce(&[(PathBuf, u64)]) -> Result<()> + Send + 'static,
     finish: Option<RecordedFinish>,
 ) -> Result<Report> {
-    let result = install_inner(cdn, dir, jobs, progress, Some(Box::new(preflight)), Some(writer.clone()), Some((parts.clone(), finish))).await;
+    let result = install_inner(cdn, dir, jobs, progress, None, Some(Box::new(preflight)), Some(writer.clone()), Some((parts.clone(), finish))).await;
     // Preserve `.sirpart` stage on transient 403/network/pause/suspend errors.
     // Run cleanup() ONLY on successful commit or explicit user cancel.
     let should_cleanup = matches!(result, Ok(_) | Err(Error::Cancelled));
@@ -482,7 +533,7 @@ pub async fn install_recorded_finishing(
 
 async fn install_inner(
     cdn: Arc<Cdn>, dir: &Path, jobs: Vec<DepotJob>, progress: Arc<Progress>,
-    preflight: Option<Preflight>, writer: Option<Arc<File>>,
+    publication: Option<PublicationLease>, preflight: Option<Preflight>, writer: Option<Arc<File>>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     recorded: Option<(Arc<owned_parts::Parts>, Option<RecordedFinish>)>,
 ) -> Result<Report> {
@@ -930,48 +981,54 @@ async fn install_inner(
                 verify_and_sync_part(path, entry, &progress_finish)?;
             }
             progress_finish.check_job()?;
-            // Commit pass 2: promote every verified `.sirpart` into its final destination.
-            for (path, rel, _) in files_finish.iter() {
-                resolve_inside(dir, rel)?;
-                finish_file(path)?;
-            }
-            // Post-commit cleanup: remove any stale `.sirpart` left beside verified skipped files.
-            for rel in &skipped_rels {
-                if let Ok(path) = resolve_inside(dir, rel) {
-                    let stale_part = part_path(&path);
-                    if let Ok(meta) = fs::symlink_metadata(&stale_part) {
-                        if !is_symlink_or_reparse(&meta) && meta.is_file() {
-                            let _ = fs::remove_file(&stale_part);
+        }
+        // Linearization boundary: verification is complete but not one file
+        // has been promoted. A retired Workshop ticket cannot alter live content.
+        publish_checked(publication.as_ref(), || {
+            if !committed_by_owned_stage {
+                // Commit pass 2: promote every verified `.sirpart` into its final destination.
+                for (path, rel, _) in files_finish.iter() {
+                    resolve_inside(dir, rel)?;
+                    finish_file(path)?;
+                }
+                // Post-commit cleanup: remove any stale `.sirpart` left beside verified skipped files.
+                for rel in &skipped_rels {
+                    if let Ok(path) = resolve_inside(dir, rel) {
+                        let stale_part = part_path(&path);
+                        if let Ok(meta) = fs::symlink_metadata(&stale_part) {
+                            if !is_symlink_or_reparse(&meta) && meta.is_file() {
+                                let _ = fs::remove_file(&stale_part);
+                            }
                         }
                     }
                 }
             }
-        }
-        let mut removed = 0usize;
-        for f in obsolete_files(&jobs) {
-            if let Ok(path) = resolve_inside(dir, &f.name)
-                && fs::remove_file(path).is_ok()
-            {
-                removed += 1;
-            }
-        }
-        #[cfg(unix)]
-        for job in &jobs {
-            for f in job.manifest.files.iter().filter(|f| !f.directory && f.link.is_none()) {
-                match resolve_inside(dir, &f.name) {
-                    Ok(p) if f.executable || looks_executable(&p) => {
-                        if let Err(e) = make_executable(&p) {
-                            tracing::warn!("couldn't mark {} executable: {e}", f.name);
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("couldn't mark {} executable: {e}", f.name),
+            let mut removed = 0usize;
+            for f in obsolete_files(&jobs) {
+                if let Ok(path) = resolve_inside(dir, &f.name)
+                    && fs::remove_file(path).is_ok()
+                {
+                    removed += 1;
                 }
             }
-        }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some(finish) = finish { finish()?; }
-        Ok(removed)
+            #[cfg(unix)]
+            for job in &jobs {
+                for f in job.manifest.files.iter().filter(|f| !f.directory && f.link.is_none()) {
+                    match resolve_inside(dir, &f.name) {
+                        Ok(p) if f.executable || looks_executable(&p) => {
+                            if let Err(e) = make_executable(&p) {
+                                tracing::warn!("couldn't mark {} executable: {e}", f.name);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => tracing::warn!("couldn't mark {} executable: {e}", f.name),
+                    }
+                }
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(finish) = finish { finish()?; }
+            Ok(removed)
+        })
     })
     .await
     .map_err(|e| Error::Format(format!("install finishing task failed: {e}")))??;
@@ -980,6 +1037,30 @@ async fn install_inner(
     report.downloaded_bytes = progress.downloaded.load(Ordering::Relaxed);
     progress.set_phase(Phase::Done);
     Ok(report)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_retired_publication_lease_preserves_verified_part_and_live_file() {
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("aurora-w53-lease-{}-{nonce}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let path = root.join("fixture.dat");
+    fs::write(&path, b"existing local file").unwrap();
+    fs::write(part_path(&path), b"verified candidate").unwrap();
+    let old = PublicationLease::issue();
+    let worker = Arc::new(Progress::default());
+    old.bind(&worker).unwrap();
+    old.retire();
+    assert!(worker.cancel.load(Ordering::Acquire));
+    assert!(matches!(publish_checked(Some(&old), || finish_file(&path)), Err(Error::Cancelled)));
+    assert_eq!(fs::read(&path).unwrap(), b"existing local file");
+    assert_eq!(fs::read(part_path(&path)).unwrap(), b"verified candidate");
+    let fresh = PublicationLease::issue();
+    publish_checked(Some(&fresh), || finish_file(&path)).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"verified candidate");
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(&root).unwrap();
 }
 
 // Ownership can move between depots on a branch or language change.

@@ -57,6 +57,16 @@ impl GameRead {
 }
 
 impl Reads {
+    /// Fence all reads from the retired transport, not the locale chosen by this login.
+    pub(super) fn retire_transport(&mut self) {
+        self.next += 1;
+        for game in self.games.values() {
+            let mut state = game.lock().unwrap_or_else(|e| e.into_inner());
+            state.list_floor = self.next;
+            state.unlock_floor = self.next;
+        }
+    }
+
     pub(super) fn language(&self, app: AppId) -> Option<String> {
         self.games.get(&app).map(|game| {
             game.lock().unwrap_or_else(|e| e.into_inner()).language.clone()
@@ -231,6 +241,34 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::AchievementUnlocks { app_id: 7, since: 20, .. })));
         assert!(rx.try_recv().is_err());
         // Notification age/dedupe remain the overlay's original responsibility.
+    }
+
+    #[test]
+    fn w53_reconnect_retires_in_flight_achievement_reads_and_preserves_exit_locale() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let output: Sink = Arc::new(move |event| tx.send(event).unwrap());
+        let mut reads = Reads::default();
+        let mut stale = vec![];
+        for (id, lang) in [(7, "schinese"), (8, "german")] {
+            stale.push((id, lang, reads.begin(id, lang, false, &output), reads.begin(id, lang, true, &output)));
+        }
+        reads.retire_transport();
+        for (id, lang, page, watch) in stale {
+            for old in [page, watch] {
+                for result in [Err("old transport".into()), Ok(vec![])] {
+                    old(Event::Achievements { app_id: id, language: lang.into(), result });
+                }
+                old(Event::AchievementUnlocks { app_id: id, since: 10, achievements: vec![] });
+            }
+            assert!(rx.try_recv().is_err());
+            let exit_locale = reads.language(id).unwrap();
+            assert_eq!(exit_locale, lang);
+            reads.begin(id, &exit_locale, false, &output)(Event::Achievements {
+                app_id: id, language: lang.into(), result: Ok(vec![]),
+            });
+            assert!(matches!(rx.try_recv(), Ok(Event::Achievements { app_id, result: Ok(rows), .. }) if app_id == id && rows.is_empty()));
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     fn localized_fixture(language: &str) -> Event {
