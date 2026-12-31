@@ -425,6 +425,21 @@ impl View {
         view
     }
 
+    // Explicit retry of this exact presented, unavailable view. Like a new
+    // visit, retire its old watch and notice before opening the actor watch.
+    fn retry_unavailable(slot: &mut Option<Self>, lease: Lease,
+        open: impl FnOnce() -> Option<watch::Receiver<PrefState>>) -> bool
+    {
+        if !slot.as_ref().is_some_and(|view| view.lease == lease
+            && view.pending.is_none() && matches!(view.read(), PrefState::Unavailable(_)))
+        {
+            return false;
+        }
+        drop(slot.take());
+        Self::for_lease(slot, lease, open);
+        true
+    }
+
     fn read(&self) -> PrefState {
         self.receiver.as_ref().filter(|rx| rx.has_changed().is_ok())
             .map(|rx| rx.borrow().clone()).unwrap_or(PrefState::Unavailable(PrefError::ReadUnavailable))
@@ -526,10 +541,9 @@ fn retry_row(lease: Lease) -> Row {
         if !activation_is_current(lease, bp, f, ctx) { return; }
         let Some(handle) = current_handle(ctx) else { return; };
         let Ok(mut guard) = handle.lock() else { return; };
-        let Some(view) = guard.as_ref() else { return; };
-        if view.lease == lease && view.pending.is_none() && matches!(view.read(), PrefState::Unavailable(_)) {
-            drop(guard.take());
-            *guard = Some(View::new(lease, &f.app.client));
+        if View::retry_unavailable(&mut guard, lease, ||
+            f.app.client.try_watch_notification_preferences(lease.scope.owner, lease.scope.epoch))
+        {
             drop(guard);
             ctx.request_repaint();
         }
@@ -881,6 +895,46 @@ mod tests {
         old.send_replace(PrefState::Unavailable(PrefError::WriteUnconfirmed));
         assert!(mounted.notice.is_none() && mounted.pending.is_none() && mounted.take_receipt().is_none());
         assert!(matches!(mounted.read(), PrefState::Loading) && !fresh.is_closed());
+    }
+
+    #[test]
+    fn m34l_delivery_retry_uses_real_view_mount_and_rejects_old_leases() {
+        let mut slot = None;
+        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport: egui::ViewportId::ROOT, family: None };
+        let lease = Lease { scope, frame: 8, pass: 8 };
+        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("missing view reopened")));
+        let (old, rx) = watch::channel(PrefState::Loading);
+        let view = View::for_lease(&mut slot, lease, || Some(rx));
+        view.notice = Some(ViewNotice::Feedback("previous failure"));
+        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("loading view reopened")));
+        assert!(!old.is_closed());
+        old.send_replace(PrefState::Unavailable(PrefError::ReadUnavailable));
+        for stale in [Lease { frame: 7, ..lease }, Lease { pass: 7, ..lease },
+            Lease { scope: Scope { owner: 8, ..scope }, ..lease },
+            Lease { scope: Scope { epoch: 5, ..scope }, ..lease },
+            Lease { scope: Scope { visit: 20, ..scope }, ..lease }] {
+            assert!(!View::retry_unavailable(&mut slot, stale, || panic!("stale lease reopened")));
+            assert!(!old.is_closed());
+            assert!(slot.as_ref().unwrap().notice.is_some());
+        }
+        let (fresh, rx) = watch::channel(PrefState::Loading);
+        assert!(View::retry_unavailable(&mut slot, lease, || {
+            assert!(old.is_closed(), "retire before requesting the new watch");
+            Some(rx)
+        }));
+        old.send_replace(PrefState::Unavailable(PrefError::WriteUnconfirmed));
+        let mounted = View::for_lease(&mut slot, lease, || panic!("same visit opened twice"));
+        assert_eq!(mounted.lease, lease);
+        assert!(matches!(mounted.read(), PrefState::Loading));
+        assert!(mounted.notice.is_none() && mounted.pending.is_none() && mounted.take_receipt().is_none());
+        assert!(!fresh.is_closed());
+        assert!(!View::retry_unavailable(&mut slot, lease, || panic!("duplicate retry during loading")));
+        // A closed receiver is an actual read failure, not a cached Loading.
+        drop(fresh);
+        assert!(View::retry_unavailable(&mut slot, lease, || None));
+        let mounted = slot.as_ref().unwrap();
+        assert!(matches!(mounted.read(), PrefState::Unavailable(PrefError::ReadUnavailable)));
+        assert!(mounted.notice.is_none() && mounted.pending.is_none());
     }
 
     #[test]
