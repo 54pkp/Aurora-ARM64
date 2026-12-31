@@ -320,6 +320,13 @@ pub(super) fn toggle(
 pub(super) fn cloud_toggle_readonly(
     ui: &Ui, r: Rect, clip: Rect, label: &str, reason: Option<&str>, on: bool, s: f32,
 ) {
+    passive_toggle(ui, r, clip, label, reason, Some(on), s);
+}
+
+// An unknown preference has neither knob endpoint.
+pub(super) fn passive_toggle(
+    ui: &Ui, r: Rect, clip: Rect, label: &str, reason: Option<&str>, on: Option<bool>, s: f32,
+) {
     let visible = clip.intersect(r);
     if !visible.is_positive() { return; }
     let p = ui.painter().with_clip_rect(visible);
@@ -330,7 +337,13 @@ pub(super) fn cloud_toggle_readonly(
     );
     let mut switch = p.clone();
     switch.multiply_opacity(0.52);
-    primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+    if let Some(on) = on {
+        primitives::sp_toggle(&switch, track, on, false, if on { 1.0 } else { 0.0 }, s);
+    } else {
+        p.rect_filled(track, primitives::corner_radius(track.height() * 0.5), SpPalette::GREYNEUTRAL_8);
+        paint::line(&p, track.center(), Align2::CENTER_CENTER, "?", w::font(13.0 * s),
+            SpPalette::FIELD_LABEL, track.width());
+    }
     let x = r.left() + 12.0 * s;
     let width = (track.left() - x - 10.0 * s).max(1.0);
     let label_y = r.center().y - if reason.is_some() { 8.0 * s } else { 0.0 };

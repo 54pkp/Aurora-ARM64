@@ -4801,6 +4801,9 @@ fn m34f_steam_input_legacy_mirrors_keep_unrelated_settings_and_distinct_defaults
 
 #[derive(Default)]
 pub struct Library {
+    // A missing entry in a valid snapshot inherits On. A failed decode is
+    // not an empty snapshot and cannot authorize a Properties write.
+    overlay_source_invalid: bool,
     steam_input_legacy: SteamInputLegacy,
     recent_history_read: Option<RecentHistoryRead>,
     pending_dlc: BTreeMap<u64,FrozenDlcReview>,
@@ -5882,7 +5885,9 @@ impl Extension for Library {
     }
 
     fn load(&mut self, data: &str) {
-        let saved: Saved = serde_json::from_str(data).unwrap_or_default();
+        let decoded = serde_json::from_str::<Saved>(data);
+        self.overlay_source_invalid = decoded.is_err();
+        let saved = decoded.unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
         let gate = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates)).unwrap_or(false);
         self.restore_update_preferences(&saved, gate);
@@ -5940,7 +5945,9 @@ impl Extension for Library {
         client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
         self.sync_controller_overrides();
         self.bind_game_input(input_scope);
-        self.sync_overlay_overrides();
+        if !self.overlay_source_invalid {
+            self.sync_overlay_overrides();
+        }
         self.sync_background_download_overrides();
         self.shortcut_after_install = saved.pending_shortcuts;
     }
@@ -19065,6 +19072,27 @@ impl Library {
             .map(|(id, _)| *id)
             .collect();
         client::set_overlay_disabled_apps(disabled);
+    }
+
+    /// Reads the saved per-AppID preference, not the global launch policy.
+    /// The live session must still own the Library projection that was shown.
+    pub(crate) fn general_overlay_preference(&self, owner: SteamId, id: AppId) -> Option<bool> {
+        (id != 0 && owner != 0 && self.account == Some(owner) && !self.overlay_source_invalid)
+            .then(|| self.games.get(&id).map_or(true, |game| game.overlay_on))
+    }
+
+    /// Conditional in-process update, not a claim about durable storage or
+    /// the overlay of a running game. Refuse if the displayed state changed.
+    pub(crate) fn toggle_general_overlay(&mut self, state: &client::State, owner: SteamId,
+        epoch: u64, id: AppId, shown: bool, global_on: bool) -> bool {
+        if !global_on || !client::overlay_enabled() || owner != state.steam_id
+            || epoch == 0 || epoch != state.launch_epoch || state.account == "demo"
+            || self.general_overlay_preference(owner, id) != Some(shown)
+            || client::app_overlay_enabled(id) != shown {
+            return false;
+        }
+        self.set_game_overlay(id, !shown);
+        self.general_overlay_preference(owner, id) == Some(!shown)
     }
 
     pub(crate) fn set_game_overlay(&mut self, id: AppId, enabled: bool) {

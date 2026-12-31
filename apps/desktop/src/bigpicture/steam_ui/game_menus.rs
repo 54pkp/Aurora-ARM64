@@ -9184,8 +9184,69 @@ fn paint_properties_quota_retry(ui: &mut Ui, focus: &mut Focus, id: Id, rect: Re
     })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Hash)]
 enum GeneralCloudSwitchLayout { Compact, Odin, Classic }
+
+// Global policy controls availability, not the user's saved per-game choice.
+// Keep the reason short enough for the compact switch's second text lane.
+fn general_overlay_note(pref: Option<bool>, global: bool) -> Option<&'static str> {
+    if global { return pref.is_none().then(|| t!("Unavailable")); }
+    use i18n::Lang::*;
+    let (on, off, unknown) = match i18n::language() {
+        English => ("Global off · Game on", "Global off · Game off", "Global off · Game unknown"),
+        SimplifiedChinese => ("全局关闭 · 本游戏开启", "全局关闭 · 本游戏关闭", "全局关闭 · 本游戏偏好未知"),
+        Russian => ("Глобально выкл. · Игра вкл.", "Глобально выкл. · Игра выкл.", "Глобально выкл. · Игра: ?"),
+        French => ("Global désactivé · Jeu activé", "Global désactivé · Jeu désactivé", "Global désactivé · Jeu : ?"),
+        Spanish => ("Global no · Juego sí", "Global no · Juego no", "Global no · Juego: ?"),
+    };
+    Some(match pref { Some(true) => on, Some(false) => off, None => unknown })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_general_overlay_row(ui: &Ui, focus: &mut Focus, row: Id, rect: Rect, clip: Rect,
+    label: &str, layout: GeneralCloudSwitchLayout, s: f32, pref: Option<bool>, global: bool,
+    visit: Option<Id>) -> bool {
+    let full = complete_row_clip(rect, clip.intersect(ui.clip_rect()));
+    let visible_page = ui.is_visible() && ui.is_enabled() && ui.opacity() >= 0.99 && !ui.ctx().will_discard();
+    let scope = visit.filter(|_| global && pref.is_some() && visible_page)
+        .map(|v| v.with((layout, pref, s.to_bits(), ui.ctx().pixels_per_point().to_bits())));
+    // Returning Left/Back remains available. A vertical edge starting on a clipped
+    // switch instead restores that exact logical row for the outer Scroller.
+    if !full && visit.is_some() && visible_page && matches!(focus.last_dir, Some(Dir::Up | Dir::Down))
+        && focus.direction_source() == Some((row, Place::Page)) {
+        focus.redirect_direction(row);
+    }
+    let reveal = visit.is_some() && visible_page && !full && focus.controller_press_on(row);
+    let gesture = scope.map(|v| begin_complete_property_row(ui, focus, row, rect, clip, Some(v)));
+    if gesture.is_none() { ui.ctx().data_mut(|d| d.remove::<CompleteRowInput>(row.with("complete-row-input"))); }
+    let activated = if full && scope.is_some() {
+        let on = pref.unwrap_or(false); // checked by scope above
+        match layout {
+            GeneralCloudSwitchLayout::Compact => general_fold::toggle(ui, focus, row, rect, clip, label, on, s),
+            GeneralCloudSwitchLayout::Odin => paint_properties_card_toggle(ui, focus, row, rect, clip, label, None, on, s),
+            GeneralCloudSwitchLayout::Classic => {
+                property_field_background(ui, rect, clip, s, SpPalette::GREYNEUTRAL_6);
+                primitives::sp_row_toggle(ui, focus, row, rect, clip, label, None, on, s).activated
+            }
+        }
+    } else {
+        // Retain the same traversal/reveal target, never an actionable sliver.
+        if visible_page && visit.is_some() {
+            focus.passive_page_geometry(ui, std::iter::once((row, rect)));
+            if reveal { focus.moved = true; }
+        }
+        let endpoint = pref.map(|on| global && on);
+        let note = general_overlay_note(pref, global);
+        match layout {
+            GeneralCloudSwitchLayout::Odin if note.is_some() => {
+                paint_properties_card_toggle_mode(ui, focus, row, rect, clip, label, note, endpoint, false, s);
+            }
+            _ => general_fold::passive_toggle(ui, rect, clip, label, note, endpoint, s),
+        }
+        false
+    };
+    gesture.is_some_and(|g| g.accept(ui, row, activated))
+}
 
 fn general_cloud_switch_lock(syncing: bool, activity: manage::PropertiesCloudActivity) -> Option<&'static str> {
     if syncing || activity == manage::PropertiesCloudActivity::AppSyncing {
@@ -10634,7 +10695,8 @@ fn draw_properties_inner(
         .or_else(|| installed.as_ref().map(|g| g.name.clone()))
         .unwrap_or_else(|| format!("App {id}"));
 
-    let (snap, op_busy, launch_pending, has_manage_snapshot) = with_library(f.app, f.actions, |lib, cx| {
+    let overlay_global = f.app.prefs.overlay_enabled && client::overlay_enabled();
+    let (snap, op_busy, launch_pending, has_manage_snapshot, overlay_pref) = with_library(f.app, f.actions, |lib, cx| {
         let snapshot = lib.game_manage_snapshot(id);
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let snapshot = {
@@ -10644,7 +10706,9 @@ fn draw_properties_inner(
             value.qa_verify_seq = lib.qa_checked_seq(cx, id, installed.as_ref());
             value
         };
-        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending(), true)
+        let pref = lib.general_overlay_preference(cx.state.steam_id, id)
+            .filter(|&value| !overlay_global || client::app_overlay_enabled(id) == value);
+        (snapshot, lib.is_app_busy(cx, id), lib.launch_dialog_pending(), true, pref)
     })
     .unwrap_or_default();
 
@@ -11977,6 +12041,7 @@ fn draw_properties_inner(
         quota_key.with("retry")
     } else if show_language { cloud_id } else { overlay_id };
     let unfold_on_down = calibrated && !expanded && bp.manage.launch.is_none()
+        && (unfold_from != overlay_id || complete_row_clip(form.rect(Band::Overlay), clip.intersect(ui.clip_rect())))
         && bp.focus.last_dir == Some(Dir::Down)
         && bp.focus.direction_source() == Some((unfold_from, Place::Page));
     if unfold_on_down {
@@ -12105,31 +12170,33 @@ fn draw_properties_inner(
                 f.s = orig_s;
                 return (y - top).max(orig_view.height());
             }
-            let tile_h = if odin_body { card_single_h } else { (46.0 * s).max(paint::MIN_HIT_TARGET_PX) };
+            let overlay_owner = identity::viewer(&f.app.state).filter(|_| !f.app.demo && id != 0
+                && (owned.as_ref().is_some_and(|app| app.app_id == id && !app.is_dlc()) || installed.is_some()));
+            let pref = overlay_owner.and(overlay_pref);
+            let overlay_visit = property_preference_key(bp, ui, id, overlay_owner, &f.app.state, has_inline_confirm)
+                .filter(|_| !bp.pin_modal_open() && !bp.cloud_conflict.is_open() && !bp.activate_product.is_open()
+                    && !controller_handoff && !family_handoff && !scoped_family_panel_open && !private_beta_blocks_rail
+                    && !chrome::footer_cover_owns_input(bp, ui.ctx()));
+            let tile_h = if odin_body && general_overlay_note(pref, overlay_global).is_some() { card_detail_h }
+                else if odin_body { card_single_h } else { (46.0 * s).max(paint::MIN_HIT_TARGET_PX) };
             let overlay_tile = Rect::from_min_size(pos2(left, y), vec2(width, tile_h));
             let overlay_id = Id::unique(("bp-manage-overlay", id));
-            let overlay_hit = if compact {
-                general_fold::toggle(ui, &mut bp.focus, overlay_id, form.rect(Band::Overlay), clip,
-                    t!("Enable the Steam Overlay while in-game"), snap.overlay_on, unit)
-            } else if odin_body {
-                paint_properties_card_toggle(
-                    ui, &mut bp.focus, overlay_id, overlay_tile, clip,
-                    t!("Enable the Steam Overlay while in-game"), None, snap.overlay_on, s,
-                )
-            } else {
-                property_field_background(ui, overlay_tile, clip, s, SpPalette::GREYNEUTRAL_6);
-                primitives::sp_row_toggle(
-                    ui, &mut bp.focus, overlay_id, overlay_tile, clip,
-                    t!("In-game overlay"), None, snap.overlay_on, s,
-                ).activated
-            };
             let overlay_rect = if compact { form.rect(Band::Overlay) } else { overlay_tile };
-            record_qa_focus_label(overlay_id, overlay_rect, clip, bp.focus.current == Some(overlay_id),
-                if compact || odin_body { t!("Enable the Steam Overlay while in-game") } else { t!("In-game overlay") });
-            if overlay_hit {
-                with_library(f.app, f.actions, |lib, _| {
-                    lib.set_game_overlay(id, !snap.overlay_on)
-                });
+            let label = if compact || odin_body { t!("Enable the Steam Overlay while in-game") } else { t!("In-game overlay") };
+            let overlay_layout = if compact { GeneralCloudSwitchLayout::Compact } else if odin_body {
+                GeneralCloudSwitchLayout::Odin } else { GeneralCloudSwitchLayout::Classic };
+            let hit = paint_general_overlay_row(ui, &mut bp.focus, overlay_id, overlay_rect, clip, label,
+                overlay_layout, if compact { unit } else { s }, pref, overlay_global, overlay_visit);
+            record_qa_focus_label(overlay_id, overlay_rect, clip, bp.focus.current == Some(overlay_id), label);
+            if hit && let (Some(owner), Some(shown)) = (overlay_owner, pref) {
+                let epoch = f.app.state.launch_epoch;
+                let global = f.app.prefs.overlay_enabled;
+                let applied = with_library(f.app, f.actions, |lib, cx|
+                    lib.toggle_general_overlay(cx.state, owner, epoch, id, shown, global)).unwrap_or(false);
+                if !applied {
+                    f.actions.push(extensions::Action::Toast(t!("Unavailable").to_owned()));
+                }
+                ui.ctx().request_repaint(); // re-read; never project an optimistic endpoint
             }
             if unfold_on_down && unfold_from == overlay_id {
                 // Next actual registered Page row; an absent/read-only
@@ -15017,6 +15084,11 @@ mod tests {
     }
 
     #[test]
+    fn m34q_overlay_general_readback_real_page() {
+        run_properties_frames_fixture(PropertiesFixture::Overlay);
+    }
+
+    #[test]
     fn w105_general_cloud_real_multiframe() {
         run_properties_frames_fixture(PropertiesFixture::Cloud);
     }
@@ -15261,6 +15333,7 @@ mod tests {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PropertiesFixture {
         General,
+        Overlay,
         Cloud,
         DlcReflow,
         RailRefresh,
@@ -15278,6 +15351,7 @@ mod tests {
                 PropertiesFixture::DlcReflow => "w53_dlc_oversize_and_passive_reflow_keep_exact_child_action",
                 PropertiesFixture::RailRefresh => "w53_properties_rail_conditional_add_remove_keeps_index_header_and_scroll_synced",
                 PropertiesFixture::Cloud => "w105_general_cloud_real_multiframe",
+                PropertiesFixture::Overlay => "m34q_overlay_general_readback_real_page",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
             };
@@ -15425,7 +15499,7 @@ mod tests {
                 println!("{DONE}");
                 return;
             }
-            if installed && !cloud_only { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
+            if installed && !cloud_only && case != PropertiesFixture::Overlay { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -15445,6 +15519,11 @@ mod tests {
             );
             let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
+            if case == PropertiesFixture::Overlay {
+                scene.exercise_general_overlay_readback();
+                println!("{DONE}");
+                return;
+            }
             if cloud_only && client::STANDALONE_ARM {
                 // Home's direct Properties entry is deliberately passive.
                 // Settle a real, valid copy before testing for no attempted check.
@@ -16530,10 +16609,15 @@ mod tests {
         // Each call supplies exactly one input to a fresh egui frame. Settle the
         // real Scroller at its reveal target rather than depending on wall time.
         fn frame(&mut self, dir: Option<Dir>, a: bool, shoulder: i8) -> bool {
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+            self.frame_on(dir, a, shoulder, vec2(1920.0, 1080.0))
+        }
+
+        fn frame_on(&mut self, dir: Option<Dir>, a: bool, shoulder: i8, size: Vec2) -> bool {
+            let screen = Rect::from_min_size(Pos2::ZERO, size);
             let view = Rect::from_min_max(pos2(0.0,76.0), pos2(screen.right(),screen.bottom()-72.0));
             let now = 1.0 + self.ctx.cumulative_frame_nr() as f64 / 60.0;
             let mut compact = false;
+            let mut navigation_only = true;
             let mut out = self.ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now), ..Default::default() }, |ui| {
                 crate::bigpicture::qa_state::begin_explicit_labels(true);
                 self.bp.focus.begin(ui, dir, a);
@@ -16561,9 +16645,10 @@ mod tests {
                 }
                 self.scroll.clamp(height, view.height());
                 self.scroll.pos = self.scroll.target;
-                assert!(actions.is_empty(), "navigation must not submit any action");
+                navigation_only = actions.is_empty();
             });
             crate::test_textures::finish_frame(self.ctx, &mut out);
+            assert!(navigation_only, "navigation must not submit any action");
             assert!(out.textures_delta.is_empty());
             self.last_labels = collect_text_strings(&out.shapes);
             self.visible_labels.clear();
@@ -16583,6 +16668,71 @@ mod tests {
                 visible(&shape.shape, shape.clip_rect.intersect(view), &mut self.visible_labels);
             }
             compact
+        }
+
+        fn exercise_general_overlay_readback(&mut self) {
+            use extensions::Extension;
+            // This case only runs inside the isolated preview child; there are
+            // no real users, settings files or command consumers.
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            self.app.client = client::Client::from_sender(tx);
+            let (id, owner, epoch) = (self.id, self.app.state.steam_id, self.app.state.launch_epoch);
+            let row = Id::unique(("bp-manage-overlay", id));
+            let saved = r#"{"games":{"29":{"overlay_on":false}}}"#;
+            let login = client::Event::LoggedIn { steam_id: owner, account: self.app.state.account.clone() };
+            with_library(self.app, &mut Vec::new(), |lib, cx| lib.on_event(&login, cx)).unwrap();
+            client::set_overlay_enabled(true);
+            let inspect = |app: &mut crate::app::SteamApp, app_id: AppId| {
+                with_library(app, &mut Vec::new(), |lib, _| lib.general_overlay_preference(owner, app_id)).flatten()
+            };
+            let original = self.bp.settings.ensure_accessibility_loaded().clone();
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+                crate::builtin::with_language(lang, || {
+                    for manual in [None, Some(1.0), Some(1.5)] {
+                        let mut access = original.clone();
+                        access.ui_view_scale = Some(manual.map(ViewScalePreference::Manual)
+                            .unwrap_or(ViewScalePreference::Auto { restore: 1.0 }));
+                        self.bp.settings.set_accessibility_for_test(access);
+                        let size = if manual == Some(1.0) { vec2(1920.0, 1080.0) } else { vec2(960.0, 640.0) };
+                        self.app.registry.load("library", saved);
+                        self.app.prefs.overlay_enabled = false;
+                        self.frame_on(None, false, 0, size);
+                        self.bp.focus.current = Some(row);
+                        self.frame_on(None, true, 0, size);
+                        assert!(self.last_labels.iter().any(|s| s == general_overlay_note(Some(true), false).unwrap()));
+                        assert_eq!(inspect(self.app, id), Some(true));
+                        self.app.prefs.overlay_enabled = true;
+                        self.frame_on(None, true, 0, size); // first newly enabled paint only
+                        assert_eq!(inspect(self.app, id), Some(true));
+                        self.frame_on(None, false, 0, size);
+                        self.bp.focus.current = Some(row);
+                        self.frame_on(None, true, 0, size);
+                        assert_eq!(inspect(self.app, id), Some(false));
+                        assert_eq!(inspect(self.app, 29), Some(false), "other AppID unchanged");
+                        self.app.prefs.overlay_enabled = false;
+                        self.frame_on(None, false, 0, size);
+                        assert!(self.last_labels.iter().any(|s| s == general_overlay_note(Some(false), false).unwrap()));
+                        self.app.prefs.overlay_enabled = true;
+                        with_library(self.app, &mut Vec::new(), |lib, cx| {
+                            assert!(!lib.toggle_general_overlay(cx.state, owner, epoch, id, true, true), "stale value");
+                            assert!(!lib.toggle_general_overlay(cx.state, owner + 1, epoch, id, false, true), "old owner");
+                            assert!(!lib.toggle_general_overlay(cx.state, owner, epoch + 1, id, false, true), "old login");
+                            assert_eq!(lib.general_overlay_preference(owner, id), Some(false));
+                        }).unwrap();
+                        self.app.registry.load("library", r#"{"games":{"29":{"overlay_on":"bad"}}}"#);
+                        self.frame_on(None, true, 0, size);
+                        assert_eq!(inspect(self.app, id), None);
+                        assert!(self.last_labels.iter().any(|s| s == "?"));
+                        assert!(self.last_labels.iter().any(|s| s == t!("Unavailable")));
+                        let registry = std::mem::take(&mut self.app.registry);
+                        self.frame_on(None, true, 0, size);
+                        assert_eq!(inspect(self.app, id), None);
+                        assert!(self.last_labels.iter().any(|s| s == "?"));
+                        self.app.registry = registry;
+                    }
+                });
+            }
+            self.bp.settings.set_accessibility_for_test(original);
         }
 
         fn w105_assert_row(&self, expected: Id, label: &str) {
@@ -22289,6 +22439,79 @@ mod tests {
                 "release cannot activate the newly moved Launch target even in their overlap");
             assert!(!draw(shifted, failed, false, vec![]));
             assert!(draw(shifted, failed, true, vec![]), "fresh A reaches reflowed Launch");
+        }
+    }
+
+    #[test]
+    fn m34q_general_overlay_clips_reflow_and_fresh_gestures() {
+        use GeneralCloudSwitchLayout::{Classic, Compact, Odin};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                let row = Id::unique("m34q-general-overlay-fixture");
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(660.0, 350.0));
+                let point = pos2(150.0, 101.0);
+                let edge = |down| vec![egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                        pressed: down, modifiers: egui::Modifiers::NONE }];
+                let a = Id::new(("fixture-a", 7_u64));
+                let b = Id::new(("fixture-a", 8_u64));
+                let direction = std::cell::Cell::new(None);
+                let mut draw = |scale: f32, layout, clip: Rect, visit, value, global, key, events| {
+                    let rect = Rect::from_min_size(pos2(40.0, 100.0), vec2(350.0, 50.0) * scale);
+                    let mut hit = false;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                        focus.current = Some(row);
+                        focus.begin(ui, direction.take(), key);
+                        hit = paint_general_overlay_row(ui, &mut focus, row, rect, clip, "Overlay",
+                            layout, scale, value, global, visit);
+                        focus.item(ui, row.with("next"), rect.translate(vec2(0.0, 110.0)), screen, Place::Page);
+                    });
+                    textures.finish(&mut out);
+                    (hit, collect_text_strings(&out.shapes), focus.moved && focus.current == Some(row))
+                };
+                let slit = Rect::from_min_max(Pos2::ZERO, pos2(screen.right(), 103.0));
+                let hidden = Rect::from_min_max(Pos2::ZERO, pos2(screen.right(), 94.0));
+                for scale in [1.0, 1.5] {
+                    for layout in [Compact, Odin, Classic] {
+                        let known = Some(true);
+                        let mut frame = |clip, visit, enabled, key, events| {
+                            draw(scale, layout, clip, visit, known, enabled, key, events)
+                        };
+                        frame(screen, Some(a), true, false, vec![]);
+                        assert!(!frame(slit, Some(a), true, false, edge(true)).0);
+                        assert!(!frame(slit, Some(a), true, false, edge(false)).0);
+                        let (hit, _, reveal) = frame(hidden, Some(a), true, true, vec![]);
+                        assert!(!hit && reveal, "hidden confirm only reveals");
+                        direction.set(Some(Dir::Down));
+                        let (hit, _, reveal) = frame(slit, Some(a), true, false, vec![]);
+                        assert!(!hit && reveal, "clipped Down reveals the same row, not the neighbor");
+                        assert!(!frame(screen, Some(a), true, true, vec![]).0);
+                        frame(screen, Some(a), true, false, vec![]);
+                        assert!(frame(screen, Some(a), true, true, vec![]).0);
+                        assert!(!frame(screen, Some(a), true, false, edge(true)).0);
+                        assert!(!frame(screen, None, true, false, vec![]).0, "cover revokes held press");
+                        assert!(!frame(screen, Some(b), true, false, edge(false)).0);
+                        frame(screen, Some(b), true, false, vec![]);
+                        frame(screen, Some(b), true, false, vec![]);
+                        assert!(!frame(screen, Some(b), true, false, edge(true)).0);
+                        assert!(frame(screen, Some(b), true, false, edge(false)).0, "fresh tap");
+                        let (hit, text, _) = frame(screen, Some(b), false, true, vec![]);
+                        assert!(!hit);
+                        assert!(text.iter().any(|s| s == general_overlay_note(known, false).unwrap()));
+                        let (hit, text, _) = draw(scale, layout, screen, Some(b), None, true, true, vec![]);
+                        assert!(!hit && text.iter().any(|s| s == "?"));
+                    }
+                }
+                draw(1.0, Compact, screen, Some(a), Some(true), true, false, vec![]);
+                draw(1.0, Compact, screen, Some(a), Some(true), true, false, vec![]);
+                draw(1.0, Compact, screen, Some(a), Some(true), true, false, edge(true));
+                assert!(!draw(1.5, Odin, screen, Some(a), Some(true), true, false, edge(false)).0,
+                    "one contact cannot cross a row-layout change");
+            });
         }
     }
 
