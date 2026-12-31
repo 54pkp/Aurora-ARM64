@@ -4196,8 +4196,35 @@ mod row_renderer {
     // action/status and measured battery cannot be swallowed by a long
     // device name; the same semantic button still owns every action.
     struct BtTextLayout {
+        name_elided: bool,
+        identity_part: Option<usize>,
         parts: Vec<(std::sync::Arc<egui::Galley>, egui::Vec2, Color32)>,
         height: f32,
+    }
+
+    impl BtTextLayout {
+        /// A separately measured marker is not sufficient: its exact final
+        /// caption geometry must also fit the *actual* painter/text clip.
+        /// No marker is required for an otherwise complete unique name.
+        fn paint(self, p: &egui::Painter, base: egui::Pos2, room: f32) -> bool {
+            let text_clip = Rect::from_min_size(base, vec2(room, self.height));
+            let text_p = p.with_clip_rect(text_clip);
+            let identity_painted = self.identity_part.is_none_or(|index| {
+                self.parts.get(index).is_some_and(|(galley, offset, _)| {
+                    let pos = base + *offset - galley.rect.min.to_vec2();
+                    let bounds = galley.rect.translate(pos.to_vec2());
+                    !galley.elided && bounds.is_positive()
+                        && bounds.min.x.is_finite() && bounds.min.y.is_finite()
+                        && bounds.max.x.is_finite() && bounds.max.y.is_finite()
+                        && text_p.is_visible() && text_p.clip_rect().contains_rect(bounds)
+                })
+            });
+            for (galley, offset, color) in self.parts {
+                let pos = base + offset - galley.rect.min.to_vec2();
+                text_p.galley(pos, galley, color);
+            }
+            identity_painted
+        }
     }
 
     fn bluetooth_button_text(p: &egui::Painter, room: f32, font: egui::FontId,
@@ -4233,9 +4260,11 @@ mod row_renderer {
             if !g.text().is_empty() { parts.push((g, egui::vec2(x, y), color)); }
         };
         let height;
+        let name_elided;
         if side {
             let name_width = (room - status_w - gap).max(1.0);
             let name_g = layout(name, name_width, 3, ink);
+            name_elided = name_g.elided;
             let battery_h = battery.as_ref().map_or(0.0, |g| g.size().y);
             height = name_g.size().y.max(action_full.size().y).max(battery_h);
             add(name_g.clone(), 0.0, (height - name_g.size().y) * 0.5, ink);
@@ -4245,6 +4274,7 @@ mod row_renderer {
             }
         } else {
             let name_g = layout(name, room, 3, ink);
+            name_elided = name_g.elided;
             let name_h = name_g.size().y;
             add(name_g, 0.0, 0.0, ink);
             let y = name_h + if action.is_empty() && battery.is_none() { 0.0 } else { gap };
@@ -4268,7 +4298,7 @@ mod row_renderer {
                 height = value_y + battery_h;
             }
         }
-        BtTextLayout { parts, height }
+        BtTextLayout { parts, height, name_elided, identity_part: None }
     }
 
     // Keep the anonymous identity in its own untruncatable cell. Wide
@@ -4302,8 +4332,31 @@ mod row_renderer {
             layout.height += top;
             marker_y = 0.0;
         }
+        layout.identity_part = Some(layout.parts.len());
         layout.parts.push((marker, vec2(0.0, marker_y), ink));
         (layout, true)
+    }
+
+    // Measure the real title *before* reserving a badge cell. Neither name length,
+    // a matching prefix nor the badge's own width may force an otherwise fitting
+    // unique name to acquire a marker. An elided row without a ticket-bound
+    // usable ordinal cannot activate.
+    fn bluetooth_native_button_text(p: &egui::Painter, room: f32, font: egui::FontId,
+        scale: f32, fields: Option<&system::BtButtonPresentation>, ink: Color32,
+        low_ink: Color32) -> (BtTextLayout, bool) {
+        if let Some(f) = fields {
+            if !f.mark_full_name {
+                let plain = bluetooth_button_text(p, room, font.clone(), scale, &f.name,
+                    &f.action, f.battery, ink, low_ink);
+                if !plain.name_elided { return (plain, true); }
+            }
+            if let Some(marker) = f.identity.as_deref() {
+                return bluetooth_button_identity_text(p, room, font, scale, Some(marker),
+                    &f.name, &f.action, f.battery, ink, low_ink);
+            }
+        }
+        (bluetooth_button_text(p, room, font, scale, t!("Bluetooth unavailable"), "",
+            None, ink, low_ink), false)
     }
 
     #[test]
@@ -4339,6 +4392,132 @@ mod row_renderer {
                 crate::test_textures::finish_frame(&ctx, &mut frame);
             }
         }
+    }
+
+    #[test]
+    fn w53_bluetooth_native_row_uses_actual_elision_and_rejects_missing_or_clipped_markers() {
+        fn collect_markers(shape: &egui::Shape, clip: Rect, labels: &mut Vec<(String, bool)>) {
+            match shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with('#') => {
+                    let bounds = text.galley.rect.translate(text.pos.to_vec2());
+                    labels.push((text.galley.text().to_owned(),
+                        !text.galley.elided && clip.expand(0.01).contains_rect(bounds)));
+                }
+                egui::Shape::Vec(parts) => {
+                    for part in parts { collect_markers(part, clip, labels); }
+                }
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        for scale in [1.0, 1.42, 1.5] {
+            for prefix in ["W", "蓝牙"] {
+                let mut fields = system::BtButtonPresentation {
+                    name: String::new(), action: "Paired · Connect".into(),
+                    battery: Some(50), identity: None, mark_full_name: false,
+                };
+                for (suffix, marker) in [("A", "#1"), ("B", "#2")] {
+                    for (name, room, badge, force, want_visible, want_badge, want_elided) in [
+                        (format!("{}{suffix}", prefix.repeat(100)), 225., Some(marker), false, true, true, true),
+                        ("Pad".to_owned(), 600., Some(marker), false, true, false, false),
+                        ("Pad".to_owned(), 600., Some(marker), true, true, true, false),
+                        (format!("{}{suffix}", prefix.repeat(100)), 225., None, false, false, false, false),
+                        (format!("{}{suffix}", prefix.repeat(100)), 1., Some(marker), false, false, false, false),
+                    ] {
+                        fields.name = name;
+                        fields.identity = badge.map(str::to_owned);
+                        fields.mark_full_name = force;
+                        let mut measured = None;
+                        let mut out = ctx.run_ui(Default::default(), |ui| {
+                            let (layout, actionable) = bluetooth_native_button_text(ui.painter(), room,
+                                egui::FontId::proportional(20.0 * scale), scale, Some(&fields),
+                                Color32::WHITE, Color32::RED);
+                            let name_elided = layout.name_elided;
+                            let painted = layout.paint(ui.painter(), pos2(20.0, 20.0), room);
+                            measured = Some((name_elided, actionable && painted));
+                        });
+                        textures.finish(&mut out);
+                        let (name_elided, actionable) = measured.unwrap();
+                        assert_eq!(actionable, want_visible);
+                        let mut labels = Vec::new();
+                        for shape in &out.shapes {
+                            collect_markers(&shape.shape, shape.clip_rect, &mut labels);
+                        }
+                        if want_badge {
+                            assert_eq!(labels, vec![(marker.to_owned(), true)]);
+                        } else {
+                            assert!(labels.is_empty());
+                        }
+                        if actionable { assert_eq!(name_elided, want_elided); }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_bluetooth_required_marker_clip_retires_held_contact_on_the_actual_paint() {
+        use egui::{Event, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 340.0));
+        let row = Rect::from_min_size(pos2(20.0, 20.0), vec2(260.0, 260.0));
+        let base = row.min + vec2(12.0, 12.0);
+        let room = 225.0;
+        let old = Id::new("synthetic-bt-current-object-ticket-1");
+        let replacement = Id::new("synthetic-bt-replacement-ticket-2");
+        let event = |pressed| Event::PointerButton {
+            pos: row.center(), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let mut step = |events, id, marker: Option<&str>, clip_marker: bool| {
+            let mut result = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true, screen_rect: Some(screen), events, ..Default::default()
+            }, |ui| {
+                let fields = system::BtButtonPresentation {
+                    name: format!("{}A", "W".repeat(100)),
+                    action: "Paired · Connect".into(),
+                    battery: Some(50), identity: marker.map(str::to_owned),
+                    mark_full_name: false,
+                };
+                // Deliberately keep the contact row aperture fixed. A partial
+                // final text painter clip alone must make this row inert.
+                let clip = if clip_marker {
+                    Rect::from_min_max(pos2(base.x + 4.0, screen.top()), screen.max)
+                } else {
+                    screen
+                };
+                let p = ui.painter().with_clip_rect(clip);
+                let (layout, measured) = bluetooth_native_button_text(
+                    &p, room, egui::FontId::proportional(30.0), 1.5, Some(&fields),
+                    Color32::WHITE, Color32::RED,
+                );
+                let painted = layout.paint(&p, base, room);
+                let eligible = measured && painted;
+                let released = bluetooth_overview::current_row_release(ui, id, row, screen, eligible);
+                result = Some((eligible, released));
+            });
+            textures.finish(&mut out);
+            result.unwrap()
+        };
+        assert_eq!(step(vec![], old, Some("#1"), false), (true, false));
+        assert_eq!(step(vec![event(true)], old, Some("#1"), false), (true, false));
+        assert_eq!(step(vec![], old, Some("#1"), true), (false, false));
+        assert_eq!(step(vec![event(false)], old, Some("#1"), false), (true, false));
+
+        assert_eq!(step(vec![event(true)], old, Some("#1"), false), (true, false));
+        assert_eq!(step(vec![], old, None, false), (false, false));
+        assert_eq!(step(vec![event(false)], old, Some("#1"), false), (true, false));
+
+        assert_eq!(step(vec![event(true)], old, Some("#1"), false), (true, false));
+        assert_eq!(step(vec![event(false)], replacement, Some("#2"), false), (true, false));
+        assert_eq!(step(vec![], replacement, Some("#2"), false), (true, false));
+        assert_eq!(step(vec![event(true)], replacement, Some("#2"), false), (true, false));
+        assert_eq!(step(vec![event(false)], replacement, Some("#2"), false), (true, true));
     }
 
     #[test]
@@ -8851,17 +9030,14 @@ mod row_renderer {
                             // Only this Bluetooth row's exact current ticket
                             // supplies its separate title/status/value fields.
                             let current = system::bluetooth_button_presentation(bp, &key, std::time::Instant::now());
-                            let (name, action, battery, identity) = current.as_ref().map_or(
-                                (t!("Bluetooth unavailable"), "", None, None),
-                                |fields| (fields.name.as_str(), fields.action.as_str(), fields.battery, fields.identity.as_deref()));
                             let btn_s = row_scale;
                             let pad = steam_skin_settings::settings_field_inset(width, btn_s).min(width * 0.10);
                             let icon_slot = (32.0 * btn_s).min(width * 0.16);
                             let check_slot = if checked { (32.0 * btn_s).min(width * 0.16) } else { 0.0 };
                             let room = (width - 2.0 * pad - icon_slot - check_slot).max(1.0);
                             let low = steam_skin_settings::COLOR_SETTING_DANGER;
-                            let (mut text_layout, mut identity_visible) = bluetooth_button_identity_text(&q, room, field_label_font.clone(),
-                                btn_s, identity, name, action, battery, c, low);
+                            let (mut text_layout, mut identity_visible) = bluetooth_native_button_text(&q, room, field_label_font.clone(),
+                                btn_s, current.as_ref(), c, low);
                             let h = field_height(text_layout.height, 0.0, false);
                             let r = column.next(&mut y, h, row_gap);
                             let caption = if current.is_some() { label.as_str() } else { t!("Bluetooth unavailable") };
@@ -8869,8 +9045,8 @@ mod row_renderer {
                                 &mut reveal, &key, r, caption);
                             let row_ink = if !danger && hit.focused { SpPalette::HIGH_EMPHASIS } else { c };
                             if row_ink != c {
-                                (text_layout, identity_visible) = bluetooth_button_identity_text(&q, room, field_label_font.clone(),
-                                    btn_s, identity, name, action, battery, row_ink, low);
+                                (text_layout, identity_visible) = bluetooth_native_button_text(&q, room, field_label_font.clone(),
+                                    btn_s, current.as_ref(), row_ink, low);
                             }
                             let p = q.with_clip_rect(shown.intersect(row_clip));
                             let icon_cx = shown.left() + pad + icon_slot * 0.42;
@@ -8878,12 +9054,7 @@ mod row_renderer {
                                 icon, w::font((20.0 * btn_s).min(icon_slot).max(1.0)), row_ink);
                             let text_base = pos2(shown.left() + pad + icon_slot,
                                 shown.center().y - text_layout.height * 0.5);
-                            let text_clip = Rect::from_min_size(text_base, vec2(room, text_layout.height));
-                            let text_p = p.with_clip_rect(text_clip);
-                            for (galley, offset, color) in text_layout.parts {
-                                let pos = text_base + offset - galley.rect.min.to_vec2();
-                                text_p.galley(pos, galley, color);
-                            }
+                            let identity_painted = text_layout.paint(&p, text_base, room);
                             if checked && current.is_some() {
                                 let check_col = if hit.focused { SpPalette::HIGH_EMPHASIS }
                                     else { steam_skin_settings::COLOR_SETTING_VALUE };
@@ -8893,9 +9064,11 @@ mod row_renderer {
                             }
                             // Keep the original focus/confirm and ticket validation. A
                             // projected click must also end the same physical row contact.
-                            let eligible = current.is_some() && identity_visible && !skin_overlay
-                                && child.is_enabled() && row_clip.contains_rect(r) && !child.ctx().will_discard();
-                            let released = bluetooth_overview::current_row_release(&child, id, r, row_clip, eligible);
+                            let paint_clip = row_clip.intersect(q.clip_rect());
+                            let eligible = current.is_some() && identity_visible && identity_painted && !skin_overlay
+                                && child.is_enabled() && child.is_visible() && paint_clip.contains_rect(r)
+                                && !child.ctx().will_discard();
+                            let released = bluetooth_overview::current_row_release(&child, id, r, paint_clip, eligible);
                             let clicked = hit.response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
                             if current.is_some() {
                                 dispatch_body(&child, &mut picked, f.actions, id, &hit, r, Some(primary),
