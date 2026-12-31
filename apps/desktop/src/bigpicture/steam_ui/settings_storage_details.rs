@@ -1114,7 +1114,13 @@ impl StorageMediaRow {
     pub(super) fn value(&self) -> String {
         if !self.enabled { return self.reason.to_owned(); }
         self.measured.map_or_else(|| self.reason.to_owned(), |(count, bytes)| {
-            format!("{count} · {}", ui::bytes(bytes))
+            // Choose exactly the same promoted unit as game rows and the legend,
+            // but keep the media row's one localized decimal, including zeroes.
+            let amount = storage_amount_unit(bytes).map_or_else(|| ui::bytes(bytes), |(factor, unit)| {
+                let tenths = rounded_storage_amount(bytes, factor, 10);
+                format!("{} {unit}", ui::decimal_one(tenths as f64 / 10.0))
+            });
+            format!("{count} · {amount}")
         })
     }
 }
@@ -1319,10 +1325,10 @@ impl VolumeUsage {
         }
     }
 
-    // The selected-copy page has no media actions. It still needs a live,
-    // read-only witness before presenting a previously Verified media total.
-    // Never add bytes from that independent witness or change capacity.
-    fn for_copy_media(mut self, verified: bool) -> Self {
+    // A detail page (including a selected copy with no media actions) needs
+    // a live witness before presenting a Verified total. Never add bytes
+    // from that independent witness or change the received capacity.
+    fn for_live_media(mut self, verified: bool) -> Self {
         if self.volume_sample && self.media_state == VolumeMediaState::Verified && !verified {
             self.media_state = VolumeMediaState::Unverified;
         }
@@ -2503,6 +2509,7 @@ pub(super) struct DetailPresentation<'a> {
     titles: storage_top_apps::VolumeTitles<'a>,
     title_generation: (Option<u64>, u64, u64, bool),
     copy_media_verified: bool,
+    accounted_media_mismatch: bool,
 }
 
 impl<'a> DetailPresentation<'a> {
@@ -2513,11 +2520,17 @@ impl<'a> DetailPresentation<'a> {
             titles: storage_top_apps::VolumeTitles::current(state, steam),
             title_generation: (crate::offline_ui::session_owner(state), state.launch_epoch, apps_rev, steam),
             copy_media_verified,
+            accounted_media_mismatch: false,
         }
     }
 
+    pub(super) fn with_media_agreement(mut self, aligned: bool) -> Self {
+        self.accounted_media_mismatch = !aligned;
+        self
+    }
+
     fn usage(self, usage: VolumeUsage, copy: Option<&StorageCopyRow>) -> VolumeUsage {
-        if copy.is_some() { usage.for_copy_media(self.copy_media_verified) } else { usage }
+        usage.for_live_media(!self.accounted_media_mismatch && (copy.is_none() || self.copy_media_verified))
     }
 }
 
@@ -5040,6 +5053,31 @@ mod tests {
     }
 
     #[test]
+    fn m34d_ranked_media_amount_promotes_with_legend_but_keeps_local_tenths_and_exact_ranks() {
+        use StorageMediaAction::{Recordings, Screenshots};
+        let mib = 1_u64 << 20;
+        let row = |kind, count, bytes| storage_media_row(kind, &[(kind, count, bytes)], true, "");
+        for kind in [Screenshots, Recordings] {
+            let high = row(kind, 1, mib - 40);
+            let low = row(kind, 2, mib - 102);
+            assert_eq!(high.value(), format!("1 · {} {}", ui::decimal_one(1.0), t!("MB")));
+            assert_eq!(list_amount(u128::from(mib-40)), format!("1 {}", t!("MB")));
+            assert_eq!(usage_bytes(mib-40), format!("1.00 {}", t!("MB")));
+            assert_eq!(low.value(), format!("2 · {} {}", ui::decimal_one(1023.9), t!("KB")));
+            assert_eq!(high.value(), row(kind, 1, mib-39).value());
+            assert!(high.rank_bytes() < row(kind, 1, mib-39).rank_bytes());
+            let zero = row(kind, 0, 0);
+            assert_eq!(zero.value(), format!("0 · {}", ui::bytes(0)));
+            assert_eq!(zero.rank_bytes(), Some(0));
+            for disabled in [storage_media_row(kind, &[], false, "unavailable"),
+                storage_media_row(kind, &[(kind, 1, 1), (kind, 1, 1)], true, "failed")] {
+                assert!(!disabled.enabled && disabled.rank_bytes().is_none());
+                assert!(["unavailable","failed"].contains(&disabled.value().as_str()));
+            }
+        }
+    }
+
+    #[test]
     fn w52_storage_surfaces_share_units_at_rounding_boundaries_without_rounding_the_rail() {
         for (factor, lower, higher) in [
             (1_u64 << 10, t!("KB"), t!("MB")),
@@ -6430,8 +6468,8 @@ mod tests {
         let mut focus = Focus::default();
         focus.current = Some(back_id());
         let visit = Id::unique("m33k-media");
-        let render = |textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus, valid, press| {
-            let presentation = DetailPresentation::current(&state, 1, true, valid);
+        let render = |textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus, valid, aligned, press| {
+            let presentation = DetailPresentation::current(&state, 1, true, valid).with_media_agreement(aligned);
             let (result, work, cached, texts) = m33k_copy_frame(&ctx, textures, focus, &selected, snapshot,
                 &copy, visit, presentation, &media, false, press);
             assert!(result.media.is_none() && !result.manage);
@@ -6439,11 +6477,11 @@ mod tests {
             let categories = presentation.usage(cached.content.1, Some(&copy)).categories(&[], false);
             (work, cached, categories, texts)
         };
-        let (_, first, known, _) = render(&mut textures, &mut focus, true, false);
+        let (_, first, known, _) = render(&mut textures, &mut focus, true, true, false);
         assert_eq!(known[3], Some(1300)); // existing accounting, not independently sampled 980
         assert!(known[4].is_some());
         focus.current = Some(StorageMediaAction::Screenshots.detail_id(&selected));
-        let (work, revoked, unknown, texts) = render(&mut textures, &mut focus, false, true);
+        let (work, revoked, unknown, texts) = render(&mut textures, &mut focus, false, true, true);
         assert_eq!(work[0], 0);
         assert!(Arc::ptr_eq(&first.content, &revoked.content), "validity is live, not part of cached authority");
         assert_eq!(unknown[3..5], [None, None]);
@@ -6453,9 +6491,14 @@ mod tests {
         for action in [StorageMediaAction::Screenshots, StorageMediaAction::Recordings, StorageMediaAction::RecordingSettings] {
             assert!(!texts.iter().any(|t| t.as_str() == action.label()), "copy gained a media row");
         }
-        let (work, _, restored, _) = render(&mut textures, &mut focus, true, false);
+        let (work, _, restored, _) = render(&mut textures, &mut focus, true, true, false);
         assert_eq!(work[0], 0);
         assert_eq!(known, restored);
+        let (work, drifted, unknown, _) = render(&mut textures, &mut focus, true, false, false);
+        assert_eq!(work[0], 0);
+        assert!(Arc::ptr_eq(&first.content, &drifted.content));
+        assert_eq!(unknown[3..5], [None, None]);
+        assert_eq!(unknown[5], known[5]);
     }
 
     #[test]
