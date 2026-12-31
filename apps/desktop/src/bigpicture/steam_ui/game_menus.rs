@@ -16509,7 +16509,8 @@ mod tests {
                 crate::builtin::with_language(lang, || {
                     for manual in [None, Some(1.0), Some(1.5)] {
                         let mut access = original.clone();
-                        access.ui_view_scale = manual.map(ViewScalePreference::Manual);
+                        access.ui_view_scale = Some(manual.map(ViewScalePreference::Manual)
+                            .unwrap_or(ViewScalePreference::Auto { restore: 1.0 }));
                         self.bp.settings.set_accessibility_for_test(access);
                         let size = if manual == Some(1.0) { vec2(1920.0, 1080.0) } else { vec2(960.0, 640.0) };
                         self.app.registry.load("library", saved);
