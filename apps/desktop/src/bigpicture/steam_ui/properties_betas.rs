@@ -1036,7 +1036,11 @@
         beta_version_header_for_lang(ui, clip, x, width, form, i18n::language())
     }
 
-    #[allow(dead_code)]
+    // Only regression tests inspect the geometry returned by the live painter.
+    #[cfg(not(test))]
+    type PrivateFieldPaint = ();
+
+    #[cfg(test)]
     #[derive(Clone, Copy, Debug)]
     struct PrivateFieldPaint {
         border: bool,
@@ -1117,17 +1121,19 @@
             } else {
                 (tail_x + caret_gap).min(inner.right() - caret_w).max(inner.left())
             };
-            let rect = Rect::from_min_size(
+            Some(Rect::from_min_size(
                 pos2(x, inner.center().y - caret_h * 0.5),
                 vec2(caret_w, caret_h),
-            );
-            painter.with_clip_rect(inner.intersect(painter.clip_rect()))
-                .rect_filled(rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
-            Some(rect)
+            ))
         } else {
             None
         };
-        PrivateFieldPaint { border: active, caret, text_origin_x, tail_x, overflowed }
+        if let Some(rect) = caret {
+            painter.with_clip_rect(inner.intersect(painter.clip_rect()))
+                .rect_filled(rect, CornerRadius::ZERO, SpPalette::HIGH_EMPHASIS);
+        }
+        #[cfg(test)]
+        { PrivateFieldPaint { border: active, caret, text_origin_x, tail_x, overflowed } }
     }
 
     fn beta_private_unchanged_copy(lang: i18n::Lang) -> &'static str {
@@ -1722,6 +1728,7 @@
             assert!(p72.overflowed && p72.text_origin_x < field.left());
             let caret72 = p72.caret.expect("overflow keeps caret visible");
             assert!(field.contains_rect(caret72));
+            assert!(p72.tail_x <= caret72.left(), "the last masked glyph must not overlap the caret");
             assert!(shapes72.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.job.text == "…")));
             assert!(shapes72.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
@@ -1731,6 +1738,7 @@
             let mask73 = draft.masked();
             let (p73, _) = run_field(&mask73, true, false);
             assert!(p73.overflowed && p73.text_origin_x < p72.text_origin_x - 0.5);
+            assert!((p73.tail_x - p72.tail_x).abs() < 0.01, "an overflowing field keeps its visible end fixed");
             assert!(field.contains_rect(p73.caret.expect("caret remains visible on push")));
 
             draft.backspace();
@@ -3141,7 +3149,7 @@
                 }));
             }
             let mask = if cancel { String::new() } else { visit.draft.masked() };
-            let _ = paint_private_code_field(
+            paint_private_code_field(
                 &painter, field, &mask, editing && !cancel && !finish, field_focused, unit,
             );
             if accept_editor_input {
@@ -3195,7 +3203,7 @@
                 }
             }
         } else {
-            let _ = paint_private_code_field(&painter, field, "", false, field_focused, unit);
+            paint_private_code_field(&painter, field, "", false, field_focused, unit);
         }
         let check_focusable = private.as_ref().is_some_and(|v|
             v.keyboard.is_none() && v.pending.is_none() && v.draft.used > 0) && !blocked_by_game;

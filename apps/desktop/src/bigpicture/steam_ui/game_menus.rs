@@ -7034,11 +7034,6 @@ fn wide_version_header_for_lang(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: Wid
         &col_updated, font, SpPalette::GREYNEUTRAL_11, wdt * 0.27);
 }
 
-#[allow(dead_code)]
-fn wide_version_header(ui: &Ui, clip: Rect, x: f32, wdt: f32, form: WideBody) {
-    wide_version_header_for_lang(ui, clip, x, wdt, form, i18n::language());
-}
-
 #[allow(clippy::too_many_arguments)]
 fn wide_version_row_for_lang(ui: &Ui, focus: &mut Focus, id: Id, rect: Rect, clip: Rect,
     branch: &model::Branch, status: Option<&str>, selected: bool, index: usize, s: f32, lang: i18n::Lang) -> bool {
