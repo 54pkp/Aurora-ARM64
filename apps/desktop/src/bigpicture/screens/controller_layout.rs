@@ -16598,7 +16598,7 @@ mod tests {
                 connection: client::ConnectionKind::Unknown, slot: Some(0), battery_percent: None,
                 backend: "SDL3", has_rumble: false, has_gyro: false,
                 live: client::LiveInput { raw_lx: 0.25, raw_ly: -0.5, raw_rx: -0.2, raw_ry: 0.9,
-                    pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), None, None, None, None], ..Default::default() },
+                    pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), Some(true), Some(true), None, None], ..Default::default() },
                     ..Default::default() },
             }
         }
@@ -19888,7 +19888,7 @@ mod tests {
         client::DetectedController { id:id.into(), name:"Synthetic fixture".into(), family:client::pads::ControllerFamily::Xbox,
             vendor_id:vendor,product_id:1,connection:client::ConnectionKind::Wired,slot:Some(1),battery_percent:None,
             backend,has_rumble:false,has_gyro:false,live:client::LiveInput {raw_lx:0.3,raw_ly:0.4,raw_rx:-0.6,raw_ry:-0.7,
-                pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), None, None, None, None], ..Default::default() },
+                pad_test: client::pads::PadTestObservation { axes: [Some(true), Some(true), Some(true), Some(true), None, None], ..Default::default() },
                 ..Default::default()} }
     }
 
@@ -19977,6 +19977,65 @@ mod tests {
     }
 
     #[test]
+    fn m35r_right_stick_needs_its_own_report_and_cannot_reuse_a_stale_point() {
+        use cal_paint::StickCalibrationSide as Side;
+        use std::time::{Duration, Instant};
+        let at = Instant::now();
+        let pad = ui_w07_cal_fixture("right", 50, "SDL3");
+        let device = CalDevice::from_pad(&pad).unwrap();
+        let mut snapshot = client::DetectionSnapshot { backend: "SDL3", controllers: vec![pad], note: None };
+        let generation = |_: &str| Some(7);
+        let proof = |_: &client::DetectedController| None;
+        let mut passive = ReadOnlyStickFeed::<u32>::new(at, None);
+        let mut writable = CalFeed::default();
+        let mut binding = None;
+        for (i, (axes, xy, expected)) in [
+            ([Some(true); 2], [-0.6, -0.7], Some((-0.6, 0.7))),
+            ([Some(false), Some(true)], [0.0, -0.7], None),
+            ([Some(true), Some(false)], [-0.6, 0.0], None),
+            ([None, Some(true)], [0.0, 0.0], None),
+            ([Some(true), None], [0.0, 0.0], None),
+            ([None, None], [0.0, 0.0], None),
+            ([Some(true); 2], [1.01, 0.0], None),
+            ([Some(true); 2], [0.0, f32::NAN], None),
+            ([Some(true); 2], [0.0, 0.0], Some((0.0, 0.0))),
+        ].into_iter().enumerate() {
+            let now = at + Duration::from_millis(20 * i as u64);
+            let live = &mut snapshot.controllers[0].live;
+            live.pad_test.axes[2..4].copy_from_slice(&axes);
+            [live.raw_rx, live.raw_ry] = xy;
+            passive.ingest(&snapshot, now, generation, proof);
+            writable.ingest(&snapshot, now, generation);
+            if i == 0 {
+                assert!(writable.bind(&device));
+                binding = writable.binding(&device, now, generation);
+            }
+            let sample = passive.read(now, generation, proof).unwrap();
+            let edit = writable.resolve(&device, now).unwrap();
+            assert_eq!(sample.observation, i as u64 + 1);
+            assert_eq!(sample.left, Some((0.3, -0.4)));
+            assert_eq!(edit.stick(Side::Left), sample.left);
+            assert_eq!(sample.right, expected, "passive right report {i}");
+            assert_eq!(edit.stick(Side::Right), expected, "editable right report {i}");
+            assert!(writable.authorizes(&device, binding.unwrap(), Side::Left, now, generation));
+            assert_eq!(writable.authorizes(&device, binding.unwrap(), Side::Right, now, generation), expected.is_some());
+        }
+        // Losing both pairs must clear the previous sample immediately, even inside its lifetime.
+        let now = at + Duration::from_millis(180);
+        snapshot.controllers[0].live.pad_test.axes = [None; 6];
+        passive.ingest(&snapshot, now, generation, proof);
+        writable.ingest(&snapshot, now, generation);
+        assert!(passive.read(now, generation, proof).is_none());
+        for side in [Side::Left, Side::Right] {
+            assert!(!writable.authorizes(&device, binding.unwrap(), side, now, generation));
+        }
+        // Backends without an SDL mapping report retain their native numeric values.
+        let pad = ui_w07_cal_fixture("other", 51, "XInput");
+        let other = client::DetectedController { live: client::LiveInput { raw_rx: 0.5, ..Default::default() }, ..pad };
+        assert_eq!(CalPad::from_pad(&other).unwrap().stick(Side::Right), Some((0.5, 0.0)));
+    }
+
+    #[test]
     fn w53_calibration_proved_pair_paints_only_current_live_dot_for_both_feeds() {
         use cal_paint::StickCalibrationSide as Side;
         use std::time::{Duration, Instant};
@@ -20060,6 +20119,30 @@ mod tests {
                 paint_frame(Side::Left, read.left);
                 paint_frame(Side::Left, write.stick(Side::Left));
                 paint_frame(Side::Right, read.right);
+            }
+            // The last left report was a proved center. Missing right axes
+            // must leave its dot intact and remove only the right dot/halo.
+            for (i, (axes, expected)) in [
+                ([None, Some(true)], None),
+                ([Some(true), Some(false)], None),
+                ([Some(true); 2], Some((0.0, 0.0))),
+            ].into_iter().enumerate() {
+                let now = at + Duration::from_millis(120 + 20 * i as u64);
+                let live = &mut snapshot.controllers[0].live;
+                live.pad_test.axes[2..4].copy_from_slice(&axes);
+                live.raw_rx = 0.0;
+                live.raw_ry = 0.0;
+                passive.permitted_at = now;
+                passive.ingest(&snapshot, now, generation, proof);
+                writable.ingest(&snapshot, now, generation);
+                let read = passive.read(now, generation, proof).unwrap();
+                let write = writable.resolve(&device, now).unwrap();
+                assert_eq!(read.left, Some((0.0, 0.0)));
+                assert_eq!(read.right, expected);
+                assert_eq!(write.stick(Side::Right), expected);
+                paint_frame(Side::Left, read.left);
+                paint_frame(Side::Right, read.right);
+                paint_frame(Side::Right, write.stick(Side::Right));
             }
         }
     }

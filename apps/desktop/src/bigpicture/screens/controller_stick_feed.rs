@@ -42,7 +42,7 @@ impl CalDevice {
 #[derive(Clone)]
 pub(super) struct CalPad {
     pub(super) device: CalDevice,
-    pub(super) axes: [f32; 4],
+    sticks: [Option<(f32, f32)>; 2],
 }
 
 impl CalPad {
@@ -50,24 +50,24 @@ impl CalPad {
     /// Ordinary game input and device identity remain untouched.
     pub(super) fn from_pad(p: &client::DetectedController) -> Option<Self> {
         let device = CalDevice::from_pad(p)?;
-        let mut axes = [p.live.raw_lx, p.live.raw_ly, p.live.raw_rx, p.live.raw_ry];
-        // SDL publishes mapping presence with the same locked, instance-
-        // fenced GetAxis report. Absent or unproved axes may contain numeric
-        // zero placeholders. Never turn either one into a calibration point;
-        // the existing finite/range check also rejects invalid proved values.
-        // Other backends retain their previous policy; right is independent.
-        if device.backend == "SDL3" && (p.live.pad_test.axes[0] != Some(true) || p.live.pad_test.axes[1] != Some(true)) {
-            axes[0] = f32::NAN;
-            axes[1] = f32::NAN;
-        }
-        Some(Self { device, axes })
+        // SDL can return a numeric zero for an unmapped axis. Require this
+        // report's proof for each pair independently, including true center.
+        let project = |axis: usize, x: f32, y: f32| {
+            if p.backend == "SDL3" && p.live.pad_test.axes[axis..axis + 2] != [Some(true); 2] {
+                return None;
+            }
+            // Client axes use Y-up; the painter uses screen coordinates (Y-down).
+            (x.is_finite() && y.is_finite() && x.abs() <= 1.0 && y.abs() <= 1.0).then_some((x, -y))
+        };
+        let sticks = [
+            project(0, p.live.raw_lx, p.live.raw_ly),
+            project(2, p.live.raw_rx, p.live.raw_ry),
+        ];
+        Some(Self { device, sticks })
     }
 
     pub(super) fn stick(&self, side: cal_paint::StickCalibrationSide) -> Option<(f32, f32)> {
-        let i = (side == cal_paint::StickCalibrationSide::Right) as usize * 2;
-        let (x, y) = (self.axes[i], self.axes[i + 1]);
-        // Client axes use Y-up; the painter uses screen coordinates (Y-down).
-        (x.is_finite() && y.is_finite() && x.abs() <= 1.0 && y.abs() <= 1.0).then_some((x, -y))
+        self.sticks[(side == cal_paint::StickCalibrationSide::Right) as usize]
     }
 }
 
