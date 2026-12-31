@@ -1018,10 +1018,20 @@ mod tests {
             assert!(matches!(rx.try_recv(), Ok(Command::LoadReviews { steam_id: SUBJECT, page: 2 })));
             assert!(rx.try_recv().is_err());
 
-            // Error receipt clears in-flight slot and exposes Retry.
+            // A bare retired result cannot free this new ordinary slot or
+            // expose its error. The actual accepted synthetic current
+            // admission/terminal traverses the same State and UI handlers.
             apply(&mut profile, &mut state, &mut registry, &mut actions,
-                Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("synthetic timeout".into()) });
+                Event::Reviews { steam_id: SUBJECT, page: 2, result: Err("old unscoped error".into()) });
+            assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            assert!(!state.reviews.contains_key(&(SUBJECT,2)));
+            let (fixture_connection,started,terminal)=client.test_profile_review_receipts(&state,SUBJECT,2,
+                Err("synthetic timeout".into())).expect("isolated Custom Profile receipt fixture");
+            apply(&mut profile,&mut state,&mut registry,&mut actions,started);
+            assert!(profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            apply(&mut profile,&mut state,&mut registry,&mut actions,terminal);
             assert!(!profile.lists_requested.contains(&(SUBJECT, Section::Reviews, 2)));
+            drop(fixture_connection);
             let (_, retry_pos) = draw(&egui, &mut textures, &mut profile, &state, &mut registry, &mut actions, vec![]);
             let hit = retry_pos.expect("Retry button must be visible after error");
             let pointer = |pressed| egui::Event::PointerButton {

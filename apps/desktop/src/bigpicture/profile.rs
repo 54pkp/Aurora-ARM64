@@ -500,6 +500,7 @@ pub(crate) struct ProfileState {
     games_requested: HashSet<SteamId>,
     /// (steam_id, list_tag, key): tag 1=Badges, 2=Reviews, 3=Groups.
     lists_requested: HashSet<(SteamId, u8, u32)>,
+    review_demo_viewer: Option<SteamId>,
     card_reads: CardReads,
     // Only the stamped CM packet conveys a nonfriend's status; the raw
     // Personas map also contains name-only, cached and search results.
@@ -727,6 +728,10 @@ impl ProfileState {
             Event::Connecting | Event::LoggedIn { .. } | Event::LoggedOut { .. }
             | Event::LoginFailed(_) | Event::LoginCancelled | Event::ConnectionError { .. } => {
                 self.retire_session(actions);
+                self.review_demo_viewer=match event{
+                    Event::LoggedIn{steam_id,account} if account=="demo"=>Some(*steam_id),
+                    _=>None,
+                };
             }
             Event::Link(client::Link::Offline | client::Link::Reconnecting { .. }) => {
                 self.card_reads.bind(None);
@@ -745,7 +750,9 @@ impl ProfileState {
                 if binding != self.presence_scope {
                     self.presence.clear();
                     self.presence_scope = binding;
-                    self.lists_requested.retain(|(_, tag, _)| *tag != 1);
+                    // The current State retired ordinary Profile reads on
+                    // the new connection/login epoch; keep other list lanes.
+                    self.lists_requested.retain(|(_, tag, _)| *tag != 1 && *tag != 2);
                 }
                 self.edit.cancel_avatar_picker();
                 if self.card_reads.owner_epoch.is_some_and(|binding| binding != (*owner, *epoch)) {
@@ -768,8 +775,15 @@ impl ProfileState {
             Event::PlayerGames { steam_id, .. } => {
                 self.games_requested.remove(steam_id);
             }
-            Event::Reviews { steam_id, page, .. } => {
+            Event::Reviews { steam_id, page, .. } if self.review_demo_viewer==Some(my_id) => {
                 self.lists_requested.remove(&(*steam_id, 2, *page));
+            }
+            Event::ProfileReviewsCurrent(read) => {
+                // State's exact accepted terminal marker is attached to
+                // this event, not an arbitrary ordinary/old sidebar result.
+                if let Some((_,_,subject,page))=read.terminal_scope_for(my_id){
+                    self.lists_requested.remove(&(subject,2,page));
+                }
             }
             Event::CommentPosted { steam_id, result: Ok(()) }
                 if self.comment_scope == Some((my_id, *steam_id)) => {

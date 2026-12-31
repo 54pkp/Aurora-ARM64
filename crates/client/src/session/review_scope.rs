@@ -1,92 +1,381 @@
 //! Only a successful read on this connection authorizes a single change.
-//! The session polls these jobs itself. Disconnect drops them, including
-//! pending web sign-in, without scheduling retries of uncertain writes.
+//! The session owns these futures. Disconnect drops them; no write is retried
+//! or replayed, including an indeterminate result. Reads never own write tickets.
 use super::Online;
-use crate::{Event, Link, Sink, reviews::Draft};
-use futures_util::stream::{FuturesUnordered, StreamExt};
-use model::AppId;
-use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, sync::Arc};
+use crate::{Event, Link, Sink, ProfileReviewRead, reviews::Draft};
+use futures_util::{future::{AbortHandle, AbortRegistration, Abortable},stream::{FuturesUnordered, StreamExt}};
+use model::{AppId,SteamId};
+use std::{collections::{HashMap, HashSet},future::Future,pin::Pin,sync::{Arc,Weak},time::Duration};
 
-type Job = Pin<Box<dyn Future<Output = Event> + Send>>;
-
-#[derive(Default)]
-pub(super) struct Scope {
-    jobs: FuturesUnordered<Job>,
-    busy: HashSet<AppId>,
-    ready: HashMap<AppId, (Arc<()>, bool)>,
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(super) struct Origin{viewer:SteamId,login:u64}
+impl Origin{
+    pub(super) fn current(online:&Online)->Option<Self>{
+        (online.link==Link::Online && online.me!=0 && online.launch_epoch!=0 && online.account!="demo")
+            .then_some(Self{viewer:online.me,login:online.launch_epoch})
+    }
 }
 
-impl Scope {
-    fn take(&mut self, app: AppId, ticket: &Arc<()>, delete: bool) -> bool {
-        if !self.ready.get(&app).is_some_and(|(current, exists)| Arc::ptr_eq(current, ticket) && (!delete || *exists)) {
+enum Busy {
+    Read{order:u64,cancel:AbortHandle},
+    Write{order:u64},
+}
+impl Busy{
+    fn order(&self)->u64{match self{Self::Read{order,..}|Self::Write{order}=>*order}}
+}
+pub(super) enum Completion {
+    Own{origin:Origin,app:AppId,order:u64,event:Option<Event>},
+    Profile{origin:Origin,request:ProfileReviewRead},
+    Store{origin:Origin,key:usize,event:Option<Event>},
+}
+type Job=Pin<Box<dyn Future<Output=Completion>+Send>>;
+
+#[derive(Default)]
+pub(super) struct Scope{
+    jobs:FuturesUnordered<Job>,
+    busy:HashMap<AppId,Busy>,
+    deferred_reads:HashSet<AppId>,
+    ready:HashMap<AppId,(Arc<()>,bool)>,
+    profile_pending:HashSet<(SteamId,u32)>,
+    // Keep the Weak allocation identity until its own completion removes
+    // the slot; a cancelled reader's pointer cannot be reused by another.
+    store_pending:HashMap<usize,Weak<()>>,
+    connection:Arc<()>,
+    order:u64,
+}
+
+impl Scope{
+    fn next_order(&mut self)->Option<u64>{
+        self.order=self.order.checked_add(1)?;
+        Some(self.order)
+    }
+    fn take(&mut self,app:AppId,ticket:&Arc<()>,delete:bool)->bool{
+        if !self.ready.get(&app).is_some_and(|(current,exists)|Arc::ptr_eq(current,ticket)&&(!delete||*exists)){
             return false;
         }
         self.ready.remove(&app);
         true
     }
-
-    pub(super) async fn next(&mut self) -> Event {
-        if self.jobs.is_empty() { return std::future::pending().await; }
+    fn begin_own_read(&mut self,app:AppId)->Option<(u64,AbortRegistration)>{
+        match self.busy.get(&app){
+            Some(Busy::Write{..})=>{self.deferred_reads.insert(app);return None;}
+            Some(Busy::Read{..})=>return None,
+            None=>{}
+        }
+        let order=self.next_order()?;
+        let (cancel,registration)=AbortHandle::new_pair();
+        self.busy.insert(app,Busy::Read{order,cancel});
+        // A read is not a write admission. A failed independent read cannot
+        // consume a previous confirmed single-use ticket; only a successful
+        // current replacement or actual explicit write admission can do so.
+        Some((order,registration))
+    }
+    fn begin_own_write(&mut self,app:AppId,ticket:&Arc<()>,delete:bool)->Option<u64>{
+        if matches!(self.busy.get(&app),Some(Busy::Write{..})){return None;}
+        let order=self.next_order()?;
+        if !self.take(app,ticket,delete){return None;}
+        // If the same App's independent read has not yet published a
+        // successful newer ticket, a valid already-confirmed single-use
+        // write may take precedence. Retire only that read, never a write.
+        if let Some(Busy::Read{cancel,..})=self.busy.remove(&app){
+            cancel.abort();
+            // Its already-requested read was superseded before it could
+            // settle. Complete that read once after the confirmed write.
+            self.deferred_reads.insert(app);
+        }
+        self.busy.insert(app,Busy::Write{order});
+        Some(order)
+    }
+    pub(super) fn start_profile(&mut self,origin:Origin,subject:SteamId,page:u32,
+        sink:&Sink,read:impl Future<Output=Result<model::UserReviews,String>>+Send+'static){
+        if subject==0||page==0||!self.profile_pending.insert((subject,page)){return;}
+        let Some(order)=self.next_order() else{self.profile_pending.remove(&(subject,page));return;};
+        let mut request=ProfileReviewRead{viewer:origin.viewer,login:origin.login,subject,page,
+            order,connection:Arc::downgrade(&self.connection),accepted:Default::default(),result:None};
+        sink(Event::ProfileReviewsCurrent(request.clone()));
+        self.jobs.push(Box::pin(async move{
+            request.result=Some(read.await);
+            Completion::Profile{origin,request}
+        }));
+    }
+    pub(super) fn start_store(&mut self,origin:Origin,request:Weak<()>,
+        read:impl Future<Output=Result<model::AppReviews,String>>+Send+'static){
+        let key=request.as_ptr() as usize;
+        if request.strong_count()==0||self.store_pending.contains_key(&key){return;}
+        self.store_pending.insert(key,request.clone());
+        self.jobs.push(Box::pin(async move{
+            let result=read_while_owned(&request,read).await;
+            let event=result.map(|result|Event::AppReviewsScoped{request,result});
+            Completion::Store{origin,key,event}
+        }));
+    }
+    pub(super) async fn next(&mut self)->Completion{
+        if self.jobs.is_empty(){return std::future::pending().await;}
         self.jobs.next().await.expect("nonempty review queue")
     }
-
-    pub(super) fn finish(&mut self, event: Event, sink: &Sink) {
-        match &event {
-            Event::MyReview { app_id, ticket, result } => {
-                self.busy.remove(app_id);
-                if let Ok(review) = result {
-                    self.ready.insert(*app_id, (ticket.clone(), review.is_some()));
+    /// A write completion can release one previously admitted/coalesced read,
+    /// not a second write or an automatic retry. Actor dispatches it only
+    /// after the original terminal event was delivered.
+    pub(super) fn finish(&mut self,result:Completion,current:Option<Origin>,sink:&Sink)->Option<AppId>{
+        match result{
+            Completion::Profile{origin,request}=>{
+                self.profile_pending.remove(&(request.subject,request.page));
+                if current==Some(origin) && request.current(origin.viewer,origin.login,true)
+                    && request.result.is_some(){
+                    sink(Event::ProfileReviewsCurrent(request));
+                }
+                None
+            }
+            Completion::Store{origin,key,event}=>{
+                self.store_pending.remove(&key);
+                if current==Some(origin) && let Some(event @ Event::AppReviewsScoped{..})=event {
+                    if matches!(&event,Event::AppReviewsScoped{request,..} if request.strong_count()>0){
+                        sink(event);
+                    }
+                }
+                None
+            }
+            Completion::Own{origin,app,order,event}=>{
+                if current!=Some(origin)||self.busy.get(&app).is_none_or(|busy|busy.order()!=order){return None;}
+                let Some(event)=event else{self.busy.remove(&app);return None;};
+                let reading=matches!(self.busy.get(&app),Some(Busy::Read{..}));
+                let writing=matches!(self.busy.get(&app),Some(Busy::Write{..}));
+                match &event{
+                    Event::MyReview{app_id,ticket,result} if *app_id==app && reading=>{
+                        self.busy.remove(&app);
+                        if let Ok(review)=result{self.ready.insert(app,(ticket.clone(),review.is_some()));}
+                        sink(event);
+                        None
+                    }
+                    Event::ReviewSaved{app_id,..} if *app_id==app && writing=>{
+                        self.busy.remove(&app);
+                        let deferred=self.deferred_reads.remove(&app);
+                        sink(event); // Original write terminal comes first.
+                        deferred.then_some(app)
+                    }
+                    _=>None,
                 }
             }
-            Event::ReviewSaved { app_id, .. } => { self.busy.remove(app_id); }
-            _ => return,
         }
-        sink(event);
     }
 }
 
-impl Online {
-    pub(super) fn review(&mut self, app_id: AppId, edit: Option<(Arc<()>, Arc<()>, Option<Draft>)>, sink: &Sink) {
-        if self.link != Link::Online || self.me == 0 { return; }
-        if let Some((ticket, request, draft)) = &edit {
-            if !self.review_scope.take(app_id, ticket, draft.is_none()) {
-                sink(Event::ReviewSaved {
-                    app_id, request: request.clone(), deleted: draft.is_none(),
-                    result: Err("Review changed. Reload before trying again.".into()),
-                });
+/// An uncaptured Weak is the existing Store reader's cancellation token.
+/// The bounded cancellation wake races only this read; losing the last owner
+/// drops its future instead of waiting for a hidden network/cache result.
+/// No strong reference, new retry, write cancellation or extra request.
+async fn read_while_owned<T>(request:&Weak<()>,read:impl Future<Output=T>)->Option<T>{
+    if request.strong_count()==0{return None;}
+    let released=async{
+        while request.strong_count()>0{tokio::time::sleep(Duration::from_millis(50)).await;}
+    };
+    tokio::select!{
+        biased;
+        _=released=>None,
+        result=read=>(request.strong_count()>0).then_some(result),
+    }
+}
+
+impl Online{
+    pub(super) fn ordinary_profile_reviews(&mut self,subject:SteamId,page:u32,sink:&Sink){
+        let Some(origin)=Origin::current(self) else{return;};
+        let (conn,me,refresh,cache)=(self.conn.clone(),self.me,self.refresh_token.clone(),self.web.clone());
+        // Same existing authorized web/public read behavior, now owned by
+        // this actor Scope rather than a detached publisher.
+        self.review_scope.start_profile(origin,subject,page,sink,async move{
+            let web=crate::market::web(&conn,me,&refresh,&cache).await;
+            crate::social::reviews(web.as_deref().ok(),subject,page).await
+        });
+    }
+    pub(super) fn scoped_store_reviews(&mut self,app:AppId,language:String,cursor:Option<String>,
+        filter:model::ReviewFilter,request:Weak<()>){
+        let Some(origin)=Origin::current(self) else{return;};
+        self.review_scope.start_store(origin,request,async move{
+            crate::reviews::load_filtered(app,&language,cursor.as_deref().unwrap_or("*"),filter).await
+        });
+    }
+    pub(super) fn review(&mut self,app_id:AppId,edit:Option<(Arc<()>,Arc<()>,Option<Draft>)>,sink:&Sink){
+        let Some(origin)=Origin::current(self) else{return;};
+        let (conn,me,refresh,cache)=(self.conn.clone(),self.me,self.refresh_token.clone(),self.web.clone());
+        if let Some((ticket,request,draft))=edit{
+            let Some(order)=self.review_scope.begin_own_write(app_id,&ticket,draft.is_none()) else{
+                sink(Event::ReviewSaved{app_id,request,deleted:draft.is_none(),
+                    result:Err("Review changed. Reload before trying again.".into())});
                 return;
-            }
+            };
+            self.review_scope.jobs.push(Box::pin(async move{
+                let web=crate::market::web(&conn,me,&refresh,&cache).await.and_then(|w|{
+                    if w.me==me{Ok(w)}else{Err("Review changed. Reload before trying again.".into())}
+                });
+                let result=match (web,&draft){
+                    (Ok(w),Some(d))=>crate::reviews::post(&w,app_id,d).await,
+                    (Ok(w),None)=>crate::reviews::delete(&w,app_id).await,
+                    (Err(e),_)=>Err(e),
+                };
+                Completion::Own{origin,app:app_id,order,event:Some(
+                    Event::ReviewSaved{app_id,request,deleted:draft.is_none(),result})}
+            }));
+        }else{
+            let Some((order,registration))=self.review_scope.begin_own_read(app_id) else{return;};
+            self.review_scope.jobs.push(Box::pin(async move{
+                let event=Abortable::new(async{
+                    let web=crate::market::web(&conn,me,&refresh,&cache).await.and_then(|w|{
+                        if w.me==me{Ok(w)}else{Err("Review changed. Reload before trying again.".into())}
+                    });
+                    let result=match web{
+                        Ok(w)=>crate::reviews::mine(&w,app_id).await,
+                        Err(e)=>Err(e),
+                    };
+                    Event::MyReview{app_id,ticket:Arc::new(()),result}
+                },registration).await.ok();
+                Completion::Own{origin,app:app_id,order,event}
+            }));
         }
-        // Coalesce concurrent reads from the store and library. A write
-        // invalidates the view and both windows request a fresh read.
-        if !self.review_scope.busy.insert(app_id) { return; }
-        self.review_scope.ready.remove(&app_id);
-        let (conn, me, refresh, cache) = (self.conn.clone(), self.me, self.refresh_token.clone(), self.web.clone());
-        self.review_scope.jobs.push(Box::pin(async move {
-            let web = crate::market::web(&conn, me, &refresh, &cache).await.and_then(|w| {
-                if w.me == me { Ok(w) } else { Err("Review changed. Reload before trying again.".into()) }
-            });
-            if let Some((_, request, draft)) = edit {
-                let result = match (web, &draft) {
-                    (Ok(w), Some(d)) => crate::reviews::post(&w, app_id, d).await,
-                    (Ok(w), None) => crate::reviews::delete(&w, app_id).await,
-                    (Err(e), _) => Err(e),
-                };
-                Event::ReviewSaved { app_id, request, deleted: draft.is_none(), result }
-            } else {
-                let result = match web {
-                    Ok(w) => crate::reviews::mine(&w, app_id).await,
-                    Err(e) => Err(e),
-                };
-                Event::MyReview { app_id, ticket: Arc::new(()), result }
-            }
-        }));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    fn fixture_sink()->(Sink,std::sync::mpsc::Receiver<Event>){
+        let (tx,rx)=std::sync::mpsc::channel();
+        let sink:Sink=Arc::new(move|event|tx.send(event).unwrap());
+        (sink,rx)
+    }
+    fn origin()->Origin{Origin{viewer:7,login:8}}
+
+    #[tokio::test]
+    async fn m36p_scope_store_cancel_drops_only_its_read_and_disconnect_drops_pending(){
+        struct DropRead(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for DropRead{fn drop(&mut self){self.0.fetch_add(1,std::sync::atomic::Ordering::SeqCst);}}
+        let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sink,rx)=fixture_sink();
+        let mut s=Scope::default();
+        let a=Arc::new(());let b=Arc::new(());
+        let guard_a=DropRead(count.clone());let guard_b=DropRead(count.clone());
+        s.start_store(origin(),Arc::downgrade(&a),async move{
+            let _guard=guard_a;
+            std::future::pending::<Result<model::AppReviews,String>>().await
+        });
+        s.start_store(origin(),Arc::downgrade(&b),async move{
+            let _guard=guard_b;
+            Ok(model::AppReviews{label:"synthetic B".into(),..Default::default()})
+        });
+        let completed=tokio::time::timeout(Duration::from_secs(1),s.next()).await.unwrap();
+        assert!(s.finish(completed,Some(origin()),&sink).is_none());
+        assert!(matches!(rx.try_recv().unwrap(),Event::AppReviewsScoped{request,result:Ok(ref page)}
+            if request.ptr_eq(&Arc::downgrade(&b))&&page.label=="synthetic B"));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst),1);
+        let a_key=Arc::as_ptr(&a) as usize;
+        drop(a);
+        assert_eq!(s.store_pending.get(&a_key).unwrap().strong_count(),0);
+        let cancelled=tokio::time::timeout(Duration::from_secs(1),s.next()).await.unwrap();
+        assert!(s.finish(cancelled,Some(origin()),&sink).is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(s.store_pending.is_empty());
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst),2);
+        let c=Arc::new(());let guard_c=DropRead(count.clone());
+        s.start_store(origin(),Arc::downgrade(&c),async move{
+            let _guard=guard_c;
+            std::future::pending::<Result<model::AppReviews,String>>().await
+        });
+        let old_connection=Arc::downgrade(&s.connection);
+        drop(s);
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst),3);
+        assert_eq!(old_connection.strong_count(),0);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn m36p_scope_current_write_one_shot_releases_requested_read_and_never_replays(){
+        let (sink,rx)=fixture_sink();
+        let mut s=Scope::default();
+        let old=Arc::new(());
+        s.ready.insert(42,(old.clone(),true));
+        let (read_order,registration)=s.begin_own_read(42).unwrap();
+        // A wrong action cannot consume the valid ticket or cancel its read.
+        assert!(s.begin_own_write(42,&Arc::new(()),true).is_none());
+        let write_order=s.begin_own_write(42,&old,true).unwrap();
+        assert!(Abortable::new(std::future::pending::<()>(),registration).await.is_err());
+        assert!(!s.ready.contains_key(&42));
+        assert!(s.begin_own_write(42,&old,true).is_none());
+        let obsolete=Completion::Own{origin:origin(),app:42,order:read_order,event:Some(
+            Event::MyReview{app_id:42,ticket:Arc::new(()),result:Ok(None)})};
+        assert!(s.finish(obsolete,Some(origin()),&sink).is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(s.begin_own_read(42).is_none());
+        assert!(s.begin_own_read(42).is_none()); // coalesced, not lost/replayed
+        assert!(s.deferred_reads.contains(&42));
+        let request=Arc::new(());
+        let uncertain=Event::ReviewSaved{app_id:42,request:request.clone(),deleted:true,
+            result:Err("synthetic indeterminate write".into())};
+        let terminal=Completion::Own{origin:origin(),app:42,order:write_order,event:Some(uncertain.clone())};
+        assert_eq!(s.finish(terminal,Some(origin()),&sink),Some(42));
+        assert!(matches!(rx.try_recv().unwrap(),Event::ReviewSaved{request:ref exact,result:Err(_),..}
+            if Arc::ptr_eq(exact,&request)));
+        let duplicate=Completion::Own{origin:origin(),app:42,order:write_order,event:Some(uncertain)};
+        assert!(s.finish(duplicate,Some(origin()),&sink).is_none());
+        assert!(rx.try_recv().is_err());
+        assert!(s.begin_own_write(42,&old,false).is_none());
+        let (fresh_order,_)=s.begin_own_read(42).unwrap();
+        let fresh=Arc::new(());
+        let read=Completion::Own{origin:origin(),app:42,order:fresh_order,event:Some(
+            Event::MyReview{app_id:42,ticket:fresh.clone(),result:Ok(None)})};
+        assert!(s.finish(read,Some(origin()),&sink).is_none());
+        assert!(matches!(rx.try_recv().unwrap(),Event::MyReview{app_id:42,result:Ok(None),..}));
+        assert!(!s.deferred_reads.contains(&42));
+        assert!(s.take(42,&fresh,false));
+        assert!(!s.take(42,&fresh,false));
+    }
+
+    #[test]
+    fn m36p_failed_independent_read_does_not_consume_existing_confirmed_ticket(){
+        let (sink,rx)=fixture_sink();
+        let mut s=Scope::default();
+        let approved=Arc::new(());
+        s.ready.insert(42,(approved.clone(),true));
+        let (order,_)=s.begin_own_read(42).unwrap();
+        let failure=Completion::Own{origin:origin(),app:42,order,event:Some(
+            Event::MyReview{app_id:42,ticket:Arc::new(()),result:Err("synthetic read failure".into())})};
+        assert!(s.finish(failure,Some(origin()),&sink).is_none());
+        assert!(matches!(rx.try_recv().unwrap(),Event::MyReview{result:Err(_),..}));
+        assert!(s.begin_own_write(42,&approved,true).is_some());
+        assert!(s.begin_own_write(42,&approved,true).is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn m36p_scope_ordinary_profile_actor_receipt_keeps_current_subject_page(){
+        let (sink,rx)=fixture_sink();
+        let mut scope=Scope::default();
+        scope.start_profile(origin(),9,2,&sink,async{Ok(model::UserReviews{total:3,items:vec![]})});
+        let Event::ProfileReviewsCurrent(start)=rx.try_recv().unwrap() else{panic!("exact admission")};
+        assert!(start.current(7,8,true)&&start.result.is_none());
+        assert_eq!((start.subject,start.page),(9,2));
+        scope.start_profile(origin(),9,2,&sink,async{panic!("coalesced ordinary read")});
+        assert!(rx.try_recv().is_err());
+        let completion=scope.next().await;
+        scope.finish(completion,Some(origin()),&sink);
+        let Event::ProfileReviewsCurrent(done)=rx.try_recv().unwrap() else{panic!("exact terminal")};
+        assert!(start.same_read(&done));
+        assert!(matches!(done.result,Some(Ok(model::UserReviews{total:3,..}))));
+        scope.start_profile(origin(),9,2,&sink,async{Err("synthetic failure".into())});
+        let Event::ProfileReviewsCurrent(fresh)=rx.try_recv().unwrap() else{panic!("next admission")};
+        assert!(fresh.order>start.order);
+        let completion=scope.next().await;
+        scope.finish(completion,Some(origin()),&sink);
+        let Event::ProfileReviewsCurrent(failed)=rx.try_recv().unwrap() else{panic!("current failure")};
+        assert!(fresh.same_read(&failed)&&matches!(failed.result,Some(Err(_))));
+        scope.start_profile(origin(),9,2,&sink,async{Ok(model::UserReviews{total:4,items:vec![]})});
+        let Event::ProfileReviewsCurrent(old)=rx.try_recv().unwrap() else{panic!("old admission")};
+        let completion=scope.next().await;
+        scope.finish(completion,Some(Origin{viewer:7,login:9}),&sink);
+        assert!(rx.try_recv().is_err());
+        drop(scope);
+        assert!(!old.current(7,8,true));
+    }
 
     #[test]
     fn review_ticket_is_single_use_and_dies_with_connection() {
