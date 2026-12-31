@@ -20048,7 +20048,7 @@ mod m30zp_screens_anchor_tests {
                             ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
                             ui::install_fonts(&ctx);
                             publish_active_skin(&ctx,ActiveSkin::SteamGameMode);
-                            let screen=Rect::from_min_size(Pos2::ZERO,
+                            let screen=Rect::from_min_size(egui::Pos2::ZERO,
                                 if narrow {vec2(1280.,720.)}else{vec2(1920.,1080.)});
                             let view=Rect::from_min_max(pos2(0.,60.),screen.max-vec2(0.,60.));
                             let focus_id=super::super::steam_ui::home::recent_game_focus_id(id);
@@ -20099,7 +20099,7 @@ mod m30zp_screens_anchor_tests {
                                     let key=Id::unique(("steam-home-model-fixture",bp.in_game()));
                                     let saved=ui.ctx().data(|d|d.get_temp::<HomeModelCache>(key));
                                     let model=saved.and_then(|c|c.matching(fp)).unwrap_or_else(||{
-                                        let model=Arc::new(build_home_model(bp,&mut f,news,folders.ready.get(),
+                                        let model=Arc::new(build_home_model(bp,&mut f,&news,folders.ready.get(),
                                             folders.home_builds.get(),&recent,&hidden,owner,&[],activity,specials,store));
                                         ui.ctx().data_mut(|d|d.insert_temp(key,HomeModelCache{fingerprint:fp,model:model.clone()}));
                                         model
@@ -20135,7 +20135,7 @@ mod m30zp_screens_anchor_tests {
                                         pad:24.,now:t,x:false,y:false,lb:false,rb:false,lt:false,rt:false,
                                         start:false,stick_scroll:0.};
                                     // No actual install launch preview; this test owns only the transfer projection.
-                                    let model=build_game_detail_model_with(bp,ui,&mut f,id,|_,_,_,_,_,_|None);
+                                    let model=build_game_detail_model_with(bp,ui,&mut f,id,|_,_,_,_,_,_,_|None);
                                     let (_,action)=detail::draw(bp,ui,&mut f,view.top(),&model);
                                     result=Some((model.primary_cta,action));
                                 });
