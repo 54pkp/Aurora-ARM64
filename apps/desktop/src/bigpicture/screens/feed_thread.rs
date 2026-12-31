@@ -74,6 +74,72 @@ impl Origin {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct HistoryReveal {
+    armed: bool,
+}
+
+impl HistoryReveal {
+    fn begin(older: bool) -> Self {
+        Self { armed: older }
+    }
+
+    fn observe(&mut self, anchor_focused: bool, manual_scroll: bool) {
+        // Once the reader takes over, a quiet later frame cannot re-arm this attempt.
+        self.armed &= anchor_focused && !manual_scroll;
+    }
+
+    fn allows(self, previous: Stage, anchor_focused: bool) -> bool {
+        anchor_focused && (previous != Stage::LoadingOlder || self.armed)
+    }
+}
+
+fn manual_history_scroll(ui: &Ui, view: egui::Rect, stick_scroll: f32) -> bool {
+    // The outer page accepts vertical stick input and vertical wheel input
+    // over the reader; a consumed wheel or a wheel outside it does not count.
+    stick_scroll != 0.0 || (!super::super::reader_frame_marked(ui.ctx(), "wheel")
+        && ui.rect_contains_pointer(view) && ui.input(|i| i.smooth_scroll_delta.y != 0.0))
+}
+
+fn history_anchor_focused(bp: &BigPicture, screen: Id) -> bool {
+    bp.focus.current == Some(status_thread::history_anchor(screen)) && bp.focus.last_dir.is_none()
+}
+
+fn apply_history_receipt_focus(
+    bp: &mut BigPicture, ctx: &Context, screen: Id, before: (Stage, usize),
+    stage: Stage, rows: &[FriendThreadComment], reveal: HistoryReveal,
+) -> bool {
+    let (previous, previous_count) = before;
+    let anchor_focused = history_anchor_focused(bp, screen);
+    let allowed = reveal.allows(previous, anchor_focused);
+    let keep_reading = previous == Stage::LoadingOlder && anchor_focused
+        && !allowed && stage.has_verified_content();
+    if let Some(focus) = status_thread::history_receipt_focus(
+        screen, previous, previous_count, stage, rows, allowed,
+    ) {
+        bp.focus.current = Some(focus);
+        bp.focus.by_pointer = false;
+        bp.focus.moved = true;
+        ctx.request_repaint();
+    } else if !keep_reading {
+        return false;
+    }
+    // A loading-frame edge must not activate a replacement Retry/Load Older control.
+    bp.focus.take_press();
+    bp.recording_fresh_a = false;
+    keep_reading
+}
+
+fn settle_unrevealed_history_focus(bp: &mut BigPicture, screen: Id) {
+    let anchor = status_thread::history_anchor(screen);
+    if bp.focus.current == Some(anchor) && !bp.focus.exists(anchor) && !bp.focus.moved {
+        // At the end of history there is no longer a Load Older control.
+        // Reconcile with already-painted geometry here so ROOT does not
+        // treat the fallback as a second request to reveal off-screen content.
+        let _ = bp.focus.end(&[screen.with("heading")], anchor);
+    }
+}
+
 struct Reader {
     origin: Origin,
     visit: HomeFriendThreadVisit,
@@ -81,6 +147,7 @@ struct Reader {
     rows: Vec<FriendThreadComment>,
     cursor: Option<FriendThreadCursor>,
     pending: Option<HomeFriendThreadPending>,
+    history_reveal: HistoryReveal,
     access: Option<HomeFriendThreadAccess>,
     revision: u64,
     actions: Actions,
@@ -412,6 +479,7 @@ pub(super) fn open(
     let key = key(ui.ctx().viewport_id());
     ui.ctx().data_mut(|d| d.insert_temp(key, Arc::new(Mutex::new(Reader {
         origin, visit, stage: Stage::Initial, rows: Vec::new(), cursor: None, pending: None,
+        history_reveal: HistoryReveal::default(),
         access: None, revision: 0, actions:Actions::default(), intent:None,
         resume, suspended:None, editor_scroll:None, scale:f.s,
     }))));
@@ -468,6 +536,7 @@ impl Reader {
         self.rows.clear();
         self.cursor = None;
         self.pending = None;
+        self.history_reveal = HistoryReveal::default();
         self.access = None;
         self.stage = stage;
     }
@@ -494,14 +563,16 @@ impl Reader {
         if self.pending.is_none() {
             self.set_failed(Stage::Unknown);
         } else {
+            self.history_reveal = HistoryReveal::begin(older);
             self.stage = if older { Stage::LoadingOlder } else { Stage::LoadingFirst };
         }
         ctx.request_repaint();
     }
 
-    fn poll(&mut self) {
-        let Some(reply) = self.pending.as_mut().and_then(HomeFriendThreadPending::poll) else { return; };
-        let Some(ticket) = self.pending.take() else { return; };
+    fn poll(&mut self) -> Option<HistoryReveal> {
+        let reply = self.pending.as_mut().and_then(HomeFriendThreadPending::poll)?;
+        let ticket = self.pending.take()?;
+        let reveal = std::mem::take(&mut self.history_reveal);
         let older = self.stage == Stage::LoadingOlder;
         self.revision = self.revision.saturating_add(1);
         match reply {
@@ -552,6 +623,7 @@ impl Reader {
             }
             _ => self.set_failed(Stage::Unknown),
         }
+        Some(reveal)
     }
 
     fn cancel_action(&mut self,ctx:&Context)->Id {
@@ -747,6 +819,8 @@ pub(super) fn page(
         }
         return status_thread::draw(bp, ui, f, top, screen, reader.revision, stage, &[], false, false).0;
     }
+    let mut keep_reading_position = false;
+    let manual_scroll = real_pass && manual_history_scroll(ui, f.view, f.stick_scroll);
     if real_pass {
         origin.back_witness(ui.ctx(), true);
         if reader.access.as_ref().is_some_and(|access| !access.is_current()) {
@@ -764,26 +838,19 @@ pub(super) fn page(
         }
         let previous=reader.stage;
         let previous_count=reader.rows.len();
-        let previous_revision=reader.revision;
         let could_post = reader.actions.availability.0 == Some(true);
-        let anchor_focused=bp.focus.current==Some(status_thread::history_anchor(screen))
-            && bp.focus.last_dir.is_none();
-        reader.poll();
+        if previous == Stage::LoadingOlder {
+            reader.history_reveal.observe(history_anchor_focused(bp, screen), manual_scroll);
+        }
+        let receipt_reveal = reader.poll();
         if could_post && reader.actions.availability.0 != Some(true)
             && revoked_reply_focus(screen, bp.focus.current)
         {
             focus_reading_heading(bp, screen);
         }
-        if reader.revision!=previous_revision {
-            if let Some(focus)=status_thread::history_receipt_focus(screen,previous,previous_count,reader.stage,
-                &reader.rows,anchor_focused){
-                bp.focus.current=Some(focus);
-                bp.focus.by_pointer=false;
-                bp.focus.moved=true;
-                bp.focus.take_press();
-                bp.recording_fresh_a=false;
-                ui.ctx().request_repaint();
-            }
+        if let Some(reveal) = receipt_reveal {
+            keep_reading_position = apply_history_receipt_focus(bp, ui.ctx(), screen,
+                (previous, previous_count), reader.stage, &reader.rows, reveal);
         }
         reader.action_poll(bp,f,ui.ctx());
         if reader.stage == Stage::Initial {
@@ -861,6 +928,9 @@ pub(super) fn page(
         },
         |_,ui,id,rect,bounds,hit,active,controller|card::home_reader_control(ui,screen,revision,id,rect,bounds,hit,active,controller));
     if real_pass {
+        if keep_reading_position {
+            settle_unrevealed_history_focus(bp, screen);
+        }
         if let Some(choice)=selection {reader.action_choice(choice,bp,f,ui.ctx());}
         else {match action {
             Some(Action::Older) if display && matches!(stage, Stage::Ready | Stage::Filtered) =>
@@ -872,6 +942,10 @@ pub(super) fn page(
             }
             _ => {}
         }}
+        if reader.stage == Stage::LoadingOlder && manual_scroll {
+            // A manual scroll may be admitted on the same frame that starts a page.
+            reader.history_reveal.observe(true, true);
+        }
     }
     height
 }
@@ -1060,6 +1134,180 @@ mod tests {
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingFirst,0,Stage::Empty,&[],true),Some(anchor));
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::LoadingOlder,2,Stage::Ready,&rows,false),None);
         assert_eq!(status_thread::history_receipt_focus(scope,Stage::Ready,2,Stage::Ready,&rows,true),None);
+
+        let mut uninterrupted = HistoryReveal::begin(true);
+        uninterrupted.observe(true, false);
+        assert!(uninterrupted.allows(Stage::LoadingOlder, true));
+        // An off-anchor pass or a direction pressed while loading retires this
+        // attempt, even if focus is back on the history control at delivery.
+        uninterrupted.observe(false, false);
+        uninterrupted.observe(true, false);
+        assert!(!uninterrupted.allows(Stage::LoadingOlder, true));
+        assert!(HistoryReveal::begin(true).allows(Stage::LoadingOlder, true));
+        assert!(HistoryReveal::default().allows(Stage::LoadingFirst, true));
+        assert!(!HistoryReveal::begin(true).allows(Stage::LoadingOlder, false));
+    }
+
+    #[test]
+    fn w53_home_history_receipt_preserves_manual_reader_at_native_scales() {
+        use crate::bigpicture::paint;
+        use egui::{Color32, Event, MouseWheelSource, MouseWheelUnit, RawInput, Rect, TouchPhase, pos2, vec2};
+
+        for scale in [1.0, 1.42, 1.5] {
+            for (locale, phrase) in [("en", "Older text still visible. "), ("zh-CN", "回看较早的留言，已读内容保持原位。")] {
+                for (source, retry) in [("wheel", false), ("stick", false), ("wheel", true), ("none", false)] {
+                    let ctx = Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 380.0));
+                    let scope = Id::new(("w53-home-history-receipt", locale, source, retry));
+                    let anchor = status_thread::history_anchor(scope);
+                    let old_stop = scope.with((10u64, 0i32));
+                    let new_stop = scope.with((20u64, 0i32));
+                    let rows = [
+                        FriendThreadComment { text: phrase.repeat(36), ..comment(10) },
+                        FriendThreadComment { text: phrase.repeat(18), ..comment(20) },
+                    ];
+                    let mut bp = BigPicture::default();
+                    bp.focus.current = Some(anchor);
+                    let mut reveal = HistoryReveal::begin(true);
+                    let mut sc = Scroller::default();
+                    sc.pos = 190.0 * scale;
+                    sc.target = sc.pos;
+                    let mut previous_layout = None;
+                    let mut previous_offset = sc.target;
+                    for frame in 0..4 {
+                        let mut input = RawInput { screen_rect: Some(view), focused: true, ..Default::default() };
+                        if frame == 0 {
+                            input.events.push(Event::PointerMoved(view.center()));
+                        } else if frame == 1 && source == "wheel" {
+                            input.events.push(Event::MouseWheel {
+                                unit: MouseWheelUnit::Point, delta: vec2(0.0, 76.0),
+                                phase: TouchPhase::Move, source: MouseWheelSource::Wheel,
+                                modifiers: egui::Modifiers::NONE,
+                            });
+                        }
+                        let mut observed = None;
+                        let received = frame == 3;
+                        let mut out = ctx.run_ui(input, |ui| {
+                            ui.set_clip_rect(view);
+                            // A later real idle pass models arrival after both stick or wheel momentum have stopped.
+                            if frame >= 2 {
+                                ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+                            }
+                            bp.focus.begin(ui, None, false);
+                            let stick = if frame == 1 && source == "stick" { -76.0 } else { 0.0 };
+                            let manual = manual_history_scroll(ui, view, stick);
+                            reveal.observe(history_anchor_focused(&bp, scope), manual);
+                            if manual {
+                                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+                                sc.target += stick - wheel;
+                                // Place the next paint at the settled offset, rather than testing interpolation.
+                                sc.pos = sc.target;
+                            }
+                            let stage = if !received { Stage::LoadingOlder }
+                                else if retry { Stage::OlderTimeout } else { Stage::Ready };
+                            let visible_rows = if !received || retry { &rows[..1] } else { &rows[..] };
+                            let keep_reading = received && apply_history_receipt_focus(
+                                &mut bp, ui.ctx(), scope, (Stage::LoadingOlder, 1), stage, visible_rows, reveal,
+                            );
+                            // Real wrapping and registered reader stops, with the initial history
+                            // control at the bottom and the second comment beyond this viewport.
+                            let old_rect = paint::wrapped(ui.painter(), pos2(16.0, 200.0 * scale - sc.pos),
+                                &visible_rows[0].text, ui::widgets::font(22.0 * scale),
+                                Color32::WHITE, 268.0, usize::MAX);
+                            let first_stop = Rect::from_min_size(old_rect.min, vec2(268.0, view.height() * 0.45));
+                            bp.focus.passive_page_geometry(ui, [(old_stop, first_stop)].into_iter());
+                            let next_top = old_rect.bottom() + 32.0 * scale;
+                            if visible_rows.len() > 1 {
+                                let rect = paint::wrapped(ui.painter(), pos2(16.0, next_top),
+                                    &visible_rows[1].text, ui::widgets::font(22.0 * scale),
+                                    Color32::WHITE, 268.0, usize::MAX);
+                                bp.focus.passive_page_geometry(ui, [(new_stop, rect)].into_iter());
+                            } else {
+                                let rect = Rect::from_min_size(pos2(16.0, next_top), vec2(268.0, 46.0 * scale));
+                                bp.focus.passive_page_geometry(ui, [(anchor, rect)].into_iter());
+                            }
+                            if keep_reading {
+                                settle_unrevealed_history_focus(&mut bp, scope);
+                            }
+                            let reassigned = bp.focus.end(&[], anchor);
+                            if (bp.focus.moved || reassigned)
+                                && let Some((rect, crate::bigpicture::focus::Place::Page)) = bp.focus.focused()
+                            {
+                                let top = rect.top() - view.top() + sc.pos;
+                                sc.reveal(top, top + rect.height(), view.height(), view.height() * 0.2);
+                            }
+                            observed = Some((manual, keep_reading, old_rect, bp.focus.current, bp.focus.moved, reassigned));
+                        });
+                        textures.finish(&mut out);
+                        let (manual, keep_reading, old_rect, focus, moved, reassigned) = observed.unwrap();
+                        assert_eq!(manual, frame == 1 && source != "none", "{locale}/{scale}/{source}/{frame}");
+                        assert!(old_rect.height() > view.height(), "fixture must contain a long comment");
+                        if frame == 2 {
+                            previous_layout = Some(old_rect);
+                            previous_offset = sc.target;
+                        }
+                        if received {
+                            assert_eq!(old_rect, previous_layout.unwrap(), "same rendered old comment position");
+                            assert_eq!(sc.pos, previous_offset);
+                            assert!(!reassigned, "ROOT must not reveal a reconciled or still-present target");
+                            assert_eq!(keep_reading, source != "none");
+                            assert_eq!(moved, source == "none");
+                            if source == "none" {
+                                assert_eq!(focus, Some(new_stop));
+                                assert!(sc.target > previous_offset, "untouched anchor still reveals the new comment");
+                            } else {
+                                assert_eq!(sc.target, previous_offset);
+                                if retry { assert_eq!(focus, Some(anchor)); }
+                                else { assert_ne!(focus, Some(anchor), "terminal history control disappeared"); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_home_history_pagination_exact_bilingual_labels_and_narrow_timeout() {
+        use i18n::{Lang, tr_dyn_for_language};
+
+        const LOAD: &str = "Load older comments";
+        const LOADING: &str = "Loading older comments…";
+        const TIMEOUT: &str = "Could not load older comments. Previously loaded comments are still shown.";
+        let labels = [
+            (LOAD, "加载较早的留言"),
+            (LOADING, "正在加载较早的留言…"),
+            (TIMEOUT, "无法加载较早的留言。已加载的留言仍会显示。"),
+        ];
+        let painter_source = include_str!("../steam_ui/home_status_thread.rs");
+        for (key, zh) in labels {
+            assert!(painter_source.contains(&format!("i18n::tr_dyn(\"{key}\")")));
+            assert_eq!(tr_dyn_for_language(Lang::English, key), key);
+            assert_eq!(tr_dyn_for_language(Lang::SimplifiedChinese, key), zh);
+        }
+        for lang in [Lang::English, Lang::SimplifiedChinese] {
+            let timeout = tr_dyn_for_language(lang, TIMEOUT);
+            for other in ["No comments are visible on this page.", "Could not load comments.",
+                "Comment access or status could not be verified."] {
+                assert_ne!(timeout, tr_dyn_for_language(lang, other));
+            }
+            let ctx = Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            let mut layout = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let galley = crate::bigpicture::paint::wrapped_galley(ui.painter(), &timeout,
+                    ui::widgets::font(20.0 * 1.5), egui::Color32::WHITE, 190.0, usize::MAX);
+                layout = Some((galley.rows.len(), galley.size().x, galley.job.text.clone()));
+                ui.painter().galley(ui.clip_rect().min, galley, egui::Color32::WHITE);
+            });
+            textures.finish(&mut out);
+            let (lines, width, full_label) = layout.unwrap();
+            assert!(lines > 1 && width <= 191.0, "{lang:?}: timeout must fit rather than truncate");
+            assert_eq!(full_label, timeout);
+        }
     }
 
     #[test]
