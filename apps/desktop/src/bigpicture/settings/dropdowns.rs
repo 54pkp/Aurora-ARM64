@@ -3352,6 +3352,20 @@ pub(super) fn complete_locked_display_note(unavailable_mode: bool, key: &str) ->
     unavailable_mode && matches!(key, "disp-auto-resolution" | "disp-refresh-rate")
 }
 
+/// Preserve ordinary word boundaries unless a locked display explanation would
+/// overrun the real label column. Keep the full readback and grow vertically.
+fn layout_locked_display_note(p: &Painter, text: &str, font: egui::FontId, color: Color32,
+    room: f32, rows: usize, locked: bool,
+) -> std::sync::Arc<egui::Galley> {
+    let normal = layout_wrapped(p, text, font, color, room, rows);
+    if !locked || measured_dropdown_ink(&normal).width() <= room {
+        return normal;
+    }
+    let mut job = (*normal.job).clone();
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
 /// The launcher reserves a compact first Display field after Brightness.
 /// Keep Aurora's real refresh selector and detail text in that footprint when
 /// they fit; wrapping still expands the card and its original hit target.
@@ -3978,14 +3992,18 @@ fn m35g_external_auto_unknown_paints_readout_and_locked_panel_reason_wraps() {
                     let room = refresh.columns.label_right - refresh.columns.label_left;
                     let note = format!("{} / {}\n{}: {}\n{}", t!("Saved settings"), t!("Factory default"),
                         t!("Current"), t!("Unknown"), t!("Display update in progress; try again."));
-                    let note_rows = if complete_locked_display_note(true, "disp-refresh-rate") { usize::MAX } else { 3 };
-                    let laid = layout_wrapped(p, &note, w::font(12.0 * 1.42 * pct as f32 / 100.0),
-                        Color32::WHITE, room, note_rows);
-                    layout_result = Some((selector, laid.elided, laid.size().x, room));
+                    let locked = complete_locked_display_note(true, "disp-refresh-rate");
+                    let note_rows = if locked { usize::MAX } else { 3 };
+                    let font = w::font(12.0 * 1.42 * pct as f32 / 100.0);
+                    let laid = layout_locked_display_note(p, &note, font, Color32::WHITE, room, note_rows, locked);
+                    let ink = measured_dropdown_ink(&laid);
+                    layout_result = Some((selector, laid.elided, laid.size().x, room, ink.width(),
+                        laid.text() == note));
                 });
                 textures.finish(&mut output);
-                let (selector, elided, ink, room) = layout_result.expect("actual layout");
-                assert!(selector.is_positive() && !elided && ink <= room + 1.0);
+                let (selector, elided, ink, room, glyph_extent, full_note) = layout_result.expect("actual layout");
+                assert!(selector.is_positive() && !elided && ink <= room + 1.0, "{lang:?} {pct}% width={width}: {ink} > {room}");
+                assert!(full_note && glyph_extent <= room + 1.0, "locked note glyphs must fit intact");
                 assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
                     if t.galley.text() == t!("Unknown") && !t.galley.elided && selector.expand(0.5).contains_rect(Rect::from_min_size(t.pos, t.galley.size())))));
                 assert!(!complete_locked_display_note(false, "disp-refresh-rate"));
@@ -7527,13 +7545,17 @@ pub(super) fn draw_choice(
         paint::text_width(q,full,w::font_medium(SpTypography::FIELD_LABEL*s)) > popup_width.max(1.0)
     });
     let note = if audio_focus_full {audio_full.as_deref().unwrap_or(&note).to_owned()} else {note};
+    let locked_note = complete_locked_display_note(unavailable_mode, &key);
     let (label_rows, note_rows) = choice_text_row_limits(
         section, &key, listed_row,
         measured_face.is_some() || (unavailable_mode && key == "disp-auto-resolution"),
-        audio_focus_full || complete_locked_display_note(unavailable_mode, &key),
+        audio_focus_full || locked_note,
     );
+    let lay_note = |color| (!note.is_empty()).then(|| layout_locked_display_note(
+        q, &note, field_note_font.clone(), color, room, note_rows, locked_note,
+    ));
     let mut label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, label_rows);
-    let mut note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
+    let mut note_g = lay_note(note_col);
     let note_height = note_g.as_ref().map(|g| g.size().y);
     let mut h = field_height(label_g.size().y, note_height.unwrap_or(0.0), note_height.is_some());
     if gap2_system && key == "sys-launcher-clock-zone" {
@@ -7599,7 +7621,7 @@ pub(super) fn draw_choice(
         faint_col = fc;
         val_g = layout_wrapped(q, &value, val_font, value_ink(val_col), val_max, 1);
         label_g = layout_wrapped(q, &label, field_label_font.clone(), label_col, room, label_rows);
-        note_g = (!note.is_empty()).then(|| layout_wrapped(q, &note, field_note_font.clone(), note_col, room, note_rows));
+        note_g = lay_note(note_col);
     }
     let pad = if steam_skin {
         steam_skin_settings::settings_field_inset(shown.width(), s)
