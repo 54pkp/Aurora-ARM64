@@ -7534,6 +7534,9 @@ fn next_launch_epoch() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FrozenAbort { UserCancelled, AuthorizationRevoked }
+
 /// Frozen job remains in this session only, never restored as an ordinary Install.
 struct ActiveFrozenDlc {
     language: Option<crate::game_language::ContentRequest>,
@@ -7541,13 +7544,14 @@ struct ActiveFrozenDlc {
     live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     expires: std::time::Instant,
     receipt: Option<bool>,
+    abort: Option<FrozenAbort>,
 }
 impl ActiveFrozenDlc {
     fn can_accept(&self, proof: &crate::download::FrozenDlcReady, owner: SteamId, epoch: u64,
         active: Option<&(AppId, std::sync::Arc<depot::Progress>)>,
         now: std::time::Instant) -> bool {
         use std::sync::atomic::Ordering::Acquire;
-        self.receipt.is_none() && std::sync::Arc::ptr_eq(&self.plan, &proof.plan)
+        self.abort.is_none() && self.receipt.is_none() && std::sync::Arc::ptr_eq(&self.plan, &proof.plan)
             && self.live.load(Acquire) && now < self.expires
             && proof.plan.matches_scope(owner, epoch) && proof.plan.matches_target(&proof.resolved)
             && active.is_some_and(|(id,p)| *id == self.plan.app_id
@@ -7556,7 +7560,9 @@ impl ActiveFrozenDlc {
     }
 
     fn report(&mut self, accepted: bool, sink: &Sink) {
-        if self.receipt.is_some() { return; }
+        if self.receipt.is_some() || (self.abort == Some(FrozenAbort::UserCancelled) && self.language.is_some()) {
+            return;
+        }
         self.receipt = Some(accepted);
         if let Some(job)=&self.language {
             use crate::game_language::ContentPhase::*;
@@ -7566,12 +7572,88 @@ impl ActiveFrozenDlc {
             app_id: self.plan.app_id, ticket: self.plan.ticket, accepted });
     }
 
+    fn begin_abort(&mut self, reason: FrozenAbort, progress: Option<&depot::Progress>, sink: &Sink) -> bool {
+        use std::sync::atomic::Ordering::Release;
+        if self.abort.is_some() || (reason == FrozenAbort::UserCancelled && progress.is_none()) {
+            return false;
+        }
+        if let Some(progress) = progress {
+            // This exact worker's publishing guard orders the cancel bit
+            // against Finishing/Done. No synthetic rollback after publication.
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            let accepted = crate::odin_install_finish::cancel_transfer(progress);
+            #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+            let accepted = {
+                // The frozen install is native-only; exercise the same phase
+                // lock and bit semantics in an offline host fixture.
+                use std::sync::atomic::Ordering::{Acquire, AcqRel};
+                let phase = progress.phase.lock().unwrap();
+                !matches!(*phase, depot::Phase::Finishing | depot::Phase::Done)
+                    && !progress.ended.load(Acquire) && !progress.cancel.swap(true, AcqRel)
+            };
+            if !accepted { return false; }
+        }
+        self.abort = Some(reason);
+        self.live.store(false, Release);
+        if reason == FrozenAbort::AuthorizationRevoked { self.report(false, sink); }
+        true
+    }
+
+    fn begin_user_cancel(&mut self, progress: &depot::Progress, throttle: &mut crate::download::WorkerThrottle,
+        auto_paused: &mut bool, sink: &Sink) -> bool {
+        if !self.begin_abort(FrozenAbort::UserCancelled, Some(progress), sink) { return false; }
+        // The cancel flag is already authoritative, so retiring the pause
+        // cannot reopen the transfer. Keep the actor's active slot until its
+        // genuine terminal receipt; a replacement may then be admitted.
+        throttle.retire_cancelled();
+        *auto_paused = false;
+        progress.paused.store(false, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    fn normalize_abort_result(&self, result: &mut Result<String, crate::download::Failure>) {
+        if result.is_ok() { return; } // never manufacture a rollback of an actual success
+        match self.abort {
+            Some(FrozenAbort::UserCancelled) => *result = Err(depot::Error::Cancelled.into()),
+            Some(FrozenAbort::AuthorizationRevoked)
+                if result.as_ref().err().is_some_and(|e|
+                    crate::download::content_failure(e) == crate::game_language::ContentPhase::Cancelled) => {
+                *result = Err("Frozen DLC source or authorization changed".into());
+            }
+            _ => {}
+        }
+    }
+
+    fn language_terminal_phase(&self, proved: bool, error: Option<&crate::download::Failure>)
+        -> crate::game_language::ContentPhase {
+        use crate::game_language::ContentPhase::*;
+        match self.abort {
+            Some(FrozenAbort::UserCancelled) => return if error.is_some() { Cancelled } else { Unverified },
+            Some(FrozenAbort::AuthorizationRevoked) if self.receipt == Some(true) => return Failed,
+            _ => {}
+        }
+        if proved { Mounted }
+        else if self.receipt != Some(true) { Rejected }
+        else { error.map_or(Unverified, crate::download::content_failure) }
+    }
+
+    fn report_language_terminal(&self, proved: bool, error: Option<&crate::download::Failure>) {
+        let Some(job) = &self.language else { return; };
+        let phase = self.language_terminal_phase(proved, error);
+        if self.abort == Some(FrozenAbort::UserCancelled)
+            && phase == crate::game_language::ContentPhase::Cancelled {
+            job.report_user_cancelled();
+        } else {
+            job.report(phase);
+        }
+    }
+
     fn blocks_manual_pause(&self) -> bool {
-        self.receipt != Some(true)
+        self.abort.is_some() || self.receipt != Some(true)
     }
 
     fn review_expired_at(&self, now: std::time::Instant) -> bool {
-        self.receipt.is_none() && now >= self.expires
+        self.abort.is_none() && self.receipt.is_none() && now >= self.expires
     }
 }
 
@@ -13941,7 +14023,7 @@ async fn online(
                         let worker = crate::download::FrozenDlcWorker { language:language.clone(), plan: plan.clone(), live: live.clone(),
                             expires, ready: dlc_ready_tx.clone() };
                         st.held.set_worker_frozen(Some(crate::download::FrozenWorkerStage::ReviewPending));
-                        st.frozen_dlc_active = Some(ActiveFrozenDlc { language, plan, live, expires, receipt: None });
+                        st.frozen_dlc_active = Some(ActiveFrozenDlc { language, plan, live, expires, receipt: None, abort: None });
                         st.start_tracked_download(req, app, owned, sink, &dl_tx, Some(worker));
                     }
                 }
@@ -14019,7 +14101,9 @@ async fn online(
                     st.save_downloads(sink);
                 }
                 Some(Command::ResumeDownload { app_id }) => {
-                    if st.active.as_ref().is_some_and(|(id, _)| *id == app_id) {
+                    if st.active.as_ref().is_some_and(|(id, p)| *id == app_id
+                        && !p.cancel.load(std::sync::atomic::Ordering::Acquire)
+                        && !p.ended.load(std::sync::atomic::Ordering::Acquire)) {
                         let playing = st.download_gameplay();
                         st.throttle.manual(true, playing);
                         st.resume_download(app_id, sink);
@@ -14671,19 +14755,20 @@ async fn online(
                 if !st.active.as_ref().is_some_and(|(id, current)| *id == app_id
                     && _worker.as_ref().is_some_and(|worker| std::sync::Arc::ptr_eq(current, worker)))
                 { continue; }
+                let mut result = result;
                 let frozen = st.frozen_dlc_active.take();
                 let was_frozen = frozen.is_some();
                 if let Some(mut reviewed) = frozen {
+                    reviewed.normalize_abort_result(&mut result);
                     if let Some(job)=&reviewed.language {
-                        use crate::game_language::ContentPhase::*;
-                        let proved=reviewed.receipt==Some(true) && result.is_ok() && st.language_authorized(job)
+                        let proved=reviewed.abort.is_none() && reviewed.receipt==Some(true) && result.is_ok()
+                            && st.language_authorized(job)
                             && st.active_req.as_ref().is_some_and(|req|reviewed.plan.same_worker_request(req))
                             && crate::download::language_mount_current(job,true);
-                        job.report(if proved {Mounted} else if reviewed.receipt!=Some(true) {Rejected}
-                            else {result.as_ref().err().map_or(Unverified,crate::download::content_failure)});
+                        reviewed.report_language_terminal(proved, result.as_ref().err());
                     }
                     reviewed.live.store(false, std::sync::atomic::Ordering::Release);
-                    reviewed.report(false, sink); // rejected iff never admitted
+                    reviewed.report(false, sink); // rejected iff never admitted and not user-cancelled
                 }
                 st.active = None;
                 st.throttle.forget_sleep();
@@ -16675,23 +16760,31 @@ impl Online {
 
     fn revoke_frozen_dlc(&mut self, sink: &Sink) {
         let Some(review) = self.frozen_dlc_active.as_mut() else { return };
-        // Once publication has irreversibly begun, do not fake rollback.
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        if let Some((id, p)) = &self.active && *id == review.plan.app_id
-            && !crate::odin_install_finish::cancel_transfer(p) {
-            return;
-        }
-        review.live.store(false, std::sync::atomic::Ordering::Release);
-        review.report(false, sink);
+        let progress = self.active.as_ref().filter(|(app, _)| *app == review.plan.app_id)
+            .map(|(_, p)| p.as_ref());
+        review.begin_abort(FrozenAbort::AuthorizationRevoked, progress, sink);
     }
 
     fn cancel_download(&mut self, app_id: AppId, sink: &Sink) {
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        self.deferred_automatic.retain(|entry| entry.request.app_id != app_id);
-        if self.frozen_dlc_active.as_ref().is_some_and(|r| r.plan.app_id == app_id) {
-            self.revoke_frozen_dlc(sink);
+        if let Some(review) = self.frozen_dlc_active.as_mut().filter(|r| r.plan.app_id == app_id) {
+            let Some((_, progress)) = self.active.as_ref().filter(|(id, _)| *id == app_id) else { return; };
+            if !self.active_req.as_ref().is_some_and(|req| review.plan.same_worker_request(req))
+                || !review.begin_user_cancel(progress, &mut self.throttle, &mut self.auto_paused, sink) {
+                return;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                self.deferred_automatic.retain(|entry| entry.request.app_id != app_id);
+                self.held.retire_cancelled_worker_pause(app_id);
+            }
+            // The frozen worker is still active until its matched terminal.
+            // Do not dismiss/suppress that release, persist its frozen plan,
+            // or let a replacement steal its worker identity.
+            self.save_downloads(sink);
             return;
         }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        self.deferred_automatic.retain(|entry| entry.request.app_id != app_id);
         if self.active.as_ref().is_some_and(|(id, _)| *id == app_id) { self.throttle.forget_sleep(); }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         if let Some((id, progress)) = &self.active
@@ -17495,7 +17588,8 @@ impl Online {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     fn held_persisted_pause(&self) -> bool {
-        self.active.as_ref().is_some_and(|(id, p)| self.held.manually_paused(*id)
+        self.active.as_ref().is_some_and(|(id, p)| self.held.active_storage_pause(*id).is_some()
+            || self.held.manually_paused(*id)
             || (!self.auto_paused && !self.throttle.owns_pause
                 && self.throttle.pause_origin() != Some(crate::download::PauseOrigin::NetworkLost)
                 && !self.throttle.owns_sleep() && !self.held.paused_for_game(*id)
@@ -22096,13 +22190,116 @@ mod w15_frozen_dlc_admission_tests {
             installed_build:22, depot_manifests:vec![(5,20)], target_manifests:vec![(5,21),(6,31)] })
     }
     #[test]
+    fn m30b_frozen_language_cancel_submitted_or_accepted_retires_original_worker() {
+        use crate::game_language::ContentPhase::*;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink: Sink = Arc::new(move |event| { let _ = tx.send(event); });
+        for accepted in [false, true] {
+            let (job, view) = crate::game_language::synthetic_language_job_for("french");
+            assert!(job.claim());
+            let progress = Arc::new(depot::Progress::default());
+            let now = Instant::now();
+            let mut actor = ActiveFrozenDlc { language: Some(job.clone()), plan: Arc::new(job.plan.clone()),
+                live: Arc::new(AtomicBool::new(true)), expires: now + Duration::from_secs(120),
+                receipt: None, abort: None };
+            if accepted {
+                actor.report(true, &sink);
+                progress.set_phase(depot::Phase::Downloading);
+                progress.paused.store(true, Ordering::Release);
+            }
+            let mut throttle = crate::download::WorkerThrottle::default();
+            throttle.priority = true;
+            if accepted { throttle.manual(false, true); }
+            let mut auto_paused = accepted;
+            assert_eq!(view.phase(), if accepted { Accepted } else { Submitted });
+
+            // This is the same guarded transition called from cancel_download.
+            assert!(actor.begin_user_cancel(&progress, &mut throttle, &mut auto_paused, &sink));
+            assert!(!actor.begin_user_cancel(&progress, &mut throttle, &mut auto_paused, &sink));
+            assert!(!actor.begin_abort(FrozenAbort::AuthorizationRevoked, Some(&progress), &sink));
+            assert!(progress.cancel.load(Ordering::Acquire));
+            assert!(!progress.paused.load(Ordering::Acquire));
+            assert!(!throttle.priority && !throttle.owns_pause && !throttle.owns_sleep());
+            assert_eq!(throttle.pause_origin(), None);
+            assert!(!auto_paused && !actor.live.load(Ordering::Acquire));
+
+            let (advance, _reply) = tokio::sync::oneshot::channel();
+            let proof = FrozenDlcReady { plan: actor.plan.clone(), progress: progress.clone(),
+                resolved: actor.plan.target_manifests.clone(), advance };
+            assert!(!actor.can_accept(&proof, 11, 21, Some(&(42, progress.clone())), now));
+            // The original worker may have returned the historical opaque
+            // failure after its cancellation. The actor maps only this
+            // accepted user cancel to the authoritative typed terminal.
+            let mut result: Result<String, crate::download::Failure> = Err("previous opaque error".into());
+            actor.normalize_abort_result(&mut result);
+            assert_eq!(crate::download::content_failure(result.as_ref().unwrap_err()), Cancelled);
+            actor.report_language_terminal(false, result.as_ref().err());
+            actor.report(false, &sink);
+            assert_eq!(view.phase(), Cancelled);
+            job.report(Accepted);
+            job.report(Rejected);
+            assert_eq!(view.phase(), Cancelled);
+
+            let (next, next_view) = crate::game_language::synthetic_language_job_for("schinese");
+            assert!(next.claim());
+            assert_ne!(next.plan.ticket, job.plan.ticket);
+            assert_eq!(next.plan.request.language, "schinese");
+            assert_eq!(next_view.phase(), Submitted);
+            job.report(Mounted);
+            assert_eq!(next_view.phase(), Submitted);
+            assert!(rx.try_recv().is_err(), "language path only emits to its own watch");
+        }
+    }
+
+    #[test]
+    fn m30b_frozen_revocation_and_publication_do_not_become_user_cancel() {
+        use crate::game_language::ContentPhase::*;
+        let sink: Sink = Arc::new(|_| {});
+        for accepted in [false, true] {
+            let (job, view) = crate::game_language::synthetic_language_job_for("french");
+            assert!(job.claim());
+            let progress = Arc::new(depot::Progress::default());
+            let mut actor = ActiveFrozenDlc { language: Some(job.clone()), plan: Arc::new(job.plan.clone()),
+                live: Arc::new(AtomicBool::new(true)), expires: Instant::now() + Duration::from_secs(120),
+                receipt: None, abort: None };
+            if accepted { actor.report(true, &sink); }
+            assert!(actor.begin_abort(FrozenAbort::AuthorizationRevoked, Some(&progress), &sink));
+            let mut throttle = crate::download::WorkerThrottle::default();
+            throttle.priority = true;
+            let mut auto_paused = true;
+            assert!(!actor.begin_user_cancel(&progress, &mut throttle, &mut auto_paused, &sink));
+            assert!(throttle.priority && auto_paused);
+            let mut result: Result<String, crate::download::Failure> = Err(depot::Error::Cancelled.into());
+            actor.normalize_abort_result(&mut result);
+            actor.report_language_terminal(false, result.as_ref().err());
+            assert_eq!(view.phase(), if accepted { Failed } else { Rejected });
+        }
+        let (job, view) = crate::game_language::synthetic_language_job_for("french");
+        assert!(job.claim());
+        let p = depot::Progress::default();
+        let mut actor = ActiveFrozenDlc { language: Some(job.clone()), plan: Arc::new(job.plan.clone()),
+            live: Arc::new(AtomicBool::new(true)), expires: Instant::now() + Duration::from_secs(120),
+            receipt: None, abort: None };
+        actor.report(true, &sink);
+        p.set_phase(depot::Phase::Finishing);
+        let mut throttle = crate::download::WorkerThrottle::default();
+        throttle.priority = true;
+        let mut auto_paused = true;
+        assert!(!actor.begin_user_cancel(&p, &mut throttle, &mut auto_paused, &sink));
+        assert!(!p.cancel.load(Ordering::Acquire));
+        assert!(actor.live.load(Ordering::Acquire) && throttle.priority && auto_paused);
+        assert_eq!(actor.abort, None);
+        assert_eq!(view.phase(), Accepted);
+    }
+
+    #[test]
     fn exact_worker_and_decoded_target_only_and_terminal_once() {
         let plan = plan();
         let progress = Arc::new(depot::Progress::default());
         let active = (42,progress.clone());
         let now=Instant::now();
         let mut actor=ActiveFrozenDlc {language:None,plan:plan.clone(), live:Arc::new(AtomicBool::new(true)),
-            expires:now+Duration::from_secs(2),receipt:None};
+            expires:now+Duration::from_secs(2),receipt:None,abort:None};
         let proof = |p:Arc<FrozenDlcPlan>, progress:Arc<depot::Progress>, resolved| {
             let (advance,_reply)=tokio::sync::oneshot::channel();
             FrozenDlcReady {plan:p,progress,resolved,advance}
@@ -22246,6 +22443,7 @@ mod m29d_dl_exit_hold_tests {
             live: Arc::new(AtomicBool::new(true)),
             expires: started + Duration::from_secs(120),
             receipt: None,
+            abort: None,
         };
         assert!(pending.blocks_manual_pause());
         assert!(!pending.review_expired_at(started + Duration::from_secs(119)));

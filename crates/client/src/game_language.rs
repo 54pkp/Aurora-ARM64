@@ -423,6 +423,21 @@ impl ContentRequest {
     pub(crate) fn claim(&self) -> bool {
         !self.claimed.swap(true,std::sync::atomic::Ordering::AcqRel)
     }
+    /// Only the actor that claimed this request and observed its accepted
+    /// user cancellation can retire a Submitted review without pretending it
+    /// was Accepted. A late acceptance, rejection or completion cannot replace
+    /// this terminal value; it belongs to this exact watch binding only.
+    pub(crate) fn report_user_cancelled(&self) -> bool {
+        use ContentPhase::*;
+        if !self.claimed.load(std::sync::atomic::Ordering::Acquire) { return false; }
+        self.out.send_if_modified(|p| {
+            if matches!(*p, Submitted | Accepted) {
+                *p = Cancelled;
+                true
+            } else { false }
+        })
+    }
+
     pub(crate) fn report(&self, next: ContentPhase) {
         use ContentPhase::*;
         self.out.send_if_modified(|p| {
@@ -453,20 +468,53 @@ impl ContentBinding {
     }
 }
 
+// Source-only fixture shared by the actual actor and worker unit tests.
+// Paths describe an invented copy; none of these tests open it.
+#[cfg(test)]
+pub(crate) fn synthetic_language_job_for(language: &str) -> (ContentRequest, PendingContent) {
+    let lib=std::path::PathBuf::from(if cfg!(windows) {r"C:\synthetic-card"} else {"/synthetic-card"});
+    let from=crate::ipc::LanguageContent {app_id:42,owner:Some(11),install_dir:lib.join("steamapps/common/title"),
+        branch:"public".into(),build:2,mounted:Some("english".into()),platform:Some("linux".into()),depots:vec![(3,30)]};
+    let req=crate::download::InstallRequest {app_id:42,library:lib.clone(),steam_root:lib,
+        #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
+        branch:"public".into(),language:language.into(),platform:"linux".into(),skip_dlc:vec![],add_dlc:vec![]};
+    ContentRequest::new(req,21,from,vec![(3,30),(7,70)],3,vec![(4,40)],None).unwrap()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use model::DepotInfo;
 
-    // Source-only fixtures: no filesystem, account, download or transport.
     fn synthetic_language_job() -> (ContentRequest,PendingContent) {
-        let lib=std::path::PathBuf::from(if cfg!(windows) {r"C:\synthetic-card"} else {"/synthetic-card"});
-        let from=crate::ipc::LanguageContent {app_id:42,owner:Some(11),install_dir:lib.join("steamapps/common/title"),
-            branch:"public".into(),build:2,mounted:Some("english".into()),platform:Some("linux".into()),depots:vec![(3,30)]};
-        let req=crate::download::InstallRequest {app_id:42,library:lib.clone(),steam_root:lib,
-            #[cfg(all(target_os="linux",target_arch="aarch64"))] target:None,
-            branch:"public".into(),language:"french".into(),platform:"linux".into(),skip_dlc:vec![],add_dlc:vec![]};
-        ContentRequest::new(req,21,from,vec![(3,30),(7,70)],3,vec![(4,40)],None).unwrap()
+        synthetic_language_job_for("french")
+    }
+
+    #[test]
+    fn m30b_claimed_language_cancellation_is_terminal_without_fake_acceptance() {
+        use ContentPhase::*;
+        let (job, view) = synthetic_language_job();
+        assert!(!job.report_user_cancelled(), "only the claimed actor may cancel");
+        assert_eq!(view.phase(), Submitted);
+        assert!(job.claim());
+        job.report(Cancelled);
+        assert_eq!(view.phase(), Submitted, "ordinary report cannot invent an unadmitted cancel");
+        assert!(job.report_user_cancelled());
+        assert_eq!(view.phase(), Cancelled);
+        for late in [Accepted, Rejected, Mounted, Failed, Unverified, Cancelled] {
+            job.report(late);
+        }
+        assert!(!job.report_user_cancelled());
+        assert_eq!(view.phase(), Cancelled);
+        let (next, next_view) = synthetic_language_job_for("schinese");
+        assert_ne!(job.plan.ticket, next.plan.ticket);
+        assert!(next.claim());
+        assert_eq!(next_view.phase(), Submitted);
+        next.report(Accepted);
+        assert!(next.report_user_cancelled());
+        next.report(Mounted);
+        assert_eq!(next_view.phase(), Cancelled);
+        assert_eq!(view.phase(), Cancelled);
     }
 
     #[test]

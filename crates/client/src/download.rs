@@ -981,6 +981,13 @@ impl WorkerThrottle {
         evaluate_active_throttle(&ctx).defer_reason().is_none()
     }
 
+    /// Only call after the original worker accepts cancellation at the
+    /// publication-phase guard. Drop the one-shot sleep and manual bypass.
+    pub(crate) fn retire_cancelled(&mut self) {
+        self.forget_sleep();
+        *self = Self::default();
+    }
+
     pub(crate) fn manual(&mut self, resume: bool, playing: bool) {
         self.forget_sleep();
         self.owns_pause = false;
@@ -2407,20 +2414,33 @@ impl FrozenDlcWorker {
         !self.current() || now >= self.expires
     }
     async fn authorize(&self, progress: &Arc<depot::Progress>, resolved: Vec<(u32,u64)>) -> Result<(), Failure> {
-        if self.review_expired_at(std::time::Instant::now())
-            || progress.cancel.load(Ordering::Acquire) || !self.plan.matches_target(&resolved) {
+        if progress.cancel.load(Ordering::Acquire) { return Err(depot::Error::Cancelled.into()); }
+        if self.review_expired_at(std::time::Instant::now()) || !self.plan.matches_target(&resolved) {
             return Err("Frozen DLC review expired or the target changed".into());
         }
         let (advance, reply) = tokio::sync::oneshot::channel();
         self.ready.send(FrozenDlcReady { plan: self.plan.clone(), progress: progress.clone(), resolved, advance })
             .map_err(|_| Failure::from("DLC actor no longer available".to_string()))?;
         let remaining = self.expires.saturating_duration_since(std::time::Instant::now());
-        if !matches!(tokio::time::timeout(remaining, reply).await, Ok(Ok(true)))
-            || !self.current() || progress.cancel.load(Ordering::Acquire) {
+        let granted = matches!(tokio::time::timeout(remaining, reply).await, Ok(Ok(true)));
+        if progress.cancel.load(Ordering::Acquire) { return Err(depot::Error::Cancelled.into()); }
+        if !granted || !self.current() {
             return Err("Frozen DLC admission was not granted".into());
         }
         Ok(())
     }
+}
+
+/// The cancel bit is owned by the original worker and publication lock.
+/// Check it before any source or authorization read (and again afterwards).
+/// The actor independently distinguishes a user's cancel from a revoked grant.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn frozen_before_write_gate(progress: &depot::Progress, current: impl FnOnce() -> bool) -> Result<(), depot::Error> {
+    if progress.cancel.load(Ordering::Acquire) { return Err(depot::Error::Cancelled); }
+    let current = current();
+    if progress.cancel.load(Ordering::Acquire) { return Err(depot::Error::Cancelled); }
+    if !current { return Err(depot::Error::Io(std::io::Error::other("Frozen DLC source or authorization changed"))); }
+    Ok(())
 }
 
 /// The original source is compared under the exact opened writer directory,
@@ -2546,6 +2566,7 @@ pub(crate) async fn run_tracked_frozen(
     frozen: Option<FrozenDlcWorker>,
 ) -> Result<depot::Report, Failure> {
     if let Some(review) = &frozen {
+        if progress.cancel.load(Ordering::Acquire) { return Err(depot::Error::Cancelled.into()); }
         if !review.current() || !review.plan.same_worker_request(&req) || review.plan.owner != owner
             || review.language.as_ref().is_some_and(|job|!job.catalog_matches(&app) || !language_mount_current(job,false))
             || !review.plan.is_well_formed() || !owned.contains(&req.app_id) {
@@ -2850,15 +2871,16 @@ pub(crate) async fn run_tracked_frozen(
             }
             review.authorize(&progress, final_jobs).await?;
         }
+        let reviewed_progress = progress.clone();
         depot::install::install_recorded_finishing(
             cdn, &dir, jobs, progress, writer.clone(), Arc::new(parts),
             move |parts| {
                 if let Some((plan, live, language)) = &reviewed {
-                    if language.as_ref().is_some_and(|job|!language_mount_current(job,false))
-                        || !live.load(Ordering::Acquire) || !frozen_source_pinned(plan, &pinned_apps)
-                        || odin::open(&check).ok().is_none_or(|p| p.game.is_none()) {
-                        return Err(depot::Error::Io(std::io::Error::other("Frozen DLC source or authorization changed")));
-                    }
+                    frozen_before_write_gate(&reviewed_progress, ||
+                        live.load(Ordering::Acquire)
+                        && language.as_ref().is_none_or(|job| language_mount_current(job,false))
+                        && frozen_source_pinned(plan, &pinned_apps)
+                        && odin::open(&check).ok().is_some_and(|p| p.game.is_some()))?;
                 }
                 odin::before_write(&check, parts)
             }, finish,
@@ -5562,6 +5584,58 @@ mod loopback_resilience_tests {
             run_pausable_for(&progress, Some(&expired_worker), || async { Ok::<(), depot::Error>(()) }).await,
             Err(depot::Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn m30b_frozen_write_cancel_precedes_the_actual_grant_probe() {
+        let p = depot::Progress::default();
+        assert!(frozen_before_write_gate(&p, || true).is_ok());
+        let denied = frozen_before_write_gate(&p, || false).unwrap_err();
+        assert_ne!(content_failure(&Failure::from(denied)), crate::game_language::ContentPhase::Cancelled);
+        let interrupted = frozen_before_write_gate(&p, || {
+            p.cancel.store(true, Ordering::Release);
+            false
+        });
+        assert!(matches!(interrupted, Err(depot::Error::Cancelled)));
+        assert!(matches!(frozen_before_write_gate(&p, || panic!("cancelled worker must not probe source")),
+            Err(depot::Error::Cancelled)));
+    }
+
+    #[tokio::test]
+    async fn m30b_frozen_worker_cancellation_preserves_typed_admission_result() {
+        use crate::game_language::ContentPhase::Cancelled;
+        let (job, _view) = crate::game_language::synthetic_language_job_for("french");
+        assert!(job.claim());
+        let plan = Arc::new(job.plan.clone());
+        let (ready, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let worker = FrozenDlcWorker {
+            language: Some(job), plan: plan.clone(), live: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            expires: std::time::Instant::now() + std::time::Duration::from_secs(120), ready,
+        };
+        let progress = Arc::new(depot::Progress::default());
+        progress.cancel.store(true, Ordering::Release);
+        let error = worker.authorize(&progress, plan.target_manifests.clone()).await.unwrap_err();
+        assert_eq!(content_failure(&error), Cancelled);
+        assert!(rx.try_recv().is_err(), "cancel before admission sends no proof");
+
+        let progress = Arc::new(depot::Progress::default());
+        let cancel = async {
+            let proof = rx.recv().await.expect("original real worker proof");
+            assert!(Arc::ptr_eq(&proof.progress, &progress));
+            progress.cancel.store(true, Ordering::Release);
+            worker.live.store(false, Ordering::Release);
+            proof.advance.send(false).unwrap();
+        };
+        let (result, ()) = tokio::join!(worker.authorize(&progress, plan.target_manifests.clone()), cancel);
+        assert_eq!(content_failure(&result.unwrap_err()), Cancelled);
+
+        let mut throttle = WorkerThrottle::default();
+        throttle.priority = true;
+        throttle.manual(true, true);
+        assert!(throttle.resume_override);
+        throttle.retire_cancelled();
+        assert!(!throttle.resume_override && !throttle.priority && !throttle.owns_pause);
+        assert_eq!(throttle.pause_origin(), None);
     }
 
     #[test]
