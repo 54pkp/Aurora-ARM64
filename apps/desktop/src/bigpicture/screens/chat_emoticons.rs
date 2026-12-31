@@ -1056,6 +1056,19 @@ impl TrayHistory {
     }
 }
 
+// The frozen full-draft regression previously combined a read_response lookup
+// (which may fall back to the preceding pass) and a text check. Capture the
+// actual returned registration for this test frame, not a guessed widget or
+// a second input path. No production cache, draft contents or input authority.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+struct TrayRegistrationReceipt {
+    frame: u64,
+    scope: Id,
+    // Exact logical widget, full box, current branch, actual response enabled.
+    controls: Vec<(Id, Rect, bool, Option<bool>)>,
+}
+
 #[derive(Clone)]
 struct TrayCursor {
     scope: Id,
@@ -1812,9 +1825,14 @@ pub(super) fn draw_tray(
         let _ = bp.focus.take_press();
     }
     let mut native_target = None;
+    #[cfg(test)]
+    let registrations = std::cell::RefCell::new(Vec::new());
     let mut register = |bp: &mut BigPicture, id: Id, rect: Rect, ui: &Ui| {
         if !controls.contains(&(id, rect)) { return false; }
         let hit = bp.focus.item(ui, id, rect, clip, Place::Page);
+        #[cfg(test)]
+        registrations.borrow_mut().push((id, rect, true,
+            hit.response.as_ref().map(|response| response.enabled())));
         let exact_native = native_release == Some(id)
             && hit.response.as_ref().is_some_and(|response| response.enabled());
         if exact_native { native_target = Some(id); }
@@ -1837,7 +1855,10 @@ pub(super) fn draw_tray(
         } else {
             if visible {
                 let disabled = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(rect).disabled());
-                let _ = bp.focus.item(&disabled, id, rect, clip, Place::Page);
+                let _hit = bp.focus.item(&disabled, id, rect, clip, Place::Page);
+                #[cfg(test)]
+                registrations.borrow_mut().push((id, rect, false,
+                    _hit.response.as_ref().map(|response| response.enabled())));
                 // Hover can inspect / select an item for favoriting, but cannot
                 // arm a press, claim a confirm or turn into a later insertion.
                 if inspect_pointer && ui.rect_contains_pointer(rect) {
@@ -2028,7 +2049,11 @@ pub(super) fn draw_tray(
         }
     }
     if first_pass {
+        #[cfg(test)]
+        let receipt = TrayRegistrationReceipt { frame, scope, controls: registrations.into_inner() };
         ui.ctx().data_mut(|d| {
+            #[cfg(test)]
+            d.insert_temp(cache_key.with("test-registration-receipt"), receipt);
             d.insert_temp(history_key, history);
             if active && bp.chat_emoticon_picker {
                 d.insert_temp(cache_key, TrayCursor { scope, frame, layout: (layout, s), tab, item: selected,
@@ -3640,10 +3665,29 @@ mod tests {
                 assert!(cursor(&bp).tap.armed.is_none());
                 bp.drafts.text.truncate(MAX_DRAFT_CHARS - steam.token().len() - 1);
                 let has_room = bp.drafts.text.clone();
+                let before_recovery = cursor(&bp);
                 let output = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::End, at)], false);
-                assert!(enabled(sid) && !text_has(&output, limit));
+                let current = cursor(&bp);
+                let receipt_key = Id::unique(("bp-chat-picker-cursor", bp.in_game(), egui::ViewportId::ROOT))
+                    .with("test-registration-receipt");
+                let receipt = ctx.data(|d| d.get_temp::<TrayRegistrationReceipt>(receipt_key)).unwrap();
+                let actual: Vec<_> = receipt.controls.iter().filter(|(id, _, _, _)| *id == sid).collect();
+                let plan = insertion_plan(&bp.osk, &bp.drafts.text, &steam.token());
+                // Keep the exact frozen assertion; distinguish its operands and
+                // the actual registration so a late response fallback cannot mask
+                // a missing widget or stale touch. No additional warm-up frame.
+                assert!(enabled(sid) && !text_has(&output, limit),
+                    "language={} scale={scale} plan={plan:?} focus={:?} actual={actual:?} post_enabled={} limit={} current={:?} receipt={:?}",
+                    i18n::language().steam_name(), bp.focus.current, enabled(sid), text_has(&output, limit),
+                    (current.frame, current.scope), (receipt.frame, receipt.scope));
+                assert_eq!(current.frame, before_recovery.frame + 1);
+                assert_eq!((receipt.frame, receipt.scope), (current.frame, current.scope));
+                let box_now = rect(&current, sid);
+                assert!(popup_fully_visible(box_now, current.layout.0.bounds));
+                assert_eq!(plan, Some((50, true)));
+                assert_eq!(actual, vec![&(sid, box_now, true, Some(true))]);
                 assert_eq!(bp.drafts.text, has_room);
-                assert!(bp.chat_emoticon_picker);
+                assert!(bp.chat_emoticon_picker && current.tap.armed.is_none());
                 // No old release may activate a now-fitting cell. A fresh
                 // complete touch does, atomically including the separator.
                 let _ = step(&mut bp, &mut textures, &mut app, vec![touch(TouchPhase::Start, at)], false);
@@ -3730,6 +3774,30 @@ mod tests {
         assert!(osk::delete_before_caret(&mut osk, &mut text, false));
         assert_eq!(text, original);
         assert_eq!(osk.caret, 6);
+    }
+
+    #[test]
+    fn m36t_current_scalar_capacity_requires_whole_phrase_or_sticker_and_separator() {
+        // Both delimiter forms share the exact atomic planner. A recovered
+        // scalar changes eligibility, not old contact ownership. Count scalars,
+        // not UTF-8 bytes, and retain the original caret and text on refusal.
+        for token in [":steamhappy:", "\u{02d0}portal2\u{02d0}"] {
+            let mut osk = OskState::default();
+            osk.caret = 50;
+            let count = token.chars().count();
+            let mut text = format!("{}{}", "a".repeat(50), "\u{4e2d}".repeat(MAX_DRAFT_CHARS - 50 - count));
+            let before = text.clone();
+            assert_eq!(insertion_plan(&osk, &text, token), None);
+            assert!(!insert_token(&mut osk, &mut text, token));
+            assert_eq!((text.as_str(), osk.caret), (before.as_str(), 50));
+            text.pop();
+            assert_eq!(insertion_plan(&osk, &text, token), Some((50, true)));
+            assert!(insert_token(&mut osk, &mut text, token));
+            assert_eq!(text.chars().count(), MAX_DRAFT_CHARS);
+            assert_eq!(&text[50..51 + token.len()], format!(" {token}"));
+            assert_eq!(osk.caret, 51 + count);
+            assert!(!insert_token(&mut osk, &mut text, "x"));
+        }
     }
 
     #[test]
