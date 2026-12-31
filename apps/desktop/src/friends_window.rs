@@ -166,16 +166,7 @@ pub fn show(app: &mut SteamApp, ctx: &egui::Context, actions: &mut Vec<Action>) 
             for act in local_actions {
                 match act {
                     Action::MarkRead(id) => {
-                        app.state.unread.remove(&id);
-                        if !app.demo && app.state.online() && id != 0 {
-                            let ts = app
-                                .state
-                                .chats
-                                .get(&id)
-                                .and_then(|msgs| msgs.last())
-                                .map_or(0, |m| m.time as u32);
-                            app.client.send(client::Command::AckFriendMessage { friend: id, timestamp: ts });
-                        }
+                        apply_standalone_mark_read(app.demo, &mut app.state, &app.client, id);
                     }
                     Action::MarkGroupRead { group_id, chat_id } => {
                         if let Some(ts) = app.state.mark_group_read(group_id, chat_id) {
@@ -334,33 +325,87 @@ fn list(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>) {
     if let Some(id) = crate::shell::desktop_friend_list(app, ui, &t, &mut local_actions, &friends, sel_friend)
         && sel_friend != id
     {
-        app.friends_window.chat = Some(ChatTarget::Friend(id));
-        app.client.send(client::Command::LoadHistory { friend: id });
-        actions.push(Action::MarkRead(id));
+        select_friend_chat(&mut app.friends_window, &app.client, id);
     }
     actions.extend(local_actions.into_iter().filter(|a| !matches!(a, Action::OpenChat(_))));
 }
 
+fn apply_standalone_mark_read(
+    demo: bool,
+    state: &mut client::State,
+    sender: &impl crate::builtin::community::Sender,
+    id: SteamId,
+) -> bool {
+    if !demo && state.online() && id != 0 {
+        state.unread.remove(&id);
+        let ts = state
+            .chats
+            .get(&id)
+            .and_then(|msgs| msgs.last())
+            .map_or(0, |m| m.time as u32);
+        sender.send(client::Command::AckFriendMessage { friend: id, timestamp: ts });
+        true
+    } else {
+        false
+    }
+}
+
+fn select_friend_chat(
+    fw: &mut FriendsWindow,
+    sender: &impl crate::builtin::community::Sender,
+    id: SteamId,
+) {
+    fw.chat = Some(ChatTarget::Friend(id));
+    sender.send(client::Command::LoadHistory { friend: id });
+}
+
 fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId) {
     let t = app.prefs.theme.clone();
-    let p = app.state.persona(id);
+    let viewport = ui.ctx().viewport_id();
+    let has_viewport_dialog = app.friend_dialog.as_ref().is_some_and(|(vp, _)| *vp == viewport);
+    chat_panel(
+        &mut app.friends_window,
+        app.demo,
+        has_viewport_dialog,
+        &t,
+        &app.state,
+        &app.client,
+        ui,
+        actions,
+        id,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chat_panel(
+    fw: &mut FriendsWindow,
+    demo: bool,
+    has_viewport_dialog: bool,
+    t: &ui::Theme,
+    state: &client::State,
+    sender: &impl crate::builtin::community::Sender,
+    ui: &mut Ui,
+    actions: &mut Vec<Action>,
+    id: SteamId,
+) {
+    let p = state.persona(id);
     ui.horizontal(|ui| {
         // The close button is placed first (right side), so long game
         // statuses get cut off instead of covering it.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if w::icon_button(ui, &t, icons::X, t!("Close"), false, 0).clicked() {
-                app.friends_window.chat = None;
+            if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
+                fw.chat = None;
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let presence = crate::shell::remote_friend_presence(&app.state, &p);
-                w::avatar(ui, &t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(presence.color(&t)));
+                let presence = crate::shell::remote_friend_presence(state, &p);
+                w::avatar(ui, t, &art::avatar(p.avatar_hash.as_deref()), 36.0, Some(presence.color(t)));
                 let text_max_w = clamp_finite_extent(ui.available_width(), 64.0, MAX_LAYOUT_EXTENT);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_max_w);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     ui.add(egui::Label::new(w::text_semibold(p.display_name(), 15.0, t.text)).truncate());
-                    let status = presence.text(&app.state, &p);
-                    let status_resp = ui.add(egui::Label::new(w::text(&status, 12.5, presence.color(&t))).truncate());
+                    let status = presence.text(state, &p);
+                    let status_resp = ui.add(egui::Label::new(w::text(&status, 12.5, presence.color(t))).truncate());
                     if status_resp.hovered() {
                         status_resp.on_hover_text(&status);
                     }
@@ -368,15 +413,29 @@ fn chat(app: &mut SteamApp, ui: &mut Ui, actions: &mut Vec<Action>, id: SteamId)
             });
         });
     });
-    if app.friends_window.chat != Some(ChatTarget::Friend(id)) { return; }
-    if app.state.unread.contains_key(&id) {
-        actions.push(Action::MarkRead(id));
-    }
+    if fw.chat != Some(ChatTarget::Friend(id)) { return; }
     ui.separator();
     let h = clamp_finite_extent(ui.available_height(), 0.0, MAX_LAYOUT_EXTENT);
-    let (action, proof) = crate::builtin::community::chat_body_visible(ui, &t, &app.state, &app.client,
-        id, app.friends_window.input.select(app.state.steam_id, id), h, false);
-    if app.friends_window.chat == Some(ChatTarget::Friend(id)) { app.friends_window.notice_direct = proof; }
+    let (action, proof) = crate::builtin::community::chat_body_visible(ui, t, state, sender,
+        id, fw.input.select(state.steam_id, id), h, false);
+    if fw.chat == Some(ChatTarget::Friend(id)) {
+        fw.notice_direct = proof;
+        let viewport_readable = ui.input(|i| {
+            i.viewport().focused.unwrap_or(i.raw.focused) && i.viewport().minimized != Some(true)
+        });
+        if !demo
+            && state.online()
+            && state.phase == client::state::Phase::LoggedIn
+            && viewport_readable
+            && fw.group_ui.modal.is_none()
+            && !has_viewport_dialog
+            && proof.is_some_and(|r| r.uncovered(ui.ctx()))
+            && state.chats.contains_key(&id)
+            && state.unread.get(&id).is_some_and(|n| *n > 0)
+        {
+            actions.push(Action::MarkRead(id));
+        }
+    }
     actions.extend(action);
 }
 
@@ -511,5 +570,175 @@ mod friends_window_hygiene_tests {
         assert_eq!(viewport_width(Some(ChatTarget::Friend(1)), false), 820.0);
         assert_eq!(viewport_width(Some(ChatTarget::Group(2)), false), 820.0);
         assert_eq!(viewport_width(Some(ChatTarget::Group(2)), true), 960.0);
+    }
+
+    #[test]
+    fn w53_friends_window_mark_read_requires_online_focused_visible_chat_not_click_or_reconnect() {
+        #[derive(Default)]
+        struct RecordSender(std::cell::RefCell<Vec<client::Command>>);
+        impl crate::builtin::community::Sender for RecordSender {
+            fn send(&self, cmd: client::Command) {
+                self.0.borrow_mut().push(cmd);
+            }
+        }
+
+        let owner = 76561197960265729;
+        let peer = owner + 1;
+        let mut state = client::State::default();
+        state.apply(&client::Event::LoggedIn { steam_id: owner, account: "synthetic".into() });
+        state.launch_epoch = 2;
+        state.connection_attempt_floor = 3;
+        state.link = client::Link::Online;
+        state.friends.insert(peer, model::Relationship::Friend);
+        state.unread.insert(peer, 3);
+
+        let sender = RecordSender::default();
+        let mut fw = FriendsWindow { open: true, ..Default::default() };
+
+        // 1. First list click switches target and requests history, never marks read.
+        select_friend_chat(&mut fw, &sender, peer);
+        assert_eq!(fw.chat, Some(ChatTarget::Friend(peer)));
+        assert_eq!(state.unread.get(&peer), Some(&3));
+        {
+            let cmds = sender.0.borrow();
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(cmds[0], client::Command::LoadHistory { friend } if friend == peer));
+        }
+        sender.0.borrow_mut().clear();
+
+        let viewport = egui::ViewportId::from_hash_of("friends-window");
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let theme = ui::Theme::default();
+        let mut raw = egui::RawInput {
+            viewport_id: viewport,
+            focused: true,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(820.0, 640.0))),
+            ..Default::default()
+        };
+        raw.viewports.insert(
+            viewport,
+            egui::ViewportInfo { focused: Some(true), minimized: Some(false), ..Default::default() },
+        );
+
+        // 2. Online & focused before chat history arrives: must not emit MarkRead.
+        let mut actions = Vec::new();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert_eq!(state.unread.get(&peer), Some(&3));
+
+        // Populate synthetic loaded history.
+        state.chats.insert(
+            peer,
+            vec![model::ChatMessage {
+                friend: peer,
+                from: peer,
+                text: "synthetic hello".into(),
+                time: 1_700_000_123,
+                invite: None,
+                group_invite: None,
+                media: Vec::new(),
+            }],
+        );
+
+        // 3. Offline and reconnecting: neither chat_panel nor standalone consumer clears unread.
+        for link in [client::Link::Offline, client::Link::Reconnecting { attempt: 1, retry_in: 5 }] {
+            state.link = link;
+            actions.clear();
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+            });
+            textures.finish(&mut out);
+            assert!(actions.is_empty());
+            assert!(!apply_standalone_mark_read(false, &mut state, &sender, peer));
+            assert_eq!(state.unread.get(&peer), Some(&3));
+            assert!(sender.0.borrow().is_empty());
+        }
+        state.link = client::Link::Online;
+
+        // 4. Unfocused or minimized viewport: must not emit MarkRead.
+        raw.focused = false;
+        raw.viewports.get_mut(&viewport).unwrap().focused = Some(false);
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert_eq!(state.unread.get(&peer), Some(&3));
+
+        raw.focused = true;
+        raw.viewports.get_mut(&viewport).unwrap().focused = Some(true);
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(true);
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert_eq!(state.unread.get(&peer), Some(&3));
+        raw.viewports.get_mut(&viewport).unwrap().minimized = Some(false);
+
+        // 5. Modal occlusion (group modal or current-viewport friend_dialog): must not emit MarkRead.
+        fw.group_ui.modal = Some(group_chat::GroupModal::JoinByLink { input: String::new() });
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert_eq!(state.unread.get(&peer), Some(&3));
+        fw.group_ui.modal = None;
+
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, true, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert_eq!(state.unread.get(&peer), Some(&3));
+
+        // 6. Demo mode: neither chat_panel nor standalone consumer clears unread.
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, true, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
+        assert!(!apply_standalone_mark_read(true, &mut state, &sender, peer));
+        assert_eq!(state.unread.get(&peer), Some(&3));
+
+        // 7. Online, focused, visible, uncovered with loaded history: emits one MarkRead(peer).
+        actions.clear();
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert_eq!(
+            actions.iter().filter(|a| matches!(a, Action::MarkRead(id) if *id == peer)).count(),
+            1
+        );
+        assert!(apply_standalone_mark_read(false, &mut state, &sender, peer));
+        assert!(!state.unread.contains_key(&peer));
+        {
+            let cmds = sender.0.borrow();
+            assert_eq!(cmds.len(), 1);
+            assert!(matches!(
+                cmds[0],
+                client::Command::AckFriendMessage { friend, timestamp }
+                    if friend == peer && timestamp == 1_700_000_123
+            ));
+        }
+
+        // Subsequent visible frame after unread is cleared emits no duplicate MarkRead.
+        actions.clear();
+        let mut out = ctx.run_ui(raw, |ui| {
+            chat_panel(&mut fw, false, false, &theme, &state, &sender, ui, &mut actions, peer);
+        });
+        textures.finish(&mut out);
+        assert!(actions.is_empty());
     }
 }
