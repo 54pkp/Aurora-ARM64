@@ -1936,6 +1936,11 @@ impl QamIncomingInvite {
     }
 }
 
+// Chat is a presentation/input scope; login provenance is intentionally not.
+fn invite_login_scope(owner: SteamId, login: u64, epoch: u64) -> Id {
+    Id::unique(("bp-chat-invite-login", owner, login, epoch))
+}
+
 fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTarget,
     now: u64, guard: &InviteGuard) -> Option<QamIncomingInvite>
 {
@@ -1945,8 +1950,7 @@ fn qam_invite_at(state: &client::State, login: GroupInviteLogin, target: ChatTar
     if guard.account_scope == Some(Id::unique(("bp-chat-invite-owner", state.steam_id)))
         && (guard.retired.contains(&Some(tail))
             || matches!(guard.decision(tail), InviteDecision::Dismissed | InviteDecision::Declined)
-            || (guard.last_online == Some(tail) && guard.session_scope != Some(
-                super::chat_history::reader_scope(login.owner, login.login, login.epoch, target))))
+            || guard.observed_before_login(tail, Some(invite_login_scope(login.owner, login.login, login.epoch))))
     { return None; }
     // QAM opens the already managed chat, not the presence-gated action in
     // it. Keep the row identity stable if the same friend changes lobbies.
@@ -2095,9 +2099,12 @@ enum InviteDecision {
 struct InviteGuard {
     account_scope: Option<Id>,
     scope: Option<Id>,
-    session_scope: Option<Id>,
+    login_scope: Option<Id>,
     retired: [Option<Id>; 16],
     last_online: Option<Id>,
+    // Keep login provenance for recent visible tails across conversation
+    // changes. Opaque account-local IDs only, with no invitation payload.
+    observed: [Option<(Id, Id)>; 32],
     // A re-ordered tail must not re-offer a previously dismissed lobby.
     // Bounded per-surface state contains only opaque IDs, never connect strings.
     decisions: [Option<(Id, InviteDecision)>; 16],
@@ -2118,7 +2125,19 @@ impl InviteGuard {
         self.retired[0] = Some(id);
     }
 
-    fn bind_session(&mut self, account_scope: Id, logical_scope: Id, session_scope: Id) {
+    fn observed_before_login(&self, tail: Id, login: Option<Id>) -> bool {
+        self.observed.iter().flatten().any(|&(id, seen)| id == tail && Some(seen) != login)
+    }
+
+    fn observe_online(&mut self, tail: Id) {
+        let Some(login) = self.login_scope else { return; };
+        let end = self.observed.iter().position(|entry| *entry == Some((tail, login)))
+            .unwrap_or(self.observed.len() - 1);
+        self.observed[..=end].rotate_right(1);
+        self.observed[0] = Some((tail, login));
+    }
+
+    fn bind_session(&mut self, account_scope: Id, logical_scope: Id, login_scope: Id) {
         if self.account_scope != Some(account_scope) {
             *self = Self { account_scope: Some(account_scope), scope: Some(logical_scope), ..Self::default() };
         } else if self.scope != Some(logical_scope) {
@@ -2130,10 +2149,11 @@ impl InviteGuard {
                 scope: Some(logical_scope),
                 retired: self.retired,
                 decisions: self.decisions,
+                observed: self.observed,
                 ..Self::default()
             };
         }
-        if self.session_scope != Some(session_scope) {
+        if self.login_scope != Some(login_scope) {
             // A relogin to the same account does not resurrect an old
             // cached invitation, but all old input/presentation is retired.
             self.retire_tail(self.last_online);
@@ -2141,7 +2161,7 @@ impl InviteGuard {
             self.reset_input();
             self.history_focus = None;
             self.feedback = None;
-            self.session_scope = Some(session_scope);
+            self.login_scope = Some(login_scope);
         }
     }
 
@@ -2158,7 +2178,7 @@ impl InviteGuard {
             // after that gap is not a new invitation or a new decision.
             return false;
         };
-        if self.retired.contains(&Some(id)) {
+        if self.retired.contains(&Some(id)) || self.observed_before_login(id, self.login_scope) {
             return false;
         }
         if matches!(self.decision(id), InviteDecision::Declined | InviteDecision::Dismissed) {
@@ -2172,6 +2192,7 @@ impl InviteGuard {
             self.reset_input();
         }
         self.last_online = Some(id);
+        self.observe_online(id);
         true
     }
 
@@ -2541,7 +2562,8 @@ pub(super) fn shortcut(bp: &mut BigPicture, ui: &Ui, f: &Frame, target: ChatTarg
     let tail_id = invite_id(state, target);
     let mut guard = ui.ctx().data(|d| d.get_temp::<InviteGuard>(guard_key(bp.in_game()))).unwrap_or_default();
     let account_scope = Id::unique(("bp-chat-invite-owner", state.steam_id));
-    guard.bind_session(account_scope, logical_scope, scope);
+    let login_scope = invite_login_scope(state.steam_id, f.app.qam_identity_epochs().0, state.launch_epoch);
+    guard.bind_session(account_scope, logical_scope, login_scope);
     let source_allowed = match target {
         ChatTarget::Friend(_) => true,
         ChatTarget::Group(group, room) => state.chat_groups.get(&group)
@@ -3889,6 +3911,64 @@ mod tests {
         assert!(visible(&m));
         m.deleted = true;
         assert!(!visible(&m));
+    }
+
+    #[test]
+    fn w53_relogin_retires_observed_tails_after_switching_chat() {
+        let (mut state, old_login, _) = group_ticket_fixture();
+        let a = ChatTarget::Friend(2);
+        let b = ChatTarget::Friend(8);
+        for peer in [2, 8] {
+            state.friends.insert(peer, Relationship::Friend);
+            state.personas.insert(peer, model::Persona {
+                steam_id: peer, game_app_id: Some(42), lobby: Some(5),
+                state: PersonaState::Online, ..Default::default()
+            });
+        }
+        let invite = |peer, time, lobby| model::ChatMessage {
+            friend: peer, from: peer, time, text: String::new(),
+            invite: Some(GameInvite { app_id: 42, connect: format!("+connect_lobby {lobby}") }),
+            group_invite: None, media: vec![],
+        };
+        state.chats.get_or_default(2).push(invite(2, 100, 5));
+        state.chats.get_or_default(8).push(invite(8, 101, 5));
+        let stale = invite_id(&state, a).unwrap();
+        let other = invite_id(&state, b).unwrap();
+        let account = Id::unique(("bp-chat-invite-owner", old_login.owner));
+        let scope = |target| Id::unique((old_login.owner, target));
+        let old = invite_login_scope(old_login.owner, old_login.login, old_login.epoch);
+        let mut guard = InviteGuard::default();
+        guard.bind_session(account, scope(a), old);
+        assert!(guard.allow(true, Some(stale)));
+        assert!(!guard.presented_with_neutral(stale, 1, true));
+        assert!(guard.presented_with_neutral(stale, 2, false));
+        guard.bind_session(account, scope(b), old);
+        assert!(guard.allow(true, Some(other)));
+        assert!(qam_invite_at(&state, old_login, a, 102, &guard).is_some());
+        guard.bind_session(account, scope(a), old);
+        assert!(guard.allow(true, Some(stale)), "same-login chat switch is not a retirement");
+        guard.bind_session(account, scope(b), old);
+        assert!(guard.allow(true, Some(other)));
+
+        // Neither the old A card nor a disconnect frame in A was available
+        // to the guard at the boundary. QAM can run before the chat binds.
+        state.launch_epoch += 1;
+        let new_login = GroupInviteLogin { login: old_login.login + 1, epoch: state.launch_epoch, ..old_login };
+        let new = invite_login_scope(new_login.owner, new_login.login, new_login.epoch);
+        assert!(qam_invite_at(&state, new_login, a, 102, &guard).is_none());
+        guard.bind_session(account, scope(a), new);
+        assert!(!guard.allow(true, Some(stale)));
+        assert!(qam_invite_at(&state, new_login, a, 102, &guard).is_none());
+
+        state.chats.get_or_default(2).push(invite(2, 103, 6));
+        state.personas.get_mut(&2).unwrap().lobby = Some(6);
+        let fresh = invite_id(&state, a).unwrap();
+        assert_ne!(fresh, stale);
+        assert!(qam_invite_at(&state, new_login, a, 103, &guard).is_some());
+        assert!(guard.allow(true, Some(fresh)));
+        assert!(!guard.presented_with_neutral(fresh, 3, false));
+        assert!(!guard.presented_with_neutral(fresh, 4, true));
+        assert!(guard.presented_with_neutral(fresh, 5, false));
     }
 
     #[test]
