@@ -2334,14 +2334,16 @@
     let readback_current = !f.app.exiting
         && beta_readback_current(super::super::identity::viewer(state), state.steam_id,
             state.launch_epoch, id, bp.manage.app_id);
-    let proven_build = beta_proven_installed(readback_current, id, installed.as_ref(), &bp.manage);
-    let installed_branch = if let Some((_, branch)) = proven_build {
-        crate::builtin::library::display_branch("", branch).to_owned()
-    } else { String::new() };
+    let (proven_build_id, installed_branch) =
+        if let Some((build, branch)) = beta_proven_installed(readback_current, id, installed.as_ref(), &bp.manage) {
+            (Some(build), crate::builtin::library::display_branch("", branch).to_owned())
+        } else {
+            (None, String::new())
+        };
     let chosen = if readback_current {
         crate::builtin::library::display_branch(&snap.branch, &installed_branch).to_owned()
     } else { String::new() };
-    let proven_installed = proven_build.map(|_| installed_branch.as_str());
+    let proven_installed = proven_build_id.map(|_| installed_branch.as_str());
     let saved_choice = (readback_current && has_manage_snapshot && !snap.branch.is_empty()).then_some(snap.branch.as_str());
     let mut public_branches = owned.as_ref().filter(|o| readback_current && o.app_id == id)
         .map(|o| beta_table_rows(&o.branches, &installed_branch, &chosen, steam_launcher))
@@ -2666,7 +2668,7 @@
     }
 
     let (unrepresented_build, unrepresented_choice) = beta_missing_readbacks(&public_branches,
-        proven_build.map(|(build, _)| (installed_branch.as_str(), build)), saved_choice);
+        proven_build_id.map(|build| (installed_branch.as_str(), build)), saved_choice);
     if unrepresented_build.is_some() || unrepresented_choice {
         let painter = ui.painter().with_clip_rect(clip);
         for (label, value) in [
