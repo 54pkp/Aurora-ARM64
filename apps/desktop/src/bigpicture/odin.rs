@@ -9401,27 +9401,39 @@ mod tests {
     #[test]
     fn w9a_dismiss_does_not_pop_the_next_overlay_on_delayed_worker_exit() {
         use super::super::focus_arbitrator::{FocusEvent, ForegroundLayer};
-        let mut root = BigPicture::default();
-        root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
-        root.apply_focus_event(FocusEvent::OpenOsk);
-        let mut drawer = test_drawer(Some(game_keyboard::Editor::new()));
-        let _ = drawer.close(None);
-        drawer.focus_returned_on_dismiss = true;
-        root.apply_focus_event(FocusEvent::CloseTopOverlay);
-        assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
-        root.apply_focus_event(FocusEvent::OpenRightQam);
-        assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
-        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
 
-        let (mut root, mut drawer, key, pending) = dismiss_focus_fixture();
-        assert!(drawer.begin_game_dismiss(&key, Some(pending)));
-        assert!(end_game_dismiss_logically(&mut root).is_some());
-        root.apply_focus_event(FocusEvent::OpenRightQam);
-        drawer.finish_worker_exit(Ok(Message::Closed));
-        assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
-        assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
-        assert!(drawer.take_dismiss_focus(&root, Some(pending.scope)).is_none());
-        assert!(drawer.pending_dismiss_focus.is_none());
+        // The two independent roots and drawers must not share one debug
+        // stack frame on ARM64. Drop each pair before starting the next case.
+        #[inline(never)]
+        fn dismiss_after_logical_focus_return() {
+            let mut root = BigPicture::default();
+            root.apply_focus_event(FocusEvent::GameStarted { app_id: 17 });
+            root.apply_focus_event(FocusEvent::OpenOsk);
+            let mut drawer = test_drawer(Some(game_keyboard::Editor::new()));
+            let _ = drawer.close(None);
+            drawer.focus_returned_on_dismiss = true;
+            root.apply_focus_event(FocusEvent::CloseTopOverlay);
+            assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(17));
+            root.apply_focus_event(FocusEvent::OpenRightQam);
+            assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
+            assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+        }
+
+        #[inline(never)]
+        fn dismiss_after_worker_close() {
+            let (mut root, mut drawer, key, pending) = dismiss_focus_fixture();
+            assert!(drawer.begin_game_dismiss(&key, Some(pending)));
+            assert!(end_game_dismiss_logically(&mut root).is_some());
+            root.apply_focus_event(FocusEvent::OpenRightQam);
+            drawer.finish_worker_exit(Ok(Message::Closed));
+            assert!(drawer.finish(&mut root, true, |_, _| panic!("retired OSK reopened")).unwrap().is_none());
+            assert_eq!(root.focus_arbitrator.active_layer(), ForegroundLayer::RightQam);
+            assert!(drawer.take_dismiss_focus(&root, Some(pending.scope)).is_none());
+            assert!(drawer.pending_dismiss_focus.is_none());
+        }
+
+        dismiss_after_logical_focus_return();
+        dismiss_after_worker_close();
     }
 
     #[test]
