@@ -2085,9 +2085,56 @@ fn capsule_rate_detail(phase: CapsulePhase, rate: Option<&str>) -> Option<String
     })
 }
 
-fn capsule_link_label(phase: CapsulePhase, rate_detail: Option<&str>) -> String {
+// Only the measured active byte axis can supply a fraction. Preserve a
+// genuine zero and never reuse a stale or finished phase's byte counters.
+fn capsule_measured_progress(phase: CapsulePhase, amount: Option<(u64, u64)>) -> Option<(f32, String)> {
+    if !matches!(phase, CapsulePhase::Network | CapsulePhase::Disk) { return None; }
+    amount.and_then(|(done, total)| observed_download_fraction(done, total))
+        .map(|(fraction, percent)| (fraction, format!("{percent}%")))
+}
+
+fn capsule_link_label(phase: CapsulePhase, rate_detail: Option<&str>, percent: Option<&str>) -> String {
     let detail = rate_detail.unwrap_or_else(|| capsule_status(phase));
-    format!("{} · {detail}", t!("Downloads"))
+    let mut label = format!("{} · {detail}", t!("Downloads"));
+    if matches!(phase, CapsulePhase::Network | CapsulePhase::Disk) && let Some(percent) = percent {
+        label.push_str(" · ");
+        label.push_str(percent);
+    }
+    label
+}
+
+/// Publish the existing link's semantics from the *final* same-frame paint.
+/// A button registered before navigation/overlay/reflow is not a witness for
+/// the destination. WidgetInfo and the QA focus label share the same measure.
+fn expose_download_header_link(
+    ui: &Ui, layout: &TopBarLayout, screen: Rect, registered: Rect,
+    response: &egui::Response, phase: CapsulePhase, rate_detail: Option<&str>,
+    painted: Option<HeaderDownload<'_>>, still_current: bool,
+) -> bool {
+    if !still_current || !ui.is_enabled() || !ui.is_visible() || !response.enabled()
+        || ui.ctx().will_discard()
+        || layout.download_rect.and_then(|rect| visible_header_target(rect, layout.bar_rect,
+            layout.bar_rect.intersect(ui.clip_rect()).intersect(screen))) != Some(registered)
+    {
+        return false;
+    }
+    let Some(HeaderDownload::Task { phase: painted_phase, progress }) = painted else { return false; };
+    if painted_phase != phase { return false; }
+    let percent = progress.filter(|(fraction, label)|
+        fraction.is_finite() && (0.0..=1.0).contains(fraction) && !label.is_empty())
+        .map(|(_, label)| label);
+    let accessible = capsule_link_label(phase, rate_detail, percent);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
+    // The existing QA privacy guard rejects slash-bearing strings (including
+    // a legitimate bytes/s rate) and long digit runs. Keep the scoped static
+    // phase + exact percentage as the same-ID fallback; the later full label
+    // replaces it on lookup only if that guard accepts it. Do not relax it.
+    if rate_detail.is_some() {
+        let fallback = capsule_link_label(phase, None, percent);
+        super::super::qa_state::record_focus_label(top_download_id(), registered, &fallback);
+    }
+    super::super::qa_state::record_focus_label(top_download_id(), registered, &accessible);
+    true
 }
 
 /// An inspected capsule may show a rate outside the measured header rail.
@@ -3217,9 +3264,8 @@ fn draw_top_bar_with_clock(
     ).or_else(|| launcher_controller_overview_title(
         &route_page, initial_group, launcher_root, &bp.focus,
     ));
-    let download_amount = dl_summary.and_then(|summary| summary.amount)
-        .and_then(|(done, total)| observed_download_fraction(done, total))
-        .map(|(fraction, percent)| (fraction, format!("{percent}%")));
+    let download_amount = dl_summary.and_then(|summary|
+        capsule_measured_progress(summary.phase, summary.amount));
     let bar_height = header_height_with_text(screen, chrome_s, text_factor);
     let nominal = re5_header_nominal_unit(chrome_s, bar_height);
     let text_unit = nominal * text_factor;
@@ -3259,6 +3305,7 @@ fn draw_top_bar_with_clock(
     let mut gear_focused = None;
     let mut dl_focused = false;
     let mut rate_tip: Option<(Rect, String, bool)> = None;
+    let mut download_link_label = None;
     let mut bell_focused = false;
     let mut avatar_focused = false;
     let mut voice_focused = None;
@@ -3439,12 +3486,13 @@ fn draw_top_bar_with_clock(
                 && gate.pointer == Some(worker) && contacts.pointer == Some(Status::Download);
             let focused_or_contact = stable && (dl_hit.focused || contact);
             if let Some(response) = &dl_hit.response {
-                let accessible = capsule_link_label(phase, detail.as_deref());
-                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, accessible.clone()));
+                // Defer the button metadata until the final header layout
+                // and the exact paint readout are known. The hint and action
+                // retain the existing stable-contact/rate policy.
+                download_link_label = Some((response.clone(), dl_rect, phase, detail.clone()));
                 if stable && pointer_inside && (!focused_or_contact || detail.is_none()) {
                     let _ = response.clone().on_hover_text(detail.as_deref().unwrap_or_else(|| capsule_status(phase)));
                 }
-                super::super::qa_state::record_focus_label(top_download_id(), dl_rect, &accessible);
             }
             let navigate = dl_hit.activated
                 && gate.accepts(worker, pointer_click)
@@ -3744,6 +3792,13 @@ fn draw_top_bar_with_clock(
     }
 
     paint_top_bar_with_radio_and_full(&p, &paint_layout, &state, appearance, None, header_wifi, battery_full);
+    if let Some((response, rect, phase, detail)) = download_link_label {
+        let still_current = register_right && !suppressed && page == route_page && group == initial_group
+            && bp.page_focus_epoch == visit && paint_layout == layout
+            && f.app.state.steam_id == owner && f.app.state.launch_epoch == connection_transport;
+        let _ = expose_download_header_link(ui, &paint_layout, screen, rect, &response,
+            phase, detail.as_deref(), state.download_summary, still_current);
+    }
     paint_header_battery_mark(&p, &paint_layout, battery);
     if launcher_root && ui.is_visible() && !suppressed {
         let mut header = paint_layout.bar_rect;
@@ -5301,14 +5356,162 @@ mod tests {
     }
 
     #[test]
+    fn w53_download_header_reader_uses_final_measured_paint_without_retargeting() {
+        use HeaderStatusAction as A;
+        use crate::bigpicture::qa_state::{begin_explicit_labels, lookup_explicit_label};
+        let worker_a = CapsuleWorker { owner: 7, app: 42, job: 10 };
+        let worker_b = CapsuleWorker { job: 11, ..worker_a };
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42, 1.5] {
+                    let ctx = egui::Context::default();
+                    ctx.enable_accesskit();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 761.5));
+                    let layout = m29yz_badge_layout(screen, scale, 1.5, PageChrome::Home);
+                    let bar = layout.bar_rect;
+                    let dl = layout.download_rect.unwrap();
+                    let mut focus = super::super::super::focus::Focus::default();
+                    let mut contacts = HeaderStatusGate::default();
+                    let mut download = DownloadLinkGate::default();
+                    let mut time = 1.0;
+                    // One actual consecutive frame stream: A with a measurement,
+                    // B unsampled, then B's zero and measured disk/readback;
+                    // malformed and non-active phases must never borrow A.
+                    for (worker, phase, amount, rate, linked, current, expected) in [
+                        (worker_a, CapsulePhase::Network, Some((42,100)), Some("1.0 Mbps"), true, true, Some("42%")),
+                        (worker_a, CapsulePhase::Network, Some((42,100)), Some("1.0 MB/s"), true, true, Some("42%")),
+                        (worker_a, CapsulePhase::Network, Some((42,100)), Some("12345 Mbps"), true, true, Some("42%")),
+                        (worker_a, CapsulePhase::Network, Some((42,100)), None, true, true, Some("42%")),
+                        (worker_b, CapsulePhase::Network, None, None, true, true, None),
+                        (worker_b, CapsulePhase::Network, Some((0,100)), None, true, true, Some("0%")),
+                        (worker_b, CapsulePhase::Disk, Some((42,100)), None, true, true, Some("42%")),
+                        (worker_b, CapsulePhase::Disk, Some((0,100)), None, true, true, Some("0%")),
+                        (worker_b, CapsulePhase::Network, Some((42,0)), None, true, true, None),
+                        (worker_b, CapsulePhase::Disk, Some((101,100)), None, true, true, None),
+                        (worker_b, CapsulePhase::Network, Some((100,100)), None, true, true, None),
+                        (worker_b, CapsulePhase::Unknown, Some((42,100)), None, true, true, None),
+                        (worker_b, CapsulePhase::Preparing, Some((42,100)), None, true, true, None),
+                        (worker_b, CapsulePhase::Checking, Some((42,100)), None, true, true, None),
+                        (worker_b, CapsulePhase::Paused, Some((42,100)), None, false, true, None),
+                        (worker_b, CapsulePhase::Offline, Some((42,100)), None, false, true, None),
+                        (worker_b, CapsulePhase::Finishing, Some((42,100)), None, false, true, None),
+                        (worker_b, CapsulePhase::Failed, Some((42,100)), None, false, true, None),
+                        // Final route changed/covered after the real hit was registered.
+                        (worker_b, CapsulePhase::Network, Some((42,100)), None, true, false, Some("42%")),
+                        (worker_b, CapsulePhase::Network, Some((42,100)), None, true, true, Some("42%")),
+                    ] {
+                        time += 0.017;
+                        let measurement = capsule_measured_progress(phase, amount);
+                        let mut paint = sample_top_state();
+                        paint.clock_text = "Wednesday 23:59";
+                        paint.download_summary = Some(HeaderDownload::Task {
+                            phase, progress: measurement.as_ref().map(|(f,label)| (*f,label.as_str())),
+                        });
+                        let detail = capsule_rate_detail(phase, rate);
+                        let mut raw = egui::RawInput { screen_rect: Some(screen),
+                            focused: true, time: Some(time), ..Default::default() };
+                        raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                        begin_explicit_labels(true);
+                        let mut registered = false;
+                        let mut published = false;
+                        let mut activated = false;
+                        let mut focus_rect = None;
+                        let mut actual_id = None;
+                        let mut out = ctx.run_ui(raw, |ui| {
+                            let clip = ui.clip_rect().intersect(bar);
+                            let mut cells = [None; A::ALL.len()];
+                            cells[A::Download as usize] = linked.then_some(dl)
+                                .and_then(|rect| visible_header_target(rect, bar, clip));
+                            let nr = ui.ctx().cumulative_frame_nr();
+                            contacts.show_with_identity(nr, (1,7,10), cells, None,
+                                HeaderStatusIdentity { download: linked.then_some(worker), ..Default::default() });
+                            download.show(nr, linked.then_some(worker));
+                            focus.current = linked.then_some(top_download_id());
+                            focus.begin(ui, None, false);
+                            let hit = contacts.visible(A::Download).map(|rect|
+                                header_status_hit(&mut focus, ui, A::Download, rect, clip, &contacts, None));
+                            paint_top_bar_with_radio_and_full(ui.painter(), &layout, &paint,
+                                Some(PageChrome::Home), None, HeaderWifi::Unknown, false);
+                            if let Some(hit) = hit {
+                                registered = hit.response.is_some();
+                                activated = hit.activated;
+                                if let Some(response) = hit.response.as_ref() {
+                                    actual_id = Some(response.id.accesskit_id());
+                                    // The original link must not claim a different phase's
+                                    // presentation or metadata from a partially clipped cell.
+                                    let wrong = Some(HeaderDownload::Task { phase: CapsulePhase::Finishing,
+                                        progress: Some((0.42, "42%")) });
+                                    let wrong_published = expose_download_header_link(ui, &layout, screen, dl, response,
+                                        phase, detail.as_deref(), wrong, current);
+                                    let old_clip = ui.clip_rect();
+                                    ui.set_clip_rect(old_clip.intersect(Rect::from_min_max(
+                                        pos2(dl.left() + 1.0, old_clip.top()), old_clip.max)));
+                                    let clipped_published = expose_download_header_link(ui, &layout, screen, dl, response,
+                                        phase, detail.as_deref(), paint.download_summary, current);
+                                    ui.set_clip_rect(old_clip);
+                                    published = expose_download_header_link(ui, &layout, screen, dl, response,
+                                        phase, detail.as_deref(), paint.download_summary, current);
+                                    // Check these once both widget outputs and texture deltas
+                                    // have been handed to the owning frame.
+                                    activated |= wrong_published || clipped_published;
+                                }
+                            }
+                            focus_rect = focus.focused().map(|(rect, _)| rect);
+                        });
+                        textures.finish(&mut out);
+                        let actual = lookup_explicit_label(Some(top_download_id()), dl);
+                        begin_explicit_labels(false);
+                        assert_eq!(registered, linked, "{phase:?}");
+                        assert!(!activated, "metadata cannot create a new action");
+                        assert_eq!(published, linked && current);
+                        let accesskit = out.platform_output.accesskit_update.as_ref()
+                            .expect("actual accessibility tree from the same paint");
+                        let node = actual_id.and_then(|id| accesskit.nodes.iter()
+                            .find(|(node_id, _)| *node_id == id).map(|(_, node)| node));
+                        if linked && current {
+                            let expected_label = capsule_link_label(phase, detail.as_deref(), expected);
+                            let expected_qa = if matches!(rate, Some("1.0 MB/s" | "12345 Mbps")) {
+                                capsule_link_label(phase, None, expected)
+                            } else { expected_label.clone() };
+                            assert_eq!(actual.as_deref(), Some(expected_qa.as_str()));
+                            assert_eq!(actual_id, Some(top_download_id().accesskit_id()));
+                            let node = node.expect("existing download button in accessibility tree");
+                            assert_eq!(node.role(), egui::Role::Button);
+                            assert_eq!(node.label(), Some(expected_label.as_str()));
+                            assert_eq!(accesskit.nodes.iter().filter(|(_, n)|
+                                n.role() == egui::Role::Button && n.label() == Some(expected_label.as_str())).count(), 1);
+                            assert_eq!(focus_rect, Some(dl));
+                            if let Some(percent) = expected {
+                                assert!(actual.unwrap().ends_with(percent));
+                            } else {
+                                assert!(!actual.unwrap().contains('%'));
+                            }
+                        } else {
+                            assert!(actual.is_none(), "no link under passive/covered state");
+                            assert!(node.and_then(|n| n.label()).is_none_or(|label| !label.contains('%')));
+                        }
+                        for percent in ["42%", "0%", "100%"] {
+                            let painted = collect_shapes(&out.shapes).iter().any(|shape|
+                                matches!(shape, egui::Shape::Text(text) if text.galley.job.text == percent));
+                            assert_eq!(painted, expected == Some(percent), "{phase:?}, {scale}");
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w51_capsule_rate_disclosure_is_network_only_and_outside_the_header_hit() {
         let rate = "1.0 Mbps";
         let detail = capsule_rate_detail(CapsulePhase::Network, Some(rate)).unwrap();
         assert!(detail.contains(rate));
-        assert!(capsule_link_label(CapsulePhase::Network, Some(&detail)).ends_with(detail.as_str()));
+        assert!(capsule_link_label(CapsulePhase::Network, Some(&detail), None).ends_with(detail.as_str()));
         for phase in [CapsulePhase::Network, CapsulePhase::Disk, CapsulePhase::Preparing] {
             assert_eq!(
-                capsule_link_label(phase, None),
+                capsule_link_label(phase, None, None),
                 format!("{} · {}", t!("Downloads"), capsule_status(phase))
             );
         }
