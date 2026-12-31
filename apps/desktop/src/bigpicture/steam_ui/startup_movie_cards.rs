@@ -1,5 +1,7 @@
-//! Startup Movie artwork/geometry only. Existing C06 row identity, navigation,
-//! selection and preview dispatch remain the sole action path.
+//! Startup Movie artwork/geometry and managed cache status readout.
+//! Existing C06 row identity, navigation, selection and preview dispatch
+//! remain the sole action path.
+use crate::bigpicture::startup_movie::owned_cache::{self, CacheStatus};
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Ui, Vec2, pos2, vec2};
 use i18n::t;
 use ui::icons;
@@ -8,6 +10,7 @@ use ui::icons;
 pub(super) enum MovieCard {
     Default,
     Owned(u64),
+    OwnedCached(u64, CacheStatus, u64),
     Unavailable(u64),
 }
 
@@ -23,7 +26,13 @@ impl MovieCard {
             return None;
         }
         match verb {
-            "select" => Some(Self::Owned(id)),
+            "select" => {
+                if let Some((status, hash)) = owned_cache::lookup_card_status(key) {
+                    Some(Self::OwnedCached(id, status, hash))
+                } else {
+                    Some(Self::Owned(id))
+                }
+            }
             "unavailable" => Some(Self::Unavailable(id)),
             _ => None,
         }
@@ -32,14 +41,22 @@ impl MovieCard {
     pub(super) fn enabled(self) -> bool { !matches!(self, Self::Unavailable(_)) }
 
     /// The optional current authenticated inventory must contain exactly this
-    /// item and a sanctioned public thumbnail. Never resolve another account's
-    /// inventory, a name, app-wide artwork, movie URL or a synthesized asset.
+    /// item and a sanctioned public thumbnail. Offline cached cards may use
+    /// only their verified current-frame cached thumbnail receipt. Never
+    /// resolve another account's inventory, a movie URL, or a network fetch.
     fn art(self, inventory: Option<&[model::ProfileItemChoice]>) -> Option<String> {
-        let id = match self {
+        let (id, offline_hash) = match self {
             Self::Default => return None,
-            Self::Owned(id) | Self::Unavailable(id) => id,
+            Self::Owned(id) | Self::Unavailable(id) => (id, None),
+            Self::OwnedCached(id, status, hash) => {
+                (id, (status == CacheStatus::Downloaded).then_some(hash))
+            }
         };
-        let mut matching = inventory?.iter().filter(|item| item.id == id);
+        let Some(inventory) = inventory else {
+            let public = offline_hash.and_then(|hash| owned_cache::lookup_offline_thumbnail(id, hash))?;
+            return Some(format!("{}{public}", crate::image_cache::CACHED_ART_PREFIX));
+        };
+        let mut matching = inventory.iter().filter(|item| item.id == id);
         let item = matching.next()?;
         if matching.next().is_some() { return None; }
         // This is the exact public poster from the live owned receipt. The
@@ -50,7 +67,7 @@ impl MovieCard {
     }
 
     pub(super) fn id(self) -> Option<u64> {
-        match self { Self::Default => None, Self::Owned(id) | Self::Unavailable(id) => Some(id) }
+        match self { Self::Default => None, Self::Owned(id) | Self::OwnedCached(id, _, _) | Self::Unavailable(id) => Some(id) }
     }
 
     pub(super) fn note(self, status: crate::bigpicture::startup_movie::CardSourceStatus) -> String {
@@ -58,10 +75,16 @@ impl MovieCard {
         if self == Self::Default {
             return t!("Default").into();
         }
-        let status = match status {
-            CardSourceStatus::Unknown => t!("Download status unknown"),
-            CardSourceStatus::Missing => t!("Unavailable: no verified playable startup movie."),
-            CardSourceStatus::RecentFailure(_) => t!("Could not play startup movie."),
+        let status: String = match (self, status) {
+            (_, CardSourceStatus::RecentFailure(_)) => t!("Could not play startup movie.").into(),
+            (Self::Unavailable(_), _) | (_, CardSourceStatus::Missing) => t!("Unavailable: no verified playable startup movie.").into(),
+            (Self::OwnedCached(_, cached, _), CardSourceStatus::Unknown) => match cached {
+                CacheStatus::Downloaded => t!("Downloaded").into(),
+                CacheStatus::Downloading => t!("Downloading").into(),
+                CacheStatus::Failed => t!("Download failed").into(),
+                CacheStatus::NotDownloaded => i18n::steam_loc_or("#Settings_Customization_StartupVideo_NotDownloaded", t!("Not downloaded")),
+            },
+            (_, CardSourceStatus::Unknown) => t!("Download status unknown").into(),
         };
         format!("{} · {}", i18n::steam_loc_or(
             "#Settings_Customization_StartupVideo_Type_PointsShop", "From Points Shop"), status)
@@ -330,6 +353,54 @@ fn paint_fitted(p: &Painter, bounds: Rect, tex: Option<egui::load::SizedTexture>
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn w52_m27q_movie_cards_reflect_real_cache_states_and_offline_cached_art() {
+        owned_cache::clear_card_readouts();
+        let key = "startup-movie-0123456789abcdef-select-7";
+        let other_key = "startup-movie-fedcba9876543210-select-7";
+        let thumb = "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/poster.png";
+
+        // Without a published readout, status remains honestly unknown.
+        let unknown = MovieCard::from_key(key).unwrap();
+        assert_eq!(unknown, MovieCard::Owned(7));
+        assert!(unknown.note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown).contains(t!("Download status unknown")));
+        assert!(unknown.art(None).is_none());
+
+        for (status, expected_fragment) in [
+            (
+                CacheStatus::NotDownloaded,
+                i18n::steam_loc_or(
+                    "#Settings_Customization_StartupVideo_NotDownloaded",
+                    t!("Not downloaded"),
+                ),
+            ),
+            (CacheStatus::Downloading, t!("Downloading").to_owned()),
+            (CacheStatus::Downloaded, t!("Downloaded").to_owned()),
+            (CacheStatus::Failed, t!("Download failed").to_owned()),
+        ] {
+            owned_cache::clear_card_readouts();
+            owned_cache::publish_card_readout(
+                key.to_owned(),
+                7,
+                status,
+                (status == CacheStatus::Downloaded).then(|| thumb.to_owned()),
+            );
+            let card = MovieCard::from_key(key).unwrap();
+            assert!(card.enabled());
+            assert!(card.note(crate::bigpicture::startup_movie::CardSourceStatus::Unknown).contains(expected_fragment.as_str()));
+            assert_eq!(MovieCard::from_key(other_key), Some(MovieCard::Owned(7)));
+            if status == CacheStatus::Downloaded {
+                let offline_art = card.art(None).expect("cached offline poster");
+                assert!(offline_art.starts_with(crate::image_cache::CACHED_ART_PREFIX));
+                assert!(offline_art.ends_with("/items/42/poster.png"));
+            } else {
+                assert!(card.art(None).is_none());
+            }
+        }
+        owned_cache::clear_card_readouts();
+        assert_eq!(MovieCard::from_key(key), Some(MovieCard::Owned(7)));
+    }
 
     #[test]
     fn w52_m27i_intro_paints_title_help_and_status_in_separate_measured_lanes() {

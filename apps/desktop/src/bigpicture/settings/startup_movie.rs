@@ -1,10 +1,15 @@
-//! Settings-side startup movie controls. Only the authenticated current
-//! inventory and the existing preview handoff are authority; this module
-//! never fetches, stores, decodes or invents media.
+//! Settings-side startup movie controls. Authority comes strictly from the
+//! current authenticated inventory (or this owner's verified local cache while
+//! offline) and the shared preview handoff; on-demand caching delegates to the
+//! managed `startup_movie::owned_cache` module.
 
 use super::*;
+use crate::bigpicture::startup_movie::owned_cache::{
+    self, AssetSpec, CacheStatus, LoginScope, VerifiedClip,
+};
 use model::ProfileItemChoice;
 use std::cell::Cell;
+use std::collections::HashMap;
 
 const REQUEST_WAIT: f64 = 15.0;
 
@@ -17,7 +22,7 @@ struct Scope {
 }
 
 impl Scope {
-    fn capture(bp: &BigPicture, f: &Frame<'_>) -> Option<Self> {
+    fn capture_authenticated(bp: &BigPicture, f: &Frame<'_>) -> Option<(Self, bool)> {
         let state = &f.app.state;
         (listed_dropdown_root(bp)
             && bp.settings.section == APPEARANCE
@@ -27,19 +32,28 @@ impl Scope {
             && !f.app.exiting
             && state.account != "demo"
             && state.phase == client::state::Phase::LoggedIn
-            && state.online()
             && state.steam_id != 0
             && state.launch_epoch != 0)
-            .then_some(Self {
-                owner: state.steam_id,
-                epoch: state.launch_epoch,
-                visit: bp.page_focus_epoch,
-                since: bp.page_since.to_bits(),
-            })
+            .then_some((
+                Self {
+                    owner: state.steam_id,
+                    epoch: state.launch_epoch,
+                    visit: bp.page_focus_epoch,
+                    since: bp.page_since.to_bits(),
+                },
+                state.online(),
+            ))
     }
 
     fn login(self) -> (u64, u64) {
         (self.owner, self.epoch)
+    }
+
+    fn login_scope(self) -> LoginScope {
+        LoginScope {
+            owner: self.owner,
+            epoch: self.epoch,
+        }
     }
 
     fn key(self, witness: Id, control: &str) -> String {
@@ -50,9 +64,20 @@ impl Scope {
     }
 
     fn current(self, bp: &BigPicture, f: &Frame<'_>, ctx: &egui::Context) -> bool {
+        self.current_for(true, bp, f, ctx)
+    }
+
+    fn current_for(
+        self,
+        online_required: bool,
+        bp: &BigPicture,
+        f: &Frame<'_>,
+        ctx: &egui::Context,
+    ) -> bool {
         !ctx.will_discard()
             && super::super::super::handoff::focused(ctx)
-            && Self::capture(bp, f) == Some(self)
+            && Self::capture_authenticated(bp, f)
+                .is_some_and(|(now, online)| now == self && online == online_required)
     }
 }
 
@@ -311,6 +336,32 @@ impl Catalog {
         }
     }
 
+    fn from_offline_clips(clips: &[VerifiedClip]) -> Self {
+        let mut rows: Vec<OwnedRow> = Vec::new();
+        for clip in clips {
+            if clip.item_id == 0 || rows.iter().any(|r| r.id == clip.item_id) {
+                continue;
+            }
+            let playable = clip.format.local_player_supported().then(|| MovieIdentity {
+                id: clip.item_id,
+                app: clip.app_id,
+                url: clip.source_url.clone(),
+            });
+            rows.push(OwnedRow {
+                id: clip.item_id,
+                name: clip.name.clone(),
+                playable,
+                thumbnail: clip.thumbnail.clone(),
+            });
+        }
+        rows.sort_by_key(|row| (row.playable.is_none(), row.id));
+        Self {
+            available: true,
+            generation: 0,
+            rows,
+        }
+    }
+
     fn current(state: &client::State) -> Self {
         // C05's real owner/epoch/armed/online receipt. The generic cached
         // ProfileEdit may contain unrelated data and is not a freshness proof.
@@ -325,6 +376,14 @@ impl Catalog {
             self.rows.clear();
         }
         self
+    }
+
+    fn current_for(scope: Scope, online: bool, state: &client::State) -> Self {
+        if online {
+            Self::current(state).for_gate(LOAD.with(Cell::get), scope.login())
+        } else {
+            Self::from_offline_clips(&owned_cache::offline_catalog(scope.login_scope()))
+        }
     }
 
     fn identity(&self, id: u64) -> Option<&MovieIdentity> {
@@ -476,6 +535,21 @@ enum Change {
     Resume(bool),
 }
 
+fn still_current_catalog(
+    scope: Scope,
+    expected: Id,
+    online: bool,
+    bp: &BigPicture,
+    f: &Frame<'_>,
+    ctx: &egui::Context,
+) -> Option<Catalog> {
+    if !scope.current_for(online, bp, f, ctx) {
+        return None;
+    }
+    let catalog = Catalog::current_for(scope, online, &f.app.state);
+    (catalog.stamp() == expected).then_some(catalog)
+}
+
 fn still_current(
     scope: Scope,
     expected: Id,
@@ -483,11 +557,7 @@ fn still_current(
     f: &Frame<'_>,
     ctx: &egui::Context,
 ) -> Option<Catalog> {
-    if !scope.current(bp, f, ctx) {
-        return None;
-    }
-    let catalog = Catalog::current(&f.app.state).for_gate(LOAD.with(Cell::get), scope.login());
-    (catalog.stamp() == expected).then_some(catalog)
+    still_current_catalog(scope, expected, true, bp, f, ctx)
 }
 
 fn preview_admitted(
@@ -507,9 +577,15 @@ fn changed_notice(f: &mut Frame<'_>) {
     ));
 }
 
-fn change_act(scope: Scope, stamp: Id, observed: Selection, change: Change) -> Act {
+fn change_act_for(
+    scope: Scope,
+    stamp: Id,
+    observed: Selection,
+    online: bool,
+    change: Change,
+) -> Act {
     act(move |bp, f, ctx| {
-        let Some(catalog) = still_current(scope, stamp, bp, f, ctx) else {
+        let Some(catalog) = still_current_catalog(scope, stamp, online, bp, f, ctx) else {
             changed_notice(f);
             return;
         };
@@ -523,6 +599,73 @@ fn change_act(scope: Scope, stamp: Id, observed: Selection, change: Change) -> A
         } else {
             changed_notice(f);
         }
+    })
+}
+
+fn row_asset_spec(owner: u64, item: &MovieIdentity, name: &str, thumbnail: Option<&str>) -> Option<AssetSpec> {
+    AssetSpec::from_parts(owner, item.id, item.app, &item.url, name, thumbnail)
+}
+
+fn select_movie_act(
+    scope: Scope,
+    stamp: Id,
+    observed: Selection,
+    item: MovieIdentity,
+    online: bool,
+) -> Act {
+    act(move |bp, f, ctx| {
+        let Some(catalog) = still_current_catalog(scope, stamp, online, bp, f, ctx) else {
+            changed_notice(f);
+            return;
+        };
+        if Selection::read(f) != observed {
+            changed_notice(f);
+            return;
+        }
+        if let Some(next) = observed.next(scope.owner, &catalog, &Change::Choose(Some(item.clone()))) {
+            next.apply(f);
+            ctx.request_repaint();
+        } else {
+            changed_notice(f);
+        }
+    })
+}
+
+fn cache_download_act(
+    scope: Scope,
+    stamp: Id,
+    item: MovieIdentity,
+    name: String,
+    thumbnail: Option<String>,
+) -> Act {
+    act(move |bp, f, ctx| {
+        if !still_current(scope, stamp, bp, f, ctx).is_some_and(|catalog| catalog.admits(&item)) {
+            changed_notice(f);
+            return;
+        }
+        if let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) {
+            owned_cache::request_download(f.app._rt.handle(), ctx, scope.login_scope(), spec);
+        }
+        ctx.request_repaint();
+    })
+}
+
+fn cache_cancel_act(
+    scope: Scope,
+    stamp: Id,
+    item: MovieIdentity,
+    name: String,
+    thumbnail: Option<String>,
+) -> Act {
+    act(move |bp, f, ctx| {
+        if !still_current(scope, stamp, bp, f, ctx).is_some_and(|catalog| catalog.admits(&item)) {
+            changed_notice(f);
+            return;
+        }
+        if let Some(spec) = row_asset_spec(scope.owner, &item, &name, thumbnail.as_deref()) {
+            owned_cache::cancel_download(scope.login_scope(), &spec.key());
+        }
+        ctx.request_repaint();
     })
 }
 
@@ -651,23 +794,60 @@ fn reduced_motion_preview_note() -> String {
     format!("{} · {}: {}", t!("Off"), t!("Reduce Motion"), t!("On"))
 }
 
+#[cfg(test)]
 fn append_movie_cards(
     out: &mut Vec<Row>, scope: Scope, stamp: Id, observed: Selection, current: Selection,
     catalog: &Catalog,
+) {
+    append_movie_cards_with_cache(
+        out,
+        scope,
+        stamp,
+        observed,
+        current,
+        catalog,
+        true,
+        &HashMap::new(),
+    );
+}
+
+fn append_movie_cards_with_cache(
+    out: &mut Vec<Row>,
+    scope: Scope,
+    stamp: Id,
+    observed: Selection,
+    current: Selection,
+    catalog: &Catalog,
+    online: bool,
+    cache_statuses: &HashMap<u64, CacheStatus>,
 ) {
     // Selection actions keep the rendered catalog fence. Preview actions
     // instead recheck the actual movie, not the whole inventory snapshot.
     for row in &catalog.rows {
         if let Some(item) = &row.playable {
+            let select_key = row.key(scope, "select");
+            let status = cache_statuses.get(&row.id).copied();
+            if let Some(status) = status {
+                let offline_thumb = (!online && status == CacheStatus::Downloaded)
+                    .then(|| row.thumbnail.clone())
+                    .flatten();
+                owned_cache::publish_card_readout(select_key.clone(), row.id, status, offline_thumb);
+            }
             out.push(row_button(
-                row.key(scope, "select"),
+                select_key,
                 icons::PLAY,
                 row.name.clone(),
                 // The verified remembered choice stays checked while the
                 // separate Shuffle toggle controls playback. A missing item
                 // or a different login never receives a check.
                 current.id == row.id,
-                change_act(scope, stamp, observed, Change::Choose(Some(item.clone()))),
+                select_movie_act(
+                    scope,
+                    stamp,
+                    observed,
+                    item.clone(),
+                    online,
+                ),
             ));
             // Each real owned playable card has its own explicit preview.
             // Preview does not select the card or change launch/shuffle/wake.
@@ -680,11 +860,11 @@ fn append_movie_cards(
                     format!("{} · {}", t!("Preview startup movie"), row.name),
                     false,
                     act(move |bp, f, ctx| {
-                        if !scope.current(bp, f, ctx)
+                        if !scope.current_for(online, bp, f, ctx)
                             || !preview_admitted(
                                 observed,
                                 Selection::read(f),
-                                &Catalog::current(&f.app.state).for_gate(LOAD.with(Cell::get), scope.login()),
+                                &Catalog::current_for(scope, online, &f.app.state),
                                 &item,
                             )
                         {
@@ -717,6 +897,56 @@ fn append_movie_cards(
                         ctx.request_repaint();
                     }),
                 ));
+            }
+            if online {
+                match status {
+                    Some(CacheStatus::NotDownloaded) => {
+                        out.push(row_button(
+                            row.key(scope, "cache-download"),
+                            icons::DOWNLOAD,
+                            format!("{} · {}", t!("Download"), row.name),
+                            false,
+                            cache_download_act(
+                                scope,
+                                stamp,
+                                item.clone(),
+                                row.name.clone(),
+                                row.thumbnail.clone(),
+                            ),
+                        ));
+                    }
+                    Some(CacheStatus::Downloading) => {
+                        out.push(row_button(
+                            row.key(scope, "cache-cancel"),
+                            icons::X,
+                            format!("{} · {}", t!("Cancel"), row.name),
+                            false,
+                            cache_cancel_act(
+                                scope,
+                                stamp,
+                                item.clone(),
+                                row.name.clone(),
+                                row.thumbnail.clone(),
+                            ),
+                        ));
+                    }
+                    Some(CacheStatus::Failed) => {
+                        out.push(row_button(
+                            row.key(scope, "cache-retry"),
+                            icons::REFRESH,
+                            format!("{} · {}", t!("Retry"), row.name),
+                            false,
+                            cache_download_act(
+                                scope,
+                                stamp,
+                                item.clone(),
+                                row.name.clone(),
+                                row.thumbnail.clone(),
+                            ),
+                        ));
+                    }
+                    Some(CacheStatus::Downloaded) | None => {}
+                }
             }
         } else {
             // Same semantic card identity, but no action. The production
@@ -957,10 +1187,12 @@ fn append_online_movie_rows(
     now: f64,
     retry_wait: Option<std::time::Duration>,
     reduced_motion: bool,
+    online: bool,
+    cache_statuses: &HashMap<u64, CacheStatus>,
 ) {
     out.push(info(
         heading,
-        movie_intro_copy(catalog_intro_status(catalog, stamp, gate, now)),
+        movie_intro_copy(if online { catalog_intro_status(catalog, stamp, gate, now) } else { Some(t!("Offline")) }),
     ));
     let current = observed.effective(scope.owner, catalog);
     let mode = observed.launch_mode(current, catalog.available);
@@ -989,7 +1221,7 @@ fn append_online_movie_rows(
         &shuffle_note,
         shuffle_on,
         can_toggle_shuffle,
-        change_act(scope, stamp, observed, Change::Shuffle(!shuffle_on)),
+        change_act_for(scope, stamp, observed, online, Change::Shuffle(!shuffle_on)),
     ));
     out.push(toggle_enabled(
         fixed_movie_control_key(scope, "resume"),
@@ -997,7 +1229,7 @@ fn append_online_movie_rows(
         &resume_note,
         observed.owner == scope.owner && observed.resume,
         can_resume,
-        change_act(scope, stamp, observed, Change::Resume(!current.resume)),
+        change_act_for(scope, stamp, observed, online, Change::Resume(!current.resume)),
     ));
 
     out.push(row_button(
@@ -1005,7 +1237,7 @@ fn append_online_movie_rows(
         icons::PLAY,
         loc("#Settings_Customization_StartupVideo_Default", "Startup"),
         mode == LaunchMode::Default,
-        change_act(scope, stamp, observed, Change::Choose(None)),
+        change_act_for(scope, stamp, observed, online, Change::Choose(None)),
     ));
     if mode == LaunchMode::Fallback || retry_wait.is_some() {
         out.push(info(
@@ -1013,7 +1245,7 @@ fn append_online_movie_rows(
             t!("Your saved startup movie is unavailable. Using the default for now."),
         ));
     }
-    if !catalog.available && gate.may_retry(now) {
+    if online && !catalog.available && gate.may_retry(now) {
         out.push(row_button(
             scope.key(stamp, "retry"),
             icons::REFRESH,
@@ -1031,8 +1263,8 @@ fn append_online_movie_rows(
     if ready && reduced_motion {
         out.push(info(t!("Preview startup movie"), reduced_motion_preview_note()));
     }
-    append_movie_cards(out, scope, stamp, observed, current, catalog);
-    if catalog.needs_available_refresh(observed, scope.owner) {
+    append_movie_cards_with_cache(out, scope, stamp, observed, current, catalog, online, cache_statuses);
+    if online && catalog.needs_available_refresh(observed, scope.owner) {
         // A received inventory can still lack a currently verified resource.
         // Offer an actual bounded re-read, not a fake download or a passive
         // card that silently changes the saved preference.
@@ -1049,11 +1281,16 @@ fn append_online_movie_rows(
 }
 
 pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) -> Vec<Row> {
+    owned_cache::clear_card_readouts();
     if bp.settings.steam_theme_nav.is_open() {
         return Vec::new();
     }
     let heading = loc("#Settings_Customization_StartupVideo", "Startup Movie");
-    let Some(scope) = Scope::capture(bp, f) else {
+    let captured = Scope::capture_authenticated(bp, f);
+    let offline = captured.filter(|(_, online)| !*online).map(|(scope, _)| {
+        Catalog::from_offline_clips(&owned_cache::offline_catalog(scope.login_scope()))
+    });
+    let Some((scope, online)) = captured.filter(|_| !offline.as_ref().is_some_and(|c| c.rows.is_empty())) else {
         reset_load_if_logged_out(f);
         let unavailable = t!("This page needs a connection to Steam.");
         let mut out = vec![info(heading, movie_intro_copy(Some(unavailable)))];
@@ -1072,19 +1309,27 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
             None,crate::bigpicture::screen_saver::ShotView::default());
         return out;
     };
-    let catalog = Catalog::current(&f.app.state);
-    let stamp = catalog.stamp();
-    let reply = MovieReply::observe(&f.app.state);
-    let gate = drive_catalog_load(
-        scope,
-        ctx.cumulative_frame_nr(),
-        catalog.available,
-        stamp,
-        reply,
-        f,
-        ctx,
-    );
-    let catalog = catalog.for_gate(gate, scope.login());
+    let (catalog, gate) = if let Some(catalog) = offline {
+        (catalog, LoadGate::default())
+    } else {
+        let received = Catalog::current(&f.app.state);
+        let gate = drive_catalog_load(scope, ctx.cumulative_frame_nr(), received.available,
+            received.stamp(), MovieReply::observe(&f.app.state), f, ctx);
+        (received.for_gate(gate, scope.login()), gate)
+    };
+    let mut cache_statuses = HashMap::new();
+    if catalog.available {
+        for row in &catalog.rows {
+            if let Some(item) = &row.playable &&
+                let Some(spec) = row_asset_spec(scope.owner, item, &row.name, row.thumbnail.as_deref()) {
+                if !online {
+                    cache_statuses.insert(row.id, CacheStatus::Downloaded);
+                } else if let Some(status) = owned_cache::status_of(scope.login_scope(), &spec) {
+                    cache_statuses.insert(row.id, status);
+                }
+            }
+        }
+    }
     let stamp = catalog.stamp();
     let observed = Selection::read(f);
     let current = observed.effective(scope.owner, &catalog);
@@ -1113,14 +1358,35 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
         f.now,
         retry_wait,
         crate::bigpicture::paint::is_reduced_motion_ctx(ctx),
+        online, &cache_statuses,
     );
-    append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
+    if online || (bp.is_steam_skin() && !bp.in_game()) {
+        append_theme_points_rows(&mut out, ThemePointsKind::StartupMovie, bp, f, ctx);
+    }
 
-    let recent_owner=crate::bigpicture::screen_saver::RecentArtOwner::current(&f.app.state);
-    let shot_owner=crate::bigpicture::screen_saver::ShotOwner::current(&f.app.state);
-    append_saver_rows(&mut out, Some(scope), crate::bigpicture::screen_saver::native_source_available(),
-        recent_owner, crate::bigpicture::screen_saver::recent_art_view(recent_owner),
-        shot_owner,crate::bigpicture::screen_saver::shot_view(shot_owner));
+    if online {
+        let recent_owner = crate::bigpicture::screen_saver::RecentArtOwner::current(&f.app.state);
+        let shot_owner = crate::bigpicture::screen_saver::ShotOwner::current(&f.app.state);
+        append_saver_rows(
+            &mut out,
+            Some(scope),
+            crate::bigpicture::screen_saver::native_source_available(),
+            recent_owner,
+            crate::bigpicture::screen_saver::recent_art_view(recent_owner),
+            shot_owner,
+            crate::bigpicture::screen_saver::shot_view(shot_owner),
+        );
+    } else {
+        append_saver_rows(
+            &mut out,
+            None,
+            crate::bigpicture::screen_saver::native_source_available(),
+            None,
+            crate::bigpicture::screen_saver::RecentArtView::default(),
+            None,
+            crate::bigpicture::screen_saver::ShotView::default(),
+        );
+    }
     out
 }
 
@@ -1128,6 +1394,152 @@ pub(super) fn rows(bp: &mut BigPicture, f: &mut Frame<'_>, ctx: &egui::Context) 
 mod tests {
     use super::*;
     use crate::test_textures::FrameTextures;
+
+    #[test]
+    fn w52_m27q_cards_emit_real_cache_actions_and_preserve_preview_and_unavailable_rows() {
+        owned_cache::clear_card_readouts();
+        let scope = Scope { owner: 11, epoch: 2, visit: 5, since: 0 };
+        let saved = Selection { owner: 11, id: 9, shuffle: false, resume: true };
+        let mut catalog = synthetic_catalog();
+        catalog.rows.push(OwnedRow {
+            id: 14,
+            name: "Missing Source".into(),
+            playable: None,
+            thumbnail: None,
+        });
+        let stamp = catalog.stamp();
+        let current = saved.effective(scope.owner, &catalog);
+        let select_key = catalog.rows[0].key(scope, "select");
+        let preview_key = catalog.rows[0].key(scope, "preview");
+        let unavailable_key = catalog.rows[1].key(scope, "unavailable");
+
+        let collect = |online: bool, status: Option<CacheStatus>| {
+            owned_cache::clear_card_readouts();
+            let mut statuses = HashMap::new();
+            if let Some(status) = status {
+                statuses.insert(9, status);
+            }
+            let mut out = Vec::new();
+            append_movie_cards_with_cache(
+                &mut out, scope, stamp, saved, current, &catalog, online, &statuses,
+            );
+            out.into_iter()
+                .map(|row| match row {
+                    Row::Button { key, checked, .. } => (key, checked),
+                    _ => panic!("unexpected row kind"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        // NotDownloaded -> select + preview + cache-download + passive unavailable
+        let not_dl = collect(true, Some(CacheStatus::NotDownloaded));
+        assert_eq!(
+            not_dl,
+            vec![
+                (select_key.clone(), true),
+                (preview_key.clone(), false),
+                (catalog.rows[0].key(scope, "cache-download"), false),
+                (unavailable_key.clone(), false),
+            ]
+        );
+        assert_eq!(
+            owned_cache::lookup_card_status(&select_key).map(|(s, _)| s),
+            Some(CacheStatus::NotDownloaded)
+        );
+
+        // Downloading -> select + preview + cache-cancel + passive unavailable; select/preview IDs unchanged
+        let downloading = collect(true, Some(CacheStatus::Downloading));
+        assert_eq!(
+            downloading,
+            vec![
+                (select_key.clone(), true),
+                (preview_key.clone(), false),
+                (catalog.rows[0].key(scope, "cache-cancel"), false),
+                (unavailable_key.clone(), false),
+            ]
+        );
+        assert_eq!(
+            owned_cache::lookup_card_status(&select_key).map(|(s, _)| s),
+            Some(CacheStatus::Downloading)
+        );
+
+        // Failed -> select + preview + cache-retry + passive unavailable; select/preview IDs unchanged
+        let failed = collect(true, Some(CacheStatus::Failed));
+        assert_eq!(
+            failed,
+            vec![
+                (select_key.clone(), true),
+                (preview_key.clone(), false),
+                (catalog.rows[0].key(scope, "cache-retry"), false),
+                (unavailable_key.clone(), false),
+            ]
+        );
+        assert_eq!(
+            owned_cache::lookup_card_status(&select_key).map(|(s, _)| s),
+            Some(CacheStatus::Failed)
+        );
+
+        // Downloaded -> select + preview + passive unavailable (no extra cache action row)
+        let downloaded = collect(true, Some(CacheStatus::Downloaded));
+        assert_eq!(
+            downloaded,
+            vec![
+                (select_key.clone(), true),
+                (preview_key.clone(), false),
+                (unavailable_key.clone(), false),
+            ]
+        );
+        assert_eq!(
+            owned_cache::lookup_card_status(&select_key).map(|(s, _)| s),
+            Some(CacheStatus::Downloaded)
+        );
+
+        // Offline mode emits zero download/retry/cancel rows even if status were non-downloaded.
+        let offline = collect(false, Some(CacheStatus::NotDownloaded));
+        assert_eq!(
+            offline,
+            vec![
+                (select_key.clone(), true),
+                (preview_key.clone(), false),
+                (unavailable_key, false),
+            ]
+        );
+        owned_cache::clear_card_readouts();
+    }
+
+    #[test]
+    fn w52_m27q_offline_catalog_builds_from_verified_owner_clips_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let alice = LoginScope::new(11, 1).unwrap();
+        let bob = LoginScope::new(22, 1).unwrap();
+        let spec = AssetSpec::from_parts(
+            11,
+            9,
+            42,
+            "items/42/offline_clip.mp4",
+            "Offline Intro",
+            Some("items/42/poster.png"),
+        )
+        .unwrap();
+        owned_cache::commit_verified_bytes(dir.path(), &spec, &owned_cache::synthetic_mp4(0x66))
+            .unwrap();
+
+        let alice_clips = owned_cache::scan_offline_clips(dir.path(), alice.owner);
+        let bob_clips = owned_cache::scan_offline_clips(dir.path(), bob.owner);
+        assert_eq!(alice_clips.len(), 1);
+        assert!(bob_clips.is_empty());
+
+        let catalog = Catalog::from_offline_clips(&alice_clips);
+        assert!(catalog.available);
+        assert_eq!(catalog.rows.len(), 1);
+        assert_eq!(catalog.rows[0].id, 9);
+        assert_eq!(catalog.rows[0].name, "Offline Intro");
+        assert_eq!(
+            catalog.rows[0].playable.is_some(),
+            alice_clips[0].format.local_player_supported()
+        );
+        assert!(catalog.rows[0].thumbnail.as_deref().is_some_and(|u| u.ends_with("/items/42/poster.png")));
+    }
 
     #[test]
     fn w52_saver_source_projection_does_not_invent_writers_or_screenshot_access() {
@@ -2128,6 +2540,7 @@ mod tests {
                 now,
                 None,
                 false,
+                true, &HashMap::new(),
             );
             // Row 0: single authoritative intro carries status once.
             let Row::Info { value: intro_value, .. } = &rows[0] else {
