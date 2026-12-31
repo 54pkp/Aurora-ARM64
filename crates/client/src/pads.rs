@@ -70,20 +70,58 @@ impl NativeTouchCapabilities {
             && if side==2{self.single}else{self.paired}
     }
 }
-type NativeTouchSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,NativeTouchCapabilities)>);
+/// Passive topology readback, distinct from the per-source action gates.
+/// ConfirmedAbsent requires an independent complete zero-surface witness.
+/// An empty SDL sample alone is not such a witness (zero may be an error).
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub enum NativeTouchSurfaceEvidence {
+    #[default]
+    Unverified,
+    ConfirmedAbsent,
+    Present,
+}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct NativeTouchReadout {
+    capabilities:NativeTouchCapabilities,
+    surface:NativeTouchSurfaceEvidence,
+}
+impl NativeTouchReadout {
+    fn from_capabilities(capabilities:NativeTouchCapabilities)->Self {
+        // Preserve the existing proved side admission, including incomplete
+        // individual contact/button queries. Never infer confirmed absence
+        // from a zero/default/failed or non-side-addressable SDL sample.
+        let surface=if capabilities.single ^ capabilities.paired {
+            NativeTouchSurfaceEvidence::Present
+        }else{NativeTouchSurfaceEvidence::Unverified};
+        Self{capabilities,surface}
+    }
+    pub fn capabilities(self)->NativeTouchCapabilities{self.capabilities}
+    pub fn surface(self)->NativeTouchSurfaceEvidence{self.surface}
+}
+type NativeTouchSnapshot=(ActionDeviceInstant,Vec<(NativeEndpoint,NativeTouchReadout)>);
 static NATIVE_TOUCH_ENDPOINTS:OnceLock<Mutex<NativeTouchSnapshot>>=OnceLock::new();
 fn publish_native_touch_endpoints(now:ActionDeviceInstant,devices:Vec<(NativeEndpoint,NativeTouchCapabilities)>){
-    *NATIVE_TOUCH_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,devices);
+    let readouts=devices.into_iter().map(|(endpoint,caps)|(endpoint,NativeTouchReadout::from_capabilities(caps))).collect();
+    *NATIVE_TOUCH_ENDPOINTS.get_or_init(||Mutex::new((now,vec![]))).lock().unwrap_or_else(|e|e.into_inner())=(now,readouts);
+}
+fn current_native_touch_readout(endpoint:&NativeEndpoint,now:ActionDeviceInstant,
+    roster:&NativeEndpointSnapshot,proof:&NativeTouchSnapshot)->Option<NativeTouchReadout>{
+    if now.checked_duration_since(roster.0)?>ActionDeviceDuration::from_millis(250)
+        || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint)
+        || proof.0!=roster.0 || now.checked_duration_since(proof.0)?>ActionDeviceDuration::from_millis(250){return None;}
+    let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
+    let (one,readout)=matches.next()?;
+    (one==endpoint && matches.next().is_none()).then_some(*readout)
+}
+pub fn native_touch_readout(endpoint:&NativeEndpoint)->Option<NativeTouchReadout>{
+    let roster=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
+    let proof=NATIVE_TOUCH_ENDPOINTS.get()?.try_lock().ok()?;
+    current_native_touch_readout(endpoint,ActionDeviceInstant::now(),&roster,&proof)
 }
 pub fn native_touch_capabilities(endpoint:&NativeEndpoint)->Option<NativeTouchCapabilities>{
-    let roster=NATIVE_ENDPOINTS.get()?.try_lock().ok()?;
-    if roster.0.elapsed()>ActionDeviceDuration::from_millis(250)
-        || unique_native_endpoint(&roster.1,endpoint.id(),Some(endpoint.generation()))!=Some(endpoint){return None;}
-    let proof=NATIVE_TOUCH_ENDPOINTS.get()?.try_lock().ok()?;
-    if proof.0!=roster.0 || proof.0.elapsed()>ActionDeviceDuration::from_millis(250){return None;}
-    let mut matches=proof.1.iter().filter(|(e,_)|e.id()==endpoint.id() || e.generation()==endpoint.generation());
-    let (one,caps)=matches.next()?;
-    (one==endpoint && matches.next().is_none()).then_some(*caps)
+    // The existing source/contact/click writer/configuration gate still sees
+    // exactly the original capabilities, never a display-only zero reason.
+    native_touch_readout(endpoint).map(NativeTouchReadout::capabilities)
 }
 // A zero SDL axis sample is not capability evidence. Publish each actual
 // side from the same physical connection roster; do not infer from model/name.
@@ -4073,8 +4111,16 @@ fn w52_touch_sources_probe_count_click_slots_and_failed_sample(){
     single.click[2]=true;assert!(single.supports(S::SinglePadClick));
     assert_eq!(sdl_dyn::native_touch_layout(Some(2),true).1,&[(0,0,20),(1,1,21)]);
     for count in [None,Some(-1),Some(0),Some(2),Some(3)]{
-        assert!(sdl_dyn::native_touch_layout(count,false).1.is_empty());
+        let (caps,sides)=sdl_dyn::native_touch_layout(count,false);
+        assert!(sides.is_empty());
+        let readout=NativeTouchReadout::from_capabilities(caps);
+        assert_eq!(readout.surface(),NativeTouchSurfaceEvidence::Unverified,
+            "raw zero, missing, failed or not side-addressable is not a proved absence");
+        assert_eq!(readout.capabilities(),caps);
     }
+    assert_eq!(NativeTouchReadout::from_capabilities(single).surface(),NativeTouchSurfaceEvidence::Present);
+    assert_eq!(NativeTouchReadout::from_capabilities(sdl_dyn::native_touch_layout(Some(2),true).0).surface(),
+        NativeTouchSurfaceEvidence::Present);
     assert!(sdl_dyn::native_touch_contact(0,|_|Some((false,0.0,0.0))).is_none());
     assert!(sdl_dyn::native_touch_contact(2,|i|(i==0).then_some((true,0.1,0.5))).is_none());
     assert!(sdl_dyn::native_touch_contact(1,|_|Some((true,f32::NAN,0.5))).is_none());
@@ -4084,6 +4130,44 @@ fn w52_touch_sources_probe_count_click_slots_and_failed_sample(){
         (0.0,0.5,S::SinglePadLeft),(1.0,0.5,S::SinglePadRight)]{
         let p=TouchpadFinger{down:true,click:true,x,y};
         assert_eq!(touch_bits(2,p),source.bit()|S::SinglePadTouch.bit()|S::SinglePadClick.bit());
+    }
+}
+
+#[test]
+fn w53_touch_readout_exact_roster_keeps_verified_topology_and_unproven_zero_separate(){
+    use NativeTouchSurfaceEvidence as E;
+    let now=ActionDeviceInstant::now();
+    let ms=ActionDeviceDuration::from_millis;
+    let a=NativeEndpoint{id:"same-model-a".into(),generation:7,vendor:1,product:2,epoch:"fixture".into(),gyro_source:None};
+    let b=NativeEndpoint{id:"same-model-b".into(),generation:8,..a.clone()};
+    let paired=NativeTouchCapabilities{paired:true,contact:[true,true,false],click:[true,true,false],..Default::default()};
+    let positive=NativeTouchReadout::from_capabilities(paired);
+    // Independent synthetic complete zero witness, deliberately not the
+    // current SDL producer. Product cannot manufacture this from count=0.
+    let independent_zero=NativeTouchReadout{capabilities:Default::default(),surface:E::ConfirmedAbsent};
+    let unknown=NativeTouchReadout::from_capabilities(Default::default());
+    let roster=(now,vec![a.clone(),b.clone()]);
+    let positive_and_zero=(now,vec![(a.clone(),positive),(b.clone(),independent_zero)]);
+    let exact=|endpoint:&NativeEndpoint,observed:&NativeTouchSnapshot,t|
+        current_native_touch_readout(endpoint,t,&roster,observed);
+    assert_eq!(exact(&a,&positive_and_zero,now),Some(positive));
+    assert_eq!(exact(&b,&positive_and_zero,now),Some(independent_zero));
+    assert_eq!(exact(&b,&positive_and_zero,now+ms(251)),None);
+    assert_eq!(exact(&b,&(now+ms(1),positive_and_zero.1.clone()),now+ms(1)),None);
+    assert_eq!(exact(&b,&(now,vec![(a.clone(),positive)]),now),None);
+    assert_eq!(exact(&b,&(now,vec![(b.clone(),unknown)]),now),Some(unknown));
+    assert_eq!(unknown.surface(),E::Unverified);
+    let replacement=NativeEndpoint{generation:9,..b.clone()};
+    assert_eq!(exact(&replacement,&positive_and_zero,now),None);
+    let wrong_epoch=NativeEndpoint{epoch:"next-fixture".into(),..b.clone()};
+    assert_eq!(exact(&wrong_epoch,&positive_and_zero,now),None);
+    let ambiguous=(now,vec![(b.clone(),independent_zero),(b.clone(),unknown)]);
+    assert_eq!(exact(&b,&ambiguous,now),None);
+    // The existing action-gate projection never obtains a new capability
+    // from negative or unverified evidence.
+    for result in [independent_zero,unknown]{
+        assert!(!result.capabilities().supports(NativeSource::LeftPadTouch));
+        assert!(!result.capabilities().supports_mode(2));
     }
 }
 

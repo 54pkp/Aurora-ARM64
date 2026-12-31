@@ -3810,6 +3810,93 @@ fn native_touch_source_current(endpoint:Option<&NativeEndpoint>,source:NativeSou
     if !client::STANDALONE_ARM{return !source.is_single_pad();}
     endpoint.and_then(client::pads::native_touch_capabilities).is_some_and(|caps|caps.supports(source))
 }
+/// The selected physical endpoint and its co-published capability readout
+/// are presentation inputs only. Do not turn a stale requested endpoint or
+/// an empty/failed sample into a claim that the controller has no surfaces.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum TrackpadAvailability {
+    SelectController,
+    Unverified,
+    ConfirmedAbsent,
+    Present(client::pads::NativeTouchCapabilities),
+}
+impl TrackpadAvailability {
+    fn observe(wanted:bool,selected:bool,
+        observed:Option<(client::pads::NativeTouchSurfaceEvidence,client::pads::NativeTouchCapabilities)>)->Self {
+        use client::pads::NativeTouchSurfaceEvidence as E;
+        if !selected {return if wanted{Self::Unverified}else{Self::SelectController};}
+        match observed{
+            Some((E::ConfirmedAbsent,caps)) if caps==Default::default()=>Self::ConfirmedAbsent,
+            Some((E::Present,caps)) if caps.single ^ caps.paired=>Self::Present(caps),
+            _=>Self::Unverified,
+        }
+    }
+    fn sides(self)->&'static [usize]{
+        match self{
+            Self::Present(caps) if caps.single=>&[2],
+            Self::Present(caps) if caps.paired=>&[1,0],
+            _=>&[],
+        }
+    }
+    fn source_reason(self,source:NativeSource)->Option<&'static str>{
+        match self{
+            Self::Present(caps) if caps.supports(source)=>None,
+            Self::Present(_)=>Some(t!("Trackpad input unavailable")),
+            _=>Some(self.unavailable_reason()),
+        }
+    }
+    fn mode_reason(self,side:usize,layout_reason:Option<&'static str>)->Option<&'static str>{
+        match self{
+            Self::Present(caps) if caps.supports_mode(side)=>layout_reason,
+            Self::Present(_)=>Some(t!("Trackpad input unavailable")),
+            _=>Some(self.unavailable_reason()),
+        }
+    }
+    fn unavailable_reason(self)->&'static str{
+        match self{
+            Self::SelectController=>t!("Select controller"),
+            Self::ConfirmedAbsent=>t!("No trackpads"),
+            Self::Unverified=>t!("Trackpads unverified"),
+            Self::Present(_)=>t!("Trackpad input unavailable"),
+        }
+    }
+}
+
+// The value column may be elided on a narrow layout. In that case keep the
+// original disabled card/gear and provide a measured, scrollable full-width
+// reason underneath. No separate response, focus, sense or action is created.
+fn paint_trackpad_reason_if_narrow(p:&egui::Painter,card:Rect,control:Rect,scale:f32,
+    reason:&str,ink:egui::Color32)->f32{
+    use crate::bigpicture::steam_ui::settings_paint;
+    let text_scale=settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(p.ctx()));
+    if card.width()>=360.0*scale && paint::text_width(p,reason,w::font(20.0*scale*text_scale)) <=
+        (control.width()-40.0*scale).max(0.0) {return 0.0;}
+    let pad=(8.0*scale).min(card.width().max(0.0)*0.1);
+    let width=(card.width()-2.0*pad).max(1.0);
+    let r=paint::wrapped(p,pos2(card.left()+pad,card.bottom()+4.0*scale),reason,
+        w::font(16.0*scale*text_scale),ink,width,usize::MAX);
+    (r.bottom()-card.bottom()).max(0.0)+4.0*scale
+}
+
+fn paint_trackpad_disabled_dropdown(p:&egui::Painter,card:Rect,scale:f32,label:&str,
+    reason:&str,ink:egui::Color32)->f32{
+    cfg_paint::paint_standalone_dropdown_row(p,card,scale,false,label,reason,cfg_paint::ControlVisualState::Disabled);
+    let control=cfg_paint::BindingRowControlLayout::compute(card,scale).standalone_dropdown;
+    paint_trackpad_reason_if_narrow(p,card,control,scale,reason,ink)
+}
+fn paint_trackpad_disabled_binding(p:&egui::Painter,card:Rect,scale:f32,
+    icon:Option<cfg_paint::ConfiguratorIcon>,family:paint::GlyphFamily,label:&str,reason:&str,ink:egui::Color32)->f32 {
+    use cfg_paint::ControlVisualState::Disabled;
+    let controls=cfg_paint::paint_binding_row_card_icon(p,card,scale,false,icon,family,label,reason,false,Disabled,Disabled);
+    paint_trackpad_reason_if_narrow(p,card,controls.primary_btn,scale,reason,ink)
+}
+
+fn retire_disabled_trackpad_focus(focus:&mut crate::bigpicture::focus::Focus, ids:impl IntoIterator<Item=Id>){
+    if ids.into_iter().any(|id|focus.current==Some(id)){
+        focus.take_press();focus.current=None;focus.moved=true;
+    }
+}
+
 fn touch_mode_choices(side:usize)->&'static [NativeTouchMode]{
     use NativeTouchMode::*;
     if side==1{&[Inherit,Directions,RightStick]}else{&[Inherit,Directions]}
@@ -7845,21 +7932,39 @@ fn draw_steam_configurator_editor(
         picker.native_paint_scope(bp,ui,f,scope,saved,cfg)
     }else{None};
     let endpoint_available=native_selected.is_some();
-    let native_touch_caps=native_selected.as_ref().and_then(client::pads::native_touch_capabilities);
+    let touch_readout=native_selected.as_ref().and_then(client::pads::native_touch_readout);
+    let touch_state=TrackpadAvailability::observe(
+        picker.native_endpoint.is_some() || snapshot.controllers.len()==1,endpoint_available,
+        touch_readout.map(|r|(r.surface(),r.capabilities())));
     let digital_caps=(active_tab==Tab::Triggers).then(||native_selected.as_ref().and_then(client::pads::native_trigger_capabilities)).flatten();
+    let axis_display=if active_tab==Tab::Triggers && client::STANDALONE_ARM {trigger_display.clone()}
+        else {(client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads))
+            .then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()))};
+    let native_game_busy=axis_display.is_some() && overview_busy(f,id);
+    let axis_state=if let Some(display)=axis_display.as_ref(){
+        let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
+        axis_presentation(display,scope,saved,cfg,endpoint.as_ref(),native_game_busy,matches!(active_tab,Tab::Joysticks|Tab::Triggers))
+    }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let native_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,ic:Icon,label:&str| {
         let Some((source,_))=native_card(active_tab,index,false) else{return false;};
         // Generic single-surface rows intentionally have no side glyph:
         // the painter exposes only left/right pad icons.
         let icon=(!source.is_single_pad() && !source.is_stick_ring()).then_some(ic);
-        let unsupported=client::STANDALONE_ARM && ((active_tab==Tab::Trackpads
-            && !native_touch_caps.is_some_and(|caps|caps.supports(source)))
+        let native_trackpad=client::STANDALONE_ARM && active_tab==Tab::Trackpads;
+        let touch_reason=if native_trackpad{touch_state.source_reason(source)}else{None};
+        let unsupported=client::STANDALONE_ARM && (touch_reason.is_some()
             || (active_tab==Tab::Triggers && !digital_source_current(source,digital_caps)));
+        // Capture already refuses a busy game. Render that exact refusal,
+        // rather than present a normal-looking button that cannot open.
+        let touch_busy=native_trackpad && native_game_busy;
         let ring_unavailable=source.is_stick_ring() && (!endpoint_available
             || native_identity.as_ref().and_then(|s|s.get("scope_version")).and_then(|v|v.as_u64())!=Some(2));
-        if unsupported || ring_unavailable || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
+        if unsupported || touch_busy || ring_unavailable || native_identity.is_none() && (client::STANDALONE_ARM || active_tab == Tab::Triggers){
             let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
-            let reason=if !endpoint_available{
+            let reason=if let Some(reason)=touch_reason{reason}
+            else if touch_busy{t!("Game is busy")}
+            else if native_trackpad && native_identity.is_none() && axis_state.tuning.is_none(){axis_state.reason}
+            else if !endpoint_available{
                 t!("Select controller")
             }else if unsupported{t!("Unavailable")}else if active_tab==Tab::Triggers && trigger_selection_stale{t!("Saved selection unavailable")}else{t!("Source layout unavailable")};
             for key in [row_key("igear",index),row_key("iprim",index)]{
@@ -7871,8 +7976,13 @@ fn draw_steam_configurator_editor(
                 (p.is_some() || t.is_some()).then(||format!("{} · {} ({})",
                     axis_controls::command_label(source,t,p),t!("Read-only"),reason))
             }else{None};
-            cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,old.as_deref().unwrap_or(reason),false,State::Disabled,State::Disabled);
-            *y+=card_h+card_gap;return false;
+            let extra=if native_trackpad{
+                paint_trackpad_disabled_binding(&body_painter,card,cs,icon,family,label,reason,f.t.text_dim)
+            }else{
+                cfg_paint::paint_binding_row_card_icon(&body_painter,card,cs,false,icon,family,label,old.as_deref().unwrap_or(reason),false,State::Disabled,State::Disabled);
+                0.0
+            };
+            *y+=card_h+card_gap+extra;return false;
         }
         let program=native_saved_program(cfg,native_identity.as_ref(),source);
         let target=native_saved_target(cfg,native_identity.as_ref(),source);
@@ -7888,18 +7998,14 @@ fn draw_steam_configurator_editor(
         }
         false
     };
-    let axis_display=if active_tab==Tab::Triggers && client::STANDALONE_ARM {trigger_display.clone()}
-        else {(client::STANDALONE_ARM && matches!(active_tab,Tab::Joysticks|Tab::Trackpads))
-            .then(||display_context(bp,ui,f,scope,saved,picker.native_endpoint.as_ref()))};
-    let axis_state=if let Some(display)=axis_display.as_ref(){
-        let endpoint=selected_endpoint(&snapshot,picker.native_endpoint.as_ref());
-        axis_presentation(display,scope,saved,cfg,endpoint.as_ref(),overview_busy(f,id),matches!(active_tab,Tab::Joysticks|Tab::Triggers))
-    }else{ControllerQuickAxes::blocked(t!("Unavailable"))};
     let axis_row=|bp:&mut BigPicture,picker:&mut Picker,y:&mut f32,index:usize,field:AxisField|{
         let card=layout.card_rect(*y,cfg_paint::EDITOR_CARD_H_CSS);
         let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
         let enabled=axis_state.value(field).is_some();
-        let value=axis_state.value(field).map_or_else(||axis_state.reason(field).into(),|t|field.current(t));
+        let disabled_touch=(!enabled && client::STANDALONE_ARM && active_tab==Tab::Trackpads)
+            .then(||touch_state.mode_reason(1,axis_state.tuning.is_none().then_some(axis_state.reason))
+                .unwrap_or(axis_state.reason(field)));
+        let value=axis_state.value(field).map_or_else(||disabled_touch.unwrap_or(axis_state.reason(field)).into(),|t|field.current(t));
         let row_id=row_key("drop",index);
         if !enabled&&bp.focus.current==Some(row_id){
             bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
@@ -7907,9 +8013,14 @@ fn draw_steam_configurator_editor(
         let hit=enabled.then(||bp.focus.item(ui,row_id,control,body_clip,Place::Page));
         let focused=hit.as_ref().is_some_and(|h|h.focused);
         if focused{bp.focus.hide_ring();}
-        cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,field.title(),&value,
-            if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
-        *y+=card_h+card_gap;
+        let extra=if let Some(why)=disabled_touch{
+            paint_trackpad_disabled_dropdown(&body_painter,card,cs,field.title(),why,f.t.text_dim)
+        }else{
+            cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,field.title(),&value,
+                if !enabled{State::Disabled}else if focused{State::Focused}else{State::Normal});
+            0.0
+        };
+        *y+=card_h+card_gap+extra;
         if let Some(hit)=hit.as_ref() && let Some(proof)=axis_state.proof
             && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
             picker.open_axis_review(field,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
@@ -8315,14 +8426,21 @@ fn draw_steam_configurator_editor(
         }
         Tab::Trackpads => {
             if client::STANDALONE_ARM {
-                let caps=native_touch_caps.unwrap_or_default();
-                let sides: &[usize]=if caps.single{&[2]}else if caps.paired{&[1,0]}else{&[]};
+                let sides=touch_state.sides();
+                for (side,offset) in [(0usize,0usize),(1,30),(2,60)]{
+                    if !sides.contains(&side){
+                        retire_disabled_trackpad_focus(&mut bp.focus,[row_key("drop",80+side)]);
+                        for index in offset..offset+6{
+                            retire_disabled_trackpad_focus(&mut bp.focus,[row_key("iprim",index),row_key("igear",index)]);
+                        }
+                        if side==1{retire_disabled_trackpad_focus(&mut bp.focus,[row_key("drop",72),row_key("drop",73)]);}
+                    }
+                }
                 if sides.is_empty(){
                     y=cfg_paint::paint_editor_section_heading(&body_painter,&layout,y,t!("Trackpads"));
                     let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
-                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,false,t!("Trackpad behavior"),
-                        if endpoint_available{t!("Unavailable")}else{t!("Select controller")},State::Disabled);
-                    y+=card_h+card_gap;
+                    let reason=touch_state.unavailable_reason();
+                    y+=card_h+card_gap+paint_trackpad_disabled_dropdown(&body_painter,card,cs,t!("Trackpad behavior"),reason,f.t.text_dim);
                 }
                 for &side in sides{
                     let heading=match side{0=>t!("Left Trackpad"),1=>t!("Right Trackpad"),_=>t!("Trackpad")};
@@ -8331,17 +8449,21 @@ fn draw_steam_configurator_editor(
                     let card=layout.card_rect(y,cfg_paint::EDITOR_CARD_H_CSS);
                     let control=cfg_paint::BindingRowControlLayout::compute(card,cs).standalone_dropdown;
                     let row_id=row_key("drop",index);
-                    let available=axis_state.tuning.filter(|_|caps.supports_mode(side));
+                    let reason=touch_state.mode_reason(side,axis_state.tuning.is_none().then_some(axis_state.reason));
+                    let available=axis_state.tuning.filter(|_|reason.is_none());
                     if available.is_none() && bp.focus.current==Some(row_id){
                         bp.focus.take_press();bp.focus.current=None;bp.focus.moved=true;
                     }
                     let hit=available.map(|_|bp.focus.item(ui,row_id,control,body_clip,Place::Page));
                     let focused=hit.as_ref().is_some_and(|h|h.focused);
                     if focused{bp.focus.hide_ring();}
-                    cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,touch_mode_title(side),
-                        available.map_or(t!("Unavailable"),|t|touch_mode_label(t.touch_modes[side])),
-                        if available.is_none(){State::Disabled}else if focused{State::Focused}else{State::Normal});
-                    y+=card_h+card_gap;
+                    let extra=if let Some(t)=available{
+                        cfg_paint::paint_standalone_dropdown_row(&body_painter,card,cs,focused,touch_mode_title(side),
+                            touch_mode_label(t.touch_modes[side]),if focused{State::Focused}else{State::Normal});
+                        0.0
+                    }else{paint_trackpad_disabled_dropdown(&body_painter,card,cs,touch_mode_title(side),
+                        reason.unwrap_or(t!("Unavailable")),f.t.text_dim)};
+                    y+=card_h+card_gap+extra;
                     if let (Some(hit),Some(proof))=(hit.as_ref(),axis_state.proof)
                         && !bp.focus.moved && personal_action_ready(ui,f,ready,hit,control){
                         picker.open_touch_mode_review(side,ReviewOrigin::Card(tab_idx,"drop",index),bp,ui,f,scope,saved,proof);
@@ -19827,8 +19949,165 @@ fn w52_touch_sources_side_free_card_and_saved_mode_choices(){
     assert!(touch_mode_choices(1).contains(&NativeTouchMode::RightStick));
     assert!(!touch_mode_choices(2).contains(&NativeTouchMode::RightStick));
     assert_eq!(ScopedAxisTuning::default().touch_modes,[NativeTouchMode::Inherit;3]);
+    use client::pads::{NativeTouchCapabilities as C,NativeTouchSurfaceEvidence as E};
+    let pair=C{paired:true,contact:[true,true,false],click:[true,true,false],..Default::default()};
+    assert_eq!(TrackpadAvailability::observe(true,true,Some((E::Present,pair))).sides(),&[1,0]);
+    assert_eq!(TrackpadAvailability::observe(true,true,Some((E::ConfirmedAbsent,C::default()))),TrackpadAvailability::ConfirmedAbsent);
+    assert_eq!(TrackpadAvailability::observe(true,true,Some((E::Unverified,C::default()))),TrackpadAvailability::Unverified);
+    assert_eq!(TrackpadAvailability::observe(true,false,Some((E::ConfirmedAbsent,C::default()))),TrackpadAvailability::Unverified);
+    assert_eq!(TrackpadAvailability::observe(false,false,None),TrackpadAvailability::SelectController);
 }
 
+#[cfg(test)]
+#[test]
+fn w53_trackpad_gray_reasons_use_real_passive_paint_and_retire_old_focus(){
+    use client::pads::{NativeTouchCapabilities as C,NativeTouchSurfaceEvidence as E};
+    use cfg_paint::{ControlVisualState as State,ConfiguratorIcon as Icon};
+    use crate::bigpicture::{focus::Focus,steam_skin::SpPalette};
+    let pair=C{paired:true,contact:[true,true,false],click:[true,true,false],..Default::default()};
+    let failed_contact=C{contact:[true,false,false],..pair};
+    let ready=TrackpadAvailability::observe(true,true,Some((E::Present,pair)));
+    let failed_side=TrackpadAvailability::observe(true,true,Some((E::Present,failed_contact)));
+    let independent_zero=TrackpadAvailability::observe(true,true,Some((E::ConfirmedAbsent,C::default())));
+    let unknown=TrackpadAvailability::observe(true,true,Some((E::Unverified,C::default())));
+    let expired=TrackpadAvailability::observe(true,true,None);
+    let mismatched=TrackpadAvailability::observe(true,false,Some((E::Present,pair)));
+    let no_selection=TrackpadAvailability::observe(false,false,None);
+    for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese]{
+        crate::builtin::with_language(lang,||for (scale,text_pct) in [(1.0,100),(1.42,125),(1.5,150)]{
+            let ctx=egui::Context::default();ui::install_fonts(&ctx);
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx,text_pct);
+            let mut textures=crate::test_textures::FrameTextures::default();
+            let mut focus=Focus::default();
+            let row=Id::new("fixture-trackpad-right");
+            let gear=Id::new("fixture-trackpad-right-gear");
+            let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(420.0,260.0));
+            let card=Rect::from_min_size(pos2(12.0,20.0),vec2(320.0,64.0*scale));
+            let mut now=1.0;
+            let cases=[
+                (independent_zero,None,t!("No trackpads")),
+                (expired,None,t!("Trackpads unverified")),
+                (mismatched,None,t!("Trackpads unverified")),
+                (unknown,None,t!("Trackpads unverified")),
+                (no_selection,None,t!("Select controller")),
+                (ready,Some(t!("Checking layout")),t!("Checking layout")),
+                (ready,Some(t!("Source layout unavailable")),t!("Source layout unavailable")),
+                (ready,Some(t!("Game is busy")),t!("Game is busy")),
+                (ready,Some(t!("Read only")),t!("Read only")),
+                (failed_side,None,t!("Trackpad input unavailable")),
+            ];
+            // First real supported row. The next stale confirmation must
+            // belong to neither the same-model replacement nor gray reason.
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let keys=cfg_paint::BindingRowControlLayout::compute(card,scale);
+                focus.item(ui,row,keys.primary_btn,screen,Place::Page);
+                focus.item(ui,gear,keys.gear_btn,screen,Place::Page);
+                cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,false,Some(Icon::TrackpadTouchRight),
+                    paint::GlyphFamily::Xbox,t!("Right Trackpad Touch"),t!("Use layout default"),false,State::Normal,State::Normal);
+                focus.end(&[row,gear],row);
+            });
+            textures.finish(&mut out);
+            for (state,layout_reason,expected) in cases{
+                now+=0.1;
+                let why=state.mode_reason(1,layout_reason).expect("gray fixture reason");
+                assert_eq!(why,expected);
+                let mut extra=0.0;
+                let mut focus_retired=false;
+                let mut stale_consumed=false;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                    // Paint a real disabled binding and behavior face, using
+                    // the same production helpers. No focus.item on the gray rows.
+                    focus.current=Some(gear);
+                    focus.begin(ui,None,true);
+                    retire_disabled_trackpad_focus(&mut focus,[row,gear]);
+                    focus_retired=focus.current.is_none() && focus.moved;
+                    stale_consumed=!focus.take_press();
+                    let p=ui.painter().with_clip_rect(screen);
+                    extra=paint_trackpad_disabled_dropdown(&p,card,scale,t!("Trackpad behavior"),why,SpPalette::HIGH_EMPHASIS);
+                    let binding=card.translate(vec2(0.0,card.height()+extra+12.0));
+                    paint_trackpad_disabled_binding(&p,binding,scale,Some(Icon::TrackpadTouchRight),
+                        paint::GlyphFamily::Xbox,t!("Right Trackpad Touch"),why,SpPalette::HIGH_EMPHASIS);
+                    focus.end(&[],Id::NULL);
+                });
+                textures.with_frame(&mut out,|_,output|{
+                    assert!(focus_retired && stale_consumed,"gray rows must not forward confirm");
+                    let full=output.shapes.iter().any(|shape|match &shape.shape{
+                        egui::Shape::Text(t) if t.galley.job.text==why && !t.galley.elided=>{
+                            let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                            shape.clip_rect.contains_rect(bounds) && screen.contains_rect(bounds)
+                        }
+                        _=>false,
+                    });
+                    assert!(full,"readable gray reason: {why} {scale} {lang:?}");
+                    assert!(extra>0.0,"narrow passive reason extension");
+                });
+                // Scroll the formerly clipped binding into the visible
+                // viewport. Its own actual wrapped reason must now be fully
+                // readable as well, rather than only the behavior row.
+                now+=0.1;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                    focus.begin(ui,None,true);
+                    let p=ui.painter().with_clip_rect(screen);
+                    let prior=card.translate(vec2(0.0,-card.height()-extra-12.0));
+                    paint_trackpad_disabled_dropdown(&p,prior,scale,t!("Trackpad behavior"),why,SpPalette::HIGH_EMPHASIS);
+                    paint_trackpad_disabled_binding(&p,card,scale,Some(Icon::TrackpadTouchRight),
+                        paint::GlyphFamily::Xbox,t!("Right Trackpad Touch"),why,SpPalette::HIGH_EMPHASIS);
+                    focus.take_press();
+                    focus.end(&[],Id::NULL);
+                });
+                textures.with_frame(&mut out,|_,output|{
+                    assert!(output.shapes.iter().any(|shape|match &shape.shape{
+                        egui::Shape::Text(t) if t.galley.job.text==why && !t.galley.elided=>{
+                            let bounds=t.galley.rect.translate(t.pos.to_vec2());
+                            bounds.top()>=card.bottom() && shape.clip_rect.contains_rect(bounds) && screen.contains_rect(bounds)
+                        }
+                        _=>false,
+                    }),"fully visible scrolled binding reason: {why} {lang:?} {scale}");
+                });
+                // Actual source/half-screen protection remains independent.
+                let btn=cfg_paint::BindingRowControlLayout::compute(card,scale).primary_btn;
+                let half=Rect::from_min_max(screen.min,pos2(screen.right(),btn.center().y));
+                assert!(!editor_control_fully_visible(btn,half,btn.intersect(half)));
+                assert!(editor_control_fully_visible(btn,screen,btn));
+            }
+            // A fresh, exact supported projection alone can bring back the
+            // original side. Same name and stale absence never create rows.
+            assert_eq!(ready.sides(),&[1,0]);
+            assert_eq!(ready.source_reason(NativeSource::RightPadTouch),None);
+            assert_eq!(failed_side.source_reason(NativeSource::RightPadTouch),Some(t!("Trackpad input unavailable")));
+            assert_eq!(failed_side.source_reason(NativeSource::LeftPadTouch),None);
+            assert!(independent_zero.sides().is_empty() && unknown.sides().is_empty());
+            now+=0.1;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                focus.begin(ui,None,false);
+                let keys=cfg_paint::BindingRowControlLayout::compute(card,scale);
+                focus.item(ui,row,keys.primary_btn,screen,Place::Page);
+                focus.item(ui,gear,keys.gear_btn,screen,Place::Page);
+                cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,false,Some(Icon::TrackpadTouchRight),
+                    paint::GlyphFamily::Xbox,t!("Right Trackpad Touch"),t!("Use layout default"),false,State::Normal,State::Normal);
+                focus.end(&[row,gear],row);
+            });
+            textures.finish(&mut out);
+            // Fresh A on the regenerated, complete eligible row can only
+            // activate that row; its adjacent gear is not the same action.
+            now+=0.1;
+            let mut fresh=(false,false);
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui|{
+                focus.begin(ui,None,true);
+                let keys=cfg_paint::BindingRowControlLayout::compute(card,scale);
+                let primary=focus.item(ui,row,keys.primary_btn,screen,Place::Page);
+                let adjacent=focus.item(ui,gear,keys.gear_btn,screen,Place::Page);
+                fresh=(primary.activated,adjacent.activated);
+                cfg_paint::paint_binding_row_card_icon(ui.painter(),card,scale,true,Some(Icon::TrackpadTouchRight),
+                    paint::GlyphFamily::Xbox,t!("Right Trackpad Touch"),t!("Use layout default"),false,State::Focused,State::Normal);
+                focus.end(&[row,gear],row);
+            });
+            textures.finish(&mut out);
+            assert_eq!(fresh,(true,false));
+        });
+    }
+}
 
 #[cfg(test)]
 #[test]
