@@ -632,13 +632,76 @@ struct PersonalEdit {
     record: PersonalTemplate,
     retry: bool,
 }
-fn personal_title(record: &PersonalTemplate) -> String {
+fn personal_readable_title(record: &PersonalTemplate) -> Option<String> {
     match &record.content {
-        PersonalContent::Preview(layout) => i18n::tr(layout.template_id.name_en()).into(),
-        PersonalContent::Document(_) => record.document().and_then(|doc| doc.title().map(summary_caption))
-            .filter(|name| !name.is_empty()).unwrap_or_else(|| t!("Local Layouts").to_owned()),
+        PersonalContent::Preview(layout) => Some(i18n::tr(layout.template_id.name_en()).into()),
+        PersonalContent::Document(_) => record.document().map(|doc| doc.title().map(summary_caption)
+            .filter(|name| !name.is_empty()).unwrap_or_else(|| t!("Local Layouts").to_owned())),
     }
 }
+fn personal_title(record: &PersonalTemplate) -> String {
+    personal_readable_title(record).unwrap_or_else(|| t!("Local Layouts").to_owned())
+}
+/// Display-only local rank, independent of catalog order, title and locale.
+/// Never display the stored ID (its allocation is shared across scopes).
+fn personal_card_labels(scope: &PersonalScope, rows: &[PersonalTemplate]) -> Vec<(String, Option<String>)> {
+    let titles: Vec<_> = rows.iter().map(personal_readable_title).collect();
+    let mut ids = BTreeMap::<u64, usize>::new();
+    let mut captions = BTreeMap::<String, usize>::new();
+    let admitted = |r: &PersonalTemplate| &r.scope == scope && r.id != 0 && r.revision != 0;
+    for (record, title) in rows.iter().zip(&titles).filter(|(r, _)| admitted(r)) {
+        if let Some(title) = title {
+            *ids.entry(record.id).or_default() += 1;
+            *captions.entry(title.trim().to_lowercase()).or_default() += 1;
+        }
+    }
+    let ranks: BTreeMap<_, _> = ids.iter().enumerate().map(|(i, (&id, &count))| (id, (i + 1, count))).collect();
+    rows.iter().zip(titles).map(|(record, title)| {
+        let readable = title.is_some();
+        let title = title.unwrap_or_else(|| t!("Local Layouts").to_owned());
+        let badge = if readable && admitted(record) && captions.get(&title.trim().to_lowercase()).copied().unwrap_or(0) > 1 {
+            ranks.get(&record.id).filter(|(_, count)| *count == 1).map(|(rank, _)| {
+                let kind = match &record.content {
+                    PersonalContent::Preview(_) => t!("Preview"),
+                    PersonalContent::Document(_) => t!("Controller Layout"),
+                };
+                format!("{} · {kind} · {} {} · #{rank}", t!("Saved"), t!("Version"), record.revision)
+            })
+        } else { None };
+        (title, badge)
+    }).collect()
+}
+
+struct PersonalCollisionCard {
+    rect: Rect,
+    title: std::sync::Arc<egui::Galley>,
+    badge: std::sync::Arc<egui::Galley>,
+    pad: f32,
+    gap: f32,
+}
+impl PersonalCollisionCard {
+    fn measure(p: &egui::Painter, base: Rect, scale: f32, title: &str, badge: &str) -> Self {
+        let pad = (12.0 * scale).min(base.width().max(0.0) * 0.15);
+        let gap = 4.0 * scale;
+        let width = (base.width() - 2.0 * pad).max(1.0);
+        let ink = egui::Color32::PLACEHOLDER;
+        let title = cfg_paint::summary_text(p, title, width, 16.0 * scale, ink);
+        let badge = cfg_paint::summary_text(p, badge, width, 14.0 * scale, ink);
+        let height = base.height().max(2.0 * pad + title.size().y + gap + badge.size().y + 1.0)
+            .max(paint::MIN_HIT_TARGET_PX);
+        let rect = Rect::from_min_size(base.min, vec2(base.width(), height));
+        Self { rect, title, badge, pad, gap }
+    }
+
+    fn paint(&self, p: &egui::Painter, scale: f32, fill: egui::Color32, ink: egui::Color32) {
+        let p = p.with_clip_rect(self.rect.intersect(p.clip_rect()));
+        p.rect_filled(self.rect, paint::radius(cfg_paint::EDITOR_CARD_RADIUS_CSS * scale), fill);
+        let origin = self.rect.min + vec2(self.pad, self.pad);
+        p.galley(origin, self.title.clone(), ink);
+        p.galley(origin + vec2(0.0, self.title.size().y + self.gap), self.badge.clone(), ink);
+    }
+}
+
 /// Exact stored identity, not a title, row index or merely the same active
 /// controller document. Only explicit selection/review actions reread the
 /// bounded scoped personal catalog; no passive repaint performs this read.
@@ -15093,8 +15156,11 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                             if rows.is_empty() {
                                 note(ui, f, &mut y, t!("No saved layouts available."));
                             }
-                            for (i, record) in rows.iter().enumerate() {
-                                let row = rect(y);
+                            let labels = personal_card_labels(&proof.scope, rows);
+                            for (i, (record, (title, badge))) in rows.iter().zip(labels).enumerate() {
+                                let base_row = rect(y);
+                                let collision = badge.as_deref().map(|badge| PersonalCollisionCard::measure(ui.painter(), base_row, s, &title, badge));
+                                let row = collision.as_ref().map_or(base_row, |card| card.rect);
                                 let record_key = key(usize::MAX - 4).with((record.id, record.revision));
                                 if returned.as_ref().is_some_and(|anchor| anchor.matches(record)) {
                                     restore_template_focus(bp, record_key);
@@ -15105,9 +15171,23 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                                         ui.ctx().request_repaint();
                                     }
                                 }
-                                let hit = layout_action_row(bp, ui, f, record_key, row, icons::CONTROLLER,
-                                    &format!("{}. {}", i + 1, personal_title(record)), t!("Saved"));
-                                y += step;
+                                let hit = if let Some(card) = collision {
+                                    let hit = bp.focus.item(ui, record_key, row, ui.clip_rect(), Place::Page);
+                                    let (fill, ink) = if f.is_steam_skin() {
+                                        use crate::bigpicture::steam_skin::SpPalette;
+                                        if hit.focused { bp.focus.hide_ring(); }
+                                        (if hit.focused { cfg_paint::CARD_FOCUSED_BG } else { cfg_paint::CARD_IDLE_BG }, SpPalette::HIGH_EMPHASIS)
+                                    } else {
+                                        if hit.focused { bp.focus.ring_around(row, 6.0 * s); }
+                                        (if hit.focused { f.t.raised } else { f.t.surface }, f.t.text)
+                                    };
+                                    card.paint(ui.painter(), s, fill, ink);
+                                    hit
+                                } else {
+                                    layout_action_row(bp, ui, f, record_key, row, icons::CONTROLLER,
+                                        &format!("{}. {}", i + 1, title), t!("Saved"))
+                                };
+                                y += step + row.height() - base_row.height();
                                 if action.is_none() && personal_action_ready(ui, f, ready, &hit, row) {
                                     action = Some(Action::Select(record.clone()));
                                 }
@@ -16022,6 +16102,100 @@ mod tests {
         assert!(lines.iter().any(|s| s.contains("layer-command")));
     }
 
+    #[test]
+    fn m34p_personal_collision_labels_localize_without_changing_record_identity() {
+        let scope = PersonalScope { owner: model::account_to_steam_id(9), app: 42,
+            device: PersonalDevice { id: "synthetic-device-not-a-caption".into(), backend: "SDL3".into(), vendor: 1, product: 2 } };
+        let tpl = ControllerTemplateId::GamepadWithJoystickTrackpad;
+        let zh = i18n::tr_for_language(i18n::Lang::SimplifiedChinese, tpl.name_en());
+        let source = LayoutDocument::parse(r#""controller_mappings" { "title" "Fixture" "controller_type" "controller_xboxone" }"#).unwrap();
+        let origin = PersonalOrigin { choice: BindingChoice::Auto, revision: 7, document: source.write() };
+        let doc = LayoutDocument::parse(&format!(r#""controller_mappings" {{ "title" "{zh}" "controller_type" "controller_xboxone" }}"#)).unwrap();
+        let preview = PersonalTemplate { id: 40001, revision: 3, scope: scope.clone(), origin: origin.clone(),
+            content: PersonalContent::Preview(GameControllerLayout::for_app(scope.app, tpl)) };
+        let snapshot = PersonalTemplate { id: 70002, revision: 3, scope: scope.clone(), origin,
+            content: PersonalContent::Document(doc.write()) };
+        let mut second = snapshot.clone(); second.id = 90003;
+        let mut foreign = snapshot.clone(); foreign.scope.app += 1; foreign.id = 1;
+        let rows = vec![snapshot.clone(), preview.clone(), second.clone(), foreign.clone()];
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let labels = personal_card_labels(&scope, &rows);
+                let expected_kind = t!("Controller Layout");
+                assert_eq!(labels[0].0, zh);
+                assert!(labels[0].1.as_ref().unwrap().contains(expected_kind));
+                assert!(labels[0].1.as_ref().unwrap().ends_with("#2"));
+                assert!(labels[2].1.as_ref().unwrap().ends_with("#3"));
+                assert!(labels[3].1.is_none());
+                if lang == i18n::Lang::SimplifiedChinese {
+                    assert_eq!(labels[1].0, zh);
+                    let badge = labels[1].1.as_ref().unwrap();
+                    assert!(badge.contains(t!("Preview")) && badge.ends_with("#1"));
+                    assert_ne!(labels[0].1, labels[1].1);
+                } else {
+                    assert_eq!(labels[1].0, tpl.name_en());
+                    assert!(labels[1].1.is_none());
+                }
+                let reversed: Vec<_> = rows.iter().rev().cloned().collect();
+                let reverse_labels = personal_card_labels(&scope, &reversed);
+                assert_eq!(labels, reverse_labels.into_iter().rev().collect::<Vec<_>>());
+                assert!(personal_card_labels(&scope, &[]).is_empty());
+                assert!(personal_card_labels(&scope, &[snapshot.clone()])[0].1.is_none());
+                let mut unreadable = snapshot.clone(); unreadable.content = PersonalContent::Document(String::new());
+                assert!(personal_card_labels(&scope, &[unreadable, snapshot.clone()]).iter().all(|(_, badge)| badge.is_none()));
+                let all_badges = labels.iter().filter_map(|(_, b)| b.as_deref()).collect::<Vec<_>>().join(" ");
+                assert!(!all_badges.contains("70002") && !all_badges.contains("90003")
+                    && !all_badges.contains("40001") && !all_badges.contains("synthetic-device-not-a-caption"));
+            });
+        }
+        let mut stale = snapshot.clone(); stale.revision += 1;
+        assert!(personal_record_current_with(&scope, &snapshot, || Ok(rows.clone())));
+        assert!(!personal_record_current_with(&scope, &snapshot, || Ok(vec![stale.clone(),preview.clone()])));
+        assert!(!personal_record_current_with(&scope, &snapshot, || Ok(vec![snapshot.clone(), stale.clone()])));
+        assert!(!personal_record_current_with(&scope, &snapshot, || Err(templates::PersonalFailure::Unavailable)));
+        assert!(!personal_record_current_with(&scope, &foreign, || panic!("wrong scope cannot read")));
+        let mut picker = Picker { view: View::PersonalTemplates, personal_record: Some(snapshot.clone()),
+            personal_record_opener: Some(PersonalRecordOpener { scope, id: snapshot.id, revision: snapshot.revision, scroll: 120.0 }),
+            ..Picker::default() };
+        assert!(picker.back());
+        let returned = picker.return_personal_record.take().unwrap();
+        assert!(returned.matches(&snapshot) && !returned.matches(&preview) && !returned.matches(&second) && !returned.matches(&stale));
+        assert_eq!(returned.scroll, 120.0);
+    }
+
+    #[test]
+    fn m34p_personal_collision_card_renders_full_metadata_on_narrow_scaled_rows() {
+        let ctx = egui::Context::default();
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                use crate::bigpicture::system::display_ergonomics::ViewScalePreference;
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1920.0, 1080.0));
+                for preference in [ViewScalePreference::Manual(1.0), ViewScalePreference::Auto { restore: 1.0 }, ViewScalePreference::Manual(1.5)] {
+                    let frame = crate::bigpicture::picture_scale(screen, 1.0, 1.0, Some(215.0), preference.effective_multiplier(), false);
+                    let scale = controller_scale_for_preference(screen, screen, frame, 1.0, true, Some(preference));
+                    let title = format!("{} {}", i18n::tr("Gamepad With Joystick Trackpad"), "LongUnbrokenSyntheticTitle".repeat(3));
+                    let badge = format!("{} · {} · {} 12 · #3", t!("Saved"), t!("Controller Layout"), t!("Version"));
+                    let mut measured = None;
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        let row = Rect::from_min_size(pos2(12.0, 12.0), vec2(230.0, 52.0 * scale));
+                        let card = PersonalCollisionCard::measure(ui.painter(), row, scale, &title, &badge);
+                        card.paint(ui.painter(), scale, cfg_paint::CARD_IDLE_BG, egui::Color32::WHITE);
+                        measured = Some((card.rect, card.pad, card.gap, card.title.size(), card.badge.size()));
+                    });
+                    crate::test_textures::finish_frame(&ctx, &mut out);
+                    let (row, pad, gap, title_size, badge_size) = measured.unwrap();
+                    assert!(title_size.x <= row.width() - 2.0 * pad + 1.0);
+                    assert!(badge_size.x <= row.width() - 2.0 * pad + 1.0);
+                    assert!(title_size.y + badge_size.y + gap + 2.0 * pad <= row.height() + 0.01);
+                    assert!(row.height() > 52.0 * scale && row.height() >= paint::MIN_HIT_TARGET_PX);
+                    for label in [&title, &badge] {
+                        assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                            if t.galley.job.text == *label && row.expand(0.5).contains_rect(t.visual_bounding_rect()))), "{lang:?} {scale} {label}");
+                    }
+                }
+            });
+        }
+    }
     #[test]
     fn w52_personal_review_and_back_require_exact_scope() {
         use super::*;
