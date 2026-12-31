@@ -539,14 +539,29 @@ pub(crate) fn shortcut_battery_birth(pid: u32) -> Option<u64> {
 // The existing exclusive native menu can hide explicit focus while keeping
 // the remembered focus path. Only use that path when the worker separately
 // owns an actual, unrevoked keyboard Enter on its mapped surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ShortcutBatteryView { view: View, workspace: u64, output: u8 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ShortcutBatteryView {
+    view: View,
+    workspace: u64,
+    output: String,
+    output_id: u64,
+    bounds: [i64; 4],
+}
 
 fn shortcut_battery_view(tree: &Value, pid: u32, exclusive: bool) -> Option<ShortcutBatteryView> {
     let target = if exclusive { switch_focus_id(tree)? } else { focused_app(tree, false, None)?.con };
     let workspace = ipc::active_workspace_one(tree)?;
     let workspace_id = workspace["id"].as_u64().filter(|&id| id != 0)?;
-    let output = match workspace["output"].as_str()? { "DSI-1" => 1, "HEADLESS-1" => 2, _ => return None };
+    // active_workspace_one has proved this workspace belongs to the only
+    // active managed output. Bind the actual connector (not a category),
+    // its compositor object and its logical bounds across both observations.
+    let output = tree["nodes"].as_array()?.iter()
+        .find(|o| o["type"] == "output" && o["active"] == true && o["name"] == workspace["output"])?;
+    let name = output["name"].as_str()?;
+    let output_id = output["id"].as_u64().filter(|&id| id != 0)?;
+    let rect = &output["rect"];
+    let bounds = [rect["x"].as_i64()?, rect["y"].as_i64()?,
+                  rect["width"].as_i64()?, rect["height"].as_i64()?];
     let mut stack = vec![workspace];
     let mut result = None;
     while let Some(node) = stack.pop() {
@@ -560,7 +575,9 @@ fn shortcut_battery_view(tree: &Value, pid: u32, exclusive: bool) -> Option<Shor
             || view.pid != pid || view.con != target || result.replace(view).is_some()
         { return None; }
     }
-    result.map(|view| ShortcutBatteryView { view, workspace: workspace_id, output })
+    result.map(|view| ShortcutBatteryView {
+        view, workspace: workspace_id, output: name.to_owned(), output_id, bounds,
+    })
 }
 
 /// Read-only proof held by the same Wayland worker. Both acquisition and
@@ -609,7 +626,7 @@ impl ShortcutBatteryWindow {
             && session.compositor == self.session.compositor
             && process_start(peer) == Some(self.compositor_birth)
             && crate::odin_session::verify_sway_fd(fd, peer).is_ok()
-            && Self::observe(&self.rt, &self.session, scope, true) == Some(self.view)
+            && Self::observe(&self.rt, &self.session, scope, true).as_ref() == Some(&self.view)
             && process_start(peer) == Some(self.compositor_birth)
     }
 }
@@ -648,7 +665,7 @@ pub(crate) fn observe_shortcut_hud(
             let first = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, lease.pid, false)?;
             let second = shortcut_battery_view(&ipc::window_tree(&mut s).await.ok()?, lease.pid, false)?;
             let after = shortcut_hud_activation(&ipc::outputs(&mut s).await.ok()?)?;
-            (first == second && first.output == 1 && activation == after).then_some((first, activation))
+            (first == second && first.output == "DSI-1" && activation == after).then_some((first, activation))
         }).await.ok().flatten()
     })?;
     if !lease.is_live() || shortcut_battery_birth(lease.pid) != Some(lease.start_ticks)
@@ -686,6 +703,7 @@ fn w26_shortcut_battery_window_requires_unique_exact_native_target() {
                       "visible":true,"focused":true,"fullscreen_mode":1,"nodes":[],"floating_nodes":[]});
     let scene = |children: Vec<Value>| json!({"type":"root","focus":[2],"nodes":[{
         "id":2,"type":"output","name":"DSI-1","active":true,"current_workspace":"1","focus":[3],
+        "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
         "nodes":[{"id":3,"type":"workspace","name":"1","output":"DSI-1","focus":[41],
                   "rect":{"x":0,"y":0,"width":1920,"height":1080},
                   "nodes":children,"floating_nodes":[]}]
@@ -696,13 +714,53 @@ fn w26_shortcut_battery_window_requires_unique_exact_native_target() {
     let mut hidden_focus = game.clone();
     hidden_focus["focused"] = json!(false);
     assert!(shortcut_battery_view(&scene(vec![hidden_focus.clone()]), 500, false).is_none());
-    assert_eq!(shortcut_battery_view(&scene(vec![hidden_focus]), 500, true), Some(first));
+    assert_eq!(shortcut_battery_view(&scene(vec![hidden_focus]), 500, true).as_ref(), Some(&first));
     let mut other = game.clone(); other["id"] = json!(42); other["focused"] = json!(false);
     assert!(shortcut_battery_view(&scene(vec![game.clone(), other]), 500, true).is_none());
     let mut changed = game.clone(); changed["id"] = json!(42);
     assert_ne!(shortcut_battery_view(&scene(vec![changed]), 500, true), Some(first));
     let mut x11 = game; x11["shell"] = json!("xwayland");
     assert!(shortcut_battery_view(&scene(vec![x11]), 500, true).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn w53_shortcut_binding_rejects_connection_or_mode_changes_between_reads() {
+    use serde_json::json;
+    let scene = |name: &str, id: u64, x: i64, width: i64| {
+        let rect = json!({"x":x, "y":0, "width":width, "height":1440});
+        json!({"type":"root","focus":[id],"nodes":[{
+            "type":"output","name":name,"id":id,"active":true,"current_workspace":"1","focus":[3],
+            "rect":rect.clone(),"nodes":[{
+                "id":3,"type":"workspace","name":"1","output":name,"focus":[41],"rect":rect,
+                "floating_nodes":[],"nodes":[{
+                    "id":41,"pid":500,"type":"con","shell":"xdg_shell","app_id":"fixture",
+                    "visible":true,"focused":true,"fullscreen_mode":1,"nodes":[],"floating_nodes":[]
+                }]
+            }]
+        }]})
+    };
+    let observe = |tree: &Value| shortcut_battery_view(tree, 500, false);
+    let original = observe(&scene("DP-1", 2, -2560, 2560)).unwrap();
+    assert_eq!(original.output, "DP-1");
+    assert_eq!(observe(&scene("DP-1", 2, -2560, 2560)).as_ref(), Some(&original));
+    // Reacquiring can see a valid new target; it may never satisfy the old
+    // binding, even when PID, workspace ID, and window ID were reused.
+    for changed in [
+        scene("DP-2", 2, -2560, 2560), scene("HDMI-A-1", 2, -2560, 2560),
+        scene("DP-1", 92, -2560, 2560), scene("DP-1", 2, 0, 2560),
+        scene("DP-1", 2, -2560, 3840),
+    ] {
+        assert_ne!(observe(&changed).unwrap(), original);
+    }
+    for name in ["WL-1", "X11-1", "HEADLESS-2"] {
+        assert!(observe(&scene(name, 2, 0, 1920)).is_none());
+    }
+    assert!(observe(&scene("DP-1", 0, 0, 1920)).is_none());
+    let mut mixed = scene("DP-1", 2, 0, 2560);
+    mixed["nodes"].as_array_mut().unwrap().push(json!({"type":"output","name":"HDMI-A-1",
+        "id":42,"active":true,"current_workspace":"2","nodes":[]}));
+    assert!(observe(&mixed).is_none());
 }
 
 /// Run only on the menu's worker; caller shows the row only for a proven pair.

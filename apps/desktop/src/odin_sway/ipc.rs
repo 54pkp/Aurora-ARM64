@@ -492,9 +492,27 @@ pub(super) struct StackingSelfHealPlan {
     pub(super) commands: Vec<String>,
 }
 
-fn odin_rect(node: &Value) -> bool {
+// GET_TREE coordinates are logical and may have a nonzero origin. Missing
+// fields, fractional values and empty modes cannot witness a fullscreen leaf.
+fn logical_rect(node: &Value) -> Option<[i64; 4]> {
     let r = &node["rect"];
-    r["x"] == 0 && r["y"] == 0 && r["width"] == 1920 && r["height"] == 1080
+    let rect = [
+        r["x"].as_i64()?, r["y"].as_i64()?,
+        r["width"].as_i64()?, r["height"].as_i64()?,
+    ];
+    (rect[2] > 0 && rect[3] > 0).then_some(rect)
+}
+
+// Only the supervised nested compositor has a fixed, known 1080p surface.
+fn odin_rect(node: &Value) -> bool {
+    logical_rect(node) == Some([0, 0, 1920, 1080])
+}
+
+fn managed_workspace_output(name: &str) -> bool {
+    name == "HEADLESS-1" || (name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        && ["DSI-", "eDP-", "DP-", "HDMI-", "DVI-", "VGA-"].iter()
+            .any(|prefix| name.strip_prefix(*prefix).is_some_and(|tail| !tail.is_empty())))
 }
 
 // GET_TREE has no workspace.visible. Bind the workspace to its real output,
@@ -505,18 +523,22 @@ pub(super) fn active_workspace_one(tree: &Value) -> Option<&Value> {
 
 fn workspace_on<'a>(tree: &'a Value, nested: Option<&str>) -> Option<&'a Value> {
     if tree["type"] != "root" { return None; }
+    let outputs = tree["nodes"].as_array()?;
+    if outputs.iter().filter(|o| o["type"] == "output" && o["active"] == true).count() != 1 {
+        return None;
+    }
     let mut found = None;
-    for output in tree["nodes"].as_array()? {
+    for output in outputs {
         if output["type"] != "output" { continue; }
         for ws in output["nodes"].as_array()? {
             if ws["type"] != "workspace" || ws["name"] != "1" { continue; }
             if found.is_some() || output["active"] != true || output["current_workspace"] != "1"
                 || !match nested {
-                    Some(name) => output["name"] == name,
-                    None => matches!(output["name"].as_str(), Some("DSI-1" | "HEADLESS-1")),
+                    Some(name) => output["name"] == name && odin_rect(output),
+                    None => managed_workspace_output(output["name"].as_str()?),
                 }
                 || ws["output"] != output["name"] || ws["visible"] == false
-                || ws["id"].as_u64()? == 0 || !odin_rect(ws)
+                || ws["id"].as_u64()? == 0 || logical_rect(ws)? != logical_rect(output)?
             { return None; }
             found = Some(ws);
         }
@@ -524,14 +546,18 @@ fn workspace_on<'a>(tree: &'a Value, nested: Option<&str>) -> Option<&'a Value> 
     found
 }
 
-fn stacked_scene(node: &Value) -> bool {
-    let Some(children) = node["nodes"].as_array() else { return false };
-    if node["type"] == "workspace" || !children.is_empty() {
-        return node["layout"] == "stacked" && children.iter().all(|child|
-            child["type"] == "con" && stacked_scene(child));
+fn stacked_scene(ws: &Value) -> bool {
+    fn matches_stack(node: &Value, bounds: [i64; 4]) -> bool {
+        let Some(children) = node["nodes"].as_array() else { return false };
+        if node["type"] == "workspace" || !children.is_empty() {
+            return node["layout"] == "stacked" && children.iter().all(|child|
+                child["type"] == "con" && matches_stack(child, bounds));
+        }
+        node["visible"] == false || (node["visible"] == true && (logical_rect(node) == Some(bounds)
+            || (node["rect"]["width"] == 1 && node["rect"]["height"] == 1)))
     }
-    node["visible"] == false || (node["visible"] == true && (odin_rect(node)
-        || (node["rect"]["width"] == 1 && node["rect"]["height"] == 1)))
+    // workspace_on already bound the workspace to its unique active output.
+    ws["type"] == "workspace" && logical_rect(ws).is_some_and(|bounds| matches_stack(ws, bounds))
 }
 
 fn empty_current_workspace(tree: &Value) -> Option<&Value> {
@@ -2528,7 +2554,9 @@ fn titleless_home_on(tree: &Value, pid: u32, launcher: &str, bound: Option<&Nest
     if let Some(b) = bound {
         if nested_home(tree, pid).as_ref() != Some(b) { return None; }
     }
-    let output = tree["nodes"].as_array()?.iter().find(|o| o["name"] == ws["output"])?;
+    let output = tree["nodes"].as_array()?.iter()
+        .find(|o| o["type"] == "output" && o["active"] == true && o["name"] == ws["output"])?;
+    let bounds = logical_rect(ws)?;
     if ws["layout"] != "stacked" || tree["focus"][0] != output["id"] || output["focus"][0] != ws["id"]
         || output["id"].as_u64()? == 0 || ws["fullscreen_mode"] == 2
     { return None; }
@@ -2536,7 +2564,7 @@ fn titleless_home_on(tree: &Value, pid: u32, launcher: &str, bound: Option<&Nest
     loop {
         let [child] = parent["nodes"].as_array()?.as_slice() else { return None };
         if !parent["floating_nodes"].as_array()?.is_empty()
-            || child["type"] != "con" || !odin_rect(child)
+            || child["type"] != "con" || logical_rect(child) != Some(bounds)
             || child["sticky"] == true || child["deco_rect"]["height"] != 0
             || child["id"].as_u64()? == 0 || child["window"].is_number()
             || child["scratchpad_state"].as_str().is_some_and(|s| s != "none")
@@ -4521,7 +4549,8 @@ mod tests {
             "fullscreen_mode":full,"focused":!exclusive,"visible":true,
             "rect":{"x":0,"y":if full==1 {0} else {81},"width":1920,"height":if full==1 {1080} else {999}}});
         json!({"id":1,"type":"root","focus":[2],"nodes":[{"id":2,"type":"output","name":"DSI-1",
-            "active":true,"current_workspace":"1","focus":[4],"nodes":[{"id":4,"type":"workspace",
+            "active":true,"current_workspace":"1","focus":[4],"rect":{"x":0,"y":0,"width":1920,"height":1080},
+            "nodes":[{"id":4,"type":"workspace",
             "name":"1","output":"DSI-1","layout":"stacked","rect":{"x":0,"y":0,"width":1920,"height":1080},
             "focus":[1219],"nodes":[{"id":1219,"type":"con","layout":"stacked","focus":[1225,1218],
             "nodes":[home,game],"floating_nodes":[]}],"floating_nodes":[]}]}]})
@@ -5114,6 +5143,7 @@ mod tests {
                 {
                     "type": "output",
                     "name": "DSI-1", "active": true, "current_workspace": "1",
+                    "rect": {"x": 0, "y": 0, "width": 1920, "height": 1080},
                     "nodes": [{
                         "type": "workspace", "output": "DSI-1",
                         "name": "1",
@@ -5142,6 +5172,90 @@ mod tests {
         out["focus"] = json!([3]);
         out["nodes"][0]["focus"] = json!([7]);
         tree
+    }
+
+    #[test]
+    fn w53_workspace_1_recovery_uses_the_only_active_connectors_logical_rect() {
+        for (name, x, y, width, height) in [
+            ("DP-1", 0, 0, 1920, 1080), ("DP-2", -2560, 0, 2560, 1440),
+            ("HDMI-A-1", 80, 48, 3840, 2160), ("DSI-1", 0, 0, 1280, 720),
+            ("DSI-1", 0, -1920, 1080, 1920), ("eDP-1", 0, 0, 1920, 1200),
+            ("DVI-D-1", 0, 0, 1280, 1024), ("VGA-1", 0, 0, 800, 600),
+            ("HEADLESS-1", 0, 0, 1280, 720),
+        ] {
+            let mut tree = w130_home(false, 0);
+            let rect = json!({"x":x, "y":y, "width":width, "height":height});
+            let out = &mut tree["nodes"][1];
+            out["name"] = json!(name);
+            out["rect"] = rect.clone();
+            let ws = &mut out["nodes"][0];
+            ws["output"] = json!(name);
+            ws["rect"] = rect.clone();
+            ws["nodes"][0]["rect"] = rect;
+            assert!(stacked_scene(active_workspace_one(&tree).unwrap()), "{name}");
+            let plan = plan_workspace_stacking_self_heal(&tree, Some(57), "SteamInRust");
+            assert!(plan.verified_at_read && plan.commands.is_empty());
+            assert_eq!(plan.workspace_output.as_deref(), Some(name));
+            assert_eq!(titleless_home(&tree, 57, "SteamInRust"), Some((View { id:7, pid:57 }, 3, false)));
+
+            // A split is actionable but not proven healthy until a fresh tree
+            // confirms it. Merely producing this plan sends no IPC command.
+            let mut split = tree.clone();
+            let ws = &mut split["nodes"][1]["nodes"][0];
+            ws["layout"] = json!("splith");
+            let mut other = ws["nodes"][0].clone();
+            other["id"] = json!(12);
+            other["pid"] = json!(75);
+            other["app_id"] = json!("game");
+            ws["nodes"].as_array_mut().unwrap().push(other);
+            let repair = plan_workspace_stacking_self_heal(&split, Some(57), "SteamInRust");
+            assert_eq!(repair.commands, [WRAP_TOP]);
+            assert!(repair.workspace_1_needs_stacking && !repair.verified_at_read);
+
+            tree["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["x"] = json!(x + 1);
+            assert!(!stacked_scene(active_workspace_one(&tree).unwrap()));
+            assert!(!plan_workspace_stacking_self_heal(&tree, Some(57), "SteamInRust").verified_at_read);
+            assert!(titleless_home(&tree, 57, "SteamInRust").is_none());
+        }
+
+        let rejected = |tree: &Value| {
+            assert!(active_workspace_one(tree).is_none());
+            let plan = plan_workspace_stacking_self_heal(tree, Some(57), "SteamInRust");
+            assert!(plan.workspace_id.is_none() && !plan.verified_at_read && plan.commands.is_empty());
+        };
+        for name in ["WL-1", "X11-1", "HEADLESS-2", "HDMI-", "DP-1;bad"] {
+            let mut tree = w130_home(false, 0);
+            tree["nodes"][1]["name"] = json!(name);
+            tree["nodes"][1]["nodes"][0]["output"] = json!(name);
+            rejected(&tree);
+        }
+        for (path, value) in [
+            ("/nodes/1/rect", Value::Null), ("/nodes/1/rect/width", json!(0)),
+            ("/nodes/1/rect/height", json!(-1)), ("/nodes/1/rect/x", json!(0.5)),
+            ("/nodes/1/nodes/0/rect/width", json!(1000)), ("/nodes/1/nodes/0/rect/y", json!(1)),
+            ("/nodes/1/active", json!(false)), ("/nodes/1/current_workspace", json!("2")),
+        ] {
+            let mut tree = w130_home(false, 0);
+            *tree.pointer_mut(path).unwrap() = value;
+            rejected(&tree);
+        }
+        let mut hidden = w130_home(false, 0);
+        hidden["nodes"][1]["nodes"][0]["visible"] = json!(false);
+        rejected(&hidden);
+        let mut wrong_parent = w130_home(false, 0);
+        wrong_parent["nodes"][1]["nodes"][0]["output"] = json!("DP-1");
+        rejected(&wrong_parent);
+        let mut missing = w130_home(false, 0);
+        missing["nodes"][1].as_object_mut().unwrap().remove("rect");
+        rejected(&missing);
+        let mut multi = w130_home(false, 0);
+        multi["nodes"].as_array_mut().unwrap().push(json!({"type":"output", "name":"DP-1",
+            "active":true, "current_workspace":"2", "nodes":[]}));
+        rejected(&multi);
+        let mut dup = w130_home(false, 0);
+        let ws = dup["nodes"][1]["nodes"][0].clone();
+        dup["nodes"][1]["nodes"].as_array_mut().unwrap().push(ws);
+        rejected(&dup);
     }
 
     fn nested_tree(focused: bool) -> Value {
