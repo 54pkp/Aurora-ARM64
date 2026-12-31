@@ -1631,7 +1631,94 @@ pub(crate) struct ShortcutPropertyValues {
     pub(crate) args: String,
     pub(crate) pin: Option<String>,
     // None is the publisher's default; Some(None) explicitly clears a cover.
+    #[serde(default, with = "shortcut_cover_override_json")]
     pub(crate) cover: Option<Option<String>>,
+}
+
+// Legacy missing/null meant inherit and a string selected a cover. Keep both
+// wire forms, and tag only an explicit clear so exact write/readback agrees.
+mod shortcut_cover_override_json {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    enum Marker {
+        #[serde(rename = "clear")]
+        Clear(bool),
+    }
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Stored {
+        Path(String),
+        Mark(Marker),
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        cover: &Option<Option<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match cover {
+            None => serializer.serialize_none(),
+            Some(Some(path)) => serializer.serialize_str(path),
+            Some(None) => Marker::Clear(true).serialize(serializer),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<String>>, D::Error> {
+        match Option::<Stored>::deserialize(deserializer)? {
+            None => Ok(None),
+            Some(Stored::Path(path)) => Ok(Some(Some(path))),
+            Some(Stored::Mark(Marker::Clear(true))) => Ok(Some(None)),
+            Some(Stored::Mark(Marker::Clear(false))) => Err(serde::de::Error::custom("expected clear: true")),
+        }
+    }
+
+    #[test]
+    fn m35b_shortcut_cover_book_persists_clear_and_rejects_stale_save() {
+        use super::{ShortcutPropertyBook, ShortcutPropertyRecord, ShortcutPropertyValues};
+        let fixture = tempfile::tempdir().unwrap();
+        let dir = fixture.path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let before = ShortcutPropertyBook::default();
+        let mut selected = before.clone();
+        selected.records.insert("synthetic".into(), ShortcutPropertyRecord {
+            owner: 9101, plugin: false, revision: 1, anchors: vec!["fixture".into()],
+            values: ShortcutPropertyValues {
+                name: "Synthetic".into(), exe: "/synthetic/no-launch".into(),
+                cover: Some(Some("/synthetic/owned.png".into())), ..Default::default()
+            },
+        });
+        before.commit(dir, &selected).unwrap();
+        let mut cleared = selected.clone();
+        let record = cleared.records.get_mut("synthetic").unwrap();
+        record.revision += 1;
+        record.values.cover = Some(None);
+        selected.commit(dir, &cleared).unwrap();
+        assert_eq!(ShortcutPropertyBook::read(dir).unwrap(), cleared);
+        let path = dir.join("shortcut-properties-v1.json");
+        let receipt = std::fs::read(&path).unwrap();
+        assert_eq!(selected.commit(dir, &selected).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), receipt);
+    }
+
+    #[test]
+    fn m35b_shortcut_cover_rejects_malformed_overrides() {
+        use super::ShortcutPropertyValues;
+        for bad in [
+            r#"{}"#, r#"{"clear":false}"#, r#"{"clear":null}"#, r#"{"clear":"true"}"#,
+            r#"{"clear":true,"extra":1}"#, r#"{"clear":true,"clear":true}"#, r#"{"unknown":true}"#,
+            "[]", "[true]", "true", "1",
+        ] {
+            let record = format!(r#"{{"name":"Synthetic","exe":"/synthetic/no-launch","start_dir":"","args":"","cover":{bad}}}"#);
+            assert!(serde_json::from_str::<ShortcutPropertyValues>(&record).is_err(), "invalid override accepted: {bad}");
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
