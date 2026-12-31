@@ -3428,6 +3428,21 @@ pub(super) fn call_playback_readout(state: &State, scope: VoiceCallScope) -> Opt
         else { Unverified })
 }
 
+// Playback status describes the current route; a failed device selection
+// independently describes why the requested endpoint did not replace it.
+fn output_change_failure(state: &State, scope: VoiceCallScope) -> Option<&'static str> {
+    call_playback_readout(state, scope)?;
+    let readback = &state.voice_settings.readback;
+    if readback.session != Some(scope.session) || call_device_change_pending(state, scope, false) {
+        return None;
+    }
+    let receipt = readback.output_device.receipt.as_ref()?;
+    (receipt.ticket.session == scope.session && receipt.ticket.call == Some(scope)
+        && matches!(&receipt.change, VoiceSettingsChange::Output(_))
+        && receipt.outcome == VoiceSettingsOutcome::Unavailable)
+        .then(|| t!("Device or stream unavailable. Kept the previous setting."))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MemberEditUnavailable {
     Stream, Playback(CallPlaybackReadout), Unverified,
@@ -3526,6 +3541,12 @@ fn voice_reader_label(state: &State, view: View, expected: VoiceCallScope,
             result.push(' ');
             result.push_str(&output.label());
             result.push('.');
+        }
+        if matches!(control, VoiceReaderControl::Playback)
+            && let Some(notice) = output_change_failure(state, scope)
+        {
+            result.push(' ');
+            result.push_str(notice); // The localized sentence includes punctuation.
         }
     }
     Some(result)
@@ -3645,12 +3666,16 @@ pub(in crate::bigpicture) fn qam_party_name(state: &State, group: u64, room: u64
 }
 
 pub(in crate::bigpicture) fn qam_party_media(state: &State, scope: VoiceCallScope)
-    -> Option<(String, Option<String>)>
+    -> Option<(String, Option<String>, Option<&'static str>)>
 {
-    if !matches!(scope.target, CallTarget::Room { .. }) { return None; }
+    // The playback portion is shared by direct calls and parties. Only a
+    // party projects the separate participant/speaking readout.
     let output = call_playback_readout(state, scope)?.label();
+    let output_notice = output_change_failure(state, scope);
     let call = state.voice.call.as_ref()?;
-    if !call.people.iter().any(|p| p.talking) { return Some((output, None)); }
+    if !matches!(scope.target, CallTarget::Room { .. }) || !call.people.iter().any(|p| p.talking) {
+        return Some((output, None, output_notice));
+    }
     let mut unique = std::collections::HashSet::new();
     let mut ambiguous = std::collections::HashSet::new();
     for p in &call.people {
@@ -3668,7 +3693,7 @@ pub(in crate::bigpicture) fn qam_party_media(state: &State, scope: VoiceCallScop
         if extra > 0 { label.push_str(&format!(" (+{extra})")); }
         label
     });
-    Some((output, speaking))
+    Some((output, speaking, output_notice))
 }
 
 pub(super) fn participant_sound_status(state: &State, call: &Call,
@@ -3827,6 +3852,10 @@ fn render_call_details(bp: &mut BigPicture, ui: &mut Ui, f: &Frame, panel: &mut 
         if panel.card_with_voice_reader(bp, ui, voice_id((scope, "deaf")), action, None, output.as_deref(),
             false, enabled, false, Some((scope, VoiceReaderControl::Playback))) {
             controls.choose(Intent::Scoped(scope, VoiceOp::SetDeaf(!call.deaf)));
+        }
+        if let Some(notice) = output_change_failure(state, scope) {
+            // No focus item or hitbox; the existing sound card stays in place.
+            panel.stage_text(ui, notice, false);
         }
     }
     if !matches!(call.phase, CallPhase::InCall | CallPhase::Reconnecting) { return; }
@@ -8345,6 +8374,146 @@ mod tests {
         let mut settled = VoiceGate::new(Some(receipt.next), surface, 22, true, false);
         let proof = settled.observe(leave, w26_paint(), &[], false);
         assert!(settled.permit(&proof, false, false));
+    }
+
+    #[test]
+    fn w53_m33v_voice_panel_reader_separates_failed_switch_from_live_playback() {
+        use crate::app::SteamApp;
+        use crate::bigpicture::{PictureSurface, focus::reader, steam_skin_switch::ActiveSkin};
+        use model::voice::VoiceSettingsReceipt;
+        const CHILD: &str = "AURORA_M33V_PANEL_OUTPUT_NOTICE";
+        const DONE: &str = "M33V_PANEL_OUTPUT_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_m33v_voice_panel_reader_separates_failed_switch_from_live_playback");
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact", &name, "--nocapture", "--skip", "--demo",
+                "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("AURORA_WAYLAND_PROBE", "1").env("RUST_MIN_STACK", "8388608");
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+                "XDG_DATA_HOME", "XDG_CACHE_HOME", "STEAM_ROOT"] { child.env(key, home.path()); }
+            let out = child.output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        fn capture(shape: &egui::Shape, lines: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => lines.push(t.galley.job.text.clone()),
+                egui::Shape::Vec(shapes) => for shape in shapes { capture(shape, lines); },
+                _ => {}
+            }
+        }
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for (s, size) in [(1.0, vec2(1180.0, 920.0)), (1.5, vec2(1000.0, 920.0))] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                assert!(app.demo && app.local.games.is_empty());
+                app.demo = false; // only the preview app's synthetic state is replaced
+                app.registry = extensions::Registry::default();
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                i18n::set_language(lang);
+                let (state, session, scope, view) = w52_member_direction_fixture(CallTarget::Friend(9));
+                app.state = state;
+                let mut bp = BigPicture { active: true, ..Default::default() };
+                bp.surface = PictureSurface::Launcher;
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                bp.stack = vec![Page::Voice(session, VoiceRoute::Friends(Some(9)))];
+                bp.page_focus_epoch += 1;
+                let sound = voice_id((scope, "deaf"));
+                let leave = leave_row_id(scope, bp.page_focus_epoch);
+                let owner = Some(reader::Scope { owner: session.account, login: session.epoch,
+                    visit: bp.page_focus_epoch, layer: reader::Layer::Page });
+                let rect = Rect::from_min_size(pos2(0., 0.), size);
+                let mut clock = 2.0;
+                let mut frame = |app: &mut SteamApp| {
+                    let mut spoken = None;
+                    let mut focused = None;
+                    let mut actions = Vec::new();
+                    let mut safety = false;
+                    clock += 0.05;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), time: Some(clock),
+                        focused: true, ..Default::default() }, |ui| {
+                        reader::begin(ui.ctx(), true);
+                        reader::begin_layer(ui.ctx(), owner);
+                        bp.focus.begin(ui, None, false);
+                        bp.focus.current = Some(sound);
+                        bp.focus.by_pointer = false;
+                        let mut f = Frame { app: &mut *app, actions: &mut actions, t: ui::Theme::default(),
+                            s, view: rect, pad: 20., now: clock, x: false, y: false, lt: false, rt: false,
+                            lb: false, rb: false, start: false, stick_scroll: 0. };
+                        show_voice(&mut bp, ui, &mut f, 0.0, view);
+                        focused = bp.focus.reader_visible_focus(ui.ctx());
+                        safety = bp.focus.exists(leave);
+                        reader::select_public(ui.ctx(), owner, bp.focus.current, focused);
+                        if let reader::Effect::Speak(label) | reader::Effect::RecoverClipped(label) =
+                            reader::end(ui.ctx(), true) { spoken = Some(label); }
+                    });
+                    textures.finish(&mut out);
+                    assert!(actions.is_empty(), "rendering readback is not a settings write");
+                    assert!(safety && focused == Some(sound), "safety and sound focus survive receipt layout");
+                    let mut lines = Vec::new();
+                    for shape in &out.shapes { capture(&shape.shape, &mut lines); }
+                    (lines, spoken)
+                };
+                let fail = t!("Device or stream unavailable. Kept the previous setting.");
+                let contains = |lines: &[String], label: &str| lines.iter().any(|text| text.contains(label));
+                let ticket = VoiceSettingsTicket { session, call: Some(scope),
+                    revision: app.state.voice_settings.readback.revision, request: 7 };
+                app.state.voice_settings.readback.output_device.pending =
+                    Some((ticket, Some("private-replacement".into())));
+                let (pending, _) = frame(&mut app);
+                assert!(contains(&pending, t!("Pending")) && !contains(&pending, fail));
+                app.state.voice_settings.readback.output_device.pending = None;
+                let receipt = VoiceSettingsReceipt { ticket, change: VoiceSettingsChange::Output(Some("private-replacement".into())),
+                    outcome: VoiceSettingsOutcome::Unavailable };
+                app.state.voice_settings.readback.output_device.receipt = Some(receipt.clone());
+                let (visible, spoken) = frame(&mut app);
+                assert!(contains(&visible, fail) && !contains(&visible, t!("Speakers unavailable")));
+                let spoken = spoken.unwrap();
+                assert!(spoken.contains(fail) && spoken.contains(&CallPlaybackReadout::Ready.label()));
+                assert!(!spoken.contains("private-replacement") && !spoken.contains("fixture"));
+                assert_eq!(member_edit_route(&app.state, scope, 9, 4), Ok("a"));
+
+                app.state.voice_settings.output_volume = 0.;
+                let (zero, spoken) = frame(&mut app);
+                assert!(contains(&zero, fail) && spoken.unwrap().contains("0%"));
+                app.state.voice_settings.output_volume = 1.;
+                app.state.voice.call.as_mut().unwrap().deaf = true;
+                let (off, spoken) = frame(&mut app);
+                assert!(contains(&off, fail) && spoken.unwrap().contains(t!("Sound off")));
+                app.state.voice.call.as_mut().unwrap().deaf = false;
+                app.state.voice.call.as_mut().unwrap().speaker_problem = Some("synthetic fault".into());
+                let (actual_fault, spoken) = frame(&mut app);
+                assert!(contains(&actual_fault, t!("Speakers unavailable")) && contains(&actual_fault, fail));
+                assert!(spoken.unwrap().contains(t!("Speakers unavailable")));
+                app.state.voice.call.as_mut().unwrap().speaker_problem = None;
+
+                let next = VoiceSettingsTicket { request: 8, ..ticket };
+                app.state.voice_settings.readback.output_device.pending = Some((next, None));
+                assert!(!contains(&frame(&mut app).0, fail));
+                app.state.voice_settings.readback.output_device.pending = None;
+                app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
+                    ticket: next, outcome: VoiceSettingsOutcome::Applied, ..receipt.clone()
+                });
+                assert!(!contains(&frame(&mut app).0, fail));
+                app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
+                    ticket: VoiceSettingsTicket { call: Some(VoiceCallScope { generation: scope.generation - 1, ..scope }), ..ticket },
+                    ..receipt.clone()
+                });
+                assert!(!contains(&frame(&mut app).0, fail));
+                let retired = VoiceSessionScope { epoch: session.epoch - 1, ..session };
+                app.state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
+                    ticket: VoiceSettingsTicket { session: retired, ..ticket }, ..receipt
+                });
+                assert!(!contains(&frame(&mut app).0, fail));
+            }
+        }
+        println!("{DONE}");
     }
 
     #[test]
