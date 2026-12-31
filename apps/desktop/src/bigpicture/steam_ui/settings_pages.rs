@@ -191,7 +191,7 @@ fn movie_card_qa_status(card: startup_movie_cards::MovieCard,
     use startup_movie_cards::MovieCard as C;
     use crate::bigpicture::startup_movie::{CardSourceStatus as S, owned_cache::CacheStatus as Cache};
     use crate::bigpicture::paint::MovieCardQaStatus as Q;
-    match (card, source) {
+    match (card, card.presentation_source(source)) {
         (C::Default, _) => Q::Default,
         (_, S::RecentFailure(_)) => Q::PlaybackFailed,
         (C::UnavailableCached(..), _) | (C::OwnedCached(_, Cache::CachedOnly, _), S::Missing) => Q::CachedOnly,
@@ -209,6 +209,15 @@ fn movie_card_qa_status(card: startup_movie_cards::MovieCard,
 
 fn movie_card_reader_label(title: &str, note: &str) -> String {
     format!("{title}\n{note}")
+}
+
+fn movie_card_presentation(card: startup_movie_cards::MovieCard,
+    source: crate::bigpicture::startup_movie::CardSourceStatus, title:&str)
+    -> (String,String,crate::bigpicture::paint::MovieCardQaStatus) {
+    let note=card.note(source);
+    let reader=movie_card_reader_label(title,&note);
+    let qa=movie_card_qa_status(card,source);
+    (note,reader,qa)
 }
 
 // A current native Storage shortcut belongs to the actual, whole, focused
@@ -9423,9 +9432,9 @@ mod row_renderer {
                             if let CardSourceStatus::RecentFailure(remaining) = status {
                                 child.ctx().request_repaint_after_for(remaining, egui::ViewportId::ROOT);
                             }
-                            let note = card.note(status);
-                            let reader_label = super::movie_card_reader_label(&label, &note);
-                            let qa_status = super::movie_card_qa_status(card, status);
+                            // The real source expiry above remains untouched. The
+                            // presentation snapshot is shared by paint, reader and QA.
+                            let (note,reader_label,qa_status) = super::movie_card_presentation(card,status,&label);
                             // Fail closed if the typed QA vocabulary ever drifts from the actual painted note.
                             let qa_matches_paint = qa_status.label() == note;
                             let layout = super::startup_movie_cards::Layout::new(
@@ -11646,7 +11655,7 @@ mod columns {
             for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
                 i18n::set_language(lang);
                 // Real note and typed QA vocab must be identical for every projection,
-                // including source failure override and unknown after cooldown expiry.
+                // including independent current cache state and expiry of playback cooldown.
                 for (card, source) in [
                     (MovieCard::Default,Source::Unknown),
                     (MovieCard::Owned(1),Source::Unknown),
@@ -11661,6 +11670,36 @@ mod columns {
                     (MovieCard::OwnedCached(1,Cache::NotDownloaded,8),Source::Unknown),
                 ] {
                     assert_eq!(super::movie_card_qa_status(card,source).label(), card.note(source));
+                }
+                use crate::bigpicture::paint::MovieCardQaStatus as Q;
+                let recent=Source::RecentFailure(std::time::Duration::from_secs(2));
+                // Same scoped playback failure -> explicit new download ->
+                // failed/cancelled/completed cache readout -> cooldown expiry.
+                // Distinct scopes never inherit the old cache readout.
+                for (card,source,expected) in [
+                    (MovieCard::Owned(1),recent,Q::PlaybackFailed),
+                    (MovieCard::OwnedCached(1,Cache::Downloading,8),recent,Q::Downloading),
+                    (MovieCard::OwnedCached(1,Cache::Failed,8),recent,Q::Failed),
+                    (MovieCard::OwnedCached(1,Cache::NotDownloaded,8),recent,Q::PlaybackFailed),
+                    (MovieCard::OwnedCached(1,Cache::Downloaded,8),recent,Q::PlaybackFailed),
+                    (MovieCard::OwnedCached(1,Cache::Downloaded,8),Source::Unknown,Q::Downloaded),
+                    (MovieCard::OwnedCached(1,Cache::Downloading,8),Source::Unknown,Q::Downloading),
+                    (MovieCard::OwnedCached(1,Cache::Failed,8),Source::Unknown,Q::Failed),
+                    (MovieCard::Owned(1),Source::Unknown,Q::Unknown),
+                    (MovieCard::OwnedCached(2,Cache::Downloaded,9),Source::Unknown,Q::Downloaded),
+                    (MovieCard::OwnedCached(1,Cache::Downloading,8),Source::Missing,Q::Unavailable),
+                    (MovieCard::OwnedCached(1,Cache::Failed,8),Source::Missing,Q::Unavailable),
+                    (MovieCard::OwnedCached(1,Cache::CachedOnly,8),Source::Missing,Q::CachedOnly),
+                    (MovieCard::OwnedCached(1,Cache::CachedOnly,8),recent,Q::PlaybackFailed),
+                    (MovieCard::UnavailableCached(1,8),Source::Unknown,Q::CachedOnly),
+                    (MovieCard::Unavailable(1),Source::Unknown,Q::Unavailable),
+                    (MovieCard::Default,recent,Q::Default),
+                ] {
+                    let (note,reader,qa)=super::movie_card_presentation(card,source,&title);
+                    assert_eq!(note,expected.label());
+                    assert_eq!(qa.label(),note);
+                    assert_eq!(reader,super::movie_card_reader_label(&title,&note));
+                    assert!(!qa.label().contains("private"));
                 }
                 for s in [1.0, 1.42, 1.5] {
                     for (cache, passive, overlay, hidden) in [
