@@ -195,6 +195,7 @@ pub struct Profile {
     /// Reviews page shown (1-based), and the review pages and group lists asked for.
     review_page: u32,
     lists_requested: HashSet<(SteamId, Section, u32)>,
+    ordinary_review_epoch: Option<(SteamId,u64)>,
     review_retry: Option<ProfileReviewRetry>,
     // Only this route owns the strong token; State and workers use weak receipts.
     review_retry_ticket: Option<(std::sync::Arc<()>, client::ProfileReviewRequest)>,
@@ -458,6 +459,7 @@ impl Extension for Profile {
             self.badges_requested.clear();
             self.comments_requested.clear();
             self.lists_requested.retain(|(_, section, _)| !matches!(section, Section::Groups | Section::Reviews));
+            self.ordinary_review_epoch=None;
             if matches!(event, client::Event::Link(client::Link::Offline | client::Link::Reconnecting { .. })) {
                 self.interrupt_review_retry();
             } else {
@@ -471,11 +473,21 @@ impl Extension for Profile {
         }
         match event {
             client::Event::LaunchEpoch { owner, epoch } if *owner == ctx.state.steam_id && *epoch == ctx.state.launch_epoch => {
+                let current=Some((*owner,*epoch));
+                if self.ordinary_review_epoch!=current{
+                    self.ordinary_review_epoch=current;
+                    self.lists_requested.retain(|(_,section,_)|*section!=Section::Reviews);
+                }
                 if self.review_retry.is_some_and(|retry| retry.scope.0 != *owner || retry.scope.1 != *epoch) {
                     self.retire_review_retry();
                 }
                 self.cards_requested.retain(|(viewer, login, ..)| viewer == owner && login == epoch);
                 self.badges_requested.retain(|(viewer, login, _)| viewer == owner && login == epoch);
+            }
+            client::Event::Link(client::Link::Online) => {
+                if ctx.state.steam_id!=0 && ctx.state.launch_epoch!=0{
+                    self.ordinary_review_epoch=Some((ctx.state.steam_id,ctx.state.launch_epoch));
+                }
             }
             client::Event::Badges { steam_id, .. } => {
                 if let Some(key) = profile_badge_read(ctx.state, *steam_id) {
@@ -494,12 +506,21 @@ impl Extension for Profile {
             client::Event::Profile(p) => { self.requested.remove(&p.steam_id); }
             client::Event::PlayerGames { steam_id, .. } => { self.games_requested.remove(steam_id); }
             client::Event::Showcases { steam_id, .. } => { self.showcase_requested.remove(steam_id); }
-            client::Event::Reviews { steam_id, page, .. } => {
+            client::Event::Reviews { steam_id, page, .. } if ctx.state.account=="demo" => {
                 let scoped = self.review_retry_ticket.as_ref().is_some_and(|(_, request)| {
                     let (_, _, subject, p) = request.scope();
                     subject == *steam_id && p == *page
                 });
                 if !scoped { self.lists_requested.remove(&(*steam_id, Section::Reviews, *page)); }
+            }
+            client::Event::ProfileReviewsCurrent(read) => {
+                if ctx.state.ordinary_profile_review_applied(read)
+                    && let Some((_,_,subject,page))=read.terminal_scope_for(ctx.state.steam_id){
+                    let scoped=self.review_retry_ticket.as_ref().is_some_and(|(_,request)|{
+                        let (_,_,who,p)=request.scope();who==subject && p==page
+                    });
+                    if !scoped{self.lists_requested.remove(&(subject,Section::Reviews,page));}
+                }
             }
             client::Event::ProfileReviewsScoped { request, .. } => {
                 if self.review_retry_ticket.as_ref().is_some_and(|(_, current)| current.same_request(request))

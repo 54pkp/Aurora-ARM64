@@ -1866,6 +1866,48 @@ impl ProfileReviewRequest {
     }
 }
 
+/// An ordinary Profile read's internal actor-owned admission/terminal
+/// receipt. Unlike the explicit retry ticket, only the actor connection
+/// owns the strong transport token. No wire format or extra read is implied.
+#[derive(Clone)]
+pub struct ProfileReviewRead {
+    viewer: SteamId,
+    login: u64,
+    subject: SteamId,
+    page: u32,
+    order: u64,
+    connection: std::sync::Weak<()>,
+    // State alone records acceptance of the exact terminal. The UI marker
+    // is neither a request token nor a new permission, and is revoked on
+    // replacement/connection transition or rejected replay.
+    accepted: Arc<std::sync::atomic::AtomicBool>,
+    result: Option<Result<model::UserReviews,String>>,
+}
+impl std::fmt::Debug for ProfileReviewRead {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        let phase=match &self.result{None=>"started",Some(Ok(_))=>"success",Some(Err(_))=>"failed"};
+        f.debug_struct("ProfileReviewRead").field("phase",&phase).finish_non_exhaustive()
+    }
+}
+impl ProfileReviewRead {
+    /// Non-authorizing terminal routing witness for the UI request marker.
+    /// It carries no review content and cannot revive a retired connection.
+    pub fn terminal_scope_for(&self,viewer:SteamId)->Option<(SteamId,u64,SteamId,u32)>{
+        (self.result.is_some() && self.current(viewer,self.login,true)
+            && self.accepted.load(std::sync::atomic::Ordering::Acquire))
+            .then_some((self.viewer,self.login,self.subject,self.page))
+    }
+    pub(crate) fn current(&self,viewer:SteamId,login:u64,online:bool)->bool {
+        online && viewer!=0 && login!=0 && self.viewer==viewer && self.login==login
+            && self.subject!=0 && self.page!=0 && self.order!=0 && self.connection.strong_count()>0
+    }
+    pub(crate) fn same_read(&self,other:&Self)->bool {
+        self.viewer==other.viewer && self.login==other.login && self.subject==other.subject
+            && self.page==other.page && self.order==other.order && self.connection.ptr_eq(&other.connection)
+            && Arc::ptr_eq(&self.accepted,&other.accepted)
+    }
+}
+
 #[derive(Clone)]
 pub enum Command {
     /// Log in with account name and password.
@@ -3588,6 +3630,9 @@ pub enum Event {
     Blocked { steam_id: SteamId, result: Result<bool, String> },
     Badges { steam_id: SteamId, result: Result<model::Badges, String> },
     Reviews { steam_id: SteamId, page: u32, result: Result<model::UserReviews, String> },
+    /// Ordinary current actor-bound Profile admission (None) or terminal
+    /// success/failure (Some). Retains no strong connection token.
+    ProfileReviewsCurrent(ProfileReviewRead),
     /// Claimable only by the exact living explicit retry, not a sidebar page.
     ProfileReviewsScoped { request: ProfileReviewRequest, result: Result<model::UserReviews, String> },
     /// A page of a game's reviews (`more`: added after the loaded ones).
@@ -5560,6 +5605,24 @@ impl Client {
     pub fn voice_group_member_count(&self, expected: model::voice::VoiceSessionScope,
         observed: &model::ChatGroup) -> Option<usize> {
         self.voice_rooms.group_member_count(expected, observed)
+    }
+
+    #[cfg(feature = "desktop-chat-roster-test")]
+    #[doc(hidden)]
+    pub fn test_profile_review_receipts(&self,state:&State,subject:SteamId,page:u32,
+        result:Result<model::UserReviews,String>)->Option<(Arc<()>,Event,Event)>{
+        // Desktop dev-dependency feature and the isolated Custom command
+        // channel only. Never mint a receipt on the actual engine or for a
+        // real account. The normal State reducer must still accept the pair.
+        if !matches!(&self.tx,ClientTx::Custom(_)) || state.account!="fixture"
+            || state.steam_id==0 || state.launch_epoch==0 || !state.online()
+            || subject==0 || page==0{return None;}
+        let connection=Arc::new(());
+        let mut read=ProfileReviewRead{viewer:state.steam_id,login:state.launch_epoch,subject,page,
+            order:1,connection:Arc::downgrade(&connection),accepted:Default::default(),result:None};
+        let started=Event::ProfileReviewsCurrent(read.clone());
+        read.result=Some(result);
+        Some((connection,started,Event::ProfileReviewsCurrent(read)))
     }
 
     #[cfg(feature = "desktop-chat-roster-test")]

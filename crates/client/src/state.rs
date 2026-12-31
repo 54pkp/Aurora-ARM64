@@ -298,6 +298,9 @@ pub struct State {
     pub badges: crate::read_cache::ReadCache<SteamId, Result<model::Badges, String>, 64>,
     /// Profile reviews by (profile, page).
     pub reviews: crate::read_cache::ReadCache<(SteamId, u32), Result<model::UserReviews, String>, 64>,
+    // Only the exact actor-owned current admission may publish into the
+    // ordinary Profile cache. Completed entries retain identity, not content.
+    ordinary_profile_reads: crate::read_cache::ReadCache<(SteamId,u32),(crate::ProfileReviewRead,bool),64>,
     // Retired is false for a new State/connection; clones share revocation.
     profile_review_connection: std::sync::Arc<std::sync::atomic::AtomicBool>,
     // A fresh authentication requires its own admitted numeric epoch.
@@ -1247,10 +1250,56 @@ impl State {
         receipt.same_request(request).then_some(result)
     }
 
+    fn current_review_owner(&self)->bool{
+        self.phase==Phase::LoggedIn && self.account!="demo" && self.online()
+            && self.profile_review_login==Some((self.steam_id,self.launch_epoch))
+            && self.steam_id!=0 && self.launch_epoch!=0
+    }
+
+    pub fn ordinary_profile_review_applied(&self,read:&crate::ProfileReviewRead)->bool{
+        self.current_review_owner() && read.terminal_scope_for(self.steam_id).is_some()
+            && read.current(self.steam_id,self.launch_epoch,true)
+            && self.ordinary_profile_reads.get(&(read.subject,read.page))
+                .is_some_and(|(admitted,settled)|*settled&&admitted.same_read(read))
+    }
+
+    fn apply_ordinary_profile_read(&mut self,read:&crate::ProfileReviewRead){
+        // A duplicate or currently rejected application cannot carry an old
+        // accepted terminal marker into the subsequent UI event handler.
+        read.accepted.store(false,std::sync::atomic::Ordering::Release);
+        if !self.current_review_owner() || !read.current(self.steam_id,self.launch_epoch,true){return;}
+        let key=(read.subject,read.page);
+        if let Some(result)=&read.result{
+            let Some((admitted,settled))=self.ordinary_profile_reads.get_mut(&key) else{return;};
+            if *settled || !admitted.same_read(read){return;}
+            *settled=true;
+            self.reviews.insert(key,result.clone());
+            read.accepted.store(true,std::sync::atomic::Ordering::Release);
+        }else{
+            if let Some((previous,_))=self.ordinary_profile_reads.get(&key){
+                // Reject any overlap/duplicate on this still-living source.
+                // A new actor connection has a distinct weak token; an old
+                // one cannot rearm after the actor Scope has been retired.
+                if previous.connection.ptr_eq(&read.connection) && previous.order>=read.order{return;}
+                if !previous.connection.ptr_eq(&read.connection)
+                    && previous.current(self.steam_id,self.launch_epoch,true){return;}
+                previous.accepted.store(false,std::sync::atomic::Ordering::Release);
+            }
+            self.ordinary_profile_reads.insert(key,(read.clone(),false));
+            self.reviews.remove(&key);
+        }
+    }
+
     fn retire_profile_review_receipts(&mut self) {
         self.profile_review_connection.store(true, std::sync::atomic::Ordering::Release);
         self.profile_review_connection = Default::default();
         self.scoped_profile_reviews.clear();
+        for (_, (read,_)) in self.ordinary_profile_reads.iter(){
+            read.accepted.store(false,std::sync::atomic::Ordering::Release);
+        }
+        self.ordinary_profile_reads.clear();
+        self.scoped_app_reviews.clear();
+        if self.account!="demo"{self.reviews.clear();}
     }
 
     /// Respond only to the owner of an exact live request, not another
@@ -1822,8 +1871,11 @@ impl State {
                 self.badges.insert(*steam_id, result.clone());
             }
             Event::Reviews { steam_id, page, result } => {
-                self.reviews.insert((*steam_id, *page), result.clone());
+                // Legacy demo content remains available. Live ordinary actor
+                // reads must carry their exact current admission/receipt.
+                if self.account=="demo"{self.reviews.insert((*steam_id,*page),result.clone());}
             }
+            Event::ProfileReviewsCurrent(read)=>self.apply_ordinary_profile_read(read),
             Event::ProfileReviewsScoped { request, result } => {
                 if self.profile_review_request_current(request) {
                     let key = request.request.as_ptr() as usize;
@@ -8576,6 +8628,76 @@ mod m35c_profile_review_retry_tests {
     }
 
     #[test]
+    fn m36p_ordinary_profile_receipts_match_current_admission_connection_and_order(){
+        use std::sync::Arc;
+        let mut state=State::default();
+        let (viewer,subject,login,page)=(7,9,8,2);
+        state.apply(&Event::LoggedIn{steam_id:viewer,account:"fixture".into()});
+        state.apply(&Event::LaunchEpoch{owner:viewer,epoch:login});
+        state.apply(&Event::Link(Link::Online));
+        let connection=Arc::new(());
+        let start=|connection:&Arc<()>,login,order|crate::ProfileReviewRead{
+            viewer,login,subject,page,order,connection:Arc::downgrade(connection),
+            accepted:Default::default(),result:None};
+        let finish=|mut read:crate::ProfileReviewRead,result|{
+            read.result=Some(result);Event::ProfileReviewsCurrent(read)
+        };
+        let success=|total|Ok(model::UserReviews{total,items:vec![]});
+        let a=start(&connection,login,1);
+        let b=start(&connection,login,2);
+        state.apply(&Event::ProfileReviewsCurrent(a.clone()));
+        state.apply(&Event::ProfileReviewsCurrent(b.clone()));
+        state.apply(&finish(a.clone(),success(1)));
+        assert!(state.reviews.get(&(subject,page)).is_none());
+        state.apply(&finish(b.clone(),Err("synthetic current error".into())));
+        assert!(matches!(state.reviews.get(&(subject,page)),Some(Err(e)) if e=="synthetic current error"));
+        state.apply(&finish(a.clone(),success(2)));
+        state.apply(&finish(b.clone(),success(3)));
+        assert!(matches!(state.reviews.get(&(subject,page)),Some(Err(e)) if e=="synthetic current error"));
+        let c=start(&connection,login,3);
+        state.apply(&Event::ProfileReviewsCurrent(c.clone()));
+        let terminal=finish(c.clone(),success(4));
+        state.apply(&terminal);
+        let Event::ProfileReviewsCurrent(done)=&terminal else{panic!("current ordinary terminal")};
+        assert!(state.ordinary_profile_review_applied(done));
+        assert_eq!(done.terminal_scope_for(viewer),Some((viewer,login,subject,page)));
+        // A duplicate terminal cannot re-release a marker or replace data,
+        // even with the same shared receipt identity and different payload.
+        state.apply(&finish(c.clone(),Err("duplicate current".into())));
+        assert!(!state.ordinary_profile_review_applied(done));
+        assert!(done.terminal_scope_for(viewer).is_none());
+        state.apply(&Event::Reviews{steam_id:subject,page,result:Err("unscoped late".into())});
+        assert_eq!(state.reviews.get(&(subject,page)).unwrap().as_ref().unwrap().total,4);
+        state.apply(&Event::Link(Link::Reconnecting{attempt:1,retry_in:1}));
+        assert!(state.reviews.get(&(subject,page)).is_none());
+        assert!(!state.ordinary_profile_review_applied(&c));
+        state.apply(&finish(c.clone(),success(5)));
+        assert!(state.reviews.get(&(subject,page)).is_none());
+        drop(connection); // actor's sole strong current-connection token
+        state.apply(&Event::Link(Link::Online));
+        let new=Arc::new(());
+        let fresh=start(&new,login,1);
+        state.apply(&Event::ProfileReviewsCurrent(c.clone()));
+        state.apply(&finish(c.clone(),Err("late disconnected".into())));
+        state.apply(&Event::ProfileReviewsCurrent(fresh.clone()));
+        state.apply(&finish(fresh.clone(),success(6)));
+        assert_eq!(state.reviews.get(&(subject,page)).unwrap().as_ref().unwrap().total,6);
+        state.apply(&Event::LoggedIn{steam_id:viewer,account:"fixture".into()});
+        state.apply(&Event::LaunchEpoch{owner:viewer,epoch:login+1});
+        state.apply(&finish(fresh.clone(),Err("old login".into())));
+        assert!(state.reviews.get(&(subject,page)).is_none());
+        let last=Arc::new(());
+        let verified=start(&last,login+1,1);
+        state.apply(&Event::ProfileReviewsCurrent(verified.clone()));
+        state.apply(&finish(verified.clone(),success(7)));
+        assert_eq!(state.reviews.get(&(subject,page)).unwrap().as_ref().unwrap().total,7);
+        let mut demo=State::default();
+        demo.apply(&Event::LoggedIn{steam_id:7,account:"demo".into()});
+        demo.apply(&Event::Reviews{steam_id:subject,page,result:success(8)});
+        assert_eq!(demo.reviews.get(&(subject,page)).unwrap().as_ref().unwrap().total,8);
+    }
+
+    #[test]
     fn explicit_profile_review_receipts_are_exact_one_shot_and_retire() {
         let mut state = State::default();
         let viewer = 7;
@@ -8589,9 +8711,13 @@ mod m35c_profile_review_retry_tests {
         let success = |request: &crate::ProfileReviewRequest, total| Event::ProfileReviewsScoped {
             request: request.clone(), result: Ok(model::UserReviews { total, items: vec![] }),
         };
-        // Legacy sidebar stays compatible and is never a scoped receipt.
-        state.apply(&Event::Reviews { steam_id: subject, page,
-            result: Ok(model::UserReviews { total: 10, items: vec![] }) });
+        // Ordinary sidebar remains independent from the explicit retry.
+        let connection=std::sync::Arc::new(());
+        let mut ordinary=crate::ProfileReviewRead{viewer,login,subject,page,order:1,
+            connection:std::sync::Arc::downgrade(&connection),accepted:Default::default(),result:None};
+        state.apply(&Event::ProfileReviewsCurrent(ordinary.clone()));
+        ordinary.result=Some(Ok(model::UserReviews{total:10,items:vec![]}));
+        state.apply(&Event::ProfileReviewsCurrent(ordinary));
         let (old_owner, old) = state.begin_profile_review_retry(subject, page).unwrap();
         let (_new_owner, new) = state.begin_profile_review_retry(subject, page).unwrap();
         assert_eq!(old.scope(), new.scope());

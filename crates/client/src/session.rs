@@ -12432,7 +12432,14 @@ async fn online(
             }
             result = st.cart.next() => st.cart.finish(result, sink),
             () = st.inventory_writes.next() => st.inventory_writes.ready(st.me, sink),
-            result = st.review_scope.next() => st.review_scope.finish(result, sink),
+            result = st.review_scope.next() => {
+                let current=review_scope::Origin::current(&st);
+                if let Some(app_id)=st.review_scope.finish(result,current,chat_sink){
+                    // Only the read already requested during this exact write,
+                    // after its terminal event; never replay an uncertain write.
+                    st.review(app_id,None,sink);
+                }
+            },
             result = st.wishlist.next() => st.wishlist.finish(result, sink),
             p = events.recv() => match p {
                 Some(p) => {
@@ -14448,10 +14455,8 @@ async fn online(
                     let result = crate::social::badges(web.as_deref().ok(), steam_id).await;
                     sink(Event::Badges { steam_id, result });
                 }),
-                Some(Command::LoadReviews { steam_id, page }) => st.with_web(sink, move |web, sink| async move {
-                    let result = crate::social::reviews(web.as_deref().ok(), steam_id, page).await;
-                    sink(Event::Reviews { steam_id, page, result });
-                }),
+                Some(Command::LoadReviews { steam_id, page }) =>
+                    st.ordinary_profile_reviews(steam_id,page,chat_sink),
                 Some(Command::LoadProfileReviewsScoped { request }) => {
                     if !request.current(st.me, st.launch_epoch, st.link == Link::Online) { continue; }
                     // Same existing read path and web permission behavior. A
@@ -14475,17 +14480,8 @@ async fn online(
                         sink(Event::AppReviews { app_id, filter, more, result });
                     });
                 }
-                Some(Command::LoadAppReviewsScoped { app_id, language, cursor, filter, request }) => {
-                    if request.strong_count() == 0 { continue; }
-                    let sink = sink.clone();
-                    tokio::spawn(async move {
-                        if request.strong_count() == 0 { return; }
-                        let result = crate::reviews::load_filtered(app_id, &language, cursor.as_deref().unwrap_or("*"), filter).await;
-                        if request.strong_count() != 0 {
-                            sink(Event::AppReviewsScoped { request, result });
-                        }
-                    });
-                }
+                Some(Command::LoadAppReviewsScoped { app_id, language, cursor, filter, request }) =>
+                    st.scoped_store_reviews(app_id,language,cursor,filter,request),
                 Some(Command::LoadMyReview { app_id }) => st.review(app_id, None, sink),
                 Some(Command::PostReview { app_id, ticket, request, text, recommended, public, allow_comments, language }) => {
                     let draft = crate::reviews::Draft { text, recommended, public, allow_comments, language };
