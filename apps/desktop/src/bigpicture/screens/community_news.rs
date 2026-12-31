@@ -2887,7 +2887,7 @@ mod tests {
         let ticket = |gid: &str| NewsVisit {
             scope: NewsScope { owner: 7, login_epoch: 23, country: "US".into(),
                 language: "english", online: true, session: Some(7) },
-            app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: false,
+            app: 11, index: 2, gid: gid.into(), published: None, locale_handoff: None,
         };
         let mut bp = BigPicture::default();
         let first = Id::new("fixture-news-opener-a");

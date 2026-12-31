@@ -19299,7 +19299,7 @@ mod m30zp_screens_anchor_tests {
                     bp.active = true;
                     bp.skin.set_skin(ActiveSkin::SteamGameMode);
                     let origin = if from_home { Page::Tab(Tab::Home) } else { Page::Game(11) };
-                    if !from_home { bp.open(origin, 0.0); }
+                    if !from_home { bp.open(origin.clone(), 0.0); }
                     let origin_focus = Id::new(("fixture-news-origin", from_home, mode));
                     bp.focus.current = Some(origin_focus);
                     let mut frame = |app: &mut SteamApp, bp: &mut BigPicture, press: bool,
