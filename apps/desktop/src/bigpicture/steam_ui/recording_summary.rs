@@ -296,6 +296,12 @@ mod tests {
         let coarse = RecordingState::Recording { started_unix_secs: 10, app_id: Some(2) };
         let status = |phase| session_status(Some(R { phase, sealed_replay_ms: Some(29_999) }), Some(&coarse));
         assert_eq!(status(P::Starting), t!("Waiting for the approved game stream"));
+        for ms in [0,29_999] {
+            assert_eq!(session_status(Some(R { phase:P::RebuildingGameAudio, sealed_replay_ms:Some(ms) }),Some(&coarse)),
+                t!("Rebuilding game audio. Saving needs a new complete 30-second window."));
+        }
+        assert_eq!(status(P::Failed { reason:"game playback changed audio output" }),t!("Game audio output changed. Restore it and review recording again, or choose video only."));
+        assert_eq!(status(P::Failed { reason:"game playback is muted" }),t!("Game audio is muted. Unmute it and review recording again, or choose video only."));
         assert_eq!(status(P::Healthy { started_unix_secs: 10 }), t!("Recording"));
         assert_eq!(status(P::Stopping), t!("Recording is busy"));
         assert_eq!(status(P::Failed { reason: "Recording destination volume is full" }),
@@ -322,6 +328,10 @@ mod tests {
                         "Game recording is disabled for all games.\nSaving recording clip…",
                         "The recording destination file system has exceeded its storage quota.",
                         "The recorder could not verify the exported clip; no successful save was reported.",
+                        i18n::tr_for_language(i18n::Lang::SimplifiedChinese,"Rebuilding game audio. Saving needs a new complete 30-second window."),
+                        i18n::tr_for_language(i18n::Lang::French,"Rebuilding game audio. Saving needs a new complete 30-second window."),
+                        i18n::tr_for_language(i18n::Lang::SimplifiedChinese,"Game audio output changed. Restore it and review recording again, or choose video only."),
+                        i18n::tr_for_language(i18n::Lang::French,"Game audio is muted. Unmute it and review recording again, or choose video only."),
                     ] {
                         let layout = ManageCard::measure(ui.painter(), pos2(10.0, 10.0), width, s, 96.0 * s,
                             "Enregistrement de parties", status, "Existing recordings remain on this device.",

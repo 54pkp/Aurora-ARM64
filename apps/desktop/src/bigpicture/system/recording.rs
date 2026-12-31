@@ -22,7 +22,66 @@ mod recovery;
 #[cfg(target_os = "linux")]
 pub(crate) use recovery::RecordingRecoveryPreview;
 #[cfg(target_os = "linux")]
-pub(crate) type RecordingRecoveryRead = Arc<Mutex<Option<io::Result<RecordingRecoveryPreview>>>>;
+#[derive(Clone)]
+pub(crate) struct RecordingRecoveryRead {
+    pub(crate) progress: Arc<Mutex<Option<io::Result<RecordingRecoveryPreview>>>>,
+    cursor: Arc<Mutex<Option<recovery::ColdScan>>>,
+    root: PathBuf,
+    owner: u64,
+    visit: Arc<AtomicBool>,
+    seen: Arc<Mutex<Instant>>,
+    guard_checked: Arc<Mutex<Instant>>,
+    guard_busy: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "linux")]
+impl RecordingRecoveryRead {
+    // Only an actually retained page may refresh its visit. A minimized or
+    // otherwise unpublished viewport that stops receiving frames expires.
+    pub(crate) fn refresh_visit(&self) -> bool {
+        let Ok(mut seen)=self.seen.lock() else { return false; };
+        if !self.visit.load(Ordering::Acquire) || seen.elapsed()>=Duration::from_secs(2) {
+            self.visit.store(false,Ordering::Release);
+            return false;
+        }
+        *seen=Instant::now();
+        drop(seen);
+        self.check_retained_identity();
+        true
+    }
+
+    pub(crate) fn root_matches(&self, root:Option<&Path>) -> bool {
+        root==Some(self.root.as_path())
+    }
+
+    fn check_retained_identity(&self) {
+        // No filesystem operation on the presentation thread. An idle
+        // result has a cheap worker recheck while visibly retained, and
+        // does not enumerate/inspect further journal entries.
+        if !self.progress.try_lock().is_ok_and(|p|p.as_ref().is_some_and(Result::is_ok)) {
+            return;
+        }
+        let Ok(mut checked)=self.guard_checked.try_lock() else { return; };
+        if checked.elapsed()<Duration::from_millis(500)
+            || self.guard_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err()
+        { return; }
+        *checked=Instant::now();
+        drop(checked);
+        let read=self.clone();
+        if std::thread::Builder::new().name("aurora-rec-cold-identity".into()).spawn(move||{
+            if read.visit.load(Ordering::Acquire) && let Ok(mut cursor)=read.cursor.try_lock() {
+                if cursor.as_ref().is_some_and(|scan|!scan.still_here(&||read.visit.load(Ordering::Acquire))) {
+                    *cursor=None;
+                    read.visit.store(false,Ordering::Release);
+                    if let Ok(mut output)=read.progress.lock(){*output=Some(Err(io::ErrorKind::Interrupted.into()));}
+                }
+            } // an active step performs its own identity checks
+            read.guard_busy.store(false,Ordering::Release);
+        }).is_err() {
+            self.guard_busy.store(false,Ordering::Release);
+        }
+    }
+}
 
 #[cfg(target_os = "linux")]
 use crate::bigpicture::system::recording_audio::{RecordingAudioReceipt, RecordingAudioScope};
@@ -786,6 +845,9 @@ const CAPTURE_STATUS_KEYS: &[&str] = &[
     "Approved game recording backend is unavailable",
     "Game audio authorization unavailable",
     "Game audio recording failed",
+    "Rebuilding game audio. Saving needs a new complete 30-second window.",
+    "Game audio output changed. Restore it and review recording again, or choose video only.",
+    "Game audio is muted. Unmute it and review recording again, or choose video only.",
     "No first approved recording frame",
     "Recording source unavailable",
     "Recording storage limit reached",
@@ -847,6 +909,9 @@ fn capture_reason_key(reason: &str, kind: CaptureStatusKind) -> &'static str {
     match reason {
         "Recording authorization expired" => return "Recording authorization cancelled or expired",
         "Waiting for the approved game stream" => return "No first approved recording frame",
+        "Replay is rebuilding continuous game audio" => return "Rebuilding game audio. Saving needs a new complete 30-second window.",
+        "game playback changed audio output" => return "Game audio output changed. Restore it and review recording again, or choose video only.",
+        "game playback is muted" => return "Game audio is muted. Unmute it and review recording again, or choose video only.",
         "Recording requires the approved Sway game stream" => return "Approved game recording backend is unavailable",
         "Replay start cancelled" => return "Recording state changed",
         "Replay start timed out" => return "Replay capture ended unsuccessfully",
@@ -901,6 +966,9 @@ fn recording_state_label(state: &RecordingState, lang: i18n::Lang) -> &'static s
 pub(crate) enum RecordingReadbackPhase {
     Idle,
     Starting,
+    /// Existing audio owner has positively proved a bounded same-source
+    /// recovery, but its new continuous closed replay is not ready to save.
+    RebuildingGameAudio,
     Healthy { started_unix_secs: u64 },
     Stopping,
     Failed { reason: &'static str },
@@ -1738,6 +1806,8 @@ struct ReplayLedgerState{
     capture_audio:Option<screencopy::ReplayAudioReadback>,
     #[cfg(test)]
     fixture_audio:Option<Result<ReplayAudioWindow,&'static str>>,
+    #[cfg(test)]
+    fixture_audio_rejoining:bool,
     origin:Option<(Instant,SystemTime)>,
     last_frame:Option<Instant>,
     latest_ms:u64,
@@ -1856,6 +1926,14 @@ impl ReplayLedgerState {
         }
         let _=allow_stopped;
         Ok(None)
+    }
+
+    fn audio_rebuilding_observed(&self) -> bool {
+        #[cfg(test)]
+        if self.fixture_audio.is_some() { return self.fixture_audio_rejoining; }
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        if let Some(audio)=self.capture_audio.as_ref() { return audio.rebuilding(); }
+        false
     }
 
     // A pending audio edge can be frozen only under this exact episode and
@@ -2168,6 +2246,12 @@ impl ReplayLedger{
         };
         if end <= begin { return Err("Replay has not closed a segment"); }
         let pending_audio_generation=s.audio_admission(begin,end,requested,true,false)?;
+        // Rejoining does not grant a save based only on the live edge.
+        // The same current episode must already retain a full closed window
+        // before a new request can be admitted; existing tickets are unchanged.
+        if s.audio_window(false)?.is_some_and(|window|window.generation!=0)
+            && current_recently_closed_replay_ms(&s)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000
+        { return Err(REPLAY_AUDIO_REBUILDING); }
         // Keep the previously sealed/deduplicated tail ownership. If the exact
         // cut still awaits a close, the worker claims its proved segment later.
         if let Some((index, segment)) = s.closed.iter().enumerate().rev()
@@ -2664,13 +2748,15 @@ impl RingCapture {
                     (RecordingReadbackPhase::Failed {reason:exited_reason()},0),
                 _ if state.last_frame.is_none() || !children.iter().all(Capture::ready) =>
                     (RecordingReadbackPhase::Starting,0),
+                Err(REPLAY_AUDIO_REBUILDING) if self.expected_audio && state.audio_rebuilding_observed() =>
+                    (RecordingReadbackPhase::RebuildingGameAudio,0),
                 Err(_) => (RecordingReadbackPhase::Starting,0),
                 Ok(None) if self.expected_audio => (RecordingReadbackPhase::Starting,0),
                 // A new episode needs an actual closed 30s window. A source
                 // without authorized audio is separately video-only.
                 Ok(Some(window)) if window.generation!=0
                     && current_recently_closed_replay_ms(&state)<u64::from(DEFAULT_CLIP_DURATION_SECS)*1000 =>
-                    (RecordingReadbackPhase::Starting,0),
+                    (RecordingReadbackPhase::RebuildingGameAudio,0),
                 _ if state.last_frame.is_none_or(|at| at.elapsed().as_millis() > u128::from(MAX_CAPTURE_GAP_MS)) =>
                     return None, // a stale video observation cannot certify health
                 _ => (RecordingReadbackPhase::Healthy { started_unix_secs: self.started_unix_secs },
@@ -4619,6 +4705,9 @@ impl RecordingManager {
             RecordingReadbackPhase::Starting => RecordingState::Unavailable {
                 reason: "Waiting for the approved game stream",
             },
+            RecordingReadbackPhase::RebuildingGameAudio => RecordingState::Unavailable {
+                reason: "Replay is rebuilding continuous game audio",
+            },
             RecordingReadbackPhase::Stopping => RecordingState::Saving,
             RecordingReadbackPhase::Failed { reason } => RecordingState::Unavailable { reason },
             RecordingReadbackPhase::Idle => RecordingState::Idle,
@@ -5350,18 +5439,30 @@ impl RecordingManager {
     /// Run one bounded cold metadata review without holding the manager.
     /// No auth or capture context is recreated by this read.
     #[cfg(target_os = "linux")]
-    pub(crate) fn begin_cold_recovery_preview(&self, owner: u64, current: Arc<AtomicBool>)
-        -> io::Result<RecordingRecoveryRead> {
+    pub(crate) fn begin_cold_recovery_preview(&self, owner: u64, current: Arc<AtomicBool>,
+        continuation: Option<&RecordingRecoveryRead>) -> io::Result<RecordingRecoveryRead> {
         static BUSY: AtomicBool = AtomicBool::new(false);
         let Some(root) = self.recordings_dir.clone() else {
             return Err(io::ErrorKind::NotFound.into());
         };
         if owner == 0 || !current.load(Ordering::Acquire)
-            || BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            || continuation.is_some_and(|read| read.owner != owner || read.root != root
+                || !Arc::ptr_eq(&read.visit, &current)) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        if BUSY.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         let output = Arc::new(Mutex::new(None));
+        let cursor = continuation.map(|read|read.cursor.clone()).unwrap_or_default();
         let writer = output.clone();
+        let worker_cursor = cursor.clone();
+        let worker_root = root.clone();
+        let worker_visit = current.clone();
+        let seen = continuation.map(|read|read.seen.clone()).unwrap_or_else(||Arc::new(Mutex::new(Instant::now())));
+        let worker_seen = seen.clone();
+        let guard_checked=continuation.map(|read|read.guard_checked.clone()).unwrap_or_else(||Arc::new(Mutex::new(Instant::now())));
+        let guard_busy=continuation.map(|read|read.guard_busy.clone()).unwrap_or_default();
         if let Err(error) = std::thread::Builder::new().name("aurora-rec-cold-preview".into()).spawn(move || {
             struct Release;
             impl Drop for Release {
@@ -5369,14 +5470,23 @@ impl RecordingManager {
             }
             let _slot = Release;
             let now = Instant::now();
-            let preview = recovery::preview(&root, owner, || current.load(Ordering::Acquire)
-                && now.elapsed() < Duration::from_secs(2));
-            if let Ok(mut result) = writer.lock() { *result = Some(preview); }
+            let preview = worker_cursor.lock().map_err(|_|io::ErrorKind::Interrupted.into())
+                .and_then(|mut cursor|recovery::preview_step(&worker_root, owner, &mut cursor,
+                    || {
+                        let fresh=worker_visit.load(Ordering::Acquire)
+                            && worker_seen.lock().is_ok_and(|seen|seen.elapsed()<Duration::from_millis(750));
+                        if !fresh { worker_visit.store(false,Ordering::Release); }
+                        fresh
+                    }, || now.elapsed() < Duration::from_secs(2)));
+            if let Ok(mut result) = writer.lock() {
+                *result = Some(if worker_visit.load(Ordering::Acquire) { preview }
+                    else { Err(io::ErrorKind::Interrupted.into()) });
+            }
         }) {
             BUSY.store(false, Ordering::Release);
             return Err(error);
         }
-        Ok(output)
+        Ok(RecordingRecoveryRead { progress:output, cursor, owner, root, visit:current, seen, guard_checked, guard_busy })
     }
 
     /// Return the active recording configuration.
@@ -11191,6 +11301,9 @@ mod tests {
             "Approved game recording backend is unavailable",
             "Game audio authorization unavailable",
             "Game audio recording failed",
+            "Rebuilding game audio. Saving needs a new complete 30-second window.",
+            "Game audio output changed. Restore it and review recording again, or choose video only.",
+            "Game audio is muted. Unmute it and review recording again, or choose video only.",
             "No first approved recording frame",
             "Recording source unavailable",
             "Recording storage limit reached",
@@ -11239,6 +11352,14 @@ mod tests {
                 i18n::tr_for_language(lang, "Recording authorization cancelled or expired"));
             assert_eq!(capture_reason_for_language("Waiting for the approved game stream", CaptureStatusKind::Unavailable, lang),
                 i18n::tr_for_language(lang, "No first approved recording frame"));
+            for (reason,key) in [
+                ("Replay is rebuilding continuous game audio","Rebuilding game audio. Saving needs a new complete 30-second window."),
+                ("game playback changed audio output","Game audio output changed. Restore it and review recording again, or choose video only."),
+                ("game playback is muted","Game audio is muted. Unmute it and review recording again, or choose video only."),
+            ] {
+                assert_eq!(capture_reason_for_language(reason,CaptureStatusKind::Unavailable,lang),
+                    i18n::tr_for_language(lang,key));
+            }
             for (state, key) in [(RecordingState::Idle, "Idle"), (RecordingState::Saving, "Saving"),
                 (RecordingState::Recording { started_unix_secs: 12, app_id: Some(5) }, "Recording")] {
                 let before = state.clone();
@@ -13971,6 +14092,99 @@ mod ui_w10_rolling_replay_tests{
         let wrong_origin=ReplayAudioWindow{origin_ns:origin+1,..full};
         s.fixture_audio=Some(Ok(wrong_origin));
         assert!(s.audio_admission(100,30_100,30_000,false,true).is_err());
+        drop(s);
+
+        #[cfg(target_os = "linux")]
+        for duration in [29_999u64,30_000] {
+            let tmp=tempfile::tempdir().unwrap();
+            let (mut manager,owner,live,_grant)=w50_cover_setup(tmp.path(),None);
+            let origin=1_000_000u64;
+            manager.ring.as_mut().unwrap().expected_audio=true;
+            let original_frame=live.state.lock().unwrap().last_frame.take();
+            {
+                let mut state=live.state.lock().unwrap();
+                state.fixture_audio=Some(Err(REPLAY_AUDIO_REBUILDING));
+            }
+            let phase=||manager.scope_capability_readback(&owner).unwrap();
+            assert_eq!(phase().phase,RecordingReadbackPhase::Starting);
+            live.state.lock().unwrap().last_frame=original_frame;
+            assert_eq!(phase().phase,RecordingReadbackPhase::Starting); // no proved previous episode
+            live.state.lock().unwrap().fixture_audio_rejoining=true;
+            assert_eq!(phase().phase,RecordingReadbackPhase::RebuildingGameAudio);
+            assert_eq!(phase().sealed_replay_ms,Some(0));
+            assert!(live.admit_at(30,Instant::now()).is_err());
+            // A known terminal fault is tested on a distinct admitted
+            // source; it never returns to the earlier rejoin episode.
+            for reason in ["game playback changed audio output","game playback is muted","fixture private failure"] {
+                let ended_root=tempfile::tempdir().unwrap();
+                let (mut ended,ended_owner,ended_live,_)=w50_cover_setup(ended_root.path(),Some(b"ended-fixture"));
+                ended.ring.as_mut().unwrap().expected_audio=true;
+                ended_live.state.lock().unwrap().fixture_audio=Some(Ok(ReplayAudioWindow {
+                    generation:0,origin_ns:origin,start_ns:origin,end_ns:origin+2_500_000_000,
+                }));
+                let old=ended_live.admit_at(30,Instant::now()).unwrap();
+                ended_live.state.lock().unwrap().fixture_audio=Some(Err(reason));
+                ended_live.fail(reason);
+                let failed=ended.scope_capability_readback(&ended_owner).unwrap();
+                assert_eq!(failed.phase,RecordingReadbackPhase::Failed{reason});
+                assert_eq!(failed.sealed_replay_ms,Some(0));
+                assert!(old.wait_closed().is_err());
+                assert!(ended_live.admit_at(30,Instant::now()).is_err());
+            }
+
+            let end=100+duration;
+            for ms in (2600..=30_000u64).step_by(100) {
+                live.note_source_frame(Instant::now(),origin+ms*1_000_000).unwrap();
+            }
+            live.note_source_frame(Instant::now(),origin+end*1_000_000).unwrap();
+            {
+                let mut state=live.state.lock().unwrap();
+                state.fixture_audio=Some(Ok(ReplayAudioWindow {
+                    generation:1, origin_ns:origin, start_ns:origin+100_000_000,
+                    end_ns:origin+end*1_000_000,
+                }));
+                for seq in 0..15 {
+                    let start=100+seq*2_000;
+                    state.closed.push_back(memory_segment(seq,start,(start+2_000).min(end),Instant::now()));
+                }
+                state.next_seq=15;
+                state.last_end=Some(end);
+            }
+            let current=phase();
+            if duration==29_999 {
+                assert_eq!(current.phase,RecordingReadbackPhase::RebuildingGameAudio);
+                assert_eq!(current.sealed_replay_ms,Some(0));
+                assert!(live.admit_at(30,Instant::now()).is_err());
+                // Even a full live audio edge cannot escape the missing
+                // current closed window; accepted PTS at the raw endpoint
+                // prevents the existing +1ms close-witness adjustment.
+                live.note_source_frame(Instant::now(),origin+30_100_000_000).unwrap();
+                let mut state=live.state.lock().unwrap();
+                state.fixture_audio=Some(Ok(ReplayAudioWindow {
+                    generation:1,origin_ns:origin,start_ns:origin+100_000_000,end_ns:origin+30_100_000_000,
+                }));
+                drop(state);
+                assert!(live.admit_at(30,Instant::now()).is_err());
+            } else {
+                assert!(matches!(current.phase,RecordingReadbackPhase::Healthy{..}));
+                assert_eq!(current.sealed_replay_ms,Some(30_000));
+                assert!(live.admit_at(30,Instant::now()).is_ok());
+            }
+            let wrong=RecordingScope { account:owner.account+1,..owner.clone() };
+            assert!(manager.scope_capability_readback(&wrong).is_none());
+            let wrong=RecordingScope { app_id:owner.app_id+1,..owner.clone() };
+            assert!(manager.scope_capability_readback(&wrong).is_none());
+            let wrong=RecordingScope { session:owner.session+1,..owner.clone() };
+            assert!(manager.scope_capability_readback(&wrong).is_none());
+
+            // This is a separate, explicitly video-only fixture, not a
+            // downgrade of the existing owner/audio grant.
+            let video_root=tempfile::tempdir().unwrap();
+            let (video,video_owner,video_live,_)=w50_cover_setup(video_root.path(),Some(b"video-fixture"));
+            assert!(matches!(video.scope_capability_readback(&video_owner).unwrap().phase,RecordingReadbackPhase::Healthy{..}));
+            assert_eq!(video.scope_capability_readback(&video_owner).unwrap().sealed_replay_ms,Some(2_000));
+            assert!(video_live.admit_at(30,Instant::now()).is_ok());
+        }
     }
 
     #[test]

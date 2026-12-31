@@ -8315,6 +8315,7 @@ fn timer_window(app: &mut SteamApp, ctx: &egui::Context, t: &Theme) {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecordingHud {
     Starting,
+    RebuildingGameAudio,
     Manual { elapsed: Option<u64> },
     Replay { retained_ms: u64 },
     Stopping,
@@ -8357,6 +8358,7 @@ impl RecordingHud {
         use crate::bigpicture::system::recording::{DEFAULT_CLIP_DURATION_SECS, RecordingReadbackPhase as Phase};
         match (read.phase, read.sealed_replay_ms) {
             (Phase::Starting, _) => Some(Self::Starting),
+            (Phase::RebuildingGameAudio, _) => Some(Self::RebuildingGameAudio),
             (Phase::Healthy { .. }, Some(ms)) => Some(Self::Replay {
                 retained_ms: ms.min(u64::from(DEFAULT_CLIP_DURATION_SECS) * 1000),
             }),
@@ -8372,6 +8374,7 @@ impl RecordingHud {
     pub(crate) fn label(self) -> String {
         match self {
             Self::Starting => t!("Waiting for the approved game stream").to_owned(),
+            Self::RebuildingGameAudio => t!("Rebuilding game audio. Saving needs a new complete 30-second window.").to_owned(),
             Self::Manual { elapsed: Some(s) } =>
                 format!("{} {:02}:{:02}", t!("Recording active"), s / 60, s % 60),
             Self::Manual { elapsed: None } => t!("Recording active").to_owned(),
@@ -8402,6 +8405,10 @@ mod replay_hud_source_tests {
     #[test]
     fn w52_replay_hud_frames_use_closed_ms_not_launch_time() {
         assert_eq!(frame(100, Phase::Starting, Some(30_000)), Some(Hud::Starting));
+        for stale_ms in [0,29_999,30_000] {
+            assert_eq!(frame(100,Phase::RebuildingGameAudio,Some(stale_ms)),Some(Hud::RebuildingGameAudio));
+        }
+        assert_eq!(Hud::RebuildingGameAudio.label(),i18n::t!("Rebuilding game audio. Saving needs a new complete 30-second window."));
         let healthy = Phase::Healthy { started_unix_secs: 100 };
         for (wall, ms, expected) in [(101, 0, 0), (140, 1, 1), (125, 9_951, 9_951),
             (160, 29_999, 29_999), (300, 30_000, 30_000), (700, 49_000, 30_000)] {

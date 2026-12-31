@@ -1446,6 +1446,12 @@ pub(super) struct ReplayAudioReadback {
 }
 
 impl ReplayAudioReadback {
+    pub(super) fn rebuilding(&self) -> bool {
+        // At least one real PCM episode must have completed a packet on
+        // this clock. The original route proof is read-only and unchanged.
+        self.clock.origin()!=0 && self.clock.pcm_end.load(Ordering::Acquire)!=0 && self.source.rebuilding()
+    }
+
     pub(super) fn window(&self,allow_stopped:bool)->std::result::Result<Option<super::ReplayAudioWindow>, &'static str> {
         let Some(generation)=self.source.generation_or_loss(allow_stopped)? else { return Ok(None); };
         if self.clock.pcm_generation.load(Ordering::Acquire)!=generation{return Ok(None);}
