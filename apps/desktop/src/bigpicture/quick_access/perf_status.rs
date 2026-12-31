@@ -515,6 +515,8 @@ fn read_armada_sample() -> Option<(std::time::SystemTime, client::armada_session
 pub(super) struct TelemetrySnapshot {
     pub battery: BatteryTelemetry,
     pub thermals: ThermalTelemetry,
+    // The actual start of this thermal collection, never receiver delivery time.
+    thermal_observed_at: Option<Instant>,
     pub display: DisplayTelemetry,
     pub compositor: CompositorKind,
     pub scanout: DirectScanoutStatus,
@@ -2139,13 +2141,17 @@ impl ThermalProbe {
 }
 
 #[cfg(target_os = "linux")]
-fn collect_linux_thermals() -> ThermalTelemetry {
+fn collect_linux_thermals() -> (ThermalTelemetry, Option<Instant>) {
     use std::{path::Path, sync::Mutex};
     // Keep the throttle shared across blocking workers, not tied to a frame
     // or to the lifetime of one tab visit.
     static PROBE: Mutex<ThermalProbe> = Mutex::new(ThermalProbe { sensors: Vec::new(), last_scan: None });
-    let Ok(mut probe) = PROBE.lock() else { return ThermalTelemetry::default() };
-    probe.collect(Instant::now(), Path::new("/sys/class/thermal"), Path::new("/sys/class/hwmon"), &read_sysfs_readonly)
+    let Ok(mut probe) = PROBE.lock() else { return (ThermalTelemetry::default(), None) };
+    // Stamp after acquiring the probe, before either sensor is sampled. This
+    // is a conservative common age for both independently observed readings.
+    let sampled_at = Instant::now();
+    let thermals = probe.collect(sampled_at, Path::new("/sys/class/thermal"), Path::new("/sys/class/hwmon"), &read_sysfs_readonly);
+    (thermals, Some(sampled_at))
 }
 
 #[cfg(test)]
@@ -2388,6 +2394,7 @@ fn collect_snapshot_blocking(
         } else {
             DirectScanoutStatus::Unavailable
         };
+        let thermal_observed_at;
         TelemetrySnapshot {
             turnip_config: playing.and_then(|app| client::odin_turnip::load(app).ok())
                 .map(|settings| settings.config_readout()),
@@ -2402,7 +2409,12 @@ fn collect_snapshot_blocking(
             battery: BatteryTelemetry::default(),
             #[cfg(not(target_arch = "aarch64"))]
             battery: collect_linux_battery(),
-            thermals: collect_linux_thermals(),
+            thermals: {
+                let (values, sampled_at) = collect_linux_thermals();
+                thermal_observed_at = sampled_at;
+                values
+            },
+            thermal_observed_at,
             display: DisplayTelemetry {
                 topology,
                 hdr: HdrStatus::Unknown,
@@ -2610,6 +2622,29 @@ impl Panel {
     fn snapshot_is_current(&self, now: Instant) -> bool {
         self.snapshot.is_some() && self.last_updated.and_then(|at|now.checked_duration_since(at))
             .is_some_and(|age|age < STATUS_MAX_AGE)
+    }
+
+    /// Temperature has its own evidence clock; receiving another subsystem's
+    /// result, or a delayed thermal receiver, cannot renew this timestamp.
+    fn thermal_readback_at(&self, now: Instant) -> Option<(ThermalTelemetry, Duration)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let age = now.checked_duration_since(snapshot.thermal_observed_at?)?;
+        if age >= STATUS_MAX_AGE || snapshot.thermals == ThermalTelemetry::default() {
+            return None;
+        }
+        Some((snapshot.thermals, STATUS_MAX_AGE - age))
+    }
+
+    fn render_thermal_readback(&self, rows: &mut DrawerRows<'_>, now: Instant) {
+        let thermals = self.thermal_readback_at(now).map(|(values, remaining)| {
+            // Schedule from the same time used to authorize the ink. The
+            // end-of-body scheduler might run just after this sample expires.
+            rows.ui.ctx().request_repaint_after(remaining);
+            values
+        }).unwrap_or_default();
+        // The existing row and its hover use one projected value, including
+        // unavailable and independently known CPU-only/GPU-only readings.
+        render_thermals(rows, &thermals);
     }
 
     fn output_sample_unproven(&self) -> bool {
@@ -2856,6 +2891,7 @@ impl Panel {
         refresh.into_iter()
             .chain(framegen_expires.map(|deadline| deadline.saturating_duration_since(now)))
             .chain(status_expiry.map(|deadline| deadline.saturating_duration_since(now)))
+            .chain(self.thermal_readback_at(now).map(|(_, remaining)| remaining))
             .chain(self.profile_history.returning.and_then(|phase| match phase.at(now) {
                 ProfileReturn::Waiting { deadline, .. } => deadline.checked_duration_since(now),
                 _ => None,
@@ -3283,7 +3319,7 @@ impl Panel {
             .filter(|v| v.is_finite() && *v >= 0.0).map(|v| format!("{v:.1} W"))
             .unwrap_or_else(|| t!("Not measured").to_owned());
         status_row(rows, "perf-system-draw", icons::LIGHTNING, t!("System draw (estimate)"), &estimated, false);
-        render_thermals(rows, &view.thermals);
+        self.render_thermal_readback(rows, Instant::now());
         status_row(rows, "perf-display", icons::MONITOR, t!("Display mode"), &display_text, false);
         status_row(rows, "perf-compositor", icons::STACK, t!("Compositor"), compositor_text, false);
         status_row(rows, "perf-scanout", icons::EYE, t!("Direct scanout"), &scanout_text, false);
@@ -4063,6 +4099,96 @@ fn render_thermals(rows: &mut DrawerRows<'_>, thermals: &ThermalTelemetry) {
     }
 }
 
+
+#[cfg(test)]
+#[test]
+fn m34j_thermal_readback_expires_real_ink_and_recovers_without_retargeting_focus() {
+    use crate::bigpicture::focus::{Focus, Place};
+    use crate::bigpicture::steam_skin_switch::ActiveSkin;
+    use egui::{Id, Rangef, Rect, Shape};
+
+    fn painted(shape: &Shape, text: &str) -> bool {
+        match shape {
+            Shape::Text(glyphs) => !glyphs.galley.elided && glyphs.galley.job.text.contains(text),
+            Shape::Vec(shapes) => shapes.iter().any(|s| painted(s, text)),
+            _ => false,
+        }
+    }
+    let now = Instant::now();
+    let ttl = STATUS_MAX_AGE;
+    let near = ttl - Duration::from_millis(1);
+    let later = now + ttl + Duration::from_secs(1);
+    let both = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
+    let cpu = ThermalTelemetry { cpu_tenths_c: Some(491), gpu_tenths_c: None };
+    let gpu = ThermalTelemetry { cpu_tenths_c: None, gpu_tenths_c: Some(531) };
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            for (width, scale) in [(252.0, 1.0), (480.0, 1.5)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 700.0));
+                let theme = ui::Theme::daylight();
+                let mut focus = Focus::default();
+                let id = qa_id("perf-thermals");
+                focus.current = Some(id);
+                let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+                let mut panel = Panel::default();
+                panel.last_updated = Some(now);
+                panel.snapshot = Some(TelemetrySnapshot {
+                    thermals: both, thermal_observed_at: Some(now), ..Default::default()
+                });
+                let (tx, rx) = oneshot::channel();
+                panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+                panel.lifecycle = Lifecycle::Refreshing;
+                let mut frame = |panel: &Panel, at: Instant, active: bool, expected: ThermalTelemetry| {
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        focus.begin(ui, None, false);
+                        let mut rows = DrawerRows {
+                            ui, theme: &theme, focus: &mut focus, clip: screen,
+                            span: Rangef::new(350.0, 350.0 + width * scale),
+                            y: 90.0, s: scale, active, place: Place::Page, open_style: true,
+                        };
+                        panel.render_thermal_readback(&mut rows, at);
+                    });
+                    textures.finish(&mut out);
+                    if active {
+                        assert_eq!(focus.current, Some(id), "same native read-only focus id");
+                        assert!(ctx.read_response(id).is_some());
+                    }
+                    let has = |value: &str| out.shapes.iter().any(|s| painted(&s.shape, value));
+                    for value in [483, 524, 491, 531] {
+                        let wanted = expected.cpu_tenths_c == Some(value) || expected.gpu_tenths_c == Some(value);
+                        assert_eq!(has(&format_temp_tenths(value)), wanted, "thermal ink: {lang:?}, {width}, {value}");
+                    }
+                    if expected == ThermalTelemetry::default() {
+                        assert!(has(t!("Unavailable")), "localized unknown instead of stale temperature");
+                    }
+                };
+                panel.poll_pending(now + near);
+                frame(&panel, now + near, true, both);
+                panel.poll_pending(now + ttl);
+                assert!(panel.pending.is_some());
+                frame(&panel, now + ttl, true, ThermalTelemetry::default());
+                assert!(tx.send(TelemetrySnapshot { thermals: both, thermal_observed_at: Some(now),
+                    ..Default::default() }).is_ok());
+                panel.poll_pending(later);
+                frame(&panel, later, true, ThermalTelemetry::default());
+                for readings in [cpu, gpu, both] {
+                    let (tx, rx) = oneshot::channel();
+                    panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+                    assert!(tx.send(TelemetrySnapshot { thermals: readings, thermal_observed_at: Some(later),
+                        ..Default::default() }).is_ok());
+                    panel.poll_pending(later);
+                    frame(&panel, later, true, readings);
+                }
+                panel.leave();
+                frame(&panel, later, false, ThermalTelemetry::default());
+                frame(&panel, later, true, ThermalTelemetry::default());
+            }
+        });
+    }
+}
 
 #[cfg(test)]
 #[test]
@@ -5997,6 +6123,67 @@ POWER_SUPPLY_POWER_NOW=72433729";
         panel.observe_readback_owner(Some((7,9)));
         assert!(panel.snapshot.is_none() && panel.profile_readout.is_none());
         assert!(panel.timing_published.is_none());
+        panel.last_updated = Some(now);
+        panel.lifecycle = Lifecycle::Refreshing;
+        let thermal = ThermalTelemetry { cpu_tenths_c: Some(483), gpu_tenths_c: Some(524) };
+        panel.snapshot = Some(TelemetrySnapshot {
+            thermals: thermal, thermal_observed_at: Some(now), ..Default::default()
+        });
+        // Keep a real pending receiver open across the exact expiry. Polling
+        // it neither withdraws the independent old receipt early nor retimes it.
+        let (tx, rx) = oneshot::channel();
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        let before = now + STATUS_MAX_AGE - Duration::from_millis(1);
+        panel.poll_pending(before);
+        assert_eq!(panel.thermal_readback_at(before), Some((thermal, Duration::from_millis(1))));
+        assert_eq!(panel.next_repaint_delay(before,false,false,true,None), Some(Duration::from_millis(1)));
+        let expired = now + STATUS_MAX_AGE;
+        panel.poll_pending(expired);
+        assert!(panel.pending.is_some());
+        assert_eq!(panel.thermal_readback_at(expired), None);
+        // Late arrival updates the normal receiver clock, not the actual
+        // thermal timestamp; even a freshly published snapshot stays unknown.
+        assert!(tx.send(TelemetrySnapshot {
+            thermals: thermal, thermal_observed_at: Some(now), ..Default::default()
+        }).is_ok());
+        panel.poll_pending(expired + Duration::from_secs(1));
+        assert!(panel.snapshot_is_current(expired + Duration::from_secs(1)));
+        assert_eq!(panel.thermal_readback_at(expired + Duration::from_secs(1)), None);
+        assert!(panel.thermal_readback_at(now - Duration::from_millis(1)).is_none());
+        // Both domains are independent inside one fresh collection; do not
+        // fill a missing side using the old snapshot.
+        for fresh in [ThermalTelemetry { cpu_tenths_c: Some(491), gpu_tenths_c: None },
+            ThermalTelemetry { cpu_tenths_c: None, gpu_tenths_c: Some(531) }, thermal] {
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(TelemetrySnapshot {
+                thermals: fresh, thermal_observed_at: Some(expired), ..Default::default()
+            }).is_ok());
+            panel.poll_pending(expired + Duration::from_secs(1));
+            assert_eq!(panel.thermal_readback_at(expired + Duration::from_secs(1)),
+                Some((fresh, STATUS_MAX_AGE - Duration::from_secs(1))));
+        }
+        // Display/sample freshness is independent of the receiver's clock.
+        panel.last_updated = None;
+        assert_eq!(panel.thermal_readback_at(expired + Duration::from_secs(1)),
+            Some((thermal, STATUS_MAX_AGE - Duration::from_secs(1))));
+        let (tx, rx) = oneshot::channel();
+        drop(tx);
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        panel.poll_pending(expired + Duration::from_secs(2));
+        assert_eq!(panel.thermal_readback_at(expired + Duration::from_secs(2)), None);
+        for (values, sample_at) in [(thermal, None), (thermal, Some(expired + Duration::from_secs(3))),
+            (ThermalTelemetry::default(), Some(expired + Duration::from_secs(2)))] {
+            let at = expired + Duration::from_secs(2);
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(TelemetrySnapshot { thermals: values, thermal_observed_at: sample_at,
+                battery: BatteryTelemetry { percent: Some(58), ..Default::default() },
+                ..Default::default() }).is_ok());
+            panel.poll_pending(at);
+            assert_eq!(panel.thermal_readback_at(at), None);
+            assert_eq!(panel.snapshot.as_ref().unwrap().battery.percent, Some(58));
+        }
     }
 
     #[test]
