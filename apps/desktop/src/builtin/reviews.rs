@@ -436,30 +436,37 @@ impl ReviewWindow {
         let screen = ui.ctx().content_rect();
         let (width, height) = review_window_metrics(screen.width(), screen.height());
         let popup_was_open = egui::Popup::is_any_open(ui.ctx());
-        w::modal(ui.ctx(), egui::Id::unique(("reviews", self.view_id))).show(ui.ctx(), |ui| {
-            ui.set_width(review_modal_width(screen.width(), width));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
-                    open = false;
-                }
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    let title = t!("Reviews: {name}", name = self.name.clone());
-                    ui.add(egui::Label::new(w::text_bold(title.clone(), 18.0, t.text)).truncate())
-                        .on_hover_text(title);
+        let modal_width = review_modal_width(screen.width(), width);
+        show_review_modal(
+            ui.ctx(),
+            egui::Id::unique(("reviews", self.view_id)),
+            screen,
+            modal_width,
+            height + 46.0,
+            |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if w::icon_button(ui, t, icons::X, t!("Close"), false, 0).clicked() {
+                        open = false;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let title = t!("Reviews: {name}", name = self.name.clone());
+                        ui.add(egui::Label::new(w::text_bold(title.clone(), 18.0, t.text)).truncate())
+                            .on_hover_text(title);
+                    });
                 });
-            });
-            if !open { return; }
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical()
-                .id_salt(("review-list", self.view_id))
-                .min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-                self.summary(ui, t, ctx);
-                ui.add_space(10.0);
-                self.mine(ui, t, ctx, composing);
-                ui.add_space(14.0);
-                self.list(ui, t, ctx);
-            });
-        });
+                if !open { return; }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .id_salt(("review-list", self.view_id))
+                    .min_scrolled_height(height).max_height(height).auto_shrink([false, false]).show(ui, |ui| {
+                    self.summary(ui, t, ctx);
+                    ui.add_space(10.0);
+                    self.mine(ui, t, ctx, composing);
+                    ui.add_space(14.0);
+                    self.list(ui, t, ctx);
+                });
+            },
+        );
         if review_close_on_escape(ui, popup_was_open, self.confirm_delete, composing) {
             open = false;
         }
@@ -818,11 +825,16 @@ fn review_close_on_escape(ui: &Ui, popup_was_open: bool, confirm_delete: bool, c
 }
 
 fn scroll_to_review_top(ui: &Ui, card: egui::Rect) {
-    // A long card cannot fit; align only its top edge, not the clicked footer.
-    ui.scroll_to_rect_animation(
-        egui::Rect::from_min_size(card.min, vec2(1.0, 1.0)),
-        Some(Align::Min), egui::style::ScrollAnimation::none(),
-    );
+    // A long card cannot fit; pull its top edge back to the viewport top
+    // immediately so the collapsed card stays anchored on the next paint.
+    let delta = ui.clip_rect().top() - card.top();
+    if delta.is_finite() && delta > 0.5 {
+        ui.scroll_with_delta_animation(
+            vec2(0.0, delta),
+            egui::style::ScrollAnimation::none(),
+        );
+        ui.ctx().request_repaint();
+    }
 }
 
 fn review_preview(text: &str) -> Option<String> {
@@ -868,23 +880,76 @@ fn review_button(
     }
 }
 
+fn show_review_modal<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    screen: egui::Rect,
+    inner_width: f32,
+    max_inner_height: f32,
+    body: impl FnOnce(&mut Ui) -> R,
+) -> egui::ModalResponse<R> {
+    // w::modal wraps its body in Margin::same(28) plus popup stroke on each side.
+    // Position from this frame's bounded dimensions so a viewport shrink or zoom
+    // change cannot push the modal off-screen using a wider prior AreaState.
+    let frame_pad = 2.0 * (28.0 + ctx.global_style().visuals.widgets.noninteractive.bg_stroke.width);
+    let outer_w = (inner_width + frame_pad).min(screen.width());
+    let max_outer_h = (max_inner_height + frame_pad).min(screen.height());
+    let prev_size = egui::AreaState::load(ctx, id).and_then(|state| state.size);
+    let outer_h = prev_size
+        .filter(|last| (last.x - outer_w).abs() <= 2.0)
+        .map_or(max_outer_h, |last| last.y.min(max_outer_h));
+    let pos = egui::pos2(
+        screen.left() + 0.5 * (screen.width() - outer_w).max(0.0),
+        screen.top() + 0.5 * (screen.height() - outer_h).max(0.0),
+    );
+    let modal = w::modal(ctx, id)
+        .area(
+            egui::Area::new(id)
+                .fixed_pos(pos)
+                .default_size(vec2(outer_w, max_outer_h))
+                .order(egui::Order::Middle)
+                .constrain(false)
+                .movable(false),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(inner_width);
+            body(ui)
+        });
+    let expected = vec2(outer_w, outer_h);
+    if prev_size.map_or(
+        (modal.response.rect.size() - expected).abs().max_elem() > 0.5,
+        |prev| (modal.response.rect.size() - prev).abs().max_elem() > 0.5,
+    ) {
+        ctx.request_repaint();
+    }
+    modal
+}
+
 fn review_delete_prompt(ui: &Ui, t: &Theme, view_id: u64) -> egui::ModalResponse<(bool, bool)> {
     let screen = ui.ctx().content_rect();
-    w::modal(ui.ctx(), egui::Id::unique(("review-delete", view_id))).show(ui.ctx(), |ui| {
-        ui.set_width(review_modal_width(screen.width(), 400.0));
-        egui::ScrollArea::vertical().id_salt(("review-delete-scroll", view_id))
-            .auto_shrink([false, true]).max_height((screen.height() - 72.0).max(1.0)).show(ui, |ui| {
-                ui.label(w::text(icons::TRASH, 28.0, t.danger));
-                ui.add(egui::Label::new(w::text_bold(t!("Delete your review?"), 18.0, t.text)).wrap());
-                ui.add(egui::Label::new(w::text(t!("Its votes and comments are deleted with it."), 13.0, t.text_dim)).wrap());
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    let delete = review_button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked();
-                    let cancel = review_button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked();
-                    (delete, cancel)
+    let modal_width = review_modal_width(screen.width(), 400.0);
+    let max_height = (screen.height() - 72.0).max(1.0);
+    show_review_modal(
+        ui.ctx(),
+        egui::Id::unique(("review-delete", view_id)),
+        screen,
+        modal_width,
+        max_height,
+        |ui| {
+            egui::ScrollArea::vertical().id_salt(("review-delete-scroll", view_id))
+                .auto_shrink([false, true]).max_height(max_height).show(ui, |ui| {
+                    ui.label(w::text(icons::TRASH, 28.0, t.danger));
+                    ui.add(egui::Label::new(w::text_bold(t!("Delete your review?"), 18.0, t.text)).wrap());
+                    ui.add(egui::Label::new(w::text(t!("Its votes and comments are deleted with it."), 13.0, t.text_dim)).wrap());
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let delete = review_button(ui, t, Some(icons::TRASH), t!("Delete review"), w::Kind::Danger, w::Size::Md).clicked();
+                        let cancel = review_button(ui, t, None, t!("Cancel"), w::Kind::Secondary, w::Size::Md).clicked();
+                        (delete, cancel)
+                    }).inner
                 }).inner
-            }).inner
-    })
+        },
+    )
 }
 // Retain the top-level close/back control on compact screens and give all
 // inner controls one scroll owner, including wrapped filters and long drafts.
@@ -1334,6 +1399,8 @@ mod review_editor_tests {
         paint(review_click(p, false), None);
         let (view, card, _) = paint(vec![], None);
         assert!((card.top() - view.top()).abs() < 16.0, "{card:?} not anchored in {view:?}");
+        let (view, settled, _) = paint(vec![], None);
+        assert!((settled.top() - view.top()).abs() < 16.0, "{settled:?} drifted out of {view:?}");
         assert!(!window.expanded.contains(&row.id));
         window.expanded.insert(row.id.clone());
         let visit = feed_visit(17, 1, 3, "english");
@@ -1398,6 +1465,30 @@ mod review_editor_tests {
                     });
                 }
             }
+        }
+
+        // Shrinking an open delete modal from wide 1x directly to narrow 1.42x
+        // must keep the modal inside content on the very first narrowed frame.
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let window = ReviewWindow::new(17, "Fixture", true, false);
+        let wide = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
+        for _ in 0..2 {
+            review_frame(&ctx, wide, vec![], |ui| {
+                let _ = review_delete_prompt(ui, &theme, window.view_id);
+            });
+        }
+        ctx.set_zoom_factor(1.42);
+        let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0 / 1.42, 240.0 / 1.42));
+        for _ in 0..2 {
+            review_frame(&ctx, narrow, vec![], |ui| {
+                let content = ui.ctx().content_rect();
+                let dialog = review_delete_prompt(ui, &theme, window.view_id);
+                within_x(content, dialog.response.rect);
+                assert!(dialog.response.rect.top() >= content.top() - 1.0);
+                assert!(dialog.response.rect.bottom() <= content.bottom() + 1.0);
+                assert_eq!(dialog.inner, (false, false));
+            });
         }
     }
 

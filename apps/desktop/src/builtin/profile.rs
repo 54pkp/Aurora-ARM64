@@ -2074,16 +2074,61 @@ mod tests {
         ui::install_fonts(&egui);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
+        let me = 76561198000000000;
+        let other = 76561198000000001;
         let mut state = client::State::default();
-        state.apply(&client::Event::LoggedIn { steam_id: 76561198000000000, account: "fixture".into() });
-        state.apply(&client::Event::LaunchEpoch { owner: 76561198000000000, epoch: 1 });
+        state.apply(&client::Event::LoggedIn { steam_id: me, account: "fixture".into() });
+        state.apply(&client::Event::LaunchEpoch { owner: me, epoch: 1 });
         state.apply(&client::Event::Link(client::Link::Online));
         let local = local::LocalState::default();
         let theme = ui::Theme::default();
         let mut registry = extensions::Registry::default();
         let mut actions = Vec::new();
 
-        for (steam_style, profile_arg) in [(false, None), (true, None), (false, Some("76561198000000001"))] {
+        // Before a live Event::Profile confirms the current authenticated
+        // transport, Steam layout requests only LoadProfile and withholds
+        // remote companion reads (LoadProfilePage / LoadShowcases).
+        flags.lock().unwrap().steam_profile_ui = true;
+        profile.on_navigate("profile", None);
+        {
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            let mut output = egui.run_ui(egui::RawInput::default(), |ui| profile.page("profile", ui, &mut ctx));
+            textures.finish(&mut output);
+        }
+        let mut loaded_profile = false;
+        let mut page = false;
+        let mut showcases = false;
+        while let Ok(command) = rx.try_recv() {
+            match command {
+                client::Command::LoadProfile { steam_id } if steam_id == me => loaded_profile = true,
+                client::Command::LoadProfilePage { .. } => page = true,
+                client::Command::LoadShowcases { .. } => showcases = true,
+                _ => {}
+            }
+        }
+        assert!(loaded_profile);
+        assert_eq!((page, showcases), (false, false));
+
+        // Once live profiles arrive on the current transport, only the Steam
+        // layout requests LoadProfilePage and LoadShowcases (for own and other
+        // public profiles), while the classic layout requests neither.
+        for steam_id in [me, other] {
+            let event = client::Event::Profile(model::ProfileInfo {
+                steam_id,
+                visibility: model::Visibility::Public,
+                ..Default::default()
+            });
+            state.apply(&event);
+            let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            profile.on_event(&event, &mut ctx);
+        }
+
+        for (steam_style, profile_arg, expected_id) in [
+            (false, None, me),
+            (true, None, me),
+            (false, Some("76561198000000001"), other),
+            (true, Some("76561198000000001"), other),
+        ] {
             flags.lock().unwrap().steam_profile_ui = steam_style;
             profile.on_navigate("profile", profile_arg);
             let mut ctx = extensions::Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
@@ -2093,8 +2138,14 @@ mod tests {
             let mut showcases = false;
             while let Ok(command) = rx.try_recv() {
                 match command {
-                    client::Command::LoadProfilePage { .. } => page = true,
-                    client::Command::LoadShowcases { .. } => showcases = true,
+                    client::Command::LoadProfilePage { steam_id, .. } => {
+                        assert_eq!(steam_id, expected_id);
+                        page = true;
+                    }
+                    client::Command::LoadShowcases { steam_id, .. } => {
+                        assert_eq!(steam_id, expected_id);
+                        showcases = true;
+                    }
                     _ => {}
                 }
             }

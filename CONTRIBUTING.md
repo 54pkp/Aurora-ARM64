@@ -66,6 +66,18 @@ captures fixture state or an explicit cache is `FnMut`: bind it as
 live closures. For shape-only callbacks, `finish_frame` removes that
 explicit mutable-cache capture.
 
+Consume every `FullOutput` immediately after `run_ui` or `end_pass`, before
+running any `assert*!`, `unwrap`, `expect`, explicit `panic!`/`unreachable!`,
+or early exit (`return` / `?`). If a failure unwinds while `FullOutput` still
+holds a nonempty `TexturesDelta`, `epaint`'s `Drop` `debug_assert` triggers a
+double panic and aborts the test process, masking the original assertion.
+Run shape and layout assertions after `finish_frame(&ctx, &mut out)` or
+`textures.finish(&mut out)`. When a test needs to inspect raw
+`output.textures_delta` entries before consumption, put those assertions inside
+`textures.with_frame(&mut out, |frame, output| { ... })` on the same
+persistent cache so its drop guard drains the delta even if an assertion
+panics.
+
 Read the viewport ID and frame or pass counters before entering a
 `Context::data_mut` callback. Accessing the same Context there, including
 through `finish_frame`, can deadlock. Avoid indirect reentry as well: compute

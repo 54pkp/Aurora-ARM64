@@ -1007,6 +1007,7 @@ mod tests {
                 assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
                     SpDropdownOutcome::Open);
             });
+            textures.finish(&mut output);
             let geom=ctx.data(|d|d.get_temp::<PickerState>(key.with("picker-state"))).unwrap().geometry.unwrap();
             assert!(full.contains_rect(geom.body));
             assert!((geom.pixels_per_point-ppp).abs()<0.01);
@@ -1035,7 +1036,6 @@ mod tests {
                     && g.pos.x+g.galley.size().x<arrow_box.left())));
             assert!(!output.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t)
                 if t.galley.job.text==icons::CHECK)));
-            textures.finish(&mut output);
             let mut output=ctx.run_ui(raw(),|ui|{
                 focus.begin_drawer(ui,None,true,|_|false,false);
                 assert_eq!(show_settings_catalog(ui,&mut focus,full,key,&rows,Some(7),s,s,Some(7),Some(8)),
