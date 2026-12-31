@@ -199,7 +199,9 @@ pub(super) fn neighbor(rows: &[Id], source: Option<Id>, dir: Option<Dir>) -> Opt
 }
 
 pub(super) fn button_rect(row: Rect, layout: SettingsDropdownLayout, gap: f32) -> Rect {
-    settings_keyboard_theme_swatch_rect(row, layout).unwrap_or_else(|| {
+    settings_keyboard_theme_swatch_rect(row, layout)
+        .filter(|rect| rect.is_positive() && rect.is_finite() && row.contains_rect(*rect))
+        .unwrap_or_else(|| {
         let side = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * layout.paint_scale).min(row.width());
         let right = row.left() + layout.columns.selector_right;
         let left = (right - side).clamp(row.left(), (row.right() - side).max(row.left()));
