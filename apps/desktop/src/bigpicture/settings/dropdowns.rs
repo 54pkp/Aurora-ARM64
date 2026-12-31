@@ -1411,6 +1411,8 @@ pub(super) struct ListedDropdown {
     idle_review_contact: Option<u64>,
     guarded_revision: Option<u64>,
     retire_guarded_pointer: bool,
+    region_locale: Option<String>,
+    region_revision_pending: bool,
     reader_language_paint: Option<(u64, u64, Id)>,
     reader_language_owner: Option<(Id, super::super::ReaderLanguageOwner)>,
     pub(super) mode_preview: Option<ModePreviewUi>,
@@ -1580,7 +1582,18 @@ impl ListedDropdown {
     pub(super) fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
         if self.wishlist_categories.is_some() { return; }
         let frame = ctx.cumulative_frame_nr();
+        let region=(DOWNLOADS,download_region_row_id());
+        let badges=((origin.section,origin.row)==region)
+            .then(||super::downloads::take_native_region_badges(&origin.options)).flatten();
         if let Some((opened, opened_frame)) = &self.opened {
+            let locale=i18n::language().steam_name().to_owned();
+            if (opened.section,opened.row)==region && (origin.section,origin.row)==region
+                && self.region_locale.as_deref()!=Some(locale.as_str()) {
+                // A real locale change cannot be mistaken for a badge-only
+                // revision, even if localized labels happen to be identical.
+                self.fresh=None;
+                return;
+            }
             if opened == &origin {
                 self.fresh = Some((frame, step));
             } else if (opened.section, opened.row) == (origin.section, origin.row)
@@ -1598,9 +1611,37 @@ impl ListedDropdown {
                 self.retire_guarded_pointer = true;
                 ctx.request_repaint();
             } else if (opened.section, opened.row) == (origin.section, origin.row) {
-                // Only the region stream can grow/reorder within the same
-                // request. Freeze the actual presented rows and focus; remap
-                // each old index by its full current key, never by position.
+                // Only a proven new homonym badge may replace the visible
+                // same-request presentation, retaining the exact focused key.
+                if let Some(map)=badges.as_ref().and_then(|b|download_region_homonym_remap(opened,&origin,b)) {
+                    let sheet=opened.row.with(("listed-options",opened.section,*opened_frame));
+                    let focused=opened.options.entries.iter().enumerate().find_map(|(i,_)|
+                        (self.focus.current==Some(sheet.with(i))).then_some(i));
+                    if let Some(index)=focused.and_then(|i|map.get(i).copied()) {
+                        let opened_frame=*opened_frame;
+                        self.opened=Some((origin,opened_frame));
+                        self.fresh=Some((frame,step));
+                        self.focus=crate::bigpicture::focus::Focus::default();
+                        self.focus.current=Some(sheet.with(index));
+                        self.focus.moved=true;
+                        self.guarded_revision=Some(frame);
+                        self.region_revision_pending=true;
+                        // Preserve the old contact fence through release and
+                        // a separate neutral frame, including discarded passes.
+                        self.geometry.retired_pointer=true;
+                        self.geometry.retired_contact_frame=Some(frame);
+                        self.retire_guarded_pointer=true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    // Missing/ambiguous/non-region focused option: close rather
+                    // than silently transferring a presented key or pointer.
+                    self.fresh=None;
+                    return;
+                }
+                // Otherwise the existing region stream may only grow/reorder
+                // within the same request. Freeze the actual presented rows
+                // and remap every old index by its full current key.
                 self.fresh = download_region_remap(opened, &origin)
                     .map(|map| (frame, StepAct {
                         menu: Some(opened.options.clone()),
@@ -1622,6 +1663,9 @@ impl ListedDropdown {
         self.idle_review_contact = None;
         self.guarded_revision = None;
         self.retire_guarded_pointer = false;
+        self.region_revision_pending=false;
+        self.region_locale=((origin.section,origin.row)==(DOWNLOADS,download_region_row_id()))
+            .then(||i18n::language().steam_name().to_owned());
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
         // A saved child value selects its real parent More entry, not a
@@ -1649,6 +1693,8 @@ impl ListedDropdown {
         } else { let (origin, _) = self.opened.take()?; (origin.section, origin.row) };
         self.context = None;
         self.fresh = None;
+        self.region_locale=None;
+        self.region_revision_pending=false;
         self.position_visit = None;
         self.reader_language_owner = None;
         self.reader_language_paint = None;
@@ -1745,7 +1791,7 @@ impl ListedDropdown {
         let old_idle_contact = !browse_only && self.idle_review_contact.is_some();
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
         if !pointer { self.retire_guarded_pointer = false; }
-        let reflow = reflow || self.guarded_revision == Some(frame);
+        let reflow = reflow || self.guarded_revision == Some(frame) || self.region_revision_pending;
         let retired_pointer = retired_pointer || self.retire_guarded_pointer;
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
@@ -1774,7 +1820,8 @@ impl ListedDropdown {
         }
         let prior_focus = self.focus.current;
         let blocked_choice = moved_in_batch || reflow || retired_pointer;
-        if menu.is_some() && pointer && blocked_choice {
+        let region_picker=(origin.section,origin.row)==(DOWNLOADS,download_region_row_id());
+        if (menu.is_some() || region_picker) && pointer && blocked_choice {
             // Even navigation-only rows and the generic confirm cue must not
             // receive a release that belongs to the previous sheet geometry.
             self.focus.suppress_drawer_pointer();
@@ -1876,6 +1923,23 @@ impl ListedDropdown {
             primitives::sp_dropdown_overlay_owned_with_choice_gate(ui, &mut self.focus, screen,
                 title, &names, selected, s, sheet_id, origin.row, false, browse_only || old_idle_contact)
         };
+        if region_picker && pointer && (reflow || retired_pointer)
+            && outcome==primitives::SpDropdownOutcome::Cancelled {
+            self.focus.current=prior_focus;
+            self.focus.by_pointer=false;
+            self.focus.moved=prior_focus.is_some();
+            ctx.request_repaint();
+            return None;
+        }
+        if self.region_revision_pending && outcome==primitives::SpDropdownOutcome::Open
+            && ctx.current_pass_index()==0 && !ctx.will_discard()
+            && self.focus.current.is_some() && self.focus.reader_visible_focus(ctx)==self.focus.current {
+            // Only the actual newly painted focused option arms a later
+            // distinct frame; never a discarded or unregistered option.
+            self.region_revision_pending=false;
+            self.guarded_revision=Some(frame);
+            ctx.request_repaint();
+        }
         if outcome == primitives::SpDropdownOutcome::Open && public_reader_settings_catalogue(origin, i18n::language()) {
             let focus = self.focus.reader_visible_focus(ctx);
             let wheel = ui.input(|i| i.smooth_scroll_delta.y != 0.0);
@@ -2058,18 +2122,20 @@ fn download_region_row_id() -> Id {
     Id::unique(("bp-set-row",DOWNLOADS,"dl-region"))
 }
 
+fn download_region_request_key(key:&str)->Option<(u64,u64,&str)> {
+    let (scope,tail)=key.split_once(":region-request:")?;
+    let (request,id)=tail.split_once(':')?;
+    let (scope,request)=(scope.parse::<u64>().ok()?,request.parse::<u64>().ok()?);
+    (scope!=0&&request!=0&&!id.is_empty()).then_some((scope,request,id))
+}
+
 fn download_region_remap(opened: &ListedChoiceOrigin, current: &ListedChoiceOrigin) -> Option<Vec<usize>> {
     let region = (DOWNLOADS, download_region_row_id());
     if (opened.section, opened.row) != region || (current.section, current.row) != region
         || opened.title != current.title || opened.value != current.value
         || opened.options.entries.is_empty()
     { return None; }
-    fn source(key: &str) -> Option<(u64, u64)> {
-        let (scope, tail) = key.split_once(":region-request:")?;
-        let (request, id) = tail.split_once(':')?;
-        let (scope, request) = (scope.parse::<u64>().ok()?, request.parse::<u64>().ok()?);
-        (scope != 0 && request != 0 && !id.is_empty()).then_some((scope, request))
-    }
+    let source=|key:&str|download_region_request_key(key).map(|(scope,request,_)|(scope,request));
     let scope = source(&opened.options.entries.first()?.0)?;
     let mut all_keys = std::collections::HashSet::new();
     if current.options.entries.iter().any(|(key, _)| source(key) != Some(scope) || !all_keys.insert(key))
@@ -2088,6 +2154,53 @@ fn download_region_remap(opened: &ListedChoiceOrigin, current: &ListedChoiceOrig
         let (index, actual) = matches.next()?;
         (actual == entry && matches.next().is_none() && used.insert(index)).then_some(index)
     }).collect()
+}
+
+// The canonical badge renderer, not a loose bracket/prefix heuristic,
+// defines this one exception. Every original key survives unchanged and
+// the current exact selected identity must still own its displayed value.
+fn download_region_homonym_remap(opened:&ListedChoiceOrigin,current:&ListedChoiceOrigin,
+    badges:&std::collections::BTreeMap<String,String>)->Option<Vec<usize>> {
+    let region=(DOWNLOADS,download_region_row_id());
+    if (opened.section,opened.row)!=region || (current.section,current.row)!=region
+        || opened.title!=current.title || opened.options.denied.is_some() || current.options.denied.is_some() {
+        return None;
+    }
+    let old_selection=opened.options.entries.get(opened.options.selected?)?;
+    let new_selection=current.options.entries.get(current.options.selected?)?;
+    if old_selection.0!=new_selection.0 || opened.value!=old_selection.1 || current.value!=new_selection.1 {
+        return None;
+    }
+    let mut normalized=current.clone();
+    let mut changed=false;
+    for (key,caption) in &opened.options.entries {
+        let (index,actual)=current.options.entries.iter().enumerate().find(|(_,entry)|entry.0==*key)?;
+        if actual.1==*caption {continue;}
+        let (scope,request,id)=download_region_request_key(key)?;
+        let prefix=super::downloads::native_region_badge(id,"");
+        if id=="auto" || caption.starts_with(prefix.as_str())
+            || badges.get(key)!=Some(caption)
+            || actual.1!=super::downloads::native_region_badge(id,caption) {
+            return None;
+        }
+        // A newly admitted exact peer must prove that this particular old
+        // unbadged base caption became a homonym. No arbitrary rename or
+        // prefix alone can authorize a live presentation change.
+        let new_peer=current.options.entries.iter().any(|(peer,shown)| {
+            download_region_request_key(peer).is_some_and(|(s,r,peer_id)|
+                s==scope && r==request && peer_id!="auto" && peer_id!=id
+                && !opened.options.entries.iter().any(|(old,_)|old==peer)
+                && badges.get(peer)==Some(caption)
+                && shown!=&actual.1 && shown==&super::downloads::native_region_badge(peer_id,caption))
+        });
+        if !new_peer{return None;}
+        normalized.options.entries[index].1=caption.clone();
+        changed=true;
+    }
+    if !changed{return None;}
+    normalized.value=opened.value.clone();
+    // Preserve every original same-scope/unique-key/exact selected guard.
+    download_region_remap(opened,&normalized)
 }
 
 #[derive(Clone,Copy)]
@@ -5694,6 +5807,40 @@ mod w21_settings_body_tests {
             assert!(picker.fresh.is_none(), "new request cannot revive previous gesture");
         });
         textures.finish(&mut out);
+    }
+
+    #[test]
+    fn m35g_region_homonym_remap_rejects_unproven_badges_scope_and_value_changes() {
+        let id=download_region_row_id();
+        let origin=|request:u64,rows:&[(&str,&str)],selected:usize,value:&str|ListedChoiceOrigin{
+            section:DOWNLOADS,row:id,title:"Download region".into(),value:value.into(),
+            options:ChoiceOptions{entries:rows.iter().map(|(key,label)|
+                (format!("1:region-request:{request}:{key}"),label.to_string())).collect(),
+                selected:Some(selected),denied:None},
+        };
+        let first=origin(7,&[("auto","Automatic"),("41","Same")],1,"Same");
+        let final_rows=[("auto","Automatic"),("42","[42] Same"),("41","[41] Same")];
+        let final_origin=origin(7,&final_rows,2,"[41] Same");
+        let badges=std::collections::BTreeMap::from([
+            ("1:region-request:7:41".to_owned(),"Same".to_owned()),
+            ("1:region-request:7:42".to_owned(),"Same".to_owned()),
+        ]);
+        assert!(download_region_homonym_remap(&first,&final_origin,&std::collections::BTreeMap::new()).is_none());
+        assert!(download_region_remap(&first,&final_origin).is_none());
+        assert_eq!(download_region_homonym_remap(&first,&final_origin,&badges),Some(vec![0,2]));
+        assert!(download_region_homonym_remap(&first,&origin(8,&final_rows,2,"[41] Same"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&final_rows,1,"[42] Same"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&final_rows,2,"Different"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&[("auto","Automatic"),("41","[41] Same")],1,"[41] Same"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&[("auto","Automatic"),("42","[42] Other"),("41","[41] Same")],2,"[41] Same"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&[("auto","Automatic"),("42","[42] Same"),("41","[41] Other")],2,"[41] Other"),&badges).is_none());
+        assert!(download_region_homonym_remap(&first,&origin(7,&[("auto","Automatic"),("42","[42] Same")],1,"[42] Same"),&badges).is_none());
+        let mut invalid=final_origin.clone();invalid.options.entries[1].0="2:region-request:7:42".into();
+        assert!(download_region_homonym_remap(&first,&invalid,&badges).is_none());
+        let mut invalid=final_origin.clone();invalid.options.entries.push(invalid.options.entries[2].clone());
+        assert!(download_region_homonym_remap(&first,&invalid,&badges).is_none());
+        let mut invalid=final_origin.clone();invalid.title="Changed locale".into();
+        assert!(download_region_homonym_remap(&first,&invalid,&badges).is_none());
     }
 
     #[test]
