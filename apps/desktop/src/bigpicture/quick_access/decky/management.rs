@@ -578,6 +578,27 @@ fn clear_quarantine_if(plugin: &str, expected: Option<&Arc<()>>) -> bool {
     true
 }
 
+#[cfg(test)]
+static TEST_BACKOFF_RESETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn clear_verified_plugin_isolation(plugin_name: &str) {
+    lock_health_guard().on_plugin_reload(plugin_name);
+    super::host::reset_verified_plugin_backoff(plugin_name);
+    #[cfg(test)]
+    TEST_BACKOFF_RESETS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(plugin_name.to_owned());
+}
+
+fn quarantine_unreleasable_note(catalog: Option<&Catalog>, plugin_name: &str) -> &'static str {
+    if catalog.is_some_and(|c| c.local.plugins.iter().any(|p| p.name == plugin_name && p.root)) {
+        t!("This plugin requests root access.")
+    } else {
+        t!("Isolation was not cleared. Refresh the plugin list and review the current package before retrying.")
+    }
+}
+
 /// Read-only scan of verified staged rollback backup versions keyed by plugin
 /// name (strictly excluding `Odin3 NPU Power`). Called only on a blocking
 /// worker thread, never on the UI thread.
@@ -3127,7 +3148,120 @@ impl Management {
         {
             mgmt_status_card(body, message, SpPalette::DESTRUCTIVE_RED);
         }
-        catalog.details_for(body, selected, diagnostic, self.detail_owner())
+        catalog.details_for(body, selected, diagnostic, self.detail_owner(), self.notice)
+    }
+
+    fn show_detail_health(
+        &self,
+        body: &mut DrawerRows<'_>,
+        catalog: &Catalog,
+        index: Selection,
+        blocked: bool,
+    ) -> Option<String> {
+        let plugin_name = selected_plugin_name(catalog, index)?;
+        if is_npu_protected(&plugin_name) {
+            mgmt_status_card(body, t!("Odin3 NPU Power is read-only."), SpPalette::BLUE_8);
+        }
+        let health = lock_health_guard().health(&plugin_name);
+        if health.quarantined && !is_npu_protected(&plugin_name) {
+            mgmt_status_card(body, &controls::quarantine_reason(health), SpPalette::DESTRUCTIVE_RED);
+            if let Some(notice) = health.notice {
+                mgmt_note(body, i18n::tr(notice));
+            }
+            if catalog.retry_identity(&plugin_name).is_some() {
+                let reset_label = t!("Reset quarantine & retry");
+                if mgmt_button(
+                    body,
+                    qa_id("decky-health-reset-detail").with(&plugin_name),
+                    icons::REFRESH,
+                    reset_label,
+                    "",
+                    true,
+                ) && !blocked
+                {
+                    return Some(plugin_name);
+                }
+            } else {
+                mgmt_note(body, quarantine_unreleasable_note(Some(catalog), &plugin_name));
+            }
+        } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
+            mgmt_status_card(
+                body,
+                &t!(
+                    "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
+                    crashes = health.crashes_in_window,
+                    timeouts = health.rpc_timeouts_in_window,
+                ),
+                SpPalette::DESTRUCTIVE_RED,
+            );
+        }
+        None
+    }
+
+    fn show_list_quarantine(&self, body: &mut DrawerRows<'_>, blocked: bool) -> Option<String> {
+        let quarantined: Vec<String> = {
+            let guard = lock_health_guard();
+            guard
+                .quarantined_plugins()
+                .into_iter()
+                .filter(|name| !is_npu_protected(name))
+                .map(str::to_owned)
+                .collect()
+        };
+        if quarantined.is_empty() {
+            return None;
+        }
+        mgmt_status_card(
+            body,
+            &t!(
+                "Quarantined crash-loop plugins: {names}",
+                names = quarantined.join(", "),
+            ),
+            SpPalette::DESTRUCTIVE_RED,
+        );
+        for plugin_name in quarantined {
+            let health = plugin_health(&plugin_name);
+            mgmt_note(body, &controls::quarantine_reason(health));
+            if self
+                .catalog
+                .as_ref()
+                .is_some_and(|c| c.retry_identity(&plugin_name).is_some())
+            {
+                let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
+                if mgmt_button(
+                    body,
+                    qa_id("decky-health-reset-list").with(&plugin_name),
+                    icons::REFRESH,
+                    &reset_label,
+                    "",
+                    true,
+                ) && !blocked
+                {
+                    return Some(plugin_name);
+                }
+            } else {
+                mgmt_note(
+                    body,
+                    quarantine_unreleasable_note(self.catalog.as_ref(), &plugin_name),
+                );
+            }
+        }
+        None
+    }
+
+    fn confirm_clear_quarantine(&mut self, ticket: QuarantineReview) -> Navigation {
+        self.review_parent = None;
+        self.notice = if ticket.clear(self.catalog.as_ref()) {
+            Notice::QuarantineCleared
+        } else {
+            Notice::QuarantineReviewChanged
+        };
+        self.suppress = true;
+        if self.selected.is_some() && self.catalog.is_some() {
+            Navigation::Focus(controls::DETAIL_REFRESH_KEY)
+        } else {
+            Navigation::Focus(controls::LIST_REFRESH_KEY)
+        }
     }
 
     fn review_origin_current(&self) -> bool {
@@ -3146,8 +3280,19 @@ impl Management {
             return;
         }
         let previous = previous.map(|p| p.section).unwrap_or_default();
-        let origin = if self.catalog.is_some() { previous.focus.current.unwrap_or_else(|| qa_id(BACK)) }
-            else { qa_id(BACK) };
+        let origin = if self.catalog.is_some() {
+            if self.notice == Notice::QuarantineReviewChanged {
+                if self.selected.is_some() {
+                    controls::detail_refresh_id()
+                } else {
+                    controls::list_refresh_id()
+                }
+            } else {
+                previous.focus.current.unwrap_or_else(|| qa_id(BACK))
+            }
+        } else {
+            qa_id(BACK)
+        };
         *section = previous;
         // Re-register the actual row on the return page. Never reuse review
         // focus rectangles, an old press, or pointer/scroll motion.
@@ -3509,7 +3654,9 @@ impl Management {
         if let Some(Catalog { mut local, state, .. }) = self.catalog.take() {
             apply_to_picker(&mut local, &state, saved_order);
             *picker = Some(super::Snapshot { local, runtime: Ok(()) });
-        } else if let Some(picker) = picker {
+        } else if self.notice != Notice::Start
+            && let Some(picker) = picker
+        {
             picker.runtime = Err(match self.notice {
                 Notice::Failed(reason) => reason,
                 _ => Failure::Interrupted,
@@ -4295,7 +4442,7 @@ impl Management {
                 self.upgrade_refresh_target = None;
                 self.stage_receipt = StageReceipt { synced: true };
                 if self.stage_receipt.clears_isolation(operation, &plugin_name) {
-                    lock_health_guard().on_plugin_reload(&plugin_name);
+                    clear_verified_plugin_isolation(&plugin_name);
                 }
                 self.notice = Notice::StageApplied { operation, grants };
                 Some(BACK)
@@ -4376,7 +4523,7 @@ impl Management {
                         self.refresh_error = sync_error;
                         self.stage_receipt = StageReceipt { synced: sync_error.is_none() };
                         if self.stage_receipt.clears_isolation(operation, &outcome.plugin_name) {
-                            lock_health_guard().on_plugin_reload(&outcome.plugin_name);
+                            clear_verified_plugin_isolation(&outcome.plugin_name);
                         }
                         self.notice = Notice::StageApplied {
                             operation,
@@ -4794,6 +4941,9 @@ impl Management {
         self.uninstall_return_pending = false;
         self.uninstall_origin = None;
         self.wine_cellar_default = None;
+        if matches!(self.notice, Notice::QuarantineCleared | Notice::QuarantineReviewChanged) {
+            self.notice = Notice::Ready;
+        }
         self.catalog_opener = self.catalog.as_ref().and_then(|catalog| {
             CatalogOpener::capture(catalog, selected, &self.catalog_search.filter())
         });
@@ -5132,9 +5282,9 @@ impl Management {
                     }
                     match review.plan {
                         PendingChange::ClearQuarantine(ticket) => {
-                            self.notice = if ticket.clear(self.catalog.as_ref()) { Notice::QuarantineCleared } else { Notice::QuarantineReviewChanged };
-                            self.suppress = true;
+                            let navigation = self.confirm_clear_quarantine(ticket);
                             ctx.request_repaint();
+                            return Some(navigation);
                         }
                         PendingChange::Loader(plan) => {
                             self.launch(f, ctx, plan);
@@ -5414,39 +5564,8 @@ impl Management {
                     return MainOutcome::None;
                 }
                 if let (Some(catalog), Some(index)) = (&self.catalog, self.selected) {
-                    if let Some(plugin_name) = selected_plugin_name(catalog, index) {
-                        if is_npu_protected(&plugin_name) {
-                            mgmt_status_card(body, t!("Odin3 NPU Power is read-only."), SpPalette::BLUE_8);
-                        }
-                        let health = lock_health_guard().health(&plugin_name);
-                        if health.quarantined && !is_npu_protected(&plugin_name) {
-                            mgmt_status_card(body, &controls::quarantine_reason(health), SpPalette::DESTRUCTIVE_RED);
-                            if let Some(notice) = health.notice {
-                                mgmt_note(body, i18n::tr(notice));
-                            }
-                            let reset_label = t!("Reset quarantine & retry");
-                            if mgmt_button(
-                                body,
-                                qa_id("decky-health-reset-detail").with(&plugin_name),
-                                icons::REFRESH,
-                                reset_label,
-                                "",
-                                true,
-                            ) && !blocked
-                            {
-                                return MainOutcome::ReviewQuarantine(plugin_name);
-                            }
-                        } else if health.crashes_in_window > 0 || health.rpc_timeouts_in_window > 0 {
-                            mgmt_status_card(
-                                body,
-                                &t!(
-                                    "Recent health faults: {crashes} crashes · {timeouts} RPC timeouts",
-                                    crashes = health.crashes_in_window,
-                                    timeouts = health.rpc_timeouts_in_window,
-                                ),
-                                SpPalette::DESTRUCTIVE_RED,
-                            );
-                        }
+                    if let Some(plugin_name) = self.show_detail_health(body, catalog, index, blocked) {
+                        return MainOutcome::ReviewQuarantine(plugin_name);
                     }
                     let diagnostic = self.wine_cellar_default.as_ref().map(|job| job.reply.view());
                     return match self.show_detail_content(body, catalog, index, diagnostic) {
@@ -5454,40 +5573,8 @@ impl Management {
                         _ => MainOutcome::None,
                     };
                 }
-                let quarantined: Vec<String> = {
-                    let guard = lock_health_guard();
-                    guard
-                        .quarantined_plugins()
-                        .into_iter()
-                        .filter(|name| !is_npu_protected(name))
-                        .map(str::to_owned)
-                        .collect()
-                };
-                if !quarantined.is_empty() {
-                    mgmt_status_card(
-                        body,
-                        &t!(
-                            "Quarantined crash-loop plugins: {names}",
-                            names = quarantined.join(", "),
-                        ),
-                        SpPalette::DESTRUCTIVE_RED,
-                    );
-                    for plugin_name in quarantined {
-                        let health = plugin_health(&plugin_name);
-                        mgmt_note(body, &controls::quarantine_reason(health));
-                        let reset_label = t!("Reset quarantine: {name}", name = plugin_name);
-                        if mgmt_button(
-                            body,
-                            qa_id("decky-health-reset-list").with(&plugin_name),
-                            icons::REFRESH,
-                            &reset_label,
-                            "",
-                            true,
-                        ) && !blocked
-                        {
-                            return MainOutcome::ReviewQuarantine(plugin_name);
-                        }
-                    }
+                if let Some(plugin_name) = self.show_list_quarantine(body, blocked) {
+                    return MainOutcome::ReviewQuarantine(plugin_name);
                 }
                 let has_catalog = self.catalog.is_some();
                 let installed_versions = installed_plugin_versions(self.catalog.as_ref());
@@ -6248,6 +6335,68 @@ mod refresh_return_tests {
         assert!(page.main_input_blocked(false, 10, false));
         assert!(page.main_input_blocked(false, 11, true));
         assert!(!page.main_input_blocked(false, 12, true));
+    }
+
+    #[test]
+    fn m30zu_readonly_open_back_preserves_healthy_picker_and_keeps_fail_closed_notices() {
+        let make_healthy_picker = || {
+            Some(super::super::Snapshot {
+                local: Inventory {
+                    plugins: vec![plugin("Alpha", "1.0"), plugin("Beta", "2.0")],
+                    ..Default::default()
+                },
+                runtime: Ok(()),
+            })
+        };
+
+        for direct_store in [false, true] {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            if direct_store {
+                page.open_store(&mut section);
+            } else {
+                page.open(&mut section);
+            }
+            assert!(page.catalog.is_none());
+            assert_eq!(page.notice, Notice::Start);
+            assert!(page.back(&mut section));
+            assert!(!page.is_open());
+
+            let mut picker = make_healthy_picker();
+            assert!(page.sync_picker(&mut picker, &[]));
+            let preserved = picker.as_ref().expect("healthy picker must be preserved");
+            assert!(preserved.runtime.is_ok());
+            assert!(!preserved.local.unavailable);
+            let names: Vec<&str> = preserved.local.plugins.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, ["Alpha", "Beta"]);
+            assert!(!page.sync_picker(&mut picker, &[]));
+        }
+
+        // Non-Start notices (write unknown, refresh failure, upgrade recovery) stay fail-closed.
+        for (notice, expected_err) in [
+            (Notice::Unknown, Failure::Interrupted),
+            (Notice::Failed(Failure::Unreachable), Failure::Unreachable),
+            (
+                Notice::UpgradeRecovery {
+                    disk: staging::DiskRecovery::Restored,
+                },
+                Failure::Interrupted,
+            ),
+        ] {
+            let mut page = Management::default();
+            let mut section = SectionState::default();
+            page.open(&mut section);
+            page.notice = notice;
+            page.catalog = None;
+            assert!(page.back(&mut section));
+
+            let mut picker = make_healthy_picker();
+            assert!(page.sync_picker(&mut picker, &[]));
+            let discarded = picker.as_ref().expect("picker snapshot slot remains present");
+            assert_eq!(discarded.runtime, Err(expected_err));
+            assert!(discarded.local.unavailable);
+            assert!(discarded.local.plugins.is_empty());
+        }
     }
 }
 
@@ -8122,6 +8271,393 @@ mod health_and_rollback_tests {
                 assert_eq!(root_section.focus.current, Some(qa_id("decky-manage")));
             });
         }
+    }
+
+    #[test]
+    fn m30zu_unreleasable_quarantine_hides_fake_button_and_detail_clear_shows_receipt() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+        use super::super::inventory::Plugin;
+
+        let releasable = "M30ZU Releasable Fixture";
+        let root_plugin = "M30ZU Root Fixture";
+        let sibling = "M30ZU Sibling Fixture";
+
+        let isolate = |name: &str| {
+            for _ in 0..super::super::health_guard::MAX_CRASHES {
+                record_runtime_crash(name);
+            }
+            assert!(plugin_is_quarantined(name));
+        };
+        let make_plugin = |name: &str, root: bool| Plugin {
+            name: name.to_owned(),
+            version: Some("1.0.0".into()),
+            api_version: Some(2),
+            root,
+            status: Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let plugins = vec![
+            make_plugin(releasable, false),
+            make_plugin(root_plugin, true),
+            make_plugin(sibling, false),
+        ];
+        let entries: Vec<manage::Entry> = plugins
+            .iter()
+            .map(|p| manage::Entry {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                disabled: false,
+                hidden: false,
+            })
+            .collect();
+        let make_catalog = || {
+            Catalog::new(
+                Inventory {
+                    plugins: plugins.clone(),
+                    version: Some("v3.3.1".into()),
+                    ..Default::default()
+                },
+                manage::Snapshot::test_snapshot("v3.3.1", entries.clone(), false),
+                None,
+                &[],
+            )
+        };
+
+        isolate(releasable);
+        isolate(root_plugin);
+        isolate(sibling);
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(440.0, 960.0));
+        let theme = ui::Theme::default();
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42_f32] {
+                    // 1. List with catalog == None: never renders fake Reset quarantine buttons.
+                    let mut page = Management::default();
+                    let mut section = SectionState::default();
+                    page.open(&mut section);
+                    page.catalog = None;
+                    let mut focus = Focus::default();
+                    let mut has_releasable_btn = false;
+                    let mut has_root_btn = false;
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0),
+                                y: 20.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            assert!(page.show_list_quarantine(&mut rows, false).is_none());
+                            has_releasable_btn = rows.focus.exists(qa_id("decky-health-reset-list").with(releasable));
+                            has_root_btn = rows.focus.exists(qa_id("decky-health-reset-list").with(root_plugin));
+                        },
+                    );
+                    let no_catalog_texts: Vec<String> = out
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    textures.finish(&mut out);
+                    assert!(!has_releasable_btn && !has_root_btn);
+                    assert!(no_catalog_texts.iter().any(|s| {
+                        s == t!("Isolation was not cleared. Refresh the plugin list and review the current package before retrying.")
+                    }));
+
+                    // 2. List with catalog == Some: releasable renders button, root does not.
+                    page.catalog = Some(make_catalog());
+                    let mut focus_list = Focus::default();
+                    let mut list_has_releasable = false;
+                    let mut list_has_root = false;
+                    let mut out_list = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus_list.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus_list,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0),
+                                y: 20.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            assert!(page.show_list_quarantine(&mut rows, false).is_none());
+                            list_has_releasable = rows.focus.exists(qa_id("decky-health-reset-list").with(releasable));
+                            list_has_root = rows.focus.exists(qa_id("decky-health-reset-list").with(root_plugin));
+                        },
+                    );
+                    let list_texts: Vec<String> = out_list
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    textures.finish(&mut out_list);
+                    assert!(list_has_releasable, "releasable plugin must render list reset button ({lang:?}@{scale})");
+                    assert!(!list_has_root, "root plugin must not render fake list reset button ({lang:?}@{scale})");
+                    assert!(list_texts.iter().any(|s| s == t!("This plugin requests root access.")));
+
+                    // 3. Detail of root plugin: no fake reset button.
+                    let root_idx = page
+                        .catalog
+                        .as_ref()
+                        .unwrap()
+                        .entries()
+                        .iter()
+                        .position(|e| e.name == root_plugin)
+                        .unwrap();
+                    page.selected = Some(Selection::Loader(root_idx));
+                    let mut focus_root = Focus::default();
+                    let mut detail_has_root_btn = false;
+                    let mut out_root = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus_root.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus_root,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0),
+                                y: 20.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let catalog = page.catalog.as_ref().unwrap();
+                            assert!(page.show_detail_health(&mut rows, catalog, Selection::Loader(root_idx), false).is_none());
+                            detail_has_root_btn = rows.focus.exists(qa_id("decky-health-reset-detail").with(root_plugin));
+                        },
+                    );
+                    textures.finish(&mut out_root);
+                    assert!(!detail_has_root_btn, "root plugin detail must not render fake reset button");
+
+                    // 4. Detail of releasable plugin: confirm ClearQuarantine shows receipt, focuses stable refresh, keeps sibling quarantined.
+                    let rel_idx = page
+                        .catalog
+                        .as_ref()
+                        .unwrap()
+                        .entries()
+                        .iter()
+                        .position(|e| e.name == releasable)
+                        .unwrap();
+                    page.selected = Some(Selection::Loader(rel_idx));
+                    let ticket = QuarantineReview::capture(releasable.to_owned(), page.catalog.as_ref());
+                    let nav = page.confirm_clear_quarantine(ticket);
+                    assert!(matches!(nav, Navigation::Focus(key) if key == controls::DETAIL_REFRESH_KEY));
+                    assert_eq!(page.notice, Notice::QuarantineCleared);
+                    assert!(!plugin_is_quarantined(releasable));
+                    assert!(plugin_is_quarantined(sibling));
+                    assert!(plugin_is_quarantined(root_plugin));
+
+                    let mut focus_detail = Focus::default();
+                    let mut has_detail_refresh = false;
+                    let mut has_rel_reset_after = false;
+                    let mut out_detail = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            focus_detail.begin_drawer(ui, None, false, |_| false, false);
+                            let mut rows = DrawerRows {
+                                ui,
+                                theme: &theme,
+                                focus: &mut focus_detail,
+                                clip: viewport,
+                                span: viewport.x_range().shrink(16.0),
+                                y: 20.0,
+                                s: scale,
+                                active: true,
+                                place: Place::Page,
+                                open_style: true,
+                            };
+                            let catalog = page.catalog.as_ref().unwrap();
+                            let _ = page.show_detail_health(&mut rows, catalog, Selection::Loader(rel_idx), false);
+                            let _ = page.show_detail_content(&mut rows, catalog, Selection::Loader(rel_idx), None);
+                            has_detail_refresh = rows.focus.exists(controls::detail_refresh_id());
+                            has_rel_reset_after = rows.focus.exists(qa_id("decky-health-reset-detail").with(releasable));
+                        },
+                    );
+                    let detail_texts: Vec<String> = out_detail
+                        .shapes
+                        .iter()
+                        .filter_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                            _ => None,
+                        })
+                        .collect();
+                    textures.finish(&mut out_detail);
+                    assert!(has_detail_refresh);
+                    assert!(!has_rel_reset_after);
+                    assert!(
+                        detail_texts.iter().any(|s| s == controls::message(Notice::QuarantineCleared).unwrap()),
+                        "detail page must display QuarantineCleared receipt ({lang:?}@{scale}): {detail_texts:?}"
+                    );
+
+                    // Re-isolate releasable for the next locale/scale pass.
+                    isolate(releasable);
+                }
+            });
+        }
+
+        assert!(clear_plugin_quarantine(releasable));
+        assert!(clear_plugin_quarantine(root_plugin));
+        assert!(clear_plugin_quarantine(sibling));
+    }
+
+    #[tokio::test]
+    async fn m30zu_stage_clears_isolation_resets_only_target_backoff_and_keeps_sibling() {
+        let target = "M30ZU Stage Backoff Target";
+        let sibling = "M30ZU Stage Backoff Sibling";
+        let backoff_resets_for = |name: &str| {
+            TEST_BACKOFF_RESETS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter(|entry| entry.as_str() == name)
+                .count()
+        };
+        let make_outcome = |operation: staging::Operation, name: &str| staging::CommitOutcome {
+            operation,
+            plugin_name: name.to_owned(),
+            dir_name: "m30zu-target".into(),
+            active: staging::PackageIdentity {
+                name: name.to_owned(),
+                version: "1.0.0".into(),
+                api_version: 2,
+                root: false,
+                author: Some("Synthetic".into()),
+                sha256: "0".repeat(64),
+                file_count: 1,
+                total_bytes: 16,
+            },
+            backup: None,
+            grants: staging::GrantInvalidation::Cleared { revoked: 0 },
+        };
+
+        for _ in 0..super::super::health_guard::MAX_CRASHES {
+            record_runtime_crash(sibling);
+        }
+        assert!(plugin_is_quarantined(sibling));
+        let before_target = backoff_resets_for(target);
+        let before_sibling = backoff_resets_for(sibling);
+
+        // 1. LoaderLifecycleApplied with synced Install clears isolation & resets target backoff only.
+        record_runtime_crash(target);
+        let mut page = Management::default();
+        let (tx, rx) = mpsc::channel();
+        page.stage_pending = Some(StagePending {
+            task: tokio::spawn(async {}),
+            rx,
+            writing: true,
+            downloading: false,
+        });
+        tx.send(StageReply::LoaderLifecycleApplied {
+            operation: staging::Operation::Install,
+            plugin_name: target.to_owned(),
+            grants: staging::GrantInvalidation::Cleared { revoked: 0 },
+            catalog: None,
+            armada_tweaks_active: false,
+        })
+        .unwrap();
+        assert_eq!(page.collect_stage(1), Some(BACK));
+        assert_eq!(backoff_resets_for(target), before_target + 1);
+        assert_eq!(backoff_resets_for(sibling), before_sibling);
+        assert_eq!(plugin_health(target).crashes_in_window, 0);
+        assert!(plugin_is_quarantined(sibling));
+
+        // 2. Committed with synced Install also resets target backoff only.
+        record_runtime_crash(target);
+        let (tx2, rx2) = mpsc::channel();
+        page.stage_pending = Some(StagePending {
+            task: tokio::spawn(async {}),
+            rx: rx2,
+            writing: true,
+            downloading: false,
+        });
+        tx2.send(StageReply::Committed {
+            operation: staging::Operation::Install,
+            result: Ok(make_outcome(staging::Operation::Install, target)),
+            sync_error: None,
+            catalog: None,
+            armada_tweaks_active: false,
+        })
+        .unwrap();
+        assert_eq!(page.collect_stage(2), Some(BACK));
+        assert_eq!(backoff_resets_for(target), before_target + 2);
+        assert_eq!(backoff_resets_for(sibling), before_sibling);
+        assert_eq!(plugin_health(target).crashes_in_window, 0);
+        assert!(plugin_is_quarantined(sibling));
+
+        // 3. Upgrade or unsynced Install (clears_isolation == false) must NOT reset backoff.
+        record_runtime_crash(target);
+        for (operation, sync_error) in [
+            (staging::Operation::Upgrade, None),
+            (staging::Operation::Install, Some(Failure::Unavailable)),
+        ] {
+            let (tx3, rx3) = mpsc::channel();
+            page.stage_pending = Some(StagePending {
+                task: tokio::spawn(async {}),
+                rx: rx3,
+                writing: true,
+                downloading: false,
+            });
+            tx3.send(StageReply::Committed {
+                operation,
+                result: Ok(make_outcome(operation, target)),
+                sync_error,
+                catalog: None,
+                armada_tweaks_active: false,
+            })
+            .unwrap();
+            assert_eq!(page.collect_stage(3), Some(BACK));
+        }
+        assert_eq!(backoff_resets_for(target), before_target + 2);
+        assert_eq!(backoff_resets_for(sibling), before_sibling);
+        assert!(plugin_health(target).crashes_in_window > 0);
+        assert!(plugin_is_quarantined(sibling));
+
+        // Cleanup global health guard state.
+        lock_health_guard().on_plugin_reload(target);
+        assert!(clear_plugin_quarantine(sibling));
     }
 }
 

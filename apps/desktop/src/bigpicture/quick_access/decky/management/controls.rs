@@ -196,12 +196,15 @@ impl RefreshPlugin {
     }
 }
 
+pub(super) const LIST_REFRESH_KEY: &str = "decky-manage-refresh";
+pub(super) const DETAIL_REFRESH_KEY: &str = "decky-manage-detail-refresh";
+
 pub(super) fn list_refresh_id() -> Id {
-    qa_id("decky-manage-refresh")
+    qa_id(LIST_REFRESH_KEY)
 }
 
 pub(super) fn detail_refresh_id() -> Id {
-    qa_id("decky-manage-detail-refresh")
+    qa_id(DETAIL_REFRESH_KEY)
 }
 
 fn local_id(p: &Plugin) -> Id {
@@ -1568,13 +1571,19 @@ impl Catalog {
         &self, rows: &mut DrawerRows<'_>, selected: Selection,
         diagnostic: Option<WineCellarDefaultView<'_>>,
     ) -> Option<Intent> {
-        self.details_for(rows, selected, diagnostic, None)
+        self.details_for(rows, selected, diagnostic, None, Notice::Ready)
     }
 
     pub(super) fn details_for(
         &self, rows: &mut DrawerRows<'_>, selected: Selection,
         diagnostic: Option<WineCellarDefaultView<'_>>, owner: Option<u64>,
+        notice: Notice,
     ) -> Option<Intent> {
+        if matches!(notice, Notice::QuarantineCleared | Notice::QuarantineReviewChanged)
+            && let Some(text) = message(notice)
+        {
+            rows.note(text);
+        }
         rows.note(t!("Details reflect the last refresh. Refresh to check for changes."));
         if action_button(
             rows,
@@ -2691,6 +2700,114 @@ mod tests {
                     assert!(incomplete_texts.iter().any(|s| s == t!("Refresh to check the plugin list again.")));
                     assert!(!incomplete_texts.iter().any(|s| s == t!("All installed plugins are up to date.")));
                     assert!(!incomplete_texts.iter().any(|s| s == t!("No results")));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn m30zu_details_for_renders_quarantine_receipt_notices_across_locales_and_scales() {
+        use crate::bigpicture::{
+            focus::{Focus, Place},
+            steam_skin_switch::ActiveSkin,
+        };
+
+        let plugin = Plugin {
+            name: "Synthetic Detail".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(2),
+            root: false,
+            status: super::super::Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        };
+        let entry = Entry {
+            name: plugin.name.clone(),
+            version: plugin.version.clone(),
+            hidden: false,
+            disabled: false,
+        };
+        let catalog = Catalog::new(
+            Inventory {
+                plugins: vec![plugin],
+                version: Some("v3.3.1".into()),
+                ..Default::default()
+            },
+            manage::Snapshot::test_snapshot("v3.3.1", vec![entry], false),
+            None,
+            &[],
+        );
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode);
+        });
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(440.0, 960.0));
+        let theme = ui::Theme::default();
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0_f32, 1.42_f32] {
+                    for notice in [
+                        Notice::QuarantineCleared,
+                        Notice::QuarantineReviewChanged,
+                        Notice::Ready,
+                    ] {
+                        let mut focus = Focus::default();
+                        let mut has_refresh = false;
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                focus.begin_drawer(ui, None, false, |_| false, false);
+                                let mut rows = DrawerRows {
+                                    ui,
+                                    theme: &theme,
+                                    focus: &mut focus,
+                                    clip: screen,
+                                    span: screen.x_range().shrink(16.0),
+                                    y: 20.0,
+                                    s: scale,
+                                    active: true,
+                                    place: Place::Page,
+                                    open_style: true,
+                                };
+                                let _ = catalog.details_for(&mut rows, Selection::Loader(0), None, None, notice);
+                                has_refresh = rows.focus.exists(detail_refresh_id());
+                            },
+                        );
+                        let texts: Vec<String> = out
+                            .shapes
+                            .iter()
+                            .filter_map(|clipped| match &clipped.shape {
+                                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                                _ => None,
+                            })
+                            .collect();
+                        textures.finish(&mut out);
+
+                        assert!(has_refresh, "detail refresh button must stay focusable ({lang:?}@{scale})");
+                        let cleared = message(Notice::QuarantineCleared).unwrap();
+                        let changed = message(Notice::QuarantineReviewChanged).unwrap();
+                        match notice {
+                            Notice::QuarantineCleared => {
+                                assert!(texts.iter().any(|s| s == cleared), "missing QuarantineCleared ({lang:?}@{scale}): {texts:?}");
+                                assert!(!texts.iter().any(|s| s == changed));
+                            }
+                            Notice::QuarantineReviewChanged => {
+                                assert!(texts.iter().any(|s| s == changed), "missing QuarantineReviewChanged ({lang:?}@{scale}): {texts:?}");
+                                assert!(!texts.iter().any(|s| s == cleared));
+                            }
+                            Notice::Ready => {
+                                assert!(!texts.iter().any(|s| s == cleared));
+                                assert!(!texts.iter().any(|s| s == changed));
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
                 }
             });
         }
