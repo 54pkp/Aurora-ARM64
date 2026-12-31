@@ -37,11 +37,12 @@ fn insert(out: &mut Vec<String>, language: &str) {
     }
 }
 
-pub(crate) fn declared(common: &vdf::Obj) -> Vec<String> {
+/// Return positive declarations and explicit modern refusals independently.
+/// Unknown or absent flags are neither; only a modern supported=false is a
+/// refusal. Refusals also win over contradictory case-variant duplicates.
+pub(crate) fn declared(common: &vdf::Obj) -> (Vec<String>, Vec<String>) {
     let mut result = Vec::new();
-    // Prefer current support flags. If they have no positive entries, a
-    // legacy field can fill unknown keys but cannot override a known denial.
-    let mut denied = std::collections::HashSet::new();
+    let mut denied = Vec::new();
     for (key, modern) in [("supported_languages", true), ("languages", false)] {
         let Some(items) = common.obj(key) else { continue };
         for (raw_name, value) in items.iter() {
@@ -51,18 +52,24 @@ pub(crate) fn declared(common: &vdf::Obj) -> Vec<String> {
                 .and_then(|v| v.str("supported"))
                 .or_else(|| value.as_str());
             if supported.is_some_and(|s| s == "1" || s.eq_ignore_ascii_case("true")) {
-                if (modern || !denied.contains(&name)) && !result.contains(&name) {
+                if !denied.contains(&name) && !result.contains(&name) {
                     result.push(name);
                 }
             } else if modern && supported.is_some_and(|s| s == "0" || s.eq_ignore_ascii_case("false")) {
-                denied.insert(name);
+                insert(&mut denied, &name);
             }
         }
+        result.retain(|name| !denied.contains(name));
+        // Keep the original positive modern-list precedence over legacy.
         if !result.is_empty() {
             break;
         }
     }
-    result
+    (result, denied)
+}
+
+fn explicitly_denied(app: &OwnedApp, id: &str) -> bool {
+    app.denied_languages.iter().any(|raw| token(raw).as_deref() == Some(id))
 }
 
 /// Language IDs accepted by the client API, distinct from store-only
@@ -111,6 +118,7 @@ pub fn in_game_only(app: &OwnedApp) -> Vec<String> {
     for raw in &app.supported_languages {
         if let Some(id) = token(raw)
             && !platform_key(&id)
+            && !explicitly_denied(app, &id)
         {
             insert(&mut result, &id);
         }
@@ -124,7 +132,7 @@ pub fn choices(app: &OwnedApp) -> Vec<String> {
     for lang in &app.supported_languages {
         insert(&mut list, lang);
     }
-    list.retain(|id| platform_key(id));
+    list.retain(|id| platform_key(id) && !explicitly_denied(app, id));
     if list.is_empty() {
         for d in &app.depots {
             // An inferred option needs an actual main-game depot and a
@@ -134,7 +142,7 @@ pub fn choices(app: &OwnedApp) -> Vec<String> {
                 insert(&mut list, &d.language);
             }
         }
-        list.retain(|id| platform_key(id));
+        list.retain(|id| platform_key(id) && !explicitly_denied(app, id));
     }
     list
 }
@@ -156,8 +164,26 @@ fn for_os(d: &model::DepotInfo, platform: &str) -> bool {
 /// unrelated beta never qualifies. A zero manifest never qualifies.
 pub fn content_target(app: &OwnedApp, platform: &str, branch: &str, language: &str) -> Option<Vec<(u32,u64)>> {
     let lang = canonical_token(language)?;
-    if app.app_id == 0 || !["linux", "windows", "macos"].contains(&platform)
-        || branch.is_empty() || !choices(app).contains(&lang) {
+    if !choices(app).contains(&lang) { return None; }
+    content_depot_target(app, platform, branch, &lang)
+}
+
+/// A previously recorded mount is a separate readback fact, not a new
+/// download option. Explicit denial must not erase a still-proven old
+/// mount. Callers must independently verify its owner/copy/branch receipt.
+/// This returns only a boolean, never a download target or authorization.
+pub fn mounted_content_proven(app: &OwnedApp, platform: &str, branch: &str,
+    language: &str, installed: &[(u32,u64)]) -> bool {
+    let Some(lang) = canonical_token(language) else { return false };
+    if !platform_key(&lang) || (!explicitly_denied(app, &lang) && !choices(app).contains(&lang)) {
+        return false;
+    }
+    content_depot_target(app, platform, branch, &lang)
+        .is_some_and(|target| content_proven(&target, installed))
+}
+
+fn content_depot_target(app: &OwnedApp, platform: &str, branch: &str, lang: &str) -> Option<Vec<(u32,u64)>> {
+    if app.app_id == 0 || !["linux", "windows", "macos"].contains(&platform) || branch.is_empty() {
         return None;
     }
     let main: Vec<_> = app.depots.iter().filter(|d| base_depot(d)).collect();
@@ -305,14 +331,21 @@ fn ui_fallbacks(lang: &str) -> &'static [&'static str] {
 pub fn resolve(app: Option<&OwnedApp>, explicit: &str, installed: Option<&str>, steam_ui: Option<&str>) -> Selection {
     let available = app.map(choices).unwrap_or_default();
     let chosen = canonical_token(explicit).or_else(|| installed.and_then(canonical_token));
-    resolve_choices(available, chosen, steam_ui.and_then(token))
+    resolve_choices(app, available, chosen, steam_ui.and_then(token))
 }
 
-fn resolve_choices(mut available: Vec<String>, chosen: Option<String>, steam_ui: Option<String>) -> Selection {
+fn resolve_choices(app: Option<&OwnedApp>, mut available: Vec<String>, chosen: Option<String>, steam_ui: Option<String>) -> Selection {
     let current = chosen.unwrap_or_else(|| {
         let ui = steam_ui.unwrap_or_else(|| "english".to_owned());
         if available.is_empty() || available.contains(&ui) {
-            return canonical_token(&ui).unwrap_or(ui);
+            let inferred = canonical_token(&ui).unwrap_or(ui);
+            // Unknown metadata permits the old UI fallback; explicit
+            // refusal does not. With no admissible option, leave the
+            // inferred selection unknown rather than inventing a target.
+            if app.is_some_and(|app| explicitly_denied(app, &inferred)) {
+                return String::new();
+            }
+            return inferred;
         }
         ui_fallbacks(&ui)
             .iter()
@@ -334,7 +367,7 @@ pub fn for_runtime(app: Option<&OwnedApp>, installed: Option<&str>, steam_ui: Op
     let game = installed.and_then(canonical_token).filter(|s| platform_key(s));
     let ui = steam_ui.and_then(token).filter(|s| platform_key(s) || !fallbacks(s).is_empty()
         || (!available.is_empty() && !ui_fallbacks(s).is_empty()));
-    resolve_choices(available, game, ui)
+    resolve_choices(app, available, game, ui)
 }
 
 
@@ -642,9 +675,13 @@ mod tests {
           }"#,
         )
         .unwrap();
-        assert_eq!(declared(info.obj("common").unwrap()), ["japanese", "schinese"]);
+        let (supported, denied) = declared(info.obj("common").unwrap());
+        assert_eq!(supported, ["japanese", "schinese"]);
+        assert_eq!(denied, ["french"]);
         let legacy = vdf::parse(r#""common" { "languages" { "danish" "1" "dutch" "0" } }"#).unwrap();
-        assert_eq!(declared(legacy.obj("common").unwrap()), ["danish"]);
+        let (supported, denied) = declared(legacy.obj("common").unwrap());
+        assert_eq!(supported, ["danish"]);
+        assert!(denied.is_empty());
 
         for denial in [r#"{ "supported" "0" }"#, r#""FaLsE""#] {
             let contradicted = vdf::parse(&format!(
@@ -657,7 +694,9 @@ mod tests {
                 }}"#
             ))
             .unwrap();
-            assert_eq!(declared(contradicted.obj("common").unwrap()), ["japanese"]);
+            let (supported, denied) = declared(contradicted.obj("common").unwrap());
+            assert_eq!(supported, ["japanese"]);
+            assert_eq!(denied, ["french"]);
         }
 
         let denied_only = vdf::parse(
@@ -667,9 +706,13 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert!(declared(denied_only.obj("common").unwrap()).is_empty());
+        let (supported, denied) = declared(denied_only.obj("common").unwrap());
+        assert!(supported.is_empty());
+        assert_eq!(denied, ["french"]);
         let absent = vdf::parse(r#""common" { "name" "Fixture" }"#).unwrap();
-        assert!(declared(absent.obj("common").unwrap()).is_empty());
+        let (supported, denied) = declared(absent.obj("common").unwrap());
+        assert!(supported.is_empty());
+        assert!(denied.is_empty());
     }
 
     #[test]

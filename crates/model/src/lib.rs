@@ -120,6 +120,10 @@ pub struct OwnedApp {
     /// Game language keys from PICS, including titles with no language-specific depots.
     #[serde(default)]
     pub supported_languages: Vec<String>,
+    /// Explicit modern PICS refusals, not missing support metadata. Old cache
+    /// rows without this field retain their previous unknown/depot fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_languages: Vec<String>,
     #[serde(default)]
     pub branches: Vec<Branch>,
     /// Steam Cloud settings, when the game uses it.
