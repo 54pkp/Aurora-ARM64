@@ -2867,6 +2867,28 @@ fn discover_tool_registry_at(root: &Path) -> (Vec<DiscoveredTool>, Vec<CompatToo
     registry_from_candidates(candidates)
 }
 
+/// Desktop dev-dependency fixture for the per-game painter. Both functions
+/// exercise the ordinary client path but receive only caller-owned synthetic
+/// candidates/state. No installation discovery, global scope or file writer.
+#[cfg(feature = "desktop-chat-roster-test")]
+#[doc(hidden)]
+pub mod inline_picker_fixture {
+    use super::*;
+
+    pub fn catalog(candidates: Vec<local::compat::CompatTool>)
+        -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>)
+    {
+        registry_from_candidates(candidates)
+    }
+
+    pub fn compare_and_set(current: &mut Option<String>, expected: Option<&str>,
+        key: Option<&str>, registration: Option<&CompatToolRegistration>,
+        live: &GameRuntimeSnapshot, needs_arm64: bool, scope_current: bool) -> std::io::Result<()> {
+        apply_witnessed_compat_tool_choice(current, expected, key, registration, needs_arm64,
+            || (live.tools.clone(), live.tool_registrations.clone()), || scope_current)
+    }
+}
+
 fn registry_from_candidates(candidates: Vec<local::compat::CompatTool>)
     -> (Vec<DiscoveredTool>, Vec<CompatToolRegistration>)
 {
