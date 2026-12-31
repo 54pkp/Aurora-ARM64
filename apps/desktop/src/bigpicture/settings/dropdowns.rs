@@ -2695,7 +2695,8 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
         time += 0.25;
         let mut outcome = None;
         let mut focused = None;
-        let mut hit = None;
+        let mut registered = None;
+        let mut live_hit = None;
         let mut output = ctx.run_ui(egui::RawInput {
             focused: true, screen_rect: Some(screen), time: Some(time), ..Default::default()
         }, |ui| {
@@ -2711,32 +2712,60 @@ fn w37_listed_long_sheet_reveals_selected_after_shrinking_and_consumes_mixed_con
                     assert_eq!((section, source), (GENERAL, row));
                     pick.map(|(_, index)| index)
                 });
-            // Collect the response and the Focus registration in the same pass.
-            // end_pass swaps egui's pass maps; an out-of-pass read_response can
-            // prefer the old map even when the option was just drawn elsewhere.
+            // The owner registers navigation geometry even while it deliberately
+            // retires pointer hits on a refit. read_response alone can return
+            // last pass's widget when there is no current interaction.
             focused = sheet.focus.current;
-            hit = focused.and_then(|id| ctx.read_response(id)).map(|response| {
-                let (current, _) = sheet.focus.focused().expect("registered current option");
-                assert!(current.contains_rect(response.interact_rect),
-                    "response belongs to the just-presented option, not its pre-reflow geometry");
-                response.interact_rect
-            });
+            registered = sheet.focus.focused().map(|(rect, _)| rect);
+            live_hit = focused.and_then(|id| ctx.read_response(id)).map(|response| response.interact_rect);
         });
         textures.finish(&mut output);
-        (outcome, focused, hit)
+        let presented = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.text() ==
+                "Option 19: long synthetic localized device description" => Some(clipped.clip_rect),
+            _ => None,
+        });
+        let active = ctx.interactive_rects_last_pass();
+        let live_hit = live_hit.filter(|hit| active.contains(hit));
+        if let Some(hit) = live_hit {
+            assert!(registered.expect("registered current option").contains_rect(hit),
+                "the last completed pass must expose this option at its current position");
+        }
+        (outcome, focused, registered, live_hit, presented)
     };
     assert_eq!(drive(&mut sheet, long, 1.0, true, None, true, false).0, None);
-    let (outcome, selected, hit) = drive(&mut sheet, long, 1.0, false, None, false, false);
+    let (outcome, selected, _, hit, _) = drive(&mut sheet, long, 1.0, false, None, false, false);
     assert!(outcome.is_none() && selected.is_some());
-    assert!(long.contains_rect(hit.unwrap()) && hit.unwrap().height() >= paint::MIN_HIT_TARGET_PX - 0.01);
-    let (outcome, after, hit) = drive(&mut sheet, short, 1.5, false, None, true, false);
+    let old = hit.expect("initial complete, interactive selected option");
+    assert!(long.contains_rect(old) && old.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+    let (outcome, after, row, hit, painted) = drive(&mut sheet, short, 1.5, false, None, true, false);
     assert!(outcome.is_none(), "a confirm during reflow cannot select");
     assert_eq!(after, selected);
-    assert!(short.contains_rect(hit.unwrap()) && hit.unwrap().height() >= paint::MIN_HIT_TARGET_PX - 0.01);
-    let (outcome, after, _) = drive(&mut sheet, short, 1.5, false, None, true, true);
+    let row = row.expect("current navigation rect must survive reflow");
+    assert!(short.contains_rect(row) && row.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+    // Use the renderer's physical scissor edges. With a large accumulated
+    // scroll, adding then subtracting offsets can place the logical edge
+    // one f32 ULP above the clip without removing any pixel of the row.
+    let scissor = |r: Rect| [r.left(), r.top(), r.right(), r.bottom()]
+        .map(|p| (p * ctx.pixels_per_point()).round() as i32);
+    let painted = painted.expect("selected label actually painted on refit");
+    assert_eq!(scissor(row.intersect(painted)), scissor(row),
+        "not even one physical pixel of the selected row may be clipped");
+    let cut = Rect::from_min_max(pos2(row.left(), row.top() + 1.0 / ctx.pixels_per_point()), row.max);
+    assert_ne!(scissor(row.intersect(cut)), scissor(row), "a missing pixel must fail this witness");
+    assert!(!old.intersects(row), "the old hit is not evidence at the new position");
+    assert!(hit.is_none(), "the refit frame cannot publish a live row hit");
+    let active = ctx.interactive_rects_last_pass();
+    assert!(!active.contains(&old) && !active.contains(&row), "neither row may take an old release");
+    let (outcome, after, registered, hit, painted) = drive(&mut sheet, short, 1.5, false, None, true, true);
     assert!(outcome.is_none(), "filtered horizontal Move + A cannot select");
     assert_eq!(after, selected);
-    let (outcome, after, _) = drive(&mut sheet, short, 1.5, false, Some(Dir::Down), false, true);
+    assert_eq!(registered, Some(row));
+    let hit = hit.expect("the distinct input frame must publish the fresh, complete row");
+    assert!(short.contains_rect(hit) && hit.height() >= paint::MIN_HIT_TARGET_PX - 0.01);
+    assert!(painted.expect("selected option painted").contains_rect(hit));
+    assert_eq!(scissor(hit), scissor(row), "the fresh hit includes the entire physical row");
+    let (outcome, after, _, _, _) = drive(&mut sheet, short, 1.5, false, Some(Dir::Down), false, true);
     assert!(outcome.is_none() && after != selected);
     assert_eq!(drive(&mut sheet, short, 1.5, false, None, true, false).0, Some(Some(20)));
     assert!(!sheet.is_open());
