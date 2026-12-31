@@ -27326,7 +27326,7 @@ mod re5_download_tests {
     #[test]
     fn w53_download_legend_pad_options_reads_exact_active_rates_without_an_action() {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(320.0, 540.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 540.0));
         let key = Id::new("active download fixture");
         let mut row = Re5DownloadRow::new(key, Some(17), "Synthetic transfer".into(), String::new());
         row.primary = Some((Re5DownloadAction::Pause(17), "Pause".into()));
