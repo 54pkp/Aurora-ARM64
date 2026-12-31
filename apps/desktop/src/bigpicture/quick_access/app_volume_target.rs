@@ -2318,9 +2318,6 @@ impl Gate {
         }
         let shown = shown?;
         self.displayed = Some(shown.clone());
-        let visit = self
-            .visit
-            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
         let directed = match gesture {
             Gesture::Pad { previous, current } => {
                 self.clear_gain_pointer();
@@ -2345,6 +2342,11 @@ impl Gate {
                 owns
             }
         };
+        // Gesture cleanup mutates self. Borrow the same visit only after
+        // that cleanup, while still establishing it for passive frames.
+        let visit = self
+            .visit
+            .get_or_insert_with(|| Arc::new(AtomicBool::new(true)));
         if !directed || pending {
             return None;
         }
@@ -4703,6 +4705,58 @@ use crate::test_textures::FrameTextures;
                 .is_none()
         );
         assert!(intent.authorize(pulse(&stable)).is_none());
+    }
+
+    #[test]
+    fn w53_mixer_target_visit_survives_pointer_cleanup_but_not_a_stream_replacement() {
+        let original = parse_pactl_list_sink_inputs(&raw("41", 7, 341, Some(42), "Game"));
+        let replaced = parse_pactl_list_sink_inputs(&raw("41", 7, 342, Some(42), "Game"));
+        let shown = select(Some(42), pulse(&original)).unwrap();
+        let replacement = select(Some(42), pulse(&replaced)).unwrap();
+        let pad = |binding: &Binding| Gesture::Pad {
+            previous: Some(binding.row_id()),
+            current: Some(binding.row_id()),
+        };
+        let press = Gesture::Pointer {
+            pressed: true,
+            down: true,
+            released: false,
+            captured: true,
+        };
+        let release = Gesture::Pointer {
+            pressed: false,
+            down: false,
+            released: true,
+            captured: true,
+        };
+        let mut gate = Gate::default();
+        assert!(gate.reduce(1, Some(&shown), pad(&shown), false, Some(20)).is_none());
+        let drag = gate.reduce(2, Some(&shown), press, false, Some(55)).unwrap();
+        assert!(gate.pointer_owner);
+        let pad_step = gate.reduce(3, Some(&shown), pad(&shown), false, Some(60)).unwrap();
+        assert!(!gate.pointer_owner);
+        assert!(Arc::ptr_eq(&drag.visit, &pad_step.visit));
+        assert_eq!(pad_step.authorize(pulse(&original)), Some(("41", TrackChange::Volume(60))));
+        assert!(gate.reduce(4, Some(&shown), release, false, Some(5)).is_none());
+
+        gate.reduce(5, Some(&shown), press, false, Some(62)).unwrap();
+        let released = gate.reduce(6, Some(&shown), release, false, Some(64)).unwrap();
+        assert!(Arc::ptr_eq(&drag.visit, &released.visit));
+        assert!(!gate.pointer_owner);
+        assert_eq!(released.authorize(pulse(&original)), Some(("41", TrackChange::Volume(64))));
+        assert!(gate.reduce(7, Some(&shown), release, false, Some(5)).is_none());
+
+        // Numeric stream ID and game remain the same, but the old visit and
+        // its queued write must not follow a replacement stream instance.
+        assert!(released.authorize(pulse(&replaced)).is_none());
+        assert!(gate.reduce(8, Some(&replacement), release, false, Some(5)).is_none());
+        assert!(!released.active());
+        let fresh = gate
+            .reduce(9, Some(&replacement), pad(&replacement), false, Some(65))
+            .unwrap();
+        assert!(!Arc::ptr_eq(&released.visit, &fresh.visit));
+        assert!(fresh.authorize(pulse(&original)).is_none());
+        assert_eq!(fresh.authorize(pulse(&replaced)), Some(("41", TrackChange::Volume(65))));
     }
 
     #[test]
