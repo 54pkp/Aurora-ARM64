@@ -134,7 +134,6 @@ fn rows_at(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
     let input_ready = enabled && !waiting && !controls.ptt_transition && controls.requests.device_ready(true)
         && !controls.block_panel && !panel.input_blocked
         && ui.is_enabled();
-    let direct = direct_endpoint_scope(state, controls.view);
     let live = endpoint_scope(state, controls.view);
     let reference_current = read.is_some_and(|read| reference_current(state, read));
     for (echo, title) in [(false, t!("Noise suppression")), (true, t!("Echo cancellation"))] {
@@ -146,7 +145,7 @@ fn rows_at(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
         let Some(read) = read else {
             // No recent proof: don't paint an invented Off or an enabled
             // switch that could open the microphone just to configure it.
-            if direct.is_some() {
+            if live.is_some() {
                 panel.card_with_readout_focus(bp, ui, id, title,
                     Some(t!("Requires active microphone")), Some(t!("Unavailable")), false, false, true);
             } else {
@@ -175,7 +174,7 @@ fn rows_at(bp: &mut BigPicture, ui: &mut Ui, panel: &mut Panel,
                 controls.choose(Intent::Settings(press));
             }
         } else {
-            if direct.is_some() {
+            if live.is_some() {
                 keep_voice_readout_focus(&mut bp.focus, ui, id, action_hit_rect(rect), panel.clip);
             }
             let mut disabled = ui.new_child(egui::UiBuilder::new().max_rect(rect));
@@ -346,6 +345,70 @@ mod tests {
             textures.finish(&mut output);
             assert_eq!(feedback, (Some(t!("Voice settings changed. Review and try again.")), false));
         }
+    }
+
+    #[test]
+    fn w53_group_duplex_fault_and_output_switch_keep_read_only_focus() {
+        let sample = sample();
+        let call = VoiceCallScope { target: CallTarget::Room { group: 11, room: 12 }, ..sample.scope.call };
+        let read = VoiceDuplexReadback { scope: VoiceDuplexScope { call, ..sample.scope }, ..sample };
+        let mut state = friend_fixture(read);
+        state.link = client::Link::Online;
+        state.chat_groups.insert(11, model::ChatGroup { id: 11,
+            rooms: vec![model::ChatRoomChannel { id: 12, voice_allowed: true, ..Default::default() }],
+            ..Default::default() });
+        state.voice_settings.output_volume = 1.0;
+        state.voice_settings.readback.output_device.verified_route = Some((call, "fixture-speaker".into()));
+        let ticket = VoiceSettingsTicket { session: call.session, call: Some(call), revision: 1, request: 2 };
+        let view = View::Group(11);
+        let visit = 7;
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        let lease = VoiceRoomTicket { session: call.session, group: 11, room: 12, lease: 1 };
+        let mut paint_rows = |state: &State, echo: bool| {
+            let row = voice_id((call, visit, "duplex", echo));
+            let mut observed = (false, false, false, 0);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+                bp.focus.current = Some(row);
+                bp.focus.begin(ui, None, true);
+                let frame = ui.ctx().cumulative_frame_nr();
+                let surface = VoiceSurface { view, visit, session: Some(call.session), call: Some(call),
+                    call_presentation: Some((CallPhase::InCall, false)), room_lease: Some(lease), review: None };
+                let mut panel = Panel { reader_offer: None, left: 10.0, width: 430.0, y: 20.0, scale: 1.42,
+                    input_blocked: false, clip, gate: VoiceGate::new(None, surface, frame, true, false),
+                    touch_scroll: false, scroll_key: String::new(), member_manual_scroll: false,
+                    member_scroll_in_flight: false, group_member_focus: None };
+                let mut controls = Controls { view, session: Some(call.session), room_lease: Some(lease), visit, frame,
+                    key: Id::NULL, pending: None, device_picker: None, requests: VoiceRequests::default(),
+                    ptt_transition: false, block_panel: false, intent: None, enabled: true };
+                rows_at(&mut bp, ui, &mut panel, &mut controls, state, SettingsBaseline::observed(state),
+                    true, 1.0, (read.sampled_at, read.sampled_wall));
+                observed = (bp.focus.current == Some(row) && bp.focus.focused().is_some(),
+                    controls.intent.is_none(), !panel.gate.next.rows.contains_key(&row),
+                    panel.gate.next.rows.values().filter(|row| row.settings.is_some()).count());
+            });
+            textures.finish(&mut output);
+            let labels = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()), _ => None,
+            }).collect::<Vec<_>>();
+            (observed, labels)
+        };
+
+        state.voice.call.as_mut().unwrap().mic_problem = Some("synthetic microphone loss".into());
+        for echo in [false, true] {
+            let (observed, labels) = paint_rows(&state, echo);
+            assert_eq!(observed, (true, true, true, 0));
+            for label in [t!("Requires active microphone"), t!("Unavailable")] {
+                assert!(labels.iter().any(|painted| painted == label));
+            }
+        }
+        state.voice.call.as_mut().unwrap().mic_problem = None;
+        state.voice_settings.readback.output_device.pending = Some((ticket, Some("replacement".into())));
+        let (observed, _) = paint_rows(&state, true);
+        // Echo remains passive; Noise keeps its real settings operation.
+        assert_eq!(observed, (true, true, true, 1));
     }
 
     #[test]
