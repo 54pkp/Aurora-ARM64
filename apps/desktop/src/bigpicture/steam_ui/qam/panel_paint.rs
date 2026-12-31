@@ -1895,11 +1895,14 @@ pub struct SoundtrackControlVisual {
     pub focused: bool,
 }
 
+fn soundtrack_label_inner(rect:Rect,scale:f32,lines:usize)->Rect {
+    let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
+    rect.shrink2(vec2(pad,0.0))
+}
 fn soundtrack_label_layout(
     p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
 ) -> Option<(Rect, Pos2, std::sync::Arc<egui::Galley>)> {
-    let pad = if lines == 1 { 0.0 } else { (5.0 * scale).min(rect.width() * 0.12) };
-    let inner = rect.shrink2(vec2(pad, 0.0));
+    let inner = soundtrack_label_inner(rect,scale,lines);
     if !rect_is_finite(inner) || !inner.is_positive() || label.is_empty() {
         return None;
     }
@@ -1950,16 +1953,75 @@ fn soundtrack_label_layout(
     None
 }
 
+/// Dwell at both ends and traverse a single bounded span. No wrap jump or
+/// second copy can leave the card lane; elapsed time comes from its live host.
+fn soundtrack_reveal_distance(overflow: f32, scale: f32, elapsed: f64) -> f32 {
+    if !overflow.is_finite() || overflow <= 0.0 || !elapsed.is_finite() || elapsed < 0.0 {
+        return 0.0;
+    }
+    let speed = f64::from(40.0 * sanitize_scale(scale));
+    let travel = f64::from(overflow) / speed;
+    let dwell = 0.75;
+    let phase = elapsed.rem_euclid(2.0 * (dwell + travel));
+    let distance = if phase < dwell { 0.0 }
+        else if phase < dwell + travel { (phase - dwell) * speed }
+        else if phase < 2.0 * dwell + travel { f64::from(overflow) }
+        else { f64::from(overflow) - (phase - 2.0 * dwell - travel) * speed };
+    (distance as f32).clamp(0.0, overflow)
+}
+
+fn soundtrack_reveal_layout(p: &Painter, inner: Rect, label: &str, scale: f32, size: f32,
+    ink: Color32, elapsed: f64) -> Option<(Pos2, std::sync::Arc<egui::Galley>)> {
+    let ppp = p.ctx().pixels_per_point();
+    if !ppp.is_finite() || ppp <= 0.0 || !elapsed.is_finite() { return None; }
+    let label=if label.contains(['\r','\n']) {std::borrow::Cow::Owned(label.replace(['\r','\n']," "))}
+        else{std::borrow::Cow::Borrowed(label)};
+    for size in [size * scale, size * scale * 0.875, size * scale * 0.75] {
+        // Unlike the static fallback, measure the complete unellipsized line.
+        let mut job = egui::text::LayoutJob::default();
+        job.round_output_to_gui = false;
+        job.append(label.as_ref(), 0.0, egui::text::TextFormat {
+            font_id: font_regular(size), color: ink, ..Default::default()
+        });
+        let text = p.layout_job(job);
+        if text.elided || text.rows.len() != 1 || !text.mesh_bounds.is_positive() { continue; }
+        let bounds = Rect::from_min_size(Pos2::ZERO, text.size()).union(text.mesh_bounds);
+        let min_y = ((inner.top() - bounds.top()) * ppp).ceil();
+        let max_y = ((inner.bottom() - bounds.bottom()) * ppp).floor();
+        if min_y > max_y { continue; }
+        let start = ((inner.left() - bounds.left()) * ppp).ceil();
+        let end = ((inner.right() - bounds.right()) * ppp).floor();
+        let overflow = (start - end) / ppp;
+        // No animation if the complete line fits (including ink bearings).
+        if overflow <= 1.0 / ppp { return None; }
+        let distance = soundtrack_reveal_distance(overflow, scale, elapsed);
+        let x = (start - distance * ppp).round().clamp(end, start) / ppp;
+        let y = ((inner.center().y - text.size().y * 0.5) * ppp).round().clamp(min_y, max_y) / ppp;
+        return Some((pos2(x, y), text));
+    }
+    None
+}
+
 fn paint_soundtrack_label(
     p: &Painter, rect: Rect, label: &str, scale: f32, size: f32, lines: usize, ink: Color32,
-) {
-    let Some((inner, origin, text)) = soundtrack_label_layout(p, rect, label, scale, size, lines, ink)
-        else { return; };
+    reveal_elapsed: Option<f64>,
+) -> bool {
+    let inner=soundtrack_label_inner(rect,scale,lines);
+    if !rect_is_finite(inner) || !inner.is_positive() || label.is_empty(){return false;}
     let visible = p.clip_rect().intersect(inner);
+    // A covered row is not a live marquee. Keep the static ancestor-clipped
+    // layout, and never wake the host to animate text the player cannot see.
+    if visible.contains_rect(inner) && let Some(elapsed) = reveal_elapsed
+        && let Some((origin, text)) = soundtrack_reveal_layout(p, inner, label, scale, size, ink, elapsed) {
+        p.with_clip_rect(visible).galley(origin, text, ink);
+        return true;
+    }
     // Ancestor clipping does not change the chosen wrap, order or anchor.
+    let Some((_,origin,text))=soundtrack_label_layout(p,rect,label,scale,size,lines,ink) else{return false;};
     if visible.is_positive() && visible.intersect(text.mesh_bounds.translate(origin.to_vec2())).is_positive() {
         p.with_clip_rect(visible).galley(origin, text, ink);
     }
+    false
 }
 
 /// No session, audio, input or app dependencies: the host supplies only the
@@ -1974,11 +2036,14 @@ pub fn paint_soundtrack_card(
     summary_focused: bool,
     controls: [SoundtrackControlVisual; 3],
     scale: f32,
-) {
+    reveal_elapsed: Option<f64>,
+) -> bool {
     let clip = card.intersect(painter.clip_rect());
     if !clip.is_positive() {
-        return;
+        return false;
     }
+    let reveal_elapsed = reveal_elapsed.filter(|_| summary_focused);
+    let mut reveal_active = false;
     let p = painter.with_clip_rect(clip);
     let s = sanitize_scale(scale);
     p.rect_filled(card, corner_radius(2.0 * s), QamPalette::SURFACE_15);
@@ -2005,10 +2070,10 @@ pub fn paint_soundtrack_card(
         };
         // The observed album-first hierarchy is invariant under async cover
         // completion. The narrower secondary row always uses measured fit.
-        paint_soundtrack_label(&p, first, album, s, 16.0, 2, ink);
-        paint_soundtrack_label(&p, second, title, s, 14.0, 2, ink.gamma_multiply(0.7));
+        reveal_active |= paint_soundtrack_label(&p, first, album, s, 16.0, 2, ink, reveal_elapsed);
+        reveal_active |= paint_soundtrack_label(&p, second, title, s, 14.0, 2, ink.gamma_multiply(0.7), reveal_elapsed);
     } else {
-        paint_soundtrack_label(&p, layout.title, title, s, 16.0, 1, QamPalette::FIELD_LABEL_INK);
+        reveal_active |= paint_soundtrack_label(&p, layout.title, title, s, 16.0, 1, QamPalette::FIELD_LABEL_INK, reveal_elapsed);
     }
     for (rect, control) in layout.controls.into_iter().zip(controls) {
         let (bg, fg) = match (control.available, control.focused) {
@@ -2026,6 +2091,7 @@ pub fn paint_soundtrack_card(
             item.text(rect.center(), Align2::CENTER_CENTER, control.glyph, font_regular(18.0 * s), fg);
         }
     }
+    reveal_active
 }
 
 
@@ -2074,7 +2140,7 @@ fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
                 for cover in [None, Some(egui::load::SizedTexture::from_handle(&art)), None] {
                     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                         paint_soundtrack_card(ui.painter(), card, layout, title, Some(album), cover, false,
-                            [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale);
+                            [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale, None);
                     });
                     textures.with_frame(&mut out, |cache, output| {
                         let mut positions = Vec::new();
@@ -2134,7 +2200,7 @@ fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
         let mut out = ctx.run_ui(input, |ui| {
             paint_soundtrack_card(&ui.painter().with_clip_rect(ancestor), card, layout, title,
                 Some(album), None, false,
-                [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], 1.5);
+                [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], 1.5, None);
         });
         textures.with_frame(&mut out, |_, output| {
             let metadata: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
@@ -2153,6 +2219,115 @@ fn m29v_soundtrack_card_metadata_order_and_galley_fit_with_and_without_cover() {
                 assert_eq!(clip, full_clip.intersect(ancestor));
             }
         });
+    }
+}
+
+#[test]
+fn w53_soundtrack_title_focus_reveals_full_metadata_inside_lane_scissors() {
+    // Offline synthetic strings and solid cover; no soundtrack source is used.
+    let ctx=egui::Context::default();
+    // The shared painter also compiles in the standalone headless crate.
+    // Use its checked-in proportional and CJK fixtures without a desktop UI dependency.
+    let mut fonts=egui::FontDefinitions::default();
+    fonts.font_data.insert("qam-test-regular".into(),egui::FontData::from_static(
+        include_bytes!("../../../../../../crates/ui/assets/fonts/Inter-Regular.ttf")).into());
+    fonts.font_data.insert("qam-test-cjk".into(),egui::FontData::from_static(
+        include_bytes!("../sort_font_w52/DroidSansFallback-W52.ttf")).into());
+    let fallback=fonts.families.entry(FontFamily::Proportional).or_default();
+    fallback.insert(0,"qam-test-regular".into());
+    fallback.push("qam-test-cjk".into());
+    ctx.set_fonts(fonts);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let art=ctx.load_texture("synthetic title geometry",egui::ColorImage::filled([8,8],Color32::BLUE),egui::TextureOptions::NEAREST);
+    let screen=Rect::from_min_size(Pos2::ZERO,vec2(800.0,500.0));
+    for scale in [1.0,1.42,1.5] {
+        for width in [157.0,268.0,381.0] {
+            let card=Rect::from_min_size(pos2(20.25,20.75),vec2(width,138.0*scale));
+            let layout=SoundtrackCardLayout::new(card,scale,true).unwrap();
+            let subtitle=layout.subtitle.unwrap();
+            let cover_rect=layout.cover_rect(scale).unwrap();
+            let synth=[
+                ("Synthetic album with unusually lengthy invented descriptive text", "Synthetic track with additional invented descriptive text"),
+                ("合成专辑测试标题与文字裁剪缩放演示长文字", "合成曲目测试标题与文字裁剪缩放演示长文字"),
+                ("Длинный синтетический альбом для проверки текста", "Длинная синтетическая дорожка для проверки текста"),
+                ("Álbum sintético de título excepcionalmente largo", "Pista sintética de título excepcionalmente largo"),
+            ];
+            for (album,title) in synth {
+                let album=album.repeat(3);let title=title.repeat(3);
+                for cover in [None,Some(egui::load::SizedTexture::from_handle(&art))] {
+                    let mut start=None;
+                    for (focused,elapsed) in [(false,None),(true,Some(0.0)),(true,Some(1.75)),(false,Some(1.75))] {
+                        let mut moving=false;
+                        let mut raw=egui::RawInput{screen_rect:Some(screen),..Default::default()};
+                        raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(scale);
+                        let mut out=ctx.run_ui(raw,|ui| {
+                            moving=paint_soundtrack_card(ui.painter(),card,layout,&title,Some(&album),cover,
+                                focused,[SoundtrackControlVisual{glyph:">",available:true,focused:false};3],scale,elapsed);
+                        });
+                        textures.with_frame(&mut out,|frame,output| {
+                            assert_eq!(moving,focused,"long text must reveal only when focused: width={width} scale={scale}");
+                            let mut positions=Vec::new();
+                            for shape in &output.shapes {
+                                let Shape::Text(text)=&shape.shape else{continue;};
+                                let label=text.galley.text();
+                                if label!=album && label!=title {continue;}
+                                let lane=if label==album {
+                                    Rect::from_min_max(layout.title.min,pos2(layout.title.right(),subtitle.top()))
+                                }else{subtitle};
+                                assert!(lane.expand(0.01).contains_rect(shape.clip_rect));
+                                if cover.is_some(){assert!(shape.clip_rect.left()>cover_rect.right());}
+                                assert!(layout.controls.iter().all(|r|!r.intersects(shape.clip_rect)));
+                                let ink=text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                                assert!(ink.top()>=shape.clip_rect.top()-0.01 && ink.bottom()<=shape.clip_rect.bottom()+0.01);
+                                if focused {assert!(!text.galley.elided);assert_eq!(text.galley.rows.len(),1);}
+                                else {assert!(shape.clip_rect.expand(0.01).contains_rect(ink));}
+                                // The production epaint tessellator provides the exact scissor
+                                // consumed by rasterizers. Check it on every glyph mesh, not
+                                // just against the logical galley bounds. Scrolling vertices
+                                // may span the lane but cannot paint beyond this scissor.
+                                let primitives=ctx.tessellate(vec![shape.clone()],output.pixels_per_point);
+                                assert!(!primitives.is_empty());
+                                for primitive in primitives {
+                                    assert_eq!(primitive.clip_rect,shape.clip_rect);
+                                    let egui::epaint::Primitive::Mesh(mesh)=primitive.primitive else{panic!("glyph mesh")};
+                                    assert!(!mesh.indices.is_empty());
+                                    assert!(frame.image(mesh.texture_id).is_some());
+                                    assert!(mesh.vertices.iter().all(|v|v.pos.x.is_finite()&&v.pos.y.is_finite()));
+                                    assert!(mesh.calc_bounds().intersect(primitive.clip_rect).is_positive());
+                                }
+                                positions.push((label,text.pos.x));
+                            }
+                            assert_eq!(positions.len(),2);
+                            assert_eq!(positions[0].0,album);assert_eq!(positions[1].0,title);
+                            if focused && elapsed==Some(0.0){start=Some([positions[0].1,positions[1].1]);}
+                            if focused && elapsed==Some(1.75){
+                                let initial=start.expect("start painted");
+                                assert!(positions[0].1<initial[0]-1.0 && positions[1].1<initial[1]-1.0);
+                            }
+                            if cover.is_some(){assert!(frame.image(art.id()).is_some());}
+                        });
+                    }
+                }
+            }
+        }
+    }
+    // Both travel ends stay bounded; fitting and covered rows return no wake.
+    assert_eq!(soundtrack_reveal_distance(80.0,1.0,0.0),0.0);
+    assert_eq!(soundtrack_reveal_distance(80.0,1.0,2.9),80.0);
+    assert_eq!(soundtrack_reveal_distance(80.0,1.0,5.5),0.0);
+    for elapsed in [0.0,0.7,0.8,1.5,2.75,3.0,4.5,100_000.0] {
+        assert!((0.0..=80.0).contains(&soundtrack_reveal_distance(80.0,1.0,elapsed)));
+    }
+    let card=Rect::from_min_size(pos2(20.0,20.0),vec2(381.0,138.0));
+    let layout=SoundtrackCardLayout::new(card,1.0,true).unwrap();
+    for (album,title,clip) in [("A","B",screen),("Synthesized long album text with an exceptionally long description","Synthesized long track name with additional long description",Rect::from_min_max(screen.min,pos2(layout.title.center().x,screen.bottom())))] {
+        let mut moving=true;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui| {
+            moving=paint_soundtrack_card(&ui.painter().with_clip_rect(clip),card,layout,title,Some(album),None,true,
+                [SoundtrackControlVisual{glyph:">",available:true,focused:false};3],1.0,Some(1.75));
+        });
+        textures.finish(&mut out);
+        assert!(!moving);
     }
 }
 
@@ -2180,7 +2355,7 @@ fn w52_soundtrack_cover_paints_only_current_synthetic_texture_and_clips() {
             let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
                 paint_soundtrack_card(&ui.painter().with_clip_rect(clip), card, layout,
                     "Synthetic track", Some("Synthetic album"), texture, false,
-                    [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale);
+                    [SoundtrackControlVisual { glyph: ">", available: true, focused: false }; 3], scale, None);
             });
             textures.with_frame(&mut out, |frame, out| {
                 let mut ids = Vec::new();
