@@ -11774,7 +11774,7 @@ mod columns {
             let mut app = crate::app::SteamApp::new(&cc, None);
             assert!(app.demo);
             app.prefs.bigpicture_instant_menus = true;
-            let mut bp = BigPicture::default();
+            let mut bp = BigPicture { active: true, ..Default::default() };
             bp.open_settings_at(section, 1.0);
             i18n::set_language(lang);
             apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
@@ -11817,6 +11817,9 @@ mod columns {
                 let s = bp.compute_scale(&ctx, *screen, mode.effective_multiplier());
                 chrome::publish_root_launcher_geometry_with_text(&ctx, *screen, Some(mode), s, f32::from(saved) / 100.0);
                 super::settings_paint::publish_native_text_scale(&ctx, saved);
+                if bp.settings.section == ACCESSIBILITY {
+                    display::prime_scale_appearance_for_test(bp, &ctx);
+                }
                 if let Some((visit, expected, next)) = draft {
                     display::seed_text_scale_preview_for_test(&ctx, bp.settings.section, visit, expected, next);
                 }
@@ -12734,6 +12737,12 @@ mod columns {
             }
             let painted_contents = !list_rows.is_empty() && area.intersect(ui.clip_rect()).is_positive();
             let painted_text = super::settings_paint::settings_text_scale_pct(ctx);
+            // A new or unavailable appearance receipt may have retired a
+            // text preview while building rows. Report what survived to paint.
+            let painted_preview = preview.is_some_and(|draft| {
+                draft.text().is_none_or(|(_, next)| next == painted_text
+                    && display::scale_preview(ctx, section) == Some(draft))
+            });
             // The rail may have changed the section after this frame's body
             // geometry and directional source were chosen. Keep the
             // destination title/content current, but discard motion and
@@ -12804,7 +12813,7 @@ mod columns {
                 && painted_contents && height.is_finite() && height > 0.0 && !color_readout
                 && matches!(bp.page(), Page::Settings) {
                 super::settings_paint::publish_settings_scale_readback(
-                    ui.ctx(), Some((painted_text, s, css_physical, preview.is_some())),
+                    ui.ctx(), Some((painted_text, s, css_physical, painted_preview)),
                 );
             }
             // Keep the existing Settings scroll endpoints and do not replay background

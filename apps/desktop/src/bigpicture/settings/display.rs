@@ -6923,6 +6923,24 @@ fn scale_preview_id(ctx: &egui::Context) -> Id {
     Id::new(("aurora-settings-scale-local-preview", ctx.viewport_id()))
 }
 
+/// Supply the saved state through the same visit and frame checks as a real
+/// appearance read. A first read *after* staging a draft would retire it.
+#[cfg(test)]
+pub(super) fn prime_scale_appearance_for_test(bp: &BigPicture, ctx: &egui::Context) {
+    let visit = AppearanceVisit::capture(bp, ctx).expect("active Accessibility visit");
+    let frame = ctx.cumulative_frame_nr();
+    let (sample, config) = sample_accessibility_appearance(
+        appearance_readback(ctx), visit, frame, AppearanceRead::Paint,
+        || Ok(bp.settings.accessibility_cfg.clone()),
+    ).expect("synthetic appearance read");
+    if let Some(config) = config {
+        assert_eq!(config, bp.settings.accessibility_cfg);
+    }
+    assert!(sample.current(visit, frame) && sample.can_edit(frame));
+    let id = appearance_readback_id(ctx);
+    ctx.data_mut(|d| d.insert_temp(id, sample));
+}
+
 #[cfg(test)]
 pub(super) fn seed_text_scale_preview_for_test(
     ctx: &egui::Context, section: usize, visit: u64, expected: u8, next: u8,
