@@ -1639,14 +1639,17 @@ mod tests {
             events
         };
 
+        // Keep the actual route owner for the entire matrix. A fresh root would
+        // reuse its first visit number while the Store still holds the old cursor.
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        bp.switch_tab(Tab::Store, 0.0, true);
+        let mut previous_visit: Option<NativeShelfStamp> = None;
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Russian, i18n::Lang::English] {
             i18n::set_language(lang); // This test is alone in the child process.
             for (pct, s) in [(142, 1.42_f32), (150, 1.50_f32)] {
-                let mut bp = BigPicture { active: true, ..Default::default() };
                 bp.settings.set_accessibility_for_test(crate::bigpicture::system::accessibility::AccessibilityConfig {
                     ui_text_scale_pct: pct, ..Default::default()
                 });
-                bp.switch_tab(Tab::Store, 0.0, true);
                 let scope = with_store(&mut app, &mut Vec::new(), |store, cx| store.native_shelf_scope(cx))
                     .flatten().unwrap();
                 let opener_id = Id::unique(("bp-store-shelf-see-all", kind, &scope));
@@ -1662,6 +1665,14 @@ mod tests {
                 assert_eq!(bp.page(), Page::StoreShelf(kind, visit));
 
                 let first = seed(&mut app, visit, Some(48));
+                let first_cursor = cursor(&mut app);
+                assert_eq!((first_cursor.0, first_cursor.1), (0, 0));
+                if let Some(old) = previous_visit.take() {
+                    assert_ne!(old, first, "reopening must mint a new shelf receipt");
+                    assert_eq!(with_store(&mut app, &mut Vec::new(), |store, cx|
+                        store.native_shelf_action(cx, &old, NativeShelfAction::Next)), Some(false));
+                    assert_eq!(cursor(&mut app), first_cursor, "old input cannot move the new cursor");
+                }
                 assert_eq!(with_store(&mut app, &mut Vec::new(), |store, cx|
                     store.native_shelf_action(cx, &first, NativeShelfAction::Next)), Some(true));
                 let second = seed(&mut app, visit, Some(113));
@@ -1760,6 +1771,11 @@ mod tests {
                 assert_eq!(cursor(&mut app), (1, 48, 0, end.3),
                     "a fresh touch with only padding hidden returns to the proven previous cursor");
                 assert_eq!(bp.focus.current, None);
+                // Seed a valid Next on this visit before leaving; it would
+                // move a page if mistakenly accepted on the next same-market visit.
+                previous_visit = Some(seed(&mut app, visit, Some(113)));
+                bp.back(ctx.input(|i| i.time));
+                assert_eq!(bp.page(), Page::Tab(Tab::Store));
             }
         }
         println!("{DONE}");
@@ -1801,10 +1817,14 @@ mod tests {
             assert!((rect.width()/rect.height() - 460./215.).abs() < 0.001);
         }
 
-        let mut ticks = 0;
+        // A tap and a long press are different inputs to egui. Advance
+        // ordinary events by 50 ms; explicitly cross its real timeout below.
+        let clock = std::cell::Cell::new(2.0);
+        let max_tap = ctx.options(|o| o.input_options.max_click_duration);
         let mut frame = |bp: &mut BigPicture, cards: &[(Id, AppId)], origin_y, events, press, expected: Option<AppId>| {
-            ticks += 1;
-            let now = 2.0 + ticks as f64;
+            let now = clock.get() + 0.05;
+            clock.set(now);
+            let mut fired = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,time:Some(now),
                 ..Default::default()}, |ui| {
                 ui.set_clip_rect(clip);
@@ -1816,19 +1836,18 @@ mod tests {
                     stamp,cards:cards.iter().map(|(key,_)|*key).collect(),offers:Vec::new(),
                     controls:(false,true,None,2),anchor:origin,width:780.,scale,clip,
                 });
-                let mut fired = None;
                 for (i,(key,id)) in cards.iter().copied().enumerate() {
                     let (_, opened) = grid.hit(bp, ui, key, grid.rect(origin,i), clip);
                     if opened {
-                        assert!(fired.replace(id).is_none());
+                        fired.push(id);
                         open_detail(bp,ui.ctx(),now,ShelfReturn {
                             kind,visit,domain,page:0,limit:None,product:id,opener:key,waiting:None,
                         });
                     }
                 }
-                assert_eq!(fired,expected);
             });
             textures.finish(&mut out);
+            assert_eq!(fired.as_slice(), expected.as_slice(), "at most the exact requested card opens");
         };
         let single = [(a,42)];
         let reordered = [(b,43),(a,42)];
@@ -1846,13 +1865,17 @@ mod tests {
         frame(&mut bp,&reordered,190.,end(3,occluded_pt),false,None); // bottom lies outside the clip
         assert_eq!(bp.page(),shelf,"whole-card occlusion still fences the visible intersection");
         frame(&mut bp,&reordered,70.,vec![],false,None);
+        frame(&mut bp,&reordered,70.,start(6,pt),false,None);
+        clock.set(clock.get()+max_tap);
+        frame(&mut bp,&reordered,70.,end(6,pt),false,None);
+        assert_eq!(bp.page(),shelf,"the same stationary contact held beyond click time is not a tap");
         frame(&mut bp,&reordered,70.,start(4,pt),false,None);
         frame(&mut bp,&reordered,70.,end(4,pt),false,Some(43));
         assert_eq!(bp.page(),Page::StoreApp(43));
         let ticket_key = return_key(&ctx);
         let anchor = ctx.data(|d|d.get_temp::<ShelfReturn>(ticket_key)).unwrap();
         assert_eq!((anchor.product,anchor.opener),(43,b));
-        bp.back(14.5);
+        bp.back(clock.get());
         assert_eq!(bp.page(),shelf);
         assert_eq!(bp.focus.current,Some(b));
         frame(&mut bp,&reordered,70.,vec![],false,None);
