@@ -1910,9 +1910,11 @@ mod tests {
     #[test]
     fn w52_hero_terminal_miss_reverse_anchors_persistent_apng_and_webp_pts() {
         use super::super::{Art, Scene};
+        use crate::test_textures::FrameTextures;
 
         for bytes in [APNG, WEBP] {
             let ctx = Context::default();
+            let mut textures = FrameTextures::default();
             let state = Arc::new(Mutex::new(State::Ready(Some(Asset {
                 uri: "fixture:failed-retarget-a".into(),
                 source_digest: Sha256::digest(bytes).into(),
@@ -1920,44 +1922,56 @@ mod tests {
                 phase: Phase::default(),
                 gpu: None,
             }))));
-            let sample = |scene: &Scene, at: f64| {
-                let mut result = None;
-                let mut output = ctx.run_ui(egui::RawInput { time: Some(at), ..Default::default() }, |_| {
-                    let (uri, h) = render_state(&ctx, &state, scene.custom_paint(41, at, true)).unwrap().unwrap();
+            let sample = |textures: &mut FrameTextures, scene: &Scene, at: f64| {
+                let mut rendered = None;
+                let mut output = ctx.run_ui(
+                    egui::RawInput { time: Some(at), ..Default::default() },
+                    |_| rendered = Some(render_state(&ctx, &state, scene.custom_paint(41, at, true))),
+                );
+                textures.with_frame(&mut output, |frame, output| {
+                    let (uri, handle) = rendered
+                        .expect("hero paint pass ran")
+                        .expect("decoded hero paint succeeded")
+                        .expect("decoded A must be visible");
                     let slot = state.lock().unwrap();
                     let State::Ready(Some(asset)) = &*slot else { panic!("expected decoded A") };
-                    result = Some((Art {
-                        app: 41, uri, texture: egui::load::SizedTexture::from_handle(&h), _owner: Some(h),
-                    }, asset.gpu.as_ref().unwrap().0.unwrap(), asset.phase.played));
-                });
-                let (art, index, pts) = result.unwrap();
-                let mut uploaded = false;
-                let sets = std::mem::take(&mut output.textures_delta.set);
-                let frees = std::mem::take(&mut output.textures_delta.free);
-                for (id, deltas) in sets {
-                    for delta in deltas {
-                        if id == art.texture.id {
-                            // The animated hero really replaces its full
-                            // image. Keep that original assertion per delta.
-                            assert!(delta.is_whole());
-                            uploaded = true;
+                    let (index, owner) = asset.gpu.as_ref().expect("A owns its texture");
+                    let index = index.expect("A has an uploaded sample");
+                    let id = handle.id();
+                    assert_eq!(id, owner.id());
+                    assert_eq!(uri, asset.uri);
+                    let uploaded = output.textures_delta.set.get(&id).is_some_and(|deltas| {
+                        for delta in deltas {
+                            assert!(delta.is_whole(), "hero uploads must replace the full image");
                         }
-                    }
-                }
-                for id in frees {
-                    assert_ne!(id, art.texture.id);
-                }
-                (art, index, pts, uploaded)
+                        !deltas.is_empty()
+                    });
+                    assert!(!output.textures_delta.free.contains(&id), "A must stay owned");
+
+                    // Check the rendered pixels, including when warm return emits no upload.
+                    let expected = &asset.clip.samples[index].image;
+                    let image = frame.image(id).expect("A must be resident after uploads");
+                    assert_eq!(image.size, expected.size);
+                    assert_eq!(image.pixels, expected.pixels, "A must show its exact decoded frame");
+
+                    let art = Art {
+                        app: 41,
+                        uri,
+                        texture: egui::load::SizedTexture::from_handle(&handle),
+                        _owner: Some(handle),
+                    };
+                    (art, index, asset.phase.played, uploaded)
+                })
             };
 
             let mut scene = Scene::default();
             scene.select(41, 0, 1.0);
-            let (first, i, _, uploaded) = sample(&scene, 1.0);
+            let (first, i, _, uploaded) = sample(&mut textures, &scene, 1.0);
             let a_id = first.texture.id;
             assert_eq!((i, uploaded), (0, true));
             scene.present(Some(first), false, 1.0, true);
             scene.sampled_motion = true;
-            let (blue, i, _, uploaded) = sample(&scene, 1.15);
+            let (blue, i, _, uploaded) = sample(&mut textures, &scene, 1.15);
             assert_eq!((i, uploaded), (1, true));
             scene.present(Some(blue), false, 1.15, true);
 
@@ -1968,14 +1982,26 @@ mod tests {
             assert_eq!(scene.custom_keep(), [Some(41), None]);
 
             scene.select(41, 0, 100.0);
-            let (a, i, pts, uploaded) = sample(&scene, 100.0);
+            let (a, i, pts, uploaded) = sample(&mut textures, &scene, 100.0);
             assert_eq!((a.texture.id, i, uploaded), (a_id, 1, false));
             assert!((pts - 0.15).abs() < 0.00001);
             scene.present(Some(a), false, 100.0, true);
             assert!((scene.active_elapsed(100.0) - 24.0).abs() < 0.00001);
-            let (_, i, pts, uploaded) = sample(&scene, 100.08);
+            let (_, i, pts, uploaded) = sample(&mut textures, &scene, 100.08);
             assert_eq!((i, uploaded), (0, true));
             assert!((pts - 0.23).abs() < 0.00001, "no elapsed catch-up after the held clip");
+
+            drop(scene);
+            drop(state);
+            let mut output = ctx.run_ui(
+                egui::RawInput { time: Some(100.09), ..Default::default() },
+                |_| {},
+            );
+            textures.with_frame(&mut output, |frame, output| {
+                assert!(output.textures_delta.free.contains(&a_id), "dropping A must free its ID");
+                assert!(frame.image(a_id).is_some(), "the renderer frees A only after this frame");
+            });
+            assert!(textures.image(a_id).is_none(), "released A must no longer be resident");
         }
     }
 

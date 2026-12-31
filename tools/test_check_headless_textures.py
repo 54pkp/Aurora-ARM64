@@ -1567,18 +1567,18 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             "fn ok() { let mut out = ctx.run_ui(input, paint);"
             "fn check<T: ?Sized>(_: &T) {} let _p: *const u8 = std::ptr::null(); let _s: &'static str = \"x\";"
             "finish_frame(&ctx, &mut out); }",
-            # Legitimate real renderer ownership transfers (not finish_frame / finish / with_frame)
-            "fn ok() { let out = ctx.run_ui(input, paint); assert!(!out.shapes.is_empty()); renderer.submit(out); }",
-            "fn ok() -> egui::FullOutput { let out = ctx.end_pass(); assert!(ready); return out; }",
-            "fn ok() { let mut out = ctx.run_ui(input, paint); let _ = opt.unwrap(); let atlas = Atlas::from_delta(&mut out.textures_delta); let _ = atlas; }",
-            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok);"
+            # Legitimate real renderer ownership transfers, now in safe order.
+            "fn ok() { let out = ctx.run_ui(input, paint); renderer.submit(out); assert!(ready); }",
+            "fn ok() -> egui::FullOutput { assert!(ready); let out = ctx.end_pass(); return out; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); let atlas = Atlas::from_delta(&mut out.textures_delta); let _ = opt.unwrap(); let _ = atlas; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint);"
             "let sets = std::mem::take(&mut out.textures_delta.set);"
-            "let frees = std::mem::take(&mut out.textures_delta.free); apply(sets, frees); }",
-            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); apply_hero_texture_frame(&mut out, &mut textures); }",
+            "let frees = std::mem::take(&mut out.textures_delta.free); apply(sets, frees); assert!(ok); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); apply_hero_texture_frame(&mut out, &mut textures); assert!(ok); }",
             "fn ok() { let mut out = ctx.run_ui(input, paint);"
             "renderer.upload(std::mem::take(&mut out.textures_delta));"
             "assert!(!out.shapes.is_empty()); textures.finish(&mut out); }",
-            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); odin_boot_net::finish_frame(&other, &mut out); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); odin_boot_net::finish_frame(&other, &mut out); assert!(ok); }",
         ]
         for src in controls:
             with self.subTest(src=src):
@@ -1722,6 +1722,103 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             with contextlib.redirect_stdout(io.StringIO()) as log:
                 self.assertEqual(lint.main(args), 0)
             self.assertIn("1 changed scanned; 2 frame calls; 0 new violations", log.getvalue())
+
+
+    def test_m32x_previous_unsafe_handoff_controls_are_positive(self):
+        for src in [
+            # All six were prior false negatives: real transfer after risky operation.
+            "fn ok() { let out = ctx.run_ui(input, paint); assert!(!out.shapes.is_empty()); renderer.submit(out); }",
+            "fn ok() -> egui::FullOutput { let out = ctx.end_pass(); assert!(ready); return out; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); let _ = opt.unwrap(); let atlas = Atlas::from_delta(&mut out.textures_delta); let _ = atlas; }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok);"
+            "let sets = std::mem::take(&mut out.textures_delta.set);"
+            "let frees = std::mem::take(&mut out.textures_delta.free); apply(sets, frees); }",
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); apply_hero_texture_frame(&mut out, &mut textures); }",
+
+            "fn ok() { let mut out = ctx.run_ui(input, paint); assert!(ok); odin_boot_net::finish_frame(&other, &mut out); }",
+        ]:
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["panic-before-finish"])
+
+    def test_m32x_real_consumer_escape_windows(self):
+        # Frozen e039c70b8: footer, QAM rasterizer, custom hero clip.
+        fixtures = [
+            ("fn footer() -> Result<(), Error> {\n"
+             "let mut out = footer_ctx.run_ui(input, paint);\n"
+             "if out.pixels_per_point != canvas.dpr { return Err(error); }\n"
+             "let atlas = TexturePixels::from_delta(&mut out.textures_delta)?;\n"
+             "raster(out.shapes, &atlas); Ok(()) }", 3),
+            ("fn qam() {\nlet mut out = ctx.run_ui(input, paint);\n"
+             "assert!(!out.shapes.is_empty());\n"
+             "let atlas = Atlas::from_delta(&mut out.textures_delta);\n"
+             "raster(out.shapes, &atlas); }", 3),
+            ("#[test] fn custom_hero() {\nlet mut output = ctx.run_ui(input,paint);\n"
+             "let (art, index, pts) = result.unwrap();\n"
+             "let sets = std::mem::take(&mut output.textures_delta.set);\n"
+             "let frees = std::mem::take(&mut output.textures_delta.free);\n"
+             "for (id, deltas) in sets { upload(id,deltas); }\n"
+             "for id in frees { resident.remove(&id); } }", 3),
+            ("fn sample() {\n let mut o = ctx.end_pass();\n"
+             "let first = o.shapes[0].clone();\n"
+             "renderer.upload(&mut o.textures_delta); }", 3),
+            ("fn cond() {\nlet mut o=ctx.end_pass();\n"
+             "if o.shapes[0].visible() { inspect(); }\n"
+             "renderer.upload(&mut o.textures_delta); }", 3),
+            ("fn split() {\nlet mut o=ctx.end_pass();\n"
+             "if active { let sets=std::mem::take(&mut o.textures_delta.set); upload(sets); }\n"
+             "let frees=std::mem::take(&mut o.textures_delta.free); release(frees); }", 3),
+            ("fn sample() {\nlet mut o = ctx.end_pass();\n"
+             "if active { renderer.upload(&mut o.textures_delta); }\n}", 3),
+            ("fn sample() {\nlet mut o = ctx.end_pass();\n"
+             "let sets = std::mem::take(&mut o.textures_delta.set);\n"
+             "assert!(ready);\n"
+             "let frees = std::mem::take(&mut o.textures_delta.free);\n"
+             "renderer.apply_parts(sets,frees); }", 4),
+        ]
+        for src, line in fixtures:
+            with self.subTest(src=src):
+                fs = findings(src)
+                self.assertIn((line, "unguarded-frame-path" if
+                               "if active" in src else "panic-before-finish"),
+                              [(f.line, f.code) for f in fs])
+
+    def test_m32x_private_discard_and_test_lifecycle_copies(self):
+        fixtures = [
+            ("fn bypass(delta: &mut egui::TexturesDelta) { delta.clear(); }",
+             "private-delta-clear"),
+            ("fn bypass(d: &mut TexturesDelta) { let n=d.set.len(); "
+             "assert!(n>0); d.clear(); }", "private-delta-clear"),
+            ("#[test] fn sample() { let mut o=ctx.end_pass();"
+             "let sets=std::mem::take(&mut o.textures_delta.set);"
+             "let frees=std::mem::take(&mut o.textures_delta.free);"
+             "for s in sets { inspect(s); } for f in frees { inspect(f); } }",
+             "manual-test-delta"),
+            ("#[cfg(test)] mod inner { fn draw() { let mut o=ctx.end_pass();"
+             "for s in o.textures_delta.set.drain() { inspect(s); }"
+             "for f in o.textures_delta.free.drain(..) { inspect(f); } }}",
+             "manual-test-delta"),
+        ]
+        for src, code in fixtures:
+            with self.subTest(src=src):
+                self.assertIn(code, codes(src))
+
+    def test_m32x_real_transfer_and_guard_controls(self):
+        for src in [
+            "fn footer() { let mut out=ctx.end_pass(); let atlas=Atlas::from_delta(&mut out.textures_delta); assert!(ready); raster(out.shapes,&atlas); }",
+            "fn qam() { let mut o=ctx.end_pass(); if active { renderer.upload(&mut o.textures_delta); } else { renderer.upload(&mut o.textures_delta); } }",
+            "fn decode(delta: &mut egui::TexturesDelta) { for (id,patches) in &delta.set { for patch in patches { decode(id,patch.image); } } delta.clear(); }",
+            "#[test] fn test() { let mut o=ctx.end_pass(); textures.with_frame(&mut o, |frame,output| { assert!(frame.image(id).is_some()); let x=output.shapes[0].clone(); }); }",
+            "fn renderer_ingest() { let mut o=ctx.end_pass(); let sets=std::mem::take(&mut o.textures_delta.set); let frees=std::mem::take(&mut o.textures_delta.free); renderer.apply_parts(sets,frees); }",
+            "fn clear_nontexture(input: &mut Vec<u8>) { input.clear(); }",
+            "#[test] fn transfer_parts() { let mut o=ctx.end_pass(); let sets=std::mem::take(&mut o.textures_delta.set); let frees=std::mem::take(&mut o.textures_delta.free); renderer.apply_parts(sets,frees); }",
+            "#[test] fn direct_parts() { let mut o=ctx.end_pass(); renderer.apply_parts(std::mem::take(&mut o.textures_delta.set),std::mem::take(&mut o.textures_delta.free)); }",
+            "fn conditional(delta: &mut TexturesDelta) { if delta.is_empty() { delta.clear(); } }",
+                        "impl Damage { pub(super) fn retire(&mut self, delta: &mut TexturesDelta) -> bool { let keep = delta.is_empty(); delta.clear(); self.reset(); keep } }",
+            "#[test] fn transfer() { let mut o=ctx.end_pass(); renderer.upload(std::mem::take(&mut o.textures_delta)); assert!(ready); }",
+        ]:
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), [])
+
 
     def test_m29ry_cli_base_delta_and_fingerprint_stability(self):
         old = (

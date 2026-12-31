@@ -295,7 +295,7 @@ mod shared_chrome {
 fn qam_shared_painter_lane_c_verify_and_parity() {
     use egui::{
         FontData, FontDefinitions, FontFamily, Pos2, TextureId,
-        epaint::{ClippedPrimitive, ImageData, Primitive, Vertex, WHITE_UV},
+        epaint::{ClippedPrimitive, Primitive, Vertex, WHITE_UV},
         pos2, vec2,
     };
 
@@ -316,40 +316,11 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
         rgba: Vec<u8>,
     }
     impl Atlas {
-        fn from_delta(delta: &mut egui::TexturesDelta) -> Self {
-            let mut w = 1usize;
-            let mut h = 1usize;
-            let mut rgba = vec![255u8; 4];
-            for (id, img_deltas) in &delta.set {
-                if *id != TextureId::Managed(0) {
-                    continue;
-                }
-                for img_delta in img_deltas {
-                    let (sw, sh, src): (usize, usize, Vec<u8>) = match &img_delta.image {
-                        ImageData::Color(c) => (
-                            c.size[0],
-                            c.size[1],
-                            c.pixels.iter().flat_map(|p| p.to_array()).collect(),
-                        ),
-                    };
-                    if let Some([ox, oy]) = img_delta.pos {
-                        for y in 0..sh {
-                            for x in 0..sw {
-                                let d = ((oy + y) * w + (ox + x)) * 4;
-                                let s = (y * sw + x) * 4;
-                                if d + 4 <= rgba.len() {
-                                    rgba[d..d + 4].copy_from_slice(&src[s..s + 4]);
-                                }
-                            }
-                        }
-                    } else {
-                        w = sw;
-                        h = sh;
-                        rgba = src;
-                    }
-                }
-            }
-            delta.clear();
+        fn from_frame(frame: &crate::test_textures::FrameTextures) -> Self {
+            let image = frame.image(TextureId::Managed(0))
+                .expect("real post-upload font atlas for the Lane C sampler");
+            let [w, h] = image.size;
+            let rgba = image.pixels.iter().flat_map(|p| p.to_array()).collect();
             Self { w, h, rgba }
         }
         fn sample(&self, uv: Pos2) -> [f64; 4] {
@@ -515,6 +486,7 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
     };
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(W as f32 / DPR, H as f32 / DPR));
     let ctx = egui::Context::default();
+    let mut textures = crate::test_textures::FrameTextures::default();
     ctx.set_fonts(make_default_fonts());
     let mut inp = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
     inp.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(DPR);
@@ -542,6 +514,9 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             hint_index: 2,
         },
     ];
+    let mut rgba = vec![14u8; W * H * 4];
+    for p in rgba.chunks_exact_mut(4) { p[3] = 255; }
+    let mut result = None;
     let mut out = ctx.run_ui(inp.clone(), |ui| {
         let geom = qam_panel_paint::compute_steam_qam_layout(screen, st.header_h, st.footer_h, 1.0, st.extent, st.is_ingame);
         paint_launcher_qam_backdrop(ui.painter(), geom.bounds, geom.panel_rect.left(), 1.0, st.extent, |b| Some(Arc::new(b)));
@@ -557,27 +532,29 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
             shared_chrome::paint::GlyphFamily::Xbox,
             &controller_prompts,
         );
+        result = Some(res);
+    });
+    textures.with_frame(&mut out, |frame, output| {
+        let res = result.expect("running QAM painter result");
         assert_eq!(res.visible_rows, 8);
         assert_eq!(res.withheld_clipped_rows, 0);
-    });
-    // Verify top bar has zero wattage strings and dynamic controller footer never hardcodes STEAM pill for Xbox.
-    for entry in &out.shapes {
-        if let egui::Shape::Text(t) = &entry.shape {
-            let txt = t.galley.text();
-            if t.pos.y < st.header_h {
-                assert!(!txt.contains('W') && !txt.contains("°C"), "top bar leaked wattage: {txt:?}");
-            }
-            if t.pos.y > screen.bottom() - st.footer_h {
-                assert_ne!(txt, "STEAM", "Xbox footer must not hardcode STEAM pill");
+        // Verify top bar has zero wattage strings and dynamic controller footer never hardcodes STEAM pill for Xbox.
+        for entry in &output.shapes {
+            if let egui::Shape::Text(t) = &entry.shape {
+                let txt = t.galley.text();
+                if t.pos.y < st.header_h {
+                    assert!(!txt.contains('W') && !txt.contains("°C"), "top bar leaked wattage: {txt:?}");
+                }
+                if t.pos.y > screen.bottom() - st.footer_h {
+                    assert_ne!(txt, "STEAM", "Xbox footer must not hardcode STEAM pill");
+                }
             }
         }
-    }
-    // Tessellate & rasterize frame 1 BEFORE testing additional controller families on fresh contexts.
-    let atlas = Atlas::from_delta(&mut out.textures_delta);
-    let prims = ctx.tessellate(out.shapes, out.pixels_per_point);
-    let mut rgba = vec![14u8; W * H * 4];
-    for p in rgba.chunks_exact_mut(4) { p[3] = 255; }
-    rasterize(&mut rgba, &prims, &atlas, DPR);
+        // Tessellate and rasterize the actual pre-free upload, retaining the same sampler.
+        let atlas = Atlas::from_frame(frame);
+        let prims = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+        rasterize(&mut rgba, &prims, &atlas, DPR);
+    });
     let px = |x: usize, y: usize| [rgba[(y * W + x) * 4], rgba[(y * W + x) * 4 + 1], rgba[(y * W + x) * 4 + 2]];
     // Shared top bar & bottom bar must paint opaque #000000 QAM chrome (zero external RGB splice).
     assert_eq!(px(100, 20), [0, 0, 0]);
@@ -986,6 +963,7 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
         ] {
             let mut frame = home_rgba.clone();
             let verify_ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             // Match production Linux Odin 3 text transfer (`crates/ui/src/theme.rs`).
             verify_ctx.global_style_mut(|style| {
                 style.visuals.text_options.color_transfer_function =
@@ -1020,9 +998,11 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
                     &kb_prompts,
                 );
             });
-            let atl = Atlas::from_delta(&mut v_out.textures_delta);
-            let pr = verify_ctx.tessellate(v_out.shapes, v_out.pixels_per_point);
-            rasterize(&mut frame, &pr, &atl, DPR);
+            textures.with_frame(&mut v_out, |resident, output| {
+                let atl = Atlas::from_frame(resident);
+                let pr = verify_ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                rasterize(&mut frame, &pr, &atl, DPR);
+            });
             if had_underlay {
                 // Verify zero ghost double `🔍` in `y=10..48, x=1438..1468`.
                 let ghost_max = (10..48usize)
@@ -1068,6 +1048,7 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
         {
             let mut frame = home_rgba;
             let verify_ctx = egui::Context::default();
+            let mut textures = crate::test_textures::FrameTextures::default();
             verify_ctx.global_style_mut(|style| {
                 style.visuals.text_options.color_transfer_function =
                     egui::epaint::FontColorTransferFunction::Gamma(0.75);
@@ -1101,9 +1082,11 @@ fn qam_shared_painter_lane_c_verify_and_parity() {
                     &kb_prompts,
                 );
             });
-            let atl = Atlas::from_delta(&mut v_out.textures_delta);
-            let pr = verify_ctx.tessellate(v_out.shapes, v_out.pixels_per_point);
-            rasterize(&mut frame, &pr, &atl, DPR);
+            textures.with_frame(&mut v_out, |resident, output| {
+                let atl = Atlas::from_frame(resident);
+                let pr = verify_ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                rasterize(&mut frame, &pr, &atl, DPR);
+            });
             write_ppm(&out_dir.join("qam-performance-profile-dropdown.ppm"), &frame);
         }
     }

@@ -1652,7 +1652,7 @@ pub(super) mod native_drawer {
             let ctm = PaintOutput { ctm: true, ..sdr };
             let direct = PaintOutput { direct_latched: true, ..sdr };
             let screen = Rect::from_min_max(pos2(0.0, 0.0), pos2(1920.0 / 1.42, 1080.0 / 1.42));
-            let strip = |l, r| Rect::from_min_max(pos2(l / 1.42, 0.0), pos2(r / 1.42, screen.bottom()));
+            let strip = |l: f32, r: f32| Rect::from_min_max(pos2(l / 1.42, 0.0), pos2(r / 1.42, screen.bottom()));
             for side in [Side::Guide, Side::Qam] {
                 let ctx = Context::default();
                 let mut textures = crate::test_textures::FrameTextures::default();

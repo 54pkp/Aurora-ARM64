@@ -14926,7 +14926,7 @@ mod tests {
             return;
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
-        crate::store::disable_for_preview().unwrap();
+        store::disable_for_preview().unwrap();
 
         struct Replay {
             ctx: egui::Context,
@@ -15041,7 +15041,7 @@ mod tests {
                             let mut y = 64.0;
                             draw_attested_official_descriptor(bp, ui, &f, &mut picker, scope, &mut y, Some(device));
                         }
-                        other => panic!("unexpected fixture view: {other:?}"),
+                        other => panic!("unexpected fixture view: {:?}", std::mem::discriminant(&other)),
                     }
                     if let Some(id) = bp.preferred { bp.focus.end(&[id], Id::NULL); }
                     bp.settings.layout = picker;
@@ -15148,9 +15148,9 @@ mod tests {
                     let id = r.official_card();
                     let pos = r.ctx.read_response(id).unwrap().interact_rect.center();
                     r.frame(touch(pos, true));
-                    assert_eq!(r.bp.settings.layout.view, View::Templates, "press is not release");
+                    assert!(matches!(r.bp.settings.layout.view, View::Templates), "press is not release");
                     r.frame(touch(pos, false));
-                    assert_eq!(r.bp.settings.layout.view, View::CachedCommunity);
+                    assert!(matches!(r.bp.settings.layout.view, View::CachedCommunity), "expected the read-only descriptor view");
                     let descriptor = r.frame(Edges::default());
                     assert!(sees(&descriptor, &label) && sees(&descriptor, i18n::tr("Read-only")));
                     assert!(sees(&descriptor, i18n::tr("Source layout unavailable")));
@@ -15161,7 +15161,7 @@ mod tests {
                     let returned = r.official_card();
                     assert_ne!(returned, id);
                     assert_eq!(r.bp.settings.layout.choose_tab, 4);
-                    assert_eq!(r.bp.settings.layout.view, View::Templates);
+                    assert!(matches!(r.bp.settings.layout.view, View::Templates), "Back must return to the chooser");
                     assert_eq!(r.bp.preferred, Some(returned));
                     assert_eq!(r.bp.focus.current, Some(returned));
                     assert_eq!(r.ctx.read_response(returned).unwrap().interact_rect.center(), pos);
@@ -15187,13 +15187,13 @@ mod tests {
                     assert_ne!(replacement_id, returned);
                     assert_eq!(r.ctx.read_response(replacement_id).unwrap().interact_rect.center(), pos);
                     r.frame(touch(pos, false));
-                    assert_eq!(r.bp.settings.layout.view, View::Templates, "stale contact crossed devices");
+                    assert!(matches!(r.bp.settings.layout.view, View::Templates), "stale contact crossed devices");
                     assert!(r.bp.settings.layout.official_review.is_none());
 
                     r.frame(Edges::default());
                     r.bp.focus.current = Some(replacement_id);
                     r.frame(Edges { confirm: true, ..Default::default() });
-                    assert_eq!(r.bp.settings.layout.view, View::CachedCommunity);
+                    assert!(matches!(r.bp.settings.layout.view, View::CachedCommunity), "expected the read-only descriptor view");
                     assert!(sees(&r.frame(Edges::default()), "controller_ps5"));
                     assert!(r.commands.try_recv().is_err(), "no download, apply or other actual command");
                 });
