@@ -2500,14 +2500,15 @@ fn detail_projection_key(ctx: &egui::Context) -> Id {
 }
 
 fn retire_detail_projection(ctx: &egui::Context) {
+    let key = detail_projection_key(ctx);
+    let geometry_key = detail_geometry_key(ctx);
     ctx.data_mut(|data| {
-        let key = detail_projection_key(ctx);
         if let Some(last) = data.get_temp::<DetailVisitProjection>(key) {
             let sort = sort_id(last.selected.root()).with(last.selected.row_id());
             data.remove::<(u64, DetailOrder)>(sort.with(last.visit).with("order"));
         }
         data.remove::<DetailVisitProjection>(key);
-        data.remove::<(Id, Arc<MeasuredStorageGames>)>(detail_geometry_key(ctx));
+        data.remove::<(Id, Arc<MeasuredStorageGames>)>(geometry_key);
     });
 }
 
@@ -2568,8 +2569,9 @@ pub(super) fn draw_observed(
         } else {
             // A same-visit accounting/locale change rebuilds geometry but
             // does not reset the user's order. Recovery or Back retires it.
+            let geometry_key = detail_geometry_key(ctx);
             ctx.data_mut(|data| {
-                data.remove::<(Id, Arc<MeasuredStorageGames>)>(detail_geometry_key(ctx));
+                data.remove::<(Id, Arc<MeasuredStorageGames>)>(geometry_key);
             });
             #[cfg(test)]
             record_detail_work(0);
@@ -6090,6 +6092,157 @@ mod tests {
         assert!(texts_a.contains(&format!("{} (2)", usage_bytes(930))));
         assert!(texts_a.contains(&format!("{} (1)", usage_bytes(317))));
         assert!(texts_a.contains(&format!("{} (1)", usage_bytes(613))));
+    }
+
+    #[test]
+    fn m30zg_detail_projection_refresh_switch_and_back_do_not_reenter_ctx_lock() {
+        use local::storage_breakdown::VolumeCategoryTotals;
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(960.0, 1080.0));
+        let pane = Rect::from_min_size(pos2(40.0, 20.0), egui::vec2(640.0, 1020.0));
+
+        let mut drive_a = w37_observed_entry("/run/media/fixture/disk-a/Steam", 400, 10);
+        drive_a.cached_copies[0].name = "Volume A Big".into();
+        drive_a.cached_copies[0].base_bytes = 500;
+        drive_a.cached_copies.push(CachedCopy {
+            app_id: 11,
+            name: "Volume A Small".into(),
+            base_bytes: 100,
+            install_dir: drive_a.path.join("steamapps/common/11"),
+        });
+        drive_a.breakdown.games_bytes = 600;
+
+        let mut drive_b = w37_observed_entry("/run/media/fixture/disk-b/Steam", 500, 20);
+        drive_b.cached_copies[0].name = "Volume B Big".into();
+        drive_b.cached_copies[0].base_bytes = 800;
+        drive_b.cached_copies.push(CachedCopy {
+            app_id: 21,
+            name: "Volume B Small".into(),
+            base_bytes: 200,
+            install_dir: drive_b.path.join("steamapps/common/21"),
+        });
+        drive_b.breakdown.games_bytes = 1000;
+
+        let key_a = VolumeKey {
+            root: drive_a.path.clone(),
+            receipt,
+            mount: MountInstance {
+                canonical: drive_a.path.clone(), dev: 8, inode: 301,
+                mount: "51 1 8:1 / /run/media/fixture/disk-a rw,nosuid,nodev - ext4 /dev/sda1 rw,relatime".into(),
+            },
+        };
+        let key_b = VolumeKey {
+            root: drive_b.path.clone(),
+            receipt,
+            mount: MountInstance {
+                canonical: drive_b.path.clone(), dev: 8, inode: 302,
+                mount: "52 1 8:2 / /run/media/fixture/disk-b rw,nosuid,nodev - ext4 /dev/sdb1 rw,relatime".into(),
+            },
+        };
+        let sel_a = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let sel_b = ReadOnlyLibrarySelection::from_volume(&key_b);
+        let entries = [drive_a, drive_b];
+        let visit_a = Id::unique("m30zg-visit-a");
+        let visit_b = Id::unique("m30zg-visit-b");
+        let sort_a = sort_id(sel_a.root()).with(sel_a.row_id());
+        let sort_b = sort_id(sel_b.root()).with(sel_b.row_id());
+        let order_key_a = sort_a.with(visit_a).with("order");
+        let order_key_b = sort_b.with(visit_b).with("order");
+
+        let make_usage = |games| VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(2000, 500),
+            categories: Some(VolumeCategoryTotals {
+                games, dlc: Some(0), music: 0, shaders: 0, compatdata: 0, workshop: 0,
+                ..Default::default()
+            }),
+        };
+
+        let mut focus = Focus::default();
+        let mut step = |selected: &ReadOnlyLibrarySelection, visit: Option<Id>, games_bytes: u64,
+                        target_focus: Option<Id>, confirm: bool| -> (BodyResult, [usize; 4], Vec<String>) {
+            let _ = take_detail_work();
+            if let Some(id) = target_focus {
+                focus.current = Some(id);
+            }
+            let snapshot = VolumeSnapshot::Accounted {
+                receipt, entries: &entries, usage: make_usage(games_bytes),
+                app_usage_complete: true, runtimes: &[],
+            };
+            let mut result = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() },
+                |ui| {
+                    focus.begin(ui, None, confirm);
+                    result = Some(draw_observed(
+                        ui, &mut focus, pane, pane.top(), 1.0, 1.0, true, selected,
+                        snapshot, None, false, &[], |_| "500 B free / 2000 B".into(), visit,
+                    ));
+                },
+            );
+            let texts: Vec<String> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            textures.finish(&mut out);
+            (result.unwrap(), take_detail_work(), texts)
+        };
+
+        // 1. Cold enter on Volume A populates projection & measured geometry without deadlocking.
+        let (res, work, texts_a) = step(&sel_a, Some(visit_a), 600, None, false);
+        assert!(!res.back);
+        assert_eq!(work[0], 1);
+        assert_eq!(test_detail_geometry(&ctx).map(|(n, _, _)| n), Some(2));
+        assert!(texts_a.iter().any(|s| s.contains("Volume A Big")));
+        assert!(!texts_a.iter().any(|s| s.contains("Volume B")));
+
+        // 2. Next steady frame hits projection cache and toggles Volume A sort order.
+        let (res, work, _) = step(&sel_a, Some(visit_a), 600, Some(sort_a), true);
+        assert!(!res.back);
+        assert_eq!(work[0], 0);
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(u64, DetailOrder)>(order_key_a).map(|(_, o)| o)),
+            Some(DetailOrder::Smallest),
+        );
+
+        // 3. Same-visit accounting refresh rebuilds projection & geometry while keeping user order.
+        let (res, work, _) = step(&sel_a, Some(visit_a), 650, None, false);
+        assert!(!res.back);
+        assert_eq!(work[0], 1);
+        assert_eq!(test_detail_geometry(&ctx).map(|(n, _, _)| n), Some(2));
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(u64, DetailOrder)>(order_key_a).map(|(_, o)| o)),
+            Some(DetailOrder::Smallest),
+        );
+
+        // 4. Switching to Volume B isolates content & order and retires Volume A's order key.
+        let (res, work, texts_b) = step(&sel_b, Some(visit_b), 1000, None, false);
+        assert!(!res.back);
+        assert_eq!(work[0], 1);
+        assert!(texts_b.iter().any(|s| s.contains("Volume B Big")));
+        assert!(!texts_b.iter().any(|s| s.contains("Volume A")));
+        assert!(ctx.data(|d| d.get_temp::<(u64, DetailOrder)>(order_key_a)).is_none());
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<(u64, DetailOrder)>(order_key_b).map(|(_, o)| o)),
+            Some(DetailOrder::Largest),
+        );
+
+        // 5. Steady frame then Back on Volume B retires projection, geometry and visit order cleanly.
+        let (res, work, _) = step(&sel_b, Some(visit_b), 1000, Some(back_id()), false);
+        assert!(!res.back);
+        assert_eq!(work[0], 0);
+        let (res, _, _) = step(&sel_b, Some(visit_b), 1000, Some(back_id()), true);
+        assert!(res.back);
+        assert!(test_detail_geometry(&ctx).is_none());
+        let projection_key = detail_projection_key(&ctx);
+        assert!(ctx.data(|d| d.get_temp::<DetailVisitProjection>(projection_key)).is_none());
+        assert!(ctx.data(|d| d.get_temp::<(u64, DetailOrder)>(order_key_b)).is_none());
+
+        // 6. Non-projected draw path also retires cleanly without re-entering ctx write lock.
+        let (res, _, _) = step(&sel_a, None, 600, None, false);
+        assert!(!res.back);
+        assert!(test_detail_geometry(&ctx).is_none());
     }
 
     #[test]
