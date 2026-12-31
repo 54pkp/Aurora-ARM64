@@ -430,13 +430,18 @@ fn rows_inner(state: &State, demo: bool, allowed: bool, after_exit: bool,
     // Keep genuine device preferences in a signed-out visit. Do not paint
     // an enabled action when its existing click guard cannot accept it.
     let enabled = !demo && (bound.is_some() || guest_device_controls(state));
+    let policy_note = if allowed { t!("Enable Steam Cloud for supported games on this device.") }
+        else { t!("Automatic Steam Cloud sync is off in Settings.") };
+    // The saved policy and editor availability are independent. An online UI
+    // link alone cannot verify an unbound cloud source.
+    let policy_hold = (!enabled && !demo && crate::offline_ui::session_owner(state).is_some()).then(||
+        format!("{}: {}", t!("Cloud settings unavailable"), CloudConnection::from_links(state.link, false).label()));
     let cloud_policy_view = bound.clone();
     let screenshots_policy_view = bound.clone();
     let gallery_view = bound.clone();
     let mut rows = vec![
         toggle_enabled("cloud-enable", t!("Enable Steam Cloud"),
-            if allowed { t!("Enable Steam Cloud for supported games on this device.") }
-            else { t!("Automatic Steam Cloud sync is off in Settings.") },
+            policy_hold.as_deref().unwrap_or(policy_note),
             allowed, enabled, act(move |bp, f, ctx| {
                 if !local_cloud_control(bp, f, ctx, cloud_policy_view.as_ref()) {
                     stale_settings(f, ctx); return;
@@ -1850,9 +1855,111 @@ mod tests {
                     assert!(!out.shapes.iter().any(|s| contains(&s.shape, t!("No verified transfer in this session"))),
                         "withheld success is not painted as an empty history");
                 }
+                // Keep this inside the isolated preview process, but use a
+                // fresh renderer and matching texture consumer for the new view.
+                assert_cloud_policy_hold_in_native_rows(&mut app, factor);
             }
         }
         println!("{DONE}");
+    }
+
+    fn assert_cloud_policy_hold_in_native_rows(app: &mut crate::app::SteamApp, factor: f32) {
+        use crate::bigpicture::{BigPicture, settings::{CLOUD_READOUT, SettingsRowPass, dropdowns}};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use crate::bigpicture::system::display_ergonomics::ViewScalePreference as View;
+        use egui::{Id, Rect, pos2, vec2};
+
+        let ctx = egui::Context::default();
+        ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture { active: true, ..Default::default() };
+        dropdowns::apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+        bp.sync_skin_with_ctx(&ctx);
+        let mode = if factor == 1.0 { View::Auto { restore: 1.25 } } else { View::Manual(factor) };
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 420.0));
+        let area = Rect::from_min_max(pos2(210.0, 20.0), pos2(622.0, 400.0));
+        let policy = Id::unique(("bp-set-row", CLOUD_READOUT, "cloud-enable"));
+        let mut now = 1.0;
+        assert!(crate::offline_ui::cloud_view().is_none(), "isolated preview has no bound actor");
+        for (link, reason) in [
+            (Link::Offline, t!("Offline")),
+            (Link::Reconnecting { attempt: 2, retry_in: 1 }, t!("Reconnecting…")),
+            (Link::Online, t!("Not yet verified")),
+        ] {
+            for allowed in [false, true] {
+                app.state = online_state(7, 8);
+                app.state.apply(&Event::Link(link));
+                let expected = format!("{}: {reason}", t!("Cloud settings unavailable"));
+                bp.open_settings_at(CLOUD_READOUT, now);
+                bp.focus.current = Some(policy);
+                for input in ["warm", "A", "Enter", "covered"] {
+                    now += 0.1;
+                    let events = if matches!(input, "Enter" | "covered") {
+                        vec![egui::Event::Key { key: egui::Key::Enter, physical_key: Some(egui::Key::Enter),
+                            pressed: input == "Enter", repeat: false, modifiers: egui::Modifiers::NONE }]
+                    } else { vec![] };
+                    let mut observed = None;
+                    let mut effects = Vec::new();
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                        focused: true, time: Some(now), events, ..Default::default() }, |ui| {
+                        let covered = input == "covered";
+                        let scale = bp.compute_scale(ui.ctx(), screen, mode.effective_multiplier());
+                        crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(ui.ctx(), 150);
+                        let confirm = matches!(input, "A" | "covered")
+                            || ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        bp.focus.begin(ui, None, confirm);
+                        let mut f = Frame { app: &mut *app, actions: &mut effects, t: ui::Theme::default(),
+                            s: scale, view: screen, pad: 12.0, now, x: false, y: false, lt: false,
+                            rt: false, lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                        let list = rows(&bp, &mut f, ui.ctx(), allowed);
+                        let same_policy = matches!(list.first(), Some(Row::Toggle { key, on, enabled: false, .. })
+                            if key == "cloud-enable" && *on == allowed);
+                        let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                            header_scrolls: false, reduced_motion: true, steam_skin: true, steam_launcher: true,
+                            launcher_page_scale: Some(scale), reference: None, gap_style: None, gap_group: None,
+                            gap2: false, gap2_system: false, gap7_screen: false, gap8_downloads: false,
+                            gap1b_cards: false, gap19_security: false, download_unit: None, controller_inventory: false,
+                            visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                            security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                            skin_overlay: covered, dir: None };
+                        let body = dropdowns::W21BodyInput { native: true, active: !covered, scrolling: false,
+                            direction: None, clip: if covered { Rect::NOTHING } else { area.intersect(ui.clip_rect()) },
+                            reveal: std::cell::Cell::new(None) };
+                        let painted = pass.render(&mut bp, ui, &mut f, list, &body);
+                        let policy_row = painted.rendered_rows.iter().find(|row| row.0 == policy).copied();
+                        observed = Some((same_policy, policy_row, bp.focus.current,
+                            painted.picked.is_none() && painted.picked_step.is_none()));
+                    });
+                    textures.finish(&mut out);
+
+                    let (same_policy, row, focus, no_action) = observed.expect("one native renderer frame");
+                    assert!(same_policy && no_action, "{reason}, saved={allowed}: never dispatch a write");
+                    if matches!(input, "A" | "Enter") {
+                        assert!(matches!(&effects[..], [extensions::Action::Toast(note)] if note == &expected),
+                            "{input}: exactly one toast, matching the disabled note");
+                    } else {
+                        assert!(effects.is_empty(), "{input}: no activation");
+                    }
+                    if input != "covered" {
+                        let (_, top, bottom) = row.expect("stable Cloud policy row is registered");
+                        assert_eq!(focus, Some(policy));
+                        let rect = Rect::from_min_max(pos2(area.left(), area.top() + top),
+                            pos2(area.right(), area.top() + bottom));
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text)
+                            if text.galley.text() == expected.as_str() && !text.galley.elided
+                                && rect.contains(text.pos)
+                                && s.clip_rect.expand(1.0).contains_rect(text.galley.rect.translate(text.pos.to_vec2())))),
+                            "reason must fit in its own visible policy row");
+                    }
+                }
+                // Mirror the enclosing renderer's completion marker, then use
+                // the actual B entry rather than redirecting the focus manually.
+                bp.settings.root_rendered = true;
+                bp.back(now + 0.01);
+                assert!(matches!(bp.page(), Page::Settings));
+                assert_eq!(bp.focus.current, Some(super::super::nav_id(CLOUD_READOUT)));
+            }
+        }
     }
 
     #[test]
@@ -2119,18 +2226,22 @@ mod tests {
     #[test]
     fn w52_unbound_cloud_settings_never_offers_old_actions_or_claims_a_result() {
         let mut state = online_state(7, 8);
-        for (link, reason) in [
-            (Link::Offline, t!("Reconnect to review")),
-            (Link::Reconnecting { attempt: 2, retry_in: 1 }, t!("Reconnecting…")),
-            (Link::Online, t!("Not yet verified")),
+        for (link, activity_reason, connection_reason) in [
+            (Link::Offline, t!("Reconnect to review"), t!("Offline")),
+            (Link::Reconnecting { attempt: 2, retry_in: 1 }, t!("Reconnecting…"), t!("Reconnecting…")),
+            (Link::Online, t!("Not yet verified"), t!("Not yet verified")),
         ] {
             state.apply(&Event::Link(link));
-            let rows = rows_inner(&state, false, false, true, None, None, |_| false);
-            assert!(matches!(&rows[..], [
-                Row::Toggle { enabled: false, on: false, .. },
-                Row::Toggle { enabled: false, on: true, .. },
-                Row::Info { value: gallery, .. }, Row::Info { value: activity, .. }
-            ] if gallery == reason && activity == reason));
+            let expected = format!("{}: {connection_reason}", t!("Cloud settings unavailable"));
+            for allowed in [false, true] {
+                let rows = rows_inner(&state, false, allowed, true, None, None, |_| false);
+                assert!(matches!(&rows[..], [
+                    Row::Toggle { key, enabled: false, on, note, .. },
+                    Row::Toggle { enabled: false, on: true, .. },
+                    Row::Info { value: gallery, .. }, Row::Info { value: activity, .. }
+                ] if key == "cloud-enable" && *on == allowed && note == &expected
+                    && gallery == activity_reason && activity == activity_reason));
+            }
         }
         assert_eq!(unbound_activity(&state, true), t!("Unavailable in Demo mode"));
         assert_eq!(unbound_activity(&State::default(), false), t!("No current account data"));
@@ -2399,10 +2510,10 @@ mod tests {
         state.apply(&Event::Link(Link::Offline));
         for allowed in [false, true] {
             let rows = rows_inner(&state, false, allowed, false, None, None, |_| false);
-            let Row::Toggle { on, note, .. } = &rows[0] else { panic!("cloud policy row") };
+            let Row::Toggle { on, enabled, note, .. } = &rows[0] else { panic!("cloud policy row") };
             assert_eq!(*on, allowed);
-            assert_eq!(note.as_str(), if allowed { t!("Enable Steam Cloud for supported games on this device.") }
-                else { t!("Automatic Steam Cloud sync is off in Settings.") });
+            assert!(!enabled);
+            assert_eq!(note, &format!("{}: {}", t!("Cloud settings unavailable"), t!("Offline")));
         }
         assert_eq!(CloudConnection::from_links(Link::Offline, false).label(), t!("Offline"));
         assert_eq!(CloudConnection::from_links(Link::Online, false).label(), t!("Not yet verified"));
