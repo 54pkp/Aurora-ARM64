@@ -221,9 +221,27 @@ impl MenuPaint {
     }
 }
 
+// The same real decoration path serves both member kinds. Source, never a
+// display title or numeric shortcut identity, selects the Steam row.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn paint_mixed_member_decorations(
+    p: &egui::Painter, shown: egui::Rect, unit: f32, focused: bool,
+    source: Source, games: &[super::LibraryCapsuleItem], state: Option<&client::state::State>,
+) {
+    let Source::Steam(index) = source else { return; };
+    let Some(item) = games.get(index) else { return; };
+    let badges = super::live_card_badges(state, item);
+    super::gallery_paint::paint_library_card_decorations_with_download(
+        p, shown, unit,
+        super::gallery_paint::RecentCardDecor {
+            focused, rim: None, badges: badges.standard, date: None, reserve_date_strip: false,
+        }, None, badges.demo, badges.download, false,
+    );
+}
+
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 mod native {
-    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll};
+    use super::{Candidate, MenuCard, MenuPaint, MenuTarget, Packed, Plan, Rank, Source, menu_touch_edges, mixed_bookmark_scroll, paint_mixed_member_decorations};
     use super::super::*;
     use std::collections::HashMap;
     use client::collections::local::Member;
@@ -712,10 +730,8 @@ mod native {
                         let shown=paint_shelf_or_capsule(None,None,input.game_art,ui,cover,cover,item,&hit,
                             LibraryPosterPaint{spread:0.0,quiet_portrait_edge:false},style,s,false,None);
                         let unit=input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
-                        let badges=live_card_badges(input.family_state,item);
-                        gallery_paint::paint_library_card_decorations(&paint,shown,unit,
-                            gallery_paint::RecentCardDecor {focused:hit.focused,rim:None,badges:badges.standard,
-                                date:None,reserve_date_strip:false},None,badges.demo,false);
+                        paint_mixed_member_decorations(&paint,shown,unit,hit.focused,r.source,
+                            &model.games,input.family_state);
                         shown
                     } else {
                         primitives::sp_capsule_card_rect(cover, hit.glow, reduced_motion)
@@ -727,6 +743,9 @@ mod native {
                     let resolved=resolve_shortcut_cover_url(item.cover_path.as_deref());
                     let urls:Vec<&str>=resolved.as_deref().into_iter().collect();
                     let shown=primitives::sp_capsule_card(ui,cover,&urls,&hit,style,s);
+                    paint_mixed_member_decorations(&paint,shown,
+                        input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH,hit.focused,r.source,
+                        &model.games,input.family_state);
                     (&item.name,shown)
                 }
             };
@@ -828,6 +847,111 @@ mod tests{
         proof.secondary=true;
         assert_eq!(proof.admit((12,19),Some(steam),Some(MenuTarget::Steam(42)),false),Some(MenuTarget::Steam(42)));
         assert_eq!(proof.admit((13,20),Some(steam),Some(MenuTarget::Steam(42)),false),None);
+    }
+
+    #[test]
+    fn m33i_mixed_steam_download_ring_is_live_and_never_follows_shortcut_identity() {
+        use super::super::{LibraryCapsuleItem, CapsuleDeckBadge, gallery_paint, live_card_badges};
+        use egui::{Color32, Pos2, Rect, pos2, vec2};
+        use model::{DownloadPhase, DownloadStatus};
+        let game = LibraryCapsuleItem {
+            app_id: 42, focus_id: Id::new(("steam", 42)), title: "Same title".into(),
+            installed: false, update_pending: false, running: false, soundtrack: false,
+            last_played_unix: None, acquired_unix: None, size_fact: Default::default(),
+            never_played: false, deck_badge: CapsuleDeckBadge::None, full_controller: false,
+        };
+        let games = [game];
+        let plan = Plan::build(vec![
+            row(Source::Steam(0), 42, "Same title", Rank::Title),
+            row(Source::Shortcut(0), 42, "Same title", Rank::Title),
+        ]);
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cover_color = Color32::from_rgb(21, 43, 67);
+        let cover_texture = ctx.load_texture("synthetic mixed cover",
+            egui::ColorImage::new([2, 2], vec![cover_color; 4]), egui::TextureOptions::NEAREST);
+        let texture_id = cover_texture.id();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 480.0));
+        let normal = Rect::from_min_size(pos2(640.0, 40.0), vec2(181.0, 272.0));
+        let members: Vec<_> = plan.rows.iter().enumerate().map(|(i, member)|
+            (member.source, Rect::from_min_size(pos2(40.0 + i as f32 * 260.0, 40.0), vec2(181.0, 272.0))))
+            .collect();
+
+        // Use actual State and the ordinary grid's actual decoration API as a
+        // control, not a second implementation of the badge projection.
+        for (phase, paused, queued, logged_in, expected_ring, expected_accent) in [
+            (Some(DownloadPhase::Downloading), false, false, true, true, Some(Color32::from_rgb(23, 143, 230))),
+            (Some(DownloadPhase::Downloading), true, false, true, true, Some(Color32::from_rgb(174, 182, 194))),
+            (None, false, true, true, true, None),
+            (Some(DownloadPhase::Done), false, false, true, false, None),
+            (Some(DownloadPhase::Failed), false, false, true, false, None),
+            (Some(DownloadPhase::Downloading), false, false, false, false, None),
+        ] {
+            let mut state = Box::new(client::state::State::default());
+            if logged_in {
+                state.apply(&client::Event::LoggedIn { steam_id: 7, account: "synthetic".into() });
+                state.apply(&client::Event::Link(client::Link::Online));
+            }
+            if let Some(phase) = phase {
+                state.downloads.insert(42, DownloadStatus {
+                    app_id: 42, phase, paused, downloaded: 1, download_total: 4,
+                    ..Default::default()
+                });
+            }
+            if queued { state.download_queue.push(42); }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let p = ui.painter();
+                let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+                for &(source, card) in &members {
+                    p.image(texture_id, card, uv, Color32::WHITE);
+                    // Production mixed row decoration, including the typed Shortcut no-op.
+                    paint_mixed_member_decorations(p, card, 1.0, false, source, &games, Some(&state));
+                }
+                p.image(texture_id, normal, uv, Color32::WHITE);
+                let badges = live_card_badges(Some(&state), &games[0]);
+                gallery_paint::paint_library_card_decorations_with_download(p, normal, 1.0,
+                    gallery_paint::RecentCardDecor { focused: false, rim: None, badges: badges.standard,
+                        date: None, reserve_date_strip: false }, None, badges.demo, badges.download, false);
+            });
+            textures.with_frame(&mut out, |frame, output| {
+                let image = frame.image(texture_id).expect("real cover texture uploaded");
+                assert_eq!(image.pixels, vec![cover_color; 4]);
+                let meshes = ctx.tessellate(output.shapes.clone(), output.pixels_per_point);
+                let check = |card: Rect, ring: bool, accent: Option<Color32>| {
+                    let center = card.right_top() + vec2(-16.5, 16.0);
+                    let ring_count = output.shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Circle(c)
+                        if c.center.distance(center) < 0.1 && (c.radius - 12.0).abs() < 0.1)).count();
+                    assert_eq!(ring_count, usize::from(ring), "{phase:?} {paused} {queued} {logged_in}");
+                    let arcs: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                        egui::Shape::Path(path) if path.points.iter().all(|p| p.distance(center) <= 9.0)
+                            && path.points.len() >= 5 => Some(path),
+                        _ => None,
+                    }).collect();
+                    if let Some(accent) = accent {
+                        let arc = arcs.iter().find(|path| path.stroke.color == egui::epaint::ColorMode::Solid(accent))
+                            .expect("quarter download arc in expected active/paused ink");
+                        assert!(arc.points[0].distance(center + vec2(0.0, -8.5)) < 0.1);
+                        assert!(arc.points.last().unwrap().distance(center + vec2(8.5, 0.0)) < 0.1);
+                    } else {
+                        assert!(arcs.is_empty(), "no progress arc for queued or inactive card");
+                    }
+                    assert!(meshes.iter().any(|p| match &p.primitive {
+                        egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == texture_id =>
+                            mesh.vertices.iter().any(|v| v.pos.distance(card.min) < 0.1),
+                        _ => false,
+                    }), "the card's actual texture reaches tessellation");
+                };
+                for &(source, card) in &members {
+                    let steam = matches!(source, Source::Steam(_));
+                    check(card, steam && expected_ring, if steam { expected_accent } else { None });
+                }
+                check(normal, expected_ring, expected_accent);
+            });
+        }
+        drop(cover_texture);
+        let mut end = ctx.run_ui(egui::RawInput::default(), |_| {});
+        textures.finish(&mut end);
+        assert!(textures.image(texture_id).is_none(), "cover texture retires after the final frame");
     }
 
     #[test]
