@@ -1435,17 +1435,49 @@ mod tests {
             Some(scope.with("heading")));
     }
 
+    // Keep the real isolated-profile App constructor, but allocate each large
+    // fixture in its own non-inlined frame. In unoptimized test builds a tuple
+    // of by-value SteamApp (which contains its own BigPicture) and BigPicture
+    // leaves multiple full-sized return slots live on the default test stack.
+    // Inlining the Box::new at each caller can also keep the constructor's
+    // temporary in that caller's frame. Follow compat_feedback's boxed helpers.
+    #[inline(never)]
+    fn boxed_reader_app(ctx: &Context) -> Box<SteamApp> {
+        Box::new(SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None))
+    }
+
+    #[inline(never)]
+    fn boxed_reader_bigpicture() -> Box<BigPicture> {
+        Box::new(BigPicture::default())
+    }
+
+    // Retain the explicit fixture reset, without putting a second by-value State
+    // temporary in the constructor/tuple/caller frame.
+    #[inline(never)]
+    fn reset_reader_state(state: &mut client::State) {
+        *state = client::State::default();
+    }
+
+    #[inline(never)]
     fn synthetic_detail_reader_env(
         ctx: &Context,
         app_id: u32,
-        scale: f32,
-    ) -> (SteamApp, BigPicture, Origin, u64) {
+        _scale: f32,
+    ) -> (Box<SteamApp>, Box<BigPicture>, Origin, u64) {
+        // SteamApp construction initializes language preferences. Preserve the
+        // caller's synthetic locale before making any source/read ticket so the
+        // English/Chinese test matrix also exercises the exact visible locale.
+        let locale = i18n::language();
+        let preferred = client::ipc::preferred_steam_ui_language();
         let lang = detail_language();
         let viewer = model::account_to_steam_id(21);
         let actor = model::account_to_steam_id(22);
-        let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+        let mut app = boxed_reader_app(ctx);
+        i18n::set_language(locale);
+        client::ipc::set_preferred_steam_ui_language(preferred);
+        assert_eq!(detail_language(), lang);
         app.demo = false;
-        app.state = client::State::default();
+        reset_reader_state(&mut app.state);
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.link = client::Link::Online;
         app.state.steam_id = viewer;
@@ -1481,7 +1513,7 @@ mod tests {
             else { panic!("detail news read ticket"); };
         app.state.apply(&client::Event::DetailUserNews { read, result: Ok(vec![post]) });
 
-        let mut bp = BigPicture::default();
+        let mut bp = boxed_reader_bigpicture();
         bp.active = true;
         bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
         bp.open(Page::Game(app_id), 1.0);
@@ -1508,7 +1540,22 @@ mod tests {
             snapshot,
             opened: 0,
         };
-        let _ = scale;
+        // The heap allocation is only a fixture lifetime/stack change. Check
+        // the real source and page gates here too, so every previously failing
+        // entry still starts from an exact admitted row, not a relaxed mock.
+        assert!(origin.source(&app.state).is_some());
+        assert!(origin.same_page(&bp, &app));
+        let wrong_owner = Origin {
+            nav: DetailNavScope { owner: actor, ..origin.nav },
+            ..origin
+        };
+        assert!(wrong_owner.source(&app.state).is_none());
+        assert!(!wrong_owner.same_page(&bp, &app));
+        let other_visit = Origin {
+            nav: DetailNavScope { visit: origin.nav.visit.wrapping_add(1), ..origin.nav },
+            ..origin
+        };
+        assert!(!other_visit.same_page(&bp, &app));
         (app, bp, origin, 2)
     }
 
