@@ -45,28 +45,31 @@ impl Stamp {
     }
 }
 #[derive(Clone, PartialEq, Eq)]
-struct Utterance { scope: Scope, id: Id, label: String }
+struct Utterance { scope: Scope, id: Id, label: String, failure_base: Option<String> }
 
 #[derive(Clone, Default)]
-struct Offers { rows: Vec<(Id, String)>, ambiguous: bool }
+struct Offers { rows: Vec<(Id, String, Option<String>)>, ambiguous: bool }
 impl Offers {
     fn add(&mut self, id: Id, label: &str) {
+        self.add_typed(id, label, None);
+    }
+    fn add_typed(&mut self, id: Id, label: &str, failure_base: Option<String>) {
         // Callers construct public localized command/value labels. Bound the
         // queue and fail closed on ambiguous duplicate registrations.
         if label.is_empty() || label.len() > 512 || label.chars().any(char::is_control)
             || label.trim().is_empty() { return; }
-        if let Some((_, prior)) = self.rows.iter().find(|(old, _)| *old == id) {
-            if prior != label { self.ambiguous = true; }
+        if let Some((_, prior, base)) = self.rows.iter().find(|(old, _, _)| *old == id) {
+            if prior != label || *base != failure_base { self.ambiguous = true; }
         } else if self.rows.len() < 8 {
-            self.rows.push((id, label.to_owned()));
+            self.rows.push((id, label.to_owned(), failure_base));
         } else {
             self.ambiguous = true;
         }
     }
     fn choose(&self, scope: Scope, id: Id) -> Option<Utterance> {
         if self.ambiguous { return None }
-        self.rows.iter().find(|(offered, _)| *offered == id)
-            .map(|(_, label)| Utterance { scope, id, label: label.clone() })
+        self.rows.iter().find(|(offered, _, _)| *offered == id)
+            .map(|(_, label, base)| Utterance { scope, id, label: label.clone(), failure_base: base.clone() })
     }
 }
 
@@ -179,7 +182,7 @@ impl Arbiter {
             if label.is_empty() || label.len()>512 || label.chars().any(char::is_control){
                 return if self.last.take().is_some(){Effect::Cancel}else{Effect::None};
             }
-            let utterance=Utterance{scope:next.scope,id:Id::new(("w52-detail-static-selection",tab)),label};
+            let utterance=Utterance{scope:next.scope,id:Id::new(("w52-detail-static-selection",tab)),label,failure_base:None};
             let effect=if self.last.as_ref()==Some(&utterance){Effect::None}
                 else{Effect::Speak(utterance.label.clone())};
             self.last=Some(utterance);
@@ -284,7 +287,16 @@ impl Arbiter {
         }
         self.detail_seen=None;
         if let Some(next) = pass.as_mut().and_then(|p| p.final_label.take()) {
-            let effect = if self.last.as_ref() == Some(&next) {
+            // A single confirmed save-failure label returns to its ordinary
+            // control text on the next retained paint. Do not replace or
+            // cancel the failure utterance just because its transient reason
+            // expired. A different owner, row, base value or gap cannot
+            // inherit this equality.
+            let expired_feedback = previous.is_some_and(|p| p.frame.checked_add(1) == Some(stamp.frame))
+                && next.failure_base.is_none()
+                && self.last.as_ref().is_some_and(|last| last.scope == next.scope && last.id == next.id
+                    && last.failure_base.as_deref() == Some(next.label.as_str()));
+            let effect = if self.last.as_ref() == Some(&next) || expired_feedback {
                 Effect::None
             } else if pickup.is_some_and(|p| {
                 p.gap_frame.checked_add(1) == Some(stamp.frame) && p.previous == next
@@ -380,11 +392,30 @@ pub(crate) fn offer_reader_label(ctx: &Context, id: Id, focused: bool, label: &s
     let stamp = Stamp::now(ctx);
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Arbiter>(key()).offer(stamp, id, focused, label));
 }
+// Only the Reader preference panel can attest a fresh confirmed failed write.
+// The separate stamped marker carries no text and is limited to the one
+// existing Reader toggle. No general row-note or provider-string channel.
+fn settings_save_failure_key() -> Id { Id::new("m34e-reader-settings-save-failure") }
+pub(in crate::bigpicture) fn set_reader_save_failure(ctx: &Context, has_failure: bool) {
+    if !root(ctx) { return; }
+    let stamp = Stamp::now(ctx);
+    ctx.data_mut(|d| {
+        if has_failure { d.insert_temp(settings_save_failure_key(), stamp); }
+        else { d.remove::<Stamp>(settings_save_failure_key()); }
+    });
+}
+
+fn reader_toggle_id() -> Id {
+    Id::unique(("bp-set-row", super::super::settings::ACCESSIBILITY, "disp-reader-enabled"))
+}
+
 /// PANEL's explicit bounded key-label map. Never derive text from widgets.
 pub(crate) fn offer_accessibility(ctx: &Context, id: Id, full_visible_focus: bool) {
     if !root(ctx) || !full_visible_focus { return }
     let stamp = Stamp::now(ctx);
     let map_key = Id::new(("w50-reader-accessibility-labels", ctx.viewport_id()));
+    let is_reader_toggle = id == reader_toggle_id();
+    let reason = i18n::t!("Could not save accessibility settings.");
     let label = ctx.data_mut(|d| {
         let arb = d.get_temp_mut_or_default::<Arbiter>(key());
         if !arb.pass.as_ref().is_some_and(|p| p.stamp == stamp && p.enabled
@@ -393,9 +424,24 @@ pub(crate) fn offer_accessibility(ctx: &Context, id: Id, full_visible_focus: boo
         if frame != stamp.frame || pass != stamp.pass || rows.len() > 24 { return None }
         let mut matches = rows.into_iter().filter(|(row, _)| *row == id);
         let (_, label) = matches.next()?;
-        matches.next().is_none().then_some(label)
+        if matches.next().is_some() { return None; }
+        let failure = is_reader_toggle && d.get_temp::<Stamp>(settings_save_failure_key()) == Some(stamp);
+        Some((label, failure))
     });
-    if let Some(label) = label { offer_reader_label(ctx, id, true, &label); }
+    if let Some((label, failure)) = label {
+        if failure {
+            let feedback = format!("{label}. {reason}");
+            ctx.data_mut(|d| {
+                let arb = d.get_temp_mut_or_default::<Arbiter>(key());
+                if let Some(pass) = arb.pass.as_mut().filter(|p| p.stamp == stamp && p.enabled
+                    && p.scope.is_some_and(|scope| scope.layer == Layer::Page)) {
+                    pass.offers.add_typed(id, &feedback, Some(label));
+                }
+            });
+        } else {
+            offer_reader_label(ctx, id, true, &label);
+        }
+    }
 }
 pub(crate) fn select_public(
     ctx: &Context,
@@ -477,6 +523,54 @@ mod tests {
     fn paint(a: &mut Arbiter, t: Stamp, s: Scope, id: Id, text: &str, enabled: bool) {
         a.begin(t, enabled); a.layer(t, Some(s)); a.offer(t, id, true, text); a.select(t, Some(s), Some(id));
     }
+    #[test]
+    fn m34e_reader_failure_offer_expires_without_interrupting_and_never_replays() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let id = reader_toggle_id();
+        let scope = scope(Layer::Page);
+        let base = "Reader On";
+        let reason = i18n::t!("Could not save accessibility settings.");
+        let mut frame = |scope: Option<Scope>, failure: bool, visible: bool, final_focus: bool, cover: bool| {
+            let mut effect = Effect::None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx();
+                begin(ctx, true);
+                begin_layer(ctx, scope);
+                let frame = ctx.cumulative_frame_nr();
+                let pass = ctx.cumulative_pass_nr();
+                let map = Id::new(("w50-reader-accessibility-labels", ctx.viewport_id()));
+                ctx.data_mut(|d| d.insert_temp(map, (frame, pass, vec![(id, base.to_owned())])));
+                set_reader_save_failure(ctx, failure);
+                offer_accessibility(ctx, id, visible);
+                if cover {
+                    effect = revoke_frame(ctx);
+                } else {
+                    effect = select_public(ctx, scope, final_focus.then_some(id),
+                        (visible && final_focus).then_some(id));
+                }
+                let end_effect = end(ctx, true);
+                if end_effect != Effect::None { effect = end_effect; }
+            });
+            textures.finish(&mut out);
+            effect
+        };
+        assert_eq!(frame(Some(scope), true, true, true, false), Effect::Speak(format!("{base}. {reason}")));
+        assert_eq!(frame(Some(scope), false, true, true, false), Effect::None);
+        assert_eq!(frame(Some(scope), false, true, true, false), Effect::None);
+        assert_eq!(frame(Some(scope), false, true, false, false), Effect::Cancel);
+        assert_eq!(frame(Some(scope), false, true, true, false), Effect::Speak(base.into()));
+        // A failure marker never grants visibility, and the next frame
+        // cannot recover the expired reason after a clip or a real cover.
+        assert_eq!(frame(Some(scope), true, false, true, false), Effect::CancelClipped);
+        let recovered = frame(Some(scope), false, true, true, false);
+        assert_eq!(recovered, Effect::RecoverClipped(base.into()));
+        assert_eq!(frame(Some(scope), true, true, true, true), Effect::Cancel);
+        assert_eq!(frame(Some(scope), false, true, true, false), Effect::Speak(base.into()));
+        let new_scope = Scope { login: scope.login + 1, ..scope };
+        assert_eq!(frame(Some(new_scope), false, true, true, false), Effect::Speak(base.into()));
+    }
+
     #[test]
     fn w52_reader_language_retained_paint_is_static_once_and_revocable() {
         use super::super::super::system::accessibility::ReaderLanguage;
