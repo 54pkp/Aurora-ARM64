@@ -2758,10 +2758,21 @@ mod ui_w06_settings_controller {
                 gap18_inventory::project(settings_rows_for_skin(bp, rows, true), advanced)
             };
             let mut twins = [fixture_pad("a"), fixture_pad("b")];
-            for count in [0, 1, 2, 1, 0] {
+            let advanced = controller_calibration_row_id(gap18_inventory::ADVANCED);
+            for (visit, count) in [0, 1, 2, 1, 0].into_iter().enumerate() {
                 assert!(project(&mut bp, &twins[..count]).iter().all(|r|
                     !matches!(r, Row::Info { label, .. } if label == title)));
+                let offset = 32.0 + visit as f32;
+                let target = offset + 12.0;
+                bp.settings.last_row_index = Some(visit);
+                bp.scroller("rows").pos = offset;
+                bp.scroller("rows").target = target;
                 gap18_inventory::enter(&mut bp);
+                // Match the native settings host: projecting rows alone
+                // does not apply the queued focus transition.
+                apply_controller_calibration_transition(&mut bp);
+                let leaf_focus = bp.focus.current.expect("Advanced focus applied");
+                assert_ne!(leaf_focus, advanced);
                 let rows = project(&mut bp, &twins[..count]);
                 let shown: Vec<_> = rows.iter().filter_map(|r| match r {
                     Row::Info { label, value } if label == title => Some(value.as_str()),
@@ -2772,7 +2783,15 @@ mod ui_w06_settings_controller {
                     | Row::Button { label, .. } | Row::Toggle { label, .. } if label == title)));
                 assert!(bp.settings.listed_dropdown.opened.is_none());
                 assert!(gap18_inventory::back(&mut bp));
+                assert_eq!(bp.focus.current, Some(leaf_focus), "Back queues focus until the parent frame");
+                assert_eq!(bp.settings.controller_calibration_transition, Some((advanced, Some(visit))));
+                apply_controller_calibration_transition(&mut bp);
                 assert_eq!(bp.focus.current, Some(controller_calibration_row_id(gap18_inventory::ADVANCED)));
+                assert_eq!(bp.settings.last_row_index, Some(visit));
+                assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (offset, target));
+                assert!(!gap18_inventory::back(&mut bp), "duplicate Back must not repeat the return");
+                assert!(bp.settings.controller_calibration_transition.is_none());
+                assert_eq!(bp.focus.current, Some(advanced));
                 twins.reverse(); // Same name, different surviving connection.
             }
         });
