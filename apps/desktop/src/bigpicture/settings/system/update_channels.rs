@@ -2021,14 +2021,14 @@ mod tests {
         let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.0, 900.0));
         let area = Rect::from_min_max(pos2(200.0, 40.0), pos2(1320.0, 860.0));
         let opener = os_check_row_id();
-        for (lang, text_pct, candidate, simultaneous_input, updates_heading) in [
+        for ((lang, text_pct, candidate, simultaneous_input, updates_heading), has_writer) in [
             (i18n::Lang::English, 100, Some("2.1.0-fixture"), false, true),
             (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true, true),
             (i18n::Lang::SimplifiedChinese, 150, None, false, true),
             // Same recovery and rows; omit only the Updates heading for the negative control.
             (i18n::Lang::SimplifiedChinese, 150, Some("2.1.0-fixture"), true, false),
             (i18n::Lang::SimplifiedChinese, 150, None, false, false),
-        ] {
+        ].into_iter().flat_map(|case| [false, true].map(|has_writer| (case, has_writer))) {
             i18n::set_language(lang);
             let ctx = egui::Context::default();
             let mut textures = crate::test_textures::FrameTextures::default();
@@ -2143,13 +2143,20 @@ mod tests {
                         let epoch = model.catalog_epoch(Target::Os);
                         let body_lookup = model.lookup(Target::Os);
                         drop(model);
-                        let groups = project_rows(&shared, when, RowProjection {
+                        let projection = RowProjection {
                             installed_os: None, steam_channel: None, os, client: None,
                             os_epoch: epoch, client_epoch: 0, os_lookup: body_lookup,
                             client_lookup: Lookup::Platform, retry_os: true, retry_client: false,
                             cache: t!("Unknown").into(), cache_control: CacheControl::Unavailable,
                             preview: None, resolution: None,
-                        });
+                        };
+                        // A fresh read does not grant writes. Exercise both the native read-only
+                        // projection and the actionable selector with an isolated test writer.
+                        let groups = if has_writer {
+                            project_rows_with_writer(&shared, when, projection, Some(fixture_writer))
+                        } else {
+                            project_rows(&shared, when, projection)
+                        };
                         seen.2 = groups.updates.iter().find_map(|row| match row {
                             Row::Button { key, .. } => Some(key.clone()),
                             _ => None,
@@ -2219,7 +2226,23 @@ mod tests {
                     let key = if candidate.is_some() { OS_REVIEW_ROW } else { OS_CHECK_ROW };
                     assert_eq!(seen.2.as_deref(), Some(key));
                     assert_eq!(seen.5.as_deref(), Some(channel_label(Channel::Preview)));
-                    assert!(channel_in_focus_roster, "recovered OS channel missing from the focus roster");
+                    if has_writer {
+                        assert!(channel_in_focus_roster, "recovered OS channel missing from the focus roster");
+                    } else {
+                        assert!(!channel_in_focus_roster, "read-only OS channel must not capture focus");
+                        // The native selector is passive, not missing. Bind the visible value
+                        // to the actual OS row; a matching label elsewhere cannot satisfy this.
+                        let os_clip = out.shapes.iter().find_map(|entry| match &entry.shape {
+                            egui::Shape::Text(t) if t.galley.text() == Target::Os.label() && !t.galley.elided
+                                && entry.clip_rect.contains_rect(t.visual_bounding_rect())
+                                => Some(entry.clip_rect),
+                            _ => None,
+                        }).expect("read-only OS channel label missing or clipped");
+                        assert!(out.shapes.iter().any(|entry| matches!(&entry.shape, egui::Shape::Text(t)
+                            if entry.clip_rect == os_clip && t.galley.text() == channel_label(Channel::Preview)
+                                && !t.galley.elided && os_clip.contains_rect(t.visual_bounding_rect()))),
+                            "fresh Preview value not fully visible in the read-only OS selector");
+                    }
                     let expected = candidate.unwrap_or_else(no_verified_candidate);
                     let visible_exact = |value: &str| out.shapes.iter().any(|entry| matches!(&entry.shape,
                         egui::Shape::Text(t) if t.galley.text() == value && !t.galley.elided
