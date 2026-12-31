@@ -31870,6 +31870,20 @@ fn native_friend_sections(
     sections
 }
 
+fn native_friend_category_sort(members:&mut [model::SteamId],
+    people:&std::collections::BTreeMap<model::SteamId,&model::Persona>,options:NativeFriendOrder) {
+    members.sort_by_cached_key(|id| {
+        let p=people[id];
+        let rank=if !options.sort_status {0} else {match native_friend_status(p) {
+            FriendGroup::InGame=>0,FriendGroup::Offline=>3,
+            FriendGroup::Online if !options.ignore_away_sort
+                &&matches!(p.state,PersonaState::Away|PersonaState::Snooze|PersonaState::Busy)=>2,
+            FriendGroup::Online=>1,
+        }};
+        (rank,super::steam_skin_views::friend_display_name(p,true,options.nickname_parens).to_lowercase(),*id)
+    });
+}
+
 struct FriendRoster {
     stamp: u64,
     owner_login:(u64,u64),
@@ -31969,16 +31983,7 @@ fn friend_roster_with_categories(
             let people:std::collections::BTreeMap<_,_>=list.iter().map(|p|(p.steam_id,p)).collect();
             let mut custom_sections=Vec::new();
             for mut group in plan.groups {
-                group.members.sort_by_cached_key(|id| {
-                    let p=people[id];
-                    let rank=if !options.sort_status {0} else {match native_friend_status(p) {
-                        FriendGroup::InGame=>0,FriendGroup::Offline=>3,
-                        FriendGroup::Online if !options.ignore_away_sort
-                            &&matches!(p.state,PersonaState::Away|PersonaState::Snooze|PersonaState::Busy)=>2,
-                        FriendGroup::Online=>1,
-                    }};
-                    (rank,super::steam_skin_views::friend_display_name(p,true,options.nickname_parens).to_lowercase(),*id)
-                });
+                native_friend_category_sort(&mut group.members,&people,options);
                 let mut section=FriendSectionOrder::from_members(None,group.members,Vec::new(),Vec::new());
                 section.category=Some((group.id,group.name));
                 custom_sections.push(section);
@@ -32504,8 +32509,12 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
 
         let input_scope=Id::new(("native-friends-category-visit",category_owner,f.app.state.launch_epoch,
             revision,prefs,bp.page_focus_epoch,active_tab));
+        let manual_scroll=friend_categories::return_focus::manual_reorder_scroll(ui,f.stick_scroll,
+            f.x||f.lb||f.rb||f.start);
+        let mut reorder=friend_categories::return_focus::ReorderFrame::begin(
+            bp,ui,&f.app.state,&roster,&custom,input_scope,active&&!retired,manual_scroll);
         let mut gate=(revision.is_some()).then(||friend_categories::InputGate::begin(ui,input_scope,
-            active&&super::handoff::focused(ui.ctx())&&!ui.ctx().will_discard(),!retired));
+            active&&super::handoff::focused(ui.ctx())&&!ui.ctx().will_discard(),!retired&&!reorder.retired()));
 
         // X toggles the focused collapsible section, maintaining separate
         // full i32 custom category identity and ordinary u8 status collapses.
@@ -32629,6 +32638,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                     let card_id = section.row_id(sid);
                     let on_screen = container.intersect(clip).is_positive();
                     let focused = if active {
+                        reorder.reveal_row(bp,ui,card_id,container,clip);
                         let hit = bp.focus.item(ui, card_id, container, clip, Place::Page);
                         let permitted=if let Some(gate)=gate.as_mut(){gate.allow(card_id,container,clip,&hit)}
                             else{hit.activated};
@@ -32636,6 +32646,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
                             open_friend_category(bp, ui.ctx(), f.now, section, sid);
                         }
                         if hit.focused {
+                            reorder.observe_row(bp,section,sid,k,container,clip,section.still_live(&f.app.state,sid));
                             bp.focus.hide_ring();
                             if let Some(g) = f.app.state.personas.get(&sid).and_then(native_friend_app) {
                                 bp.bg_want = Some(g);
@@ -32707,6 +32718,7 @@ fn friends(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32) -> f32 {
             }
         }
         if let Some(gate)=gate{gate.finish(ui);}
+        reorder.finish(bp,ui);
         ui.data_mut(|d|d.insert_temp(collapse_key,custom));
         if let Some(first) = first_row.or(first_header) {
             bp.preferred = Some(first);
