@@ -3675,6 +3675,8 @@ mod row_renderer {
         assert_eq!(settings_text_rows(false, 3), 3);
     }
     use super::host::notification_provider;
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    use super::{offer_system_device_version, system_device_version_label};
     use super::{host::*, settings_paint::{self, RowColumn}};
     use super::{nickname_example_geometry, storage_row_whole, storage_tab_compact_galley, storage_tab_full_readout,
         storage_tab_neighbor, storage_tab_one_line, storage_tab_reach_height, storage_tab_readout_spans};
@@ -3790,8 +3792,14 @@ mod row_renderer {
                 let font = settings_paint::with_text_scale(w::font(12.0 * s), text);
                 let ink = steam_skin_settings::COLOR_SETTING_SECONDARY;
                 let inline = p.layout_no_wrap(value.to_owned(), font.clone(), ink);
-                let inline_left = band.right() - inline.size().x;
-                if inline_left >= at.x + title.size().x + 12.0 * s
+                // Advance width can end just before the last rasterized glyph,
+                // especially at fractional display densities. Keep the ink
+                // inside the original clip, including half a pixel of snapping.
+                let snap = 0.5 / p.pixels_per_point();
+                let right = inline.size().x.max(inline.mesh_bounds.right());
+                let inline_left = band.right() - right - snap;
+                if inline_left + inline.mesh_bounds.left().min(0.0)
+                    >= at.x + title.size().x.max(title.mesh_bounds.right()) + 12.0 * s
                     && inline.size().y + 8.0 * s <= band.height()
                 {
                     let top = band.center().y - 0.5 * (inline.size().y + s);
@@ -3800,7 +3808,7 @@ mod row_renderer {
                 // Narrow / large-text fallback gets its own measure and
                 // never spends width from either the Edit control or a layout row.
                 let mut job = egui::text::LayoutJob::simple(value.to_owned(),
-                    font, ink, band.width().max(1.0));
+                    font, ink, (band.width() - 2.0 * snap).max(1.0));
                 job.wrap.max_rows = usize::MAX;
                 job.wrap.break_anywhere = true;
                 let galley = p.layout_job(job);
@@ -3817,6 +3825,42 @@ mod row_renderer {
                 p.galley(at, galley, steam_skin_settings::COLOR_SETTING_SECONDARY);
             }
             self.band
+        }
+    }
+
+    #[test]
+    fn automatic_layout_note_keeps_actual_ink_inside_fractional_clip() {
+        for density in [1.0, 1.25, 1.42, 1.5] {
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                let title = t!("Active Keyboards", @lang lang);
+                let note = t!("Automatic (language and input field)", @lang lang);
+                for (width, text) in [(904.5, 1.0), (318.0, 1.5)] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO,
+                            vec2(1920.0 / density, 1080.0 / density))),
+                        ..Default::default()
+                    };
+                    input.viewports.entry(egui::ViewportId::ROOT).or_default()
+                        .native_pixels_per_point = Some(density);
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let band = settings_paint::section_subheader_rect(
+                            pos2(365.21, 317.23), width, 1.0, false);
+                        KeyboardLayoutHeading::measure(ui.painter(), band, 1.0, text, title, note)
+                            .paint(ui.painter());
+                    });
+                    textures.finish(&mut out);
+                    let (ink, clip) = out.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.text() == note && !t.galley.elided =>
+                            Some((t.visual_bounding_rect(), shape.clip_rect)),
+                        _ => None,
+                    }).expect("the complete automatic note must be painted");
+                    assert!(ink.is_positive() && clip.contains_rect(ink),
+                        "density={density} width={width} note={note} ink={ink:?} clip={clip:?}");
+                }
+            }
         }
     }
 
@@ -5046,8 +5090,8 @@ mod row_renderer {
                 let page = Scope { owner: 1, login: 1, visit: i.saturating_sub(2) as u64 + 1, layer: Layer::Page };
                 reader::begin(ctx, true);
                 let lang = if value == "6.12.3" { zh } else { i18n::Lang::English };
-                let id = Id::unique(("bp-status", host::SYSTEM, label));
-                let scope = host::system_version_focus(Some(id), lang).then_some(page);
+                let id = Id::unique(("bp-status", SYSTEM, label));
+                let scope = system_version_focus(Some(id), lang).then_some(page);
                 reader::begin_layer(ctx, scope);
                 offer_system_device_version(ctx, id, system_device_version_label(label, lang),
                     active, row, clip, label, value);
