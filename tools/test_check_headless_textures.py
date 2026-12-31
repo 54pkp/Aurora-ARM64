@@ -1066,6 +1066,338 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(lint.main(["--root", str(sub), "--base", base, "--changed-only"]), 2)
 
+    def test_m29rs_wrong_context_finish_frame(self):
+        # (a) Exact template and proven-distinct Context variants.
+        template = """fn demo() {
+            let ctx = egui::Context::default();
+            let other = egui::Context::default();
+            let mut f = ctx.run_ui(input, paint);
+            crate::test_textures::finish_frame(&other, &mut f);
+        }"""
+        fs = findings(template)
+        self.assertEqual([(f.line, f.code) for f in fs], [(5, "wrong-context-finish")])
+        self.assertIn("frame from ctx finished on other", fs[0].detail)
+
+        for src in (
+            # Inline producer + end_pass + bare imported finish_frame + clone of wrong ctx
+            "use crate::test_textures::finish_frame; fn d() {"
+            "let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.end_pass(); finish_frame(&other, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "crate::test_textures::finish_frame(&other, &mut ctx.run_ui(input, paint)); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let other_clone = other.clone(); let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&other_clone, &mut f); }",
+            # Fresh local Context vs incoming parameter Context
+            "fn d(ctx: &egui::Context) { let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&other, &mut f); }",
+            "fn d(other: &egui::Context) { let ctx = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(other, &mut f); }",
+            # Shadowing ctx with a brand-new Context::default() after producing f
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let ctx = egui::Context::default();"
+            "crate::test_textures::finish_frame(&ctx, &mut f); }",
+            # Alias move of frame before finishing on wrong Context
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let f = ctx.run_ui(input, paint); let mut moved = f;"
+            "crate::test_textures::finish_frame(&other, &mut moved); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["wrong-context-finish"])
+
+    def test_m29rs_mixed_frame_cache_same_context_and_shared_cache(self):
+        # (b) Same Context finished via finish_frame then independent FrameTextures::default().
+        template = """fn demo() {
+            let ctx = egui::Context::default();
+            let mut f = ctx.run_ui(input, paint);
+            crate::test_textures::finish_frame(&ctx, &mut f);
+            let mut cache = crate::test_textures::FrameTextures::default();
+            let mut f2 = ctx.run_ui(input, paint);
+            cache.finish(&mut f2);
+        }"""
+        fs = findings(template)
+        self.assertEqual([(f.line, f.code) for f in fs], [(7, "mixed-frame-cache")])
+        self.assertIn("mixed finish_frame and cache", fs[0].detail)
+
+        for src in (
+            # with_frame after finish_frame
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&ctx, &mut f);"
+            "let mut cache = FrameTextures::default(); let mut f2 = ctx.end_pass();"
+            "cache.with_frame(&mut f2, |_, _| {}); }",
+            # Inline run_ui inside cache.finish after finish_frame
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&ctx, &mut f);"
+            "let mut cache = FrameTextures::default(); cache.finish(&mut ctx.run_ui(input, paint)); }",
+            # Reverse order: explicit cache first, then finish_frame
+            "fn d() { let ctx = egui::Context::default(); let mut cache = FrameTextures::default();"
+            "let mut f1 = ctx.run_ui(input, paint); cache.finish(&mut f1);"
+            "let mut f2 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f2); }",
+            # Reassigned frame variable
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&ctx, &mut f);"
+            "let mut cache = FrameTextures::default(); f = ctx.run_ui(input, paint); cache.finish(&mut f); }",
+            # Same Context through Context::clone() mixed with explicit cache
+            "fn d() { let ctx = egui::Context::default(); let clone = ctx.clone();"
+            "let mut f1 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f1);"
+            "let mut cache = FrameTextures::default(); let mut f2 = clone.run_ui(input, paint);"
+            "cache.finish(&mut f2); }",
+            # Two distinct explicit FrameTextures::default() caches on the same Context
+            "fn d() { let ctx = egui::Context::default();"
+            "let mut c1 = FrameTextures::default(); let mut f1 = ctx.run_ui(input, paint); c1.finish(&mut f1);"
+            "let mut c2 = FrameTextures::default(); let mut f2 = ctx.run_ui(input, paint); c2.finish(&mut f2); }",
+            # One explicit FrameTextures cache shared across two independent Context::default() instances
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut cache = FrameTextures::default();"
+            "let mut f1 = ctx.run_ui(input, paint); cache.finish(&mut f1);"
+            "let mut f2 = other.run_ui(input, paint); cache.finish(&mut f2); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["mixed-frame-cache"])
+
+    def test_m29rs_finish_frame_reentry_direct_and_indirect(self):
+        # (c) finish_frame reenters data_mut on the same Context inside a lock callback.
+        template = """fn demo() {
+            let ctx = egui::Context::default();
+            let mut f = ctx.run_ui(input, paint);
+            ctx.data_mut(|x| crate::test_textures::finish_frame(&ctx, &mut f));
+        }"""
+        fs = findings(template)
+        self.assertEqual([(f.line, f.code) for f in fs], [(4, "finish-frame-reentry")])
+        self.assertEqual(fs[0].detail, "ctx.data_mut(...) -> finish_frame(ctx, ...)")
+
+        for src in (
+            # Block closure, mut param, typed param, wildcard param, reader callbacks, other writers
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|mut x| { crate::test_textures::finish_frame(&ctx, &mut f); }); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|x: &mut egui::util::IdTypeMap| crate::test_textures::finish_frame(&ctx, &mut f)); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.memory_mut(|_| crate::test_textures::finish_frame(&ctx, &mut f)); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data(|_| crate::test_textures::finish_frame(&ctx, &mut f)); }",
+            # Bare imported finish_frame and ui.ctx() / ui.data_mut
+            "use crate::test_textures::finish_frame; fn d(ctx: &egui::Context, f: &mut egui::FullOutput) {"
+            "ctx.input(|_| finish_frame(ctx, f)); }",
+            "use egui::Ui; fn d(ui: &Ui, f: &mut egui::FullOutput) {"
+            "ui.ctx().data_mut(|_| crate::test_textures::finish_frame(ui.ctx(), f)); }",
+            "use egui::Ui; fn d(ui: &Ui, f: &mut egui::FullOutput) {"
+            "ui.data_mut(|_| crate::test_textures::finish_frame(ui.ctx(), f)); }",
+            # Same-file indirect helper calling finish_frame
+            "fn flush(ctx: &egui::Context, f: &mut egui::FullOutput) {"
+            "crate::test_textures::finish_frame(ctx, f); }"
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|_| flush(&ctx, &mut f)); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["finish-frame-reentry"])
+
+        # Qualified test_textures::finish_frame without run_ui/end_pass still triggers HINT scan.
+        found, frames = lint.scan_text(
+            FILE,
+            "fn d(ctx: &egui::Context, f: &mut egui::FullOutput) {"
+            "ctx.data_mut(|_| crate::test_textures::finish_frame(ctx, f)); }",
+        )
+        self.assertEqual(([f.code for f in found], frames), (["finish-frame-reentry"], 0))
+
+    def test_m29rs_unconsumed_clone_before_finish(self):
+        # (d) Cloning FullOutput or TexturesDelta before consuming original leaves an unconsumed copy.
+        template_full = """fn demo() {
+            let ctx = egui::Context::default();
+            let mut f = ctx.run_ui(input, paint);
+            let b = f.clone();
+            crate::test_textures::finish_frame(&ctx, &mut f);
+        }"""
+        template_delta = """fn demo() {
+            let ctx = egui::Context::default();
+            let mut f = ctx.run_ui(input, paint);
+            let bad = f.textures_delta.clone();
+            crate::test_textures::finish_frame(&ctx, &mut f);
+        }"""
+        self.assertEqual([(f.line, f.code) for f in findings(template_full)], [(4, "unconsumed-clone")])
+        self.assertEqual([(f.line, f.code) for f in findings(template_delta)], [(4, "unconsumed-clone")])
+
+        for src in (
+            # Shapes-only use of cloned FullOutput, explicit discard, wildcard, statement, qualified Clone
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let b = f.clone(); assert!(!b.shapes.is_empty()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let _ = f.clone(); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "drop(f.clone()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "std::mem::forget(f.clone()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let shapes = f.clone().shapes; crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let _ = f.textures_delta.clone(); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "drop(f.textures_delta.clone()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let mut bad = f.textures_delta.clone(); bad.clear(); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let b = egui::FullOutput::clone(&f); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let bad = egui::TexturesDelta::clone(&f.textures_delta); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let f = ctx.run_ui(input, paint);"
+            "let mut alias = f; let b = alias.clone(); crate::test_textures::finish_frame(&ctx, &mut alias); }",
+        ):
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), ["unconsumed-clone"])
+
+    def test_m29rs_negative_controls_no_false_positives(self):
+        controls = [
+            # Legal Context::clone() across run_ui / finish_frame / FrameTextures
+            "fn d() { let ctx = egui::Context::default(); let c = ctx.clone();"
+            "let mut f1 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&c, &mut f1);"
+            "let mut f2 = c.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f2); }",
+            "fn d() { let ctx = egui::Context::default(); let c = egui::Context::clone(&ctx);"
+            "let mut f1 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx.clone(), &mut f1);"
+            "let mut f2 = c.run_ui(input, paint); crate::test_textures::finish_frame(&c, &mut f2); }",
+            "fn d() { let ctx = egui::Context::default(); let c = ctx.clone();"
+            "let mut cache = FrameTextures::default();"
+            "let mut f1 = ctx.run_ui(input, paint); cache.finish(&mut f1);"
+            "let mut f2 = c.run_ui(input, paint); cache.finish(&mut f2); }",
+            # Shadowing and fresh ctx
+            "fn d() { let ctx = egui::Context::default();"
+            "let mut f1 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f1);"
+            "let ctx = egui::Context::default(); let mut cache = FrameTextures::default();"
+            "let mut f2 = ctx.run_ui(input, paint); cache.finish(&mut f2); }",
+            "fn d() { let mut ctx = egui::Context::default();"
+            "let mut f1 = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f1);"
+            "ctx = egui::Context::default(); let mut cache = FrameTextures::default();"
+            "let mut f2 = ctx.run_ui(input, paint); cache.finish(&mut f2); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|ctx| crate::test_textures::finish_frame(&ctx, &mut f)); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint);"
+            "{ let other = ctx.clone(); crate::test_textures::finish_frame(&other, &mut f); } }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f);"
+            "with_other_ctx(|ctx| { let mut cache = FrameTextures::default();"
+            "let mut f2 = ctx.run_ui(input, paint); cache.finish(&mut f2); }); }",
+            # Different Context inside data_mut callback, deferred closure, and post-callback finish
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = other.run_ui(input, paint);"
+            "ctx.data_mut(|_| crate::test_textures::finish_frame(&other, &mut f)); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|_| later(|| crate::test_textures::finish_frame(&ctx, &mut f))); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "ctx.data_mut(|d| d.insert_temp(key, 1)); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            # Clone AFTER consumption, non-delta field clone, and consumed/transferred clones
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(&ctx, &mut f);"
+            "let b = f.clone(); let ok = f.textures_delta.clone(); let _ = (b, ok); }",
+            "fn d() { let ctx = egui::Context::default(); let mut cache = FrameTextures::default();"
+            "let mut f = ctx.run_ui(input, paint); cache.finish(&mut f); let b = f.clone(); let _ = b; }",
+            "fn d() { let ctx = egui::Context::default(); let mut cache = FrameTextures::default();"
+            "let mut f = ctx.run_ui(input, paint); cache.with_frame(&mut f, |_, _| {}); let b = f.clone(); let _ = b; }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let shapes = f.shapes.clone(); crate::test_textures::finish_frame(&ctx, &mut f); let _ = shapes; }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let mut b = f.clone(); crate::test_textures::finish_frame(&ctx, &mut f);"
+            "let mut cache = FrameTextures::default(); cache.finish(&mut b); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "let delta = f.textures_delta.clone(); renderer.upload(delta);"
+            "crate::test_textures::finish_frame(&ctx, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut f = ctx.run_ui(input, paint);"
+            "renderer.submit(f.clone()); crate::test_textures::finish_frame(&ctx, &mut f); }",
+            # Explicit two caches for two independent Contexts (and finish_frame + cache on distinct Contexts)
+            "fn d() { let ctx1 = egui::Context::default(); let ctx2 = egui::Context::default();"
+            "let mut c1 = FrameTextures::default(); let mut c2 = FrameTextures::default();"
+            "let mut f1 = ctx1.run_ui(input, paint); c1.finish(&mut f1);"
+            "let mut f2 = ctx2.run_ui(input, paint); c2.finish(&mut f2); }",
+            "fn d() { let ctx1 = egui::Context::default(); let ctx2 = egui::Context::default();"
+            "let mut f1 = ctx1.run_ui(input, paint); crate::test_textures::finish_frame(&ctx1, &mut f1);"
+            "let mut c2 = FrameTextures::default();"
+            "let mut f2 = ctx2.run_ui(input, paint); c2.finish(&mut f2); }",
+            # Mutually exclusive branches & early return
+            "fn d(use_cache: bool) { let ctx = egui::Context::default();"
+            "if use_cache { let mut c = FrameTextures::default(); let mut f = ctx.run_ui(input, paint); c.finish(&mut f); }"
+            "else { let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f); } }",
+            "fn d(mode: u8) { let ctx = egui::Context::default(); let mut c = FrameTextures::default();"
+            "match mode { 0 => { let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f); }"
+            "_ => { let mut f = ctx.run_ui(input, paint); c.finish(&mut f); } } }",
+            "fn d(early: bool) { let ctx = egui::Context::default();"
+            "if early { let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f); return; }"
+            "let mut c = FrameTextures::default(); let mut f2 = ctx.run_ui(input, paint); c.finish(&mut f2); }",
+            # Unproved aliases / foreign finish_frame / foreign Context / swap / macros
+            "fn d(a: &egui::Context, b: &egui::Context) { let mut f = a.run_ui(input, paint);"
+            "crate::test_textures::finish_frame(b, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let alias: egui::Context = clone_helper(&ctx);"
+            "let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&alias, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let mut c1 = FrameTextures::default();"
+            "let mut c2 = FrameTextures::default(); let mut f1 = ctx.run_ui(input, paint); c1.finish(&mut f1);"
+            "std::mem::swap(&mut c1, &mut c2); let mut f2 = ctx.run_ui(input, paint); c2.finish(&mut f2); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint); odin_boot_net::finish_frame(&other, &mut f); }",
+            "fn d(ctx: &egui::Context, n: &mut usize) { ctx.data_mut(|_| finish_frame(ctx, n)); }",
+            "use foreign::Context; fn d() { let ctx = Context::default(); let other = Context::default();"
+            "let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&other, &mut f); }",
+            "fn d() { let ctx = egui::Context::default(); let other = egui::Context::default();"
+            "let mut f = ctx.run_ui(input, paint); crate::test_textures::finish_frame(&ctx, &mut f);"
+            "quote!(crate::test_textures::finish_frame(&other, &mut f)); }",
+        ]
+        for src in controls:
+            with self.subTest(src=src):
+                self.assertEqual(codes(src), [])
+
+    def test_m29rs_cli_base_delta_and_fingerprint_stability(self):
+        old = (
+            "fn base_cases() {\n"
+            "    let ctx = egui::Context::default();\n"
+            "    let other = egui::Context::default();\n"
+            "    let mut f = ctx.run_ui(input, paint);\n"
+            "    crate::test_textures::finish_frame(&other, &mut f);\n"
+            "    ctx.end_pass();\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory(prefix="m29rs-delta-") as tmp:
+            root = Path(tmp)
+            f = root / FILE
+            f.parent.mkdir(parents=True)
+            f.write_text(old, encoding="utf-8")
+            env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+            def git(*args):
+                return subprocess.check_output(["git", "-C", str(root), *args], env=env).decode().strip()
+            git("init", "-q")
+            git("add", FILE)
+            git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+            args = ["--root", str(root), "--base", git("rev-parse", "HEAD"), "--changed-only"]
+            # Line shift only -> 0 new violations
+            f.write_text("// shifted\n" + old, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(args), 0)
+            self.assertIn("0 new violations", out.getvalue())
+            # Add new (b) + (c) + (d) violations -> 3 new violations
+            added_src = old.replace(
+                "    ctx.end_pass();\n",
+                "    ctx.end_pass();\n"
+                "    let mut g = ctx.run_ui(input, paint);\n"
+                "    let b = g.clone();\n"
+                "    ctx.data_mut(|_| crate::test_textures::finish_frame(&ctx, &mut g));\n"
+                "    let mut cache = FrameTextures::default();\n"
+                "    let mut h = ctx.run_ui(input, paint);\n"
+                "    cache.finish(&mut h);\n",
+            )
+            f.write_text(added_src, encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(args), 1)
+            text = out.getvalue()
+            self.assertIn("3 new violations", text)
+            self.assertIn("unconsumed-clone", text)
+            self.assertIn("finish-frame-reentry", text)
+            self.assertIn("mixed-frame-cache", text)
+            # Full scan still reports original debt (wrong-context-finish + discarded-call) too.
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(lint.main(["--root", str(root)]), 1)
+            full_text = out.getvalue()
+            self.assertIn("wrong-context-finish", full_text)
+            self.assertIn("discarded-call", full_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
