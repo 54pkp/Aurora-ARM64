@@ -436,31 +436,45 @@ mod tests {
         assert_eq!((damage.committed_frames,damage.suppressed_frames),(5,4));
     }
 
-    #[test]
-    fn texture_operations_and_callbacks_always_reach_renderer() {
-        let mut d = Damage::default();
-        let mut t = TexturesDelta::default();
-        assert!(d.prepare(square(), 1., &t, None, true).is_some());
-        t.push(
-            TextureId::default(),
+    fn upload_pixel(output: &mut egui::FullOutput, id: TextureId, pixel: Color32) {
+        output.textures_delta.push(
+            id,
             egui::epaint::ImageDelta::full(
-                egui::ColorImage::filled([1, 1], Color32::WHITE),
+                egui::ColorImage::filled([1, 1], pixel),
                 egui::TextureOptions::NEAREST,
             ),
         );
-        assert!(d.prepare(square(), 1., &t, None, true).is_some());
-        t.set.clear();
-        t.free(TextureId::default());
-        assert!(d.prepare(square(), 1., &t, None, true).is_some());
-        t.free.clear();
-        assert!(d.prepare(square(), 1., &t, None, true).is_some());
+    }
+
+    #[test]
+    fn texture_operations_and_callbacks_always_reach_renderer() {
+        let mut d = Damage::default();
+        let clean = TexturesDelta::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut output = egui::FullOutput::default();
+        let id = TextureId::default();
+
+        assert!(d.prepare(square(), 1., &clean, None, true).is_some());
+        upload_pixel(&mut output, id, Color32::WHITE);
+        textures.with_frame(&mut output, |frame, out| {
+            assert!(d.prepare(square(), 1., &out.textures_delta, None, true).is_some());
+            assert_eq!(frame.image(id).unwrap().pixels.as_slice(), &[Color32::WHITE]);
+        });
+        output.textures_delta.free(id);
+        textures.with_frame(&mut output, |frame, out| {
+            assert!(d.prepare(square(), 1., &out.textures_delta, None, true).is_some());
+            assert_eq!(frame.image(id).unwrap().pixels.as_slice(), &[Color32::WHITE]);
+        });
+        assert!(textures.image(id).is_none());
+
+        assert!(d.prepare(square(), 1., &clean, None, true).is_some());
         let mut cb = square();
         cb[0].primitive = Primitive::Callback(egui::PaintCallback {
             rect: cb[0].clip_rect,
             callback: Arc::new(()),
         });
-        assert!(d.prepare(cb.clone(), 1., &t, None, true).is_some());
-        assert!(d.prepare(cb, 1., &t, None, true).is_some());
+        assert!(d.prepare(cb.clone(), 1., &clean, None, true).is_some());
+        assert!(d.prepare(cb, 1., &clean, None, true).is_some());
         assert!(d.last.is_none());
     }
 
@@ -468,35 +482,44 @@ mod tests {
     fn w52_idle_scene_does_not_resubmit_after_unpainted_art_is_freed() {
         let mut d = Damage::default();
         let clean = TexturesDelta::default();
-        let mut frees = TexturesDelta::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut output = egui::FullOutput::default();
         let label = Some("library");
         let viewed = |right: f32| {
             let mut scene = square();
             scene[0].clip_rect.max.x = right;
             scene
         };
+        let referenced = TextureId::default();
+        let offscreen = [TextureId::Managed(42), TextureId::Managed(43)];
+        upload_pixel(&mut output, referenced, Color32::WHITE);
+        upload_pixel(&mut output, offscreen[0], Color32::RED);
+        upload_pixel(&mut output, offscreen[1], Color32::BLUE);
+        textures.finish(&mut output);
         assert!(d.prepare(viewed(32.0), 1.5, &clean, label, true).is_some());
 
         // A scroll tail and expiry of an offscreen managed image share the
         // submission. Its free must reach the painter even if the geometry
         // doesn't change, but must not force another idle buffer afterwards.
-        frees.free(TextureId::Managed(42));
-        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
-        frees.clear();
-        assert!(submitted);
-        assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_none());
-        frees.free(TextureId::Managed(43));
-        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
-        frees.clear();
-        assert!(submitted);
-        assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_none());
+        for (id, pixel) in offscreen.into_iter().zip([Color32::RED, Color32::BLUE]) {
+            output.textures_delta.free(id);
+            textures.with_frame(&mut output, |frame, out| {
+                assert!(d.prepare(viewed(31.0), 1.5, &out.textures_delta, label, true).is_some());
+                assert_eq!(frame.image(id).unwrap().pixels.as_slice(), &[pixel]);
+                assert_eq!(frame.image(referenced).unwrap().pixels.as_slice(), &[Color32::WHITE]);
+            });
+            assert!(textures.image(id).is_none());
+            assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_none());
+        }
 
         // When the painter frees a referenced texture, the next identical
         // mesh no longer draws it; clearing the old pixels needs a buffer.
-        frees.free(TextureId::default());
-        let submitted = d.prepare(viewed(31.0), 1.5, &frees, label, true).is_some();
-        frees.clear();
-        assert!(submitted);
+        output.textures_delta.free(referenced);
+        textures.with_frame(&mut output, |frame, out| {
+            assert!(d.prepare(viewed(31.0), 1.5, &out.textures_delta, label, true).is_some());
+            assert_eq!(frame.image(referenced).unwrap().pixels.as_slice(), &[Color32::WHITE]);
+        });
+        assert!(textures.image(referenced).is_none());
         assert!(d.prepare(viewed(31.0), 1.5, &clean, label, true).is_some());
         assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_some());
 
@@ -507,42 +530,74 @@ mod tests {
         assert!(slot && dirty);
         assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_some());
         assert!(d.prepare(viewed(30.0), 1.5, &clean, label, true).is_none());
+        assert_eq!((d.committed_frames, d.suppressed_frames), (8, 3));
     }
 
     #[test]
     fn w52_texture_free_retention_proof_is_bounded_and_managed_only() {
         let scene = square();
-        let mut frees = TexturesDelta::default();
-        for id in 1..=MAX_COMPARABLE_TEXTURE_FREES as u64 {
-            frees.free(TextureId::Managed(id));
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let extra = TextureId::Managed(42);
+        let external = TextureId::User(42);
+
+        // Prepare the actual resident pixels in a distinct upload frame; the
+        // comparisons must receive the original free-only batches.
+        let mut upload = egui::FullOutput::default();
+        upload_pixel(&mut upload, TextureId::Managed(1), Color32::RED);
+        upload_pixel(&mut upload, extra, Color32::BLUE);
+        upload_pixel(&mut upload, external, Color32::GREEN);
+        textures.finish(&mut upload);
+        let mut bounded = egui::FullOutput::default();
+        for id in (1..=MAX_COMPARABLE_TEXTURE_FREES as u64).map(TextureId::Managed) {
+            bounded.textures_delta.free(id);
         }
-        let bounded = comparable(&scene, &frees);
-        frees.free(TextureId::Managed(42));
-        let too_many = comparable(&scene, &frees);
-        frees.clear();
-        assert!(bounded && !too_many);
+        textures.with_frame(&mut bounded, |frame, out| {
+            assert_eq!(out.textures_delta.free.len(), MAX_COMPARABLE_TEXTURE_FREES);
+            assert!(comparable(&scene, &out.textures_delta));
+            assert_eq!(frame.image(TextureId::Managed(1)).unwrap().pixels.as_slice(), &[Color32::RED]);
+        });
+        assert!(textures.image(TextureId::Managed(1)).is_none());
+        let mut too_many = egui::FullOutput::default();
+        for id in (1..=MAX_COMPARABLE_TEXTURE_FREES as u64).map(TextureId::Managed) {
+            too_many.textures_delta.free(id);
+        }
+        too_many.textures_delta.free(extra);
+        textures.with_frame(&mut too_many, |frame, out| {
+            assert_eq!(out.textures_delta.free.len(), MAX_COMPARABLE_TEXTURE_FREES + 1);
+            assert!(!comparable(&scene, &out.textures_delta));
+            assert_eq!(frame.image(extra).unwrap().pixels.as_slice(), &[Color32::BLUE]);
+        });
+        assert!(textures.image(extra).is_none());
 
-        frees.free(TextureId::User(42));
-        let external_free = comparable(&scene, &frees);
-        frees.clear();
-        assert!(!external_free);
+        let mut external_free = egui::FullOutput::default();
+        external_free.textures_delta.free(external);
+        textures.with_frame(&mut external_free, |frame, out| {
+            assert!(!comparable(&scene, &out.textures_delta));
+            assert_eq!(frame.image(external).unwrap().pixels.as_slice(), &[Color32::GREEN]);
+        });
+        assert!(textures.image(external).is_none());
 
-        frees.free.reserve(128);
-        frees.free(TextureId::Managed(42));
-        let sparse_table = comparable(&scene, &frees);
-        frees.clear();
-        assert!(!sparse_table);
+        let mut sparse = egui::FullOutput::default();
+        sparse.textures_delta.free.reserve(128);
+        sparse.textures_delta.free(extra);
+        textures.with_frame(&mut sparse, |_, out| {
+            assert_eq!(out.textures_delta.free.len(), 1);
+            assert!(out.textures_delta.free.capacity() > 4 * MAX_COMPARABLE_TEXTURE_FREES);
+            assert!(!comparable(&scene, &out.textures_delta));
+        });
+
         // Use a fresh small delta to isolate the external-mesh check.
-        let mut frees = TexturesDelta::default();
         let mut externally_owned = scene;
         let Primitive::Mesh(mesh) = &mut externally_owned[0].primitive else {
             unreachable!()
         };
         mesh.texture_id = TextureId::User(7);
-        frees.free(TextureId::Managed(42));
-        let external_mesh = comparable(&externally_owned, &frees);
-        frees.clear();
-        assert!(!external_mesh);
+        let mut external_mesh = egui::FullOutput::default();
+        external_mesh.textures_delta.free(extra);
+        textures.with_frame(&mut external_mesh, |_, out| {
+            assert!(out.textures_delta.free.capacity() <= 4 * MAX_COMPARABLE_TEXTURE_FREES);
+            assert!(!comparable(&externally_owned, &out.textures_delta));
+        });
     }
 
     #[test]
