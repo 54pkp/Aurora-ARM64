@@ -424,6 +424,8 @@ pub struct TargetSwitchGuard {
     state: TargetSwitchState,
     on_restore: Option<RestoreHook>,
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub(super) wake: Option<super::plumber::GameTargetWake>,
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     trial: Option<std::sync::Arc<std::sync::Mutex<Option<RestoreHook>>>>,
 }
 
@@ -544,9 +546,36 @@ impl TargetSwitchGuard {
             state: TargetSwitchState::Active,
             on_restore,
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            wake: None,
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             trial: None,
         }
     }
+
+    pub(super) fn is_trial(&self) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { self.trial.is_some() }
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+        { false }
+    }
+
+    // Timer and UI share exactly one restore. Hold the lock through dispatch:
+    // the next game's FIFO fence must include a timer which already won the race.
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn into_trial(&mut self) -> std::sync::Arc<std::sync::Mutex<Option<RestoreHook>>> {
+        self.wake = None;
+        let restore = std::sync::Arc::new(std::sync::Mutex::new(self.on_restore.take()));
+        let timer = restore.clone();
+        self.on_restore = Some(Box::new(move |p, previous| {
+            let mut once = restore.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(job) = once.take() { job(p, previous); }
+        }));
+        self.trial = Some(timer.clone());
+        timer
+    }
+
+    #[cfg(all(test, target_os = "linux", target_arch = "aarch64"))]
+    pub(super) fn mark_trial_for_test(&mut self) { self.into_trial(); }
 
     /// Composite device object path guarded by this instance.
     #[cfg(test)]
@@ -593,6 +622,8 @@ impl TargetSwitchGuard {
     fn restore_if_active(&mut self) {
         if self.state == TargetSwitchState::Active {
             self.state = TargetSwitchState::Restored;
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if let Some(wake) = &self.wake { wake.cancel(); }
             if let Some(hook) = self.on_restore.take() {
                 hook(&self.composite_path, &self.previous_targets);
             }
@@ -684,7 +715,7 @@ fn target_evidence_fresh(observed: Option<std::time::Instant>, now: std::time::I
 pub(crate) mod diagnostics {
     use super::*;
     use crate::bigpicture::{BigPicture, Playback};
-    use std::sync::{Arc, Mutex, OnceLock};
+    use std::sync::{Mutex, OnceLock};
     use std::time::{Duration, Instant};
 
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -872,9 +903,9 @@ pub(crate) mod diagnostics {
             .is_some_and(|h| h.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
     pub(crate) fn begin(bp: &mut BigPicture, target: ArmadaControllerTarget, ctx: &egui::Context) -> bool {
-        if !super::super::odin_session_active() || !target.supports_gyro() || bp.in_game()
+        if !super::super::odin_session_active() || !bp.active || bp.odin.paused || !target.supports_gyro() || bp.in_game()
             || bp.playback != Playback::Idle || bp.odin.game != Playback::Idle || active(bp) { return false; }
-        if bp.odin.target_guard.as_ref().is_some_and(|g| g.trial.is_none()) { return false; }
+        if bp.odin.target_guard.as_ref().is_some_and(|g| !g.is_trial()) { return false; }
         let original = {
             let c = cache().lock().unwrap_or_else(|e| e.into_inner());
             if c.wake_epoch != crate::odin_resume::recovery::global_wake_epoch() || c.pending
@@ -885,19 +916,13 @@ pub(crate) mod diagnostics {
         let mut g = super::super::plumber::apply_virtual_controller_target(target);
         // Restore exactly what the real composite was using, not a built-in default.
         g.previous_targets = original.clone();
-        let restore = Arc::new(Mutex::new(g.on_restore.take()));
-        let parent = restore.clone();
-        g.on_restore = Some(Box::new(move |p, previous| {
-            // Hold this lock through dispatch so game launch's FIFO fence also covers a racing timer.
-            let mut once = parent.lock().unwrap_or_else(|e|e.into_inner());
-            if let Some(job) = once.take() { job(p, previous); }
-        }));
-        g.trial = Some(restore.clone());
+        let restore = g.into_trial();
         let ctx = ctx.clone();
         if std::thread::Builder::new().name("odin-diag-restore".into()).spawn(move || {
             std::thread::sleep(Duration::from_secs(30));
             let mut once = restore.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(job) = once.take() { job(DEFAULT_COMPOSITE_DEVICE_PATH, &original); }
+            let Some(job) = once.take() else { return; };
+            job(DEFAULT_COMPOSITE_DEVICE_PATH, &original);
             drop(once); invalidate(); ctx.request_repaint();
         }).is_err() { drop(g); invalidate(); return false; }
         // Existing game transitions drop this exact guard BEFORE the next game switch.
@@ -906,9 +931,7 @@ pub(crate) mod diagnostics {
         true
     }
     pub(crate) fn finish(bp: &mut BigPicture) {
-        if bp.odin.target_guard.as_ref().is_some_and(|g| g.trial.is_some()) {
-            drop(bp.odin.target_guard.take()); invalidate();
-        }
+        bp.odin.retire_trial();
     }
 }
 
@@ -916,6 +939,30 @@ pub(crate) mod diagnostics {
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn w53_trial_drop_and_timer_share_exactly_one_restore() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for timer_first in [false, true] {
+            let count = Arc::new(AtomicUsize::new(0));
+            let restored = count.clone();
+            let mut guard = TargetSwitchGuard::with_restore_hook("/test", ["xb360"],
+                ArmadaControllerTarget::Ds5, move |_, original| {
+                    assert_eq!(original, &["xb360".to_owned()]);
+                    restored.fetch_add(1, Ordering::SeqCst);
+                });
+            let timer = guard.into_trial();
+            let fire = || {
+                let mut once = timer.lock().unwrap();
+                if let Some(job) = once.take() { job("/test", &["xb360".into()]); }
+            };
+            if timer_first { fire(); }
+            drop(guard);
+            fire();
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+    }
 
     #[test]
     fn observed_target_generation_counts_real_changes_only() {

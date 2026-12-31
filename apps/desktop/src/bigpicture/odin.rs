@@ -596,6 +596,8 @@ pub(super) struct GameMenu {
     screenshot_queue: Vec<Option<crate::overlay::shot_route::PadStamp>>,
     target_guard: Option<controller_target::TargetSwitchGuard>,
     target_ready: Option<mpsc::Receiver<()>>,
+    // Stamp on the suspend edge: the wake callback can run before another UI frame.
+    target_wake_owner: Option<Playback>,
     drawer: Option<Drawer>,
     toast_layer: Option<ToastOverlay>,
     notice_clock: Option<NoticeClock>,
@@ -1675,7 +1677,35 @@ impl GameMenu {
         }
     }
 
+    fn retire_trial(&mut self) {
+        if self.target_guard.as_ref().is_some_and(|g| g.is_trial()) {
+            drop(self.target_guard.take());
+            controller_target::diagnostics::invalidate();
+        }
+    }
+
+    fn sync_target_owner(&mut self, target: Playback, active: bool) {
+        if target == Playback::Idle {
+            if !active || self.paused { self.retire_trial(); }
+            if self.target_guard.as_ref().is_some_and(|g| !g.is_trial()) { self.target_guard = None; }
+        }
+        if self.game != target || target == Playback::Idle { self.target_wake_owner = None; }
+    }
+
+    fn release_target_for_launch(&mut self) {
+        self.retire_trial();
+        self.target_guard = None; // restore old game after bridge pause, before new apply/fence
+    }
+
+    fn take_target_wake(&mut self, target: Playback) -> bool {
+        !self.paused && self.target_wake_owner.take().is_some_and(|owner|
+            owner != Playback::Idle && owner == target && owner == self.game)
+    }
+
     pub(super) fn close_for_account_change(&mut self) {
+        self.target_wake_owner = None;
+        if let Some(wake) = self.target_guard.as_ref().and_then(|g| g.wake.as_ref()) { wake.cancel(); }
+        self.retire_trial();
         self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
@@ -1717,6 +1747,13 @@ impl GameMenu {
         self.game_scaling.revoke();
         self.clear_recovery();
         self.overlay_debounce = ChordDebouncer::default();
+        if preparing {
+            self.retire_trial();
+            if let Some(wake) = self.target_guard.as_ref().and_then(|g| g.wake.as_ref()) {
+                wake.cancel(); // invalidate a slow job from an earlier wake
+                if !self.paused && self.game != Playback::Idle { self.target_wake_owner = Some(self.game); }
+            }
+        }
         self.paused = preparing;
         if preparing {
             self.warm = None;
@@ -1738,7 +1775,8 @@ impl GameMenu {
         }
         if let Some(bridge) = &mut self.controller {
             // Re-open input only after the old surface is gone.
-            bridge.invalidate(preparing || self.drawer.is_some());
+            bridge.invalidate(preparing || self.drawer.is_some()
+                || self.target_wake_owner.is_some() || self.target_ready.is_some());
         }
     }
 
@@ -1936,6 +1974,7 @@ struct Drawer {
     sheet: Box<BigPicture>,
     qa_qam: qa_state::LayerQam,
     keyboard_focus: Option<bool>,
+    keyboard_withdrawn: bool,
     navigation: Option<odin_layer::Navigation>,
     navigation_owner: Option<KeyboardOwner>,
     shortcut_battery: Option<ShortcutBatteryVisit>,
@@ -2105,6 +2144,75 @@ impl Drawer {
     fn shields_native_decky_edges(&mut self) -> bool {
         self.native_decky_input.blocked() || self.native_web_exclusive
             || self.sheet.quick_access.as_mut().is_some_and(quick_access::QuickAccess::native_web_input_present)
+    }
+
+    /// Called only for the compositor's KeyboardFocus message. A withdrawn
+    /// keyboard is not a loss of the pad-driven exclusive layer.
+    fn keyboard_focus_changed(&mut self, focus: Option<bool>, main: &Context, seat: Option<&Context>,
+        state: &client::State, now: Instant) -> Option<game_keyboard::SteamworksTextReply> {
+        let withdrawn = self.keyboard_focus == Some(true) && focus.is_none();
+        if focus == Some(true) { self.keyboard_withdrawn = false; }
+        if withdrawn {
+            self.keyboard_withdrawn = true;
+            // The retired wl_keyboard cannot deliver its final releases. Do
+            // not synthesize them as clicks or replay queued edges on the parent.
+            self.retire_decky_seat_epoch(now);
+            self.clear_keyboard_epoch_queue();
+            super::input::revoke_voice_input(main);
+        }
+        if self.keyboard_focus != focus {
+            self.keyboard_focus = focus;
+            self.dirty = true;
+            if withdrawn || focus == Some(false) {
+                self.events.clear();
+                if let Some(ctx) = seat {
+                    retire_native_seat_input(ctx, now.saturating_duration_since(self.started).as_secs_f64());
+                }
+            }
+        }
+        let mut reply = None;
+        // Text-input-v3 editors and granted navigation have their own focus.
+        if !self.closing && self.editor.is_none()
+            && !self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
+        {
+            if focus == Some(false) {
+                super::input::revoke_voice_input(main);
+                self.clear_keyboard_epoch_queue();
+                self.qa_qam.clear();
+                reply = self.close(None);
+            }
+            if let Some(qa) = &mut self.sheet.quick_access {
+                qa.system_focus(focus != Some(false));
+            }
+            if focus != Some(true) && self.sheet.guard_decky(false, state) {
+                self.fresh_queued_direction = None;
+                self.keys.clear();
+                self.events.clear();
+                self.pending_since = None;
+            }
+            self.dirty = true;
+        }
+        reply
+    }
+
+    fn accepts_seat_event(&self, event: &egui::Event) -> bool {
+        // wl_keyboard gives physical_key; the still-live navigation protocol
+        // sends physical_key=None. Do not strand pad-only QAM navigation.
+        !self.keyboard_withdrawn || !matches!(event, egui::Event::Key { physical_key: Some(_), .. })
+    }
+
+    fn clear_keyboard_epoch_queue(&mut self) {
+        self.events.clear();
+        self.fresh_queued_direction = None;
+        self.keys.clear();
+        self.fresh_unbridged_direction = None;
+        self.unbridged_presses.clear();
+        self.pending_since = None;
+        self.cancel_native_pad();
+    }
+
+    fn note_decky_return(drain: &mut input::NativeDeckyInputDrain, returned: bool, now: Instant) {
+        if returned { drain.arm(now); }
     }
 
     fn retire_decky_seat_epoch(&mut self, now: Instant) {
@@ -2516,6 +2624,7 @@ impl Drawer {
             sheet: Box::new(BigPicture::game_drawer()),
             qa_qam: Default::default(),
             keyboard_focus: None,
+            keyboard_withdrawn: false,
             keyboard_owner: keyboard.as_ref().map(|_| Self::keyboard_epoch(app)),
             sound_owner: None,
             keyboard_open_sound: keyboard.is_some(),
@@ -2767,45 +2876,10 @@ impl Drawer {
                 }
                 Ok(Message::KeyboardFocus(focus)) => {
                     if focus != Some(true) { media.clear(); }
-                    if self.keyboard_focus != focus {
-                        self.keyboard_focus = focus;
-                        self.dirty = true;
-                        if focus == Some(false) {
-                            self.events.clear();
-                            if let Some(rt) = &self.runtime {
-                                retire_native_seat_input(&rt.ctx, self.started.elapsed().as_secs_f64());
-                            }
-                        }
-                    }
-                    // The game text editor intentionally leaves focus with
-                    // the game and uses text-input-v3 activation instead.
-                    if !self.closing && self.editor.is_none()
-                        && !self.navigation.as_ref().is_some_and(odin_layer::Navigation::granted)
-                    {
-                        if focus == Some(false) {
-                            super::input::revoke_voice_input(main);
-                            self.events.clear();
-                            self.fresh_queued_direction = None;
-                            self.keys.clear();
-                            self.fresh_unbridged_direction = None;
-                            self.unbridged_presses.clear();
-                            self.pending_since=None;
-                            self.cancel_native_pad();
-                            self.qa_qam.clear();
-                            // The exclusive seat really left; don't re-arm
-                            // the retired generation on a later focus gain.
-                            if let Some(reply)=self.close(None) {send_steamworks_text_reply(&app.client,reply);}
-                        }
-                        if let Some(qa) = &mut self.sheet.quick_access {
-                            qa.system_focus(focus != Some(false));
-                        }
-                        if focus != Some(true) && self.sheet.guard_decky(false, &app.state) {
-                            self.fresh_queued_direction = None;
-                            self.keys.clear();
-                            self.events.clear();
-                            self.pending_since = None;
-                        }
-                        self.dirty = true;
+                    let seat = self.runtime.as_ref().map(|rt| rt.ctx.clone());
+                    if let Some(reply) = self.keyboard_focus_changed(focus, main, seat.as_ref(),
+                        &app.state, Instant::now()) {
+                        send_steamworks_text_reply(&app.client, reply);
                     }
                 }
                 Ok(Message::MediaKey(epoch, wake, ticket)) if self.input_epoch != 0 && epoch == self.input_epoch
@@ -2814,7 +2888,8 @@ impl Drawer {
                     && crate::odin_resume::Input::queued_native_edge_current(main, wake) => {
                     media.push((wake, ticket));
                 }
-                Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch => {
+                Ok(Message::InputStamped(epoch, e)) if self.input_epoch != 0 && epoch == self.input_epoch
+                    && self.accepts_seat_event(&e) => {
                     let battery_edge = matches!(&e, egui::Event::Key {
                         key: egui::Key::Enter | egui::Key::Escape, pressed: true, repeat: false, ..
                     });
@@ -3333,9 +3408,7 @@ impl Drawer {
                                 };
                                 quick_access::app_volume_target::stamp_gain_direction(ui.ctx(), delta);
                             }
-                            if qa.take_native_decky_returned() {
-                                self.native_decky_input.arm(shield_now);
-                            }
+                            Self::note_decky_return(&mut self.native_decky_input, qa.take_native_decky_returned(), shield_now);
                             // Body controls own their accepted A/Back/focus
                             // sound. Only a real rail switch needs our cue.
                             if qa.section != before {
@@ -3425,9 +3498,8 @@ impl Drawer {
                 quick_access::perf_profile::finish_native_refresh_retry_frame(ui.ctx(),
                     sound_front && drawer_focus && !shielded
                         && paint.as_ref().is_some_and(|p| p.can_publish(ui.ctx(), bp)));
-                if bp.quick_access.as_mut().is_some_and(quick_access::QuickAccess::take_native_decky_returned) {
-                    self.native_decky_input.arm(shield_now);
-                }
+                Self::note_decky_return(&mut self.native_decky_input,
+                    bp.quick_access.as_mut().is_some_and(quick_access::QuickAccess::take_native_decky_returned), shield_now);
                 qam_footer = paint.as_ref().and_then(|paint| paint.footer_for(ui.ctx()));
                 battery_footer = qam_footer.is_some() && paint.as_ref().is_some_and(|paint| paint.battery_child);
                 if color_side == Some(NativeDrawerSide::Qam)
@@ -5961,7 +6033,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
     let mut start_bridge = false;
     // Restore the target first on stop, then release the old bridge before
     // invalidate_input could wait for a PAUSE acknowledgement from a dying guard.
-    if target == Playback::Idle { state.target_guard = None; }
+    state.sync_target_owner(target, active);
+    if state.take_target_wake(target)
+        && let Some(wake) = state.target_guard.as_ref().and_then(|g| g.wake.as_ref())
+    {
+        wake.queue();
+        state.target_ready = plumber::target_fence(main);
+        start_bridge = state.target_ready.is_none();
+    }
     release_idle_controller(target, &mut state.controller, state.drawer.as_mut());
     if state.game != target && (!state.paused || target == Playback::Idle) {
         // The input guard owns the entire play session, not an individual
@@ -5973,15 +6052,14 @@ pub(crate) fn logic(app: &mut SteamApp, main: &Context) {
         // Keep an existing guard quiet until its new virtual outputs are ready.
         state.invalidate_input(paused || state.controller.is_some());
         state.paused = paused;
+        state.target_wake_owner = None;
         state.target_ready = None;
         flush_pending_text_replies(&app.client, &mut state.pending_text_replies);
         state.game = target;
         state.retry.reset();
         state.toast_retry.reset();
-        // Drop any active per-game target switch guard first so the previous
-        // InputPlumber target restores before returning to Idle or switching games.
         if target != Playback::Idle {
-            state.target_guard = None;
+            state.release_target_for_launch();
             if let Some(app_id) = target.profile() {
                 let desired =
                     emulated_to_armada_target(super::settings::game_input::virtual_target(app_id));
@@ -8794,6 +8872,7 @@ mod tests {
             sheet: Box::new(BigPicture::game_drawer()),
             qa_qam: Default::default(),
             keyboard_focus: None,
+            keyboard_withdrawn: false,
             keyboard_owner: None,
             sound_owner: None,
             keyboard_open_sound: false,
@@ -9767,6 +9846,151 @@ mod tests {
         }).unwrap();
         assert!(next.is_none());
         assert_eq!(root.focus_arbitrator.active_game_for_focus_restore(), Some(70300));
+    }
+
+    fn w53_tally_guard(count: &Arc<std::sync::atomic::AtomicUsize>, trial: bool)
+        -> controller_target::TargetSwitchGuard {
+        use controller_target::{ArmadaControllerTarget, TargetSwitchGuard};
+        let restored = count.clone();
+        let mut guard = TargetSwitchGuard::with_restore_hook("/synthetic", ["xb360"], ArmadaControllerTarget::Ds5,
+            move |_, _| { restored.fetch_add(1, Ordering::SeqCst); });
+        if trial { guard.mark_trial_for_test(); } else { guard.wake = Some(plumber::GameTargetWake::synthetic()); }
+        guard
+    }
+
+    #[test]
+    fn w53_m31a_idle_logic_preserves_diagnostic_trial_and_retires_on_sleep_or_launch() {
+        for retire in ["sleep", "account", "launch", "inactive"] {
+            let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut menu = GameMenu::default();
+            menu.target_guard = Some(w53_tally_guard(&count, true));
+            for _ in 0..3 { menu.sync_target_owner(Playback::Idle, true); }
+            assert!(menu.target_guard.as_ref().unwrap().is_trial());
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+            match retire {
+                "sleep" => { menu.invalidate_input(true); menu.invalidate_input(false); }
+                "account" => menu.close_for_account_change(),
+                "launch" => menu.release_target_for_launch(),
+                _ => menu.sync_target_owner(Playback::Idle, false),
+            }
+            menu.sync_target_owner(Playback::Idle, true);
+            assert!(menu.target_guard.is_none());
+            assert_eq!(count.load(Ordering::SeqCst), 1, "{retire}");
+        }
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut menu = GameMenu::default();
+        menu.target_guard = Some(w53_tally_guard(&count, false));
+        menu.sync_target_owner(Playback::Idle, true);
+        assert_eq!(count.load(Ordering::SeqCst), 1, "idle must drop a game guard");
+    }
+
+    #[test]
+    fn w53_only_the_surviving_game_takes_one_wake_even_without_a_paused_frame() {
+        let current = Playback::Steam(31);
+        let mut menu = GameMenu { game: current, ..Default::default() };
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        menu.target_guard = Some(w53_tally_guard(&count, false));
+        menu.invalidate_input(true);
+        assert!(!menu.take_target_wake(current), "polling a paused frame cannot consume wake");
+        menu.invalidate_input(false);
+        assert!(menu.take_target_wake(current));
+        assert!(!menu.take_target_wake(current));
+        menu.invalidate_input(true);
+        menu.invalidate_input(false); // wake arrived before a UI frame
+        assert!(!menu.take_target_wake(Playback::Steam(32)));
+        menu.invalidate_input(true);
+        menu.close_for_account_change();
+        menu.invalidate_input(false);
+        assert!(!menu.take_target_wake(current));
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        menu.sync_target_owner(Playback::Idle, true);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn m31a_decky_keyboard_capability_loss_retires_old_hold() {
+        use crate::test_textures::FrameTextures;
+        fn key(pressed: bool, repeat: bool) -> egui::Event {
+            egui::Event::Key { key: egui::Key::Escape, physical_key: Some(egui::Key::Escape),
+                pressed, repeat, modifiers: egui::Modifiers::NONE }
+        }
+        fn keys(ctx: &Context, tex: &mut FrameTextures, drawer: &mut Drawer,
+            now: Instant, mut events: Vec<egui::Event>) -> Vec<Press> {
+            events.retain(|e| drawer.accepts_seat_event(e));
+            drawer.native_decky_input.prepare_raw(&mut events, now);
+            let mut raw = egui::RawInput { events, time: Some(now.saturating_duration_since(drawer.started).as_secs_f64()),
+                ..Default::default() };
+            set_drawer_seat_focus(&mut raw, drawer.keyboard_focus);
+            let mut routed = Vec::new();
+            let mut out = ctx.run_ui(raw, |ui| {
+                routed = if drawer.native_decky_input.blocked() { input::keyboard_post_close_drain(ui.ctx()) }
+                    else { input::keyboard(ui.ctx(), false) };
+            });
+            tex.finish(&mut out);
+            routed
+        }
+        let mut drawer = test_drawer(None);
+        drawer.mapped = true;
+        drawer.input_epoch = 7;
+        let main = Context::default();
+        let ctx = Context::default();
+        let mut tex = FrameTextures::default();
+        let state = client::State::default();
+        let t = Instant::now();
+        let focus = |drawer: &mut Drawer, msg: Message, at: Instant| {
+            let Message::KeyboardFocus(next) = msg else { unreachable!() };
+            assert!(drawer.keyboard_focus_changed(next, &main, Some(&ctx), &state, at).is_none());
+        };
+        focus(&mut drawer, Message::KeyboardFocus(None), t);
+        assert!(!drawer.native_decky_input.blocked());
+        assert!(drawer.accepts_seat_event(&key(true, false)), "an initial unknown seat is not a withdrawal");
+        focus(&mut drawer, Message::KeyboardFocus(Some(true)), t);
+        let back = keys(&ctx, &mut tex, &mut drawer, t, vec![key(true, false)]);
+        assert_eq!(back, [Press::B]);
+        // The separate QuickAccess tests exercise the real child-to-parent B.
+        // Inject only its one-shot return receipt here (no Decky host or account).
+        Drawer::note_decky_return(&mut drawer.native_decky_input, true, t);
+        let held = t + Duration::from_millis(700);
+        assert!(keys(&ctx, &mut tex, &mut drawer, held, vec![key(true, true)]).is_empty());
+        drawer.native_decky_input.finish_paint(held, false);
+        assert!(!drawer.native_decky_input.permits(Press::A, false, held));
+        assert!(ctx.input(|i| i.key_down(egui::Key::Escape)));
+        drawer.keys.push(Press::B);
+        drawer.events.push(key(true, true));
+        focus(&mut drawer, Message::KeyboardFocus(None), held);
+        assert!(drawer.mapped && !drawer.closing && drawer.input_epoch == 7);
+        assert!(drawer.events.is_empty() && drawer.keys.is_empty());
+        assert!(ctx.input(|i| !i.key_down(egui::Key::Escape)));
+        assert!(!drawer.native_decky_input.permits(Press::A, false, held));
+        assert!(keys(&ctx, &mut tex, &mut drawer, held, vec![key(true, true)]).is_empty());
+        let nav_key = egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None, pressed: true,
+            repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(drawer.accepts_seat_event(&nav_key), "pad navigation protocol is not a physical keyboard");
+        // A repeated no-keyboard report cannot reset the silence deadline.
+        focus(&mut drawer, Message::KeyboardFocus(None), held + Duration::from_millis(400));
+        let quiet = held + Duration::from_millis(501);
+        assert!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![]).is_empty());
+        drawer.native_decky_input.finish_paint(quiet, false);
+        assert!(!drawer.native_decky_input.permits(Press::Guide, false, quiet));
+        let actions: Vec<_> = [Press::A].into_iter()
+            .filter(|key| drawer.native_decky_input.permits(*key, false, quiet)).collect();
+        assert_eq!(actions, [Press::A]);
+        // Follow a surviving navigation-protocol edge through the same egui
+        // key mapper, alongside a repeat from the gone physical keyboard.
+        let down = keys(&ctx, &mut tex, &mut drawer, quiet, vec![key(true, true), nav_key]);
+        assert_eq!(down, [Press::Move(crate::bigpicture::focus::Dir::Down)]);
+        let up = egui::Event::Key { key: egui::Key::ArrowDown, physical_key: None,
+            pressed: false, repeat: false, modifiers: egui::Modifiers::NONE };
+        assert!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![up]).is_empty());
+        // Enter's held-key snapshot is drained by seat.rs; the drawer receives
+        // no new down. Even a later release alone cannot trigger a parent action.
+        focus(&mut drawer, Message::KeyboardFocus(Some(true)), quiet);
+        assert!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![]).is_empty());
+        assert!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![key(false, false)]).is_empty());
+        assert_eq!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![key(true, false)]), [Press::B]);
+        assert!(keys(&ctx, &mut tex, &mut drawer, quiet, vec![key(false, false)]).is_empty());
+        focus(&mut drawer, Message::KeyboardFocus(Some(false)), quiet);
+        assert!(drawer.closing, "real exclusive focus loss still closes the layer");
     }
 
     #[test]

@@ -610,13 +610,129 @@ fn finish_target_change(result: std::io::Result<std::process::ExitStatus>, repro
 struct ObservedSwitch {
     applied_endpoints: Vec<String>,
     original_types: Vec<String>,
+    changed_by_game: bool,
 }
 
 type TargetReceipt = std::sync::Arc<std::sync::Mutex<Option<ObservedSwitch>>>;
 
-fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
-    use super::controller_target::diagnostics;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetOp { Apply, Restore, Wake }
+
+/// Each game guard owns its own receipt and wake generation. A queued job from
+/// a retired owner (or an earlier suspend) cannot reconcile the next game.
+pub(super) struct GameTargetWake {
+    argv: Vec<String>,
+    receipt: TargetReceipt,
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl GameTargetWake {
+    pub(super) fn cancel(&self) {
+        self.generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(super) fn synthetic() -> Self {
+        Self { argv: Vec::new(), receipt: Default::default(), generation: Default::default() }
+    }
+
+    pub(super) fn queue(&self) {
+        let epoch = self.generation.load(std::sync::atomic::Ordering::Acquire);
+        spawn_busctl_argv(self.argv.clone(), TargetOp::Wake, self.receipt.clone(),
+            Some((self.generation.clone(), epoch)));
+    }
+}
+
+struct TargetChange {
+    wanted: Vec<String>,
+    // None for restore. A wake write retains the initial pre-game inventory.
+    original: Option<Vec<String>>,
+}
+
+fn plan_target_change(op: TargetOp, owned: &mut Option<ObservedSwitch>, live: &super::controller_target::diagnostics::TargetSnapshot,
+    desired: &[String]) -> Option<TargetChange> {
     use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
+    let equal = |a: &[String], b: &[String]| {
+        target_write_plan(true, None, &live.endpoints, a, b) == TargetWrite::Unchanged
+    };
+    match op {
+        TargetOp::Apply if !equal(&live.types, desired) => Some(TargetChange {
+            wanted: desired.to_vec(), original: Some(live.types.clone()),
+        }),
+        TargetOp::Apply => {
+            // The target was already right. Capture the original for a future
+            // managed wake reset, but an untouched game may never restore.
+            *owned = Some(ObservedSwitch { applied_endpoints: live.endpoints.clone(),
+                original_types: live.types.clone(), changed_by_game: false });
+            None
+        }
+        TargetOp::Restore => {
+            let r = owned.take()?;
+            if !r.changed_by_game { return None; }
+            (target_write_plan(false, Some(&r.applied_endpoints), &live.endpoints,
+                &live.types, &r.original_types) == TargetWrite::Write)
+                .then_some(TargetChange { wanted: r.original_types, original: None })
+        }
+        TargetOp::Wake => {
+            let r = owned.as_mut()?; // Only reconcile a verified switch for this game.
+            if equal(&live.types, desired) {
+                // New D-Bus owner or node paths, but healthy controls. A read-only
+                // receipt refresh restores ownership without tearing down input.
+                r.applied_endpoints.clone_from(&live.endpoints);
+                return None;
+            }
+            // A different custom composite layout is not a stock sleep reset.
+            // Leave it alone unless it is the exact initial observed layout.
+            let managed = live.types.iter().any(|id| ArmadaControllerTarget::from_armada_id(id).is_some())
+                && live.types.iter().all(|id| ArmadaControllerTarget::from_armada_id(id).is_some()
+                    || matches!(id.as_str(), "keyboard" | "mouse" | "touchpad"));
+            if !managed && !equal(&live.types, &r.original_types) { return None; }
+            Some(TargetChange { wanted: desired.to_vec(), original: Some(r.original_types.clone()) })
+        }
+    }
+}
+
+fn confirm_target_change(before_owner: &str, after: &super::controller_target::diagnostics::TargetSnapshot,
+    change: &TargetChange) -> Option<ObservedSwitch> {
+    use crate::odin_resume::recovery::{TargetWrite, target_write_plan};
+    let original = change.original.as_ref()?;
+    (after.owner == before_owner && target_write_plan(true, None, &after.endpoints, &after.types,
+        &change.wanted) == TargetWrite::Unchanged).then(|| ObservedSwitch {
+            applied_endpoints: after.endpoints.clone(), original_types: original.clone(), changed_by_game: true,
+        })
+}
+
+// Production FIFO and the offline regression both drive this same transaction.
+// Only the inventory, command transport and bounded poll wait are injected.
+fn run_target_job(op: TargetOp, receipt: &TargetReceipt, desired: &[String],
+    current: impl Fn() -> bool,
+    mut snapshot: impl FnMut() -> Option<super::controller_target::diagnostics::TargetSnapshot>,
+    mut write: impl FnMut(&str, &[String]) -> bool, mut wait: impl FnMut(Duration)) -> bool {
+    if !current() { return false; }
+    let Some(live) = snapshot() else { return false; };
+    if !current() { return false; }
+    let Some(change) = plan_target_change(op, &mut receipt.lock().unwrap_or_else(|e| e.into_inner()),
+        &live, desired) else { return false; };
+    if !current() || !write(&live.owner, &change.wanted) { return false; }
+    if change.original.is_some() {
+        // Even if the guard is now retired, finish verifying an accepted write:
+        // its FIFO successor is that same guard's restore, not the next game.
+        for delay in [0, 35, 90] {
+            if delay != 0 { wait(Duration::from_millis(delay)); }
+            let Some(after) = snapshot() else { continue; };
+            if after.owner != live.owner { break; }
+            if let Some(confirmed) = confirm_target_change(&live.owner, &after, &change) {
+                *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(confirmed);
+                break;
+            }
+        }
+    }
+    true
+}
+
+fn spawn_busctl_argv(argv: Vec<String>, op: TargetOp, receipt: TargetReceipt,
+    wake: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>) {
+    use super::controller_target::diagnostics;
     let Some((program, args)) = argv.split_first() else { return; };
     if program != "busctl" || args.len() < 9 || args[0] != "--system" || args[1] != "call"
         || args[2] != BUS || args[3] != DEVICE || args[4] != COMPOSITE
@@ -636,56 +752,27 @@ fn spawn_busctl_argv(argv: Vec<String>, apply: bool, receipt: TargetReceipt) {
     // Apply and restore use the same FIFO. A rejected, unchanged, or externally
     // superseded apply must never give its late Drop permission to replace a pad.
     if worker.send(Box::new(move || {
-        let Some(live) = diagnostics::live_targets() else {
-            eprintln!("aurora-menu-input: no consistent live target inventory; skipping write");
-            return;
-        };
-        let owned = receipt.lock().unwrap_or_else(|e| e.into_inner()).take();
-        // An unsuccessful or unverified apply has no authority to restore.
-        if !apply {
-            let Some(prior) = owned.as_ref() else { return; };
-            args.truncate(8);
-            args[7] = prior.original_types.len().to_string();
-            args.extend(prior.original_types.iter().cloned());
-        }
-        let wanted = args[8..].to_vec();
-        let endpoints = owned.as_ref().map(|prior| prior.applied_endpoints.as_slice());
-        match target_write_plan(apply, endpoints, &live.endpoints, &live.types, &wanted) {
-            TargetWrite::Unchanged => return, // avoid tearing down a healthy live input stream
-            TargetWrite::Superseded => {
-                eprintln!("aurora-menu-input: target restore no longer owned; leaving live endpoints alone");
-                return;
-            }
-            TargetWrite::Write => {}
-        }
-        args[2] = live.owner.clone();
-        let result = std::process::Command::new("/usr/bin/busctl")
-            .args(["--timeout=2s", "--auto-start=no", "--allow-interactive-authorization=no"]).args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        finish_target_change(result, || {
-            // D-Bus acceptance precedes evdev enumeration. A different owner or
-            // unacknowledged target set cannot be used to authorize a later restore.
-            if apply {
-                for delay in [0, 35, 90] {
-                    if delay != 0 { std::thread::sleep(Duration::from_millis(delay)); }
-                    let Some(after) = diagnostics::live_targets() else { continue; };
-                    if after.owner != live.owner { break; }
-                    if target_write_plan(true, None, &after.endpoints, &after.types, &wanted) == TargetWrite::Unchanged {
-                        *receipt.lock().unwrap_or_else(|e| e.into_inner()) = Some(ObservedSwitch {
-                            applied_endpoints: after.endpoints,
-                            original_types: live.types.clone(),
-                        });
-                        break;
-                    }
-                }
-            }
-            // Never replay a motor pulse or reset a live gamepad to refresh capabilities.
+        let current = || wake.as_ref().is_none_or(|(owner, epoch)|
+            owner.load(std::sync::atomic::Ordering::Acquire) == *epoch);
+        let desired = args[8..].to_vec();
+        let changed = run_target_job(op, &receipt, &desired, current, diagnostics::live_targets,
+            |owner, wanted| {
+                args.truncate(8);
+                args[7] = wanted.len().to_string();
+                args.extend(wanted.iter().cloned());
+                args[2] = owner.to_owned();
+                let result = std::process::Command::new("/usr/bin/busctl")
+                    .args(["--timeout=2s", "--auto-start=no", "--allow-interactive-authorization=no"]).args(&args)
+                    .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null()).status();
+                let mut ok = false;
+                finish_target_change(result, || ok = true);
+                ok
+            }, std::thread::sleep);
+        if changed {
             client::pads::soft_reprobe_controllers();
             diagnostics::invalidate();
-        });
+        }
     })).is_err() {
         eprintln!("aurora-menu-input: target worker stopped");
     }
@@ -715,17 +802,21 @@ pub(crate) fn apply_virtual_controller_target_with<F>(
     composite_path: &str,
     conf_path: &std::path::Path,
     target: ArmadaControllerTarget,
-    mut dispatch: F,
+    dispatch: F,
 ) -> TargetSwitchGuard
-where
-    F: FnMut(Vec<String>) + Send + 'static,
-{
+where F: FnMut(Vec<String>) + Send + 'static {
+    apply_with_recipe(composite_path, conf_path, target, dispatch).0
+}
+
+fn apply_with_recipe<F>(composite_path: &str, conf_path: &std::path::Path,
+    target: ArmadaControllerTarget, mut dispatch: F) -> (TargetSwitchGuard, Vec<String>)
+where F: FnMut(Vec<String>) + Send + 'static {
     let preserve_xb360 = std::env::var("AURORA_ODIN_SESSION").as_deref() == Ok("1");
     let previous = read_previous_target_or_default(conf_path);
     let switch_argv =
         build_set_target_devices_argv_preserving_xb360(composite_path, target, preserve_xb360);
-    if !switch_argv.is_empty() { dispatch(switch_argv); }
-    TargetSwitchGuard::from_previous_target_preserving_xb360(
+    if !switch_argv.is_empty() { dispatch(switch_argv.clone()); }
+    let guard = TargetSwitchGuard::from_previous_target_preserving_xb360(
         composite_path,
         previous,
         target,
@@ -734,7 +825,8 @@ where
             let restore_argv = build_set_target_devices_argv_from_slice(path, prev_targets);
             if !restore_argv.is_empty() { dispatch(restore_argv); }
         },
-    )
+    );
+    (guard, switch_argv)
 }
 
 /// Apply an InputPlumber v0.83.0 virtual controller target via background
@@ -744,13 +836,19 @@ pub(crate) fn apply_virtual_controller_target(
     target: ArmadaControllerTarget,
 ) -> TargetSwitchGuard {
     let receipt = TargetReceipt::default();
+    let job = receipt.clone();
     let mut first = true;
-    apply_virtual_controller_target_with(
+    let (mut guard, argv) = apply_with_recipe(
         DEFAULT_COMPOSITE_DEVICE_PATH,
         std::path::Path::new(ARMADA_CONTROLLER_CONF_PATH),
         target,
-        move |args| spawn_busctl_argv(args, std::mem::take(&mut first), receipt.clone()),
-    )
+        move |args| {
+            let op = if std::mem::take(&mut first) { TargetOp::Apply } else { TargetOp::Restore };
+            spawn_busctl_argv(args, op, job.clone(), None);
+        },
+    );
+    guard.wake = Some(GameTargetWake { argv, receipt, generation: Default::default() });
+    guard
 }
 
 pub(super) struct Lease {
@@ -1793,6 +1891,87 @@ fn w9a_shadow_retry_handles_late_nodes_and_stops_at_budget() {
     assert_eq!(shadow_retry_after(false, 3, now), Some((now + SHADOW_RETRY_DELAY, 3)));
     assert_eq!(shadow_retry_after(false, 0, now), None);
     assert_eq!(shadow_retry_after(true, 3, now), None);
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use super::super::controller_target::diagnostics::TargetSnapshot;
+    use std::cell::{Cell, RefCell};
+
+    struct Wire { owner: String, node: usize, types: Vec<String>, writes: usize }
+    impl Wire {
+        fn snapshot(&self) -> TargetSnapshot {
+            let mut endpoints: Vec<_> = self.types.iter().enumerate()
+                .map(|(i, t)| format!("{} /target/n{}-{} {}", self.owner, self.node, i, t)).collect();
+            endpoints.sort();
+            TargetSnapshot { owner: self.owner.clone(), endpoints, types: self.types.clone() }
+        }
+    }
+
+    fn run(op: TargetOp, receipt: &TargetReceipt, wanted: &[String], bus: &RefCell<Wire>) -> bool {
+        run_target_job(op, receipt, wanted, || true, || Some(bus.borrow().snapshot()), |owner, types| {
+            let mut wire = bus.borrow_mut();
+            assert_eq!(owner, wire.owner);
+            wire.node += 1;
+            wire.writes += 1;
+            wire.types = types.to_vec();
+            true
+        }, |_| panic!("synthetic inventory is immediately visible"))
+    }
+
+    #[test]
+    fn w53_m31a_wake_reconcile_reapplies_drifted_game_target_and_refreshes_restarted_endpoints() {
+        let original = vec!["xb360".into(), "keyboard".into(), "mouse".into(), "touchpad".into()];
+        let desired = vec!["ds5".into(), "keyboard".into(), "mouse".into()];
+        for drift in [false, true] {
+            let receipt = TargetReceipt::default();
+            let bus = RefCell::new(Wire { owner: ":1.2".into(), node: 1, types: original.clone(), writes: 0 });
+            assert!(run(TargetOp::Apply, &receipt, &desired, &bus));
+            {
+                let mut wire = bus.borrow_mut();
+                wire.owner = ":1.8".into();
+                wire.node += 1;
+                if drift { wire.types = vec!["deck-uhid".into(), "xb360".into()]; }
+            }
+            assert_eq!(run(TargetOp::Wake, &receipt, &desired, &bus), drift);
+            assert!(!run(TargetOp::Wake, &receipt, &desired, &bus)); // duplicate is read-only
+            assert_eq!(bus.borrow().writes, 1 + usize::from(drift));
+            let snapshot = bus.borrow().snapshot();
+            {
+                let guard = receipt.lock().unwrap();
+                let r = guard.as_ref().unwrap();
+                assert_eq!(r.original_types, original);
+                assert_eq!(r.applied_endpoints, snapshot.endpoints);
+            }
+            assert!(run(TargetOp::Restore, &receipt, &[], &bus));
+            assert_eq!(bus.borrow().types, original);
+            assert!(!run(TargetOp::Restore, &receipt, &[], &bus));
+        }
+    }
+
+    #[test]
+    fn w53_target_wake_is_fail_closed_for_missing_unowned_or_late_evidence() {
+        let desired = vec!["ds5".into(), "mouse".into()];
+        let stock = vec!["xb360".into()];
+        let bus = RefCell::new(Wire { owner: ":1.3".into(), node: 1, types: desired.clone(), writes: 0 });
+        let receipt = TargetReceipt::default();
+        assert!(!run(TargetOp::Wake, &receipt, &desired, &bus)); // never applied
+        assert!(!run(TargetOp::Apply, &receipt, &desired, &bus)); // matched, read-only baseline
+        assert!(!run(TargetOp::Restore, &receipt, &[], &bus));
+        bus.borrow_mut().types = stock;
+        assert!(run(TargetOp::Apply, &receipt, &desired, &bus));
+        bus.borrow_mut().types = vec!["custom-layout".into()];
+        assert!(!run(TargetOp::Wake, &receipt, &desired, &bus)); // no custom remapping
+        let current = Cell::new(true);
+        let before = receipt.lock().unwrap().as_ref().unwrap().applied_endpoints.clone();
+        assert!(!run_target_job(TargetOp::Wake, &receipt, &desired, || current.get(), || {
+            current.set(false); Some(bus.borrow().snapshot())
+        }, |_, _| panic!("game retired during inventory"), |_| unreachable!()));
+        assert_eq!(receipt.lock().unwrap().as_ref().unwrap().applied_endpoints, before);
+        assert!(!run(TargetOp::Restore, &receipt, &[], &bus)); // externally superseded
+        assert_eq!(bus.borrow().writes, 1);
+    }
 }
 
 #[cfg(test)]
