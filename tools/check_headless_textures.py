@@ -24,8 +24,9 @@ PRODUCERS = {"run_ui", "end_pass"}
 # Pinned egui 0.37.0: even the input/graphics/output reader callbacks
 # borrow through Context::write. data/memory/options readers do not.
 CONTEXT_WRITERS = {"data_mut", "memory_mut", "input", "input_mut", "output", "output_mut", "graphics", "graphics_mut"}
+CONTEXT_READERS = {"data", "memory", "options"}
 CONTEXT_GETTERS = {"viewport_id", "cumulative_frame_nr", "cumulative_pass_nr"}
-HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
+HINT = re.compile(r"\b(?:run_ui|end_pass|textures_delta|drop_without_applying_deltas|FrameTextures|finish_frame|forget|viewport_id|cumulative_frame_nr|cumulative_pass_nr)\b")
 DISCARD_CALLS = {"drop", "mem::forget"}
 FRAME_TYPES = {"FullOutput", "TexturesDelta"}
 TOKEN = re.compile(r"(?:[^\W\d]\w*|\d[\w.]*)|::|=>|->|==|!=|<=|>=|&&|\|\||[^\s]", re.UNICODE)
@@ -39,6 +40,10 @@ SOURCE_DIRS = {"src", "tests", "examples", "benches"}
 
 REASONS = {
     "context-write-reentry": "same egui Context is read inside its write-lock callback; capture the current viewport/frame/pass before entering the writer",
+    "finish-frame-reentry": "finish_frame reenters data_mut on the same egui Context already locked by an enclosing callback; finish the frame outside the callback",
+    "wrong-context-finish": "finish_frame receives a different egui Context than the one that produced this frame; pass the producing Context or its clone",
+    "mixed-frame-cache": "same egui Context is consumed by independent texture caches (or one cache is shared across distinct Contexts); keep one cache per Context",
+    "unconsumed-clone": "FullOutput/TexturesDelta is cloned before the original frame is consumed, leaving an unconsumed texture delta",
     "bare-clear": "textures_delta.clear() discards texture updates/releases; finish the frame or retain the real sampler",
     "discarded-call": "FullOutput returned by run_ui/end_pass is discarded",
     "explicit-discard": "FullOutput/TexturesDelta is explicitly discarded (drop, mem::forget or wildcard)",
@@ -422,7 +427,129 @@ class Syntax:
         ).hexdigest()
         return Finding(path, self.tokens[line_at if line_at is not None else start].line, code, signature)
 
-    def local_usage(self, name: str, start: int, end: int, depth: int = 0) -> tuple[bool, bool, bool, int | None]:
+    def _record_unconsumed_clone(
+        self,
+        expr_start: int,
+        bind_anchor: int,
+        expr_close: int,
+        is_delta: bool,
+        path: str,
+        depth: int,
+        clone_findings: list[Finding],
+        reported_forgets: set[int] | None,
+        seen_clones: set[int],
+    ) -> None:
+        if expr_start in seen_clones or any(
+            self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(expr_start)
+        ):
+            return
+        seen_clones.add(expr_start)
+
+        def note_forget(pos: int) -> None:
+            if reported_forgets is not None:
+                c = self.call_parens(pos)
+                if c is not None and c[0] == "mem::forget":
+                    reported_forgets.add(c[1])
+
+        # Direct field extraction from a cloned FullOutput drops the cloned delta.
+        if not is_delta and self.at(expr_close + 1) == ".":
+            field = self.at(expr_close + 2)
+            if field in {"shapes", "platform_output", "pixels_per_point", "viewport_output"}:
+                start = self.statement_start(expr_start)
+                clone_findings.append(self.evidence(start, expr_close + 3, "unconsumed-clone", path, expr_start))
+            return
+        # Direct clear on a cloned TexturesDelta.
+        if is_delta and (
+            self.seq(expr_close + 1, ".", "clear", "(")
+            or (
+                self.at(expr_close + 1) == "."
+                and self.at(expr_close + 2) in {"set", "free"}
+                and self.seq(expr_close + 3, ".", "clear", "(")
+            )
+        ):
+            start = self.statement_start(expr_start)
+            clone_findings.append(self.evidence(start, expr_close + 1, "unconsumed-clone", path, expr_start))
+            return
+        # Explicit discard of the clone expression: drop(f.clone()) / mem::forget(...)
+        outer_call = self.call_parens(expr_start)
+        if outer_call is not None and outer_call[0] in DISCARD_CALLS and self.at(expr_close + 1) in {")", ","}:
+            start = self.statement_start(outer_call[1])
+            clone_findings.append(self.evidence(start, outer_call[2] + 1, "unconsumed-clone", path, expr_start))
+            note_forget(expr_start)
+            return
+        if self.at(expr_close + 1) != ";":
+            return  # Transferred into a call, return, tail expression, or container.
+        lhs = self.binding(bind_anchor)
+        if lhs is not None:
+            alias, beginning = lhs
+            if alias == "_":
+                clone_findings.append(self.evidence(beginning, expr_close + 1, "unconsumed-clone", path, expr_start))
+                return
+            if is_delta:
+                used, dropped = self.taken_value_consumed(alias, expr_start, expr_close + 2)
+                if not used:
+                    if dropped is not None and self.seq(dropped + 1, ".", "drop_without_applying_deltas", "("):
+                        return  # Already reported as explicit-discard.
+                    clone_findings.append(self.evidence(beginning, expr_close + 1, "unconsumed-clone", path, expr_start))
+                    if dropped is not None:
+                        note_forget(dropped)
+            elif depth < 16:
+                c_handled, _, c_cleared, c_dropped = self.local_usage(
+                    alias, expr_start, expr_close + 2, depth + 1,
+                    clone_findings=clone_findings, path=path,
+                    reported_forgets=reported_forgets, seen_clones=seen_clones,
+                )
+                if not c_handled and not c_cleared:
+                    clone_findings.append(self.evidence(beginning, expr_close + 1, "unconsumed-clone", path, expr_start))
+                    if c_dropped is not None:
+                        note_forget(c_dropped)
+            return
+        stmt_start = self.statement_start(expr_start)
+        if stmt_start == expr_start and self.at(self.parent[expr_start]) == "{":
+            clone_findings.append(self.evidence(stmt_start, expr_close + 1, "unconsumed-clone", path, expr_start))
+
+    def _qualified_clone_call(self, i: int, is_delta: bool) -> tuple[int, int, int] | None:
+        """Match Clone::clone(&name) / FullOutput::clone(&name) / TexturesDelta::clone(&name.textures_delta)."""
+        if self.at(i - 1) != "&":
+            return None
+        parens = self.call_parens(i)
+        if parens is None or parens[0] != "clone":
+            return None
+        _, op, close = parens
+        if op + 1 != i - 1:
+            return None
+        if is_delta:
+            if not (self.seq(i + 1, ".", "textures_delta") and close == i + 3):
+                return None
+            allowed = {"Clone", "TexturesDelta"}
+        else:
+            if close != i + 1:
+                return None
+            allowed = {"Clone", "FullOutput"}
+        if not self.seq(op - 3, "::", "clone") and not (op >= 3 and self.at(op - 1) == "clone" and self.at(op - 2) == "::"):
+            return None
+        type_tok = op - 3
+        if self.at(type_tok) not in allowed:
+            return None
+        path_start = type_tok
+        while path_start >= 2 and self.at(path_start - 1) == "::" and IDENT.fullmatch(self.at(path_start - 2)):
+            path_start -= 2
+        if path_start >= 1 and self.at(path_start - 1) == "::":
+            path_start -= 1
+        return path_start, op, close
+
+    def local_usage(
+        self,
+        name: str,
+        start: int,
+        end: int,
+        depth: int = 0,
+        *,
+        clone_findings: list[Finding] | None = None,
+        path: str = "",
+        reported_forgets: set[int] | None = None,
+        seen_clones: set[int] | None = None,
+    ) -> tuple[bool, bool, bool, int | None]:
         """Return (consumer/transfer, shapes, bare-clear, explicit-drop position).
 
         Follow the local until overwrite or its lexical scope ends. Unknown
@@ -435,6 +562,8 @@ class Syntax:
         dropped: int | None = None
         parts: set[str] = set()
         shadow_end = -1
+        if seen_clones is None:
+            seen_clones = set()
         for i in range(end, limit):
             if i < shadow_end or self.at(i) != name or self.at(i - 1) in {".", "::"}:
                 continue
@@ -445,6 +574,37 @@ class Syntax:
                 continue
             if self.at(i + 1) == "=" and self.parent[i] == scope:
                 break
+            # Cloning FullOutput or TexturesDelta before the original frame has
+            # been consumed creates an independent unconsumed command list.
+            if self.seq(i + 1, ".", "textures_delta", ".", "clone", "(", ")"):
+                if clone_findings is not None and not handled and not cleared and dropped is None:
+                    self._record_unconsumed_clone(
+                        i, i + 1, i + 6, True, path, depth, clone_findings, reported_forgets, seen_clones
+                    )
+                continue
+            if self.seq(i + 1, ".", "clone", "(", ")"):
+                if clone_findings is not None and not handled and not cleared and dropped is None:
+                    self._record_unconsumed_clone(
+                        i, i + 1, i + 4, False, path, depth, clone_findings, reported_forgets, seen_clones
+                    )
+                continue
+            if clone_findings is not None and self.at(i - 1) == "&":
+                q_delta = self._qualified_clone_call(i, True)
+                if q_delta is not None:
+                    if not handled and not cleared and dropped is None:
+                        self._record_unconsumed_clone(
+                            q_delta[0], q_delta[1], q_delta[2], True, path, depth,
+                            clone_findings, reported_forgets, seen_clones,
+                        )
+                    continue
+                q_full = self._qualified_clone_call(i, False)
+                if q_full is not None:
+                    if not handled and not cleared and dropped is None:
+                        self._record_unconsumed_clone(
+                            q_full[0], q_full[1], q_full[2], False, path, depth,
+                            clone_findings, reported_forgets, seen_clones,
+                        )
+                    continue
             call = self.call_name(i)
             if self.wildcard(i) or call in DISCARD_CALLS:
                 if not handled:
@@ -520,7 +680,11 @@ class Syntax:
                     if alias == "_":
                         dropped = i
                     else:
-                        used, alias_shapes, alias_clear, alias_drop = self.local_usage(alias, i, i + 2, depth + 1)
+                        used, alias_shapes, alias_clear, alias_drop = self.local_usage(
+                            alias, i, i + 2, depth + 1,
+                            clone_findings=clone_findings, path=path,
+                            reported_forgets=reported_forgets, seen_clones=seen_clones,
+                        )
                         handled |= used
                         shapes |= alias_shapes
                         cleared |= alias_clear
@@ -1043,21 +1207,30 @@ class Syntax:
                 return False
             return self.at(end - 1) == "." or callee[0].islower() or callee[0] == "_"
 
-        def var_unshadowed(name: str, start: int, target: int, body: int) -> bool:
+        def check_unshadowed(name: str, start: int, target: int, body: int, mode: str = "ctx") -> tuple[bool, bool]:
             enclosing = set(self.ancestors(target))
+            mut_borrowed = False
             for k in range(start, target):
-                if t[k] != name:
-                    continue
-                if self.at(k - 1) in {".", "::"}:
+                if t[k] != name or self.at(k - 1) in {".", "::"}:
                     continue
                 if self.at(k + 1) == "=" and not self.declaration(k):
-                    return False
+                    return False, mut_borrowed
                 if self.seq(k - 2, "&", "mut"):
-                    return False
+                    if mode == "ctx":
+                        return False, mut_borrowed
+                    if mode == "cache":
+                        mut_borrowed = True
+                        continue
+                    if self.call_name(k) in {"swap", "replace", "take"}:
+                        return False, mut_borrowed
+                    par = self.parent[k]
+                    if par >= 0 and is_lowercase_call_open(par):
+                        continue
                 if self.at(k + 1) == "." and self.at(k - 1) not in {"let", "mut", "for"}:
                     continue
-                if (self.at(k - 1) == "=" and self.at(k + 1) == ";") or (
-                    self.seq(k - 2, "=", "&") and self.at(k + 1) == ";"
+                if mode == "ctx" and (
+                    (self.at(k - 1) == "=" and self.at(k + 1) == ";")
+                    or (self.seq(k - 2, "=", "&") and self.at(k + 1) == ";")
                 ):
                     continue
                 par = self.parent[k]
@@ -1079,16 +1252,21 @@ class Syntax:
                             break
                 if closed:
                     continue
-                return False
-            return True
+                return False, mut_borrowed
+            return True, mut_borrowed
 
-        def resolve_var(info: FnInfo, name: str, pos: int) -> tuple[str, int, int] | None:
+        def var_unshadowed(name: str, start: int, target: int, body: int) -> bool:
+            return check_unshadowed(name, start, target, body, "ctx")[0]
+
+        def resolve_var(
+            info: FnInfo, name: str, pos: int, allow_clone: bool = False
+        ) -> tuple[str, int, int, str] | None:
             scopes = set(self.ancestors(pos))
-            binding: tuple[str, int, int] | None = None
+            binding: tuple[str, int, int, str] | None = None
             if name in info.param_by_name:
                 _, kind, p_pos = info.param_by_name[name]
                 if kind is not None:
-                    binding = (kind, p_pos, info.body + 1)
+                    binding = (kind, p_pos, info.body + 1, "param")
             enclosing_blocks = sorted(s for s in scopes if s >= info.body and self.at(s) == "{")
             for blk in enclosing_blocks:
                 limit = min(pos, self.pair[blk])
@@ -1123,21 +1301,45 @@ class Syntax:
                         continue
                     rhs = t[eq + 1:stmt_end]
                     if rhs[-4:] == ["::", "default", "(", ")"] and egui_type_kind(rhs[:-4], info.fn_tok, i) == "ctx":
-                        binding = ("ctx", i, stmt_end + 1)
+                        binding = ("ctx", i, stmt_end + 1, "fresh")
+                    elif ann_kind == "ctx" and (
+                        rhs == ["Default", "::", "default", "(", ")"]
+                        or rhs[-6:] == ["::", "Default", "::", "default", "(", ")"]
+                    ):
+                        binding = ("ctx", i, stmt_end + 1, "fresh")
                     elif len(rhs) == 5 and rhs[1:] == [".", "ctx", "(", ")"] and IDENT.fullmatch(rhs[0]):
-                        src = resolve_var(info, rhs[0], eq + 1)
+                        src = resolve_var(info, rhs[0], eq + 1, allow_clone=allow_clone)
                         if src is not None and src[0] == "ui":
-                            binding = ("ctx", src[1], stmt_end + 1)
+                            binding = ("ctx", src[1], stmt_end + 1, src[3])
                         else:
                             binding = None
                     elif len(rhs) in (1, 2) and (len(rhs) == 1 or rhs[0] == "&") and IDENT.fullmatch(rhs[-1]):
-                        src = resolve_var(info, rhs[-1], eq + 1)
+                        src = resolve_var(info, rhs[-1], eq + 1, allow_clone=allow_clone)
                         if src is not None and src[0] in {"ctx", "ui"}:
-                            binding = (src[0], src[1], stmt_end + 1)
+                            binding = (src[0], src[1], stmt_end + 1, src[3])
+                        else:
+                            binding = None
+                    elif allow_clone and (
+                        (len(rhs) == 5 and rhs[1:] == [".", "clone", "(", ")"] and IDENT.fullmatch(rhs[0]))
+                        or (len(rhs) == 9 and rhs[1:] == [".", "ctx", "(", ")", ".", "clone", "(", ")"]
+                            and IDENT.fullmatch(rhs[0]))
+                    ):
+                        src = resolve_var(info, rhs[0], eq + 1, allow_clone=True)
+                        want = "ctx" if len(rhs) == 5 else "ui"
+                        if src is not None and src[0] == want:
+                            binding = ("ctx", src[1], stmt_end + 1, src[3])
+                        else:
+                            binding = None
+                    elif allow_clone and len(rhs) >= 5 and rhs[-1] == ")" and self.at(stmt_end - 1) == ")":
+                        clone_res = resolve_ctx_expr(info, eq + 1, stmt_end, allow_clone=True)
+                        if clone_res is not None:
+                            binding = ("ctx", clone_res[0][1], stmt_end + 1, clone_res[0][3])
+                        elif ann_kind in {"ctx", "ui"}:
+                            binding = (ann_kind, i, stmt_end + 1, "local")
                         else:
                             binding = None
                     elif ann_kind in {"ctx", "ui"}:
-                        binding = (ann_kind, i, stmt_end + 1)
+                        binding = (ann_kind, i, stmt_end + 1, "local")
                     else:
                         binding = None
             if binding is None:
@@ -1145,6 +1347,138 @@ class Syntax:
             if not var_unshadowed(name, binding[2], pos, info.body):
                 return None
             return binding
+
+        def is_clone_prefix(words: list[str], fn_tok: int, at: int) -> bool:
+            if words[:1] == ["::"]:
+                words = words[1:]
+            return (
+                egui_type_kind(words, fn_tok, at) == "ctx"
+                or words in (["Clone"], ["std", "::", "clone", "::", "Clone"], ["core", "::", "clone", "::", "Clone"])
+            )
+
+        def resolve_ctx_expr(
+            info: FnInfo, start: int, end: int, allow_clone: bool = False, depth: int = 0
+        ) -> tuple[tuple[str, int, int, str], str] | None:
+            if depth > 6 or start >= end:
+                return None
+            while start < end and t[start] == "&":
+                start += 1
+            while start < end and t[start] == "(" and self.pair.get(start) == end - 1:
+                start += 1
+                end -= 1
+                while start < end and t[start] == "&":
+                    start += 1
+            if start >= end:
+                return None
+            words = t[start:end]
+            if allow_clone and len(words) > 4 and words[-4:] == [".", "clone", "(", ")"]:
+                inner = resolve_ctx_expr(info, start, end - 4, allow_clone=True, depth=depth + 1)
+                return (inner[0], inner[1]) if inner is not None else None
+            if allow_clone and t[end - 1] == ")":
+                op = self.pair.get(end - 1, -1)
+                if op >= start + 3 and t[op - 1] == "clone" and t[op - 2] == "::":
+                    if is_clone_prefix(t[start:op - 2], info.fn_tok, start):
+                        inner = resolve_ctx_expr(info, op + 1, end - 1, allow_clone=True, depth=depth + 1)
+                        return (inner[0], inner[1]) if inner is not None else None
+            if len(words) == 1 and IDENT.fullmatch(words[0]):
+                res = resolve_var(info, words[0], start, allow_clone=allow_clone)
+                if res is not None and res[0] == "ctx":
+                    return res, words[0]
+            elif len(words) == 5 and words[1:] == [".", "ctx", "(", ")"] and IDENT.fullmatch(words[0]):
+                res = resolve_var(info, words[0], start, allow_clone=allow_clone)
+                if res is not None and res[0] in {"ui", "super_ui"}:
+                    return ("ctx", res[1], res[2], res[3]), f"{words[0]}.ctx()"
+            return None
+
+        def provably_distinct(a: tuple[str, int, int, str], b: tuple[str, int, int, str]) -> bool:
+            _, o1, _, s1 = a
+            _, o2, _, s2 = b
+            if o1 == o2:
+                return False
+            if s1 == "fresh" and s2 == "fresh":
+                return True
+            if (s1 == "fresh" and s2 == "param") or (s2 == "fresh" and s1 == "param"):
+                return True
+            if (s1 == "fresh" and s2 == "local" and o2 < o1) or (s2 == "fresh" and s1 == "local" and o1 < o2):
+                return True
+            return False
+
+        def is_test_textures_fn_def(finfo: FnInfo) -> bool:
+            if len(finfo.param_by_name) != 2:
+                return False
+            params = sorted(finfo.param_by_name.values(), key=lambda item: item[0])
+            if params[0][1] != "ctx":
+                return False
+            p1_pos = params[1][2]
+            close_args = self.pair[finfo.args]
+            p1_end = next((p for p in self.siblings(p1_pos, close_args) if t[p] == ","), close_args)
+            p1_ty = t[p1_pos + 2:p1_end]
+            return "&" in p1_ty and "mut" in p1_ty and "FullOutput" in p1_ty
+
+        def finish_frame_call(caller: FnInfo, name_tok: int) -> tuple[int, bool, list[tuple[int, int]]] | None:
+            if self.at(name_tok - 1) in {".", "fn"} or self.at(name_tok + 1) != "(":
+                return None
+            args = call_args(name_tok + 1)
+            if len(args) != 2:
+                return None
+            call_start = name_tok
+            while call_start >= 2 and t[call_start - 1] == "::" and IDENT.fullmatch(t[call_start - 2]):
+                call_start -= 2
+            if call_start >= 1 and self.at(call_start - 1) == "::":
+                call_start -= 1
+            if call_start < name_tok:
+                if self.seq(name_tok - 2, "test_textures", "::"):
+                    return call_start, True, args
+                return None
+            # Bare finish_frame(...): decline shadowed params/locals or foreign imports/defs.
+            if "finish_frame" in caller.param_by_name:
+                return None
+            enclosing_blocks = sorted(s for s in self.ancestors(name_tok) if s >= caller.body and self.at(s) == "{")
+            for blk in enclosing_blocks:
+                limit = min(name_tok, self.pair[blk])
+                for j in self.siblings(blk + 1, limit):
+                    if t[j] == "let" and "finish_frame" in t[j + 1:self.pattern_end(j)]:
+                        return None
+            for blk in reversed(enclosing_blocks):
+                defs = free_fns_by_scope.get((blk, "finish_frame"), [])
+                if defs:
+                    return (name_tok, True, args) if len(defs) == 1 and is_test_textures_fn_def(defs[0]) else None
+            cur = caller.mod
+            while True:
+                defs = free_fns_by_scope.get((cur, "finish_frame"), [])
+                if defs:
+                    return (name_tok, True, args) if len(defs) == 1 and is_test_textures_fn_def(defs[0]) else None
+                minfo = module_info(cur)
+                if "finish_frame" in minfo.values_defined:
+                    return None
+                imported_tt = False
+                for _, clause in minfo.use_clauses:
+                    if clause == ("super", "::", "*"):
+                        continue
+                    has_tt = "test_textures" in clause
+                    if "finish_frame" in clause:
+                        idxs = [k for k, w in enumerate(clause) if w == "finish_frame"]
+                        direct_name = any(
+                            not (k + 1 < len(clause) and clause[k + 1] == "as")
+                            for k in idxs
+                        )
+                        if not direct_name:
+                            continue
+                        if has_tt and not any(k >= 1 and clause[k - 1] == "as" for k in idxs):
+                            imported_tt = True
+                        else:
+                            return None
+                    elif has_tt and clause[-2:] == ("::", "*"):
+                        imported_tt = True
+                if imported_tt:
+                    return name_tok, True, args
+                if cur >= 0 and minfo.has_super_glob and not minfo.other_glob:
+                    cur = enclosing_module(cur)
+                    continue
+                if minfo.other_glob:
+                    return None
+                break
+            return name_tok, False, args
 
         def typed_arg(args: int, name: str):
             return next((i for i in self.siblings(args + 1, self.pair[args])
@@ -1326,7 +1660,7 @@ class Syntax:
                 res = resolve_var(finfo, recv_var, recv_start)
                 if res is None:
                     continue
-                r_kind, r_origin, _ = res
+                r_kind, r_origin, _, _ = res
                 if (recv_via_ctx and r_kind != "ui") or (not recv_via_ctx and r_kind != "ctx"):
                     continue
                 param = origin_to_param.get(r_origin)
@@ -1341,73 +1675,374 @@ class Syntax:
                 summary.setdefault(finfo.body, {})[p_idx] = ((), word, getter_label, p_kind)
                 summary_fn_names.add(finfo.name)
 
+        def propagate_summaries(
+            table: dict[int, dict[int, tuple[tuple[str, ...], str, str, str]]],
+            names: set[str],
+        ) -> None:
+            for _ in range(4):
+                if not names:
+                    break
+                changed = False
+                for finfo in candidate_helpers:
+                    origin_to_param = {
+                        p_pos: (p_idx, p_kind)
+                        for p_idx, p_kind, p_pos in finfo.param_by_name.values()
+                        if p_kind in {"ctx", "ui"}
+                    }
+                    existing = table.get(finfo.body, {})
+                    if len(existing) == len(origin_to_param):
+                        continue
+                    end = self.pair[finfo.body]
+                    for i in range(finfo.body + 1, end):
+                        if t[i] not in names or self.at(i + 1) != "(" or self.at(i - 1) in {".", "fn"}:
+                            continue
+                        if enclosing_fn(i) is not finfo:
+                            continue
+                        cal = resolve_callee(finfo, i)
+                        if cal is None:
+                            continue
+                        call_start, callee = cal
+                        if callee.body == finfo.body or callee.body not in table:
+                            continue
+                        if not immediate(finfo.body + 1, call_start, finfo.args, finfo.body):
+                            continue
+                        callee_sum = table[callee.body]
+                        for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
+                            if a_idx not in callee_sum:
+                                continue
+                            chain, leaf_word, leaf_label, expected_kind = callee_sum[a_idx]
+                            src = arg_source(finfo, a_start, a_end)
+                            if src is None or src[0] != expected_kind:
+                                continue
+                            param = origin_to_param.get(src[1])
+                            if param is None:
+                                continue
+                            p_idx, p_kind = param
+                            if p_idx not in table.get(finfo.body, ()):
+                                table.setdefault(finfo.body, {})[p_idx] = (
+                                    (callee.name, *chain), leaf_word, leaf_label, p_kind
+                                )
+                                names.add(finfo.name)
+                                changed = True
+                if not changed:
+                    break
+
         # Pass 2: bounded transitive same-file helper propagation (depth up to 4).
-        for _ in range(4):
-            if not summary_fn_names:
-                break
-            changed = False
+        propagate_summaries(summary, summary_fn_names)
+
+        # Same-file helper summaries for finish_frame reentry (write lock inside any callback).
+        finish_summary: dict[int, dict[int, tuple[tuple[str, ...], str, str, str]]] = {}
+        finish_summary_names: set[str] = set()
+        if "finish_frame" in t and not (CONTEXT_WRITERS | CONTEXT_READERS).isdisjoint(t):
             for finfo in candidate_helpers:
                 origin_to_param = {
                     p_pos: (p_idx, p_kind)
                     for p_idx, p_kind, p_pos in finfo.param_by_name.values()
                     if p_kind in {"ctx", "ui"}
                 }
-                existing = summary.get(finfo.body, {})
-                if len(existing) == len(origin_to_param):
-                    continue
                 end = self.pair[finfo.body]
                 for i in range(finfo.body + 1, end):
-                    if t[i] not in summary_fn_names or self.at(i + 1) != "(" or self.at(i - 1) in {".", "fn"}:
+                    if t[i] != "finish_frame" or enclosing_fn(i) is not finfo:
                         continue
-                    if enclosing_fn(i) is not finfo:
+                    ff = finish_frame_call(finfo, i)
+                    if ff is None:
                         continue
-                    cal = resolve_callee(finfo, i)
-                    if cal is None:
+                    call_start, proven, (a0, _) = ff
+                    if not proven or not immediate(finfo.body + 1, call_start, finfo.args, finfo.body):
                         continue
-                    call_start, callee = cal
-                    if callee.body == finfo.body or callee.body not in summary:
+                    arg_ctx = resolve_ctx_expr(finfo, a0[0], a0[1], allow_clone=False)
+                    if arg_ctx is None:
                         continue
-                    if not immediate(finfo.body + 1, call_start, finfo.args, finfo.body):
+                    arg_res, arg_label = arg_ctx
+                    param = origin_to_param.get(arg_res[1])
+                    if param is None:
                         continue
-                    callee_sum = summary[callee.body]
-                    for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
-                        if a_idx not in callee_sum:
-                            continue
-                        chain, g_word, getter_label, expected_kind = callee_sum[a_idx]
-                        src = arg_source(finfo, a_start, a_end)
-                        if src is None or src[0] != expected_kind:
-                            continue
-                        param = origin_to_param.get(src[1])
-                        if param is None:
-                            continue
-                        p_idx, p_kind = param
-                        if p_idx not in summary.get(finfo.body, ()):
-                            summary.setdefault(finfo.body, {})[p_idx] = (
-                                (callee.name, *chain), g_word, getter_label, p_kind
-                            )
-                            summary_fn_names.add(finfo.name)
-                            changed = True
-            if not changed:
-                break
+                    p_idx, p_kind = param
+                    if p_idx not in finish_summary.get(finfo.body, ()):
+                        finish_summary.setdefault(finfo.body, {})[p_idx] = (
+                            (), "finish_frame", f"finish_frame({arg_label}, ...)", p_kind
+                        )
+                        finish_summary_names.add(finfo.name)
+            propagate_summaries(finish_summary, finish_summary_names)
 
-        def enclosing_writers(pos: int):
+        def enclosing_callbacks(pos: int, methods: set[str]):
             for op in self.ancestors(pos):
-                if self.at(op) != "(" or self.at(op - 1) not in CONTEXT_WRITERS or self.at(op - 2) != ".":
+                if self.at(op) != "(" or self.at(op - 1) not in methods or self.at(op - 2) != ".":
                     continue
                 if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(op)):
                     continue
                 bar = op + 1 + int(self.at(op + 1) == "move")
-                if (self.at(bar) != "|" or not IDENT.fullmatch(self.at(bar + 1))
-                        or self.at(bar + 2) != "|" or bar + 3 > pos):
+                p_tok = bar + 1 + int(self.at(bar + 1) == "mut")
+                if self.at(bar) != "|" or not IDENT.fullmatch(self.at(p_tok)):
                     continue
-                closure_param = self.at(bar + 1)
+                if self.at(p_tok + 1) == "|":
+                    close_bar = p_tok + 1
+                elif self.at(p_tok + 1) == ":":
+                    close_bar = next(
+                        (k for k in self.siblings(p_tok + 2, self.pair[op]) if t[k] in {"|", ","}),
+                        -1,
+                    )
+                    if close_bar < 0 or t[close_bar] != "|":
+                        continue
+                else:
+                    continue
+                if close_bar + 1 > pos:
+                    continue
+                closure_param = self.at(p_tok)
                 recv = ctx_receiver(op - 2)
                 if recv is None:
                     continue
                 lock_var, lock_start, lock_via_ctx = recv
                 if closure_param == lock_var:
                     continue
-                yield op, bar + 3, self.at(op - 1), lock_var, lock_via_ctx, lock_start, closure_param
+                yield op, close_bar + 1, self.at(op - 1), lock_var, lock_via_ctx, lock_start, closure_param
+
+        def enclosing_writers(pos: int):
+            return enclosing_callbacks(pos, CONTEXT_WRITERS)
+
+        def producer_expr(caller: FnInfo, s: int, e: int) -> tuple[tuple[str, int, int, str], str] | None:
+            if e - s < 4 or t[e - 1] != ")":
+                return None
+            op = self.pair.get(e - 1, -1)
+            if op < s + 3 or t[op - 1] not in PRODUCERS or t[op - 2] != ".":
+                return None
+            if t[op - 1] == "end_pass" and e - 1 != op + 1:
+                return None
+            return resolve_ctx_expr(caller, s, op - 2, allow_clone=True)
+
+        def resolve_frame_var(
+            caller: FnInfo, name: str, pos: int, depth: int = 0
+        ) -> tuple[tuple[str, int, int, str], str] | None:
+            if depth > 6:
+                return None
+            scopes = set(self.ancestors(pos))
+            enclosing_blocks = sorted(s for s in scopes if s >= caller.body and self.at(s) == "{")
+            found: tuple[tuple[str, int, int, str], str, int] | None = None
+            for blk in enclosing_blocks:
+                limit = min(pos, self.pair[blk])
+                for j in self.siblings(blk + 1, limit):
+                    if t[j] == "let":
+                        pat_end = self.pattern_end(j)
+                        if pat_end >= limit:
+                            continue
+                        lhs = t[j + 1:pat_end]
+                        if name not in lhs:
+                            continue
+                        stmt_end = next((p for p in self.siblings(pat_end, self.pair[blk]) if t[p] == ";"), -1)
+                        if stmt_end < 0 or stmt_end >= pos or lhs not in ([name], ["mut", name]):
+                            found = None
+                            continue
+                        eq = pat_end
+                        if self.at(eq) == ":":
+                            eq = next((p for p in self.siblings(eq + 1, stmt_end) if t[p] == "="), -1)
+                        if eq < 0 or self.at(eq) != "=":
+                            found = None
+                            continue
+                        prod = producer_expr(caller, eq + 1, stmt_end)
+                        if prod is not None:
+                            found = (prod[0], prod[1], stmt_end + 1)
+                        elif stmt_end == eq + 2 and IDENT.fullmatch(t[eq + 1]):
+                            alias_prod = resolve_frame_var(caller, t[eq + 1], eq + 1, depth + 1)
+                            found = (alias_prod[0], alias_prod[1], stmt_end + 1) if alias_prod is not None else None
+                        else:
+                            found = None
+                    elif (
+                        t[j] == name
+                        and self.at(j + 1) == "="
+                        and not self.declaration(j)
+                        and self.at(j - 1) not in {".", "::"}
+                    ):
+                        stmt_end = next((p for p in self.siblings(j + 2, self.pair[blk]) if t[p] == ";"), -1)
+                        if stmt_end < 0 or stmt_end >= pos:
+                            found = None
+                            continue
+                        prod = producer_expr(caller, j + 2, stmt_end)
+                        found = (prod[0], prod[1], stmt_end + 1) if prod is not None else None
+            if found is None or not check_unshadowed(name, found[2], pos, caller.body, "frame")[0]:
+                return None
+            return found[0], found[1]
+
+        def resolve_frame_producer(
+            caller: FnInfo, a_start: int, a_end: int
+        ) -> tuple[tuple[str, int, int, str], str] | None:
+            s, e = a_start, a_end
+            if self.seq(s, "&", "mut"):
+                s += 2
+            elif self.at(s) == "&":
+                s += 1
+            if s >= e:
+                return None
+            if e - s == 1 and IDENT.fullmatch(t[s]):
+                return resolve_frame_var(caller, t[s], s)
+            return producer_expr(caller, s, e)
+
+        def is_frame_textures_type(words: list[str]) -> bool:
+            if words[:1] == ["::"]:
+                words = words[1:]
+            return self.simple_path(words) and words[-1] == "FrameTextures"
+
+        def resolve_frame_cache(caller: FnInfo, name: str, pos: int) -> tuple[str, int, bool] | None:
+            scopes = set(self.ancestors(pos))
+            cache: tuple[str, int, int] | None = None
+            if name in caller.param_by_name:
+                _, _, p_pos = caller.param_by_name[name]
+                close_args = self.pair[caller.args]
+                p_end = next((p for p in self.siblings(p_pos, close_args) if t[p] == ","), close_args)
+                ty = p_pos + 2
+                if self.at(ty) == "&":
+                    ty += 1
+                    if self.at(ty) == "'":
+                        ty += 2
+                    ty += int(self.at(ty) == "mut")
+                if is_frame_textures_type(t[ty:p_end]):
+                    cache = ("param_cache", p_pos, caller.body + 1)
+            enclosing_blocks = sorted(s for s in scopes if s >= caller.body and self.at(s) == "{")
+            for blk in enclosing_blocks:
+                limit = min(pos, self.pair[blk])
+                for j in self.siblings(blk + 1, limit):
+                    if t[j] != "let":
+                        continue
+                    pat_end = self.pattern_end(j)
+                    if pat_end >= limit:
+                        continue
+                    lhs = t[j + 1:pat_end]
+                    if name not in lhs:
+                        continue
+                    stmt_end = next((p for p in self.siblings(pat_end, self.pair[blk]) if t[p] == ";"), -1)
+                    if stmt_end < 0 or stmt_end >= pos or lhs not in ([name], ["mut", name]):
+                        cache = None
+                        continue
+                    eq = pat_end
+                    ann_ft = False
+                    if self.at(eq) == ":":
+                        ty_start = eq + 1
+                        eq = next((p for p in self.siblings(ty_start, stmt_end) if t[p] == "="), -1)
+                        if eq > ty_start:
+                            ann_ft = is_frame_textures_type(t[ty_start:eq])
+                    if eq < 0 or self.at(eq) != "=":
+                        cache = None
+                        continue
+                    rhs = t[eq + 1:stmt_end]
+                    if rhs[-4:] == ["::", "default", "(", ")"] and is_frame_textures_type(rhs[:-4]):
+                        cache = ("explicit_cache", j, stmt_end + 1)
+                    elif ann_ft and (
+                        rhs == ["Default", "::", "default", "(", ")"]
+                        or rhs[-6:] == ["::", "Default", "::", "default", "(", ")"]
+                    ):
+                        cache = ("explicit_cache", j, stmt_end + 1)
+                    else:
+                        cache = None
+            if cache is None:
+                return None
+            ok, mut_borrowed = check_unshadowed(name, cache[2], pos, caller.body, "cache")
+            return (cache[0], cache[1], mut_borrowed) if ok else None
+
+        def can_both_execute(pos1: int, pos2: int, fn_body: int) -> bool:
+            if pos1 >= pos2:
+                return False
+            anc1 = list(reversed([s for s in self.ancestors(pos1) if s >= fn_body and self.at(s) == "{"]))
+            anc2 = list(reversed([s for s in self.ancestors(pos2) if s >= fn_body and self.at(s) == "{"]))
+            if not anc1 or not anc2 or anc1[0] != fn_body or anc2[0] != fn_body:
+                return False
+            d = 0
+            while d + 1 < len(anc1) and d + 1 < len(anc2) and anc1[d + 1] == anc2[d + 1]:
+                d += 1
+            lca = anc1[d]
+            # Check match arms in LCA.
+            lca_head = t[self.statement_start(lca):lca]
+            if lca_head[:1] == ["match"] or "match" in lca_head:
+                child1 = anc1[d + 1] if d + 1 < len(anc1) else pos1
+                child2 = anc2[d + 1] if d + 1 < len(anc2) else pos2
+                if any(t[k] == "=>" for k in self.siblings(child1, child2)):
+                    return False
+            if d + 1 < len(anc1):
+                b1 = anc1[d + 1]
+                # Early return/break/continue after pos1 inside b1 prevents reaching pos2 outside b1.
+                for k in self.siblings(pos1, self.pair[b1]):
+                    if t[k] in {"return", "break", "continue"}:
+                        return False
+                if d + 1 < len(anc2):
+                    b2 = anc2[d + 1]
+                    if self.at(b1 - 1) == "=>" or self.at(b2 - 1) == "=>":
+                        return False
+                    # Walk backward along else / else-if chain from b2 to see if it links to b1.
+                    cur = b2
+                    while cur > b1:
+                        st = self.statement_start(cur)
+                        if self.at(st) != "else" or self.at(st - 1) != "}":
+                            break
+                        prev_open = self.pair.get(st - 1, -1)
+                        if prev_open == b1:
+                            return False
+                        if prev_open <= b1:
+                            break
+                        cur = prev_open
+            return True
+
+        def emit_helper_reentries(
+            i: int,
+            word: str,
+            table: dict[int, dict[int, tuple[tuple[str, ...], str, str, str]]],
+            methods: set[str],
+            code: str,
+        ):
+            for op, first, method, lock_var, lock_via_ctx, lock_start, closure_param in enclosing_callbacks(i, methods):
+                if closure_param == word:
+                    continue
+                caller = enclosing_fn(op)
+                if caller is None or enclosing_fn(i) is not caller:
+                    continue
+                cal = resolve_callee(caller, i)
+                if cal is None:
+                    continue
+                call_start, callee = cal
+                if call_start < first or callee.body not in table:
+                    continue
+                lock_res = resolve_var(caller, lock_var, lock_start)
+                if lock_res is None:
+                    continue
+                lock_kind, lock_origin, _, _ = lock_res
+                if lock_via_ctx and lock_kind not in {"ui", "super_ui"}:
+                    continue
+                if not lock_via_ctx and lock_kind not in {"ctx", "ui"}:
+                    continue
+                if not immediate(first, call_start, caller.args, caller.body):
+                    continue
+                callee_sum = table[callee.body]
+                emitted = False
+                for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
+                    if a_idx not in callee_sum:
+                        continue
+                    chain, leaf_word, leaf_label, expected_kind = callee_sum[a_idx]
+                    src = arg_source(caller, a_start, a_end)
+                    if src is None:
+                        continue
+                    supplied_kind, arg_origin, arg_var = src
+                    if closure_param == arg_var or arg_origin != lock_origin or supplied_kind != expected_kind:
+                        continue
+                    if lock_kind == "super_ui" and not (
+                        expected_kind == "ctx" and t[a_start:a_end] == [arg_var, ".", "ctx", "(", ")"]
+                    ):
+                        continue
+                    sig_tokens = [caller.name, method, *t[call_start:i + 1], *t[a_start:a_end], *chain, leaf_word]
+                    signature = method + ":" + hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
+                    lock_label = f"{lock_var}.ctx().{method}" if lock_via_ctx else f"{lock_var}.{method}"
+                    chain_label = " -> ".join(f"{fn_name}(...)" for fn_name in (callee.name, *chain))
+                    yield Finding(
+                        path,
+                        self.tokens[i].line,
+                        code,
+                        signature,
+                        f"{lock_label}(...) -> {chain_label} -> {leaf_label}",
+                    )
+                    emitted = True
+                if emitted:
+                    break
+
+        ctx_events: dict[tuple[int, int], list[tuple[int, tuple, str, str, bool, int, int]]] = {}
+        cache_events: dict[tuple[int, int], list[tuple[int, tuple[str, int, int, str], str, str, int, int]]] = {}
+        all_lock_methods = CONTEXT_WRITERS | CONTEXT_READERS
+        has_lock_methods = not all_lock_methods.isdisjoint(t)
 
         for i, word in enumerate(t):
             # Case 1: direct Context getter inside a write-lock callback.
@@ -1442,64 +2077,169 @@ class Syntax:
                     yield Finding(path, f.line, f.code, writer + ":" + f.signature,
                                   f"{lock_label}(...) -> {read_label}")
                     break
-            # Case 2: same-file helper call passing the locked Context/Ui into a synchronous getter.
-            elif word in summary_fn_names and self.at(i + 1) == "(" and self.at(i - 1) not in {".", "fn"}:
-                for op, first, writer, lock_var, lock_via_ctx, lock_start, closure_param in enclosing_writers(i):
-                    if closure_param == word:
-                        continue
-                    caller = enclosing_fn(op)
-                    if caller is None or enclosing_fn(i) is not caller:
-                        continue
-                    cal = resolve_callee(caller, i)
-                    if cal is None:
-                        continue
-                    call_start, callee = cal
-                    if call_start < first or callee.body not in summary:
-                        continue
-                    lock_res = resolve_var(caller, lock_var, lock_start)
-                    if lock_res is None:
-                        continue
-                    lock_kind, lock_origin, _ = lock_res
-                    if lock_via_ctx and lock_kind not in {"ui", "super_ui"}:
-                        continue
-                    if not lock_via_ctx and lock_kind not in {"ctx", "ui"}:
-                        continue
-                    if not immediate(first, call_start, caller.args, caller.body):
-                        continue
-                    callee_sum = summary[callee.body]
-                    emitted = False
-                    for a_idx, (a_start, a_end) in enumerate(call_args(i + 1)):
-                        if a_idx not in callee_sum:
-                            continue
-                        chain, g_word, getter_label, expected_kind = callee_sum[a_idx]
-                        src = arg_source(caller, a_start, a_end)
-                        if src is None:
-                            continue
-                        supplied_kind, arg_origin, arg_var = src
-                        if closure_param == arg_var or arg_origin != lock_origin or supplied_kind != expected_kind:
-                            continue
-                        if lock_kind == "super_ui" and not (
-                            expected_kind == "ctx" and t[a_start:a_end] == [arg_var, ".", "ctx", "(", ")"]
-                        ):
-                            continue
-                        sig_tokens = [caller.name, writer, *t[call_start:i + 1], *t[a_start:a_end], *chain, g_word]
-                        signature = writer + ":" + hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
-                        lock_label = f"{lock_var}.ctx().{writer}" if lock_via_ctx else f"{lock_var}.{writer}"
-                        chain_label = " -> ".join(f"{fn_name}(...)" for fn_name in (callee.name, *chain))
+            # Case 2: same-file helper call passing the locked Context/Ui into a synchronous getter or finish_frame.
+            elif (word in summary_fn_names or word in finish_summary_names) and self.at(i + 1) == "(" and self.at(i - 1) not in {".", "fn"}:
+                if word in summary_fn_names:
+                    yield from emit_helper_reentries(i, word, summary, CONTEXT_WRITERS, "context-write-reentry")
+                if word in finish_summary_names and has_lock_methods:
+                    yield from emit_helper_reentries(i, word, finish_summary, all_lock_methods, "finish-frame-reentry")
+            # Case 3: direct test_textures::finish_frame checks (reentry, wrong Context, mixed cache).
+            elif word == "finish_frame" and self.at(i + 1) == "(":
+                if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(i)):
+                    continue
+                caller = enclosing_fn(i)
+                if caller is None:
+                    continue
+                ff = finish_frame_call(caller, i)
+                if ff is None:
+                    continue
+                call_start, proven, (a0, a1) = ff
+                prod = resolve_frame_producer(caller, a1[0], a1[1])
+                if not proven and prod is None:
+                    continue
+                # (c) Direct finish_frame(&ctx, &mut f) inside same Context's lock callback.
+                if has_lock_methods:
+                    reentry_ctx = resolve_ctx_expr(caller, a0[0], a0[1], allow_clone=False)
+                    if reentry_ctx is not None:
+                        re_res, re_label = reentry_ctx
+                        re_var = re_label.split(".", 1)[0]
+                        for op, first, method, lock_var, lock_via_ctx, lock_start, closure_param in enclosing_callbacks(call_start, all_lock_methods):
+                            if closure_param == re_var or enclosing_fn(op) is not caller:
+                                continue
+                            lock_res = resolve_var(caller, lock_var, lock_start)
+                            if lock_res is None or lock_res[1] != re_res[1]:
+                                continue
+                            if lock_via_ctx and lock_res[0] not in {"ui", "super_ui"}:
+                                continue
+                            if not lock_via_ctx and lock_res[0] not in {"ctx", "ui"}:
+                                continue
+                            if not immediate(first, call_start, caller.args, caller.body):
+                                continue
+                            f = self.evidence(call_start, self.pair[i + 1] + 1, "finish-frame-reentry", path, i)
+                            lock_label = f"{lock_var}.ctx().{method}" if lock_via_ctx else f"{lock_var}.{method}"
+                            yield Finding(
+                                path,
+                                f.line,
+                                f.code,
+                                method + ":" + f.signature,
+                                f"{lock_label}(...) -> finish_frame({re_label}, ...)",
+                            )
+                            break
+                # (a) finish_frame receives an independent wrong Context.
+                arg_ctx = resolve_ctx_expr(caller, a0[0], a0[1], allow_clone=True)
+                if prod is not None and arg_ctx is not None:
+                    prod_res, prod_label = prod
+                    arg_res, arg_label = arg_ctx
+                    if provably_distinct(prod_res, arg_res):
+                        f = self.evidence(call_start, self.pair[i + 1] + 1, "wrong-context-finish", path, i)
+                        sig_tokens = [caller.name, "wrong-context-finish", prod_label, *t[call_start:self.pair[i + 1] + 1]]
+                        sig = hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
                         yield Finding(
                             path,
-                            self.tokens[i].line,
-                            "context-write-reentry",
-                            signature,
-                            f"{lock_label}(...) -> {chain_label} -> {getter_label}",
+                            f.line,
+                            "wrong-context-finish",
+                            sig,
+                            f"frame from {prod_label} finished on {arg_label}",
                         )
-                        emitted = True
-                    if emitted:
-                        break
+                        continue
+                # (b) Record finish_frame consumer for this Context origin.
+                if arg_ctx is not None:
+                    arg_res, arg_label = arg_ctx
+                    ctx_events.setdefault((caller.body, arg_res[1]), []).append(
+                        (i, ("finish_frame",), "finish_frame", arg_label, False, call_start, self.pair[i + 1] + 1)
+                    )
+            # Case 4: explicit FrameTextures::finish / with_frame consumer tracking for (b).
+            elif word in {"finish", "with_frame"} and self.at(i - 1) == "." and self.at(i + 1) == "(":
+                if i < 2 or not IDENT.fullmatch(t[i - 2]) or self.at(i - 3) in {".", "::"}:
+                    continue
+                if any(self.at(a - 1) == "!" or self.at(a - 2) == "!" for a in self.ancestors(i)):
+                    continue
+                args = call_args(i + 1)
+                if (word == "finish" and len(args) != 1) or (word == "with_frame" and len(args) < 2):
+                    continue
+                caller = enclosing_fn(i)
+                if caller is None:
+                    continue
+                cache_name = t[i - 2]
+                cache_info = resolve_frame_cache(caller, cache_name, i - 2)
+                if cache_info is None:
+                    continue
+                prod = resolve_frame_producer(caller, args[0][0], args[0][1])
+                if prod is None:
+                    continue
+                prod_res, prod_label = prod
+                cache_kind, cache_origin, mut_borrowed = cache_info
+                ctx_events.setdefault((caller.body, prod_res[1]), []).append(
+                    (i, (cache_kind, cache_origin), cache_name, prod_label, mut_borrowed, i - 2, self.pair[i + 1] + 1)
+                )
+                if cache_kind == "explicit_cache" and not mut_borrowed:
+                    cache_events.setdefault((caller.body, cache_origin), []).append(
+                        (i, prod_res, prod_label, cache_name, i - 2, self.pair[i + 1] + 1)
+                    )
+
+        # Evaluate (b): same Context consumed by independent caches.
+        for (fn_body, _), events in ctx_events.items():
+            if len(events) < 2:
+                continue
+            reported_pairs: set[tuple] = set()
+            for idx2 in range(1, len(events)):
+                pos2, cid2, clabel2, ctx_label2, mut2, start2, end2 = events[idx2]
+                for idx1 in range(idx2):
+                    pos1, cid1, clabel1, _, mut1, _, _ = events[idx1]
+                    if cid1 == cid2:
+                        continue
+                    if cid1[0] != "finish_frame" and cid2[0] != "finish_frame" and (mut1 or mut2):
+                        continue
+                    pair_key = (cid1, cid2) if cid1 < cid2 else (cid2, cid1)
+                    if pair_key in reported_pairs:
+                        continue
+                    if not can_both_execute(pos1, pos2, fn_body):
+                        continue
+                    reported_pairs.add(pair_key)
+                    sig_tokens = [self.function[pos2], "mixed-frame-cache", clabel1, clabel2, *t[start2:end2]]
+                    sig = hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
+                    yield Finding(
+                        path,
+                        self.tokens[pos2].line,
+                        "mixed-frame-cache",
+                        sig,
+                        f"{ctx_label2}: mixed {clabel1} and {clabel2}",
+                    )
+                    break
+
+        # Evaluate (b2): one explicit FrameTextures cache shared across provably distinct Contexts.
+        for (fn_body, _), events in cache_events.items():
+            if len(events) < 2:
+                continue
+            reported_ctx_pairs: set[tuple[int, int]] = set()
+            for idx2 in range(1, len(events)):
+                pos2, cres2, ctx_label2, cache_label2, start2, end2 = events[idx2]
+                for idx1 in range(idx2):
+                    pos1, cres1, ctx_label1, _, _, _ = events[idx1]
+                    if not provably_distinct(cres1, cres2):
+                        continue
+                    pair_key = (min(cres1[1], cres2[1]), max(cres1[1], cres2[1]))
+                    if pair_key in reported_ctx_pairs:
+                        continue
+                    if not can_both_execute(pos1, pos2, fn_body):
+                        continue
+                    reported_ctx_pairs.add(pair_key)
+                    sig_tokens = [self.function[pos2], "shared-frame-cache", cache_label2, ctx_label1, ctx_label2, *t[start2:end2]]
+                    sig = hashlib.sha256("\0".join(sig_tokens).encode("utf-8")).hexdigest()
+                    yield Finding(
+                        path,
+                        self.tokens[pos2].line,
+                        "mixed-frame-cache",
+                        sig,
+                        f"{cache_label2}: shared across distinct contexts {ctx_label1} and {ctx_label2}",
+                    )
+                    break
 
     def scan(self, path: str) -> list[Finding]:
         findings = []
         reported_forgets = set()
+        clone_findings: list[Finding] = []
+        seen_clones: set[int] = set()
 
         def record_forget(pos: int) -> None:
             call = self.call_parens(pos)
@@ -1559,7 +2299,11 @@ class Syntax:
                 if name == "_":
                     findings.append(self.evidence(beginning, close + 1, "explicit-discard", path, i))
                     continue
-                handled, shapes, cleared, dropped = self.local_usage(name, i - 1, close + 2)
+                handled, shapes, cleared, dropped = self.local_usage(
+                    name, i - 1, close + 2,
+                    clone_findings=clone_findings, path=path,
+                    reported_forgets=reported_forgets, seen_clones=seen_clones,
+                )
                 if cleared or handled:
                     continue  # explicit bare-clear already emitted, or valid transfer
                 code = "explicit-discard" if dropped is not None else ("shapes-only" if shapes else "unconsumed-output")
@@ -1577,7 +2321,13 @@ class Syntax:
                     start = self.statement_start(op)
                     findings.append(self.evidence(start, self.pair[op] + 1, "explicit-discard", path, op))
         extra = list(self.misplaced_cache_uses(path)) if "FrameTextures" in self.t else []
-        if not CONTEXT_GETTERS.isdisjoint(self.t) and not CONTEXT_WRITERS.isdisjoint(self.t):
+        extra.extend(clone_findings)
+        need_ctx_checks = (
+            (not CONTEXT_GETTERS.isdisjoint(self.t) and not CONTEXT_WRITERS.isdisjoint(self.t))
+            or "finish_frame" in self.t
+            or "FrameTextures" in self.t
+        )
+        if need_ctx_checks:
             extra.extend(self.context_reentries(path))
         findings.extend(extra)
         if extra or "forget" in self.t:
