@@ -487,6 +487,47 @@ impl Draft {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DraftEdge { None, Cancel, Confirm, Previous, Next, Reset }
 
+fn input_focused(i: &egui::InputState) -> bool {
+    i.raw.focused
+        && i.viewport().focused != Some(false)
+        && i.viewport().minimized != Some(true)
+        && !i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+        && !i.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CaptureRelease {
+    pub(crate) scope: EditScope,
+    pub(crate) which: Which,
+    pub(crate) opened: u64,
+}
+
+impl From<&Draft> for CaptureRelease {
+    fn from(draft: &Draft) -> Self {
+        Self { scope: draft.scope, which: draft.which, opened: draft.frame }
+    }
+}
+
+fn release_key(ctx: &Context) -> Id {
+    Id::unique(("w52-menu-chord-capture-release", ctx.viewport_id()))
+}
+
+pub(crate) fn set_waiting_release(ctx: &Context, draft: Option<&Draft>) {
+    let key = release_key(ctx);
+    ctx.data_mut(|d| {
+        if let Some(draft) = draft {
+            d.insert_temp(key, CaptureRelease::from(draft));
+        } else {
+            d.remove::<CaptureRelease>(key);
+        }
+    });
+}
+
+pub(crate) fn waiting_release(ctx: &Context, draft: &Draft) -> bool {
+    let key = release_key(ctx);
+    ctx.data(|d| d.get_temp::<CaptureRelease>(key)) == Some(CaptureRelease::from(draft))
+}
+
 fn draft_id(ctx: &Context) -> Id { Id::unique(("w50-menu-chord-edit", ctx.viewport_id())) }
 pub(crate) fn draft(ctx: &Context) -> Option<Draft> {
     let id = draft_id(ctx); ctx.data(|d| d.get_temp(id))
@@ -494,6 +535,7 @@ pub(crate) fn draft(ctx: &Context) -> Option<Draft> {
 pub(crate) fn store_draft(ctx: &Context, draft: Option<Draft>) {
     let id = draft_id(ctx);
     let closed = id.with("closed-frame");
+    let release = release_key(ctx);
     let frame = ctx.cumulative_frame_nr();
     let retired = ctx.data_mut(|d| {
         if let Some(draft) = draft {
@@ -503,6 +545,7 @@ pub(crate) fn store_draft(ctx: &Context, draft: Option<Draft>) {
             let retired = d.get_temp::<Draft>(id).is_some();
             if retired { d.insert_temp(closed, frame); }
             d.remove::<Draft>(id);
+            d.remove::<CaptureRelease>(release);
             retired
         }
     });
@@ -524,11 +567,14 @@ pub(crate) fn modal_fenced(ctx:&Context)->bool {
 /// including the close frame; it does not forward or retain a screenshot.
 pub(crate) fn capture_external_screenshot(ctx: &Context) -> bool {
     if !modal_fenced(ctx) { return false; }
-    if let Some(mut active)=draft(ctx) {
-        active.reserved=Some(FixedAction::Screenshot);
-        active.conflict=true;
-        active.invalid=false;
-        store_draft(ctx,Some(active));
+    if ctx.viewport_id() != ViewportId::ROOT || !ctx.input(input_focused) {
+        return true;
+    }
+    if let Some(mut active) = draft(ctx) && !waiting_release(ctx, &active) {
+        active.reserved = Some(FixedAction::Screenshot);
+        active.conflict = true;
+        active.invalid = false;
+        store_draft(ctx, Some(active));
         ctx.request_repaint();
     }
     true
@@ -538,9 +584,10 @@ pub(crate) fn capture_external_screenshot(ctx: &Context) -> bool {
 /// frame) owns the key. The held/repeated or released edge after closing
 /// never triggers a screenshot; a new bare F12 press behaves as before.
 pub(crate) fn direct_screenshot_edge(ctx: &Context) -> bool {
-    !modal_fenced(ctx) && !ctx.egui_wants_keyboard_input()
+    ctx.viewport_id() == ViewportId::ROOT
+        && !modal_fenced(ctx) && !ctx.egui_wants_keyboard_input()
         && ctx.current_pass_index() == 0 && !ctx.will_discard()
-        && ctx.input(|i| i.events.iter().any(|event| matches!(event,
+        && ctx.input(|i| input_focused(i) && i.events.iter().any(|event| matches!(event,
             Event::Key {key, pressed:true, repeat:false, modifiers, ..}
                 if fixed_action(*key,*modifiers)==Some(FixedAction::Screenshot))))
 }
@@ -550,10 +597,7 @@ pub(crate) fn direct_screenshot_edge(ctx: &Context) -> bool {
 pub(crate) fn retain_draft(ctx: &Context, expected: Option<EditScope>) -> bool {
     let Some(current) = draft(ctx) else { return false };
     if expected != Some(current.scope) || ctx.viewport_id() != ViewportId::ROOT
-        || ctx.input(|i| !i.raw.focused || i.viewport().focused == Some(false)
-            || i.viewport().minimized == Some(true)
-            || i.raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)))
-            || i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))))
+        || !ctx.input(input_focused)
     {
         store_draft(ctx, None);
         false
@@ -874,9 +918,66 @@ mod tests {
             });
             textures.finish(&mut out);
         }
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],focused:false,..Default::default()},|ui| {
+            assert!(!direct_screenshot_edge(ui.ctx()));
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(false,false)],..Default::default()},|_| {});
+        textures.finish(&mut out);
+        let mut minimized = egui::RawInput {events:vec![key(true,false)],..Default::default()};
+        minimized.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
+        let mut out = ctx.run_ui(minimized,|ui| {
+            assert!(!direct_screenshot_edge(ui.ctx()));
+        });
+        textures.finish(&mut out);
+        let mut out = ctx.run_ui(egui::RawInput {events:vec![key(false,false)],..Default::default()},|_| {});
+        textures.finish(&mut out);
         let mut out = ctx.run_ui(egui::RawInput {events:vec![key(true,false)],..Default::default()},|ui| {
             assert!(direct_screenshot_edge(ui.ctx()));
             assert!(!capture_external_screenshot(ui.ctx()));
+        });
+        textures.finish(&mut out);
+    }
+
+    #[test]
+    fn w53_direct_screenshot_edge_rejects_unfocused_and_focus_loss_batches() {
+        let ctx = Context::default();
+        let mut textures = FrameTextures::default();
+        let f12 = |pressed| Event::Key {
+            key: Key::F12, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE,
+        };
+        let mut unfocused_viewport = egui::RawInput { events: vec![f12(true)], ..Default::default() };
+        unfocused_viewport.viewports.entry(ViewportId::ROOT).or_default().focused = Some(false);
+        let mut minimized_viewport = egui::RawInput { events: vec![f12(true)], ..Default::default() };
+        minimized_viewport.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
+        let secondary = ViewportId::from_hash_of("w53-direct-screenshot-secondary");
+        let mut secondary_raw = egui::RawInput { events: vec![f12(true)], ..Default::default() };
+        secondary_raw.viewport_id = secondary;
+
+        for raw in [
+            egui::RawInput { events: vec![f12(true)], focused: false, ..Default::default() },
+            unfocused_viewport,
+            minimized_viewport,
+            egui::RawInput {
+                events: vec![Event::WindowFocused(false), f12(true), Event::WindowFocused(true)],
+                focused: true,
+                ..Default::default()
+            },
+            secondary_raw,
+        ] {
+            let vp = raw.viewport_id;
+            let mut out = ctx.run_ui(raw, |ui| {
+                assert!(!direct_screenshot_edge(ui.ctx()));
+            });
+            textures.finish(&mut out);
+            let mut release = egui::RawInput { events: vec![f12(false)], ..Default::default() };
+            release.viewport_id = vp;
+            let mut out = ctx.run_ui(release, |_| {});
+            textures.finish(&mut out);
+        }
+
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![f12(true)], focused: true, ..Default::default() }, |ui| {
+            assert!(direct_screenshot_edge(ui.ctx()));
         });
         textures.finish(&mut out);
     }
