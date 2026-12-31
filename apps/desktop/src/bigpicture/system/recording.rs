@@ -1468,6 +1468,9 @@ struct AsyncSaveStatus {
     in_flight: usize,
     last_completed_clip: Option<PathBuf>,
     last_error: Option<&'static str>,
+    // None for capture/start errors without a FIFO terminal. Draining an
+    // unrelated older job must not acknowledge a newer independent fault.
+    last_error_job: Option<u64>,
     pending_delivery: std::collections::VecDeque<RecordingSaveReceipt>,
     // One FIFO remains the only destructive consumer. The indexed receipt is
     // a non-consumptive projection for Media/QAM, deduplicated by job id.
@@ -1480,9 +1483,37 @@ struct AsyncSaveStatus {
     replay_reads: std::collections::BTreeMap<u64, Arc<ReplayReadTicket>>,
 }
 
+#[derive(Clone, Copy)]
+enum SaveNoticeAck { DrainedReceipts, OffTransition }
+
 impl AsyncSaveStatus {
     fn has_active_save(&self) -> bool {
         self.in_flight > 0 || !self.cancel_exits.is_empty()
+    }
+
+    // Retire only the transient notification. Keep the indexed terminal receipt
+    // and its reason available to the exact owner and job after FIFO delivery.
+    fn delivery_settled(&self) -> bool {
+        !self.has_active_save() && self.pending_delivery.is_empty()
+            && self.scoped_pending.is_empty() && self.save_permits.is_empty()
+    }
+
+    fn clear_settled_error(&mut self, ack: SaveNoticeAck) -> bool {
+        if !self.delivery_settled() { return false; }
+        if matches!(ack, SaveNoticeAck::OffTransition) || self.last_error_job.is_some() {
+            self.clear_error();
+        }
+        true
+    }
+
+    fn clear_error(&mut self) {
+        self.last_error = None;
+        self.last_error_job = None;
+    }
+
+    fn note_error(&mut self, reason: &'static str, job: Option<u64>) {
+        self.last_error = Some(reason);
+        self.last_error_job = job;
     }
 
     fn scope_has_pending_save(&self, scope: &RecordingScope) -> bool {
@@ -3745,13 +3776,19 @@ fn scan_saved_recordings(root: &Path, spend: &mut impl FnMut()->io::Result<()>) 
     Ok(usage)
 }
 
-fn saved_recording_usage(root:&Path)->io::Result<RecordingUsage>{
-    if !existing_recording_directory(root)? { return Ok(RecordingUsage::default()); }
-    let mut left=8192usize;
-    scan_saved_recordings(root,&mut|| {
-        left=left.checked_sub(1).ok_or_else(||io::Error::other("Recording inventory too large"))?;
-        Ok(())
-    })
+fn saved_recording_usage(root: &Path) -> io::Result<RecordingUsage> {
+    saved_recording_usage_with_check(root, || Ok(()))
+}
+
+fn saved_recording_usage_with_check(root: &Path, check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsage> {
+    scoped_recording_usage(root, InventoryScope::SavedOnly, 8192, check)
+}
+
+// Startup budgets protect permanent clips. Stale ring sessions belong to the
+// separate inventory/recovery path, not to admission of a new capture.
+#[cfg(any(target_os = "linux", test))]
+fn capture_storage_remaining(root: &Path, ceiling: u64, check: impl Fn() -> io::Result<()>) -> io::Result<u64> {
+    Ok(ceiling.saturating_sub(saved_recording_usage_with_check(root, check)?.saved_bytes))
 }
 
 fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
@@ -3759,9 +3796,16 @@ fn recording_usage(root: &Path) -> io::Result<RecordingUsage> {
 }
 
 fn recording_usage_with_check(root: &Path, check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsage> {
+    scoped_recording_usage(root, InventoryScope::WithRing, 8192, check)
+}
+
+#[derive(Clone, Copy)]
+enum InventoryScope { SavedOnly, WithRing }
+
+fn scoped_recording_usage(root: &Path, scope: InventoryScope, mut budget: usize,
+    check: impl Fn() -> io::Result<()>) -> io::Result<RecordingUsage> {
     check()?;
     if !existing_recording_directory(root)? { return Ok(RecordingUsage::default()); }
-    let mut budget = 8192usize;
     let mut spend = || {
         check()?;
         budget = budget.checked_sub(1).ok_or_else(|| io::Error::other("Recording inventory too large"))?;
@@ -3769,6 +3813,7 @@ fn recording_usage_with_check(root: &Path, check: impl Fn() -> io::Result<()>) -
     };
     let mut usage=scan_saved_recordings(root,&mut spend)?;
     check()?;
+    if matches!(scope, InventoryScope::SavedOnly) { return Ok(usage); }
     let ring_root = root.join(RING_SUBDIR_NAME);
     if existing_recording_directory(&ring_root)? {
         for session in fs::read_dir(&ring_root)? {
@@ -4176,12 +4221,7 @@ extern "C" fn shutdown_recording() {
     // still operating under the mutex, PR_SET_PDEATHSIG remains the backstop.
     let Some(global) = GLOBAL_MANAGER.get() else { return; };
     let Ok(mut mgr) = global.try_lock() else { return; };
-    mgr.stop_ring_capture();
-    let child = mgr.child.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(mut child) = child { child.finish(); }
-    // Shutdown cannot certify the visible output. Retain any private raw source.
-    mgr.revoke_capture();
-    let _=preserve_capture_dir(mgr.capture_dir.take());
+    mgr.shutdown_capture_and_saves();
 }
 
 impl RecordingManager {
@@ -4209,7 +4249,7 @@ impl RecordingManager {
             || self.ring_stopping.as_ref().is_some_and(|stopping| !stopping.is_retired())
             || !self.child.try_lock().is_ok_and(|c| c.is_none())
         { return false; }
-        self.async_save.try_lock().is_ok_and(|save| save.in_flight == 0)
+        self.async_save.try_lock().is_ok_and(|save| !save.has_active_save())
     }
 
     /// A passive Off summary may collapse duplicate information only when
@@ -4765,6 +4805,17 @@ impl RecordingManager {
         self.clear_sealed_replay();
         self.capture_scope=Some(scope.clone()); self.consent=Some(grant.clone()); Ok(grant)
     }
+    #[cfg(target_os = "linux")]
+    fn authorize_scope_with_audio(&mut self, scope: &RecordingScope, audio: RecordingAudioReceipt) -> Result<CaptureGrant, &'static str> {
+        let mut grant = match self.authorize_scope(scope) {
+            Ok(grant) => grant,
+            Err(reason) => { audio.revoke(); return Err(reason); }
+        };
+        grant.audio = Some(audio);
+        self.consent = Some(grant.clone());
+        Ok(grant)
+    }
+
     fn revoke_save_permits(&self){
         let status = self.async_save.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         for permit in status.save_permits.values() { permit.revoke(); }
@@ -4809,6 +4860,13 @@ impl RecordingManager {
                     self.sync_background_ring();
                 }
             }
+        }
+        // Off may have committed while a ring or finalizer was retiring. A
+        // later poll can discard the stale *attempt*, never an undelivered error.
+        if self.config.mode == RecordingMode::Off && (self.readback_scope.is_some() || self.start_failure.is_some())
+            && self.async_save.try_lock().is_ok_and(|s| s.delivery_settled() && s.last_error.is_none())
+        {
+            self.retire_quiet_off_readback();
         }
     }
 
@@ -4992,8 +5050,7 @@ impl RecordingManager {
     pub(crate) fn start_background_capture_scoped_with_audio(&mut self,scope:&RecordingScope,
         audio:RecordingAudioReceipt)->Result<(),&'static str>{
         self.sync_async_state();
-        let mut grant=self.authorize_scope(scope)?;
-        grant.audio=Some(audio);
+        let grant = self.authorize_scope_with_audio(scope, audio)?;
         let result=self.start_background_capture_inner(grant);
         if result.is_err(){self.revoke_capture();}
         result
@@ -5065,7 +5122,7 @@ impl RecordingManager {
                         Ok(())
                     };
                     check_live()?;
-                    let used = recording_usage_with_check(&dir, || {
+                    let remaining = capture_storage_remaining(&dir, cfg.max_storage_bytes(), || {
                         if worker_cancel.load(Ordering::Acquire) || !grant.valid() {
                             return Err(io::Error::from(io::ErrorKind::Interrupted));
                         }
@@ -5077,8 +5134,7 @@ impl RecordingManager {
                         io::ErrorKind::Interrupted => "Replay start cancelled",
                         io::ErrorKind::TimedOut => RING_START_TIMEOUT_REASON,
                         _ => recording_io_reason(e, "Unable to read recording usage"),
-                    })?.saved_bytes;
-                    let remaining=cfg.max_storage_bytes().saturating_sub(used);
+                    })?;
                     if remaining==0 { return Err("Recording storage limit reached"); }
                     grant.set_budget(remaining);
                     if grant.budget()==0{return Err("Recording storage limit reached");}
@@ -5576,6 +5632,12 @@ impl RecordingManager {
             if self.background_armed { self.stop_background_capture(); }
             else { self.stop_background_capture_source(); }
         }
+        if old_mode != RecordingMode::Off && self.config.mode == RecordingMode::Off
+            && matches!(teardown, RecordingTeardownOutcome::Clean)
+        {
+            let settled = self.async_save.lock().unwrap_or_else(|e| e.into_inner()).clear_settled_error(SaveNoticeAck::OffTransition);
+            if settled { self.retire_quiet_off_readback(); }
+        }
         Ok(RecordingConfigCommit {
             mode: self.config.mode,
             teardown,
@@ -5712,7 +5774,7 @@ impl RecordingManager {
                 self.state=RecordingState::Idle;
             }
             let reason = capture_exited_reason();
-            self.async_save.lock().unwrap_or_else(|e| e.into_inner()).last_error = Some(reason);
+            self.async_save.lock().unwrap_or_else(|e| e.into_inner()).note_error(reason, None);
             Some(reason)
         }
         #[cfg(not(target_os = "linux"))]
@@ -5746,18 +5808,28 @@ impl RecordingManager {
 
     pub(crate) fn take_completed_save_receipt(&mut self) -> Option<RecordingSaveReceipt> {
         self.sync_async_state();
-        let (receipt, retired_cancel) = {
+        let (receipt, retired_cancel, settled) = {
             let mut status = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
             let idx = status.pending_delivery.iter()
                 .position(|receipt| status.delivery_ready(receipt.job_id))?;
             let receipt = status.pending_delivery.remove(idx)?;
             let retired = status.cancel_exits.remove(&receipt.job_id).is_some();
-            (Some(receipt), retired)
+            (receipt, retired, status.clear_settled_error(SaveNoticeAck::DrainedReceipts))
         };
-        if retired_cancel {
-            self.sync_async_state();
-        }
-        receipt
+        if retired_cancel { self.sync_async_state(); }
+        if settled { self.retire_quiet_off_readback(); }
+        Some(receipt)
+    }
+
+    fn retire_quiet_off_readback(&mut self) {
+        if self.config.mode != RecordingMode::Off || self.capture_scope.is_some() || self.consent.is_some()
+            || self.background_armed || self.ring_issue.is_some()
+            || matches!(self.state, RecordingState::Recording { .. } | RecordingState::Saving) { return; }
+        #[cfg(target_os = "linux")]
+        if self.pending_ring.is_some() || self.ring.is_some() || self.sealed_manual.is_some()
+            || self.ring_stopping.as_ref().is_some_and(|stop| !stop.is_retired()) { return; }
+        self.start_failure = None;
+        self.readback_scope = None;
     }
 
     #[cfg(test)]
@@ -5822,8 +5894,7 @@ impl RecordingManager {
     pub(crate) fn start_manual_scoped_with_audio(&mut self,scope:&RecordingScope,now_unix_secs:u64,
         audio:RecordingAudioReceipt)->Result<(),&'static str>{
         self.sync_async_state();
-        let mut grant=self.authorize_scope(scope)?;
-        grant.audio=Some(audio);
+        let grant = self.authorize_scope_with_audio(scope, audio)?;
         let result=self.start_manual_inner(Some(scope.app_id),now_unix_secs,grant);
         if result.is_err(){self.revoke_capture();}
         result
@@ -5895,8 +5966,8 @@ impl RecordingManager {
             };
             ensure_safe_directory(dir).map_err(|e| recording_io_reason(e, "Unable to access local recordings directory"))?;
             // Never silently delete permanent local recordings to make space.
-            let used=recording_usage(dir).map_err(|e| recording_io_reason(e, "Unable to read recording usage"))?.saved_bytes;
-            let remaining=self.config.max_storage_bytes().saturating_sub(used);
+            let remaining = capture_storage_remaining(dir, self.config.max_storage_bytes(), || Ok(()))
+                .map_err(|e| recording_io_reason(e, "Unable to read recording usage"))?;
             if remaining==0{return Err(i18n::t!("Recording storage limit reached; review saved recordings in Media."));}
             grant.set_budget(remaining);
 
@@ -6167,7 +6238,7 @@ impl RecordingManager {
         {
             let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_flight = guard.in_flight.saturating_add(1);
-            guard.last_error = None;
+            guard.clear_error();
         }
 
         let expected = output.clone();
@@ -6544,7 +6615,7 @@ impl RecordingManager {
     pub(crate) fn clear_sealed_replay(&mut self){
         self.clear_manual_transition_notices();
         #[cfg(target_os="linux")]
-        { self.cancel_cover_offer();self.sealed_manual=None;self.covered=None;self.revoke_save_permits(); }
+        { self.revoke_save_permits();self.cancel_cover_offer();self.sealed_manual=None;self.covered=None; }
     }
     #[cfg(target_os="linux")]
     fn enqueue_replay(&mut self,scope:&RecordingScope,read:ReplayReadLease,directory:Arc<tempfile::TempDir>,
@@ -6687,7 +6758,7 @@ impl RecordingManager {
         {
             let mut guard = async_save.lock().unwrap_or_else(|e| e.into_inner());
             guard.in_flight = guard.in_flight.saturating_add(1);
-            guard.last_error = None;
+            guard.clear_error();
         }
 
         let expected = out_path.clone();
@@ -6713,7 +6784,7 @@ impl RecordingManager {
             let remaining = {
                 let mut guard = self.async_save.lock().unwrap_or_else(|e| e.into_inner());
                 guard.in_flight = guard.in_flight.saturating_sub(1);
-                guard.last_error = Some("Failed to spawn clip export worker");
+                guard.note_error("Failed to spawn clip export worker", None);
                 guard.in_flight
             };
             if remaining == 0 && !self.is_recording() {
@@ -6905,15 +6976,30 @@ impl RecordingManager {
     }
 }
 
-impl Drop for RecordingManager {
-    fn drop(&mut self) {
+impl RecordingManager {
+    fn shutdown_capture_and_saves(&mut self) {
+        // Fence all owners before closing/joining any source. Keep a sealed
+        // manual source for recovery; shutdown is not authority to publish it.
         self.revoke_capture();
+        #[cfg(target_os = "linux")]
+        let private = self.sealed_manual.as_ref().map(|s| s.directory.clone());
+        self.clear_sealed_replay();
+        #[cfg(not(target_os = "linux"))]
+        self.revoke_save_permits();
+        #[cfg(target_os = "linux")]
+        let _ = preserve_capture_dir(private);
         self.stop_ring_capture();
         #[cfg(target_os = "linux")]
         if let Some(mut child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
             child.finish();
         }
         let _=preserve_capture_dir(self.capture_dir.take());
+    }
+}
+
+impl Drop for RecordingManager {
+    fn drop(&mut self) {
+        self.shutdown_capture_and_saves();
     }
 }
 
@@ -7011,18 +7097,18 @@ fn record_scoped_save_receipt(
     match result {
         Ok(Some(path)) => {
             guard.last_completed_clip = Some(path.clone());
-            guard.last_error = None;
+            guard.clear_error();
             let receipt=RecordingSaveReceipt {job_id,requested_app_id,expected_path,result:Ok(path),scope,duration_ms,recovery_path};
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
         Ok(None) => {
             // An admitted job always has one terminal receipt; empty output is failure.
-            let err="Recording produced no video data";guard.last_error=Some(err);
+            let err="Recording produced no video data";guard.note_error(err, Some(job_id));
             let receipt=RecordingSaveReceipt{job_id,requested_app_id,expected_path,result:Err(err),scope,duration_ms:None,recovery_path};
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
         Err(err) => {
-            guard.last_error = Some(err);
+            guard.note_error(err, Some(job_id));
             let receipt=RecordingSaveReceipt{job_id,requested_app_id,expected_path,result:Err(err),scope,duration_ms:None,recovery_path};
             guard.completed.insert(job_id,receipt.clone());guard.pending_delivery.push_back(receipt);
         }
@@ -14925,6 +15011,195 @@ mod w33_qam_readback_tests {
         let mut manager = RecordingManager::in_memory_for_test(config, caps);
         manager.observed = Some((scope.clone(), Instant::now()));
         (manager, scope)
+    }
+
+    #[test]
+    fn w53_m30zb_orphan_or_corrupt_ring_entries_do_not_block_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let permanent = root.path().join("aurora_clip_42_100.mp4");
+        let orphan = root.path().join(RING_SUBDIR_NAME).join("session-orphan");
+        fs::create_dir_all(&orphan).unwrap();
+        fs::write(&permanent, b"saved").unwrap();
+        let segment = orphan.join("ring_42_000001.ts");
+        fs::write(&segment, b"broken-segment").unwrap();
+        // Two direct entries fit exactly. A full scan exhausts the same entry
+        // budget inside the orphan; no platform-specific chmod or 8193 files.
+        assert_eq!(scoped_recording_usage(root.path(), InventoryScope::WithRing, 2, || Ok(()))
+            .unwrap_err().to_string(), "Recording inventory too large");
+        assert_eq!(scoped_recording_usage(root.path(), InventoryScope::SavedOnly, 2, || Ok(())).unwrap().saved_bytes, 5);
+        let budget = std::cell::Cell::new(4);
+        let start_check = || {
+            let next = budget.get();
+            if next == 0 { return Err(io::ErrorKind::TimedOut.into()); }
+            budget.set(next - 1);
+            Ok(())
+        };
+        // Manual and background both call this permanent-only quota gate.
+        assert_eq!(capture_storage_remaining(root.path(), 9, start_check).unwrap(), 4);
+        assert_eq!(capture_storage_remaining(root.path(), 4, || Ok(())).unwrap(), 0);
+        assert_eq!(capture_storage_remaining(root.path(), 20, || Err(io::ErrorKind::Interrupted.into()))
+            .unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(recording_usage(root.path()).unwrap().ring_bytes, 14);
+        assert_eq!(fs::read(permanent).unwrap(), b"saved");
+        assert_eq!(fs::read(segment).unwrap(), b"broken-segment");
+    }
+
+    #[test]
+    fn w53_m30zb_off_transition_and_consumed_error_restore_quiet_summary_and_idle_readback() {
+        let (mut m, scope) = fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        m.config_path = Some(tmp.path().join("config.json"));
+        let set_mode = |m: &mut RecordingManager, mode| {
+            let cfg = RecordingConfig { mode, ..m.config.clone() };
+            assert_eq!(m.update_config_detailed(cfg).unwrap().mode, mode);
+        };
+        // Fail the real manual entry before it can open a source, then return
+        // to the same observed game without reviving the previous attempt.
+        let caps = m.backend_override.replace(BackendCaps::default());
+        assert!(m.start_manual_scoped(&scope, 1).is_err());
+        m.backend_override = caps;
+        assert!(matches!(m.scope_capability_readback(&scope).unwrap().phase, RecordingReadbackPhase::Failed { .. }));
+        set_mode(&mut m, RecordingMode::Off);
+        set_mode(&mut m, RecordingMode::Manual);
+        m.observed = Some((scope.clone(), Instant::now()));
+        assert_eq!(m.scope_capability_readback(&scope).unwrap().phase, RecordingReadbackPhase::Idle);
+
+        m.observe_running_scope(None);
+        record_async_save_outcome(&m.async_save, Err("synthetic save error"));
+        record_async_save_outcome(&m.async_save, Err(USER_CANCELLED));
+        set_mode(&mut m, RecordingMode::Off);
+        assert!(!m.confirmed_off_quiet());
+        assert_eq!(m.take_completed_save_receipt().unwrap().result, Err("synthetic save error"));
+        assert_eq!(m.last_error(), Some(USER_CANCELLED));
+        let cancelled = m.take_completed_save_receipt().unwrap();
+        assert_eq!(cancelled.result, Err(USER_CANCELLED));
+        assert_eq!(m.async_save.lock().unwrap().completed.get(&cancelled.job_id), Some(&cancelled));
+        assert!(m.confirmed_off_quiet());
+        assert!(m.take_completed_save_receipt().is_none());
+
+        #[cfg(target_os = "linux")]
+        {
+            set_mode(&mut m, RecordingMode::Manual);
+            // Reap a no-op child before installing it. No capture backend,
+            // media file, compositor output or A/V device is opened.
+            record_async_save_outcome(&m.async_save, Err("older receipt"));
+            let mut ended = std::process::Command::new("/bin/true").spawn().unwrap();
+            assert!(ended.wait().unwrap().success());
+            *m.child.lock().unwrap() = Some(Capture::External(ended));
+            m.state = RecordingState::Recording { started_unix_secs: 1, app_id: Some(scope.app_id) };
+            assert_eq!(m.reconcile_early_exit(), Some(capture_exited_reason()));
+            assert_eq!(m.last_error(), Some(capture_exited_reason()));
+            assert_eq!(m.take_completed_save_receipt().unwrap().result, Err("older receipt"));
+            assert!(m.take_completed_save_receipt().is_none());
+            assert_eq!(m.last_error(), Some(capture_exited_reason()), "older delivery cannot acknowledge a new standalone fault");
+            set_mode(&mut m, RecordingMode::Off);
+            assert!(m.confirmed_off_quiet());
+        }
+    }
+
+    #[test]
+    fn w53_m30q_manager_drop_revokes_in_flight_save_permits_and_pcm_tail() {
+        use crate::bigpicture::system::recording_audio::ManualPcmFence;
+        let (mut m, scope) = fixture();
+        let grant = m.authorize_scope(&scope).unwrap();
+        let gate = Arc::new(ManualPcmFence::default());
+        let now = Instant::now();
+        assert!(gate.begin_tail(now, now + Duration::from_secs(60)));
+        let permit = PublicationPermit::new().for_manual_pcm_tail(Some(gate.clone())).for_managed_save();
+        let second = PublicationPermit::new().for_managed_save();
+        {
+            let mut s = m.async_save.lock().unwrap();
+            s.in_flight = 2;
+            s.save_permits.insert(31, permit.clone());
+            s.save_permits.insert(32, second.clone());
+            s.scoped_pending.insert(31, scope.clone());
+            s.scoped_pending.insert(32, scope);
+        }
+        assert!(permit.valid() && second.valid() && gate.tail_current());
+        drop(m);
+        assert!(!grant.valid() && !gate.live() && !gate.tail_current());
+        assert!(permit.publish::<()>(|| panic!("late save must not publish")).is_err());
+        assert!(!second.valid());
+
+        #[cfg(target_os = "linux")]
+        {
+            let (mut covered, scope) = fixture();
+            let offer = PublicationPermit::new();
+            covered.cover_offer = Some(CoveredReplayOffer {
+                scope, expires: Instant::now() + Duration::from_secs(5), configured_mode: RecordingMode::Background,
+                ceiling: 10, budget: 10, audio: false, permit: offer.clone(), source: None,
+            });
+            drop(covered);
+            assert!(!offer.valid());
+            let (mut sealed, scope) = fixture();
+            let parent = tempfile::tempdir().unwrap();
+            let private = Arc::new(tempfile::tempdir_in(parent.path()).unwrap());
+            let marker = private.path().join("recovery-marker");
+            fs::write(&marker, b"private recovery fixture").unwrap();
+            sealed.sealed_manual = Some(SealedManual {
+                scope, ticket: 8, expires: Instant::now() + Duration::from_secs(5),
+                directory: private, staging: marker.clone(), output: parent.path().join("unpublished"),
+                max_bytes: 99, remaining: 50, closed: std::thread::spawn(|| Err("synthetic close")),
+            });
+            drop(sealed);
+            assert_eq!(fs::read(&marker).unwrap(), b"private recovery fixture");
+            assert!(!parent.path().join("unpublished").exists());
+        }
+    }
+
+    #[test]
+    fn w53_m30q_input_route_idle_waits_for_cancelled_save_worker_exit() {
+        let (mut m, scope) = fixture();
+        let permit = PublicationPermit::new().for_managed_save();
+        let worker = permit.4.as_ref().unwrap();
+        let (release, wait) = std::sync::mpsc::channel();
+        worker.attach_worker(std::thread::spawn(move || { let _ = wait.recv(); }));
+        {
+            let mut s = m.async_save.lock().unwrap();
+            s.in_flight = 1;
+            s.scoped_pending.insert(71, scope.clone());
+            s.save_permits.insert(71, permit.clone());
+        }
+        assert!(m.try_cancel_qam_save_job(&scope, 71));
+        record_scoped_save_receipt(&m.async_save, 71, Some(scope.app_id), None, Some(scope),
+            Err("synthetic interrupted save"), None, None);
+        assert_eq!(m.async_save.lock().unwrap().in_flight, 0);
+        assert!(!m.input_route_idle());
+        assert!(m.take_completed_save_receipt().is_none());
+        release.send(()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !worker.worker_exited() {
+            assert!(Instant::now() < until, "synthetic worker did not exit");
+            std::thread::yield_now();
+        }
+        assert_eq!(m.take_completed_save_receipt().unwrap().result, Err(USER_CANCELLED));
+        assert!(m.input_route_idle());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn w53_m30q_manual_scoped_with_audio_revokes_receipt_on_failure_and_drop() {
+        use crate::bigpicture::system::recording_audio::{GamePlaybackOwner, ManualPcmFence};
+        let (mut m, scope) = fixture();
+        let receipt = || {
+            let gate = Arc::new(ManualPcmFence::default());
+            let owner = GamePlaybackOwner::new(42, 1, "/synthetic/game".into()).unwrap();
+            let audio = RecordingAudioReceipt::confirm_with_manual_fence(&scope, 7, owner,
+                true, Arc::new(|| true), Some(gate.clone())).unwrap();
+            (audio, gate)
+        };
+        // Off fails the real start after scope admission but before any device.
+        m.config.mode = RecordingMode::Off;
+        let (audio, failed) = receipt();
+        assert!(m.start_manual_scoped_with_audio(&scope, 1, audio).is_err());
+        assert!(!failed.live());
+        m.config.mode = RecordingMode::Manual;
+        m.observed = Some((scope.clone(), Instant::now()));
+        let (audio, active) = receipt();
+        let _grant = m.authorize_scope_with_audio(&scope, audio).unwrap();
+        assert!(active.live());
+        drop(m);
+        assert!(!active.live(), "the manager must revoke the original audio receipt");
     }
 
     #[test]
