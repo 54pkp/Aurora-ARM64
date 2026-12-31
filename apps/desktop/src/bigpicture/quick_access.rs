@@ -4292,6 +4292,7 @@ fn m29v_soundtrack_return_retires_across_pin_lock_and_wake() {
         ])
         .env(CHILD, "1")
         .env("AURORA_WAYLAND_PROBE", "1")
+        .env("AURORA_ISOLATED_PROBE", "1")
         .env("RUST_MIN_STACK", "8388608");
         for key in [
             "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
@@ -4342,6 +4343,18 @@ fn m29v_soundtrack_return_retires_across_pin_lock_and_wake() {
                     PinLockRecord::with_salt(&code, "synthetic-m29v-lock-wake", policy),
                 ));
                 bp.pin_session_scope = PinSessionScope::new(Some(7), 1);
+                // Loading this configured policy starts locked. Exercise the
+                // normal synthetic login challenge before saving a detail
+                // bookmark, just as the launcher must on a protected device.
+                assert!(bp.enforce_pin_on_login(90));
+                assert!(bp.pin_modal_open() && bp.is_lock_screen_active());
+                assert!(QamSoundtrackForeground::current(&bp, &app, &ctx).is_none());
+                let challenge = bp.pin_controller_mut().mandatory_challenge().unwrap();
+                assert_eq!(bp.pin_controller_mut().verify_mandatory(challenge, &code, 91),
+                    PinVerifyOutcome::Unlocked);
+                assert!(bp.pin_controller_mut().finish_mandatory(challenge));
+                bp.close_pin_modal();
+                assert!(!bp.pin_modal_open() && !bp.is_lock_screen_active());
                 bp.open(Page::Game(10), 2.0);
                 assert_eq!(bp.page(), Page::Game(10));
                 let foreground = QamSoundtrackForeground::current(&bp, &app, &ctx)
@@ -13931,7 +13944,19 @@ fn w53_qam_unread_color_rows_paint_unknown_without_thumb() {
                 assert!(protected.shapes.iter().any(|draw| matches!(&draw.shape,
                     egui::Shape::Text(text) if text.galley.text() == value)));
             }
-            assert_eq!(protected.shapes.iter().filter(|draw| matches!(&draw.shape, egui::Shape::Circle(_))).count(), 2);
+            // Each disabled-but-observed handle is painted as a filled disc
+            // and a concentric rim. No extra halo or second position is valid.
+            let circles: Vec<_> = protected.shapes.iter().filter_map(|draw| match &draw.shape {
+                egui::Shape::Circle(circle) => Some(circle), _ => None,
+            }).collect();
+            assert_eq!(circles.len(), 4, "two complete handle pairs");
+            for pair in circles.chunks_exact(2) {
+                let (disc, rim) = (pair[0], pair[1]);
+                assert_eq!((disc.center, disc.radius), (rim.center, rim.radius));
+                assert!(disc.radius > 0.0 && disc.fill.a() > 0 && disc.stroke.is_empty());
+                assert!(rim.fill.a() == 0 && !rim.stroke.is_empty());
+            }
+            assert!(circles[0].center.y < circles[2].center.y, "one handle on each slider");
             let (_, _, registered, end) = draw(Some(custom), true, ids[0]);
             assert_eq!(registered, [true; 3]);
             assert_eq!(end, bottom);
@@ -21913,11 +21938,13 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
             assert_eq!((unplug.0, unplug.2, unplug.3), (None, Some(back), false));
             assert!(ink.iter().any(|(text, _, _)| text.starts_with("Esc")));
 
-            let key = |key| vec![Event::Key {
-                key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
-            }];
-            let f2 = qa_id("help-key-quick-access").with(0);
-            let esc = qa_id("help-key-back").with(0);
+            // Each navigation/confirm below is a distinct physical tap, not
+            // an indefinitely held key whose repeated down might be retired.
+            let key = |key| [true, false].into_iter().map(|pressed| Event::Key {
+                key, physical_key: Some(key), pressed, repeat: false, modifiers: Modifiers::NONE,
+            }).collect::<Vec<_>>();
+            let f2 = qa_id("help-key-quick-access").with(0_usize);
+            let esc = qa_id("help-key-back").with(0_usize);
             let no_select = |receipt: (Option<HelpNav>, Option<Rect>, Option<Id>, bool, Option<Rect>, bool), id| {
                 assert_eq!((receipt.0, receipt.2, receipt.4), (None, Some(id), None));
             };
@@ -21931,7 +21958,9 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
             assert!(land.4.is_some(), "the real Back is selectable");
             assert!(!fully_painted(&ink, "Esc"), "fixture must start with a clipped shortcut");
 
-            for (id, label) in [(f2, "F2"), (esc, "Esc")] {
+            // The real keyboard mapper puts Escape before F2. Navigation
+            // follows those two painted read stops; neither is an action.
+            for (id, label) in [(esc, "Esc"), (f2, "F2")] {
                 let (moved, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowDown));
                 no_select(moved, id);
                 let (shown, ink) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
@@ -21953,13 +21982,13 @@ fn w53_qam_tour_keeps_useful_shortcuts_in_keyboard_mode() {
             }
 
             let (up, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowUp));
-            no_select(up, f2);
+            no_select(up, esc);
             let (up, _) = frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowUp));
             assert_eq!((up.0, up.2), (None, Some(back)), "Up returns to the real, not a surrogate Back");
             let (settled, _) = frame(&mut drawer, &bp, None, None, false, None, short, vec![]);
             assert!(settled.4.is_some(), "Back needs a fresh press");
 
-            no_select(frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowDown)).0, f2);
+            no_select(frame(&mut drawer, &bp, None, None, false, None, short, key(egui::Key::ArrowDown)).0, esc);
             bp.pads = 1;
             let (replug, _) = frame(&mut drawer, &bp, Some(paint::GlyphFamily::Nintendo),
                 None, false, None, short, key(egui::Key::Enter));
@@ -25381,10 +25410,11 @@ fn m31n_clipped_perf_manual_gpu_click_step_touch_and_150_reveal() {
             let mut state = SectionState::default();
             state.focus.current = Some(prior);
             let mut pan = QamStockPan::default();
-            let mut time = 1.0;
+            let clock = std::cell::Cell::new(1.0);
             let mut on = false;
             let mut frame = |events: Vec<Event>, dir: Option<Dir>| {
-                time += 1.0 / 60.0;
+                let time = clock.get() + 1.0 / 60.0;
+                clock.set(time);
                 let mut seen = None;
                 let mut out = ctx.run_ui(RawInput {
                     screen_rect: Some(full), time: Some(time), events, ..Default::default()
@@ -25449,6 +25479,18 @@ fn m31n_clipped_perf_manual_gpu_click_step_touch_and_150_reveal() {
             assert_eq!(idle.scroll, 0.0);
             assert!(idle.row.top() < aperture.bottom() && idle.row.bottom() > aperture.bottom());
             let point = pos2(aperture.center().x, idle.row.top() + 8.0 * s);
+            // An arriving cursor establishes a position, not a hover move.
+            // A second independent sample in the visible sliver owns focus.
+            let arrival = frame(vec![Event::PointerMoved(point - vec2(4.0 * s, 0.0))], None);
+            assert_eq!(arrival.focus, Some(prior));
+            assert!(!arrival.by_pointer && !arrival.revealed && arrival.edit.is_none());
+            // Focus::begin_frame deliberately fences hover for the first
+            // 0.6 seconds of a newly opened drawer. Advance only RawInput's
+            // synthetic clock, with a negative control inside that interval.
+            let opening = frame(vec![Event::PointerMoved(point + vec2(4.0 * s, 0.0))], None);
+            assert_eq!(opening.focus, Some(prior));
+            assert!(!opening.by_pointer && !opening.revealed && opening.edit.is_none());
+            clock.set(clock.get() + 0.6);
             let hovered = frame(vec![Event::PointerMoved(point)], None);
             assert_eq!(hovered.focus, Some(item));
             assert!(hovered.by_pointer && hovered.scroll == 0.0 && !hovered.revealed);
