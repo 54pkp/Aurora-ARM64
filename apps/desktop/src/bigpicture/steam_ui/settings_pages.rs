@@ -7596,17 +7596,25 @@ mod row_renderer {
                 }
             };
             let mut matrix_complete = matrix_paired;
-            // Pair only the exact adjacent ordinary movie action. Retain the
-            // original logical rows for scope and return-focus validation.
-            let movie_preview_pairs: Vec<Option<String>> = if steam_skin && section == APPEARANCE {
-                list_rows.windows(2).map(|pair| match (&pair[0], &pair[1]) {
+            // Borrow only the adjacent original rows' identities, never an action
+            // inferred from status, title or catalog order. Their Acts stay on those rows.
+            let movie_pairs: Vec<_> = if steam_skin && section == APPEARANCE {
+                list_rows.windows(2).enumerate().map(|(i, pair)| match (&pair[0], &pair[1]) {
                     (NoticeLayout::Ordinary(Row::Button { key: select, .. }),
                      NoticeLayout::Ordinary(Row::Button { key: preview, .. }))
-                        if super::startup_movie_cards::paired_preview_key(select, preview) => Some(preview.clone()),
+                        if super::startup_movie_cards::paired_preview_key(select, preview) => {
+                            let cache = match list_rows.get(i + 2) {
+                                Some(NoticeLayout::Ordinary(Row::Button { key, .. })) =>
+                                    super::startup_movie_cards::paired_cache_caption(select, key)
+                                        .map(|caption| (key.clone(), caption)),
+                                _ => None,
+                            };
+                            Some((preview.clone(), cache))
+                        }
                     _ => None,
                 }).collect()
             } else { Vec::new() };
-            let mut inline_movie_preview: Option<(usize, String, Rect)> = None;
+            let mut inline_movie_actions = std::collections::HashMap::new();
             for (index, layout_row) in list_rows.into_iter().enumerate() {
                 let row = match layout_row {
                     NoticeLayout::Ordinary(row) => row,
@@ -9991,12 +9999,11 @@ mod row_renderer {
                             }
                             continue;
                         }
-                        // The preview row keeps its genuine Act and focus ID
-                        // but uses the compact target allocated by its own card.
+                        // Consume this row's own Act, never the radio's or a neighbor's.
                         if section == APPEARANCE && steam_skin
-                            && inline_movie_preview.as_ref().is_some_and(|(i, k, _)| *i == index && k == &key)
+                            && let Some((expected, button, caption)) = inline_movie_actions.remove(&index)
+                            && key == expected
                         {
-                            let (_, _, button) = inline_movie_preview.take().unwrap();
                             let (id, hit, _) = register_row(bp, &child, &mut rendered_rows, &mut first_row,
                                 &mut reveal, &key, button, &label);
                             if let Some(response) = &hit.response {
@@ -10005,13 +10012,21 @@ mod row_renderer {
                             }
                             let p = q.with_clip_rect(button.intersect(row_clip));
                             let ink = settings_paint::paint_action_button_face(&p, button, hit.focused, control_scale);
-                            let caption = layout_wrapped(&p, t!("Preview"), field_label_font.clone(), ink,
+                            let caption = layout_wrapped(&p, caption, field_label_font.clone(), ink,
                                 (button.width()-12.0*control_scale).max(1.0), 2);
                             p.galley(button.center()-caption.size()*0.5, caption, ink);
-                            dispatch_body(&child, &mut picked, f.actions, id, &hit, button, Some(button),
-                                !skin_overlay && child.is_enabled() && !child.ctx().will_discard(),
-                                None, act);
-                            continue; // no second scroll extent
+                            let active = body_input.active && !skin_overlay && child.is_enabled()
+                                && child.is_visible() && !child.ctx().will_discard();
+                            let clip = if active { row_clip.intersect(body_input.clip).intersect(q.clip_rect()) }
+                                else { Rect::NOTHING };
+                            let source = id.with(("movie-inline", bp.page_focus_epoch, bp.page_since.to_bits()));
+                            let activation = body_input.activate_scoped(&child, id, &hit, button, Some(button),
+                                clip, Some(source));
+                            if active && clip.contains_rect(button) && activation != Activation::None {
+                                route_settings_action(&mut picked, f.actions, true, None, act);
+                                body_input.confirm(child.ctx(), activation);
+                            }
+                            continue; // one card, no extra full-width scroll row
                         }
                         // Keep the C06 radio identity, select action and poster.
                         if section == APPEARANCE
@@ -10039,13 +10054,17 @@ mod row_renderer {
                             let layout = super::startup_movie_cards::Layout::new(
                                 &q, width, control_scale, &label, note,
                                 field_label_font.clone(), field_note_font.clone());
-                            let paired = movie_preview_pairs.get(index).and_then(|key| key.as_ref());
-                            let inline = paired.and_then(|_| layout.inline_preview(&q, width, field_label_font.clone()));
+                            let paired = movie_pairs.get(index).and_then(Option::as_ref);
+                            let inline = paired.and_then(|(_, cache)| layout.inline_actions(&q, width,
+                                field_label_font.clone(), cache.as_ref().map(|(_, caption)| *caption)));
                             let r = column.next(&mut y, inline.map_or(layout.height, |g| g.height), row_gap);
                             let primary = inline.map_or(r, |g| g.primary(r));
-                            if let (Some(geometry), Some(preview_key)) = (inline, paired) {
+                            if let (Some(g), Some((preview, cache))) = (inline, paired) {
                                 steam_skin_settings::paint_settings_field_card(&q, r, false, row_scale);
-                                inline_movie_preview = Some((index + 1, preview_key.to_owned(), geometry.button(r)));
+                                inline_movie_actions.insert(index + 1, (preview.clone(), g.button(r), t!("Preview")));
+                                if let (Some((key, caption)), Some(button)) = (cache, g.cache_button(r)) {
+                                    inline_movie_actions.insert(index + 2, (key.clone(), button, *caption));
+                                }
                             }
                             let focused = if card.enabled() {
                                 let (id, hit, _) = register_row(bp, &child, &mut rendered_rows,
@@ -12236,6 +12255,182 @@ mod columns {
                     assert!(bottom>top);
                     previous=Some(next);
                 }
+            }
+        });
+    }
+
+    #[test]
+    fn m36h_inline_cache_routes_only_its_original_row_across_switches_and_receipts() {
+        m29zi_isolated_settings_fixture("movie-inline-cache", || {
+            use egui::{Event, Modifiers, PointerButton};
+            let ctx = egui::Context::default();
+            ui::install_fonts(&ctx);
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = crate::app::SteamApp::new(&cc, None);
+            assert!(app.demo);
+            app.prefs.bp_startup_movie_id = 99;
+            app.prefs.bp_startup_movie_shuffle = false;
+            app.prefs.bp_startup_movie_resume = false;
+            let mut bp = BigPicture::default();
+            bp.open_settings_at(APPEARANCE, 1.0);
+            apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+            bp.sync_skin_with_ctx(&ctx);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 1000.0));
+            let area = Rect::from_min_size(pos2(100.0, 30.0), vec2(560.0, 900.0));
+            let a = "0123456789abcdef";
+            let b = "1234567890abcdef";
+            let key = |stamp: &str, verb: &str, item: u64| format!("startup-movie-{stamp}-{verb}-{item}");
+            let id = |key: &str| Id::unique(("bp-set-row", APPEARANCE, key));
+            let movie = |stamp, verb, item| id(&key(stamp, verb, item));
+            let sw = |verb| format!("startup-movie-{a}-{verb}");
+            let scope = Some((11, 2, bp.page_focus_epoch, bp.page_since.to_bits()));
+            let mut previous = None;
+            struct Seen { face: Option<Rect>, ids: Vec<Id>, effects: Vec<String>, prefs: (bool, bool, u64) }
+            let mut frame = |stamp: &str, offered: Option<&str>, playable: bool, target: Option<Id>,
+                             press: bool, events: Vec<Event>, clip: Rect, covered: bool| {
+                let mut seen = None;
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                    events, ..Default::default() }, |ui| {
+                    // The rows stand in for the admitted upstream projection. Each Act has
+                    // a distinct observable *local* effect; none can fetch or play anything.
+                    let mut rows = Vec::new();
+                    for (shuffle, verb, on) in [(true, "shuffle", app.prefs.bp_startup_movie_shuffle),
+                                                (false, "resume", app.prefs.bp_startup_movie_resume)] {
+                        rows.push(Row::Toggle { key: sw(verb), label: verb.into(), note: String::new(),
+                            enabled: true, on, act: act(move |_, f, _| {
+                                if shuffle { f.app.prefs.bp_startup_movie_shuffle = !on; }
+                                else { f.app.prefs.bp_startup_movie_resume = !on; }
+                                f.actions.push(Action::Toast(verb.to_owned()));
+                            }) });
+                    }
+                    let mut button = |stamp: &str, verb: &str, item: u64| {
+                        let k = key(stamp, verb, item);
+                        let marker = k.clone();
+                        let selects = verb == "select";
+                        rows.push(Row::Button {key: k, label: "Same synthetic title".into(), icon: icons::PLAY,
+                            danger: false, checked: false, act: act(move |_, f, _| {
+                                if selects { f.app.prefs.bp_startup_movie_id = item; }
+                                f.actions.push(Action::Toast(marker));
+                            }) });
+                    };
+                    if playable {
+                        button(stamp, "select", 7); button(b, "preview", 7);
+                        if let Some(verb) = offered { button(stamp, verb, 7); }
+                    } else { button(stamp, "unavailable", 7); }
+                    button(b, "select", 8); button(b, "preview", 8);
+                    let now = ctx.cumulative_frame_nr();
+                    let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                    let (next, blocked, changed) = super::movie_focus_visit(previous.as_ref(), scope, now,
+                        super::movie_focus_rows(&rows), down, released);
+                    if let Some(target) = target { bp.focus.current = Some(target); bp.focus.by_pointer = false; }
+                    let retire = previous.as_ref().filter(|_| changed).and_then(|old|
+                        super::movie_cache_target(old, scope, now, &next.rows, bp.focus.current));
+                    bp.focus.begin(ui, None, press);
+                    if blocked {
+                        bp.focus.take_press();
+                        bp.focus.retire_drawer_pointer_for_repaint();
+                        if let Some(to) = retire { super::apply_movie_cache_focus(&mut bp, to); }
+                    }
+                    let mut effects = Vec::new();
+                    let mut f = Frame { app: &mut app, actions: &mut effects, t: ui::Theme::default(), s: 1.0,
+                        view: screen, pad: 24.0, now: now as f64, x: false, y: false, lt: false, rt: false,
+                        lb: false, rb: false, start: false, stick_scroll: 0.0 };
+                    let pass = SettingsRowPass { area, rows_top: area.top(), x: area.left(), width: area.width(),
+                        header_scrolls:false,reduced_motion:true,steam_skin:true,steam_launcher:true,
+                        launcher_page_scale:Some(1.0),reference:None,gap_style:None,gap_group:None,gap2:false,
+                        gap2_system:false,gap7_screen:false,gap8_downloads:false,gap1b_cards:false,
+                        gap19_security:false,download_unit:None,controller_inventory:false,
+                        visible_controller_cards:0,gap18_inventory:false,gap18_advanced:false,
+                        security_grouped:false,security_more_open:false,security_more_id:Id::NULL,
+                        skin_overlay:covered,dir:None };
+                    let body = dropdowns::W21BodyInput { native: true, active: !covered && !blocked, scrolling: false,
+                        direction: None, clip: area.intersect(clip), reveal: std::cell::Cell::new(None) };
+                    let painted = pass.render(&mut bp, ui, &mut f, rows, &body);
+                    let face = bp.focus.focused().map(|(r, _)| r);
+                    let ids = painted.rendered_rows.iter().map(|r| r.0).collect();
+                    SettingsPageLayout::dispatch_row_action(painted.picked, painted.picked_step, &mut bp, &mut f, ctx.clone());
+                    let prefs = (f.app.prefs.bp_startup_movie_shuffle, f.app.prefs.bp_startup_movie_resume,
+                        f.app.prefs.bp_startup_movie_id);
+                    bp.focus.end(&[], nav_id(APPEARANCE));
+                    previous = Some(next);
+                    seen = Some(Seen {face, ids, prefs, effects: effects.into_iter().filter_map(|a| match a {
+                        Action::Toast(s) => Some(s), _ => None,
+                    }).collect()});
+                });
+                textures.finish(&mut out);
+                seen.expect("real SettingsRowPass and Focus sample")
+            };
+            let tap = |at, pressed| Event::PointerButton { pos: at, button: PointerButton::Primary,
+                pressed, modifiers: Modifiers::NONE };
+            let download = "cache-download";
+            let mut switches = (false, false, 99);
+            for (i, verb) in [download, "cache-cancel", "cache-retry"].into_iter().enumerate() {
+                let k = key(a, verb, 7);
+                let to = Some(id(&k));
+                // The old A edge on a roster change is retired, not handed to the new role.
+                let old = frame(a, Some(verb), true, to, i != 0, vec![], area, false);
+                assert!(old.effects.is_empty());
+                let current = frame(a, Some(verb), true, to, false, vec![], area, false);
+                let face = current.face.expect("cache target registered");
+                assert!(area.contains_rect(face) && face.width() < area.width() * 0.75, "not the generic full row");
+                let preview = frame(a, Some(verb), true, Some(movie(b, "preview", 7)), false, vec![], area, false);
+                assert!(preview.face.unwrap().bottom() < face.top());
+                let accepted = frame(a, Some(verb), true, to, true, vec![], area, false);
+                assert_eq!(accepted.effects, [k.clone()]);
+                assert_eq!(accepted.prefs, switches);
+                if i == 0 {
+                    for (switch, expected) in [("shuffle", (true, false, 99)), ("resume", (true, true, 99))] {
+                        let toggled = frame(a, Some(verb), true, Some(id(&sw(switch))), true, vec![], area, false);
+                        assert_eq!(toggled.effects, [switch]);
+                        assert_eq!(toggled.prefs, expected);
+                        switches = expected;
+                    }
+                    let still = frame(a, Some(verb), true, to, true, vec![], area, false);
+                    assert_eq!(still.effects, [k.clone()]);
+                    assert_eq!(still.prefs, switches);
+                }
+                let crop = Rect::from_min_max(area.min, pos2(area.right(), face.bottom() - 1.0));
+                assert!(frame(a, Some(verb), true, to, true, vec![], crop, false).effects.is_empty());
+                assert!(frame(a, Some(verb), true, to, true, vec![], area, true).effects.is_empty());
+                let at = face.center();
+                if i == 1 {
+                    // Neither a press hidden by an overlay nor a press on the same-name
+                    // neighbor can arm the visible cache face on a later release.
+                    let idle = frame(a, Some(verb), true, to, false, vec![Event::PointerMoved(at)], area, false);
+                    assert!(idle.effects.is_empty());
+                    let hidden = frame(a, Some(verb), true, to, false, vec![tap(at, true)], area, true);
+                    assert!(hidden.effects.is_empty());
+                    assert!(frame(a, Some(verb), true, to, false, vec![tap(at, false)], area, false).effects.is_empty());
+                    let neighbor = frame(a, Some(verb), true, Some(movie(b, "select", 8)), false, vec![], area, false);
+                    let there = neighbor.face.unwrap().center();
+                    let _ = frame(a, Some(verb), true, None, false, vec![Event::PointerMoved(there)], area, false);
+                    assert!(frame(a, Some(verb), true, None, false, vec![tap(there, true)], area, false).effects.is_empty());
+                    let crossed = frame(a, Some(verb), true, None, false,
+                        vec![Event::PointerMoved(at), tap(at, false)], area, false);
+                    assert!(crossed.effects.is_empty() && crossed.prefs.2 == 99);
+                }
+                assert!(frame(a, Some(verb), true, to, false, vec![Event::PointerMoved(at)], area, false).effects.is_empty());
+                assert!(frame(a, Some(verb), true, to, false, vec![tap(at, true)], area, false).effects.is_empty());
+                let touch = frame(a, Some(verb), true, None, false, vec![tap(at, false)], area, false);
+                assert_eq!(touch.effects, [k]);
+                assert_eq!(touch.prefs, switches);
+            }
+            let retry = Some(movie(a, "cache-retry", 7));
+            let before = frame(a, Some("cache-retry"), true, retry, false, vec![], area, false);
+            let at = before.face.unwrap().center();
+            assert!(frame(a, Some("cache-retry"), true, retry, false, vec![tap(at, true)], area, false).effects.is_empty());
+            // The release now reaches another exact-source stamp for the same title/item.
+            assert!(frame(b, Some("cache-retry"), true, None, false, vec![tap(at, false)], area, false).effects.is_empty());
+            // Completed/unknown/offline all lack a supplied cache row; passive lacks Preview too.
+            for playable in [true, false] {
+                let closed = frame(b, None, playable, retry, true, vec![], area, false);
+                for verb in [download, "cache-cancel", "cache-retry"] {
+                    assert!(!closed.ids.contains(&movie(a, verb, 7)) && !closed.ids.contains(&movie(b, verb, 7)));
+                }
+                assert_eq!(closed.ids.contains(&movie(b, "preview", 7)), playable);
+                assert!(closed.effects.is_empty());
+                assert_eq!(closed.prefs, switches);
             }
         });
     }
