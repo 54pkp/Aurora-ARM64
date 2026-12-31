@@ -788,11 +788,18 @@ pub(super) fn display_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 color_known && !bp.settings.display_hdr_protected() && !f.app.demo && !f.app.exiting,
                 || supports_night_tint(ctx));
             let lens_at = rows.iter().position(|row| matches!(row, Row::Button {key, ..} if key == ADVANCED_VIEW));
-            let lens_scope = lens_at.and_then(|_| DisplayScaleAnchorScope::live(bp, f, ctx));
+            let lens_scope = lens_at.filter(|_| !settings_dropdown_open(bp))
+                .and_then(|_| DisplayScaleAnchorScope::live(bp, f, ctx));
             let lens_pending = poll_magnifier_row(bp, f, ctx, lens_scope);
+            let lens = observe_magnifier_row(ctx, lens_scope, &mut bp.settings.accessibility_cfg, lens_pending);
             if let Some(index) = lens_at {
-                rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
-                    bp.page_focus_epoch, lens_scope.is_some() && !lens_pending, lens_scope, night_wake));
+                if let Some(reason) = lens.reason() {
+                    rows.insert(index + 1, unconfirmed_magnifier_row(lens));
+                    rows.insert(index + 2, Row::Info { label: reason.into(), value: String::new() });
+                } else {
+                    rows.insert(index + 1, magnifier_scale_row(&bp.settings.accessibility_cfg,
+                        bp.page_focus_epoch, lens_scope.is_some() && !lens_pending, lens_scope, night_wake));
+                }
             }
             if let Some(index) = rows.iter().position(|row| matches!(row, Row::Choice {key, ..} if key == "disp-acc-text-scale")) {
                 rows.insert(index + 1, super::account::view_scale_row(bp, f, Some(ctx)));
@@ -2060,7 +2067,6 @@ struct LensWrite {
     wake: u64,
     expected: accessibility::AccessibilityConfig,
     shown: u16,
-    reconciliation: bool,
     result: std::sync::Arc<std::sync::OnceLock<Result<u16, std::io::ErrorKind>>>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -2078,7 +2084,7 @@ impl LensWrite {
         persist: impl FnOnce(&accessibility::AccessibilityConfig, &accessibility::AccessibilityConfig,
             &std::sync::atomic::AtomicBool) -> std::io::Result<accessibility::AccessibilityConfig> + Send + 'static
     ) -> std::io::Result<Self> {
-        let request = Self { scope, wake, expected: cfg.clone(), shown, reconciliation: false, result: Default::default(), cancelled: Default::default() };
+        let request = Self { scope, wake, expected: cfg.clone(), shown, result: Default::default(), cancelled: Default::default() };
         let job = request.clone();
         std::thread::Builder::new().name("magnifier-preference".into()).spawn(move || {
             let mut confirmed = job.expected;
@@ -2087,28 +2093,6 @@ impl LensWrite {
                     else { Err(std::io::ErrorKind::InvalidInput.into()) }).map_err(|e| e.kind());
             let _ = job.result.set(result);
             notify();
-        })?;
-        Ok(request)
-    }
-
-    // If an old job already reached durable storage just before departure, do
-    // not replay that job in the new visit. Independently read the store on a
-    // new worker, under the current owner/row, without blocking navigation.
-    fn readback(scope: DisplayScaleAnchorScope, wake: u64, cfg: &accessibility::AccessibilityConfig,
-        notify: egui::Context) -> std::io::Result<Self> {
-        let request = Self { scope, wake, expected: cfg.clone(), shown: magnifier_pct(cfg), reconciliation: true,
-            result: Default::default(), cancelled: Default::default() };
-        let job = request.clone();
-        std::thread::Builder::new().name("magnifier-readback".into()).spawn(move || {
-            let outcome = display_ergonomics::with_accessibility_root(|dir,qa|
-                display_ergonomics::read_accessibility_preferences_at(&dir.join("accessibility.json"),false,qa))
-                .and_then(|observed| {
-                    if observed.ui_view_scale == job.expected.ui_view_scale && observed.ui_text_scale_pct == job.expected.ui_text_scale_pct
-                        && observed.magnifier_zoom == job.expected.magnifier_zoom { Ok(magnifier_pct(&observed)) }
-                    else { Err(std::io::ErrorKind::WouldBlock.into()) }
-                }).map_err(|e| e.kind());
-            let _ = job.result.set(outcome);
-            notify.request_repaint();
         })?;
         Ok(request)
     }
@@ -2141,20 +2125,216 @@ fn poll_magnifier_row(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, s
         None => true, // navigate normally, but keep the confirmed lens and do not queue another write.
         Some(result) => {
             ctx.data_mut(|d| d.remove::<LensWrite>(lens_write_key()));
-            let needs_readback = !job.reconciliation && (result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
-                || (!current && job.result.get().is_some_and(Result::is_ok)));
+            let needs_readback = result.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+                || (!current && job.result.get().is_some_and(Result::is_ok));
             if let Err(error) = result {
-                if !job.reconciliation { display_save_error(f.actions, t!("Could not save accessibility settings."), error); }
+                display_save_error(f.actions, t!("Could not save accessibility settings."), error);
             }
-            if let Some(new_scope) = scope.filter(|s| needs_readback && s.owner == job.scope.owner && s.login == job.scope.login)
-                && let Ok(refresh) = LensWrite::readback(new_scope,wake,&bp.settings.accessibility_cfg,ctx.clone()) {
-                ctx.data_mut(|d| d.insert_temp(lens_write_key(),refresh));
-                return true;
+            if needs_readback {
+                // A raced write can have reached durable storage just before
+                // departure. A fresh read, not the old write result, owns it.
+                let id = lens_readback_key(ctx);
+                ctx.data_mut(|data| {
+                    if let Some(mut readback) = data.get_temp::<LensReadback>(id) {
+                        readback.retire();
+                        data.insert_temp(id, readback);
+                    }
+                });
             }
             ctx.request_repaint();
             false
         }
     }
+}
+
+// The synchronous compatibility snapshot still keeps general layout usable.
+// Only this independent, visit-bound read can authorize the lens slider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LensReadout {
+    Checking,
+    Unavailable,
+    Missing,
+    Stored,
+}
+
+impl LensReadout {
+    fn confirmed(self) -> bool {
+        matches!(self, Self::Missing | Self::Stored)
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Checking => Some(t!("Checking…")),
+            Self::Unavailable => Some(t!("Readback unavailable")),
+            _ => None,
+        }
+    }
+}
+
+type LensReadResult = Result<Option<accessibility::AccessibilityConfig>, std::io::ErrorKind>;
+type LensReadReply = std::sync::Arc<std::sync::OnceLock<LensReadResult>>;
+const LENS_READ_RETRY: Duration = Duration::from_secs(2);
+
+fn read_magnifier_preferences_at(path: &std::path::Path, qa: bool)
+    -> std::io::Result<Option<accessibility::AccessibilityConfig>> {
+    match display_ergonomics::read_accessibility_preferences_at(path, false, qa) {
+        Ok(cfg) => Ok(Some(cfg)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn read_magnifier_preferences() -> LensReadResult {
+    display_ergonomics::with_accessibility_root(|dir, qa|
+        read_magnifier_preferences_at(&dir.join(ACCESSIBILITY_FILENAME), qa))
+        .map_err(|error| error.kind())
+}
+
+fn same_lens_fields(a: &accessibility::AccessibilityConfig, b: &accessibility::AccessibilityConfig) -> bool {
+    a.magnifier_zoom == b.magnifier_zoom && magnifier_pct(a) == magnifier_pct(b)
+        && a.ui_view_scale == b.ui_view_scale && a.ui_text_scale_pct == b.ui_text_scale_pct
+}
+
+#[derive(Clone)]
+struct LensReadVisit {
+    scope: DisplayScaleAnchorScope,
+    frame: u64,
+    expected: accessibility::AccessibilityConfig,
+    paint: LensReadout,
+    retry: Option<Instant>,
+}
+
+#[derive(Clone)]
+struct LensReadWorker {
+    reply: LensReadReply,
+    retired: bool,
+}
+
+#[derive(Clone, Default)]
+struct LensReadback {
+    visit: Option<LensReadVisit>,
+    worker: Option<LensReadWorker>,
+}
+
+impl LensReadback {
+    fn retire(&mut self) {
+        self.visit = None;
+        if let Some(worker) = &mut self.worker {
+            // Keep the slot until the abandoned read finishes. Resizing or
+            // a lost foreground cannot pile up storage workers.
+            worker.retired = true;
+        }
+    }
+
+    fn confirmed(&self, scope: DisplayScaleAnchorScope, frame: u64,
+        live: &accessibility::AccessibilityConfig) -> bool {
+        self.visit.as_ref().is_some_and(|visit| visit.scope == scope && visit.frame == frame
+            && visit.paint.confirmed() && same_lens_fields(&visit.expected, live))
+    }
+
+    fn advance(&mut self, scope: Option<DisplayScaleAnchorScope>, frame: u64, now: Instant,
+        live: &mut accessibility::AccessibilityConfig, writing: bool,
+        start: impl FnOnce() -> std::io::Result<LensReadReply>,
+    ) -> (LensReadout, Option<Duration>) {
+        if self.visit.as_ref().is_some_and(|visit|
+            scope != Some(visit.scope) || frame.saturating_sub(visit.frame) > 1
+                || !same_lens_fields(&visit.expected, live)) {
+            self.retire();
+        }
+        if scope.is_none() {
+            if self.worker.as_ref().is_some_and(|worker| worker.reply.get().is_some()) {
+                self.worker = None;
+            }
+            return (LensReadout::Unavailable, None);
+        }
+        let scope = scope.unwrap();
+        let visit = self.visit.get_or_insert_with(|| LensReadVisit {
+            scope, frame, expected: live.clone(), paint: LensReadout::Checking, retry: None,
+        });
+        visit.frame = frame;
+        if let Some(worker) = &self.worker
+            && let Some(result) = worker.reply.get() {
+            if !worker.retired && !writing {
+                match result {
+                    Ok(observed) => {
+                        let fallback = accessibility::AccessibilityConfig::default();
+                        let cfg = observed.as_ref().unwrap_or(&fallback);
+                        // Only publish the lens. View mode, text size, input
+                        // and opaque settings owned by other controls stay put.
+                        live.magnifier_zoom = cfg.magnifier_zoom;
+                        if magnifier_pct(live) != magnifier_pct(cfg) {
+                            live.set_magnifier_zoom_pct(magnifier_pct(cfg));
+                        }
+                        visit.expected = live.clone();
+                        visit.paint = if observed.is_some() { LensReadout::Stored } else { LensReadout::Missing };
+                        visit.retry = None;
+                    }
+                    Err(_) => {
+                        visit.paint = LensReadout::Unavailable;
+                        visit.retry = Some(now + LENS_READ_RETRY);
+                    }
+                }
+            }
+            self.worker = None;
+        }
+        if !writing && !visit.paint.confirmed() && self.worker.is_none() {
+            if let Some(retry) = visit.retry && now < retry {
+                return (visit.paint, Some(retry.saturating_duration_since(now)));
+            }
+            visit.retry = None;
+            match start() {
+                Ok(reply) => self.worker = Some(LensReadWorker { reply, retired: false }),
+                Err(_) => {
+                    visit.paint = LensReadout::Unavailable;
+                    visit.retry = Some(now + LENS_READ_RETRY);
+                    return (visit.paint, Some(LENS_READ_RETRY));
+                }
+            }
+        }
+        (visit.paint, None)
+    }
+}
+
+fn lens_readback_key(ctx: &egui::Context) -> Id {
+    Id::unique(("settings-display-lens-readback", ctx.viewport_id()))
+}
+
+fn observe_magnifier_row(ctx: &egui::Context, scope: Option<DisplayScaleAnchorScope>,
+    live: &mut accessibility::AccessibilityConfig, writing: bool) -> LensReadout {
+    // Compute all context-owned identifiers and frame information before
+    // accessing the data lock. The worker only notifies after completing.
+    let id = lens_readback_key(ctx);
+    let frame = ctx.cumulative_frame_nr();
+    let mut readback = ctx.data(|data| data.get_temp::<LensReadback>(id)).unwrap_or_default();
+    let (paint, retry) = readback.advance(scope, frame, Instant::now(), live, writing, || {
+        let reply = LensReadReply::default();
+        let worker = reply.clone();
+        let notify = ctx.clone();
+        std::thread::Builder::new().name("magnifier-readback".into()).spawn(move || {
+            let _ = worker.set(read_magnifier_preferences());
+            notify.request_repaint();
+        })?;
+        Ok(reply)
+    });
+    ctx.data_mut(|data| data.insert_temp(id, readback));
+    if let Some(delay) = retry {
+        ctx.request_repaint_after(delay);
+    }
+    paint
+}
+
+fn unconfirmed_magnifier_row(readout: LensReadout) -> Row {
+    let title = i18n::steam_loc_or("#Settings_Display_Mangifier_Scale", t!("Magnifier Scale"));
+    let mut row = choice(MAGNIFIER_SCALE, &title, "", t!("Unknown").into(), true, true,
+        step_act(|_, _, _, _| {}));
+    if let Row::Choice { wide_slider, .. } = &mut row {
+        // The actual inline painter draws an empty track for None. In
+        // particular don't use the shared range setter, which inserts 0.0.
+        *wide_slider = Some(WideSlider { kind: WideSliderKind::Magnifier,
+            steps: accessibility::MAGNIFIER_ZOOM_STEPS.len(), enabled: false });
+    }
+    debug_assert!(!readout.confirmed());
+    row
 }
 
 fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, enabled: bool,
@@ -2174,7 +2354,11 @@ fn magnifier_scale_row(cfg: &accessibility::AccessibilityConfig, visit: u64, ena
         let next = levels[change.index(levels.len(), index)];
         let Some(scope) = DisplayScaleAnchorScope::live(bp, f, ctx) else { return; };
         let live = &bp.settings.accessibility_cfg;
-        if Some(scope) != painted_scope || painted_wake != current_wake_epoch() || live.ui_view_scale != painted_view
+        let id = lens_readback_key(ctx);
+        let frame = ctx.cumulative_frame_nr();
+        let witnessed = ctx.data(|data| data.get_temp::<LensReadback>(id)
+            .is_some_and(|readback| readback.confirmed(scope, frame, live)));
+        if !witnessed || Some(scope) != painted_scope || painted_wake != current_wake_epoch() || live.ui_view_scale != painted_view
             || live.ui_text_scale_pct != painted_text || live.magnifier_zoom != painted_lens
             || next == shown || magnifier_pct(live) != shown
             || ctx.data(|d| d.get_temp::<LensWrite>(lens_write_key()).is_some()) { return; }
@@ -3494,6 +3678,103 @@ mod w09_st04_scale_tests {
         assert!(!ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
         assert!(refresh_scale_preview(&ctx, DISPLAY, 7, true).is_none());
         assert!(ScaleRowPaint::capture(&bp, &ctx).current(&bp, &ctx));
+    }
+
+    #[test]
+    fn m34p_display_magnifier_file_readback_distinguishes_missing_and_bad_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(ACCESSIBILITY_FILENAME);
+        assert!(read_magnifier_preferences_at(&path, false).unwrap().is_none());
+        assert!(!path.exists(), "observing a first-run default must not create a file");
+        std::fs::write(&path, "{broken").unwrap();
+        let error = read_magnifier_preferences_at(&path, false).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        let mut expected = accessibility::AccessibilityConfig::default();
+        expected.set_magnifier_zoom_pct(300);
+        expected.set_ui_text_scale_pct(150);
+        expected.ui_view_scale = Some(ViewScalePreference::Auto { restore: 1.25 });
+        std::fs::write(&path, expected.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(read_magnifier_preferences_at(&path, false).unwrap(), Some(expected));
+    }
+
+    #[test]
+    fn m34p_display_magnifier_owns_readback_before_paint_and_retires_old_replies() {
+        use std::io::ErrorKind;
+        let scope = w52_display_anchor_scope(7);
+        let now = Instant::now();
+        let mut live = accessibility::AccessibilityConfig::default();
+        live.ui_view_scale = Some(ViewScalePreference::Manual(1.25));
+        live.set_ui_text_scale_pct(150);
+        let before = live.clone();
+        let mut readback = LensReadback::default();
+        let first = LensReadReply::default();
+        let (paint, retry) = readback.advance(Some(scope), 1, now, &mut live, false,
+            || Ok(first.clone()));
+        assert_eq!((paint, retry), (LensReadout::Checking, None));
+        assert_eq!(live, before);
+        assert!(!readback.confirmed(scope, 1, &live));
+        first.set(Err(ErrorKind::InvalidData)).unwrap();
+        let (paint, retry) = readback.advance(Some(scope), 2, now, &mut live, false,
+            || panic!("invalid JSON must not busy-loop"));
+        assert_eq!((paint, retry), (LensReadout::Unavailable, Some(LENS_READ_RETRY)));
+        assert_eq!(live, before);
+        let Row::Choice {key, value, slider_fraction, wide_slider: Some(wide), at_start, at_end, ..}
+            = unconfirmed_magnifier_row(paint) else { panic!("unknown lens is a passive rail"); };
+        assert_eq!(key, MAGNIFIER_SCALE);
+        assert_eq!(value, t!("Unknown"));
+        assert_eq!(slider_fraction, None);
+        assert!(!wide.enabled && at_start && at_end);
+        assert!(paint.reason().is_some());
+        assert!(!readback.confirmed(scope, 2, &live));
+
+        let earlier = LensReadReply::default();
+        let retry_time = now + LENS_READ_RETRY;
+        assert_eq!(readback.advance(Some(scope), 3, retry_time, &mut live, false,
+            || Ok(earlier.clone())).0, LensReadout::Unavailable);
+        assert_eq!(readback.advance(None, 4, retry_time, &mut live, false,
+            || panic!("no read or write without the row's live foreground scope")).0, LensReadout::Unavailable);
+        let mut stale = accessibility::AccessibilityConfig::default();
+        assert!(stale.set_magnifier_zoom_pct(300));
+        earlier.set(Ok(Some(stale.clone()))).unwrap();
+        let fresh = LensReadReply::default();
+        assert_eq!(readback.advance(Some(scope), 5, retry_time, &mut live, false,
+            || Ok(fresh.clone())).0, LensReadout::Checking);
+        assert_eq!(live, before, "focus loss invalidates even a completion for the same geometry");
+        fresh.set(Err(ErrorKind::PermissionDenied)).unwrap();
+        assert_eq!(readback.advance(Some(scope), 6, retry_time, &mut live, false,
+            || panic!("permission failure backoff")).0, LensReadout::Unavailable);
+        assert_eq!(live, before);
+
+        let ready = LensReadReply::default();
+        let next = retry_time + LENS_READ_RETRY;
+        readback.advance(Some(scope), 7, next, &mut live, false, || Ok(ready.clone()));
+        assert!(stale.set_magnifier_zoom_pct(200));
+        ready.set(Ok(Some(stale.clone()))).unwrap();
+        let paint = readback.advance(Some(scope), 8, next, &mut live, false,
+            || panic!("no new read after current success")).0;
+        assert_eq!(paint, LensReadout::Stored);
+        assert!(readback.confirmed(scope, 8, &live));
+        let Row::Choice { value, slider_fraction, wide_slider: Some(wide), .. }
+            = magnifier_scale_row(&live, scope.visit, true, Some(scope), scope.wake)
+            else { panic!("confirmed lens retains its normal control"); };
+        assert_eq!((value.as_str(), slider_fraction, wide.enabled), ("200%", Some(0.5), true));
+        assert_eq!(live.ui_view_scale, before.ui_view_scale);
+        assert_eq!(live.ui_text_scale_pct, before.ui_text_scale_pct);
+        assert!(!readback.confirmed(scope, 9, &live), "a stale action has no current paint");
+
+        let missing = LensReadReply::default();
+        let new = DisplayScaleAnchorScope { visit: scope.visit + 1, ..scope };
+        assert_eq!(readback.advance(Some(new), 10, next, &mut live, false,
+            || Ok(missing.clone())).0, LensReadout::Checking);
+        missing.set(Ok(None)).unwrap();
+        assert_eq!(readback.advance(Some(new), 11, next, &mut live, false,
+            || panic!("verified absent file uses documented default")).0, LensReadout::Missing);
+        assert_eq!(magnifier_pct(&live), 150);
+        assert!(readback.confirmed(new, 11, &live));
+        assert!(!readback.confirmed(scope, 11, &live));
+        assert_eq!(live.ui_view_scale, before.ui_view_scale);
+        assert_eq!(live.ui_text_scale_pct, before.ui_text_scale_pct);
     }
 
     #[test]
