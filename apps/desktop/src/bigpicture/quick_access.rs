@@ -4046,7 +4046,7 @@ fn w52_qam_soundtrack_detail_back_is_exact_and_falls_to_browse_on_stale_readback
 
 #[test]
 fn m29v_soundtrack_return_retires_across_pin_lock_and_wake() {
-    use system::family_pin::{
+    use super::system::family_pin::{
         LockScreenPolicy, PinCode, PinLockController, PinLockRecord, PinSessionScope,
         PinVerifyOutcome,
     };

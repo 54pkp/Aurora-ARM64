@@ -4651,7 +4651,7 @@ mod popup_policy_tests {
     #[test]
     fn w53_root_shot_terminal_copy_policy_privacy_and_repeat_are_safe() {
         use crate::overlay::RootShotFeedback::*;
-        use super::NotificationEffect::Popup;
+        use super::{NotificationEffect::Popup, root_shot_terminal_copy};
         let warning_key = "Check result before retrying: capture cancelled after dispatch.";
         assert_eq!(i18n::tr_for_code("unknown-fixture-locale",warning_key),warning_key);
         for lang in i18n::Lang::ALL {
