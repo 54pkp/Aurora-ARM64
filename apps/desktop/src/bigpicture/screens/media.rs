@@ -3373,6 +3373,19 @@ fn steam_shelf_input_fence(fenced: &mut bool, projection_changed: bool, contact_
     block
 }
 
+fn steam_shelf_fence_input(
+    ui: &Ui,
+    focus: &mut crate::bigpicture::focus::Focus,
+    fence: &mut bool,
+    browse: bool,
+    projection_changed: bool,
+) {
+    let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    let pointer_fenced = steam_shelf_input_fence(fence, projection_changed || !browse, pointer_busy);
+    if browse && projection_changed { focus.take_press(); }
+    if browse && pointer_fenced { focus.retire_drawer_pointer_for_repaint(); }
+}
+
 fn use_steam_media_loading_grid(same_scope: bool, pending: bool, failed: bool, error: Option<ShotError>) -> bool {
     same_scope && pending && !failed && error.is_none()
 }
@@ -5602,6 +5615,7 @@ pub(in crate::bigpicture) struct Gallery {
     steam_grid_focus: Option<(Id, usize)>,
     steam_grid_geometry: Option<(Rect, Rect, f32)>,
     steam_shelf_signature: Option<u64>,
+    steam_list_sections: Vec<MediaListBreak>,
     steam_shelf_pointer_fence: bool,
     steam_shelf_anchor: Option<(Id, f32)>,
     steam_shelf_focus_anchor: Option<(Id, f32)>,
@@ -7809,6 +7823,7 @@ impl Gallery {
         self.steam_grid_geometry = None;
         self.steam_grid_focus = None;
         self.steam_shelf_signature = None;
+        self.steam_list_sections.clear();
         self.steam_shelf_pointer_fence = false;
         self.confirm = None;
         self.crop = None;
@@ -10752,6 +10767,79 @@ enum MediaListEntry {
     },
 }
 
+#[derive(PartialEq, Eq)]
+struct MediaListBreak {
+    date_header: bool,
+    game_header: bool,
+}
+
+#[derive(Default)]
+struct MediaListProjection {
+    entries: Vec<MediaListEntry>,
+    item_positions: Vec<usize>,
+    sections_changed: bool,
+}
+
+// Track what actually inserted vertical space, not header copy, timestamps,
+// or a clock epoch. Only List consumes this projection and clock.
+fn project_steam_media_list(
+    mode: steam_skin_views::MediaViewMode,
+    previous_sections: &mut Vec<MediaListBreak>,
+    viewport: Rect,
+    scale: f32,
+    now: impl FnOnce() -> u64,
+    local: impl Fn(u64) -> Option<i64>,
+    rows: impl Iterator<Item = (MediaTime, Option<AppId>, String)>,
+) -> MediaListProjection {
+    let mut list = MediaListProjection::default();
+    if mode != steam_skin_views::MediaViewMode::List {
+        previous_sections.clear();
+        return list;
+    }
+
+    let now = now();
+    let row_h = (steam_skin_views::MEDIA_LIST_ROW_HEIGHT_CSS * scale)
+        .max(steam_skin_views::MIN_INTERACTIVE_HEIGHT);
+    let date_h = steam_skin_views::MEDIA_LIST_DATE_HEADER_H_CSS * scale;
+    let game_h = steam_skin_views::MEDIA_LIST_GAME_SUBHEADER_H_CSS * scale;
+    let mut y = viewport.top();
+    let mut last_date: Option<String> = None;
+    let mut last_game: Option<(Option<AppId>, String)> = None;
+    let mut sections = Vec::new();
+    for (row_idx, (time, app_id, game_name)) in rows.enumerate() {
+        let label = format_media_date_group(time, now, &local);
+        let date_header = last_date.as_deref() != Some(label.as_str());
+        if date_header {
+            if last_date.is_some() {
+                y += 14.0 * scale;
+            }
+            let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), date_h));
+            y = rect.bottom() + 6.0 * scale;
+            last_date = Some(label.clone());
+            last_game = None;
+            list.entries.push(MediaListEntry::DateHeader { rect, label });
+        }
+        let game_header = last_game.as_ref()
+            .is_none_or(|(previous_id, previous_name)| *previous_id != app_id || previous_name != &game_name);
+        if game_header {
+            let rect = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), game_h));
+            y = rect.bottom() + 6.0 * scale;
+            last_game = Some((app_id, game_name.clone()));
+            list.entries.push(MediaListEntry::GameSubheader { rect, app_id, game_name });
+        }
+        sections.push(MediaListBreak { date_header, game_header });
+        let container = Rect::from_min_size(pos2(viewport.left(), y), vec2(viewport.width(), row_h));
+        let layout = steam_skin_views::layout_media_list_single_row(container, scale);
+        list.item_positions.push(list.entries.len());
+        list.entries.push(MediaListEntry::Item { row_idx, layout });
+        y = container.bottom() + 8.0 * scale;
+    }
+
+    list.sections_changed = *previous_sections != sections;
+    *previous_sections = sections;
+    list
+}
+
 /// SteamOS Game Mode 4-column `316.5×176` (`r=0px`) Local Media Gallery (`y = header_bottom + 16*vs = 56 CSS px`)
 /// + Dual-Card List view with date group headers (`16px fw=800 #67707B`) and game subheaders (`24×24` icon +
 /// `14px fw=500 #67707B`). Zero redundant top/bottom inline control bars: `Select Game (X)`, `Filters (Y)`,
@@ -11421,57 +11509,18 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     let focus_changed = bp.media.steam_grid_focus != focus_location;
     bp.media.steam_grid_focus = focus_location;
 
-    // Build List view timeline interleaved with official date group headers (`16px fw=800 #67707B`)
-    // and game subheaders (`24×24` icon + `14px fw=500 #67707B`).
-    let mut list_entries: Vec<MediaListEntry> = Vec::new();
-    let mut list_item_positions: Vec<usize> = Vec::new();
-    if view_mode == steam_skin_views::MediaViewMode::List && !page_items.is_empty() {
-        let now_unix = recording::now_unix_secs();
-        let row_h = (steam_skin_views::MEDIA_LIST_ROW_HEIGHT_CSS * scale)
-            .max(steam_skin_views::MIN_INTERACTIVE_HEIGHT);
-        let date_h = steam_skin_views::MEDIA_LIST_DATE_HEADER_H_CSS * scale;
-        let game_h = steam_skin_views::MEDIA_LIST_GAME_SUBHEADER_H_CSS * scale;
-        let mut ly = viewport.top();
-        let mut last_date: Option<String> = None;
-        let mut last_game: Option<(Option<AppId>, String)> = None;
-
-        for (row_idx, row) in page_items.iter().enumerate() {
-            let date_label = format_media_date_group(media_row_time(row, bp.media.album.as_ref()), now_unix, local_media_epoch);
-            let item_game = media_row_game_name(row, &resolve_game_name);
-            let date_changed = last_date.as_deref() != Some(date_label.as_str());
-            if date_changed {
-                if last_date.is_some() {
-                    ly += 14.0 * scale;
-                }
-                let rect = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), date_h));
-                list_entries.push(MediaListEntry::DateHeader {
-                    rect,
-                    label: date_label.clone(),
-                });
-                ly = rect.bottom() + 6.0 * scale;
-                last_date = Some(date_label);
-                last_game = None;
-            }
-            if last_game
-                .as_ref()
-                .is_none_or(|(prev_id, prev_name)| *prev_id != row.app_id || prev_name != &item_game)
-            {
-                let rect = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), game_h));
-                list_entries.push(MediaListEntry::GameSubheader {
-                    rect,
-                    app_id: row.app_id,
-                    game_name: item_game.clone(),
-                });
-                ly = rect.bottom() + 6.0 * scale;
-                last_game = Some((row.app_id, item_game));
-            }
-            let container = Rect::from_min_size(pos2(viewport.left(), ly), vec2(viewport.width(), row_h));
-            let layout = steam_skin_views::layout_media_list_single_row(container, scale);
-            list_item_positions.push(list_entries.len());
-            list_entries.push(MediaListEntry::Item { row_idx, layout });
-            ly = container.bottom() + 8.0 * scale;
-        }
-    }
+    let MediaListProjection {
+        entries: mut list_entries,
+        item_positions: list_item_positions,
+        sections_changed: list_sections_changed,
+    } = project_steam_media_list(
+        view_mode, &mut bp.media.steam_list_sections, viewport, scale, recording::now_unix_secs,
+        local_media_epoch, page_items.iter().map(|row| (
+            media_row_time(row, bp.media.album.as_ref()),
+            row.app_id,
+            media_row_game_name(row, &resolve_game_name),
+        )),
+    );
 
     let content_bottom_rel = match view_mode {
         steam_skin_views::MediaViewMode::Grid => {
@@ -11510,7 +11559,8 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
         } else {
             0.0
         };
-        let reflow = same_projection_scope && (page_changed || geometry_changed || inventory_changed);
+        let reflow = same_projection_scope
+            && (page_changed || geometry_changed || inventory_changed || list_sections_changed);
         let reveal_pos = if let Some((_, pos, _)) = returning {
             pos
         } else if allow_scroll && (retired_focus || reflow || geometry_changed
@@ -11577,12 +11627,10 @@ fn page_steam(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, id: AppId, area: 
     }
     let scrolled = bp.media.steam_grid_offset != old_offset;
     if scrolled { ui.ctx().request_repaint(); }
-    let projection_changed = page_changed || geometry_changed || inventory_changed || force_reveal || scrolled;
-    let pointer_busy = ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
-    let pointer_fenced = steam_shelf_input_fence(&mut bp.media.steam_shelf_pointer_fence,
-        projection_changed || !browse, pointer_busy);
-    if browse && projection_changed { bp.focus.take_press(); }
-    if browse && pointer_fenced { bp.focus.retire_drawer_pointer_for_repaint(); }
+    let projection_changed = page_changed || geometry_changed || inventory_changed
+        || list_sections_changed || force_reveal || scrolled;
+    steam_shelf_fence_input(ui, &mut bp.focus, &mut bp.media.steam_shelf_pointer_fence,
+        browse, projection_changed);
 
     // Focus neighbors are registered offscreen, but only the final clipped
     // grid/list window is authorized to admit a decoded tile.
@@ -16892,6 +16940,157 @@ mod tests {
         assert!(steam_shelf_input_fence(&mut fenced, false, true)); // stable release frame
         assert!(steam_shelf_input_fence(&mut fenced, false, false)); // neutral pass
         assert!(!steam_shelf_input_fence(&mut fenced, false, true)); // independent tap
+    }
+
+
+    #[test]
+    fn w53_media_list_date_reflow_keeps_exact_clip_anchor_and_drains_touch() {
+        use crate::bigpicture::focus::Focus;
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        use steam_skin_views::MediaViewMode;
+
+        let day = 86_400;
+        let crossing = 20_500 * day + 13 * 3600;
+        let rows: Vec<_> = (0..10).map(|i| {
+            let mut row = synthetic_strip_row(&format!("fake/list-{i}.mp4"), i as u64 + 10, i);
+            if i >= 2 { row.app_id = Some(77); }
+            row
+        }).collect();
+        let utc = |secs| i64::try_from(secs).ok();
+        let scale = 1.25;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 460.0));
+        let viewport = Rect::from_min_max(pos2(40.0, 24.0), pos2(700.0, 420.0));
+        let clip = viewport.intersect(Rect::from_min_max(pos2(55.0, 61.0), pos2(680.0, 381.0)));
+        let touch_pos = pos2(300.0, clip.top() + 28.0 * scale);
+        let edge = |pressed| Event::PointerButton {
+            pos: touch_pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let touch = |phase| Event::Touch {
+            device_id: egui::TouchDeviceId(3), id: egui::TouchId(1),
+            phase, pos: touch_pos, force: None,
+        };
+
+        crate::builtin::with_language(i18n::Lang::English, || {
+            // The first row tests a break after focus (no scroll delta to
+            // incidentally fence input). The second row tests -84 CSS px.
+            for focused_pos in [0, 1] {
+                let target = rows[focused_pos].focus_id();
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut focus = Focus::default();
+                focus.current = Some(target);
+                let mut sections = Vec::new();
+                let mut anchor = None;
+                let mut offset = None;
+                let mut frame_number = 0;
+                let mut fenced = false;
+
+                let mut frame = |now: u64, title: &str, events: Vec<Event>, confirm: bool| {
+                    frame_number += 1;
+                    let mut snapshot = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(f64::from(frame_number) * 0.05),
+                        events, focused: true, ..Default::default()
+                    }, |ui| {
+                        focus.begin(ui, None, confirm);
+                        let list = project_steam_media_list(
+                            MediaViewMode::List, &mut sections, viewport, scale,
+                            || now, utc, rows.iter().map(|row| {
+                                let when = crossing - match row.index { 0 => 0, 1 => 1800, _ => 3600 };
+                                (MediaTime::Recorded(when), row.app_id, title.to_owned())
+                            }),
+                        );
+                        let item_rect = |pos: usize| match &list.entries[list.item_positions[pos]] {
+                            MediaListEntry::Item { layout, .. } => layout.container,
+                            _ => unreachable!("item position must address a real List row"),
+                        };
+                        let item = item_rect(focused_pos);
+                        let raw_top = item.top() - clip.top();
+                        let old_offset = offset.unwrap_or(raw_top - 20.0 * scale);
+                        let content = item_rect(rows.len() - 1).bottom() - clip.top();
+                        let new_offset = if list.sections_changed {
+                            steam_shelf_restore_offset(old_offset, clip.height(), content,
+                                Some((raw_top, item.bottom() - clip.top())), anchor)
+                        } else {
+                            steam_grid_scroll(old_offset, clip.height(), content, 0.0, None)
+                        };
+                        offset = Some(new_offset);
+
+                        // A changed break retires input even without a scroll delta.
+                        steam_shelf_fence_input(ui, &mut focus, &mut fenced, true, list.sections_changed);
+                        let mut admitted = Vec::new();
+                        for (pos, row) in rows.iter().enumerate() {
+                            let id = row.focus_id();
+                            let rect = item_rect(pos).translate(vec2(0.0, -new_offset));
+                            if focus.item(ui, id, rect, clip, Place::Page).activated { admitted.push(id); }
+                        }
+                        focus.end(&[target], target);
+                        let shown = item.translate(vec2(0.0, -new_offset));
+                        anchor = steam_shelf_fraction(shown, clip);
+                        let date_copy: Vec<_> = list.entries.iter().filter_map(|entry| match entry {
+                            MediaListEntry::DateHeader { label, .. } => Some(label.clone()),
+                            _ => None,
+                        }).collect();
+                        let games: Vec<_> = list.entries.iter().filter_map(|entry| match entry {
+                            MediaListEntry::GameSubheader { app_id, .. } => Some(*app_id),
+                            _ => None,
+                        }).collect();
+                        snapshot = Some((list.sections_changed, new_offset, content, shown,
+                            date_copy, games, admitted, focus.current));
+                    });
+                    textures.finish(&mut out);
+                    snapshot.unwrap()
+                };
+
+                let before = frame(crossing - 60, "Same game name", vec![], false);
+                assert!(before.1 > 0.0 && before.1 < before.2 - clip.height(), "fixture cannot clamp");
+                assert!(before.3.top() >= clip.top() && before.3.bottom() <= clip.bottom());
+                assert_eq!(before.4.len(), 2);
+                assert_ne!(before.4[0], "Today", "future same day is an absolute date");
+                assert_eq!(before.4[1], "Today");
+                assert_eq!(before.5, [Some(42), Some(42), Some(77)]);
+                assert!(!frame(crossing - 30, "Same game name",
+                    vec![touch(TouchPhase::Start), Event::PointerMoved(touch_pos), edge(true)], false).0);
+
+                let reflow = frame(crossing, "Same game name", vec![touch(TouchPhase::Move)], true);
+                assert!(reflow.0);
+                assert!(reflow.1 > 0.0 && reflow.1 < reflow.2 - clip.height(), "not bottom-clamped");
+                let delta = if focused_pos == 0 { 0.0 } else { 84.0 * scale };
+                assert!((before.1 - reflow.1 - delta).abs() < 0.01);
+                assert!((before.3.top() - reflow.3.top()).abs() < 0.01);
+                assert_eq!(reflow.4, ["Today"]);
+                assert_eq!(reflow.5, [Some(42), Some(77)], "same title still has two AppId groups");
+                assert!(reflow.6.is_empty(), "old A/Enter must not activate");
+                assert_eq!(reflow.7, Some(target));
+
+                let released = frame(crossing + 1, "Same game name",
+                    vec![touch(TouchPhase::End), edge(false)], false);
+                assert!(!released.0 && released.6.is_empty(), "continuing touch cannot open any item");
+                let _ = frame(crossing + 2, "Same game name", vec![], false); // neutral pass
+                let _ = frame(crossing + 3, "Same game name", vec![Event::PointerMoved(touch_pos), edge(true)], false);
+                let clicked = frame(crossing + day, "Translated game name", vec![edge(false)], false);
+                assert!(!clicked.0, "new relative/translated copy did not move a header");
+                assert_eq!(clicked.3, reflow.3);
+                assert_eq!(clicked.4, ["Yesterday"]);
+                assert_eq!(clicked.6, [target], "independent click on unchanged geometry must work");
+                assert_eq!(clicked.7, Some(target));
+            }
+        });
+    }
+
+    #[test]
+    fn w53_media_grid_does_not_observe_list_clock_or_sections() {
+        use steam_skin_views::MediaViewMode;
+        let mut sections = vec![MediaListBreak { date_header: true, game_header: true }];
+        for _ in 0..2 {
+            let projection = project_steam_media_list(MediaViewMode::Grid, &mut sections,
+                Rect::ZERO, 1.0, || panic!("Grid must not sample List time"),
+                |_| panic!("Grid must not resolve List dates"), std::iter::from_fn(|| {
+                    panic!("Grid must not resolve List rows")
+                }));
+            assert!(!projection.sections_changed && projection.entries.is_empty() && sections.is_empty());
+        }
     }
 
     #[test]
