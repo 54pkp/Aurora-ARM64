@@ -539,6 +539,7 @@ pub(crate) struct LibraryTabCounts {
     pub remote_play: usize,
     pub collections: usize,
     pub non_steam: usize,
+    pub non_steam_read: ShortcutDiscoveryRead,
     pub soundtracks: usize,
 }
 
@@ -583,6 +584,18 @@ impl LibraryTabCounts {
 /// One authenticated Library visit; not a title, AppID, or focus index.
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Hash)]
 pub(crate) struct FilterScope {pub owner:u64,pub visit:u64,pub epoch:u64}
+
+/// Truthful discovery state for the current signed-in scope. A same-scope
+/// successful snapshot stays confirmed through refresh/failure; it is never
+/// promoted to confirmed from a placeholder empty list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum ShortcutDiscoveryRead {
+    #[default]
+    NoCapability,
+    Pending,
+    Unavailable,
+    Confirmed,
+}
 
 /// Complete read-only presentation model built by `screens::build_library_model`.
 #[derive(Clone, Debug)]
@@ -4093,7 +4106,8 @@ impl LibraryCardActivation {
             source, model.filter_scope, bp.page_since.to_bits(), bp.page_focus_epoch,
             (model.active_tab, input.shelf.is_some()), model.drilled_collection.as_ref().map(|(key, _)| key),
             (&model.search_query, model.search_open),
-            (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view), local_revision),
+            (model.shortcut_revision, (source == "non-steam").then_some(model.shortcut_view), local_revision,
+                (source == "non-steam" && model.shortcuts.is_empty()).then_some(model.counts.non_steam_read)),
             model.import_scope.map(|scope| (scope.parent, scope.login, scope.viewport)),
             input.family_state.map(|state| state.launch_epoch),
             input.hidden_root.map(|root| root.scope),
@@ -7454,6 +7468,14 @@ fn draw_non_steam_grid(
 }
 
 // ---------- Empty State ----------
+fn shortcut_discovery_empty(state: ShortcutDiscoveryRead) -> Option<(&'static str, &'static str)> {
+    match state {
+        ShortcutDiscoveryRead::NoCapability => Some((t!("Non-Steam"), t!("Unavailable"))),
+        ShortcutDiscoveryRead::Pending => Some((t!("Loading your library…"), "")),
+        ShortcutDiscoveryRead::Unavailable => Some((t!("Unavailable"), t!("Could not refresh Steam shortcuts. Retrying."))),
+        ShortcutDiscoveryRead::Confirmed => None,
+    }
+}
 fn compatibility_status(coverage:client::StoreOsCoverage)->Option<&'static str>{
     use client::StoreOsCoverage as C;
     match coverage{
@@ -7502,7 +7524,10 @@ fn draw_empty_state(
     let compat_empty=(model.active_tab==LibraryTab::GreatOnDeck
         || (ordinary_game_gallery(model.active_tab) && model.steamos_filter==SteamOsFilter::Compatible))
         .then(||compatibility_empty(model.counts.steamos_coverage)).flatten();
-    let (title, subtitle) = if let Some(status)=compat_empty { status }
+    let discovery_empty = (model.active_tab == LibraryTab::NonSteam)
+        .then(|| shortcut_discovery_empty(model.counts.non_steam_read)).flatten();
+    let (title, subtitle) = if let Some(status)=discovery_empty { status }
+    else if let Some(status)=compat_empty { status }
     else if model.loading_library {
         (t!("Loading your library…"), "")
     } else if model.offline_library_empty {
@@ -12553,6 +12578,7 @@ mod tests {
                 remote_play: 1,
                 collections: 2,
                 non_steam: 1,
+                non_steam_read: ShortcutDiscoveryRead::Confirmed,
                 soundtracks: 1,
             },
             sort_mode: LibrarySortMode::Title,
@@ -13204,6 +13230,120 @@ mod tests {
                 assert_eq!(frame(&mut bp, &model, view.top(), true, vec![]), None);
                 assert!(!bp.focus.exists(id), "no unscoped Clear action");
             }
+        }
+    }
+
+    #[test]
+    fn w53_m34q_nonsteam_cold_empty_paints_truth_and_preserves_exact_clear() {
+        use ShortcutDiscoveryRead::*;
+        for (scale, lang) in [
+            (1.0, i18n::Lang::English),
+            (1.0, i18n::Lang::SimplifiedChinese),
+            (1.42, i18n::Lang::Russian),
+            (1.5, i18n::Lang::SimplifiedChinese),
+        ] {
+            crate::builtin::with_language(lang, || {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let theme = Theme::default();
+                let view = Rect::from_min_size(Pos2::ZERO, vec2(840.0, 780.0));
+                let mut bp = BigPicture::default();
+                let mut model = sample_model(LibraryTab::NonSteam);
+                model.shortcuts.clear();
+                model.counts.non_steam = 0;
+                model.import_scope = None; // independent authorization, never fabricated
+                let clear = Id::unique("bp-steam-lib-empty-clear-filters");
+                let import = crate::bigpicture::shortcuts::steam_import_id();
+                let mut time = 0.0;
+                let mut frame = |bp: &mut BigPicture, model: &LibraryModel, press: bool, disabled: bool| {
+                    time += 0.25;
+                    let mut action = None;
+                    let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(view),
+                        time: Some(time), focused: true, ..Default::default() }, |ui| {
+                        if disabled { ui.disable(); }
+                        bp.focus.begin(ui, None, press);
+                        let mut input = base_draw_input(view, &theme);
+                        input.scale = scale;
+                        let metrics = shortcut_grid_metrics(view, scale);
+                        action = draw_non_steam_grid(bp, ui, metrics.gutter, view.top(),
+                            view.width() - 2.0 * metrics.gutter, view, &input, &metrics, model, scale).1;
+                    });
+                    textures.finish(&mut output);
+                    let labels = flatten_clipped_shapes(&output.shapes).iter().filter_map(|shape| match shape {
+                        Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    (action, labels)
+                };
+
+                for (state, title, subtitle) in [
+                    (NoCapability, t!("Non-Steam"), t!("Unavailable")),
+                    (Pending, t!("Loading your library…"), ""),
+                    (Unavailable, t!("Unavailable"), t!("Could not refresh Steam shortcuts. Retrying.")),
+                ] {
+                    model.counts.non_steam_read = state;
+                    for query in ["", "synthetic missing game"] {
+                        model.search_query = query.into();
+                        model.search_open = !query.is_empty();
+                        bp.focus.current = Some(import);
+                        let (action, labels) = frame(&mut bp, &model, true, false);
+                        assert_eq!(action, None, "disabled import cannot spend input: {state:?}");
+                        assert!(labels.iter().any(|s| s == title), "{state:?}: {labels:?}");
+                        assert!(subtitle.is_empty() || labels.iter().any(|s| s == subtitle), "{state:?}: {labels:?}");
+                        assert!(!labels.iter().any(|s| s == t!("No games here") || s == t!("No matching games")));
+                    }
+                }
+                model.counts.non_steam_read = Confirmed;
+                let (_, labels) = frame(&mut bp, &model, false, false);
+                assert!(labels.iter().any(|s| s == t!("No matching games")));
+                model.search_query.clear();
+                model.search_open = false;
+                let (_, labels) = frame(&mut bp, &model, false, false);
+                assert!(labels.iter().any(|s| s == t!("No games here")));
+
+                // Filter clear remains the same safe operation but a changed
+                // cold-read surface must not inherit the previous paint receipt.
+                model.shortcut_view.scope = ShortcutScope::Added;
+                model.active_filter_count = 1;
+                model.counts.non_steam_read = Pending;
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, false, false).0, None);
+                model.counts.non_steam_read = Unavailable;
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, true, false).0, None);
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, false, true).0, None);
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, true, true).0, None);
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, false, false).0, None);
+                bp.focus.current = Some(clear);
+                assert_eq!(frame(&mut bp, &model, true, false).0, Some(LibraryAction::ClearFilters));
+                // Known local rows stay visible and retain their exact route
+                // even if discovery has not succeeded. No actual cover/file
+                // is accessed; the real missing-cover card painter is used.
+                let mut known = sample_model(LibraryTab::NonSteam).shortcuts.remove(0);
+                known.cover_path = None;
+                known.has_custom_cover = false;
+                let key = known.focus_id;
+                model.shortcuts = vec![known];
+                model.shortcut_view.scope = ShortcutScope::All;
+                model.active_filter_count = 0;
+                model.counts.non_steam = 1;
+                model.counts.non_steam_read = Pending;
+                bp.focus.current = Some(key);
+                let (action, labels) = frame(&mut bp, &model, false, false);
+                assert_eq!(action, None);
+                assert!(labels.iter().any(|s| s == "RetroArch"));
+                assert!(!labels.iter().any(|s| s == t!("Loading your library…")));
+                model.counts.non_steam_read = Unavailable;
+                bp.focus.current = Some(key);
+                let (action, labels) = frame(&mut bp, &model, true, false);
+                assert_eq!(action, Some(LibraryAction::OpenShortcut { owner: 7, key }));
+                assert!(labels.iter().any(|s| s == "RetroArch"));
+                assert_eq!(bp.focus.current, Some(key));
+
+            });
         }
     }
 
@@ -14511,6 +14651,7 @@ mod tests {
             remote_play: 1,
             collections: 3,
             non_steam: 2,
+            non_steam_read: ShortcutDiscoveryRead::Confirmed,
             soundtracks: 1,
         };
         assert_eq!(full.visible_tabs(LibraryTab::AllGames), LibraryTab::ALL.to_vec());
@@ -19694,7 +19835,7 @@ mod m29l_library_facets_tests {
             shortcut_revision: rev,
             import_scope: Some(import_scope),
             active_tab: LibraryTab::NonSteam,
-            counts: LibraryTabCounts { non_steam: 4, ..Default::default() },
+            counts: LibraryTabCounts { non_steam: 4, non_steam_read: ShortcutDiscoveryRead::Confirmed, ..Default::default() },
             sort_mode: LibrarySortMode::Title,
             explicit_search_sort: None,
             active_filter_count: view.active_count(),
