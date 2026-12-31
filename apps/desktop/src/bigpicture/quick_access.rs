@@ -20468,8 +20468,6 @@ fn w53_qam_force_quit_hint_describes_covered_and_real_receiver() {
     ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
     let mut textures = crate::test_textures::FrameTextures::default();
     let mut app = qam_painter_test_app(&ctx);
-    app.state.playing = Some(42);
-    app.state.playing_revision = 1;
     let screen = Rect::from_min_size(pos2(0., 0.), vec2(860.0, 660.0));
     let clip = Rect::from_min_size(pos2(520., 0.), vec2(310.0, 645.0));
     for (lang, precondition) in [
@@ -20478,6 +20476,10 @@ fn w53_qam_force_quit_hint_describes_covered_and_real_receiver() {
         (i18n::Lang::Spanish, "Cierra el acceso rápido"),
     ] {
         crate::builtin::with_language(lang, || {
+            // Every locale starts with the old game before switching to the
+            // new one; do not let the previous case's revision satisfy this one.
+            app.state.playing = Some(42);
+            app.state.playing_revision = 1;
             let mut bp = BigPicture { active: true, ..Default::default() };
             bp.surface = super::PictureSurface::Launcher;
             bp.pads = 1;
@@ -20500,7 +20502,7 @@ fn w53_qam_force_quit_hint_describes_covered_and_real_receiver() {
                     lb: false, rb: false, start: false, stick_scroll: 0. };
                 let theme = Theme::daylight();
                 let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip,
-                    span: clip.x_range(), y: -430.0, s: 2.13, active: true, place: Place::Page, open_style: true };
+                    span: clip.x_range(), y: -100.0, s: 2.13, active: true, place: Place::Page, open_style: true };
                 steam_help_rows(&mut rows, &bp, &f, Some(paint::GlyphFamily::Nintendo));
                 assert!(rows.focus.exists(stop));
                 assert!(ui.ctx().viewport(|v| v.this_pass.widgets.get(stop).is_none()),
