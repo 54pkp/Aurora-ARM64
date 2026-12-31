@@ -665,6 +665,40 @@ impl Focus {
     /// Register a focusable item. `clip` is the visible area (mouse only
     /// reaches what's visible; the D-pad reaches everything).
     pub fn item(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {
+        self.item_impl(ui, id, rect, clip, place, false)
+    }
+
+    /// Opt-in for the actual flat Power Cancel row. Egui may assign a short
+    /// release outside the widget to its original down ID. Only a current,
+    /// unretired projected primary up within the whole painted row may
+    /// claim that pointer action; normal controller confirmation is separate.
+    pub(super) fn item_with_terminal_up(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place) -> Hit {
+        self.item_impl(ui, id, rect, clip, place, true)
+    }
+
+    fn projected_terminal_up(&self, ui: &Ui) -> Option<egui::Pos2> {
+        let ctx = ui.ctx();
+        if self.input_frame != Some((input_context_id(ctx), ctx.viewport_id(), ctx.cumulative_frame_nr()))
+            || self.primary_projection.retired.is_some()
+            || !self.primary_projection.up_edge || self.primary_projection.last != Some(false)
+            || self.primary_projection.held_after
+        {
+            return None;
+        }
+        // Use the physical projected button edge, not latest_pos (which may
+        // change after release or become None after native Touch End/Gone).
+        // Ambiguous multiple releases cannot donate a different contact's up.
+        ui.input(|i| {
+            let mut ups = i.raw.events.iter().filter_map(|event| match event {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            });
+            let pos = ups.next()?;
+            (ups.next().is_none() && pos.x.is_finite() && pos.y.is_finite()).then_some(pos)
+        })
+    }
+
+    fn item_impl(&mut self, ui: &Ui, id: Id, rect: Rect, clip: Rect, place: Place, require_terminal_up: bool) -> Hit {
         let valid = rect.is_positive() && rect_is_finite(rect);
         if !self.paused && place == Place::Page && self.enter_first_page_row && valid {
             self.enter_first_page_row = false;
@@ -694,6 +728,8 @@ impl Focus {
             // Still register actual geometry for the next independent down,
             // but never expose an old contact to a replacement/moved row.
             .filter(|_| self.drawer_press.is_none_or(|press| press.accepts(id, rect, visible, place)))
+            .filter(|r| !require_terminal_up || !r.clicked()
+                || (visible == rect && self.projected_terminal_up(ui).is_some_and(|pos| visible.contains(pos))))
             // Always register true geometry, but never expose a second actionable
             // click or drag response after an action is claimed in this owner.
             .filter(|r| !self.activation_claimed
