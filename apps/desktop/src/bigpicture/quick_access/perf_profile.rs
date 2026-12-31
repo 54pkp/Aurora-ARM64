@@ -12810,6 +12810,84 @@ mod tests {
     }
 
     #[test]
+    fn w53_paired_fps_first_single_pad_step_arrives_after_focus_move() {
+        use crate::bigpicture::{focus::{Dir, Place}, input, quick_access as qa, steam_skin_switch::ActiveSkin};
+        use egui::{Id, Rangef, RawInput, Rect};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for profile in [ProfileScope::Global, ProfileScope::PerGame(101)] {
+        for (direction, buttons, delta, expected) in [
+            (Dir::Right, 0x0008, 1, FpsLimit::Fps60),
+            (Dir::Left, 0x0004, -1, FpsLimit::Fps40),
+        ] {
+            for scale in [1.0, 1.25, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, true);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                let mut pad = input::qam_fps_test_sender(&ctx);
+                let sample = client::LauncherPadSample { id: 19, buttons, ..Default::default() };
+                let neutral = client::LauncherPadSample { buttons: 0, ..sample };
+                let bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 620.0));
+                let item = qa_id("perf-profile-fps-limit");
+                let adjacent = qa_id("perf-profile-fps-disabled");
+                let limits = finite_fps_limits();
+                let mut focus = Focus::default();
+                focus.current = Some(adjacent);
+                let mut draw = |direction_move: Option<Dir>, pad_dir: Option<Dir>, step: i32| {
+                    let theme = ui::Theme::daylight();
+                    let mut result = None;
+                    let mut receipt = false;
+                    let mut output = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() }, |ui| {
+                        // Actual ROOT order: take the previous focused row,
+                        // then register navigation and paint the new row.
+                        let previous = focus.current;
+                        focus.begin_drawer(ui, direction_move, false, |_| false, false);
+                        let _ = focus.item(ui, adjacent, Rect::from_min_size(pos2(100.0, 8.0), vec2(660.0, 42.0)), bounds, Place::Page);
+                        qa::begin_qam_perf_edits(ui.ctx(), Id::new("w53-first-fps"), bounds, qa::QamPerfEditInput {
+                            eligible: true, focus: previous, track_pad: true, pad_dir,
+                            touch: step == 0, ..Default::default()
+                        });
+                        qa::qam_perf_edit_profile(ui.ctx(), profile, false, false);
+                        let mut rows = DrawerRows { ui, theme: &theme, focus: &mut focus, clip: bounds,
+                            span: Rangef::new(100.0, 930.0), y: 90.0, s: 1.495 * scale,
+                            active: true, place: Place::Page, open_style: true };
+                        result = paired_fps_slider(&mut rows, Step { item: Some(item), delta: step },
+                            &limits, FpsLimit::Fps45, true, Some(119_880), None);
+                        if let Some(saved) = result { remember_fps_rail_edit(rows.ui.ctx(), saved); }
+                        let _ = qa::end_qam_perf_edits(rows.ui.ctx());
+                        receipt = rows.ui.ctx().data(|data| data.get_temp::<qa::QamPerfEditGate>(qa::qam_perf_edit_key())
+                            .and_then(|gate| gate.previous).is_some_and(|frame| frame.fps_pad_scope.is_some()));
+                        rows.focus.end(&[adjacent], item);
+                    });
+                    textures.finish(&mut output);
+                    (result, focus.current, receipt, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+                };
+                pad(&neutral, false);
+                for _ in 0..3 {
+                    let (result, focused, registered, _) = draw(None, None, 0);
+                    assert_eq!(focused, Some(adjacent));
+                    assert!(result.is_none() && !registered);
+                }
+                let (result, focused, registered, delay) = draw(Some(Dir::Down), None, 0);
+                assert_eq!(focused, Some(item), "actual focus navigation enters the stable FPS rail");
+                assert!(result.is_none() && !registered, "entry frame may not inherit a physical scope");
+                assert!(delay.is_zero(), "stable entry must schedule the next settling paint");
+                let (result, focused, registered, _) = draw(None, None, 0);
+                assert_eq!(focused, Some(item));
+                assert!(result.is_none() && registered, "settling paint registers the real scope before input");
+                pad(&sample, true);
+                assert_eq!(draw(None, Some(direction), delta).0, Some(expected),
+                    "first single real pad edge must arrive after focus move");
+            }
+        }
+                }
+            });
+        }
+    }
+
+    #[test]
     fn w46_paired_fps_rejects_inherited_physical_holds_and_keeps_normal_same_rail_repeat() {
         use crate::bigpicture::{focus::{Dir, Place}, input, quick_access as qa, steam_skin_switch::ActiveSkin};
         use egui::{Event, Id, Key, Modifiers, Rangef, RawInput, Rect};

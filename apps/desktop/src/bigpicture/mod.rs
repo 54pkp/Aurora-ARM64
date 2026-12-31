@@ -11815,7 +11815,9 @@ impl BigPicture {
         if !self.is_steam_skin() || !self.active || !self.queued.is_empty()
             || ctx.viewport_id()!=egui::ViewportId::ROOT || !handoff::focused(ctx)
             || ctx.current_pass_index()!=0 || ctx.will_discard()
-            || input::menu_chords::modal_fenced(ctx) { return; }
+            || input::menu_chords::modal_fenced(ctx)
+            || self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::report_owns_input)
+        { return; }
         let map=input::key_map(false);
         let source=ctx.input(|i|HintInputContext::observe(&i.events,|key|
             map.iter().any(|(bound,_)|*bound==key)));
@@ -11832,6 +11834,8 @@ impl BigPicture {
         ctx: &egui::Context,
         route: Option<(crate::app::ScreenshotUiScope, &input::menu_chords::MenuChords)>,
     ) -> Option<input::menu_chords::ScopedMenuPress> {
+        let route = route.filter(|_| !self.quick_access.as_ref()
+            .is_some_and(quick_access::QuickAccess::report_owns_input));
         input::menu_chords::take_scoped_press_with_source(ctx, route)
             .filter(|_| self.queued.is_empty() && self.pointer_hint.is_none())
     }
@@ -12203,6 +12207,13 @@ impl BigPicture {
     fn drain_presses(&mut self, keys: Vec<Press>, now: f64) -> Vec<(Press, bool)> {
         let mut presses: Vec<_> = keys.into_iter().map(|p| (p, true)).collect();
         presses.extend(self.queued.drain(..).map(|p| (p, false)));
+        if self.quick_access.as_ref().is_some_and(quick_access::QuickAccess::report_owns_input) {
+            // Still deliver real pad editor actions and the QAM close edge,
+            // without making an editor key or retired gesture a ROOT hint.
+            presses.extend(self.pointer_hint.take().map(|press| (press, false)));
+            presses.retain(|(press, _)| !matches!(press, Press::Guide | Press::Start));
+            return presses;
+        }
         if let Some(&(_, keyboard)) = presses.last() {
             if !keyboard {
                 self.gap6_keyboard_active = false;
@@ -13249,16 +13260,23 @@ impl BigPicture {
         let family_owns_input = family && !drawer_open && !osk_active && !conflict_open && !activate_open && !pin_open && !self.launch_dialog;
         let embedded_typing = matches!(page, Page::Embedded(..)) && !drawer_open && ctx.egui_wants_keyboard_input()
             && (!family || ctx.data(|d| d.get_temp::<bool>(Id::unique("bp_family_text_editing"))).unwrap_or(false));
+        // Local report ownership is cross-platform and precedes even the
+        // ROOT configured chord and hint observer. Keep Decky separate.
+        let receipt_owner = (!conflict_open && !activate_open && !pin_open && !self.launch_dialog
+            && !self.is_lock_screen_active() && !self.guide_chord_sheet && self.menu.is_none()
+            && !self.chat_input_blocked && app.state.phase == client::state::Phase::LoggedIn)
+            .then_some(app.state.steam_id);
+        if let Some(qa) = self.quick_access.as_mut() {
+            qa.capture_report_text(&ctx, receipt_owner);
+        }
+        let report_input_owned = self.quick_access.as_ref()
+            .is_some_and(quick_access::QuickAccess::report_owns_input);
         // Leave raw text/Enter for the authorized native Web editor and shield
         // opening/post-close frames from Enter or menu-hijack leaks.
         #[cfg(target_os = "linux")]
         let shield_now = std::time::Instant::now();
         #[cfg(target_os = "linux")]
         let web_route = {
-            let receipt_owner = (!conflict_open && !activate_open && !pin_open && !self.launch_dialog
-                && !self.is_lock_screen_active() && !self.guide_chord_sheet && self.menu.is_none()
-                && !self.chat_input_blocked && app.state.phase == client::state::Phase::LoggedIn)
-                .then_some(app.state.steam_id);
             self.quick_access.as_mut().map_or(
                 quick_access::web_input_guard::KeyboardRouteMode::Normal,
                 |qa| {
@@ -13283,7 +13301,7 @@ impl BigPicture {
             && !quick_chat_owned && !settings::quick_chat_host::private_surface(self,&ctx)
             && !private_beta_fenced && !private_beta_owned && !family_owns_input
             && !embedded_typing && !typing && !local_keyboard && !self.osk_open()
-            && !restoring_running_controller && menu_web_normal)
+            && !restoring_running_controller && menu_web_normal && !report_input_owned)
             .then(|| crate::app::ScreenshotUiScope::current(&app.state)).flatten();
         let menu_owner = menu_surface.filter(|_| handoff::focused(&ctx));
         let menu_edit_scope = menu_owner.filter(|_| !drawer_open && page == Page::Settings
@@ -13314,7 +13332,7 @@ impl BigPicture {
         // Require a B already in the real pad queue, not a synthesized hint.
         let physical_note_back = self.queued.iter().any(|p| *p == Press::B);
         let raw_recording_a = raw_a_count == 1 && self.pointer_hint.is_none()
-            && !detail_editor_owned && !home_thread_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced;
+            && !detail_editor_owned && !home_thread_editor_owned && !typing && !private_beta_fenced && !embedded_typing && !family_owns_input && !menu_fenced && !report_input_owned;
         // Revalidate the actual host immediately before keyboard routing:
         // a private Settings row alone is not a live editor, and a cover or
         // ROOT return pass must not inherit an old draft's Home edge.
@@ -13333,7 +13351,7 @@ impl BigPicture {
             && !root_return_replay && !restoring_running_controller && !typing && !local_keyboard
             && !private_beta_owned && !private_beta_fenced && !quick_chat_owned
             && !settings::quick_chat_host::private_surface(self,&ctx)
-            && !detail_editor_owned && !home_thread_editor_owned && !app.exiting {
+            && !detail_editor_owned && !home_thread_editor_owned && !report_input_owned && !app.exiting {
             self.observe_steam_hint_input(&ctx);
         }
         let mut presses = if pin_open {
@@ -13380,12 +13398,12 @@ impl BigPicture {
                 }
                 quick_access::web_input_guard::KeyboardRouteMode::Normal => {
                     self.drain_presses(input::keyboard_root(
-                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now)
+                        &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned || report_input_owned, quick_chat_home || report_input_owned), now)
                 }
             };
             #[cfg(not(target_os = "linux"))]
             let presses = self.drain_presses(input::keyboard_root(
-                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned, quick_chat_home), now);
+                &ctx, typing || local_keyboard || private_beta_owned || quick_chat_owned || detail_editor_owned || home_thread_editor_owned || report_input_owned, quick_chat_home || report_input_owned), now);
             presses
         };
         if let Some(shortcut) = menu_shortcut {
@@ -13764,7 +13782,7 @@ impl BigPicture {
         let mut stick_scroll = 0.0f32;
         let mut osk_input = osk::OskInput::default();
         let steam_launcher = !self.in_game() && self.is_steam_skin();
-        let root_nav_eligible = steam_launcher && !typing && !osk_active && !conflict_open
+        let root_nav_eligible = steam_launcher && !typing && !report_input_owned && !osk_active && !conflict_open
             && !activate_open && !pin_open && !self.launch_dialog && !self.launch_modal_owns_input()
             && !self.guide_chord_sheet && !private_beta_fenced && !family_owns_input
             && !settings_dropdown_frame.blocks_background && !view_layout_frame
@@ -13802,9 +13820,9 @@ impl BigPicture {
             }
         } else if let Some(qa) = &mut self.quick_access {
             #[cfg(target_os = "linux")]
-            let blocks_menu = qa.blocks_menu_hijack(&ctx, shield_now);
+            let blocks_menu = qa.report_owns_input() || qa.blocks_menu_hijack(&ctx, shield_now);
             #[cfg(not(target_os = "linux"))]
-            let blocks_menu = false;
+            let blocks_menu = qa.report_owns_input();
             if !blocks_menu && presses.iter().any(|(p, _)| matches!(p, Press::Start | Press::Guide)) {
                 self.open_menu(now);
             } else if qa.is_closing() && presses.iter().any(|(p, _)| *p == Press::QuickAccess) {
