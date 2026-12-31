@@ -791,6 +791,11 @@ struct BatteryHealthSample {
 }
 
 impl HardwareProbeSnapshot {
+    // System identity facts only belong to the wake that acquired them.
+    fn system_snapshot_at(&self, wake: u64) -> Option<&Self> {
+        (self.wake == wake).then_some(self)
+    }
+
     pub(super) fn battery_health_at(
         &self,
         wake: u64,
@@ -2164,7 +2169,30 @@ fn w50_system_vertical_rows_follow_current_registered_order() {
     assert_eq!(system_vertical_row(&[a,b,b,c], b, Dir::Down, Some(1)), None);
 }
 
-// and observed device facts. Package/build diagnostics remain available in the other skin.
+fn system_identity_labels(lang: i18n::Lang) -> [&'static str; 3] {
+    [t!("OS Version", @lang lang), t!("Kernel", @lang lang), t!("Mesa Driver", @lang lang)]
+}
+
+fn steam_system_identity_rows(
+    hw: Option<&HardwareProbeSnapshot>, installed: Option<&str>, lang: i18n::Lang,
+) -> [(&'static str, String); 3] {
+    let labels = system_identity_labels(lang);
+    let unknown = t!("Unknown", @lang lang);
+    let name = hw.map_or("", |hw| hw.system.os_name.trim());
+    let snapshot_version = hw.map_or("", |hw| hw.system.os_version.trim());
+    let version = installed.map(str::trim).filter(|v| !v.is_empty()).unwrap_or(snapshot_version);
+    let os = format!("{name} {version}");
+    let value_or_unknown = |value: &str| {
+        if value.trim().is_empty() { unknown.to_owned() } else { value.to_owned() }
+    };
+    [
+        (labels[0], value_or_unknown(os.trim())),
+        (labels[1], value_or_unknown(hw.map_or("", |hw| hw.system.kernel_release.as_str()))),
+        (labels[2], value_or_unknown(hw.map_or("", |hw| hw.system.mesa_driver.as_str()))),
+    ]
+}
+
+// Show observed device facts. Package/build diagnostics remain available in the other skin.
 fn steam_system_controls(
     pref: SteamClockPreference, clock_available: bool, hw: Option<&HardwareProbeSnapshot>, updates: update_channels::UpdateRows,
 ) -> Vec<Row> {
@@ -2197,15 +2225,9 @@ fn steam_system_controls(
     // Keep the installed release/build in the existing device detail, not as
     // a second primary update status. The passive version is independent of
     // the managed channel and includes the booted build when it is known.
-    let name = hw.map_or("", |hw| hw.system.os_name.trim());
-    let version = updates.installed_os_version.as_deref()
-        .unwrap_or_else(|| hw.map_or("", |hw| hw.system.os_version.trim()));
-    let os = format!("{name} {version}");
-    if !os.trim().is_empty() { rows.push(info(t!("OS Version"), os.trim())); }
-    if let Some(hw) = hw {
-        if !hw.system.kernel_release.is_empty() { rows.push(info(t!("Kernel"), &hw.system.kernel_release)); }
-        if !hw.system.mesa_driver.is_empty() { rows.push(info(t!("Mesa Driver"), &hw.system.mesa_driver)); }
-    }
+    rows.extend(steam_system_identity_rows(hw, updates.installed_os_version.as_deref(), i18n::language())
+        .into_iter()
+        .map(|(label, value)| Row::Info { label: label.into(), value }));
     rows
 }
 
@@ -2347,13 +2369,28 @@ fn display_diagnostic_value_for(
     display
 }
 
+fn classic_system_identity_rows(
+    hw: Option<&HardwareProbeSnapshot>, locale: hardware_info::DisplayLocale, lang: i18n::Lang,
+) -> impl Iterator<Item = Row> {
+    let labels = system_identity_labels(lang);
+    let unknown = t!("Unknown", @lang lang);
+    let rows = hw.map_or_else(
+        || labels.map(|label| (label, unknown.to_owned())).to_vec(),
+        |hw| hw.system.format_rows(locale),
+    );
+    rows.into_iter()
+        .filter(move |(label, value)| labels.contains(label) || (value.as_str() != "Unknown" && value.as_str() != "\u{672a}\u{77e5}"))
+        .map(|(label, value)| Row::Info { label: label.into(), value })
+}
+
 pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, steam_skin: bool, _gap2_system: bool) -> Vec<Row> {
     let screen = ctx.content_rect().size();
     let (wake, now) = poll_hardware_probe(&mut bp.settings, f, ctx);
     if steam_skin && !bp.in_game() {
         let (pref, available) = steam_clock_for_settings();
         return steam_system_controls(pref, available && !f.app.demo,
-            bp.settings.hw_probe.as_ref().map(|(_, h)| h), update_channels::rows(ctx, bp.page_focus_epoch));
+            bp.settings.hw_probe.as_ref().and_then(|(_, h)| h.system_snapshot_at(wake)),
+            update_channels::rows(ctx, bp.page_focus_epoch));
     }
     poll_clock_diag(bp, f, ctx);
 
@@ -2429,11 +2466,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             label: t!("System diagnostics (read-only)").into(),
             value: hw.system.update_channel.label(locale).into(),
         });
-        for (lbl, val) in hw.system.format_rows(locale) {
-            if val != "Unknown" && val != "未知" {
-                out.push(Row::Info { label: lbl.into(), value: val });
-            }
-        }
+        out.extend(classic_system_identity_rows(hw.system_snapshot_at(wake), locale, lang));
         if let Some(sample) = hw.battery
             && (sample.value.health_percent().is_some()
                 || sample.value.watts().is_some()
@@ -2459,6 +2492,7 @@ pub(super) fn system_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Contex
             label: t!("System diagnostics (read-only)").into(),
             value: t!("Loading…").into(),
         });
+        out.extend(classic_system_identity_rows(None, locale, lang));
         let npu_summary = hardware_info::ReadOnlyNpuSummary::default();
         debug_assert!(npu_summary.is_read_only());
         debug_assert!(!npu_summary.writable());
@@ -10275,13 +10309,17 @@ mod system_battery_source_tests {
     }
 }
 
-fn receive_hardware_probe(settings: &mut SettingsState, now: Instant) {
+fn receive_hardware_probe(settings: &mut SettingsState, now: Instant, wake: u64) {
     if let Some(rx) = &settings.hw_rx {
         match rx.try_recv() {
             Ok(snap) => {
                 // Receipt time throttles the shared worker only. It is never
                 // evidence of when the battery was actually sampled.
-                settings.hw_probe = Some((now, snap));
+                // Retire the worker even when its wake is stale, so the same
+                // poll can schedule the current wake without publishing old facts.
+                if snap.wake == wake {
+                    settings.hw_probe = Some((now, snap));
+                }
                 settings.hw_rx = None;
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => settings.hw_rx = None,
@@ -10297,7 +10335,7 @@ pub(super) fn poll_hardware_probe(
 ) -> (u64, Instant) {
     let now = Instant::now();
     let wake = current_wake_epoch();
-    receive_hardware_probe(settings, now);
+    receive_hardware_probe(settings, now, wake);
     let next = settings.hw_probe.as_ref().and_then(|(received, snap)| {
         (snap.wake == wake).then_some(*received + Duration::from_secs(15))
     });
@@ -10322,6 +10360,79 @@ pub(super) fn poll_hardware_probe(
 
 #[cfg(test)]
 #[test]
+fn w53_system_wake_retires_stale_workers_and_keeps_independent_build() {
+    fn sample(wake: u64, release: &str) -> HardwareProbeSnapshot {
+        let mut snap = HardwareProbeSnapshot { wake, ..Default::default() };
+        snap.system.os_name = "Armada".into();
+        snap.system.os_version = release.into();
+        snap.system.kernel_release = format!("kernel-{release}");
+        snap
+    }
+    fn queue(settings: &mut SettingsState) -> std::sync::mpsc::Sender<HardwareProbeSnapshot> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        settings.hw_rx = Some(rx);
+        tx
+    }
+    let now = Instant::now();
+    let mut settings = SettingsState::default();
+    settings.hw_probe = Some((now, sample(7, "old")));
+    let lang = i18n::Lang::English;
+    let values = |settings: &SettingsState, installed| {
+        steam_system_identity_rows(
+            settings.hw_probe.as_ref().and_then(|(_, snap)| snap.system_snapshot_at(8)),
+            installed,
+            lang,
+        ).map(|(_, value)| value)
+    };
+    let pending = queue(&mut settings);
+    receive_hardware_probe(&mut settings, now, 8);
+    assert!(settings.hw_rx.is_some());
+    assert_eq!(values(&settings, Some("independent build")), ["independent build", "Unknown", "Unknown"]);
+    pending.send(sample(7, "late")).unwrap();
+    receive_hardware_probe(&mut settings, now, 8);
+    assert!(settings.hw_rx.is_none());
+    assert_eq!(settings.hw_probe.as_ref().unwrap().1.system.os_version, "old");
+    assert_eq!(values(&settings, None), ["Unknown", "Unknown", "Unknown"]);
+    drop(queue(&mut settings));
+    receive_hardware_probe(&mut settings, now, 8);
+    assert!(settings.hw_rx.is_none());
+    assert_eq!(values(&settings, None), ["Unknown", "Unknown", "Unknown"]);
+    queue(&mut settings).send(sample(8, "fresh")).unwrap();
+    receive_hardware_probe(&mut settings, now, 8);
+    assert_eq!(values(&settings, None), ["Armada fresh", "kernel-fresh", "Unknown"]);
+    queue(&mut settings).send(sample(7, "late again")).unwrap();
+    receive_hardware_probe(&mut settings, now, 8);
+    assert_eq!(values(&settings, None), ["Armada fresh", "kernel-fresh", "Unknown"]);
+    queue(&mut settings).send(HardwareProbeSnapshot { wake: 8, ..Default::default() }).unwrap();
+    receive_hardware_probe(&mut settings, now, 8);
+    assert_eq!(values(&settings, Some("independent build")), ["independent build", "Unknown", "Unknown"]);
+}
+
+#[cfg(test)]
+#[test]
+fn w53_system_mesa_driver_renders_only_current_driver_evidence() {
+    let mut snap = HardwareProbeSnapshot { wake: 8, ..Default::default() };
+    snap.system.os_name = "Armada".into();
+    snap.system.kernel_release = "6.12".into();
+    let lang = i18n::Lang::English;
+    let mesa = |snap: Option<&HardwareProbeSnapshot>, lang| {
+        let [_, _, (_, value)] = steam_system_identity_rows(snap, None, lang);
+        value
+    };
+    // Stock readback without a runtime witness never yields an invented
+    // driver, even when other current OS/hardware facts are available.
+    for lang in i18n::Lang::ALL {
+        assert_eq!(mesa(snap.system_snapshot_at(8), lang), t!("Unknown", @lang lang));
+    }
+    snap.system.mesa_driver = "Verified driver fixture 24.3".into();
+    assert_eq!(mesa(snap.system_snapshot_at(8), lang), "Verified driver fixture 24.3");
+    assert_eq!(mesa(snap.system_snapshot_at(9), lang), "Unknown");
+    snap.system.mesa_driver = "  ".into();
+    assert_eq!(mesa(snap.system_snapshot_at(8), lang), "Unknown");
+}
+
+#[cfg(test)]
+#[test]
 fn w53_power_health_delayed_probe_and_resume_never_restart_original_ttl() {
     let sampled_at = Instant::now();
     let value = hardware_info::BatteryHealthTelemetry {
@@ -10335,11 +10446,11 @@ fn w53_power_health_delayed_probe_and_resume_never_restart_original_ttl() {
     let (tx, rx) = std::sync::mpsc::channel();
     settings.hw_rx = Some(rx);
     // The battery read happened, but the downstream NPU worker has not sent.
-    receive_hardware_probe(&mut settings, sampled_at + Duration::from_secs(20));
+    receive_hardware_probe(&mut settings, sampled_at + Duration::from_secs(20), 7);
     assert!(settings.hw_probe.is_none());
     tx.send(HardwareProbeSnapshot { battery: Some(sample), wake: 7, ..Default::default() }).unwrap();
     let last_fresh = sampled_at + Duration::from_millis(29_999);
-    receive_hardware_probe(&mut settings, last_fresh);
+    receive_hardware_probe(&mut settings, last_fresh, 7);
     let (received_at, shared) = settings.hw_probe.as_ref().unwrap();
     assert_eq!(*received_at, last_fresh);
     // Power and System read the same sample; entering the second section
@@ -10352,20 +10463,21 @@ fn w53_power_health_delayed_probe_and_resume_never_restart_original_ttl() {
     settings.hw_rx = Some(rx);
     tx.send(HardwareProbeSnapshot { battery: Some(sample), wake: 7, ..Default::default() }).unwrap();
     let late = sampled_at + Duration::from_secs(45);
-    receive_hardware_probe(&mut settings, late);
+    receive_hardware_probe(&mut settings, late, 8);
+    assert_eq!(settings.hw_probe.as_ref().unwrap().0, last_fresh);
     assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(7, late), None);
     assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, late), None);
     let (tx, rx) = std::sync::mpsc::channel();
     settings.hw_rx = Some(rx);
     tx.send(HardwareProbeSnapshot { wake: 8, ..Default::default() }).unwrap();
-    receive_hardware_probe(&mut settings, late);
+    receive_hardware_probe(&mut settings, late, 8);
     assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, late), None);
     let (tx, rx) = std::sync::mpsc::channel();
     settings.hw_rx = Some(rx);
     let fresh = late + Duration::from_secs(1);
     let next = BatteryHealthSample { sampled_at: fresh, wake: 8, ..sample };
     tx.send(HardwareProbeSnapshot { battery: Some(next), wake: 8, ..Default::default() }).unwrap();
-    receive_hardware_probe(&mut settings, fresh);
+    receive_hardware_probe(&mut settings, fresh, 8);
     assert_eq!(settings.hw_probe.as_ref().unwrap().1.battery_health_at(8, fresh), Some((fresh, value)));
 }
 
@@ -10399,15 +10511,9 @@ fn start_hardware_probe(
             snap.system.desktop_compositor = std::env::var("XDG_CURRENT_DESKTOP")
                 .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
                 .unwrap_or_else(|_| "Sway".to_owned());
-            if let Ok(gpu) = std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpu_model")
-                && !gpu.trim().is_empty()
-            {
-                snap.system.mesa_driver = format!("Mesa Turnip ({})", gpu.trim());
-            } else if std::path::Path::new("/usr/share/vulkan/icd.d/freedreno_icd.aarch64.json")
-                .exists()
-            {
-                snap.system.mesa_driver = "Mesa Turnip (Freedreno)".to_owned();
-            }
+            // This worker has no current Vulkan driver receipt. GPU model
+            // text and installed ICD manifests are inventory, not selection
+            // evidence; leave the driver unknown without probing devices.
             if let Ok(out) = std::process::Command::new("FEXInterpreter")
                 .arg("--version")
                 .output()
@@ -15831,7 +15937,7 @@ mod uiw06_system_controls {
             (Some("44 · 20261211.61f7c3c"), Some(&hw), Some("Armada 44 · 20261211.61f7c3c")),
             (Some("44 · 20261211.61f7c3c"), None, Some("44 · 20261211.61f7c3c")),
             (None, Some(&hw), Some("Armada 44")),
-            (None, None, None),
+            (None, None, Some(t!("Unknown"))),
         ] {
             let mut updates = update_channels::unavailable_fixture_rows();
             updates.installed_os_version = installed.map(str::to_owned);
