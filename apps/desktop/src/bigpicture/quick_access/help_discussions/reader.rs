@@ -1273,8 +1273,8 @@ mod tests {
                     nav=v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:!press&&!back,back,scroll:0.0},None);
                     focused=rows.focus.focused().map(|(r,_)|r);
                 });
-                assert!(!out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(_))));
                 textures.finish(&mut out);
+                assert!(!out.platform_output.commands.iter().any(|c| matches!(c,egui::OutputCommand::CopyText(_))));
                 (nav,focused)
             };
             let id=v.action_id(Action::Load);
@@ -1415,11 +1415,11 @@ mod tests {
                 assert!(v.draw(&mut rows,None,FrameInput{scope:s,access:Access::Ready,foreground:true,neutral:true,back:false,scroll:0.0},Some(&current)).is_none());
                 extent=rows.y;
             });
+            textures.finish(&mut out);
             assert!(extent>100.0);
             assert!(out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(text)
                 if text.galley.job.text==title.trim() && !text.galley.elided)));
             assert!(!out.platform_output.commands.iter().any(|c|matches!(c,egui::OutputCommand::CopyText(_))));
-            textures.finish(&mut out);
         }
     }
 
@@ -1506,9 +1506,9 @@ mod tests {
                 self.drawer.record_footer_focus(&body, clip, clip, true);
                 result.footer_select = self.drawer.footer_witness.is_some();
             });
+            self.textures.finish(&mut output);
             assert!(!output.platform_output.commands.iter().any(|c| matches!(c,
                 egui::OutputCommand::CopyText(_) | egui::OutputCommand::OpenUrl(_))));
-            self.textures.finish(&mut output);
             result.shapes = output.shapes;
             result
         }
