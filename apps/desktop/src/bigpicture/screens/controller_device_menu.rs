@@ -118,6 +118,72 @@ pub(in crate::bigpicture) struct State {
     observed:Tracker<Origin>,
     active:Option<Active>,
     closed:Option<(Context,u64,AppId,u64)>,
+    preset:Option<PresetReturn>,
+}
+
+// Only the native gear's preset gets this witness. The stored comparison
+// captures the entire NativeEndpoint; display names and slot numbers are
+// deliberately not credentials. The passive reader runs only on dismissal.
+struct PresetReturn {
+    proof:Id,
+    visit:ControllerCalibrationVisit,
+    parent_epoch:u64,
+    viewport:egui::ViewportId,
+    child:(u64,u64),
+    checked_frame:u64,
+    same_endpoint:Box<dyn Fn(&BigPicture,&Context)->bool + Send + Sync>,
+}
+
+fn open_preset<T:PartialEq + Send + Sync + 'static>(
+    bp:&mut BigPicture,ui:&mut Ui,visit:ControllerCalibrationVisit,parent_epoch:u64,
+    viewport:egui::ViewportId,proof:Id,now:f64,endpoint:T,
+    selected:impl Fn(&BigPicture,&Context)->Option<T> + Send + Sync + 'static,
+) {
+    if visit.owner==0 || visit.actor_login==0 || visit.login==0
+        || bp.page()!=Page::Controller(visit.app) || bp.page_focus_epoch!=parent_epoch
+        || bp.page_since.to_bits()!=visit.opened || ui.ctx().viewport_id()!=viewport { return; }
+    crate::bigpicture::steam_ui::game_menus::open_device_preferences_from_controller(
+        bp,ui,visit.owner,visit.app,now,proof);
+    let child=(bp.page_focus_epoch,bp.page_since.to_bits());
+    if bp.page()!=Page::GameManage(visit.app) || bp.stack.iter().rev().nth(1)!=Some(&Page::Controller(visit.app))
+        || child!=(parent_epoch.wrapping_add(1),now.to_bits()) { return; }
+    bp.settings.controller_device_menu.preset=Some(PresetReturn {
+        proof,visit,parent_epoch,viewport,child,checked_frame:ui.ctx().cumulative_frame_nr(),
+        same_endpoint:Box::new(move |bp,ctx| selected(bp,ctx).as_ref()==Some(&endpoint)),
+    });
+}
+
+fn preset_child_matches(bp:&BigPicture,ctx:&Context,w:&PresetReturn)->bool {
+    bp.page()==Page::GameManage(w.visit.app) && bp.stack.iter().rev().nth(1)==Some(&Page::Controller(w.visit.app))
+        && (bp.page_focus_epoch,bp.page_since.to_bits())==w.child && w.child.0==w.parent_epoch.wrapping_add(1)
+        && ctx.viewport_id()==w.viewport && foreground(bp) && crate::bigpicture::handoff::focused(ctx)
+        && !bp.manage.confirm_uninstall && bp.manage.cleanup_plan.is_none() && bp.manage.beta_preview.is_none()
+        && bp.manage.dlc_plan.is_none() && bp.manage.launch.is_none()
+}
+
+fn refresh_preset(bp:&mut BigPicture,ctx:&Context,session:Option<(model::SteamId,u64,u64)>,
+    wake:Option<crate::odin_resume::InputStamp>,uncovered:bool) {
+    let Some(w)=bp.settings.controller_device_menu.preset.as_ref() else { return; };
+    if !uncovered || !preset_child_matches(bp,ctx,w) || session!=Some((w.visit.owner,w.visit.actor_login,w.visit.login))
+        || wake!=w.visit.wake {
+        bp.settings.controller_device_menu.preset=None;
+    } else if let Some(w)=bp.settings.controller_device_menu.preset.as_mut() {
+        w.checked_frame=ctx.cumulative_frame_nr();
+    }
+}
+
+pub(in crate::bigpicture) fn preset_visit_current(bp:&BigPicture,ctx:&Context,
+    owner:model::SteamId,app:AppId,proof:Id)->bool {
+    bp.settings.controller_device_menu.preset.as_ref().is_some_and(|w|
+        w.proof==proof && w.visit.owner==owner && w.visit.app==app && w.checked_frame==ctx.cumulative_frame_nr()
+            && preset_child_matches(bp,ctx,w))
+}
+
+pub(in crate::bigpicture) fn take_preset_return(bp:&mut BigPicture,ctx:&Context,
+    owner:model::SteamId,app:AppId,proof:Id)->Option<Id> {
+    if !preset_visit_current(bp,ctx,owner,app,proof) { return None; }
+    let w=bp.settings.controller_device_menu.preset.take()?;
+    Some(close_focus_target(app,true,(w.same_endpoint)(bp,ctx)))
 }
 
 pub(in crate::bigpicture) fn is_open(bp:&BigPicture)->bool{
@@ -203,6 +269,18 @@ pub(in crate::bigpicture) fn handle_direct_back(bp:&mut BigPicture)->bool{
 pub(in crate::bigpicture) fn capture(bp:&mut BigPicture,ctx:&Context,app:&SteamApp,
     presses:&mut Vec<(Press,bool)>,uncovered:bool)->bool
 {
+    if bp.settings.controller_device_menu.preset.is_some() {
+        // ROOT supplies the live account before physical B / keyboard Esc,
+        // including the frame before the Properties picker is first painted.
+        let source=ctx.data(|d| d.get_temp::<crate::odin_resume::Input>(Id::NULL));
+        let wake=source.as_ref().map(crate::odin_resume::Input::stamp);
+        let valid=source.as_ref().zip(wake).is_none_or(|(s,stamp)|s.accepts(stamp));
+        let session=(!app.demo && !app.exiting && !app.login.cancelling && app.login.signing_in.is_none()
+            && !bp.in_game() && bp.playback==Playback::Idle && app.state.playing.is_none() && app.state.launching.is_none()
+            && app.state.online() && app.state.phase==client::state::Phase::LoggedIn)
+            .then(||(app.state.steam_id,app.state.launch_epoch,app.qam_identity_epochs().0));
+        refresh_preset(bp,ctx,session,wake,uncovered && valid);
+    }
     if fenced(bp,ctx)&&uncovered{presses.clear();return true;}
     let Some(active)=bp.settings.controller_device_menu.active.as_ref() else {
         if !matches!(bp.page(),Page::Controller(_)){bp.settings.controller_device_menu.observed.current=None;}
@@ -379,15 +457,15 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
         close(bp,true);
         bp.focus.moved=false; // this is the already witnessed single menu edge
         bp.focus.take_press();
-        let gear=crate::bigpicture::steam_ui::controller::settings_id(game);
         match action{
             #[cfg(all(target_os="linux",target_arch="aarch64"))]
             Choice::Mapping if origin.mutable=>{
                 super::controller_layout::open_mapping_from_device_gear(bp,ui,f,game,&origin.endpoint);
             }
+            #[cfg(all(target_os="linux",target_arch="aarch64"))]
             Choice::Preferences if origin.mutable=>{
-                crate::bigpicture::steam_ui::game_menus::open_device_preferences_from_controller(
-                    bp,ui,origin.visit.owner,game,crate::bigpicture::steam_ui::game_menus::DeviceTarget::Preset,f.now,gear);
+                open_preset(bp,ui,origin.visit,origin.page_epoch,origin.viewport,proof,f.now,origin.endpoint.clone(),
+                    |bp,_| super::controller_layout::overview_selected_endpoint(bp,&client::poll_controllers()));
             }
             Choice::SteamInput if origin.mutable=>{
                 crate::bigpicture::steam_ui::game_menus::open_controller_properties(bp,ui,origin.visit.owner,game,
@@ -404,6 +482,196 @@ pub(super) fn page(bp:&mut BigPicture,ui:&mut Ui,f:&mut Frame,top:f32,game:AppId
         }
     }
     Some(height)
+}
+
+#[cfg(test)]
+#[test]
+fn w53_gear_preset_back_does_not_focus_replaced_endpoint() {
+    use crate::bigpicture::steam_ui::{controller as overview,game_menus as child};
+    use egui::{Event,Pos2,ViewportId};
+    let _skin=crate::bigpicture::SteamSkinFrameGuard::enter(true);
+    const APP:AppId=83;
+    const OWNER:model::SteamId=701;
+    const A:(&str,u32,&str)=("port-a",7,"producer-one");
+    const B:(&str,u32,&str)=("port-b",8,"producer-one");
+    type Endpoint=(&'static str,u32,&'static str);
+    #[derive(Clone)]
+    struct Roster { rows:Vec<(&'static str,Endpoint)>, selected:Option<Endpoint> }
+    fn sample(bp:&BigPicture,ctx:&Context)->Option<Endpoint> {
+        // Passive test source. Ignores the label, like the native observer;
+        // duplicates/absence are not an exact selected connection.
+        assert_eq!(bp.page(),Page::GameManage(APP));
+        let r=ctx.data(|d|d.get_temp::<Roster>(Id::new("w53 synthetic roster")))?;
+        let selected=r.selected.or_else(||(r.rows.len()==1).then(||r.rows[0].1))?;
+        (r.rows.iter().filter(|(_,e)|e.0==selected.0||e.1==selected.1).count()==1
+            && r.rows.iter().any(|(_,e)|*e==selected)).then_some(selected)
+    }
+    fn snap(ctx:&Context,rows:&[Endpoint],selected:Option<Endpoint>) {
+        let r=Roster { rows:rows.iter().map(|e|("Same model",*e)).collect(),selected };
+        ctx.data_mut(|d|d.insert_temp(Id::new("w53 synthetic roster"),r));
+    }
+    fn frame<R>(ctx:&Context,tx:&mut crate::test_textures::FrameTextures,view:Rect,port:ViewportId,
+        time:f64,events:Vec<Event>,mut paint:impl FnMut(&mut Ui)->R)->(R,egui::FullOutput) {
+        let mut raw=egui::RawInput{screen_rect:Some(view),time:Some(time),focused:true,
+            viewport_id:port,events,..Default::default()};
+        let vp=raw.viewports.entry(port).or_default();
+        vp.native_pixels_per_point=Some(1.42); vp.focused=Some(true);
+        let mut result=None;
+        let mut out=ctx.run_ui(raw,|ui|result=Some(paint(ui)));
+        tx.finish(&mut out);
+        (result.unwrap(),out)
+    }
+    fn overview(bp:&mut BigPicture,ui:&Ui,clip:Rect,s:f32,proof:Id)->Option<overview::ControllerOverviewAction> {
+        let model=overview::ControllerOverviewModel {
+            app_id:APP,game_title:"Synthetic game",steam_input_preference:overview::ControllerInputPreference::Enabled,
+            virtual_target_label:None,virtual_face_label:None,virtual_target_hint:None,device_preset_label:None,
+            observed:None,layout_name:"Synthetic layout",can_edit:true,can_view:true,can_open_input:false,
+            can_open_calibration:false,rumble_enabled:false,quick:None,
+        };
+        overview::draw_controller_overview_mode_with_device_gear(ui,&mut bp.focus,clip,0.,s,&model,None,
+            Some(OverviewDeviceGear::Settings(proof))).1
+    }
+    fn paint_child(bp:&mut BigPicture,ui:&mut Ui,s:f32,now:f64)->bool {
+        let mut actions=Vec::new();
+        let shown=child::draw_device_preferences_frame(bp,ui,APP,Some(OWNER),false,false,s,
+            Some(OWNER),13,now,&mut actions,||Ok(Default::default()),|_,_|panic!("cancel must not save"));
+        assert!(actions.is_empty());
+        shown
+    }
+    fn label_pos(shape:&egui::Shape,label:&str)->Option<Pos2> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.text()==label=>Some(t.pos+t.galley.size()*0.5),
+            egui::Shape::Vec(v)=>v.iter().find_map(|s|label_pos(s,label)),
+            _=>None,
+        }
+    }
+    let ptr=|pos,pressed| Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    let touch=|pos,phase| Event::Touch{device_id:egui::TouchDeviceId(1),id:egui::TouchId(4),phase,pos,force:None};
+    let esc=|| Event::Key{key:egui::Key::Escape,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()};
+    for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::Russian] {
+        crate::builtin::with_language(lang,||for s in [1.0,1.5] {
+            // Painted Cancel / B and unpainted Esc each exercise a different real exit.
+            for case in 0..10 {
+                let ctx=Context::default();
+                ui::install_fonts(&ctx);
+                ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+                paint::set_reduced_motion_ctx(&ctx,true);
+                let mut tx=crate::test_textures::FrameTextures::default();
+                let mut bp=BigPicture::default(); bp.active=true;
+                let view=Rect::from_min_size(Pos2::ZERO,vec2(1353.5,761.5));
+                let root=ViewportId::ROOT;
+                let proof=Id::new("synthetic current native gear");
+                let gear=overview::settings_id(APP);
+                let safe=overview::choose_layout_id(APP);
+                let pref=row_id(proof,Choice::Preferences);
+                let session=Some((OWNER,13,17));
+                bp.open(Page::Controller(APP),1.);
+                if case==4 {snap(&ctx,&[A,B],Some(A));} else {snap(&ctx,&[A],None);}
+                bp.focus.current=Some(gear);
+                let mut gear_pos=Pos2::ZERO;
+                for (i,accept) in [false,false,true].into_iter().enumerate() {
+                    let (intent,_)=frame(&ctx,&mut tx,view,root,1.1+i as f64*0.1,vec![],|ui| {
+                        bp.focus.begin(ui,None,accept);
+                        let intent=overview(&mut bp,ui,view,s,proof);
+                        gear_pos=ctx.read_response(gear).unwrap().interact_rect.center();
+                        bp.focus.end(&[gear],gear); intent
+                    });
+                    assert_eq!(intent,accept.then_some(overview::ControllerOverviewAction::OpenControllerDeviceGear(Some(proof))));
+                }
+                let visit=ControllerCalibrationVisit{owner:OWNER,actor_login:13,login:17,app:APP,
+                    opened:bp.page_since.to_bits(),playing_revision:None,wake:None};
+                let parent_epoch=bp.page_focus_epoch;
+                bp.focus.current=Some(pref);
+                for (i,accept) in [false,false,true].into_iter().enumerate() {
+                    let (activated,_)=frame(&ctx,&mut tx,view,root,1.5+i as f64*0.1,vec![],|ui| {
+                        bp.focus.begin(ui,None,accept);
+                        let (_,activated)=row(&mut bp,ui,s,Color32::GRAY,proof,Choice::Preferences,true,
+                            30.,60.,view.width()-60.,view);
+                        bp.focus.end(&[pref],pref);
+                        if activated {
+                            open_preset(&mut bp,ui,visit,parent_epoch,root,proof,2.,A,sample);
+                        }
+                        activated
+                    });
+                    assert_eq!(activated,accept);
+                }
+                assert_eq!(bp.page(),Page::GameManage(APP));
+                let child_visit=bp.page_focus_epoch;
+                match case {
+                    1=>snap(&ctx,&[],None),
+                    2=>snap(&ctx,&[B],None),
+                    3=>snap(&ctx,&[(A.0,9,A.2)],None),
+                    4=>snap(&ctx,&[B,A],Some(A)),
+                    5=>snap(&ctx,&[A,A],Some(A)),
+                    _=>{}
+                }
+                let marker=Id::new("new page or modal target");
+                let painted=case%3!=2;
+                let mut cancel=None;
+                for i in 0..if painted {2}else{0} {
+                    let now=2.1+i as f64*0.2;
+                    let (shown,out)=frame(&ctx,&mut tx,view,root,now,vec![],|ui| {
+                        refresh_preset(&mut bp,&ctx,session,None,true);
+                        bp.focus.begin(ui,None,false);
+                        let shown=paint_child(&mut bp,ui,s,now);
+                        if let Some(row)=bp.focus.current {bp.focus.end(&[row],row);}
+                        shown
+                    });
+                    assert!(shown);
+                    cancel=out.shapes.iter().find_map(|cs|label_pos(&cs.shape,t!("Cancel")));
+                }
+                if painted {assert!(view.contains(cancel.expect("real translated visible Cancel row")));}
+                // A press on the child cannot be replayed when the parent appears.
+                if case<6 && case%3==0 {
+                    let p=cancel.unwrap();
+                    for (i,down) in [true,false].into_iter().enumerate() {
+                        let now=2.5+i as f64*0.1;
+                        let (shown,_)=frame(&ctx,&mut tx,view,root,now,vec![Event::PointerMoved(p),ptr(p,down)],|ui|{
+                            refresh_preset(&mut bp,&ctx,session,None,true);
+                            bp.focus.begin(ui,None,false);
+                            paint_child(&mut bp,ui,s,now)
+                        });
+                        assert!(shown);
+                    }
+                } else {
+                    if case==6 { bp.open(Page::Game(42),2.55); }
+                    if case==8 { bp.launch_dialog=true; }
+                    if case>=6 { bp.focus.current=Some(marker); }
+                    let port=if case==9 {ViewportId(Id::new("other viewport"))} else {root};
+                    // Physical B / keyboard dispatch use the real Properties
+                    // arbiters. Model the companion touch and A in that batch.
+                    let mut events=vec![touch(gear_pos,egui::TouchPhase::Start),Event::PointerMoved(gear_pos),ptr(gear_pos,true)];
+                    if case%3!=1 { events.push(esc()); }
+                    let (handled,_)=frame(&ctx,&mut tx,view,port,2.6,events,|ui| {
+                        refresh_preset(&mut bp,&ctx,if case==7 {Some((OWNER,14,18))}else{session},None,case!=8);
+                        bp.focus.begin(ui,None,true);
+                        if case>=6 { bp.focus.current=Some(marker); } // the new owner's own focus
+                        if case%3==1 {child::consume_properties_physical_back(&mut bp,&ctx,Some(OWNER))}
+                        else {child::dismiss_properties_dropdown_on_back(&mut bp,&ctx,Some(OWNER))}
+                    });
+                    if case<6 { assert!(handled); }
+                }
+                if case>=6 {
+                    assert_eq!(bp.focus.current,Some(marker),"stale route stole focus: {case}");
+                    assert_eq!(bp.page(),if case==6 {Page::Game(42)} else {Page::GameManage(APP)});
+                    continue;
+                }
+                let target=if matches!(case,0|4) {gear} else {safe};
+                assert_eq!(bp.page(),Page::Controller(APP));
+                assert_ne!(bp.page_focus_epoch,child_visit);
+                assert_eq!(bp.focus.current,Some(target));
+                assert!(!bp.focus.take_press());
+                let events=vec![touch(gear_pos,egui::TouchPhase::End),ptr(gear_pos,false)];
+                let ((action,rect),_)=frame(&ctx,&mut tx,view,root,2.9,events,|ui| {
+                    bp.focus.begin(ui,None,false);
+                    let action=overview(&mut bp,ui,view,s,Id::new(("returned gear visit",case)));
+                    (action,ctx.read_response(target).unwrap().interact_rect)
+                });
+                assert!(action.is_none() && rect.is_positive() && view.contains(rect.center()),
+                    "the actual return row must be visible, with no old gesture: {case}");
+            }
+        });
+    }
 }
 
 #[cfg(test)]
