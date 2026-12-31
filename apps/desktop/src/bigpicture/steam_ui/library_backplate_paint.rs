@@ -196,8 +196,6 @@ pub(crate) fn paint_recent_rail(
 
 #[derive(Clone, Copy)]
 struct RailMotion {
-    layout: egui::Id,
-    frame: u64,
     started: f64,
     from: f32,
     to: f32,
@@ -225,6 +223,44 @@ impl RailMotion {
     }
 }
 
+#[derive(Clone, PartialEq)]
+struct RailItemSpan {
+    category: RecentRailCategory,
+    start: f32,
+    width: f32,
+}
+
+#[derive(Clone)]
+struct RailPresentation {
+    scope: egui::Id,
+    frame: u64,
+    sampled: f64,
+    items: Vec<RailItemSpan>,
+    motion: RailMotion,
+}
+
+/// Preserve a fully visible item's leading edge if possible. If the old
+/// window only cut through items, keep its point within the first visible
+/// item (including when one oversized item fills the whole window).
+fn rebase_rail_scroll(
+    prior: &[RailItemSpan],
+    current: &[RailItemSpan],
+    scroll: f32,
+    width: f32,
+    max_scroll: f32,
+) -> Option<f32> {
+    let right = scroll + width;
+    let full = prior.iter().position(|item| item.start >= scroll && item.start + item.width <= right);
+    let anchor = full.or_else(|| prior.iter().position(|item| {
+        item.start < right && item.start + item.width > scroll
+    }))?;
+    let old = &prior[anchor];
+    let new = current.get(anchor)?;
+    let fraction = ((scroll - old.start) / old.width).clamp(0.0, 1.0);
+    let screen_x = old.start + fraction * old.width - scroll;
+    Some((new.start + fraction * new.width - screen_x).clamp(0.0, max_scroll))
+}
+
 /// CSS rail shared by every live category count. Full natural item widths are
 /// retained; only the center rail scrolls, not the fixed bumper badges.
 #[allow(clippy::too_many_arguments)]
@@ -236,7 +272,7 @@ pub(crate) fn paint_library_rail(
 ) {
     let ctx = p.ctx();
     let id = p.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id()));
-    let retire_motion = || ctx.data_mut(|d| { d.remove::<RailMotion>(id); });
+    let retire_motion = || ctx.data_mut(|d| { d.remove::<RailPresentation>(id); });
     if tabs.is_empty() || active >= tabs.len() || !origin.x.is_finite()
         || !origin.y.is_finite() || !s.is_finite() || s <= 0.0 {
         retire_motion();
@@ -301,31 +337,47 @@ pub(crate) fn paint_library_rail(
 
     let now = ctx.input(|i| i.time);
     let scroll = if let Some(scope) = motion_scope.filter(|_| visible && now.is_finite()
-        && max_scroll > 0.0)
+        && rail_clip.is_finite() && max_scroll.is_finite() && max_scroll > 0.0)
     {
-        let rail_layout = egui::Id::new((scope, shown_left.to_bits(), shown_right.to_bits(), s.to_bits(),
-            tabs.iter().zip(&labels).map(|(tab, item)| (tab.category as u8, item.4.to_bits()))
-                .collect::<Vec<_>>()));
+        // Widths are reprojectable; context, ordered identity and clip are not.
+        let rail_scope = egui::Id::new((
+            scope, origin.x.to_bits(), origin.y.to_bits(), s.to_bits(),
+            [rail_clip.left(), rail_clip.right(), rail_clip.top(), rail_clip.bottom()].map(f32::to_bits),
+        ));
+        let mut end = 0.0;
+        let items: Vec<_> = tabs.iter().zip(&labels).map(|(tab, item)| {
+            let span = RailItemSpan { category: tab.category, start: end, width: item.4 };
+            end += item.4 + gap;
+            span
+        }).collect();
         let frame = ctx.cumulative_frame_nr();
-        let settled = RailMotion {
-            layout: rail_layout, frame, started: now, from: target, to: target, linear: false,
-        };
-        let last = ctx.data(|d| d.get_temp::<RailMotion>(id));
-        let motion = if let Some(old) = last.filter(|old| old.layout == rail_layout
-            && now >= old.started && frame >= old.frame && frame <= old.frame.saturating_add(1))
+        let settled = RailMotion { started: now, from: target, to: target, linear: false };
+        let last = ctx.data(|d| d.get_temp::<RailPresentation>(id));
+        let motion = if let Some(old) = last.filter(|old| old.scope == rail_scope
+            && now >= old.sampled && frame >= old.frame && frame <= old.frame.saturating_add(1)
+            && old.items.len() == items.len()
+            && old.items.iter().zip(&items).all(|(a, b)| a.category == b.category))
         {
-            if old.to == target {
-                RailMotion { frame, ..old }
+            if old.items == items && old.motion.to == target {
+                old.motion
             } else {
-                // A new reveal eases from rest. In flight, redirect linearly
-                // from the rail's current sampled position, not an old endpoint.
-                RailMotion { from: old.at(now), linear: old.in_flight(now), ..settled }
+                let sampled = old.motion.at(now);
+                let from = if old.items == items {
+                    sampled.clamp(0.0, max_scroll)
+                } else {
+                    rebase_rail_scroll(&old.items, &items, sampled, width, max_scroll)
+                        .unwrap_or(target)
+                };
+                // In flight, redirect linearly from the current visible pose.
+                RailMotion { from, linear: old.motion.in_flight(now), ..settled }
             }
         } else {
             // First reveal or a different visit, geometry or set: place it directly.
             settled
         };
-        ctx.data_mut(|d| d.insert_temp(id, motion));
+        ctx.data_mut(|d| d.insert_temp(id, RailPresentation {
+            scope: rail_scope, frame, sampled: now, items, motion,
+        }));
         if motion.in_flight(now) {
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(
                 (motion.started + RailMotion::SECONDS - now).min(1.0 / 120.0),
@@ -1895,7 +1947,7 @@ mod tests {
         let crop = Rect::from_min_max(pos2(444.0, 80.0), pos2(818.0, 138.0));
         let rail_bounds = Rect::from_min_max(pos2(127.0, 80.0), pos2(1327.5, 138.0));
         let sample = |time, reveal, motion_scope, clip| {
-            let mut hits = Vec::new();
+            let mut slots = Vec::new();
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), time: Some(time),
                     ..Default::default() },
@@ -1905,15 +1957,16 @@ mod tests {
                         &painter, origin, 1.0, &tabs, 3, reveal, GlyphFamily::SteamDeck,
                         [SteamGlyph::Lb, SteamGlyph::Rb], motion_scope, false,
                         |index, hit, actual_clip| {
-                            assert_eq!(actual_clip, rail_bounds.intersect(clip));
-                            hits.push(hit);
+                            slots.push((hit, actual_clip));
                             index == reveal
                         },
                     );
                 },
             );
             crate::test_textures::finish_frame(&ctx, &mut output);
-            assert_eq!(hits.len(), tabs.len());
+            assert_eq!(slots.len(), tabs.len());
+            assert!(slots.iter().all(|(_, actual)| *actual == rail_bounds.intersect(clip)));
+            let hits: Vec<_> = slots.into_iter().map(|(hit, _)| hit).collect();
             assert!(hits.windows(2).all(|w| w[0].right() <= w[1].left()));
             hits
         };
@@ -1983,6 +2036,99 @@ mod tests {
         assert!((hit_clip.width() - tight.width()).abs() < 0.01);
         assert_eq!(sample(7.07, 7, new_visit, tight), oversized);
         assert_eq!(sample(7.08, 7, new_visit, smaller), after_geometry_change);
+        let vertically_shifted = smaller.translate(vec2(0.0, 9.0));
+        assert_eq!(sample(7.10, 0, new_visit, smaller), after_geometry_change);
+        let after_clip_change = sample(7.12, 0, new_visit, vertically_shifted);
+        assert!((after_clip_change[0].left() - vertically_shifted.left()).abs() < 0.02);
+    }
+
+    #[test]
+    fn w53_library_rail_width_update_retargets_visible_sample_with_current_hit_clip() {
+        use RecentRailCategory::*;
+        let categories = [SteamOsCompatible, AllGames, Installed, Favorites,
+            Collections, NonSteam, Soundtracks, RemotePlay];
+        let tabs = categories.map(|category| RailTab {
+            category, label: "Library category", count: Some(999),
+        });
+        let mut updated = tabs;
+        updated[0].label = "Compatible · Checking";
+        updated[1].count = Some(1000);
+        let mut reordered = updated;
+        reordered.swap(0, 1);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1420.0, 650.0));
+        let crop = Rect::from_min_max(pos2(444.0, 40.0), pos2(818.0, 98.0));
+        let scope = egui::Id::new("library-rail-live-width-update");
+
+        for hz in [60.0, 120.0] {
+            let ctx = library_rail_test_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut sample = |time, tabs: &[RailTab<'_>], reveal, motion_scope, scale| {
+                let mut hits = Vec::new();
+                let mut key = None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput { screen_rect: Some(screen), time: Some(time), ..Default::default() },
+                    |ui| {
+                        let painter = ui.painter().with_clip_rect(crop);
+                        key = Some(painter.layer_id().id.with(("w52-library-rail-scroll", ctx.viewport_id())));
+                        paint_library_rail(
+                            &painter, Pos2::ZERO, scale, tabs, reveal, reveal, GlyphFamily::SteamDeck,
+                            [SteamGlyph::Lb, SteamGlyph::Rb], motion_scope, false,
+                            |_, hit, clip| { hits.push((hit, clip)); true },
+                        );
+                    },
+                );
+                textures.finish(&mut out);
+                assert_eq!(hits.len(), tabs.len());
+                for (hit, clip) in &hits {
+                    if !clip.intersect(*hit).is_positive() { continue; }
+                    let ink = out.shapes.iter().find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(rect) if rect.fill == Color32::WHITE
+                            && (rect.rect.center() - hit.center()).length() < 0.01
+                            && (rect.rect.width() - hit.width()).abs() < 0.01
+                            && (rect.rect.height() - 34.0 * scale).abs() < 0.01 => Some(clipped.clip_rect),
+                        _ => None,
+                    });
+                    assert_eq!(ink, Some(*clip), "pill ink and hit must share the current clip");
+                }
+                let key = key.expect("painted rail layer");
+                let state = ctx.data(|d| d.get_temp::<RailPresentation>(key));
+                (hits, state)
+            };
+
+            let last = categories.len() - 1;
+            sample(1.0, &tabs, last, Some(scope), 1.0);
+            sample(2.0, &tabs, 0, Some(scope), 1.0);
+            let now = 2.0 + 4.0 / hz;
+            let (prior, _) = sample(now, &tabs, 0, Some(scope), 1.0);
+            let anchor = prior.iter().position(|(hit, clip)| clip.contains_rect(*hit)).unwrap();
+            assert!(anchor > 1, "the revised counts/label precede the visible anchor");
+
+            let (retargeted, state) = sample(now, &updated, last, Some(scope), 1.0);
+            let state = state.unwrap();
+            assert!(state.motion.in_flight(now) && state.motion.linear);
+            assert!((retargeted[anchor].0.left() - prior[anchor].0.left()).abs() < 0.02);
+            assert_eq!(retargeted[anchor].1, crop);
+            let (next, _) = sample(now + 1.0 / hz, &updated, last, Some(scope), 1.0);
+            assert!(next[anchor].0.left() < retargeted[anchor].0.left());
+            let (terminal, state) = sample(now + 0.2, &updated, last, Some(scope), 1.0);
+            assert!(!state.unwrap().motion.in_flight(now + 0.2));
+            assert_eq!(sample(now + 0.23, &updated, last, Some(scope), 1.0).0, terminal);
+
+            sample(3.0, &updated, 0, Some(scope), 1.0);
+            let (reduced, state) = sample(3.01, &updated, last, None, 1.0);
+            assert!(state.is_none());
+            assert_eq!(reduced, terminal);
+            sample(3.02, &updated, 0, Some(scope), 1.0);
+            sample(3.04, &updated, last, Some(scope), 1.0);
+            let (scaled, state) = sample(3.05, &updated, last, Some(scope), 1.15);
+            assert!(!state.unwrap().motion.in_flight(3.05));
+            assert_eq!(sample(3.07, &updated, last, None, 1.15).0, scaled);
+            sample(3.08, &updated, 0, Some(scope), 1.0);
+            sample(3.09, &updated, last, Some(scope), 1.0);
+            let (replaced, state) = sample(3.10, &reordered, last, Some(scope), 1.0);
+            assert!(!state.unwrap().motion.in_flight(3.10));
+            assert_eq!(sample(3.11, &reordered, last, None, 1.0).0, replaced);
+        }
     }
 
     #[test]
