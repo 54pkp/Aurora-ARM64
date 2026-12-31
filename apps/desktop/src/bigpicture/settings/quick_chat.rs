@@ -1659,19 +1659,42 @@ mod tests {
                 { let mut k=key.lock().unwrap(); k.caret=1; k.selected_all=true; }
                 let spelling = key.lock().unwrap().demo_composition().map(|(s,n)|(s.to_owned(),n));
                 assert!(spelling.is_some());
-                let full = "甲🙂".repeat(128);
-                for event in [Event::Paste("甲\r\n乙".into()), Event::Text("甲\u{2028}乙".into()),
-                    Event::Text(format!("{full}字"))] {
-                    let (_, effects)=render(&mut bp,vec![event],Step::Paint,osk::OskInput{rt:true,..idle});
-                    let draft=read(&ctx).unwrap().draft.unwrap();
-                    let k=draft.keyboard.lock().unwrap();
-                    assert_eq!(draft.text,"草稿");
-                    assert_eq!((k.caret,k.selected_all),(1,true));
-                    assert_eq!(k.demo_composition().map(|(s,n)|(s.to_owned(),n)),spelling);
-                    assert!(effects.iter().any(|effect|matches!(effect,Action::Toast(_))));
-                    assert_eq!(prefs::denied_save_attempts(),attempts);
+                let full = "\u{1f642}".repeat(MAX_CHARS);
+                assert_eq!(full.len(), MAX_BYTES);
+                let rt = osk::OskInput { rt: true, ..idle };
+                let assert_unchanged = || {
+                    let draft = read(&ctx).unwrap().draft.unwrap();
+                    let k = draft.keyboard.lock().unwrap();
+                    assert_eq!(draft.text, "草稿");
+                    assert_eq!((k.caret, k.selected_all), (1, true));
+                    assert_eq!(
+                        k.demo_composition().map(|(s, n)| (s.to_owned(), n)),
+                        spelling
+                    );
+                    assert_eq!(prefs::denied_save_attempts(), attempts);
+                };
+
+                // This surface consumes clipboard events rather than treating them as literal input.
+                for pasted in ["甲\r\n乙".to_owned(), full.clone()] {
+                    let (_, effects) = render(&mut bp, vec![Event::Paste(pasted)], Step::Paint, rt);
+                    assert!(effects.is_empty());
+                    assert_unchanged();
                 }
-                render(&mut bp,vec![Event::Paste(full.clone())],Step::Paint,osk::OskInput{rt:true,..idle});
+
+                // A rejected literal packet must discard the whole frame, even with an RT edge.
+                let limit = draft_input_limit_message(i18n::language() == i18n::Lang::SimplifiedChinese);
+                for events in [
+                    vec![Event::Text("甲\r\n乙".into())],
+                    vec![Event::Text("valid prefix".into()), Event::Text("甲\u{2028}乙".into())],
+                    vec![Event::Text(format!("{full}字"))],
+                ] {
+                    let (_, effects) = render(&mut bp, events, Step::Paint, rt);
+                    assert!(matches!(effects.as_slice(), [Action::Toast(message)] if message.as_str() == limit));
+                    assert_unchanged();
+                }
+                let (_, effects) =
+                    render(&mut bp, vec![Event::Text(full.clone())], Step::Paint, rt);
+                assert!(effects.is_empty());
                 assert_eq!(read(&ctx).unwrap().draft.unwrap().text,full);
                 assert_eq!(prefs::denied_save_attempts(),attempts);
                 render(&mut bp,vec![],Step::Paint,idle);
