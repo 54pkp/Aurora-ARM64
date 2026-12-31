@@ -635,6 +635,30 @@ pub(crate) fn soundtrack_cover(
     super::super::library::qam_managed_album_cover_texture(ui, app, current, rect)
 }
 
+#[derive(Clone, Copy)]
+struct SoundtrackTitleFocus { signature:Id, started:f64, last:f64, frame:u64 }
+const SOUNDTRACK_TITLE_TICK:std::time::Duration = std::time::Duration::from_millis(50);
+
+fn soundtrack_title_elapsed(ui:&Ui, signature:Id, focused:bool)->Option<f64> {
+    let ctx=ui.ctx();
+    let frame=ctx.cumulative_frame_nr();
+    let key=ui.id().with(("qam-soundtrack-title-reveal",ctx.viewport_id()));
+    let now=ui.input(|i|i.time);
+    ctx.data_mut(|data| {
+        if !focused || !now.is_finite() {
+            data.remove::<SoundtrackTitleFocus>(key);
+            return None;
+        }
+        // Reentering this tab, replacing metadata/cover or changing geometry
+        // starts at the readable beginning, never the old track's offset.
+        let started=data.get_temp::<SoundtrackTitleFocus>(key).filter(|old|
+            old.signature==signature && frame>=old.frame && frame-old.frame<=1
+            && now>=old.last && now-old.last<=1.0).map_or(now,|old|old.started);
+        data.insert_temp(key,SoundtrackTitleFocus{signature,started,last:now,frame});
+        Some(now-started)
+    })
+}
+
 /// Register the card's real controls once. Clipped or unarmed items can be
 /// revealed using focus, but no pointer or confirm may dispatch from them.
 pub(crate) fn soundtrack_card(
@@ -715,9 +739,17 @@ pub(crate) fn soundtrack_card(
         super::panel_paint::SoundtrackControlVisual { glyph: action.glyph(), available, focused }
     });
     let painter = rows.ui.painter().with_clip_rect(viewport);
-    super::panel_paint::paint_soundtrack_card(
-        &painter, card, layout, title, album, cover, summary_focused, visual, rows.s,
-    );
+    let signature=Id::new((identity,detail_id,title,album,cover.as_ref().map(|texture|texture.id),
+        layout.title.min.x.to_bits(),layout.title.min.y.to_bits(),layout.title.max.x.to_bits(),
+        layout.title.max.y.to_bits(),rows.s.to_bits(),rows.ui.ctx().pixels_per_point().to_bits()));
+    let elapsed=soundtrack_title_elapsed(rows.ui,signature,summary_focused && rows.active);
+    if super::panel_paint::paint_soundtrack_card(
+        &painter, card, layout, title, album, cover, summary_focused, visual, rows.s, elapsed,
+    ) && !rows.ui.ctx().will_discard() {
+        // Only a truly focused, visible, overflowing lane may wake the drawer.
+        let ctx=rows.ui.ctx();
+        ctx.request_repaint_after_for(SOUNDTRACK_TITLE_TICK,ctx.viewport_id());
+    }
     (intent, pressed)
 }
 
@@ -795,6 +827,68 @@ fn w52_soundtrack_summary_registers_exact_a_and_touch_at_narrow_150_percent() {
         assert_eq!(frame(screen, replacement, replacement, true, false, vec![button(false)]),
             Some(SoundtrackCardIntent::Details));
     }
+}
+
+#[test]
+fn w53_soundtrack_title_repaint_tracks_only_real_focused_overflow_and_resets() {
+    use super::super::super::menu::DrawerRows;
+    use std::time::Duration;
+    let ctx=egui::Context::default();
+    ui::install_fonts(&ctx);
+    paint::set_reduced_motion_ctx(&ctx,true);
+    let mut textures=crate::test_textures::FrameTextures::default();
+    let theme=ui::Theme::daylight();
+    let screen=Rect::from_min_size(egui::Pos2::ZERO,vec2(720.0,500.0));
+    let card=Rect::from_min_size(pos2(40.0,50.0),vec2(157.0,207.0));
+    let layout=super::panel_paint::SoundtrackCardLayout::new(card,1.5,true).unwrap();
+    let detail=Id::new("synthetic-detail");let transport=Id::new("synthetic-transport");
+    let mut focus=Focus::default();
+    let mut now=0.0;
+    let long_album="Synthetic album caption with additional invented words and symbols".repeat(3);
+    let long_title="Synthetic track caption with additional invented words and symbols".repeat(3);
+    let mut frame=|selected:Id,active:bool,clip:Rect,album:&str,title:&str| {
+        now+=0.2;
+        let mut outcome=None;
+        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui| {
+            focus.current=Some(selected);focus.by_pointer=false;focus.begin(ui,None,false);
+            let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip,span:Rangef::new(card.left(),card.right()),
+                y:card.top(),s:1.5,active,place:Place::Page,open_style:true};
+            (outcome,_)=soundtrack_card(&mut rows,card,layout,title,Some(album),None,transport,Some(detail),
+                soundtrack_controls(false,true,true),true,true);
+        });
+        textures.finish(&mut out);
+        assert!(outcome.is_none(),"metadata observation is not a transport action");
+        let delay=out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        let first_x=out.shapes.iter().find_map(|shape|match &shape.shape{
+            egui::Shape::Text(text) if text.galley.text()==album=>Some(text.pos.x),_=>None});
+        (delay,first_x)
+    };
+    // Settle unrelated egui startup/focus redraws, then inspect actual output.
+    let transport_focus=transport.with(SoundtrackAction::Pause);
+    let mut idle=Duration::ZERO;
+    for _ in 0..8{idle=frame(transport_focus,true,screen,&long_album,&long_title).0;}
+    assert_eq!(idle,Duration::MAX,"unfocused metadata adds no idle wake");
+    let start=frame(detail,true,screen,&long_album,&long_title).1.unwrap();
+    let mut focused=(Duration::MAX,None);
+    for _ in 0..8{focused=frame(detail,true,screen,&long_album,&long_title);}
+    assert!(focused.0>Duration::ZERO && focused.0<=SOUNDTRACK_TITLE_TICK);
+    assert!(focused.1.unwrap()<start-1.0);
+    for _ in 0..8{idle=frame(transport_focus,true,screen,&long_album,&long_title).0;}
+    assert_eq!(idle,Duration::MAX,"loss of focus stops title wakeups");
+    let reset=frame(detail,true,screen,&long_album,&long_title).1.unwrap();
+    assert_eq!(reset,start,"reentry starts at the readable text beginning");
+    for _ in 0..8{focused=frame(detail,true,screen,&long_album,&long_title);}
+    assert!(focused.1.unwrap()<start-1.0);
+    let new_title=format!("{long_title} new synthetic identity");
+    assert_eq!(frame(detail,true,screen,&long_album,&new_title).1.unwrap(),start,
+        "metadata replacement while focused must restart the reveal");
+    for _ in 0..8{idle=frame(detail,true,screen,"A","B").0;}
+    assert_eq!(idle,Duration::MAX,"focused but fitting title has no wakeup");
+    let clipped=Rect::from_min_max(screen.min,pos2(layout.title.right()-2.0,screen.bottom()));
+    for _ in 0..8{idle=frame(detail,true,clipped,&long_album,&long_title).0;}
+    assert_eq!(idle,Duration::MAX,"partially visible summary cannot animate");
+    for _ in 0..8{idle=frame(detail,false,screen,&long_album,&long_title).0;}
+    assert_eq!(idle,Duration::MAX,"inactive drawer cannot animate");
 }
 
 #[test]
