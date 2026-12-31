@@ -13530,6 +13530,52 @@ mod w41_network_settings_tests {
     use super::*;
     use default_network_details::Wifi;
 
+    // The Internet row is a read-only navigation action. Paint and admit its
+    // actual projected row, without building the live Internet inventory or
+    // starting a monitor. In particular, a returned parent first gets its
+    // neutral paint before any independent A may open a second visit.
+    fn open_projected_details_fixture(bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures) {
+        let rows = settings_rows_for_skin(bp, Vec::new(), true);
+        let Some(Row::Button { key, act: Act::EnterNetworkDetails, .. }) = rows.first() else {
+            panic!("missing actual Internet details entry");
+        };
+        assert_eq!(key, network_details::ENTRY_KEY);
+        assert!(network_details_root(bp) && !network_details_open(bp));
+        let visit = network_details_visit(bp);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1080.0, 1770.0));
+        let row = Rect::from_min_size(pos2(220.0, 100.0), vec2(380.0, 64.0));
+        let entry = network_details::entry_id();
+        bp.focus.current = Some(entry);
+        bp.focus.by_pointer = false;
+        let mut unexpected = false;
+        let mut prime = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            apply_network_transition_focus(bp);
+            unexpected |= bp.focus.item(ui, entry, row, screen, Place::Bar).activated;
+        });
+        textures.finish(&mut prime);
+        assert!(!unexpected && !network_details_open(bp));
+        assert_eq!(bp.focus.current, Some(entry));
+        let mut opens = 0;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            if !network_details_open(bp)
+                && bp.focus.item(ui, entry, row, screen, Place::Bar).activated
+            {
+                assert!(enter_network_details(bp));
+                opens += 1;
+            }
+        });
+        textures.finish(&mut output);
+        assert_eq!(opens, 1, "one real root confirmation must open exactly one visit");
+        assert!(network_details_open(bp));
+        assert_eq!(network_details_visit(bp), visit);
+        assert!(bp.settings.network_details.opened_at().is_some());
+    }
+
     fn details_frame_with(
         bp: &mut BigPicture, ctx: &egui::Context,
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
@@ -13557,16 +13603,25 @@ mod w41_network_settings_tests {
             }
         }
         let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let visit = network_details_visit(bp);
+        let opened = bp.settings.network_details.opened_at();
+        assert!(network_details_open(bp) && opened.is_some());
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             if covered { ui.disable(); }
             if !covered {
-                bp.focus.begin(ui, None, true);
+                // This helper paints a cache receipt, not a fresh A. A true
+                // press here would activate the real selected Back row and
+                // close the visit even on a successful read-only projection.
+                bp.focus.begin(ui, None, false);
                 apply_network_transition_focus(bp);
             }
             assert!(network_details_open(bp));
             draw(bp, &*ui, screen);
         });
         textures.finish(&mut output);
+        assert!(network_details_open(bp), "passive receipt paint must not navigate");
+        assert_eq!(network_details_visit(bp), visit);
+        assert_eq!(bp.settings.network_details.opened_at(), opened);
         let mut text = Vec::new();
         output.shapes.iter().for_each(|shape| collect(&shape.shape, &mut text));
         text
@@ -13637,7 +13692,7 @@ mod w41_network_settings_tests {
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
                 bp.open(Page::Settings, 1.0);
                 bp.settings.section = INTERNET;
-                assert!(enter_network_details(&mut bp));
+                open_projected_details_fixture(&mut bp, &ctx, &mut textures);
                 let opened = bp.settings.network_details.opened_at().unwrap();
 
                 let mut a = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
@@ -13664,7 +13719,7 @@ mod w41_network_settings_tests {
                 assert!(matches!(bp.settings.network_transition_focus, Some((id, _))
                     if id == network_details::entry_id()));
 
-                assert!(enter_network_details(&mut bp));
+                open_projected_details_fixture(&mut bp, &ctx, &mut textures);
                 let reopened = bp.settings.network_details.opened_at().unwrap();
                 assert!(reopened >= opened);
                 let early = projected_details_frame(
@@ -13954,7 +14009,7 @@ mod w41_network_settings_tests {
                 bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
                 bp.open(Page::Settings, 1.0);
                 bp.settings.section = INTERNET;
-                assert!(enter_network_details(&mut bp));
+                open_projected_details_fixture(&mut bp, &ctx, &mut textures);
                 let opened = bp.settings.network_details.opened_at().unwrap();
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 let (monitor, start) = {
@@ -14001,6 +14056,96 @@ mod w41_network_settings_tests {
                 }
             });
         }
+    }
+
+    // Explicit user operations use separate real input frames. The neutral
+    // painter must never turn a receipt into a second Back or re-open, while
+    // a new A still activates the actual fully visible Back row.
+    #[test]
+    fn m35b_network_details_neutral_receipts_and_explicit_back_keep_visit_proof() {
+        use net_diag::{ScopedWifiReadback, WifiReachability::Portal};
+        let ctx = egui::Context::default();
+        ::ui::install_fonts(&ctx);
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.open(Page::Settings, 1.0);
+        bp.settings.section = INTERNET;
+        bp.settings.last_row_index = Some(0);
+        bp.scroller("rows").pos = 31.0;
+        bp.scroller("rows").target = 48.0;
+        open_projected_details_fixture(&mut bp, &ctx, &mut textures);
+        let opened = bp.settings.network_details.opened_at().unwrap();
+        let visit = network_details_visit(&bp);
+        let mut sample = net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+        sample.network.detail.dns = vec!["192.0.2.53".into()];
+        let current = (sample.clone(), opened + Duration::from_micros(1));
+        let fresh = ScopedWifiReadback::for_visit(Some(&current), opened).expect("strictly post-open");
+        for covered in [false, true, false] {
+            let detail = projected_details_frame(&mut bp, &ctx, &mut textures, covered,
+                Wifi::Connected, false, Some(fresh), None).join("
+");
+            assert!(detail.contains("192.0.2.53"));
+            assert!(detail.contains(default_network_details::wifi_reachability_label(Portal)));
+            assert_eq!(bp.settings.network_details.opened_at(), Some(opened));
+        }
+        assert_eq!(bp.focus.current, Some(network_details::back_id()));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1080.0, 1770.0));
+        let projected = project_scoped_network_details(Wifi::Connected, false, Some(fresh),
+            false, Some([(None, false), (None, false)]));
+        let mut closes = 0;
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            if network_details_open(&bp) {
+                assert_eq!(bp.focus.current, Some(network_details::back_id()));
+                draw_projected_network_details(&mut bp, ui, screen, 12.0, 1.0, &projected, None, None);
+                if !network_details_open(&bp) { closes += 1; }
+            }
+        });
+        textures.finish(&mut output);
+        assert_eq!(closes, 1, "actual Back row activation must close exactly one layer");
+        assert!(!network_details_open(&bp));
+        assert_eq!(bp.page(), Page::Settings);
+        assert_eq!(network_details_visit(&bp), visit);
+        assert!(bp.settings.network_details.opened_at().is_none());
+        assert_eq!((bp.scroller("rows").pos, bp.scroller("rows").target), (31.0,48.0));
+        let entry = network_details::entry_id();
+        let row = Rect::from_min_size(pos2(220.0,100.0), vec2(380.0,64.0));
+        // A same-return input is still owned by the child; the existing
+        // transition drains it before the root row gets its live geometry.
+        let mut stale_activated = false;
+        let mut returned = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+            ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, true);
+            apply_network_transition_focus(&mut bp);
+            stale_activated |= bp.focus.item(ui, entry, row, screen, Place::Bar).activated;
+        });
+        textures.finish(&mut returned);
+        assert!(!stale_activated && !network_details_open(&bp));
+        assert_eq!(bp.focus.current,Some(entry));
+
+        open_projected_details_fixture(&mut bp,&ctx,&mut textures);
+        let reopened = bp.settings.network_details.opened_at().unwrap();
+        assert!(reopened >= opened);
+        // No sleep or wall-clock assumption: exact boundary/earlier samples
+        // are stale even if their delivery happens on a new visible visit.
+        let stale = (sample.clone(), reopened);
+        let late = ScopedWifiReadback::for_visit(Some(&stale), reopened);
+        assert!(late.is_none());
+        let expired = projected_details_frame(&mut bp,&ctx,&mut textures,false,
+            Wifi::Connected,false,late,None).join("
+");
+        assert!(!expired.contains("192.0.2.53"));
+        let new = (sample, reopened + Duration::from_micros(1));
+        let valid = ScopedWifiReadback::for_visit(Some(&new), reopened);
+        assert!(valid.is_some());
+        assert!(projected_details_frame(&mut bp,&ctx,&mut textures,false,
+            Wifi::Connected,false,valid,None).join("
+").contains("192.0.2.53"));
+        assert!(close_network_details(&mut bp));
+        assert!(!close_network_details(&mut bp), "duplicate close cannot pop another owner");
+        assert_eq!(bp.page(),Page::Settings);
     }
 
     #[test]
