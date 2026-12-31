@@ -12688,10 +12688,16 @@ pub(super) fn page(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, top: f32, id: Ap
                 let live=!draft.changed() && review.native_scope.as_ref()
                     .is_some_and(|id_scope|client::pads::native_binding_written(id,id_scope,source));
                 let label=draft.status_label(live);
-                let banner=command_editor::layout_status_banner(ui.painter(),f.view,f.pad,s,&label,f.t.text);
-                let (title,rows,selected_row)=draft.options();
-                let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
+                let critical=draft.critical_status_label();
+                let (mut title,mut rows,mut selected_row)=draft.options();
+                let banner=command_editor::layout_status_banner_with_priority(ui.painter(),f.view,f.pad,s,&label,
+                    critical.as_deref().map(|status|(status,title)),f.t.text);
                 let actual_pass=ui.ctx().current_pass_index()==0 && !ui.ctx().will_discard();
+                if draft.observe_status_layout(banner.compact,actual_pass) {
+                    (title,rows,selected_row)=draft.options();
+                }
+                let title=banner.dropdown_title(title);
+                let refs:Vec<_>=rows.iter().map(|(_,name)|name.as_str()).collect();
                 let (neutral,pass)=command_editor::raw_neutral(ui,pad_neutral);
                 let live_input=command_editor::raw_input_live(ui);
                 if actual_pass && !live_input{draft.retire_input();}
