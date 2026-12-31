@@ -1742,6 +1742,9 @@ pub(super) mod rail {
             (body_top, nav_area.height() - 8.0 * nav_scale)
         };
         let nsc = bp.scroller("nav");
+        // A directional edge may retarget and even finish the reveal below
+        // before rows are registered. Retain the aperture the user acted on.
+        let input_nav_pos = nsc.pos;
         if nav_active {
             nsc.target -= nav_wheel;
             if let Some((a, b)) = nav_reveal {
@@ -1872,7 +1875,10 @@ pub(super) mod rail {
                 // painted row in this pass. A scrollable fragment is reveal-only.
                 let right = right_source == Some(id) && hit.focused;
                 if hit.focused && (hit.activated || right) {
-                    if hit_clip.is_positive() && nav_child.is_enabled() && nav_child.is_visible()
+                    let input_row = crate::bigpicture::steam_ui::settings_paint::rail_row(
+                        rail, nav_top + (slot.top - input_nav_pos), slot.height);
+                    if launcher_hit_clip(input_row, nav_clip).is_positive()
+                        && hit_clip.is_positive() && nav_child.is_enabled() && nav_child.is_visible()
                         && crate::bigpicture::handoff::focused(nav_child.ctx())
                     {
                         enter_rows |= hit.activated;

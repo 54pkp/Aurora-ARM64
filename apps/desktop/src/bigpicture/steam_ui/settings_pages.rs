@@ -13595,64 +13595,71 @@ mod m29zm_reveal_tests {
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = crate::app::SteamApp::new(&cc, None);
         assert!(app.demo);
-        app.prefs.bigpicture_instant_menus = false;
         let mut now = 1.0;
-        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Russian] {
-            i18n::set_language(lang);
-            for scale in [1.42, 2.07] {
-                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 610.0));
-                let view = Rect::from_min_max(pos2(0.0, 55.0), pos2(1280.0, 550.0));
-                let layout = steam_settings_paint_layout(view, scale, true, None);
-                let h = layout.rail_row_height(1.0);
-                let (slots, _) = steam_theme_nav::layout_launcher_rail_rows(
-                    steam_theme_nav::launcher_rail_entries().map(|entry| gap1a::reference_slot(entry, true)),
-                    h, layout.rail_scale);
-                for section in [APPEARANCE, slots.iter().rev().find_map(|slot| slot.entry.section()).unwrap()] {
-                    let slot = slots.iter().find(|slot| slot.entry.section() == Some(section)).unwrap();
-                    let mut bp = BigPicture { active: true, ..Default::default() };
-                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
-                    bp.open_settings_at(section, now);
-                    let id = nav_id(section);
-                    let mut frame = |bp: &mut BigPicture, confirm: bool, right: bool| {
-                        now += 1.0/120.0;
-                        let mut accepted = (false,false);
-                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
-                            focused: true, time: Some(now), ..Default::default() }, |ui| {
-                            let mut actions = Vec::new();
-                            let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
-                                s: scale, view, pad: 24.0, now, x:false,y:false,lt:false,rt:false,
-                                lb:false,rb:false,start:false,stick_scroll:0.0 };
-                            let list = SettingsPageLayout::active_sections(bp, true, true);
-                            bp.focus.current = Some(id);
-                            bp.focus.begin(ui, right.then_some(Dir::Right), confirm);
-                            // The actual host restores the source before drawing on Right.
-                            if right { bp.focus.redirect_direction(id); }
-                            let (_,_,a,r) = gap1a::rail::draw(bp,ui,&f,Some(layout),layout.list.top(),
-                                &list,true,false,true,right.then_some(id));
-                            accepted = (a,r);
-                            bp.focus.end(&[id],id);
-                            assert!(actions.is_empty());
-                        });
-                        crate::test_textures::finish_frame(&ctx,&mut out);
-                        accepted
-                    };
-                    for (a,right) in [(true,false),(false,true),(true,true)] {
-                        // The earlier wheel left the still-focused category visibly clipped.
-                        bp.settings.nav_paused = Some(id);
-                        let offset = if section == APPEARANCE { slot.top + h * 0.8 }
-                            else { (slot.top - layout.list.height() + h * 0.4).max(0.0) };
-                        bp.scroller("nav").pos = offset;
-                        bp.scroller("nav").target = offset;
-                        frame(&mut bp,false,false);
-                        assert_eq!(frame(&mut bp,a,right),(false,false));
-                        assert_eq!(bp.settings.nav_paused,None);
-                        // The retarget must place its exact row inside the aperture.
-                        let target = bp.scroller("nav").target;
-                        bp.scroller("nav").pos = target;
-                        assert_eq!(frame(&mut bp,false,false),(false,false));
-                        let accepted = frame(&mut bp,a,right);
-                        assert!(accepted.0 || accepted.1, "fresh whole row edge: {section}");
-                        assert_eq!(bp.focus.current,Some(id));
+        for instant in [false, true] {
+            app.prefs.bigpicture_instant_menus = instant;
+            for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French, i18n::Lang::Russian] {
+                i18n::set_language(lang);
+                for scale in [1.42, 2.07] {
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 610.0));
+                    let view = Rect::from_min_max(pos2(0.0, 55.0), pos2(1280.0, 550.0));
+                    let layout = steam_settings_paint_layout(view, scale, true, None);
+                    let h = layout.rail_row_height(1.0);
+                    let (slots, _) = steam_theme_nav::layout_launcher_rail_rows(
+                        steam_theme_nav::launcher_rail_entries().map(|entry| gap1a::reference_slot(entry, true)),
+                        h, layout.rail_scale);
+                    for section in [APPEARANCE, slots.iter().rev().find_map(|slot| slot.entry.section()).unwrap()] {
+                        let slot = slots.iter().find(|slot| slot.entry.section() == Some(section)).unwrap();
+                        let mut bp = BigPicture { active: true, ..Default::default() };
+                        bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                        bp.open_settings_at(section, now);
+                        let id = nav_id(section);
+                        let mut frame = |bp: &mut BigPicture, confirm: bool, right: bool| {
+                            now += 1.0/120.0;
+                            let mut accepted = (false,false);
+                            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                                focused: true, time: Some(now), ..Default::default() }, |ui| {
+                                let mut actions = Vec::new();
+                                let f = Frame { app: &mut app, actions: &mut actions, t: ui::Theme::default(),
+                                    s: scale, view, pad: 24.0, now, x:false,y:false,lt:false,rt:false,
+                                    lb:false,rb:false,start:false,stick_scroll:0.0 };
+                                let list = SettingsPageLayout::active_sections(bp, true, true);
+                                bp.focus.current = Some(id);
+                                bp.focus.begin(ui, right.then_some(Dir::Right), confirm);
+                                // The actual host restores the source before drawing on Right.
+                                if right { bp.focus.redirect_direction(id); }
+                                let (_,_,a,r) = gap1a::rail::draw(bp,ui,&f,Some(layout),layout.list.top(),
+                                    &list,true,false,true,right.then_some(id));
+                                accepted = (a,r);
+                                bp.focus.end(&[id],id);
+                                assert!(actions.is_empty());
+                            });
+                            crate::test_textures::finish_frame(&ctx,&mut out);
+                            accepted
+                        };
+                        for (a,right) in [(true,false),(false,true),(true,true)] {
+                            // Register the previous focus geometry before positioning the
+                            // synthetic wheel. The incoming edge sees a real clipped row.
+                            frame(&mut bp,false,false);
+                            bp.settings.nav_paused = Some(id);
+                            let offset = if section == APPEARANCE { slot.top + h * 0.8 }
+                                else { (slot.top - layout.list.height() + h * 0.4).max(0.0) };
+                            bp.scroller("nav").pos = offset;
+                            bp.scroller("nav").target = offset;
+                            let prior = super::settings_paint::rail_row(
+                                layout.rail, layout.list.top() + (slot.top - offset), slot.height);
+                            assert!(prior.intersects(layout.list) && !layout.list.contains_rect(prior));
+                            assert_eq!(frame(&mut bp,a,right),(false,false),
+                                "clipped section {section}, instant={instant}, A={a}, Right={right}");
+                            assert_eq!(bp.settings.nav_paused,None);
+                            // The retarget must place its exact row inside the aperture.
+                            let target = bp.scroller("nav").target;
+                            bp.scroller("nav").pos = target;
+                            assert_eq!(frame(&mut bp,false,false),(false,false));
+                            let accepted = frame(&mut bp,a,right);
+                            assert!(accepted.0 || accepted.1, "fresh whole row edge: {section}");
+                            assert_eq!(bp.focus.current,Some(id));
+                        }
                     }
                 }
             }
