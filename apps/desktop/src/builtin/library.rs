@@ -4939,10 +4939,64 @@ fn m34f_steam_input_legacy_mirrors_keep_unrelated_settings_and_distinct_defaults
     assert_eq!(settings.app_overrides[&42],2);
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OfflineUpdatesIdentity {
+    owner: SteamId,
+    app: AppId,
+    login: u64,
+    epoch: u64,
+}
+
+#[cfg(test)]
+impl OfflineUpdatesIdentity {
+    fn read(state: &client::State, local: &local::LocalState, login: u64) -> Option<Self> {
+        const APP: AppId = 900_038_381;
+        if state.phase != client::state::Phase::LoggedIn || !state.online()
+            || state.steam_id != 42 || state.account != "properties-fixture"
+            || login != 1 || state.launch_epoch != 1
+            || !state.apps.as_ref().is_some_and(|apps| apps.len() == 1 && apps.get(&APP)
+                .is_some_and(|app| app.app_id == APP && app.kind == "game"
+                    && app.name == "Synthetic update target"))
+            || local.steam_root != std::path::Path::new(Library::OFFLINE_UPDATES_ROOT)
+            || !local.accounts.is_empty() || !local.libraries.is_empty()
+            || !local.games.is_empty() || !local.installations.is_empty()
+        {
+            return None;
+        }
+        Some(Self { owner: state.steam_id, app: APP, login, epoch: state.launch_epoch })
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfflineUpdatesLoadRejection {
+    Unbound, Replay, Identity, Decode, Snapshot, MissingGate, Event,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum OfflineUpdatesLoad {
+    #[default]
+    Ordinary,
+    Fresh,
+    Bound(OfflineUpdatesIdentity),
+    Loading(OfflineUpdatesIdentity),
+    Loaded(OfflineUpdatesIdentity),
+    Retired(OfflineUpdatesLoadRejection),
+}
+
 #[derive(Default)]
 pub struct Library {
     #[cfg(test)]
     offline_updates_fresh: bool,
+    // A consumed/retired offline fixture is *never* an ordinary Library.
+    #[cfg(test)]
+    offline_updates_load: OfflineUpdatesLoad,
+    // Optional in-memory refusal/counting probe for the two native load
+    // boundaries. The actual fixture route also guards these without a probe.
+    #[cfg(test)]
+    offline_updates_native_probe: Option<usize>,
     // A missing entry in a valid snapshot inherits On. A failed decode is
     // not an empty snapshot and cannot authorize a Properties write.
     overlay_source_invalid: bool,
@@ -5212,6 +5266,17 @@ impl Extension for Library {
     }
 
     fn on_event(&mut self, event: &client::Event, ctx: &mut Ctx) {
+        #[cfg(test)]
+        if self.retire_offline_updates_on_event(event, ctx) {
+            return;
+        }
+        // An explicitly injected refusal probe also prevents a real legacy
+        // event in the negative regression if routing ever regresses.
+        #[cfg(test)]
+        if let Some(attempts) = self.offline_updates_native_probe.as_mut() {
+            *attempts += 1;
+            return;
+        }
         if matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
             | client::Event::LoginFailed(_) | client::Event::ConnectionError { .. }) {
             self.shortcut_covers.bind(None);
@@ -6019,14 +6084,50 @@ impl Extension for Library {
     }
 
     fn load(&mut self, data: &str) {
+        // Before even the first legacy input bind, classify the explicit
+        // offline instance. Rejected/consumed markers cannot fall through to
+        // the ordinary load path, even on corrupt input.
+        #[cfg(test)]
+        let offline = match self.begin_offline_updates_load() {
+            Ok(identity) => identity,
+            Err(()) => return,
+        };
         let decoded = serde_json::from_str::<Saved>(data);
+        #[cfg(test)]
+        let offline_gate = if let Some(identity) = offline {
+            let Ok(saved) = decoded.as_ref() else {
+                self.overlay_source_invalid = true;
+                self.retire_offline_updates_load(OfflineUpdatesLoadRejection::Decode);
+                return;
+            };
+            if !Self::offline_updates_saved_matches(saved, identity) {
+                self.overlay_source_invalid = true;
+                self.retire_offline_updates_load(OfflineUpdatesLoadRejection::Snapshot);
+                return;
+            }
+            let gate = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates));
+            let Some(gate) = gate else {
+                self.retire_offline_updates_load(OfflineUpdatesLoadRejection::MissingGate);
+                return;
+            };
+            Some(gate)
+        } else { None };
         self.overlay_source_invalid = decoded.is_err();
         let saved = decoded.unwrap_or_default();
         self.tile = if saved.tile > 0.0 { saved.tile } else { 160.0 };
+        #[cfg(test)]
+        let gate = offline_gate.unwrap_or_else(|| self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates)).unwrap_or(false));
+        #[cfg(not(test))]
         let gate = self.flags.as_ref().and_then(|f| f.lock().ok().map(|f| f.auto_updates)).unwrap_or(false);
         self.restore_update_preferences(&saved, gate);
         let input_scope = self.steam_input_properties.scope;
-        self.bind_game_input(None);
+        #[cfg(test)]
+        let native_input = self.allow_load_native_effects(offline.is_none());
+        #[cfg(not(test))]
+        let native_input = true;
+        if native_input {
+            self.bind_game_input(None);
+        }
         self.games = saved.games;
         self.language_legacy.clear();
         #[cfg(not(test))]
@@ -6076,14 +6177,26 @@ impl Extension for Library {
             self.private_games_rev = self.private_games_rev.wrapping_add(1);
         }
         self.through_steam = saved.through_steam;
-        client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
-        self.sync_controller_overrides();
-        self.bind_game_input(input_scope);
-        if !self.overlay_source_invalid {
-            self.sync_overlay_overrides();
+        #[cfg(test)]
+        let native_publish = self.allow_load_native_effects(offline.is_none());
+        #[cfg(not(test))]
+        let native_publish = true;
+        if native_publish {
+            client::launch_through_steam(self.through_steam && !client::STANDALONE_ARM);
+            self.sync_controller_overrides();
+            self.bind_game_input(input_scope);
+            if !self.overlay_source_invalid {
+                self.sync_overlay_overrides();
+            }
+            self.sync_background_download_overrides();
         }
-        self.sync_background_download_overrides();
         self.shortcut_after_install = saved.pending_shortcuts;
+        #[cfg(test)]
+        if let Some(identity) = offline {
+            if self.offline_updates_load == OfflineUpdatesLoad::Loading(identity) {
+                self.offline_updates_load = OfflineUpdatesLoad::Loaded(identity);
+            }
+        }
     }
 }
 
@@ -6158,6 +6271,7 @@ impl Library {
         let gate = flags.lock().is_ok_and(|f| f.auto_updates);
         Self {
             offline_updates_fresh: true,
+            offline_updates_load: OfflineUpdatesLoad::Fresh,
             default_auto_updates: super::settings::inherited_update_default(gate, None),
             tile: 160.0, flags: Some(flags), ..Self::default()
         }
@@ -6175,23 +6289,21 @@ impl Library {
     pub(crate) fn bind_offline_updates(
         &mut self, state: &client::State, local: &local::LocalState, login: u64,
     ) -> Option<(client::Client, tokio::sync::mpsc::UnboundedReceiver<Command>)> {
-        const APP: AppId = 900_038_381;
+        if self.offline_updates_load != OfflineUpdatesLoad::Fresh {
+            if matches!(self.offline_updates_load, OfflineUpdatesLoad::Bound(_) | OfflineUpdatesLoad::Loading(_) | OfflineUpdatesLoad::Loaded(_)) {
+                self.retire_offline_updates_load(OfflineUpdatesLoadRejection::Replay);
+            }
+            return None;
+        }
         if !self.offline_updates_fresh || self.account.is_some() || !self.games.is_empty()
             || self.default_update_revision != 0 || self.auto_update_revision != 0
             || self.collections_rev != 0 || self.branch_store_dir.is_some()
-            || state.phase != client::state::Phase::LoggedIn || !state.online()
-            || state.steam_id != 42 || state.account != "properties-fixture"
-            || login != 1 || state.launch_epoch != 1
-            || !state.apps.as_ref().is_some_and(|apps| apps.len() == 1 && apps.get(&APP)
-                .is_some_and(|app| app.app_id == APP && app.kind == "game"
-                    && app.name == "Synthetic update target"))
-            || local.steam_root != std::path::Path::new(Self::OFFLINE_UPDATES_ROOT)
-            || !local.accounts.is_empty() || !local.libraries.is_empty()
-            || !local.games.is_empty() || !local.installations.is_empty()
         {
             return None;
         }
+        let identity = OfflineUpdatesIdentity::read(state, local, login)?;
         self.offline_updates_fresh = false;
+        self.offline_updates_load = OfflineUpdatesLoad::Bound(identity);
         self.account = Some(state.steam_id);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let client = client::Client::from_sender(tx);
@@ -6201,6 +6313,107 @@ impl Library {
         let ctx = Ctx::new(state, local, &theme, 1.0, &client, &mut registry, &mut actions);
         self.send_login_setup(&ctx, &state.steam_id);
         Some((client, rx))
+    }
+
+    #[cfg(test)]
+    fn retire_offline_updates_load(&mut self, reason: OfflineUpdatesLoadRejection) {
+        // The first meaningful refusal is observable. Ordinary instances may
+        // never be converted to an offline instance by this helper.
+        if !matches!(self.offline_updates_load, OfflineUpdatesLoad::Ordinary | OfflineUpdatesLoad::Retired(_)) {
+            self.offline_updates_fresh = false;
+            self.offline_updates_load = OfflineUpdatesLoad::Retired(reason);
+        }
+    }
+
+    #[cfg(test)]
+    fn begin_offline_updates_load(&mut self) -> Result<Option<OfflineUpdatesIdentity>, ()> {
+        use OfflineUpdatesLoad as Load;
+        use OfflineUpdatesLoadRejection as Refusal;
+        match self.offline_updates_load {
+            Load::Ordinary => Ok(None),
+            Load::Fresh => {
+                self.retire_offline_updates_load(Refusal::Unbound);
+                Err(())
+            }
+            Load::Loading(_) | Load::Loaded(_) => {
+                self.retire_offline_updates_load(Refusal::Replay);
+                Err(())
+            }
+            Load::Retired(_) => Err(()),
+            Load::Bound(identity) => {
+                // Here load only has self/data: observe actual lifecycle events
+                // in on_event, and require the caller to deliver them before
+                // load. It cannot independently observe a silent State change.
+                if self.account != Some(identity.owner) || identity.owner != 42
+                    || identity.app != 900_038_381 || identity.login != 1 || identity.epoch != 1
+                    || self.offline_updates_fresh || !self.games.is_empty()
+                    || self.default_update_revision != 0 || self.auto_update_revision != 0
+                    || self.collections_rev != 0 || self.branch_store_dir.is_some()
+                    || !self.branch_memory_store.is_empty() || self.rt.is_some()
+                    || self.egui.is_some() || self.steam_input_properties.scope.is_some()
+                {
+                    self.retire_offline_updates_load(Refusal::Identity);
+                    Err(())
+                } else {
+                    // Reserve the one load before decoding/applying anything.
+                    self.offline_updates_load = Load::Loading(identity);
+                    Ok(Some(identity))
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn offline_updates_saved_matches(saved: &Saved, identity: OfflineUpdatesIdentity) -> bool {
+        // Exact original per-game fixture + existing legacy inherited-default
+        // and tile decoding, not an alternate policy deserializer. Reject any
+        // additional persisted resource/owner/settings payload before applying.
+        let expected = Saved {
+            tile: saved.tile,
+            default_auto_updates: saved.default_auto_updates,
+            games: [(identity.app, GameSettings {
+                auto_update: 1, background: 2, ..Default::default()
+            })].into_iter().collect(),
+            ..Default::default()
+        };
+        serde_json::to_value(saved).ok().zip(serde_json::to_value(expected).ok())
+            .is_some_and(|(actual, expected)| actual == expected)
+    }
+
+    #[cfg(test)]
+    fn retire_offline_updates_on_event(&mut self, event: &client::Event, ctx: &Ctx) -> bool {
+        use OfflineUpdatesLoad as Load;
+        if self.offline_updates_load == Load::Ordinary {
+            return false;
+        }
+        let changed_scope = match self.offline_updates_load {
+            Load::Bound(identity) | Load::Loading(identity) | Load::Loaded(identity) =>
+                OfflineUpdatesIdentity::read(ctx.state, ctx.local, identity.login) != Some(identity),
+            _ => false,
+        };
+        let lifecycle = matches!(event, client::Event::LoggedIn { .. } | client::Event::LoggedOut { .. }
+            | client::Event::LaunchEpoch { .. } | client::Event::Link(_)
+            | client::Event::Connecting | client::Event::ConnectingScoped { .. }
+            | client::Event::ConnectionError { .. } | client::Event::ConnectionErrorScoped { .. }
+            | client::Event::LoginCancelled | client::Event::LoginFailed(_));
+        if lifecycle || changed_scope {
+            self.retire_offline_updates_load(OfflineUpdatesLoadRejection::Event);
+        }
+        // Offline fixture events cannot enter any legacy external-effect
+        // handler. Setup is the original send_login_setup with private sender.
+        true
+    }
+
+    #[cfg(test)]
+    fn allow_load_native_effects(&mut self, ordinary: bool) -> bool {
+        if !ordinary {
+            return false;
+        }
+        if let Some(attempts) = self.offline_updates_native_probe.as_mut() {
+            *attempts += 1;
+            return false;
+        }
+        true
     }
 
     /// Tell the client where Steam's `userdata` is and which games have
@@ -14182,6 +14395,217 @@ mod m39o_offline_updates_seed_tests {
                 if real_online_owner { true } else { !client::STANDALONE_ARM });
         }
         assert!(actions.is_empty());
+    }
+
+    fn original_updates_load() -> String {
+        format!(r#"{{"games":{{"{APP}":{{"auto_update":1,"background":2}}}}}}"#)
+    }
+
+    fn bound_load_fixture(lib: &mut Library, state: &client::State, local: &local::LocalState)
+        -> (client::Client, tokio::sync::mpsc::UnboundedReceiver<Command>)
+    {
+        lib.offline_updates_native_probe = Some(0);
+        let (client, mut rx) = lib.bind_offline_updates(state, local, 1).unwrap();
+        assert_setup(&mut rx, local, 42, true, true);
+        (client, rx)
+    }
+
+    fn assert_retired_without_load(lib: &Library, reason: OfflineUpdatesLoadRejection) {
+        assert_eq!(lib.offline_updates_load, OfflineUpdatesLoad::Retired(reason));
+        assert!(!lib.offline_updates_fresh && lib.games.is_empty());
+        assert_eq!((lib.default_update_revision, lib.auto_update_revision, lib.collections_rev), (0, 0, 0));
+        assert_eq!(lib.offline_updates_native_probe, Some(0));
+    }
+
+    #[test]
+    fn m39p_offline_updates_real_extension_load_and_replay() {
+        let state = identity();
+        let local = blank_local();
+        let mut lib = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+        let expected_identity = OfflineUpdatesIdentity::read(&state, &local, 1).unwrap();
+        assert_eq!(lib.offline_updates_load, OfflineUpdatesLoad::Bound(expected_identity));
+        let data = original_updates_load();
+        Extension::load(&mut lib, &data);
+        assert_eq!(lib.offline_updates_load, OfflineUpdatesLoad::Loaded(expected_identity));
+        assert_eq!(lib.offline_updates_native_probe, Some(0));
+        assert!(!lib.overlay_source_invalid);
+        assert_eq!(lib.tile, 160.0);
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP), Some(1));
+        assert_eq!(lib.game_auto_update_review(&state, 41, APP), None);
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP + 1), None);
+        let shown = lib.game_manage_snapshot(APP);
+        assert_eq!((shown.auto_update, shown.background), (1, 2));
+        assert!(lib.global_update_default_review().automatic);
+        assert_eq!((lib.default_update_revision, lib.auto_update_revision, lib.collections_rev), (1, 1, 1));
+        // Replay is not another decode/revision or a downgrade to normal load.
+        Extension::load(&mut lib, &data);
+        assert_eq!(lib.offline_updates_load, OfflineUpdatesLoad::Retired(OfflineUpdatesLoadRejection::Replay));
+        assert_eq!((lib.default_update_revision, lib.auto_update_revision, lib.collections_rev), (1, 1, 1));
+        assert_eq!(lib.game_auto_update_review(&state, 42, APP), Some(1));
+        assert_eq!(lib.game_manage_snapshot(APP).background, 2);
+        assert_eq!(lib.offline_updates_native_probe, Some(0));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn m39p_offline_updates_real_registry_load_save_and_replay() {
+        let state = identity();
+        let local = blank_local();
+        let mut lib = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+        let mut registry = extensions::Registry::default();
+        registry.register(lib);
+        registry.load("library", &original_updates_load());
+        // Actual Registry and Extension::save, with the original
+        // cfg(test) serialization path, in memory only.
+        let before = registry.save_all();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, "library");
+        let payload: Saved = serde_json::from_str(&before[0].1).unwrap();
+        assert_eq!(payload.games.len(), 1);
+        assert_eq!((payload.games[&APP].auto_update, payload.games[&APP].background), (1, 2));
+        assert_eq!(payload.default_auto_updates, Some(true));
+        registry.load("library", "malformed replay");
+        let after = registry.save_all();
+        assert_eq!(after.len(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&before[0].1).unwrap(),
+            serde_json::from_str::<serde_json::Value>(&after[0].1).unwrap());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn m39p_offline_updates_load_refuses_unbound_corrupt_wrong_policy_and_scope() {
+        use OfflineUpdatesLoadRejection as Refusal;
+        let state = identity();
+        let local = blank_local();
+        let data = original_updates_load();
+        let mut unbound = blank_library(true);
+        unbound.offline_updates_native_probe = Some(0);
+        Extension::load(&mut unbound, &data);
+        assert_retired_without_load(&unbound, Refusal::Unbound);
+        assert!(unbound.bind_offline_updates(&state, &local, 1).is_none());
+
+        let wrong_app = format!(r#"{{"games":{{"{}":{{"auto_update":1,"background":2}}}}}}"#, APP+1);
+        let wrong_policy = format!(r#"{{"games":{{"{APP}":{{"auto_update":2,"background":2}}}}}}"#);
+        let wrong_background = format!(r#"{{"games":{{"{APP}":{{"auto_update":1,"background":1}}}}}}"#);
+        let unexpected_native = format!(r#"{{"through_steam":true,"games":{{"{APP}":{{"auto_update":1,"background":2}}}}}}"#);
+        for (raw, reason) in [("bad synthetic json", Refusal::Decode), (wrong_app.as_str(), Refusal::Snapshot),
+            (wrong_policy.as_str(), Refusal::Snapshot), (wrong_background.as_str(), Refusal::Snapshot),
+            (unexpected_native.as_str(), Refusal::Snapshot)]
+        {
+            let mut lib = blank_library(true);
+            let (_client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+            Extension::load(&mut lib, raw);
+            assert_retired_without_load(&lib, reason);
+            assert!(lib.overlay_source_invalid);
+            Extension::load(&mut lib, &data);
+            assert_retired_without_load(&lib, reason);
+            assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+        }
+        let mut switched = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut switched, &state, &local);
+        switched.account = Some(43);
+        Extension::load(&mut switched, &data);
+        assert_retired_without_load(&switched, Refusal::Identity);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        let mut repeated = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut repeated, &state, &local);
+        assert!(repeated.bind_offline_updates(&state, &local, 1).is_none());
+        Extension::load(&mut repeated, &data);
+        assert_retired_without_load(&repeated, Refusal::Replay);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        let mut no_gate = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut no_gate, &state, &local);
+        no_gate.flags = None;
+        Extension::load(&mut no_gate, &data);
+        assert_retired_without_load(&no_gate, Refusal::MissingGate);
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // Only the admission helper handles a synthetic branch path. Never
+        // invoke a storage lookup to test its refusal.
+        let mut fake_path = blank_library(true);
+        let (_client, _rx) = bound_load_fixture(&mut fake_path, &state, &local);
+        fake_path.branch_store_dir = Some("synthetic-forbidden-path".into());
+        assert!(fake_path.begin_offline_updates_load().is_err());
+        assert_retired_without_load(&fake_path, Refusal::Identity);
+    }
+
+    #[test]
+    fn m39p_offline_updates_reconnect_retires_pending_load_before_legacy_event() {
+        let mut state = identity();
+        let local = blank_local();
+        let mut lib = blank_library(true);
+        let (client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+        let theme = Theme::default();
+        let mut registry = extensions::Registry::default();
+        let mut actions = Vec::new();
+        // Actual synthetic lifecycle event into the marked extension, with
+        // the refusal probe preventing any legacy event if routing regresses.
+        state.link = client::Link::Offline;
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            Extension::on_event(&mut lib, &client::Event::Link(client::Link::Offline), &mut ctx);
+        }
+        assert_retired_without_load(&lib, OfflineUpdatesLoadRejection::Event);
+        state.link = client::Link::Online;
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            Extension::on_event(&mut lib, &client::Event::Link(client::Link::Online), &mut ctx);
+            Extension::on_event(&mut lib, &client::Event::LaunchEpoch { owner: 42, epoch: 1 }, &mut ctx);
+        }
+        Extension::load(&mut lib, &original_updates_load());
+        assert_retired_without_load(&lib, OfflineUpdatesLoadRejection::Event);
+        assert!(actions.is_empty());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        // Same-owner generation change after a successful load still retires
+        // the offline route; the prior memory snapshot is not overwritten.
+        let mut loaded = blank_library(true);
+        let (client, mut rx) = bound_load_fixture(&mut loaded, &state, &local);
+        Extension::load(&mut loaded, &original_updates_load());
+        assert!(matches!(loaded.offline_updates_load, OfflineUpdatesLoad::Loaded(_)));
+        state.launch_epoch = 2;
+        {
+            let mut ctx = Ctx::new(&state, &local, &theme, 1.0, &client, &mut registry, &mut actions);
+            Extension::on_event(&mut loaded, &client::Event::LaunchEpoch { owner: 42, epoch: 2 }, &mut ctx);
+        }
+        Extension::load(&mut loaded, &original_updates_load());
+        assert_eq!(loaded.offline_updates_load, OfflineUpdatesLoad::Retired(OfflineUpdatesLoadRejection::Event));
+        assert_eq!((loaded.default_update_revision, loaded.auto_update_revision, loaded.collections_rev), (1, 1, 1));
+        assert_eq!((loaded.games[&APP].auto_update, loaded.games[&APP].background), (1, 2));
+        assert_eq!(loaded.offline_updates_native_probe, Some(0));
+        assert!(actions.is_empty());
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+    }
+
+    #[test]
+    fn m39p_offline_updates_legacy_default_and_ordinary_route_probe() {
+        let state = identity();
+        let local = blank_local();
+        let data = format!(r#"{{"tile":180,"default_auto_updates":false,"games":{{"{APP}":{{"auto_update":1,"background":2}}}}}}"#);
+        let mut lib = blank_library(true);
+        let (_client, mut rx) = bound_load_fixture(&mut lib, &state, &local);
+        Extension::load(&mut lib, &data);
+        assert_eq!(lib.tile, 180.0);
+        assert!(!lib.global_update_default_review().automatic);
+        assert_eq!((lib.default_update_revision, lib.auto_update_revision, lib.collections_rev), (1, 1, 1));
+        assert_eq!(lib.game_manage_snapshot(APP).background, 2);
+        assert_eq!(lib.offline_updates_native_probe, Some(0));
+        assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty)));
+
+        let mut ordinary = Library { offline_updates_native_probe: Some(0), ..Default::default() };
+        assert_eq!(ordinary.begin_offline_updates_load(), Ok(None));
+        // Both original native boundaries are independently refused by the
+        // explicit counter; ordinary loading is *not* classified as offline.
+        Extension::load(&mut ordinary, &data);
+        assert_eq!(ordinary.offline_updates_load, OfflineUpdatesLoad::Ordinary);
+        assert_eq!(ordinary.offline_updates_native_probe, Some(2));
+        assert_eq!(ordinary.tile, 180.0);
+        assert!(!ordinary.global_update_default_review().automatic);
+        assert_eq!((ordinary.games[&APP].auto_update, ordinary.games[&APP].background), (1, 2));
     }
 }
 
