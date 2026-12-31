@@ -2543,13 +2543,16 @@ fn first_inventory_visible(scope: &ScanScope) -> bool {
 fn current_storage_scan_scope(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
     now: Instant, refresh_mounts: bool) -> ScanScope
 {
+    storage_scan_scope_from_mounts(bp, f, storage_mounts(ctx, now, refresh_mounts))
+}
+
+fn storage_scan_scope_from_mounts(bp: &BigPicture, f: &Frame, mounts: Option<Arc<str>>) -> ScanScope {
     let mut libraries = storage_summaries(f);
     libraries.sort_by(|(a, _), (b, _)| a.cmp(b));
     ScanScope {
         visit: bp.page_since.to_bits(), owner: f.app.state.steam_id, login: f.app.state.launch_epoch,
         session_owner: crate::offline_ui::session_owner(&f.app.state), demo: f.app.demo,
-        inventory_rev: f.app.local_rev, libraries,
-        mounts: storage_mounts(ctx, now, refresh_mounts),
+        inventory_rev: f.app.local_rev, libraries, mounts,
     }
 }
 
@@ -2973,6 +2976,13 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     clear_storage_cards(ctx);
     clear_storage_first_cards(ctx);
     storage_details::clear_root_capacity(ctx);
+    if let Some(visit) = recorded_storage_visit(bp, f, ctx) {
+        // This alternate view never assembles the volume's actions/capacity
+        // rows, opens a copy, or consumes an install-drive preference edit.
+        // Use the same existing Storage receipt refresh, not a new scanner.
+        let state = update_storage_probe(bp, f, ctx, Instant::now());
+        return recorded_storage_rows(bp, f, ctx, visit, state);
+    }
     let _ = current_install_root_preference(bp, f, ctx);
     poll_install_drive_edit(bp, f, ctx);
     let now = Instant::now();
@@ -3066,6 +3076,308 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
                 else { t!("Scanning…").into() } });
     } else {
         append_storage_restore_row(&mut out, bp, f, selected);
+    }
+    // Independent presentation choice. Keep the volume tabs, volume sort,
+    // selected-drive actions and the existing storage/accounting flows.
+    let entry_at = out.iter().position(|r| matches!(r, Row::StorageTabs { .. }))
+        .map_or(0, |i| i + 1);
+    out.insert(entry_at, recorded_storage_entry(bp, f, ctx, false));
+    out
+}
+
+const RECORDED_STORAGE_ENTRY: &str = "storage-recorded-across-libraries";
+const RECORDED_STORAGE_LIMIT: usize = 24;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedRankCopy {
+    root: PathBuf,
+    bytes: u128,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RecordedRankApp {
+    app_id: model::AppId,
+    title: String,
+    bytes: u128,
+    copies: Vec<RecordedRankCopy>,
+}
+
+#[derive(Default)]
+struct RecordedStorageRank {
+    apps: Vec<RecordedRankApp>,
+    verified: usize,
+    expected: usize,
+    unresolved: usize,
+}
+
+fn recorded_storage_projection(
+    receipt: Instant, roots: &[PathBuf], entries: &[StorageEntry],
+    identities: &VolumeIdentities, readouts: &VolumeReadouts,
+) -> RecordedStorageRank {
+    let mut rank = RecordedStorageRank { expected: roots.len(), ..Default::default() };
+    let mut apps = std::collections::BTreeMap::<model::AppId, RecordedRankApp>::new();
+    // Stable name and per-copy ordering are independent of input row order.
+    let mut ordered: Vec<_> = roots.iter().collect();
+    ordered.sort();
+    for (i, root) in ordered.iter().enumerate() {
+        if i > 0 && ordered[i - 1] == *root { continue; }
+        if roots.iter().filter(|other| *other == *root).count() != 1 { continue; }
+        let mut rows = entries.iter().filter(|entry| &entry.path == *root);
+        let Some(entry) = rows.next().filter(|_| rows.next().is_none()) else { continue; };
+        let Some(mount) = identities.get(*root) else { continue; };
+        // Two names for one physical root are an ambiguous copy cohort,
+        // not two installations. Windows may lack dev/inode, so canonical
+        // identity is independently necessary.
+        if identities.iter().any(|(other, proof)| other != *root
+            && (proof.canonical == mount.canonical
+                || (mount.inode != 0 && proof.inode == mount.inode && proof.dev == mount.dev)))
+        {
+            continue;
+        }
+        let key = storage_details::VolumeKey { root: (*root).clone(), mount: mount.clone(), receipt };
+        let Some(sample) = sampled_volume_readout(readouts, receipt, &key) else { continue; };
+        if !sample.app_usage_complete || sample.usage.categories.is_none()
+            || entry.breakdown.library != entry.path
+        {
+            continue;
+        }
+        // A complete physical volume can share its capacity across distinct
+        // roots. Do NOT create the legacy free-space/action sentinel on
+        // secondary roots: use the existing pure accounted-inventory gate.
+        let Some((games, _omitted)) = storage_top_apps::accounted_detail_games(entry, true) else { continue; };
+        if entry.breakdown.games_bytes > 0 && entry.cached_copies.is_empty() {
+            // Without recorded game inventory, no total can be asserted.
+            // Physical bytes can also include runtimes; don't guess which
+            // bytes belong to missing app copies and don't import runtimes.
+            continue;
+        }
+        if entry.breakdown.games_bytes == 0 && !entry.cached_copies.is_empty() {
+            // A cached manifest is not proof that a now-empty exact root has
+            // those games. The shared projector deliberately withholds them.
+            rank.unresolved = rank.unresolved.saturating_add(entry.cached_copies.len());
+        }
+        rank.verified += 1;
+        // Index this immutable root's recorded copies once. Reject a
+        // crossed directory or lexical parent before claiming any of its
+        // bytes, without checking filesystem paths or rescanning per app.
+        let mut valid_paths = std::collections::BTreeMap::<model::AppId, bool>::new();
+        for copy in &entry.cached_copies {
+            let valid = copy.install_dir != entry.path && copy.install_dir.starts_with(&entry.path)
+                && !copy.install_dir.components().any(|part| matches!(part, std::path::Component::ParentDir));
+            valid_paths.entry(copy.app_id).and_modify(|all| *all &= valid).or_insert(valid);
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for game in games {
+            if valid_paths.get(&game.app_id) != Some(&true) || !seen.insert(game.app_id) { continue; }
+            let app = apps.entry(game.app_id).or_insert_with(|| RecordedRankApp {
+                app_id: game.app_id, title: game.name.clone(), bytes: 0, copies: Vec::new(),
+            });
+            app.bytes = app.bytes.saturating_add(game.bytes);
+            app.copies.push(RecordedRankCopy { root: entry.path.clone(), bytes: game.bytes });
+        }
+        if entry.breakdown.games_bytes > 0 {
+            // Identical repeated records were deduplicated by the shared
+            // projector. Only missing distinct IDs (including conflicts or
+            // invalid identities) make the displayed rank incomplete.
+            rank.unresolved = rank.unresolved.saturating_add(valid_paths.len().saturating_sub(seen.len()));
+        }
+    }
+    rank.apps = apps.into_values().collect();
+    rank.apps.sort_by(|a,b| b.bytes.cmp(&a.bytes).then(a.app_id.cmp(&b.app_id)));
+    rank.apps.truncate(RECORDED_STORAGE_LIMIT);
+    rank
+}
+
+#[derive(Clone)]
+struct RecordedStorageVisit {
+    scope: storage_details::StorageRootFocusScope,
+    frame: u64,
+    selected_app: Option<model::AppId>,
+    opener_scroll: (f32, f32),
+    // The current row receipt only authorizes expanding a text readout.
+    presented: Option<(Instant, Vec<model::AppId>)>,
+}
+
+fn recorded_storage_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-storage-recorded-rank-visit", ctx.viewport_id()))
+}
+fn recorded_storage_row(key: &str) -> Id { Id::unique(("bp-set-row", STORAGE, key)) }
+fn recorded_storage_app_key(id: model::AppId) -> String { format!("storage-recorded-rank-app-{id}") }
+
+fn recorded_storage_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordedStorageVisit> {
+    let key = recorded_storage_key(ctx);
+    let scope = storage_volume_visit(bp, f, ctx);
+    let frame = ctx.cumulative_frame_nr();
+    ctx.data_mut(|d| {
+        let mut visit = d.get_temp::<RecordedStorageVisit>(key)?;
+        if visit.scope != scope || (frame != visit.frame && frame != visit.frame.wrapping_add(1)) {
+            d.remove::<RecordedStorageVisit>(key);
+            return None;
+        }
+        visit.frame = frame;
+        d.insert_temp(key, visit.clone());
+        Some(visit)
+    })
+}
+
+fn recorded_storage_control_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
+    scope: storage_details::StorageRootFocusScope) -> bool
+{
+    bp.page() == Page::Settings && bp.settings.section == STORAGE
+        && !f.app.exiting && !bp.in_game()
+        && bp.settings.storage_detail_parent.is_none() && !settings_dropdown_visible(bp)
+        && !bp.pin_modal_open() && !bp.is_lock_screen_active() && !bp.cloud_conflict.is_open()
+        && !bp.launch_dialog && bp.menu.is_none() && bp.quick_access.is_none()
+        && bp.game_gear_menu.is_none() && crate::bigpicture::handoff::focused(ctx)
+        && ctx.current_pass_index() == 0 && !ctx.will_discard()
+        && storage_volume_visit(bp, f, ctx) == scope
+}
+
+fn recorded_storage_entry(bp: &BigPicture, f: &Frame, ctx: &egui::Context, open: bool) -> Row {
+    let scope = storage_volume_visit(bp, f, ctx);
+    let title = if open { format!("{} · {}", t!("Back"), t!("Recorded across libraries")) }
+        else { format!("{} · {}", t!("Recorded across libraries"), t!("Read-only")) };
+    action_row(RECORDED_STORAGE_ENTRY, if open { icons::ARROW_LEFT } else { icons::INFO }, &title,
+        act(move |bp, f, ctx| {
+            if !recorded_storage_control_current(bp, f, ctx, scope) { return; }
+            let key = recorded_storage_key(ctx);
+            let current = recorded_storage_visit(bp, f, ctx);
+            if current.is_some() != open { return; } // stale toggle closure
+            // Do not leave a preference write waiting behind a read-only view.
+            let edit_key = install_drive_edit_key(ctx);
+            if !open && ctx.data(|d| d.get_temp::<InstallDriveEdit>(edit_key)).is_some() { return; }
+            if let Some(visit) = current {
+                ctx.data_mut(|d| d.remove::<RecordedStorageVisit>(key));
+                bp.scroller("rows").pos = visit.opener_scroll.0;
+                bp.scroller("rows").target = visit.opener_scroll.1;
+            } else {
+                let scroll = *bp.scroller("rows");
+                let visit = RecordedStorageVisit {
+                    scope, frame: ctx.cumulative_frame_nr(), selected_app: None,
+                    opener_scroll: (scroll.pos, scroll.target), presented: None,
+                };
+                ctx.data_mut(|d| d.insert_temp(key, visit));
+                bp.scroller("rows").pos = 0.0;
+                bp.scroller("rows").target = 0.0;
+            }
+            let focus = recorded_storage_row(RECORDED_STORAGE_ENTRY);
+            bp.focus.take_press();
+            bp.focus.retire_drawer_pointer_for_repaint();
+            bp.focus.redirect_direction(focus);
+            bp.preferred = Some(focus);
+            bp.settings.last_focus = Some(focus);
+            ctx.request_repaint();
+        }))
+}
+
+fn current_recorded_storage_rank(bp: &BigPicture, f: &Frame, ctx: &egui::Context)
+    -> Option<(Instant, RecordedStorageRank)>
+{
+    let now = Instant::now();
+    let (receipt, entries) = usable_storage_cache(&bp.settings, &f.app.local.libraries, now)?;
+    let state = storage_probe_state(ctx)?;
+    // Consume the observation already made by this frame's Storage host.
+    // An absent/aged mount receipt is not permission to start a fresh
+    // filesystem operation from the ranking view.
+    let (_, mounts) = ctx.data(|d| d.get_temp::<(Instant, Option<Arc<str>>)>(Id::unique(STORAGE_MOUNTS)))
+        .filter(|(at, _)| now.checked_duration_since(*at).is_some_and(|age| age < MOUNT_CHECK_INTERVAL))?;
+    let expected = storage_scan_scope_from_mounts(bp, f, mounts);
+    let scan = state.lock().unwrap_or_else(|e| e.into_inner());
+    let ProbePhase::Ready { identities, readouts, .. } = &scan.phase else { return None; };
+    if expected.mounts.is_none() || !same_receipt_scope(&scan.scope, &expected, receipt, scan.ticket) {
+        return None;
+    }
+    Some((receipt, recorded_storage_projection(receipt, &f.app.local.libraries, entries, identities, readouts)))
+}
+
+fn recorded_storage_rows(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context,
+    mut visit: RecordedStorageVisit, state: RootStorageState) -> Vec<Row>
+{
+    let mut out = vec![recorded_storage_entry(bp, f, ctx, true),
+        Row::Info { label: t!("Recorded across libraries").into(), value: t!("Read-only").into() }];
+    let key = recorded_storage_key(ctx);
+    // A preview/retained refresh is useful for the volume labels but is
+    // never a current aggregate receipt. No stale totals survive this view.
+    let current = if matches!(state, RootStorageState::Ready | RootStorageState::Empty) {
+        current_recorded_storage_rank(bp, f, ctx)
+    } else { None };
+    visit.presented = current.as_ref().map(|(receipt, rank)| (*receipt,
+        rank.apps.iter().map(|a| a.app_id).collect()));
+    let selection_gone = visit.selected_app.is_some_and(|id|
+        visit.presented.as_ref().is_none_or(|(_, ids)| !ids.contains(&id)));
+    if selection_gone { visit.selected_app = None; }
+    if bp.focus.current.is_some_and(|focus| {
+        // The previous selection may be lost without a surviving AppID.
+        // On disappearance the only guaranteed live read-only row is Back.
+        let old = ctx.data(|d| d.get_temp::<RecordedStorageVisit>(key));
+        old.and_then(|v| v.presented).is_some_and(|(_, ids)| ids.iter().any(|&id|
+            recorded_storage_row(&recorded_storage_app_key(id)) == focus
+            && visit.presented.as_ref().is_none_or(|(_, current)| !current.contains(&id))))
+    }) {
+        bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
+        let focus = recorded_storage_row(RECORDED_STORAGE_ENTRY);
+        bp.focus.redirect_direction(focus);
+        bp.settings.last_focus = Some(focus);
+    }
+    ctx.data_mut(|d| d.insert_temp(key, visit.clone()));
+
+    let Some((receipt, rank)) = current else {
+        let status = if matches!(state, RootStorageState::Scanning | RootStorageState::Refreshing | RootStorageState::Preview) {
+            t!("Scanning…")
+        } else { t!("Unavailable") };
+        out.push(Row::Info { label: t!("Recorded across libraries").into(), value: status.into() });
+        return out;
+    };
+    let complete = rank.verified == rank.expected && rank.unresolved == 0;
+    out.push(Row::Info { label: t!("Library folders").into(), value: format!("{}/{}{}",
+        rank.verified, rank.expected, if complete { String::new() }
+            else { format!(" · {}", t!("Scan incomplete")) }) });
+    if rank.unresolved != 0 {
+        out.push(Row::Info { label: t!("Duplicate or unknown entries").into(), value: rank.unresolved.to_string() });
+    }
+    if rank.apps.is_empty() {
+        out.push(Row::Info { label: t!("Recorded across libraries").into(),
+            value: if complete { t!("None found") } else { t!("Unknown") }.into() });
+    }
+    let titles = storage_top_apps::VolumeTitles::current(&f.app.state, bp.is_steam_skin() && !f.app.demo);
+    for mut app in rank.apps {
+        titles.apply(app.app_id, &mut app.title);
+        let id = app.app_id;
+        let scope = visit.scope;
+        let expanded = visit.selected_app == Some(id);
+        // Keep both recorded quantity and incomplete-coverage warning
+        // ahead of a potentially long/elided localized app title, even
+        // when the overall list heading has scrolled away.
+        let title = if complete { app.title } else { format!("{} · {}", t!("Scan incomplete"), app.title) };
+        let label = format!("{} · {}: {} · {}",
+            storage_top_apps::recorded_bytes_label(app.bytes), t!("Copies"), app.copies.len(), title);
+        let row_key = recorded_storage_app_key(id);
+        out.push(Row::Button {
+            key: row_key.clone(), icon: icons::INFO, label, danger: false, checked: expanded,
+            act: act(move |bp, f, ctx| {
+                if !recorded_storage_control_current(bp, f, ctx, scope) { return; }
+                let Some(mut visit) = recorded_storage_visit(bp, f, ctx) else { return; };
+                if visit.presented.as_ref().is_none_or(|(at, ids)| *at != receipt || !ids.contains(&id))
+                    || (visit.selected_app == Some(id)) != expanded { return; }
+                // Expansion only displays the per-root recorded sizes below;
+                // there is no root/copy action and no mutable storage grant.
+                visit.selected_app = (!expanded).then_some(id);
+                let visit_key = recorded_storage_key(ctx);
+                ctx.data_mut(|d| d.insert_temp(visit_key, visit));
+                let focus = recorded_storage_row(&recorded_storage_app_key(id));
+                bp.focus.take_press();
+                bp.focus.redirect_direction(focus);
+                bp.settings.last_focus = Some(focus);
+                ctx.request_repaint();
+            }),
+        });
+        if expanded {
+            for copy in app.copies {
+                out.push(Row::Info { label: copy.root.display().to_string(),
+                    value: storage_top_apps::recorded_bytes_label(copy.bytes) });
+            }
+        }
     }
     out
 }
@@ -7367,6 +7679,308 @@ mod volume_snapshot_tests {
                 }, retained: None, first: FirstVolumeProbe::new(at),
             })));
         });
+    }
+
+    #[test]
+    fn w53_storage_rows_recorded_cross_library_rank_is_read_only_and_receipt_bound() {
+        if !w53_storage_fixture("w53_storage_rows_recorded_cross_library_rank_is_read_only_and_receipt_bound") { return; }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        let init = egui::Context::default();
+        let mut app = crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(init), None);
+        assert!(app.demo && app.local.games.is_empty(), "fixture cannot spawn real Storage workers");
+        app.state.phase = client::state::Phase::LoggedIn;
+        app.state.account = "synthetic-owner".into();
+        app.state.steam_id = 71;
+        app.state.launch_epoch = 37;
+        app.local_rev = 1;
+        let roots = [PathBuf::from("/fixture/a/SteamLibrary"), PathBuf::from("/fixture/b/SteamLibrary")];
+        app.local.libraries = roots.to_vec();
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (scale, screen_w) in [(1.0, 1280.0), (1.42, 740.0), (1.5, 530.0)] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
+                    ui::install_fonts_with(&ctx, false);
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let mut bp = BigPicture::default();
+                    bp.open_settings_at(STORAGE, 1.0);
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                    bp.sync_skin_with_ctx(&ctx);
+                    let screen = Rect::from_min_size(pos2(0.0,0.0), egui::vec2(screen_w,1000.0));
+                    let title = if lang == i18n::Lang::English { "Synthetic long title ".repeat(8) }
+                        else { "\u{6E38}\u{620F}\u{7684}\u{957F}\u{672C}\u{5730}\u{5316}\u{6807}\u{9898}".repeat(9) };
+                    let make = |root: &PathBuf, copies: &[(model::AppId,u64)], primary:bool| {
+                        let mut e = entry(root);
+                        e.breakdown.library = root.clone();
+                        e.breakdown.games_bytes = copies.iter().map(|(_,bytes)| *bytes).sum();
+                        e.free_bytes = primary.then_some(500);
+                        e.breakdown.free_space_bytes = e.free_bytes;
+                        e.mount_summary.total_bytes = 1000;
+                        e.cached_copies = copies.iter().map(|(id,bytes)| storage_details::CachedCopy {
+                            app_id:*id, base_bytes:*bytes,
+                            name:if *id==42 { title.clone() } else { format!("App {id}") },
+                            install_dir:root.join(format!("steamapps/common/{id}")),
+                        }).collect();
+                        e
+                    };
+                    let a = make(&roots[0], &[(42,60),(7,100)], true);
+                    let b = make(&roots[1], &[(42,70),(99,130)], false);
+                    let entries = vec![a.clone(), b.clone()];
+                    let usage = VolumeStorageUsage {
+                        capacity: local::storage_breakdown::VolumeCapacity::measured(1000,500),
+                        categories:Some(local::storage_breakdown::VolumeCategoryTotals { games:360,
+                            dlc:Some(0), ..Default::default() }),
+                    };
+
+                    // Only in-memory roots/mounts. The injected mount cache
+                    // is always younger than the normal mount refresh guard.
+                    // No storage path exists, is opened, mounted or scanned.
+                    let keys = |at| {
+                        let a = w53_storage_key(&roots[0], at, 100);
+                        let mut b = w53_storage_key(&roots[1], at, 200);
+                        b.mount.mount = a.mount.mount.clone(); // same physical volume, different exact root
+                        [a,b]
+                    };
+                    let seed = |bp:&mut BigPicture, app:&crate::app::SteamApp, entries:Vec<StorageEntry>,
+                        at:Instant, identities:VolumeIdentities, phase:ProbePhase, retained:Option<RetainedVolume>,
+                        cache:bool| {
+                        let scope_mounts:Arc<str> = Arc::from("synthetic mount receipt");
+                        let mut libraries = app.local.libraries.iter().cloned().map(|r|(r,Default::default()))
+                            .collect::<Vec<_>>();
+                        libraries.sort_by(|(a,_),(b,_)|a.cmp(b));
+                        let scope=ScanScope { visit:bp.page_since.to_bits(), owner:app.state.steam_id,
+                            login:app.state.launch_epoch, session_owner:crate::offline_ui::session_owner(&app.state),
+                            demo:app.demo, inventory_rev:app.local_rev, libraries, mounts:Some(scope_mounts.clone()) };
+                        // The synthetic Ready phase independently owns its
+                        // identities. Non-ready phases cannot inherit them.
+                        if let ProbePhase::Ready { identities: received,.. } = &phase { assert_eq!(received,&identities); }
+                        bp.settings.storage_cache = cache.then_some((at, entries,0));
+                        ctx.data_mut(|d| {
+                            d.insert_temp(Id::unique(STORAGE_MOUNTS),(Instant::now(),Some(scope_mounts)));
+                            d.insert_temp(Id::unique(STORAGE_SCAN),Arc::new(Mutex::new(StorageProbe {
+                                scope, ticket:at, phase, retained, first:FirstVolumeProbe::new(at),
+                            })));
+                        });
+                    };
+                    let make_ready = |at, variant| {
+                        let [ka,kb] = keys(at);
+                        let mut identities=VolumeIdentities::from([(ka.root.clone(),ka.mount.clone()),(kb.root.clone(),kb.mount.clone())]);
+                        let mut readouts=std::collections::BTreeMap::from([
+                            (ka.root.clone(),AccountedVolume { mount:ka.mount, usage, app_usage_complete:true,
+                                media_owner:None, media_agreement:None, runtimes:Arc::from([]) }),
+                            (kb.root.clone(),AccountedVolume { mount:kb.mount, usage, app_usage_complete:true,
+                                media_owner:None, media_agreement:None, runtimes:Arc::from([]) }),
+                        ]);
+                        match variant {
+                            1 => readouts.get_mut(&roots[1]).unwrap().app_usage_complete=false,
+                            2 => { readouts.remove(&roots[1]); },
+                            3 => identities.get_mut(&roots[1]).unwrap().inode+=1, // same path, stale prior mount sample
+                            4 => { let alias=identities[&roots[0]].clone(); identities.insert(roots[1].clone(),alias); },
+                            _ => (),
+                        }
+                        let readouts=Arc::new(readouts);
+                        (identities.clone(), ProbePhase::Ready { cache_size:None, identities,
+                            installable:Default::default(), readouts:readouts.clone() },readouts)
+                    };
+                    let mut draw = |bp:&mut BigPicture, app:&mut crate::app::SteamApp,
+                        click:Option<&str>| -> Vec<Row> {
+                        let mut rows=None;
+                        let mut actions=Vec::new();
+                        // Keep any otherwise expiring fixture mount cache
+                        // current without consulting a real mount table.
+                        ctx.data_mut(|d|d.insert_temp(Id::unique(STORAGE_MOUNTS),
+                            (Instant::now(), Some(Arc::<str>::from("synthetic mount receipt")))));
+                        let mut output=ctx.run_ui(egui::RawInput { screen_rect:Some(screen), focused:true,
+                            ..Default::default() }, |ui| {
+                            bp.focus.begin(ui,None,false);
+                            let mut f=Frame { app, actions:&mut actions, t:ui::Theme::default(), s:scale,
+                                view:screen,pad:20.0,now:1.0,x:false,y:false,lt:false,rt:false,
+                                lb:false,rb:false,start:false,stick_scroll:0.0 };
+                            let mut actual=storage_rows(bp,&mut f,ui.ctx());
+                            if let Some(id)=click {
+                                let requested=actual.iter().position(|r| matches!(r, Row::Button {key,..} if key==id));
+                                if let Some(index)=requested {
+                                    if let Row::Button {act:Act::Effect(effect),..}=actual.remove(index) {
+                                        effect(bp,&mut f,ui.ctx());
+                                    } else { panic!("rank interactions must be ordinary read-only effects"); }
+                                } else { panic!("missing actual rank control: {id}"); }
+                            }
+                            rows=Some(actual);
+                        });
+                        textures.finish(&mut output);
+                        assert!(actions.is_empty(), "the real fixture never submits disk or system actions");
+                        rows.unwrap()
+                    };
+                    let app42=recorded_storage_app_key(42);
+                    let app99=recorded_storage_app_key(99);
+                    let app7=recorded_storage_app_key(7);
+                    let ranked_keys=|rows:&[Row]| rows.iter().filter_map(|row|match row {
+                        Row::Button { key, act:Act::Effect(_),.. } if key.starts_with("storage-recorded-rank-app-")=>Some(key.clone()),
+                        _=>None,
+                    }).collect::<Vec<_>>();
+                    let label=|rows:&[Row],key:&str| rows.iter().find_map(|r|match r {
+                        Row::Button {key:k,label,..} if k==key=>Some(label.clone()), _=>None,
+                    }).unwrap();
+                    let has_info=|rows:&[Row],heading:&str,value:&str| rows.iter().any(|r|matches!(r,
+                        Row::Info {label,value:v} if label==heading && v.contains(value)));
+
+                    let at=Instant::now();
+                    let (identities,phase,readouts)=make_ready(at,0);
+                    let baseline=recorded_storage_projection(at,&roots,&entries,&identities,&readouts);
+                    assert_eq!(baseline.apps.iter().map(|a|(a.app_id,a.bytes,a.copies.len())).collect::<Vec<_>>(),
+                        [(42,130,2),(99,130,1),(7,100,1)]);
+                    seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
+                    let original=draw(&mut bp,&mut app,None);
+                    assert!(original.iter().any(|r|matches!(r,Row::StorageTabs {selected,..} if selected.root==roots[0])));
+                    assert!(original.iter().any(|r|matches!(r,Row::Button {act:Act::InspectStorageCopy(copy),..} if copy.app_id==42)));
+                    assert!(!original.iter().any(|r|matches!(r,Row::Button {act:Act::InspectStorageCopy(copy),..} if copy.app_id==99)));
+                    assert!(ranked_keys(&original).is_empty());
+                    bp.scroller("rows").pos=27.0;
+                    bp.scroller("rows").target=31.0;
+                    draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    let actual=draw(&mut bp,&mut app,None);
+                    assert_eq!(ranked_keys(&actual),[app42.clone(),app99.clone(),app7.clone()]);
+                    let shared=label(&actual,&app42);
+                    assert!(shared.starts_with(&format!("{} · {}: 2 · ",storage_top_apps::recorded_bytes_label(130),t!("Copies"))));
+                    assert!(shared.ends_with(&title));
+                    assert!(has_info(&actual,t!("Library folders"),"2/2"));
+                    assert!(actual.iter().all(|r|matches!(r,Row::Info{..}|Row::Button{act:Act::Effect(_),..})),
+                        "rank view has only textual expansions and Back, no capacity or disk actions");
+                    let projection=storage_details::StorageRootFocusRows::from_rows(&actual);
+                    let focus42=recorded_storage_row(&app42);
+                    assert!(projection.contains(focus42));
+                    draw(&mut bp,&mut app,Some(&app42));
+                    let detail=draw(&mut bp,&mut app,None);
+                    assert!(has_info(&detail,&roots[0].display().to_string(),&storage_top_apps::recorded_bytes_label(60)));
+                    assert!(has_info(&detail,&roots[1].display().to_string(),&storage_top_apps::recorded_bytes_label(70)));
+                    assert!(detail.iter().all(|r|matches!(r,Row::Info{..}|Row::Button{act:Act::Effect(_),..})));
+                    assert_eq!(bp.focus.current,Some(focus42));
+
+                    // No legacy action proof is granted to the complete
+                    // co-volume secondary root. Partial/missing/mismatched
+                    // current evidence on it cannot reuse its old bytes.
+                    for variant in [1,2,3] {
+                        let at=Instant::now();
+                        let (identities,phase,_)=make_ready(at,variant);
+                        seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
+                        let partial=draw(&mut bp,&mut app,None);
+                        assert_eq!(ranked_keys(&partial),[app7.clone(),app42.clone()]);
+                        assert!(label(&partial,&app42).starts_with(&format!("{} · {}: 1 · ",
+                            storage_top_apps::recorded_bytes_label(60),t!("Copies"))));
+                        assert!(has_info(&partial,t!("Library folders"),t!("Scan incomplete")));
+                        assert!(label(&partial,&app42).contains(t!("Scan incomplete")));
+                        assert!(has_info(&partial,t!("Library folders"),"1/2"));
+                        assert!(!partial.iter().any(|r|matches!(r,Row::Info {label,..} if label==&roots[1].display().to_string())));
+                        let next=storage_details::StorageRootFocusRows::from_rows(&partial);
+                        assert_eq!(next.focus_after_change(Some(&projection),Some(focus42)),Some(focus42));
+                    }
+
+                    // A completely observed secondary root can also have
+                    // an absent or contradictory inventory; neither counts.
+                    let mut missing=entries.clone();
+                    missing[1].cached_copies.clear();
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,missing,at,identities,phase,None,true);
+                    assert_eq!(ranked_keys(&draw(&mut bp,&mut app,None)),[app7.clone(),app42.clone()]);
+                    let mut conflicting=entries.clone();
+                    let mut conflict=conflicting[1].cached_copies[0].clone();
+                    conflict.base_bytes=700;
+                    conflicting[1].cached_copies.push(conflict);
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,conflicting,at,identities,phase,None,true);
+                    let conflict=draw(&mut bp,&mut app,None);
+                    assert_eq!(ranked_keys(&conflict),[app99.clone(),app7.clone(),app42.clone()]);
+                    assert!(has_info(&conflict,t!("Duplicate or unknown entries"),"1"));
+                    assert!(label(&conflict,&app42).starts_with(&format!("{} · {}: 1 · ",
+                        storage_top_apps::recorded_bytes_label(60),t!("Copies"))));
+                    let mut duplicated=entries.clone();
+                    let identical=duplicated[1].cached_copies[0].clone();
+                    duplicated[1].cached_copies.push(identical);
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,duplicated,at,identities,phase,None,true);
+                    let identical=draw(&mut bp,&mut app,None);
+                    assert_eq!(ranked_keys(&identical),[app42.clone(),app99.clone(),app7.clone()]);
+                    assert_eq!(label(&identical,&app42),shared);
+                    assert!(!has_info(&identical,t!("Library folders"),t!("Scan incomplete")));
+
+                    // Aliased root identity is never counted twice.
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,4);
+                    seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
+                    let alias=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&alias).is_empty());
+                    assert!(has_info(&alias,t!("Recorded across libraries"),t!("Unknown")));
+                    assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
+
+                    // While the actual host has a previous paint-only
+                    // receipt, the aggregate refuses it as an authority.
+                    let previous=Instant::now();
+                    let (old_ids,_,old_readouts)=make_ready(previous,0);
+                    let retained=RetainedVolume { receipt:previous, entries:Arc::new(entries.clone()),
+                        identities:old_ids,readouts:old_readouts };
+                    let (_tx,rx)=mpsc::channel::<ScanOutput>();
+                    seed(&mut bp,&app,entries.clone(),Instant::now(),Default::default(),
+                        ProbePhase::Scanning(rx),Some(retained),false);
+                    let scanning=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&scanning).is_empty());
+                    assert!(has_info(&scanning,t!("Recorded across libraries"),t!("Scanning…")));
+                    seed(&mut bp,&app,entries.clone(),Instant::now(),Default::default(),
+                        ProbePhase::Failed,None,false);
+                    let failed=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&failed).is_empty());
+                    assert!(has_info(&failed,t!("Recorded across libraries"),t!("Unavailable")));
+
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,entries.clone(),at,identities,phase,None,false);
+                    let missing_receipt=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&missing_receipt).is_empty());
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,vec![a.clone(),a.clone()],at,identities,phase,None,true);
+                    let duplicated_root=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&duplicated_root).is_empty(), "duplicate exact root cannot revive an old rank");
+
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    let empty=roots.iter().map(|root|make(root,&[],false)).collect();
+                    seed(&mut bp,&app,empty,at,identities,phase,None,true);
+                    let empty=draw(&mut bp,&mut app,None);
+                    assert!(has_info(&empty,t!("Recorded across libraries"),t!("None found")));
+                    assert!(ranked_keys(&empty).is_empty());
+
+                    let at=Instant::now();
+                    let (identities,phase,_)=make_ready(at,0);
+                    seed(&mut bp,&app,entries.clone(),at,identities,phase,None,true);
+                    let recovered=draw(&mut bp,&mut app,None);
+                    assert_eq!(ranked_keys(&recovered),[app42.clone(),app99.clone(),app7.clone()]);
+                    draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(27.0,31.0));
+                    assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
+                    let returned=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&returned).is_empty());
+                    assert!(returned.iter().any(|r|matches!(r,Row::StorageTabs {selected,..} if selected.root==roots[0])));
+
+                    // A new launch/owner is not the previous ranking visit.
+                    draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    app.state.launch_epoch=38;
+                    app.state.steam_id=72;
+                    let reentered=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&reentered).is_empty());
+                    let visit_key=recorded_storage_key(&ctx);
+                    assert!(ctx.data(|d|d.get_temp::<RecordedStorageVisit>(visit_key)).is_none());
+                    app.state.launch_epoch=37;
+                    app.state.steam_id=71;
+                }
+            });
+        }
+        println!("M29ZW_STORAGE_FIXTURE_DONE");
     }
 
     #[test]
