@@ -5323,13 +5323,70 @@ mod replay_host {
     pub(super) fn page() -> Box<BigPicture> {
         Box::default()
     }
+
+    // As in the power fixtures, pack the *unpolled* frame separately. The
+    // real value lives across the ready await in this pinned heap frame.
+    // No T-sized return value is passed to the caller that paints the scene.
+    #[inline(never)]
+    fn staged_frame<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut value = make();
+            std::future::ready(()).await;
+            visit(&mut value);
+        })
+    }
+
+    pub(super) fn boundary(stage: &str, point: &str) {
+        eprintln!("[notice-stage] {stage}:{point}");
+    }
+
+    pub(super) fn with_stage<T>(name: &str, make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        boundary(name, "begin");
+        let mut frame = staged_frame(make, |value| {
+            boundary(name, "ready");
+            visit(value);
+        });
+        // Only ready awaits: one poll, on the original test thread/stack.
+        assert!(frame.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+    }
+
+    pub(super) fn with_scene(
+        ctx: &egui::Context,
+        run: impl FnOnce(&mut crate::app::SteamApp, &mut BigPicture),
+    ) {
+        with_stage("host", || crate::app::SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None), |app| {
+            app.prefs.bigpicture_instant_menus = true;
+            with_stage("page", BigPicture::default, |bp| run(app, bp));
+        });
+    }
+
+    // The guard still owns the child's output and failures. Forward just
+    // the synthetic stage receipts on success so an exact replay can audit
+    // its boundaries and DONE cardinality without dumping arbitrary stderr.
+    pub(super) fn report_stages(out: &std::process::Output, done: &str) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let mut stages = stderr.lines().filter(|line| line.starts_with("[notice-stage] ")).peekable();
+        if stages.peek().is_some() {
+            for line in stages {
+                eprintln!("{line}");
+            }
+            let count = String::from_utf8_lossy(&out.stdout).matches(done).count();
+            eprintln!("[notice-stage] child_success={} done_count={count}", out.status.success());
+        }
+    }
 }
 
 #[cfg(test)]
 mod w53_m29i_keyboard_visit_tests {
     use super::*;
 
-    fn with_isolated_keyboard_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &std::path::Path)) {
+    fn with_isolated_keyboard_context(run: impl FnOnce(&egui::Context, &std::path::Path)) {
         const CHILD: &str = "AURORA_M29I_KEYBOARD_VISIT_FIXTURE";
         const DONE: &str = "m29i-keyboard-visit-fixture-finished";
         if std::env::var_os(CHILD).is_none() {
@@ -5347,17 +5404,40 @@ mod w53_m29i_keyboard_visit_tests {
             let out = cmd.output().expect("launch isolated keyboard fixture");
             let stdout = String::from_utf8_lossy(&out.stdout);
             assert!(out.status.success() && stdout.contains(DONE), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            super::replay_host::report_stages(&out, DONE);
             return;
         }
         let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
         let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("private preview profile");
         store::disable_for_preview().unwrap();
         let ctx = egui::Context::default();
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = super::replay_host::app(&cc);
-        app.prefs.bigpicture_instant_menus = true;
-        run(&ctx, &mut app, &dir);
+        run(&ctx, &dir);
         println!("{DONE}");
+    }
+
+    fn with_isolated_keyboard_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &std::path::Path)) {
+        with_isolated_keyboard_context(|ctx, dir| {
+            let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+            let mut app = super::replay_host::app(&cc);
+            app.prefs.bigpicture_instant_menus = true;
+            run(ctx, &mut app, dir);
+        });
+    }
+
+    fn with_keyboard_scene(
+        run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &mut BigPicture, &std::path::Path),
+    ) {
+        with_isolated_keyboard_context(|ctx, dir| {
+            super::replay_host::with_scene(ctx, |app, bp| run(ctx, app, bp, dir));
+        });
+    }
+
+    fn with_provider_scene(
+        run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &mut BigPicture, &mut BigPicture),
+    ) {
+        with_keyboard_scene(|ctx, app, bp, _| {
+            super::replay_host::with_stage("ingame", BigPicture::game_drawer, |ingame| run(ctx, app, bp, ingame));
+        });
     }
 
     fn take_trigger_row(rows: Vec<Row>) -> (bool, bool, String, Act) {
@@ -5406,12 +5486,11 @@ mod w53_m29i_keyboard_visit_tests {
     fn w53_position_settings_rows_conflict_reload_and_admit_only_fresh_input() {
         use OskPositionMode::{AutoAvoidFocus as A, DockBottom as B, DockTop as C};
         use OskPositionSurface::{Desktop, GameOverlay};
-        with_isolated_keyboard_host(|ctx, app, root| {
+        with_keyboard_scene(|ctx, app, mut bp, root| {
             let path = root.join("aurora").join(osk_prefs::OSK_PREFS_FILENAME);
             assert_eq!(OskPreferences::default_store_path().as_deref(), Some(path.as_path()));
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-            let mut bp = super::replay_host::page();
             bp.active = true;
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.open_settings_at(KEYBOARD, 1.0);
@@ -5440,10 +5519,12 @@ mod w53_m29i_keyboard_visit_tests {
                     let raw_input = || egui::RawInput { focused: true, screen_rect: Some(view), ..Default::default() };
                     let mut step = None;
                     let mut actions = Vec::new();
+                    if surface == Desktop { super::replay_host::boundary("first-frame", "begin"); }
                     let mut out = ctx.run_ui(raw_input(), |ui| {
                         step = Some(fresh(&mut bp, &mut make_frame(app, &mut actions, view, 1.0, 2.0), ui.ctx()));
                     });
                     crate::test_textures::finish_frame(ctx, &mut out);
+                    if surface == Desktop { super::replay_host::boundary("first-frame", "finished"); }
                     assert_eq!(bp.settings.osk_prefs, old);
                     std::fs::write(&path, &raw).unwrap();
                     let mut out = ctx.run_ui(raw_input(), |ui| {
@@ -5478,10 +5559,9 @@ mod w53_m29i_keyboard_visit_tests {
 
     #[test]
     fn w53_m29i_trigger_clicks_real_provider_availability_visit_and_readback() {
-        with_isolated_keyboard_host(|ctx, app, _dir| {
+        with_provider_scene(|ctx, app, mut bp, mut ingame| {
             let store_path = OskPreferences::default_store_path().expect("isolated store path");
             let view = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0));
-            let mut bp = super::replay_host::page();
             bp.active = true;
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
             bp.open_settings_at(KEYBOARD, 1.0);
@@ -5499,6 +5579,7 @@ mod w53_m29i_keyboard_visit_tests {
             // Demo mode: real provider exposes truthful disabled toggle and reason; no write.
             app.demo = true;
             app.exiting = false;
+            super::replay_host::boundary("first-frame", "begin");
             run_focused(ctx, true, &mut |ctx| {
                 let mut actions = Vec::new();
                 let mut f = make_frame(app, &mut actions, view, 1.0, 1.0);
@@ -5509,6 +5590,7 @@ mod w53_m29i_keyboard_visit_tests {
                 invoke_act(act, &mut bp, &mut f, ctx);
                 assert!(actions.is_empty());
             });
+            super::replay_host::boundary("first-frame", "finished");
             assert!(!store_path.exists() && bp.settings.osk_prefs == initial);
 
             // Exiting, non-native skin, in-game drawer, blocked modal, and hidden/unfocused states.
@@ -5531,7 +5613,6 @@ mod w53_m29i_keyboard_visit_tests {
             });
             bp.skin.set_skin(ActiveSkin::SteamGameMode);
 
-            let mut ingame = BigPicture::game_drawer();
             ingame.skin.set_skin(ActiveSkin::SteamGameMode);
             ingame.open_settings_at(KEYBOARD, 1.3);
             ingame.settings.osk_prefs_loaded = true;
@@ -5725,7 +5806,7 @@ mod w53_m29i_keyboard_visit_tests {
 mod w53_m29k_notify_policy_tests {
     use super::*;
 
-    fn with_isolated_notif_host(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp)) {
+    fn with_isolated_notif_scene(run: impl FnOnce(&egui::Context, &mut crate::app::SteamApp, &mut BigPicture)) {
         const CHILD: &str = "AURORA_M29K_NOTIFY_POLICY_FIXTURE";
         const DONE: &str = "m29k-notify-policy-fixture-finished";
         if std::env::var_os(CHILD).is_none() {
@@ -5749,6 +5830,7 @@ mod w53_m29k_notify_policy_tests {
                 "{stdout}\n{}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            super::replay_host::report_stages(&out, DONE);
             return;
         }
         let _profile = client::store::begin_demo_preview(std::env::args_os())
@@ -5759,10 +5841,7 @@ mod w53_m29k_notify_policy_tests {
         ctx.options_mut(|opts| opts.max_passes = 1.try_into().unwrap());
         ui::install_fonts(&ctx);
         paint::set_reduced_motion_ctx(&ctx, true);
-        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
-        let mut app = super::replay_host::app(&cc);
-        app.prefs.bigpicture_instant_menus = true;
-        run(&ctx, &mut app);
+        super::replay_host::with_scene(&ctx, |app, bp| run(&ctx, app, bp));
         println!("{DONE}");
     }
 
@@ -5825,12 +5904,11 @@ mod w53_m29k_notify_policy_tests {
 
     #[test]
     fn w53_schedule_row_reads_the_saved_value_after_qam_fault_and_recovery() {
-        with_isolated_notif_host(|ctx, app| {
+        with_isolated_notif_scene(|ctx, app, mut bp| {
             let root = client::store::preview_root().expect("disposable preview profile");
             assert_eq!(client::store::config_dir_for_read().as_path(), root);
             assert_eq!(client::store::config_dir().as_path(), root);
             let path = root.join(NOTIF_RULES_FILENAME);
-            let mut bp = super::replay_host::page();
             bp.active = true;
             apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(ctx);
@@ -5871,6 +5949,8 @@ mod w53_m29k_notify_policy_tests {
                         }
                         now += 0.25;
                         let raw = egui::RawInput { focused: true, time: Some(now), screen_rect: Some(view), ..Default::default() };
+                        let first_frame = phase == 0 && saved == PopupSchedule::Always;
+                        if first_frame { super::replay_host::boundary("first-frame", "begin"); }
                         let mut output = ctx.run_ui(raw, |ui| {
                             if phase == 1 {
                                 // One frame away from Notifications; the next entry must not reuse the read.
@@ -5912,6 +5992,7 @@ mod w53_m29k_notify_policy_tests {
                             ui.label(value);
                         });
                         textures.finish(&mut output);
+                        if first_frame { super::replay_host::boundary("first-frame", "finished"); }
                         if phase == 2 {
                             match saved {
                                 PopupSchedule::Always => assert!(!path.exists(), "inherited activation recreated missing file"),
@@ -5936,7 +6017,7 @@ mod w53_m29k_notify_policy_tests {
         use client::{Event, Link};
         use egui::{Modifiers, PointerButton, TouchDeviceId, TouchId, TouchPhase};
 
-        with_isolated_notif_host(|ctx, app| {
+        with_isolated_notif_scene(|ctx, app, mut bp| {
             let mut textures = crate::test_textures::FrameTextures::default();
             const OWNER: model::SteamId = 76561198000000077;
             const SHARED_TITLE: &str =
@@ -5982,7 +6063,6 @@ mod w53_m29k_notify_policy_tests {
 
             let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960.0, 600.0));
             let flags = AppFlags { toast_notifications: true, toast_messages: true, ..Default::default() };
-            let mut bp = super::replay_host::page();
             bp.active = true;
             apply_live_skin_with_path(ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
             bp.sync_skin_with_ctx(ctx);
@@ -6100,7 +6180,9 @@ mod w53_m29k_notify_policy_tests {
             };
 
             // Controller path selects AppId 1001.
+            super::replay_host::boundary("first-frame", "begin");
             assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, true, vec![], vec![]).0, None);
+            super::replay_host::boundary("first-frame", "finished");
             assert!(bp.settings.listed_dropdown.is_open());
             assert_eq!(drive_picker(&mut textures, &mut bp, app, screen, &mut now, false, vec![], vec![]).0, None);
             assert_eq!(
