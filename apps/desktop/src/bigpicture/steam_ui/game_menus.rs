@@ -3948,8 +3948,10 @@ struct PropertiesDropdownInput {
     // contact, never an activation edge or a stale logical option.
     retained_compat_row: Option<usize>,
     compat_wait_enter_up: bool,
-    // Separate from checked preference: an exact returning More row.
+    // Keep the exact More opener through any held contact and distinguish its
+    // first retained paint from the later independent activation edge.
     resolution_return_focus: Option<(Id, usize)>,
+    resolution_return_painted: bool,
 }
 
 impl PropertiesDropdownSession {
@@ -3984,8 +3986,11 @@ impl PropertiesDropdownSession {
         true
     }
 
-    fn finish_resolution_return_paint(&mut self, retained: bool) {
-        if retained { self.resolution_return_pending = false; }
+    fn finish_resolution_return_paint(&mut self, retained: bool, more_visible: bool) {
+        if retained && more_visible {
+            self.resolution_return_pending = false;
+            self.input.resolution_return_painted = true;
+        }
     }
 
     fn resolution_parent_current(&self, live: Option<Id>) -> bool {
@@ -4359,6 +4364,17 @@ fn properties_dropdown_pointer(ui: &Ui) -> (bool, bool, bool) {
     ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.primary_released()))
 }
 
+// During a Back/reflow, pointer activation can be fenced while the renderer
+// still registers the exact visible geometry. A logical ID or a prior egui
+// Response alone cannot prove that the returning More row was painted.
+fn painted_picker_return_row(ctx: &egui::Context, focus: &Focus, target: Id) -> Option<Rect> {
+    if focus.current != Some(target) { return None; }
+    let (rect, Place::Page) = focus.focused()? else { return None; };
+    let visible = focus.magnifier_focus_rect(ctx)?;
+    // Floating-point clipping can shave a subpixel at the scroll boundary.
+    (visible.is_positive() && visible.expand(0.01).contains_rect(rect)).then_some(visible)
+}
+
 // The existing scrollable renderer remains the only hit-test owner. This
 // gate owns just the confirmation edge, including the trailing Cancel row.
 #[allow(clippy::too_many_arguments)]
@@ -4409,8 +4425,14 @@ fn show_properties_adaptive_picker_impl(
         focus.by_pointer = false;
     }
     let prior = (0..=cancel).find(|&i| focus.current == Some(row_id(i)));
-    let ready = ready && !reset && !input.compat_wait_enter_up && prior.is_some();
-    if ready { input.resolution_return_focus = None; }
+    let returning = return_focus.is_some() && !input.resolution_return_painted;
+    let ready = ready && !reset && !input.compat_wait_enter_up && prior.is_some() && !returning;
+    if ready { input.resolution_return_focus = None; input.resolution_return_painted = false; }
+    if returning {
+        // Root already handled this physical Escape as child Back. If it reaches
+        // the shared picker it stamps the *parent* terminal and skips replay paint.
+        ui.input_mut(|i| { let modifiers = i.modifiers; i.consume_key(modifiers, egui::Key::Escape); });
+    }
     let retain = compat.and_then(|(_, row)| row).filter(|&i| {
         !ready && i < cancel && Some(i) == prior && focus.last_dir.is_none() && !focus.moved
     });
@@ -4453,8 +4475,8 @@ fn show_properties_adaptive_picker_impl(
         input.consume_primary_release(frame);
     }
     match outcome {
-        // ROOT already consumed the same Escape/Back before this fresh
-        // parent paint. The shared painter can still see its raw Escape.
+        // Invalid geometry or an inherited outside release cannot dismiss a
+        // parent whose opener is still awaiting a witnessed return paint.
         SpDropdownOutcome::Cancelled if return_focus.is_some() && !ready => {
             input.block_activation(frame);
             focus.current = Some(fallback);
@@ -5992,8 +6014,10 @@ fn w53_resolution_picker_more_back_restores_real_parent_more_row_before_next_bac
             assert!(!returning.resolution_parent_current(None));
             assert!(!returning.resolution_parent_current(Some(parent_witness.with("changed output"))));
             assert_eq!(returning.preference_key, sheet.preference_key);
-            returning.finish_resolution_return_paint(false);
-            assert!(returning.resolution_return_pending);
+            returning.finish_resolution_return_paint(false, true);
+            assert!(returning.resolution_return_pending, "a discarded paint cannot release Back");
+            returning.finish_resolution_return_paint(true, false);
+            assert!(returning.resolution_return_pending, "a logical target without its real row cannot release Back");
             let events = if route == 1 { vec![Event::Key {
                 key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE,
             }] } else { vec![] };
@@ -6005,15 +6029,34 @@ fn w53_resolution_picker_more_back_restores_real_parent_more_row_before_next_bac
                 bp.focus.begin(ui, None, true); // inherited A is not a choice
                 outcome = Some(show_properties_adaptive_picker(ui, &mut bp.focus, screen, picker_id,
                     Menu::Resolution, &labels, chosen, scale, t!("Maximum game resolution"), &mut returning.input));
-                row = ui.ctx().read_response(picker_id.with(more_row)).map(|r| r.interact_rect);
-                returning.finish_resolution_return_paint(!ui.ctx().will_discard());
+                row = painted_picker_return_row(ui.ctx(), &bp.focus, picker_id.with(more_row));
+                returning.finish_resolution_return_paint(!ui.ctx().will_discard(), row.is_some());
             });
             textures.finish(&mut out);
             assert_eq!(outcome, Some(SpDropdownOutcome::Open));
             assert_eq!(bp.focus.current, Some(picker_id.with(more_row)));
-            assert!(row.is_some_and(|r| r.is_positive() && screen.intersect(r).is_positive()),
-                "the More control belongs to the actual returning picker");
+            assert!(row.is_some_and(|r| r.is_positive() && screen.contains_rect(r)),
+                "the actual returning picker shows the complete More row");
+            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.job.text.as_str() == labels[more_row])), "the actual More caption is painted");
             assert!(!returning.resolution_return_pending);
+            // The return itself is not a click. On a separate neutral frame the
+            // same real picker row must also be hit-testable, with no selection.
+            let mut acknowledged = None;
+            let mut hit = None;
+            let mut next = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() }, |ui| {
+                returning.last_frame = ui.ctx().cumulative_frame_nr();
+                bp.focus.begin(ui, None, false);
+                acknowledged = Some(show_properties_adaptive_picker(ui, &mut bp.focus, screen, picker_id,
+                    Menu::Resolution, &labels, chosen, scale, t!("Maximum game resolution"), &mut returning.input));
+                let target = picker_id.with(more_row);
+                hit = ui.ctx().read_response(target).filter(|_| bp.focus.exists(target)).map(|r|r.interact_rect);
+            });
+            textures.finish(&mut next);
+            assert_eq!(acknowledged, Some(SpDropdownOutcome::Open));
+            assert_eq!(bp.focus.current, Some(picker_id.with(more_row)));
+            assert!(hit.is_some_and(|r| r.is_positive() && screen.contains_rect(r)),
+                "the More control belongs to the actual returning picker");
             ctx.data_mut(|d| d.insert_temp(properties_dropdown_key(), returning));
             assert!(dismiss_properties_dropdown_on_back(&mut bp, &ctx, Some(owner)),
                 "next independent Back closes the ordinary parent list");
@@ -11979,6 +12022,7 @@ fn draw_properties_inner(
                 _ => None,
             }
         } else { None };
+        let mut returned_more_visible = false;
         let outcome = if let Some((_,choice)) = sheet.steam_input_pending {
             // The passive parent still shows the last confirmed option. No row
             // or held A/touch can start another write while the stage is open.
@@ -11998,10 +12042,14 @@ fn draw_properties_inner(
                 bp.focus.take_press();
                 bp.focus.retire_drawer_pointer_for_repaint();
             }
-            show_properties_adaptive_picker(
+            let result = show_properties_adaptive_picker(
                 ui, &mut bp.focus, orig_view, picker_id,
                 menu, &options, (selected < options.len()).then_some(selected), s, dd_title, &mut sheet.input,
-            )
+            );
+            if sheet.resolution_return_pending && resolution_more_item == Some(true) {
+                returned_more_visible = painted_picker_return_row(ui.ctx(), &bp.focus, picker_id.with(choices.len())).is_some();
+            }
+            result
         } else {
             let (down, pressed, released) = properties_dropdown_pointer(ui);
             let (ready, reset) = sheet.observe(signature, frame, down || released, pressed);
@@ -12047,9 +12095,9 @@ fn draw_properties_inner(
                 other => other,
             }
         };
-        // A retained pass must actually paint its new parent before a later B
-        // can leave the entire dropdown. Discarded passes keep the fence.
-        sheet.finish_resolution_return_paint(ui.ctx().current_pass_index() == 0 && !ui.ctx().will_discard());
+        // No user input is admitted by a replay pass. It may, however, be the
+        // retained paint that finally presented the exact verified More row.
+        sheet.finish_resolution_return_paint(!ui.ctx().will_discard(), returned_more_visible);
         let mut dismiss = false;
         let mut open_language_review = false;
         match outcome {
@@ -15260,9 +15308,12 @@ mod tests {
                     state.apply(&Event::Link(Link::Online));
                     state.apply(&Event::LaunchEpoch{owner:7,epoch});
                     state.apply(&Event::Apps(vec![model::OwnedApp{app_id:42,kind:"game".into(),..Default::default()}]));
-                    state.apply(&Event::CurrentCatalogLicense(CurrentCatalogLicense {
-                        owner:7,epoch,turn:1,apps:Some(std::sync::Arc::new([42_u32].into_iter().collect())),
-                    }));
+                    let receipt = |apps| Event::CurrentCatalogLicense(CurrentCatalogLicense {
+                        owner:7,epoch,turn:1,apps,
+                    });
+                    state.apply(&receipt(None));
+                    state.apply(&receipt(Some(std::sync::Arc::new([42_u32].into_iter().collect()))));
+                    assert!(state.has_current_catalog_license(42));
                     state
                 };
                 let mut state=fixture(9);
@@ -15372,13 +15423,20 @@ mod tests {
                     model::OwnedApp { app_id: 100, kind: "dlc".into(), parent: Some(42), ..Default::default() },
                     model::OwnedApp { app_id: 101, kind: "dlc".into(), parent: Some(42), ..Default::default() },
                 ]));
-                let receipt = |owner, epoch, turn, apps: &[AppId]| Event::CurrentCatalogLicense(
+                let receipt = |owner, epoch, turn, apps: Option<&[AppId]>| Event::CurrentCatalogLicense(
                     CurrentCatalogLicense {
                         owner, epoch, turn,
-                        apps: Some(std::sync::Arc::new(apps.iter().copied().collect())),
+                        apps: apps.map(|ids| std::sync::Arc::new(ids.iter().copied().collect())),
                     },
                 );
-                state.apply(&receipt(7, 9, 1, &[42, 100, 101]));
+                let licensed: &[AppId] = &[42, 100, 101];
+                state.apply(&receipt(7, 9, 1, Some(licensed)));
+                assert!(!state.has_current_catalog_license(42), "unsolicited names cannot authorize a write");
+                state.apply(&receipt(7, 9, 1, None));
+                state.apply(&receipt(7, 8, 1, Some(licensed)));
+                assert!(!state.has_current_catalog_license(42), "an older epoch cannot complete this read");
+                state.apply(&receipt(7, 9, 1, Some(licensed)));
+                assert!(licensed.iter().all(|&id| state.has_current_catalog_license(id)));
                 let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
                 let client = client::Client::from_sender(tx);
 
@@ -16382,7 +16440,12 @@ mod tests {
                         let slot = Id::unique(("w13-private-beta", (
                             owner, epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch,
                         )));
-                        let row = |name| ctx.read_response(slot.with(name)).map(|r| r.interact_rect);
+                        // egui may return the preceding pass's response for a retired widget.
+                        // Only this paint's registered row can own a new Check or editor gesture.
+                        let row = |name| {
+                            let id = slot.with(name);
+                            ctx.read_response(id).filter(|_| bp.focus.exists(id)).map(|r| r.interact_rect)
+                        };
                         let editing = private_beta_editor_active(bp, &ctx, Some(owner), epoch);
                         let unavailable = collect_text_strings(&out.shapes)
                             .iter().any(|line| line.contains(unavailable));
@@ -16443,6 +16506,12 @@ mod tests {
                         "only the fresh complete Check reaches the isolated client");
                     assert!(tick(app, &mut bp, scroll, 1.42, vec![]).1.is_none(),
                         "the submitted draft is consumed once");
+                    let field_id = Id::unique(("w13-private-beta", (app.state.steam_id,
+                        app.state.launch_epoch, id, bp.page_since.to_bits(), bp.page_focus_epoch))).with("field");
+                    assert_eq!(bp.focus.current, Some(field_id), "local dispatch rejection restores its field");
+                    tick(app, &mut bp, scroll, 1.42, vec![button(point, true)]);
+                    let (_, check, editing, unavailable) = tick(app, &mut bp, scroll, 1.42, vec![button(point, false)]);
+                    assert!(check.is_none() && !editing && unavailable, "a repeat on the spent Check is inert");
                     while let Ok(command) = rx.try_recv() {
                         assert!(!matches!(command, Command::CheckAppBeta(_)),
                             "there is no Engine transport in this fixture");
@@ -16633,10 +16702,9 @@ mod tests {
                         screen_rect: Some(screen), time: Some(now), focused: true,
                         events, ..Default::default()
                     };
-                    if !disk {
-                        input.viewports.entry(egui::ViewportId::ROOT).or_default()
-                            .native_pixels_per_point = Some(scale);
-                    }
+                    let viewport = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+                    viewport.focused = Some(true);
+                    if !disk { viewport.native_pixels_per_point = Some(scale); }
                     let mut out = ctx.run_ui(input, |ui| {
                         bp.focus.begin(ui, None, accept);
                         let mut actions = Vec::new();
@@ -16670,8 +16738,12 @@ mod tests {
                 tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
                 assert_eq!(bp.manage.installed_build.0, 17);
                 assert_eq!(bp.manage.installed_depots.len(), 30);
-                bp.manage.property_tab = GamePropertiesTab::Dlc;
+                // Use the live controller rail, not a tab flag that its focused General row can undo.
+                assert!(bp.focus.exists(GamePropertiesTab::Dlc.id()));
+                bp.focus.current = Some(GamePropertiesTab::Dlc.id());
+                bp.focus.by_pointer = false;
                 tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
+                assert_eq!(bp.manage.property_tab, GamePropertiesTab::Dlc);
                 if disk {
                     dlc_view::set_disk_sort_for_fixture(&ctx);
                 } else {
@@ -16679,7 +16751,9 @@ mod tests {
                 }
                 bp.focus.current = Some(first_key);
                 let (row, _, overflow) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
-                assert!(overflow && row.height() <= view.height(), "{lang:?}: real long card needs fitting");
+                assert_eq!(bp.focus.current, Some(first_key), "{lang:?}: real DLC child owns focus");
+                assert!(bp.focus.exists(first_key) && bp.manage.dlc_draft.is_some());
+                assert!(overflow && row.is_positive() && row.height() <= view.height(), "{lang:?}: real long card needs fitting");
                 scroll.pos = (scroll.pos + row.top() - view.top() - 12.0).max(0.0);
                 scroll.target = scroll.pos;
                 let (row, _, _) = tick(app, &mut bp, &mut scroll, false, 0.0, vec![]);
@@ -19780,7 +19854,10 @@ mod tests {
         model.private = Some(true);
         let manage = gear_rows_for_language(&model, Manage, zh);
         assert_eq!(manage[0].label, "从隐藏中删除");
-        assert_eq!(manage[1].label, "取消私密标记");
+        assert_eq!(manage[1].key, "private");
+        assert_eq!(manage[1].label, "本机隐私: 开");
+        assert_ne!(manage[1].label, "取消私密标记", "a local flag is not a Steam account write");
+        assert_eq!(manage[1].checked, Some(true));
         assert!(manage.iter().find(|r| r.key == "uninstall").unwrap().danger);
         model.can_manage_local_collections = false;
         let readonly = gear_rows_for_language(&model, AddToCollection, zh);
@@ -22150,11 +22227,20 @@ mod tests {
                 let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
                 let ready = AccountPrivacyStatus::Ready { private: true, dlc: 1, mixed: false };
                 let restricted = AccountPrivacyStatus::Unavailable;
-                for (local, projection) in [
-                    (false, None), // offline/local only
-                    (false, Some((ready, 3, true))),
-                    (true, Some((restricted, 4, false))),
+                for (has_host, local, projection) in [
+                    (false, false, None), // offline/local only
+                    (false, true, Some((ready, 3, true))), // projection without a host is not authority
+                    (true, false, Some((ready, 3, true))),
+                    (true, true, Some((ready, 3, true))),
+                    (true, false, Some((restricted, 4, false))),
+                    (true, true, Some((restricted, 4, false))),
                 ] {
+                    model.host = has_host.then(|| GearHostModel {
+                        state: GearHostState::Unavailable, primary: None, show_primary: false, can_uninstall: false,
+                        receipt: GearHostReceipt { key: Id::new("w53-local-privacy-host"),
+                            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                            volume: None },
+                    });
                     model.private = Some(local);
                     let label = gear_local_privacy_label(local, lang);
                     let state_label = if local { t!("On", @lang lang) } else { t!("Off", @lang lang) };
@@ -22189,11 +22275,11 @@ mod tests {
                     assert_eq!(local_row.label, label);
                     assert_eq!(local_row.checked, Some(local));
                     let account = rows.rows.iter().find(|row| row.key == "account_privacy");
-                    assert_eq!(account.is_some(), projection.is_some());
+                    assert_eq!(account.is_some(), has_host && projection.is_some());
                     if let Some(account) = account {
                         assert!(account.label.starts_with(t!("Steam game privacy", @lang lang)));
                         assert!(account.checked.is_none());
-                        assert_eq!(account.unavailable, local);
+                        assert_eq!(account.unavailable, !projection.unwrap().2);
                     }
 
                     assert_eq!(frame(&mut state, true).0, (Some(GameGearAction::TogglePrivate(model.app_id)), true));
