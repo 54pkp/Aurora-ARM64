@@ -3343,6 +3343,151 @@ impl RunningDrawerChild {
     }
 }
 
+/// Independent, presentation-only bookmark for the idle native Media row.
+/// Unlike RunningDrawerReturn this owns no running-game/card authority.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[derive(Clone)]
+struct IdleMediaReturn {
+    source: MenuParentScope,
+    epochs: (u64, u64),
+    last_frame: u64,
+    tab: Tab,
+    stack: Vec<Page>,
+    parent_focus: Option<Id>,
+    scroll: f32,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+impl IdleMediaReturn {
+    fn key() -> Id {
+        // One context bookmark lets a competing viewport retire it, rather
+        // than leave an unobserved per-viewport ticket for a later ABA.
+        Id::unique("idle-media-drawer-return")
+    }
+
+    fn observed_contiguously(&self, frame: u64) -> bool {
+        frame.checked_sub(self.last_frame).is_some_and(|gap| gap <= 1)
+    }
+
+    fn child_surface(&self) -> super::PictureSurface {
+        if self.source.surface == super::PictureSurface::Drawer {
+            super::PictureSurface::Pages
+        } else { self.source.surface }
+    }
+
+    fn child_current(&self, bp: &BigPicture) -> bool {
+        bp.surface == self.child_surface() && bp.tab == self.tab
+            && bp.page_focus_epoch == self.source.menu.page.wrapping_add(1)
+            && bp.stack.len() == self.stack.len() + 1 && bp.stack.starts_with(&self.stack)
+            && bp.stack.last() == Some(&Page::Media(0))
+    }
+
+    fn returned_to_source(&self, bp: &BigPicture) -> bool {
+        bp.slide < 0.0 && bp.surface == self.child_surface() && bp.tab == self.tab
+            && bp.page_focus_epoch == self.source.menu.page.wrapping_add(2) && bp.stack == self.stack
+    }
+
+    fn identity_current(&self, live: steam_ui::main_menu::MainMenuScope,
+        epochs: (u64, u64), viewport: egui::ViewportId) -> bool {
+        self.source.menu.owner != 0 && self.source.menu.login != 0
+            && self.source.menu.account.is_some() && self.epochs == epochs
+            && self.source.viewport == viewport
+            && self.source.menu == steam_ui::main_menu::MainMenuScope {
+                page: self.source.menu.page, ..live
+            }
+    }
+
+    fn make_menu(&self, now: f64, parent: MenuParentScope) -> Menu {
+        let mut menu = Menu::new(now);
+        menu.parent_scope = Some(parent);
+        menu.parent_focus = self.parent_focus;
+        menu.focus.current = Some(menu_id("media"));
+        menu.focus.by_pointer = false;
+        // Geometry may have changed while Media owned the surface. Reveal the
+        // same stable row using a sampled offset, not an old scroll target.
+        menu.focus.moved = true;
+        menu.scroll.pos = self.scroll;
+        menu.scroll.target = self.scroll;
+        menu.fence_after_back(true);
+        menu
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn idle_media_input_live(bp: &BigPicture, app: &super::SteamApp, ctx: &egui::Context) -> bool {
+    running_controller_input_live(bp, app, ctx) && !bp.in_game()
+        && app.state.phase == client::state::Phase::LoggedIn
+        && !app.state.playing.is_some_and(|id| id != 0) && app.state.launching.is_none()
+        && !app.login.cancelling && app.login.signing_in.is_none()
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn open_idle_media_drawer_child(menu: &Menu, bp: &mut BigPicture, ui: &Ui, f: &Frame, active: bool) -> bool {
+    let ctx = ui.ctx();
+    let key = IdleMediaReturn::key();
+    // A new actual menu intent cannot reuse an earlier idle Media bookmark.
+    ctx.data_mut(|data| data.remove::<IdleMediaReturn>(key));
+    let source = menu_parent_scope(bp, f, ctx);
+    let row = menu_id("media");
+    if !active || menu.view != View::Main || menu.closing.is_some() || menu.navigated
+        || menu.parent_retired || menu.parent_scope != Some(source)
+        || menu.focus.current != Some(row) || !menu.main_menu_selection.root_focus_known(row)
+        || !menu.scroll.pos.is_finite() || menu.scroll.pos < 0.0
+        || source.menu.owner == 0 || source.menu.login == 0 || source.menu.account.is_none()
+        || bp.page() == Page::Media(0) || !idle_media_input_live(bp, f.app, ctx)
+        || !ui.is_enabled() || !ui.is_visible() || ctx.current_pass_index() != 0 || ctx.will_discard()
+    { return false; }
+    let origin = IdleMediaReturn {
+        source, epochs: f.app.qam_identity_epochs(), last_frame: ctx.cumulative_frame_nr(),
+        tab: bp.tab, stack: bp.stack.clone(),
+        parent_focus: menu.parent_focus, scroll: menu.scroll.pos,
+    };
+    bp.open(Page::Media(0), f.now);
+    if origin.child_current(bp) {
+        ctx.data_mut(|data| data.insert_temp(key, origin));
+    }
+    ctx.request_repaint();
+    true
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn sync_idle_media_drawer_return(bp: &mut BigPicture, app: &super::SteamApp,
+    ctx: &egui::Context, now: f64) -> bool {
+    let key = IdleMediaReturn::key();
+    let Some(mut origin) = ctx.data(|data| data.get_temp::<IdleMediaReturn>(key)) else { return false; };
+    let frame = ctx.cumulative_frame_nr();
+    let live = main_menu_scope_for_app(bp, app);
+    let valid = bp.menu.is_none() && idle_media_input_live(bp, app, ctx)
+        && origin.observed_contiguously(frame)
+        && origin.identity_current(live, app.qam_identity_epochs(), ctx.viewport_id());
+    if valid && origin.child_current(bp) {
+        origin.last_frame = frame;
+        ctx.data_mut(|data| data.insert_temp(key, origin));
+        return false;
+    }
+    if ctx.current_pass_index() != 0 || ctx.will_discard() {
+        ctx.request_repaint();
+        return false;
+    }
+    ctx.data_mut(|data| data.remove::<IdleMediaReturn>(key));
+    if !valid || !origin.returned_to_source(bp) { return false; }
+    let model = build_main_menu_model(bp, app, false, false);
+    if model.running_game.is_some() || !steam_ui::main_menu::build_idle_menu_rows(&model)
+        .iter().any(|row| row.id == menu_id("media"))
+    { return false; }
+    bp.surface = origin.source.surface;
+    let parent = MenuParentScope { menu: main_menu_scope_for_app(bp, app),
+        surface: bp.surface, viewport: ctx.viewport_id() };
+    bp.focus.current = origin.parent_focus;
+    bp.focus.by_pointer = false;
+    bp.queued.clear();
+    bp.handoff_tap = None;
+    bp.menu = Some(origin.make_menu(now, parent));
+    bp.apply_focus_event(super::focus_arbitrator::FocusEvent::OpenLeftMenu);
+    ctx.request_repaint();
+    true
+}
+
 /// Direct child of a verified right-column row. Other navigation or another
 /// drawer invalidates the bookmark; it is not a cross-page focus preference.
 #[derive(Clone)]
@@ -3606,8 +3751,15 @@ pub(super) fn sync_running_controller_return(bp:&mut BigPicture,app:&super::Stea
         return false;
     }
     let Some((origin,_))=bp.running_controller_pending.take() else {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if sync_idle_media_drawer_return(bp, app, ctx, now) { return true; }
         return sync_running_drawer_child_return(bp, app, ctx, now);
     };
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let key = IdleMediaReturn::key();
+        ctx.data_mut(|data| data.remove::<IdleMediaReturn>(key));
+    }
     // Verify the original row remains in the actual current native menu model.
     let model=build_main_menu_model(bp,app,false,false);
     if !model.running_game.as_ref().filter(|game|game.app_id==origin.app)
@@ -3874,6 +4026,60 @@ fn w38_running_child_return_distinguishes_the_direct_pop_from_new_navigation() {
     }
     state.launch_epoch += 1;
     assert!(!origin.signed_scope_current(&state));
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        let mut idle = BigPicture::default();
+        idle.active = true;
+        idle.surface = super::PictureSurface::Launcher;
+        let source = MenuParentScope {
+            menu: steam_ui::main_menu::MainMenuScope {
+                owner: 101, login: 9, playing_revision: 7, page: idle.page_focus_epoch,
+                account: Some((101, 9)),
+            }, surface: idle.surface, viewport: egui::ViewportId::ROOT,
+        };
+        let origin = IdleMediaReturn { source, epochs: (3, 4), last_frame: 9, tab: idle.tab, stack: idle.stack.clone(),
+            parent_focus: Some(menu_id("home")), scroll: 17.0 };
+        idle.open(Page::Media(0), 1.0);
+        assert!(origin.child_current(&idle));
+        assert!(!origin.returned_to_source(&idle));
+        let live = steam_ui::main_menu::MainMenuScope { page: idle.page_focus_epoch, ..source.menu };
+        assert!(origin.identity_current(live, (3, 4), source.viewport));
+        assert!(origin.observed_contiguously(9) && origin.observed_contiguously(10));
+        assert!(!origin.observed_contiguously(8) && !origin.observed_contiguously(11));
+        for changed in [
+            steam_ui::main_menu::MainMenuScope { owner: 102, ..live },
+            steam_ui::main_menu::MainMenuScope { login: 10, ..live },
+            steam_ui::main_menu::MainMenuScope { playing_revision: 8, ..live },
+            steam_ui::main_menu::MainMenuScope { account: None, ..live },
+        ] {
+            assert!(!origin.identity_current(changed, (3, 4), source.viewport));
+        }
+        assert!(!origin.identity_current(live, (3, 5), source.viewport));
+        assert!(!origin.identity_current(live, (3, 4), egui::ViewportId::from_hash_of("other")));
+        idle.back(2.0);
+        assert!(origin.returned_to_source(&idle));
+        idle.slide = 1.0;
+        assert!(!origin.returned_to_source(&idle));
+        idle.slide = -1.0;
+        idle.page_focus_epoch += 1;
+        assert!(!origin.returned_to_source(&idle));
+        // A child opened by Media itself cannot spend the original direct pop.
+        let mut nested = BigPicture::default();
+        nested.active = true;
+        nested.surface = source.surface;
+        let nested_origin = IdleMediaReturn {
+            source: MenuParentScope { menu: steam_ui::main_menu::MainMenuScope {
+                page: nested.page_focus_epoch, ..source.menu }, ..source },
+            tab: nested.tab, stack: nested.stack.clone(), ..origin
+        };
+        nested.open(Page::Media(0), 1.0);
+        nested.open(Page::Game(42), 2.0);
+        assert!(!nested_origin.child_current(&nested));
+        nested.back(3.0);
+        assert!(!nested_origin.child_current(&nested));
+        nested.back(4.0);
+        assert!(!nested_origin.returned_to_source(&nested));
+    }
 }
 
 #[cfg(test)]
@@ -4101,6 +4307,64 @@ fn w38_running_card_retires_children_on_exit_relaunch_and_same_account_relogin()
 
 #[cfg(test)]
 #[test]
+fn m34n_store_child_active_route_uses_surviving_store_chain_and_shared_fallback() {
+    use crate::builtin::store::NativeShelf;
+    use steam_ui::main_menu::MainMenuRoute;
+    let route = |bp: &BigPicture| {
+        let page = bp.page();
+        let classified = active_route_for_page(&page, verified_store_child(bp, &page));
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        assert_eq!(active_route_for_bp(bp), classified);
+        classified
+    };
+    let mut bp = BigPicture::default();
+    bp.switch_tab(Tab::Store, 1.0, true);
+    bp.open(Page::StoreShelf(NativeShelf::Specials, bp.page_focus_epoch.wrapping_add(1)), 2.0);
+    assert_eq!(route(&bp), MainMenuRoute::Store);
+    assert_eq!(active_route_menu_id(route(&bp)), menu_id("store"));
+    assert_eq!(active_route_for_page(&bp.page(), false), MainMenuRoute::Other);
+    bp.open(Page::StoreApp(49), 3.0);
+    assert_eq!(route(&bp), MainMenuRoute::Store);
+    // Production offline retirement removes the online-only shelf while
+    // retaining the native Store product. This classifier follows that root.
+    assert!(!bp.retire_store_routes(4.0, false, "offline fixture"));
+    assert_eq!(bp.page(), Page::StoreApp(49));
+    assert_eq!(route(&bp), MainMenuRoute::Store);
+    assert_eq!(active_route_menu_id(route(&bp)), menu_id("store"));
+    assert!(bp.retire_store_routes(5.0, true, "identity/PIN fixture"));
+    assert_eq!(bp.page(), Page::Tab(Tab::Home));
+    assert_eq!(route(&bp), MainMenuRoute::Home);
+
+    bp.switch_tab(Tab::Library, 6.0, true);
+    bp.open(Page::StoreApp(49), 7.0);
+    assert_eq!(route(&bp), MainMenuRoute::Other);
+    bp.switch_tab(Tab::Store, 8.0, true);
+    bp.open(Page::Game(49), 9.0);
+    bp.open(Page::StoreApp(49), 10.0);
+    assert_eq!(route(&bp), MainMenuRoute::Other, "independent detail in stack is not Store parent proof");
+
+    // Real native fallback when the live running card loses ownership.
+    bp.switch_tab(Tab::Store, 11.0, true);
+    bp.open(Page::StoreShelf(NativeShelf::Specials, bp.page_focus_epoch.wrapping_add(1)), 12.0);
+    let mut state = client::State::default();
+    state.phase = client::state::Phase::LoggedIn;
+    state.steam_id = 101;
+    state.launch_epoch = 2;
+    state.playing = Some(42);
+    state.playing_revision = 17;
+    let scope = RunningCardScope::current(&state, 42).unwrap();
+    let mut menu = Menu::restored_running_card(1.0, scope, menu_id("stop"), None);
+    menu.nav_sounds = false;
+    state.playing = None;
+    assert!(menu.retire_stale_running_card_to_route(&state, true, active_route_menu_id(route(&bp))));
+    assert_eq!(menu.focus.current, Some(menu_id("store")));
+    assert!(menu.running_back_wait_for_draw && menu.wait_pointer_up && menu.cancelled);
+    assert!(menu.input(&[(Press::A, false), (Press::Move(Dir::Down), false)], 2.0) == Outcome::None);
+    assert!(!menu.press);
+}
+
+#[cfg(test)]
+#[test]
 fn m28c_retire_stale_running_card_restores_active_route_and_fences_pre_draw_input() {
     let mut baseline = client::State::default();
     baseline.phase = client::state::Phase::LoggedIn;
@@ -4118,7 +4382,7 @@ fn m28c_retire_stale_running_card_restores_active_route_and_fences_pre_draw_inpu
         (Page::Tab(Tab::Downloads), "downloads"),
         (Page::Settings, "settings"),
     ] {
-        let route_id = active_route_menu_id(page);
+        let route_id = active_route_menu_id(active_route_for_page(&page, false));
         assert_eq!(route_id, steam_ui::main_menu::main_menu_item_id(expected_key));
         for view in [
             View::RunningGame(42),
@@ -4255,7 +4519,7 @@ pub(super) fn show_with_picture_scale(
     if menu.retire_stale_guide_power_scope(guide_power_scope(bp, f, steam_skin)) {
         ui.ctx().request_repaint();
     }
-    let route_fallback = active_route_menu_id(bp.page());
+    let route_fallback = active_route_menu_id(active_route_for_bp(bp));
     // Expiry is checked before painting every child, including a running
     // Stop review. The independent detail/force-quit reviews keep their gates.
     if menu.retire_stale_running_card_to_route(&f.app.state, steam_skin, route_fallback) {
@@ -5047,6 +5311,10 @@ pub(super) fn show_with_picture_scale(
                 bp.open(page, now);
                 remember_guide_pin(bp, opener);
                 ui.ctx().request_repaint();
+                return;
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            if page == Page::Media(0) && open_idle_media_drawer_child(&menu, bp, ui, f, active) {
                 return;
             }
             menu.navigated = true;
@@ -6192,16 +6460,52 @@ fn running_achievement_notice(state: &client::State, app: AppId, unavailable: bo
     }
 }
 
-fn active_route_menu_id(page: Page) -> Id {
-    let key = match page {
-        Page::Tab(Tab::Home) => "home",
-        Page::Tab(Tab::Library) => "library",
-        Page::Tab(Tab::Store) => "store",
-        Page::Tab(Tab::Friends) => "friends",
-        Page::Tab(Tab::Downloads) => "downloads",
-        Page::Settings => "settings",
+/// A native Store child only belongs to the Store root while the actual
+/// surviving stack is rooted there. A Store-shaped page reached from an
+/// independent Library/Search parent does not inherit this active marker.
+fn verified_store_child(bp: &BigPicture, page: &Page) -> bool {
+    bp.tab == Tab::Store && !bp.pin_modal_open()
+        && !bp.is_surface_pin_restricted(super::system::family_pin::RestrictedSurface::Store)
+        && !bp.stack.is_empty() && bp.stack.last() == Some(page)
+        && bp.stack.iter().all(BigPicture::is_store_route)
+}
+
+fn active_route_for_page(page: &Page, store_child: bool) -> steam_ui::main_menu::MainMenuRoute {
+    use steam_ui::main_menu::MainMenuRoute;
+    match page {
+        Page::Tab(Tab::Home) => MainMenuRoute::Home,
+        Page::Tab(Tab::Library) => MainMenuRoute::Library,
+        Page::Tab(Tab::Store) => MainMenuRoute::Store,
+        Page::Tab(Tab::Friends) => MainMenuRoute::Friends,
+        Page::Tab(Tab::Downloads) => MainMenuRoute::Downloads,
+        Page::Settings => MainMenuRoute::Settings,
         #[cfg(target_os = "linux")]
-        Page::Media(_) => "media",
+        Page::Media(_) => MainMenuRoute::Media,
+        _ if store_child && BigPicture::is_store_route(page) => MainMenuRoute::Store,
+        _ => MainMenuRoute::Other,
+    }
+}
+
+fn active_route_for_bp(bp: &BigPicture) -> steam_ui::main_menu::MainMenuRoute {
+    let page = bp.page();
+    // Keep the frozen non-native routes unchanged. The host has already
+    // retired denied/PIN/identity/online-only Store routes before menu paint.
+    let store_child = cfg!(all(target_os = "linux", target_arch = "aarch64"))
+        && verified_store_child(bp, &page);
+    active_route_for_page(&page, store_child)
+}
+
+fn active_route_menu_id(route: steam_ui::main_menu::MainMenuRoute) -> Id {
+    use steam_ui::main_menu::MainMenuRoute;
+    let key = match route {
+        MainMenuRoute::Home => "home",
+        MainMenuRoute::Library => "library",
+        MainMenuRoute::Store => "store",
+        MainMenuRoute::Friends => "friends",
+        MainMenuRoute::Downloads => "downloads",
+        MainMenuRoute::Settings => "settings",
+        #[cfg(target_os = "linux")]
+        MainMenuRoute::Media => "media",
         _ => "home",
     };
     steam_ui::main_menu::main_menu_item_id(key)
@@ -6224,20 +6528,10 @@ fn build_main_menu_model(
     settings_update_pending: bool,
 ) -> steam_ui::main_menu::MainMenuModel {
     use crate::app::client_lifecycle::RecordingSurface;
-    use steam_ui::main_menu::{MainMenuModel, MainMenuRoute, MainMenuRunningGame, RunningRecording};
+    use steam_ui::main_menu::{MainMenuModel, MainMenuRunningGame, RunningRecording};
     let state = &app.state;
 
-    let active_route = match bp.page() {
-        Page::Tab(Tab::Home) => MainMenuRoute::Home,
-        Page::Tab(Tab::Library) => MainMenuRoute::Library,
-        Page::Tab(Tab::Store) => MainMenuRoute::Store,
-        Page::Tab(Tab::Friends) => MainMenuRoute::Friends,
-        Page::Tab(Tab::Downloads) => MainMenuRoute::Downloads,
-        Page::Settings => MainMenuRoute::Settings,
-        #[cfg(target_os = "linux")]
-        Page::Media(_) => MainMenuRoute::Media,
-        _ => MainMenuRoute::Other,
-    };
+    let active_route = active_route_for_bp(bp);
 
     let controls_available = !app.demo && !app.exiting
         && state.playing.and_then(|id| RunningCardScope::interactive(state, id)).is_some();
@@ -6658,9 +6952,12 @@ fn menu_parent_scope(bp:&BigPicture,f:&Frame<'_>,ctx:&egui::Context)->MenuParent
 }
 
 fn main_menu_scope(bp: &BigPicture, f: &Frame<'_>) -> steam_ui::main_menu::MainMenuScope {
-    let state=&f.app.state;
-    let conceal=bp.pin_modal_open() || f.app.login.cancelling || f.app.login.signing_in.is_some();
-    let account=super::settings::account_avatar_snapshot(state,f.app.demo,conceal)
+    main_menu_scope_for_app(bp, f.app)
+}
+fn main_menu_scope_for_app(bp: &BigPicture, app: &super::SteamApp) -> steam_ui::main_menu::MainMenuScope {
+    let state=&app.state;
+    let conceal=bp.pin_modal_open() || app.login.cancelling || app.login.signing_in.is_some();
+    let account=super::settings::account_avatar_snapshot(state,app.demo,conceal)
         .map(|(identity,_)|identity);
     steam_ui::main_menu::MainMenuScope {
         owner:state.steam_id, login:state.launch_epoch, playing_revision:state.playing_revision,
@@ -10127,6 +10424,69 @@ mod power_tests {
                 can_switch_windows: false,
             }),
             settings_update_pending: false,
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[test]
+    fn m34n_idle_media_return_reveals_same_anchored_row_without_replaying_input() {
+        use steam_ui::main_menu::{MainMenuScope, MainMenuTarget};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for (scale, size) in [(1.0, vec2(1280.0, 720.0)), (1.5, vec2(980.0, 600.0))] {
+                    let ctx = egui::Context::default();
+                    let mut textures = FrameTextures::default();
+                    let screen = Rect::from_min_size(pos2(0.0, 0.0), size);
+                    let model = w26_menu_model(None);
+                    let mut bp = BigPicture::default();
+                    bp.active = true;
+                    bp.surface = super::super::PictureSurface::Launcher;
+                    let source = MenuParentScope {
+                        menu: MainMenuScope { owner: 7, login: 3, playing_revision: 4,
+                            page: bp.page_focus_epoch, account: Some((7, 3)) },
+                        surface: bp.surface, viewport: ctx.viewport_id(),
+                    };
+                    let origin = IdleMediaReturn { source, epochs: (1, 2), last_frame: ctx.cumulative_frame_nr(), tab: bp.tab,
+                        stack: bp.stack.clone(), parent_focus: Some(menu_id("home")), scroll: 25.0 };
+                    bp.open(Page::Media(0), 1.0);
+                    assert!(origin.child_current(&bp));
+                    bp.back(2.0);
+                    assert!(origin.returned_to_source(&bp));
+                    let parent = MenuParentScope { menu: MainMenuScope { page: bp.page_focus_epoch, ..source.menu }, ..source };
+                    let mut menu = origin.make_menu(2.0, parent);
+                    menu.nav_sounds = false;
+                    assert_eq!((menu.scroll.pos, menu.scroll.target), (25.0, 25.0));
+                    assert!(menu.wait_pointer_up && menu.running_back_wait_for_draw && menu.cancelled);
+                    let old_pos = pos2(50.0, 110.0); // old child contact, not a new Media selection
+                    let button = |pressed| egui::Event::PointerButton {
+                        pos: old_pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                    };
+                    let mut frame = |presses: &[(Press, bool)], events| {
+                        let _ = menu.input(presses, 3.0);
+                        let cancelled = menu.take_frame_cancellation();
+                        let mut selected = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                            ..Default::default() }, |ui| {
+                            let (down, released) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released()));
+                            let active = !menu.pointer_quarantined(down, released) && !cancelled;
+                            selected = menu.draw_steam_main(ui, screen, scale, 1.0, 3.0, active, false,
+                                &model, None, None, None, parent.menu, false);
+                        });
+                        textures.finish(&mut out);
+                        assert_eq!(menu.focus.current, Some(menu_id("media")), "stable idle Media row");
+                        selected
+                    };
+                    assert_eq!(frame(&[(Press::A, false)], vec![egui::Event::PointerMoved(old_pos), button(true)]), None);
+                    assert_eq!(frame(&[(Press::A, false)], vec![button(false)]), None);
+                    assert_eq!(frame(&[], vec![]), None);
+                    assert_eq!(frame(&[], vec![]), None);
+                    assert_eq!(frame(&[(Press::A, false)], vec![]), Some(MainMenuTarget::Media));
+                    drop(frame);
+                    assert!(menu.focus.exists(menu_id("media")));
+                    let rect = menu.focus.focused().unwrap().0;
+                    assert!(screen.contains(rect.min) && screen.contains(rect.max), "visible Media after reflow");
+                }
+            });
         }
     }
 
