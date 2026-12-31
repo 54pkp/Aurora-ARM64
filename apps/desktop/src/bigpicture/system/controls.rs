@@ -1284,8 +1284,8 @@ impl Controls {
         self.default_route_interfaces.each_ref().map(|route| route.interface().map(String::as_str))
     }
 
-    /// Only the details leaf distinguishes proved absence from missing evidence.
-    /// The Internet root's existing interface-only projection remains unchanged.
+    /// Distinguish proved absence from missing evidence independently for both
+    /// the details leaf and the Internet root's gateway reconciliation.
     pub(crate) fn default_route_details(&self) -> [(Option<&str>, bool); 2] {
         self.default_route_interfaces.each_ref().map(|route| (
             route.interface().map(String::as_str), matches!(route, DefaultRoute::VerifiedAbsent),
@@ -6793,17 +6793,41 @@ impl SystemMonitor {
     /// Read-only and throttled. Call only while displaying the Internet
     /// details panel; no rescan, radio change, auto-connect or proxy mutation.
     pub(crate) fn refresh_network_details(&mut self, ctx: &egui::Context) {
+        self.refresh_network_details_for_visit(ctx, None);
+    }
+
+    /// Details admits only samples strictly newer than its opening. Do not
+    /// let the root page's most recent receipt suppress the first read of a
+    /// new visit. The same worker remains single-flight across page changes.
+    pub(crate) fn refresh_network_details_for_visit(&mut self, ctx: &egui::Context, opened: Option<Instant>) {
+        self.refresh_network_details_at(ctx, opened, Instant::now());
+    }
+
+    fn refresh_network_details_at(
+        &mut self, ctx: &egui::Context, opened: Option<Instant>, now: Instant,
+    ) -> Duration {
+        let mut repaint = WIFI_DETAIL_RECHECK;
         self.update(Some(ctx), |s| {
+            let remaining = s.network_details_at
+                .filter(|at| opened.is_none_or(|visit| *at > visit))
+                .map_or(Duration::ZERO, |at|
+                    WIFI_DETAIL_RECHECK.saturating_sub(now.saturating_duration_since(at)));
+            if !remaining.is_zero() {
+                repaint = remaining;
+                return;
+            }
             if !s.unavailable && s.active.wifi.is_none() && s.queued.wifi.is_none()
                 && s.active.radio.is_none() && s.queued.radio.is_none()
                 && !s.active.read_wifi && !s.queued.read_wifi
-                && s.network_details_at.is_none_or(|at| at.elapsed() >= WIFI_DETAIL_RECHECK)
-                && s.network_readback(Instant::now()).0.wifi == Wifi::Connected
+                && s.network_readback(now).0.wifi == Wifi::Connected
             {
                 s.queued.read_wifi = true;
             }
+            // Pending worker completion also wakes the registered Context.
+            // An actively queued read is not a reason for immediate repaint.
         });
-        ctx.request_repaint_after(WIFI_DETAIL_RECHECK);
+        ctx.request_repaint_after(repaint);
+        repaint
     }
 
     /// Only visible Steam Game Mode Internet panels queue this passive read;
@@ -7159,6 +7183,29 @@ impl SystemMonitor {
         s.report.wifi_route_details = readback.map(|group| (group, stamp));
         s.network_details_at = Some(at);
         s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces.map(DefaultRoute::from), stamp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_wifi_refresh_at(
+        &mut self, ctx: &egui::Context, visit: Option<Instant>, now: Instant, take: bool,
+    ) -> (bool, bool, Duration) {
+        let delay = self.refresh_network_details_at(ctx, visit, now);
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if take && s.queued.read_wifi && s.active.empty() { s.next_slow(); }
+        (s.active.read_wifi, s.queued.read_wifi, delay)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_queued_offline_wifi_details(
+        &self, sampled_at: Instant, finished_at: Instant, value: Option<ScopedWifiReadback>,
+    ) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.active.read_wifi);
+        let generation = s.active.network_generation;
+        let stamp = NetworkObservation { generation, at: sampled_at };
+        s.complete(Report { network_generation: generation,
+            wifi_route_details: value.map(|group| (group, stamp)),
+            wifi_read_finished: Some(finished_at), ..Report::default() });
     }
 
     #[cfg(test)]
@@ -10044,6 +10091,57 @@ fn w49_ethernet_publication_expires_and_failure_retires_it_independently() {
 mod w41_scoped_wifi_publication_tests {
     use super::*;
     use super::super::net_diag::{HttpProxyState, WifiBroadcast, WifiIpv6Readback, WifiReachability};
+
+    #[test]
+    fn w53_wifi_details_visit_refresh_single_flight_and_remaining_throttle() {
+        let ctx = egui::Context::default();
+        let mut monitor = SystemMonitor::offline_test_monitor();
+        let initial = Instant::now();
+        let ms = Duration::from_millis(1);
+        let old = super::super::net_diag::bracketed_wifi_dns_fixture("", "", 2).unwrap();
+        monitor.seed_offline_network_details(Wifi::Connected, Some(old.clone()), None, initial, 1);
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, None, initial + ms, false),
+            (false, false, WIFI_DETAIL_RECHECK - ms));
+        // Equality at open orders a receipt as pre-visit, not fresh.
+        let first = initial;
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(first), initial + ms, true),
+            (true, false, WIFI_DETAIL_RECHECK));
+        // Reopen while the old worker is in flight: do not queue a duplicate.
+        let reopened = initial + ms * 10;
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), reopened, false),
+            (true, false, WIFI_DETAIL_RECHECK));
+        monitor.complete_queued_offline_wifi_details(initial + ms * 2, reopened + ms, Some(old));
+        let snapshot = monitor.offline_cached_at(reopened + ms);
+        assert!(snapshot.controls.scoped_wifi_readback().is_some());
+        assert!(snapshot.controls.scoped_wifi_readback_after(reopened).is_none());
+        // Its late delivery cannot make the old sample current for this page.
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), reopened + ms, true),
+            (true, false, WIFI_DETAIL_RECHECK));
+        let failed = reopened + ms * 2;
+        monitor.complete_queued_offline_wifi_details(failed, failed, None);
+        assert!(monitor.offline_cached_at(failed).controls.scoped_wifi_readback_after(reopened).is_none());
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), failed, false),
+            (false, false, WIFI_DETAIL_RECHECK));
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), failed + ms * 1500, false),
+            (false, false, WIFI_DETAIL_RECHECK - ms * 1500));
+        // A normal separate health observation renews link freshness, not route
+        // freshness. At the exact four-second boundary allow one retry.
+        let due = failed + WIFI_DETAIL_RECHECK;
+        {
+            let mut state = monitor.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            state.wifi_observation = Some(NetworkObservation { generation: state.network_generation, at: due - ms });
+        }
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), due - ms, false),
+            (false, false, ms));
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), due, true),
+            (true, false, WIFI_DETAIL_RECHECK));
+        let current = super::super::net_diag::bracketed_wifi_dns_fixture("", "", 1).unwrap();
+        monitor.complete_queued_offline_wifi_details(due + ms, due + ms, Some(current.clone()));
+        let snapshot = monitor.offline_cached_at(due + ms);
+        assert_eq!(snapshot.controls.scoped_wifi_readback_after(reopened), Some(&current));
+        assert_eq!(monitor.offline_wifi_refresh_at(&ctx, Some(reopened), due + ms * 2, false),
+            (false, false, WIFI_DETAIL_RECHECK - ms));
+    }
 
     #[test]
     fn w52_m24r_passive_reconnect_failure_and_wake_reject_late_detail_groups() {

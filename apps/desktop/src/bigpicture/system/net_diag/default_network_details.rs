@@ -205,7 +205,7 @@ impl RootWifiReadout<'_> {
     /// Reconcile only the gateway fields against the existing independent
     /// per-family default-interface observation. The authenticated local
     /// address, DNS lease, broadcast and Internet reachability are distinct.
-    pub(crate) fn settle_default_interfaces(&mut self, defaults: [Option<&str>; 2]) {
+    pub(crate) fn settle_default_interfaces(&mut self, defaults: [(Option<&str>, bool); 2]) {
         if super::default_route_conflicts(self.device, defaults[0]) {
             self.gateway = None;
         }
@@ -757,7 +757,7 @@ mod tests {
         sample.network.detail.dns = vec!["192.0.2.53".into(), "2001:db8::53".into()];
         let (mut split, admitted) = project_bound(Wifi::Connected, false, Some(&sample));
         assert!(admitted.is_some());
-        split.settle_default_interfaces([Some("vpn-fixture"), Some("wlan-test")]);
+        split.settle_default_interfaces([(Some("vpn-fixture"), false), (Some("wlan-test"), false)]);
         assert_eq!(split.gateway,None);
         assert_eq!(split.gateway6.as_deref(),Some("fe80::1%wlan-test"));
         assert_eq!(split.ipv4,Some("192.0.2.10/24"));
@@ -766,17 +766,50 @@ mod tests {
         assert_eq!(split.ssid,Some("Synthetic dualstack"));
         assert_eq!(split.reachability,WifiReachability::Limited);
         let (mut changed, _) = project_bound(Wifi::Connected, false, Some(&sample));
-        changed.settle_default_interfaces([Some("wlan-test"),Some("eth-fixture")]);
+        changed.settle_default_interfaces([(Some("wlan-test"), false), (Some("eth-fixture"), false)]);
         assert_eq!(changed.gateway,Some("192.0.2.1"));
         assert_eq!(changed.gateway6,None);
         let (mut unproved, _) = project_bound(Wifi::Connected, false, Some(&sample));
-        unproved.settle_default_interfaces([None,Some("invalid%fixture")]);
+        unproved.settle_default_interfaces([(None, false), (Some("invalid%fixture"), false)]);
         assert_eq!(unproved.gateway,Some("192.0.2.1"));
         assert_eq!(unproved.gateway6.as_deref(),Some("fe80::1%wlan-test"));
         let (mut retired, _) = project_bound(Wifi::Connected, true, Some(&sample));
-        retired.settle_default_interfaces([Some("wlan-test"),Some("wlan-test")]);
+        retired.settle_default_interfaces([(Some("wlan-test"), false), (Some("wlan-test"), false)]);
         assert!(retired.gateway.is_none() && retired.gateway6.is_none() && retired.dns.is_empty());
         assert_eq!(retired.reachability,WifiReachability::Unknown);
+    }
+
+    #[test]
+    fn w53_root_verified_absent_gateway_retires_only_the_observed_family() {
+        let mut sample = ScopedWifiReadback {
+            network: WifiNetworkDetails { detail: worker(), proxy: HttpProxyState::NotConfigured },
+            ap: Some(super::super::WifiBroadcast { ssid: "Synthetic dualstack".into(), signal: Some(74) }),
+            ipv6: super::super::WifiIpv6Readback {
+                address: Some(("2001:db8::17".parse().unwrap(), 64)),
+                gateway: Some("fe80::1".parse().unwrap()),
+            },
+            link_rate_kbps: None, reachability: WifiReachability::Limited,
+        };
+        sample.network.detail.dns = vec!["192.0.2.53".into(), "2001:db8::53".into()];
+        for (defaults, expected4, expected6) in [
+            ([(Some("eth-fixture"), false), (None, false)], None, Some("fe80::1%wlan-test")),
+            ([(None, true), (None, false)], None, Some("fe80::1%wlan-test")),
+            ([(None, false), (None, true)], Some("192.0.2.1"), None),
+            ([(None, true), (None, true)], None, None),
+            ([(None, false), (None, false)], Some("192.0.2.1"), Some("fe80::1%wlan-test")),
+            ([(Some("wlan-test"), false), (Some("wlan-test"), false)], Some("192.0.2.1"), Some("fe80::1%wlan-test")),
+        ] {
+            let (mut root, receipt) = project_bound(Wifi::Connected, false, Some(&sample));
+            assert!(receipt.is_some());
+            root.settle_default_interfaces(defaults);
+            assert_eq!(root.gateway, expected4);
+            assert_eq!(root.gateway6.as_deref(), expected6);
+            assert_eq!(root.ipv4, Some("192.0.2.10/24"));
+            assert_eq!(root.ipv6.as_deref(), Some("2001:db8::17/64"));
+            assert_eq!(root.dns, ["192.0.2.53", "2001:db8::53"]);
+            assert_eq!(root.ssid, Some("Synthetic dualstack"));
+            assert_eq!(root.reachability, WifiReachability::Limited);
+        }
     }
 
     #[test]
