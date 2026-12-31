@@ -239,6 +239,8 @@ pub(crate) fn detect_framegen_live() -> FrameGenSnapshot {
 /// includes native frames; it is not the FPS of generated frames alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct LayerReport {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    presentation: LayerPresentation,
     // Cache ownership is always the current launch; legacy producers also need a trusted file window.
     launch: (model::AppId, u64),
     legacy: bool,
@@ -307,6 +309,14 @@ pub(super) fn parse_layer_report(raw: &[u8], launch: (model::AppId, u64)) -> Opt
     let generating = fg && matches!(report.get("passthrough_active").map(|v| v.as_bool()),
         None | Some(Some(false)));
     let values = LayerReport {
+        #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+        presentation: if !fg {
+            LayerPresentation::Inactive
+        } else if generating {
+            LayerPresentation::Generating
+        } else {
+            LayerPresentation::Passthrough
+        },
         launch,
         legacy: producer_revision.is_none(),
         sample_window: None,
@@ -384,7 +394,7 @@ impl FrameGenSnapshot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CounterScope {
     launch: Launch,
     legacy: bool,
@@ -405,6 +415,43 @@ impl From<LayerReport> for CounterScope {
     }
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LayerPresentation {
+    #[default]
+    Inactive,
+    Generating,
+    Passthrough,
+    Paused,
+}
+
+/// Producer routing evidence for deciding whether to issue a fresh DRM read.
+/// Even a first report can suggest a route change, but never proves scanout
+/// or an advancing generation counter.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct QamPlaneLayer {
+    presentation: LayerPresentation,
+    scope: CounterScope,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+impl LayerReport {
+    pub(super) fn qam_plane_layer(self) -> Option<QamPlaneLayer> {
+        if self.presentation == LayerPresentation::Inactive && self.sgsr_active != Some(true) {
+            return None;
+        }
+        let presentation = if self.presentation != LayerPresentation::Inactive
+            && (self.native_mfps == Some(0) || self.output_mfps == Some(0))
+        {
+            LayerPresentation::Paused
+        } else {
+            self.presentation
+        };
+        Some(QamPlaneLayer { presentation, scope: CounterScope::from(self) })
+    }
+}
+
 /// Observation of distinct producer counter receipts within one live HUD/QAM
 /// scope, not a configuration toggle or a measured multiplier.
 #[derive(Clone, Copy, Default)]
@@ -414,6 +461,11 @@ pub(super) struct QamCounterWindow {
 }
 
 impl QamCounterWindow {
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    pub(super) fn is_advancing(&self) -> bool {
+        self.advancing
+    }
+
     pub(super) fn observe(
         &mut self, sample: Option<(std::time::SystemTime, LayerReport)>,
     ) -> bool {

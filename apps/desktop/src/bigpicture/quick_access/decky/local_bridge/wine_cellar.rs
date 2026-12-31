@@ -2203,7 +2203,7 @@ pub(super) fn validate_reviewed_task(
         client::runtime_config::wine_cellar_current_catalog)
 }
 
-fn validate_reviewed_task_with(
+pub(super) fn validate_reviewed_task_with(
     ctx: &CompatWriteContext, data: &str, require_registration: bool,
     current_catalog: impl FnOnce(Option<&Path>) -> Option<client::runtime_config::GlobalCompatCatalog>,
 ) -> Result<(CompatWritePlan, Option<client::runtime_config::WineCellarRegistration>), TaskValidationError> {
@@ -2213,17 +2213,17 @@ fn validate_reviewed_task_with(
         ));
     }
     let action = parse_task(data).map_err(TaskValidationError::Parse)?;
+    client::compat::ensure_local_selection_scope(&action).map_err(TaskValidationError::Policy)?;
     // Tool metadata can outlive a removable drive or its launcher. Recheck
     // host-known paths for selections; never infer a new path from page data.
     let mut fresh;
     let mut registration = None;
-    let ctx = if matches!(&action, CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(_), .. }
-        | CompatWriteAction::SetGlobalDefault { tool: Some(_) }) {
+    let ctx = if let Some(name) = action.named_selection() {
         fresh = ctx.clone();
         fresh.installed.retain(is_valid_catalog_entry);
         if require_registration
-            && let CompatWriteAction::SelectAppTool { app_id, choice: ToolChoice::Named(name) } = &action
-            && *app_id != 0 && !ctx.active.is_app_active(*app_id)
+            && !matches!(&action, CompatWriteAction::SelectAppTool { app_id, .. }
+                if *app_id == 0 || ctx.active.is_app_active(*app_id))
             && let Some(catalog) = current_catalog(ctx.steam_root.as_deref())
             && let Some(row) = catalog.tools.iter().find(|r| r.name.eq_ignore_ascii_case(name))
             && let Some((entry, witnessed)) = selectable_entry(&catalog, row)
@@ -2272,9 +2272,7 @@ fn validate_reviewed_task_with(
             CompatWriteError::ActiveToolInUse { tool: blocked.tool, reason },
         ));
     }
-    if require_registration && registration.is_none()
-        && matches!(&plan.action, CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(_), .. })
-    {
+    if require_registration && registration.is_none() && plan.action.named_selection().is_some() {
         return Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged));
     }
     // A validated plan is not a local execution or approval result.
@@ -2702,6 +2700,15 @@ mod tests {
             assert_eq!(root, idle_ctx.steam_root.as_deref());
             Some(Default::default())
         }), Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged)));
+        let global = |tool: Value| json!({"type":"Task","task":{
+            "type":"SetGlobalDefaultCompatibilityTool","tool":tool}}).to_string();
+        assert_eq!(validate_reviewed_task_with(&idle_ctx, &global(json!("GE-Proton10-34")), true,
+            |_| Some(Default::default())), Err(TaskValidationError::Policy(CompatWriteError::SelectionRegistrationChanged)));
+        let (clear, witness) = validate_reviewed_task_with(&idle_ctx, &global(Value::Null), true,
+            |_| panic!("clearing the global choice must not open a catalog")).unwrap();
+        assert_eq!(clear.action, CompatWriteAction::SetGlobalDefault { tool: None });
+        assert!(witness.is_none());
+
         let reset = json!({"type":"Task","task":{"type":"SelectAppCompatibilityTool","appid":42,"tool":null}}).to_string();
         let (plan, witness) = validate_reviewed_task_with(&idle_ctx, &reset, true,
             |_| panic!("default is not a named registration")).unwrap();

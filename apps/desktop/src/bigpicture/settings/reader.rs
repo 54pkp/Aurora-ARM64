@@ -133,18 +133,18 @@ fn set_owner(ctx:&egui::Context,owner:Option<PreferenceOwner>){
 }
 
 #[derive(Clone,Copy)]
-struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,failed_write:bool,frame:u64,revision:u64}
+struct ReadStatus{scope:Scope,owner:Option<PreferenceOwner>,known:bool,confirmed:Option<ReaderSettings>,failed_write:bool,frame:u64,revision:u64}
 fn status_id(ctx:&egui::Context)->Id{Id::new(("w50-reader-panel-status",ctx.viewport_id()))}
 fn set_status(ctx:&egui::Context,scope:Scope,known:bool){
-    set_status_result(ctx,scope,known,false);
+    set_status_result(ctx,scope,known,false,None);
 }
-fn set_status_result(ctx:&egui::Context,scope:Scope,known:bool,failed_write:bool){
+fn set_status_result(ctx:&egui::Context,scope:Scope,known:bool,failed_write:bool,confirmed:Option<ReaderSettings>){
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
     let owner=current_owner(ctx);
     ctx.data_mut(|d|{
         let revision=d.get_temp::<ReadStatus>(id).map_or(1,|old|old.revision.wrapping_add(1));
-        d.insert_temp(id,ReadStatus{scope,owner,known,failed_write,frame,revision});
+        d.insert_temp(id,ReadStatus{scope,owner,known,confirmed,failed_write,frame,revision});
     });
     crate::bigpicture::focus::reader::set_preference_read_known(ctx,known);
 }
@@ -158,6 +158,17 @@ fn known_readback(ctx:&egui::Context,scope:Scope)->Option<ReadStatus>{
 
 fn read_known(ctx:&egui::Context,scope:Scope)->bool{
     known_readback(ctx,scope).is_some()
+}
+
+// An unfinished transaction is not a negative readback. Keep only a
+// previously confirmed value for this exact owner, root and wake. Across
+// a visit this can paint the old value, but cannot renew an input ticket.
+fn pending_readback(ctx:&egui::Context,scope:Scope,live:ReaderSettings)->Option<ReadStatus>{
+    let id=status_id(ctx);
+    let owner=current_owner(ctx)?;
+    ctx.data(|d|d.get_temp::<ReadStatus>(id)).filter(|v|v.known&&v.confirmed==Some(live)
+        &&v.owner==Some(owner)&&scope.owner==Some(owner)
+        &&v.scope.viewport==scope.viewport&&v.scope.wake==scope.wake)
 }
 
 /// Bind a held rail to the exact confirmed preferences, not the current
@@ -176,7 +187,7 @@ pub(in crate::bigpicture::settings) fn seed_test_rail_readback(bp:&BigPicture,ct
     let id=status_id(ctx);
     let frame=ctx.cumulative_frame_nr();
     let owner=current_owner(ctx);
-    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known:true,failed_write:false,frame,revision}));
+    ctx.data_mut(|d|d.insert_temp(id,ReadStatus{scope,owner,known:true,confirmed:None,failed_write:false,frame,revision}));
 }
 
 struct PreferenceOutcome { confirmed:Option<AccessibilityConfig>, failed_write:bool }
@@ -229,13 +240,16 @@ fn store_flight(ctx:&egui::Context,value:Option<PreferenceFlight>){
 fn start_flight(bp:&BigPicture,ctx:&egui::Context,scope:Scope,owner:PreferenceOwner,
     work:impl FnOnce()->PreferenceOutcome+Send+'static){
     if flight(ctx).is_some(){return;}
-    // Pending read or edit never grants speech admission or optimistic UI.
-    // Revoke before scheduling the worker (including a disable shortcut).
+    // Retire the speech ticket, not the last confirmed configuration.
+    // The in-flight gate below still serializes every provider write.
     revoke_reader(ctx);
-    set_status(ctx,scope,false);
-    if let Ok(pending)=PreferenceFlight::spawn(scope,owner,bp.settings.accessibility_cfg.clone(),
-        ctx.cumulative_frame_nr(),ctx,work){
+    let before=bp.settings.accessibility_cfg.clone();
+    let frame=ctx.cumulative_frame_nr();
+    if let Ok(pending)=PreferenceFlight::spawn(scope,owner,before.clone(),frame,ctx,work){
+        retain_pending_status(ctx,scope,before.reader_settings(),frame);
         store_flight(ctx,Some(pending));
+    }else{
+        set_status(ctx,scope,false);
     }
     ctx.request_repaint();
 }
@@ -258,6 +272,16 @@ fn retain_contiguous_status(ctx:&egui::Context,scope:Scope,owner:Option<Preferen
     true
 }
 
+fn retain_pending_status(ctx:&egui::Context,scope:Scope,live:ReaderSettings,frame:u64){
+    if pending_readback(ctx,scope,live).is_some(){
+        // Only an actual contiguous registration can keep a page-local
+        // receipt. The global confirmed bit does not belong to this visit.
+        let _=retain_contiguous_status(ctx,scope,scope.owner,frame);
+    }else{
+        set_status(ctx,scope,false);
+    }
+}
+
 pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context){
     let Some(scope)=Scope::capture(bp,ctx) else {return;};
     let owner=frame.and_then(PreferenceOwner::capture)
@@ -270,7 +294,7 @@ pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context
         match pending.poll(scope,owner,frame,&bp.settings.accessibility_cfg){
             PreferencePoll::Pending=>{
                 store_flight(ctx,Some(pending));
-                set_status(ctx,scope,false);
+                retain_pending_status(ctx,scope,bp.settings.accessibility_cfg.reader_settings(),frame);
                 // No spin; the worker requests repaint when it publishes.
                 return;
             }
@@ -278,18 +302,19 @@ pub(super) fn prepare(bp:&mut BigPicture,frame:Option<&Frame>,ctx:&egui::Context
                 store_flight(ctx,None);
                 // Never consume a different login/visit or a stale
                 // appearance generation. Only a new read may re-admit.
-                set_status(ctx,scope,false);
                 if owner.is_some(){refresh(bp,ctx,scope);}
+                else{set_status(ctx,scope,false);}
                 return;
             }
             PreferencePoll::Current(outcome)=>{
                 store_flight(ctx,None);
                 revoke_reader(ctx);
                 if let Some(confirmed)=outcome.confirmed{
+                    let prefs=confirmed.reader_settings();
                     bp.settings.publish_view_scale_config(confirmed);
-                    set_status_result(ctx,scope,true,outcome.failed_write);
+                    set_status_result(ctx,scope,true,outcome.failed_write,Some(prefs));
                 }else{
-                    set_status_result(ctx,scope,false,outcome.failed_write);
+                    set_status_result(ctx,scope,false,outcome.failed_write,None);
                 }
                 return;
             }
@@ -357,7 +382,7 @@ fn apply(scope:Scope,before:ReaderSettings,next:ReaderSettings,bp:&mut BigPictur
 /// grant a physical shortcut; the final ROOT page supplies the actual focus.
 pub(in crate::bigpicture) fn reader_view_snapshot(bp:&BigPicture,ctx:&egui::Context)->Option<ReaderSettings>{
     let scope=Scope::capture(bp,ctx)?;
-    (!settings_dropdown_open(bp)&&bp.settings.input_test.is_none()&&read_known(ctx,scope))
+    (!settings_dropdown_open(bp)&&bp.settings.input_test.is_none()&&flight(ctx).is_none()&&read_known(ctx,scope))
         .then(||bp.settings.accessibility_cfg.reader_settings())
 }
 
@@ -502,9 +527,13 @@ fn enable_row_note(failed:bool)->&'static str{
 
 pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
     let Some(scope)=Scope::capture(bp,ctx) else {return Vec::new();};
-    if !read_known(ctx,scope){
+    rows_for_scope(ctx,scope,bp.settings.accessibility_cfg.reader_settings())
+}
+
+fn rows_for_scope(ctx:&egui::Context,scope:Scope,current:ReaderSettings)->Vec<Row>{
+    let pending=flight(ctx).is_some();
+    if !read_known(ctx,scope)&&!(pending&&pending_readback(ctx,scope,current).is_some()){
         // Unknown is not an off toggle or an artificial zero thumb.
-        let pending=flight(ctx).is_some();
         let id=status_id(ctx);
         let failed_write=ctx.data(|d|d.get_temp::<ReadStatus>(id)).is_some_and(|v|v.failed_write);
         let note=if pending{t!("Unknown")}else if failed_write{t!("Could not save accessibility settings.")}else{t!("Screen reader settings unavailable.")};
@@ -519,7 +548,6 @@ pub(super) fn rows(bp:&BigPicture,ctx:&egui::Context)->Vec<Row>{
         }
         return out;
     }
-    let current=bp.settings.accessibility_cfg.reader_settings();
     // Same settings + locale publish is idempotent; engine owns dispatch.
     // Reading/painting a row never starts the speech worker itself.
     let failed=current.enabled&&reader::failed();
@@ -850,7 +878,7 @@ mod tests{
         let owner=PreferenceOwner{owner:1,launch:2,login:3};
         let scope=Scope{viewport:egui::ViewportId::ROOT,visit:4,since:8,in_game:false,wake:0,owner:Some(owner)};
         set_owner(&ctx,Some(owner));
-        set_status_result(&ctx,scope,true,true);
+        set_status_result(&ctx,scope,true,true,None);
         let first=known_readback(&ctx,scope).expect("confirmed read after a failed write");
         let frame=ctx.cumulative_frame_nr();
         assert!(retain_contiguous_status(&ctx,scope,Some(owner),frame));
@@ -865,7 +893,7 @@ mod tests{
         set_owner(&ctx,Some(owner));
         set_status(&ctx,scope,false);
         assert!(known_readback(&ctx,scope).is_none());
-        set_status_result(&ctx,scope,true,false);
+        set_status_result(&ctx,scope,true,false,None);
         let fresh=known_readback(&ctx,scope).unwrap();
         assert!(!fresh.failed_write);
         assert_ne!(fresh.revision,first.revision);
@@ -952,6 +980,169 @@ mod tests{
         let failure=persist_reader_edit_with(&cfg,next,before,||Ok(cfg.clone()),|_,_|Err(std::io::ErrorKind::PermissionDenied.into()));
         assert!(failure.failed_write);
         assert_eq!(failure.confirmed.unwrap().reader_settings(),next);
+    }
+
+
+    #[test]
+    fn w53_reader_confirmed_flight_retains_rows_focus_and_enabled_scalars(){
+        use crate::bigpicture::focus::{Focus,Place,reader::preference_read_known};
+        let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
+        let mut focus=Focus::default();
+        let owner=PreferenceOwner{owner:1,launch:2,login:3};
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:4,since:8,in_game:false,wake:0,owner:Some(owner)};
+        let mut cfg=AccessibilityConfig::default();
+        let initial=ReaderSettings{enabled:true,volume:40,rate:50,pitch:60,..Default::default()};
+        cfg.set_reader_settings(initial);
+        let mut expected=initial;
+        let scale=Id::unique(("bp-set-row",ACCESSIBILITY,"gen-scale"));
+        for (adjustment,which) in Slider::ALL.into_iter().enumerate(){
+            let key=Id::unique(("bp-set-row",ACCESSIBILITY,which.key()));
+            focus.current=Some(key);
+            let old=expected;
+            let changed=which.next(old,ChoiceChange::Step(1)).unwrap();
+            let mut desired=cfg.clone();
+            desired.set_reader_settings(changed);
+            let receipt=Arc::new(Mutex::new(None));
+            for step in 0..4{
+                let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                    let ctx=ui.ctx();
+                    let frame=ctx.cumulative_frame_nr();
+                    set_owner(ctx,Some(owner));
+                    match step{
+                        0=>{
+                            set_status_result(ctx,scope,true,false,Some(old));
+                            store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),
+                                last_frame:frame,retired:false,result:Arc::clone(&receipt)}));
+                            retain_pending_status(ctx,scope,old,frame);
+                        }
+                        1|2=>{
+                            let mut pending=flight(ctx).expect("pending synthetic provider receipt");
+                            assert!(matches!(pending.poll(scope,Some(owner),frame,&cfg),PreferencePoll::Pending));
+                            store_flight(ctx,Some(pending));
+                            retain_pending_status(ctx,scope,old,frame);
+                            assert_eq!(cfg.reader_settings(),old,"a pending edit is never optimistic");
+                        }
+                        _=>{
+                            let mut pending=flight(ctx).unwrap();
+                            *receipt.lock().unwrap()=Some(PreferenceOutcome{
+                                confirmed:Some(desired.clone()),failed_write:false,
+                            });
+                            let PreferencePoll::Current(outcome)=pending.poll(scope,Some(owner),frame,&cfg)
+                                else{panic!("same-visit provider readback must be accepted");};
+                            store_flight(ctx,None);
+                            cfg=outcome.confirmed.unwrap();
+                            expected=cfg.reader_settings();
+                            set_status_result(ctx,scope,true,outcome.failed_write,Some(expected));
+                            assert_eq!(expected,changed);
+                        }
+                    }
+                    assert!(preference_read_known(ctx)&&cfg.reader_settings().enabled,
+                        "ROOT never sees a disable/enable transition during a confirmed scalar edit");
+                    assert_eq!(cfg.reader_settings().language,initial.language);
+                    let rows=rows_for_scope(ctx,scope,cfg.reader_settings());
+                    let mut keys=Vec::new();
+                    focus.begin(ui,None,false);
+                    let clip=ui.clip_rect();
+                    let scale_rect=ui.allocate_exact_size(vec2(240.0,28.0),egui::Sense::hover()).0;
+                    let _=focus.item(ui,scale,scale_rect,clip,Place::Page);
+                    for row in &rows{
+                        let id=match row{
+                            Row::Toggle{key,on,..}=>{
+                                assert!(*on);
+                                key
+                            }
+                            Row::Choice{key,value,wide_slider,slider_fraction,..}=>{
+                                if let Some(slider_kind)=Slider::ALL.into_iter().find(|s|s.key()==key.as_str()){
+                                    let spec=wide_slider.as_ref().expect("real reader slider row");
+                                    assert!(spec.enabled&&spec.kind==WideSliderKind::Reader);
+                                    assert_eq!(value,&format!("{}%",slider_kind.get(cfg.reader_settings())));
+                                    assert_eq!(*slider_fraction,Some(f32::from(slider_kind.get(cfg.reader_settings()))/100.0));
+                                }
+                                key
+                            }
+                            _=>continue,
+                        };
+                        keys.push(id.as_str());
+                        let rect=ui.allocate_exact_size(vec2(240.0,28.0),egui::Sense::hover()).0;
+                        let _=focus.item(ui,Id::unique(("bp-set-row",ACCESSIBILITY,id.as_str())),rect,clip,Place::Page);
+                    }
+                    assert_eq!(keys,["disp-reader-enabled","disp-reader-volume","disp-reader-rate",
+                        "disp-reader-pitch",LANGUAGE_ROW],"stable row identities during transaction {adjustment}");
+                    assert!(!focus.end(&[scale],scale));
+                    assert_eq!(focus.current,Some(key),"the actual registration must retain the scalar focus");
+                });
+                textures.finish(&mut out);
+            }
+        }
+    }
+
+    #[test]
+    fn w53_reader_pending_revisit_preserves_confirmation_but_failure_and_new_owner_close(){
+        use crate::bigpicture::focus::reader::preference_read_known;
+        let ctx=egui::Context::default();
+        let mut textures=FrameTextures::default();
+        let owner=PreferenceOwner{owner:1,launch:2,login:3};
+        let scope=Scope{viewport:egui::ViewportId::ROOT,visit:4,since:8,in_game:false,wake:0,owner:Some(owner)};
+        let next=Scope{visit:5,..scope};
+        let mut cfg=AccessibilityConfig::default();
+        cfg.set_reader_settings(ReaderSettings{enabled:true,volume:70,..Default::default()});
+        let prefs=cfg.reader_settings();
+        for step in 0..6{
+            let mut out=ctx.run_ui(egui::RawInput::default(),|ui|{
+                let ctx=ui.ctx();
+                let frame=ctx.cumulative_frame_nr();
+                match step{
+                    0=>{
+                        set_owner(ctx,Some(owner));
+                        // No provider receipt: pending initial read is fail-closed.
+                        retain_pending_status(ctx,scope,prefs,frame);
+                        assert!(!preference_read_known(ctx));
+                    }
+                    1=>{
+                        set_status_result(ctx,scope,true,false,Some(prefs));
+                        store_flight(ctx,Some(PreferenceFlight{scope,owner,before:cfg.clone(),
+                            last_frame:frame,retired:false,result:Arc::new(Mutex::new(None))}));
+                        retain_pending_status(ctx,scope,prefs,frame);
+                        assert!(preference_read_known(ctx)&&read_known(ctx,scope));
+                    }
+                    2=>{
+                        // Another section paints, not Reader::prepare. The
+                        // confirmed global configuration stays available.
+                        assert!(preference_read_known(ctx));
+                    }
+                    3=>{
+                        let mut pending=flight(ctx).unwrap();
+                        assert!(matches!(pending.poll(next,Some(owner),frame,&cfg),PreferencePoll::Pending));
+                        assert!(pending.retired);
+                        store_flight(ctx,Some(pending));
+                        retain_pending_status(ctx,next,prefs,frame);
+                        assert!(preference_read_known(ctx)&&!read_known(ctx,next));
+                        assert!(rows_for_scope(ctx,next,prefs).iter().any(|row|
+                            matches!(row,Row::Choice{key,..} if key=="disp-reader-volume")));
+                    }
+                    4=>{
+                        let other=PreferenceOwner{login:4,..owner};
+                        let foreign=Scope{owner:Some(other),..next};
+                        set_owner(ctx,Some(other));
+                        retain_pending_status(ctx,foreign,prefs,frame);
+                        assert!(!preference_read_known(ctx));
+                        assert!(rows_for_scope(ctx,foreign,prefs).iter().all(|row|matches!(row,Row::Info{..})));
+                    }
+                    _=>{
+                        set_owner(ctx,Some(owner));
+                        store_flight(ctx,None);
+                        // This is the same production status transition as
+                        // a provider result with no confirmed readback.
+                        set_status_result(ctx,next,false,true,None);
+                        assert!(!preference_read_known(ctx)&&!read_known(ctx,next));
+                        assert!(rows_for_scope(ctx,next,prefs).iter().any(|row|
+                            matches!(row,Row::Button{key,..} if key=="disp-reader-retry")));
+                    }
+                }
+            });
+            textures.finish(&mut out);
+        }
     }
 
     #[test]

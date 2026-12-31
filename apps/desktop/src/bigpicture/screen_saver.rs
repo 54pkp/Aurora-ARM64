@@ -469,6 +469,13 @@ impl Saver {
         self.wake = false;
     }
 
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    fn retire_cover_for_wake(&mut self, frame: u64, now: Instant, busy: bool) -> bool {
+        self.retire_cover(now);
+        self.fence.begin();
+        self.drain_wake(frame, now, busy)
+    }
+
     fn retire_cover_for_pending_back(&mut self, frame: u64, now: Instant) {
         self.retire_cover(now);
         self.fence.begin();
@@ -950,20 +957,34 @@ fn retire_shot_media(){
 pub(crate) fn retire_shots(ctx:&Context){
     if ctx.viewport_id()!=ViewportId::ROOT{return;}
     retire_shot_media();
+    drive_recent_art(ctx,None,false);
     shot_policy::drive(ctx,None,false);
-    // Abandon only a visit which could show private screenshots. A hidden
-    // ROOT cannot keep a prior eligible clock or pending preview ticket.
-    let revoked=ctx.data_mut(|d|{
+    let now=Instant::now();
+    // Hidden/exiting/logged-out ROOT cannot keep a prior eligible clock,
+    // painted cover, slides or pending preview ticket, regardless of shot
+    // mode. Preserve an active WakeFence (e.g. left by retire_replaced_root).
+    let (active_ticket,queued)=ctx.data_mut(|d|{
         let queued=d.get_temp::<PreviewRequest>(preview_id());
         d.remove::<PreviewRequest>(preview_id());
-        if let Some(old)=d.get_temp::<Saver>(state_id())
-            &&old.scope.is_some_and(|s|shots_enabled(s.shot_mode)){
-            d.remove::<Saver>(state_id());
-            return old.preview_ticket.or(queued);
-        }
-        queued
+        let active_ticket=if let Some(mut old)=d.get_temp::<Saver>(state_id()){
+            let ticket=old.preview_ticket.take();
+            if old.fence.active{
+                if old.started.is_some()||old.slides.is_some()||old.scope.is_some()||ticket.is_some(){
+                    old.retire_cover(now);
+                    old.scope=None;
+                    d.insert_temp(state_id(),old);
+                }
+            }else{
+                d.remove::<Saver>(state_id());
+            }
+            ticket
+        }else{
+            None
+        };
+        (active_ticket,queued)
     });
-    if let Some(ticket)=revoked{report_preview(ticket,PreviewStatus::Revoked);}
+    if let Some(ticket)=active_ticket{report_preview(ticket,PreviewStatus::Revoked);}
+    if let Some(ticket)=queued{report_preview(ticket,PreviewStatus::Revoked);}
 }
 
 fn shots_enabled(mode:Option<ShotMode>)->bool{
@@ -1194,22 +1215,25 @@ fn intercept_native(app: &mut crate::app::SteamApp, ui: &mut Ui, sampled_quiet:&
         ctx.data_mut(|d| d.insert_temp(state_id(), saver));
         return false;
     }
+    let mut wake_swallow = None;
     if automatic_reset || timeout || (was_active && (scope_lost || interaction)) {
         // Pending art has the same idle authority as a painted cover, but
         // only a cover that actually drew may consume a wake gesture.
         let status = preview_exit_status(kind, scope_lost, timeout, interaction);
         finish_preview_return(&mut saver, status, app, &ctx, ui.is_enabled() && ui.is_visible());
-        saver.retire_cover(now);
         if was_active && interaction {
-            saver.fence.begin();
+            // Preserve pre-retire wake busy state (`interaction`); `retire_cover`
+            // clears `saver.wake` when exiting a painted cover.
+            wake_swallow = Some(saver.retire_cover_for_wake(frame, now, interaction));
             clear_wake_edges(&mut app.bigpicture, ui, true);
+        } else {
+            saver.retire_cover(now);
         }
     }
-    if saver.fence.active {
+    if saver.fence.active || wake_swallow.is_some() {
         retire_shot_media();
         if let Some(ticket) = preview { report_preview(ticket, PreviewStatus::NotAllowed); }
-        let busy = edge || held || queued || saver.wake;
-        let swallow = saver.drain_wake(frame, now, busy);
+        let swallow = wake_swallow.unwrap_or_else(|| saver.drain_wake(frame, now, interaction));
         if swallow {
             clear_wake_edges(&mut app.bigpicture, ui, false);
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -2027,5 +2051,123 @@ mod tests {
         assert!(!ordinary(Press::Guide));
         assert!(!ordinary(Press::VolumeMute));
         assert!(!ordinary(Press::ForceQuitPrompt));
+    }
+
+    #[test]
+    fn w53_m30zw_saver_pad_only_wake_retire_keeps_busy_frame_and_two_frame_fence() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let mut saver = Saver { started: Some(now), ..Saver::default() };
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver.clone()));
+        // ROOT boundary pad wake sets saver.wake=true with no egui edge/held/queued input.
+        assert!(consume_pad_wake(&ctx, Press::A));
+        saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        assert!(saver.wake);
+        let interaction = saver.wake; // edge=false, held=false, queued=false
+        assert!(saver.retire_cover_for_wake(10, now, interaction));
+        assert!(saver.started.is_none() && !saver.wake);
+        assert!(saver.fence.active);
+        assert_eq!(saver.fence.busy_frame, Some(10));
+        assert_eq!(saver.fence.neutral_frame, None);
+        // Same-frame re-layout pass stays busy without advancing to neutral.
+        assert!(saver.drain_wake(10, now, false));
+        assert_eq!(saver.fence.neutral_frame, None);
+        // Frame N+1 is the first neutral frame; still swallowed.
+        let t1 = now + Duration::from_millis(16);
+        assert!(saver.drain_wake(11, t1, false));
+        assert!(saver.fence.active);
+        assert_eq!(saver.fence.neutral_frame, Some(11));
+        assert!(saver.drain_wake(11, t1, false));
+        // Frame N+2 releases the fence.
+        let t2 = now + Duration::from_millis(32);
+        assert!(!saver.drain_wake(12, t2, false));
+        assert!(!saver.fence.active);
+        assert_eq!(saver.fence.busy_frame, None);
+        assert_eq!(saver.fence.neutral_frame, None);
+
+        // ConfirmDown-only wake at ROOT boundary follows the same 2-frame contract.
+        let mut confirm_saver = Saver { started: Some(t2), ..Saver::default() };
+        ctx.data_mut(|d| d.insert_temp(state_id(), confirm_saver.clone()));
+        assert!(consume_pad_confirm_wake(&ctx, true));
+        confirm_saver = ctx.data(|d| d.get_temp::<Saver>(state_id())).unwrap();
+        assert!(confirm_saver.wake);
+        assert!(confirm_saver.retire_cover_for_wake(20, t2, confirm_saver.wake));
+        assert_eq!(confirm_saver.fence.busy_frame, Some(20));
+        assert_eq!(confirm_saver.fence.neutral_frame, None);
+        assert!(confirm_saver.drain_wake(21, t2 + Duration::from_millis(16), false));
+        assert_eq!(confirm_saver.fence.neutral_frame, Some(21));
+        assert!(!confirm_saver.drain_wake(22, t2 + Duration::from_millis(32), false));
+        assert!(!confirm_saver.fence.active);
+    }
+
+    #[test]
+    fn w53_m30zw_saver_retire_shots_clears_default_recent_art_and_preserves_active_fence() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let owner = RecentArtOwner::synthetic(42, 1);
+        let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_keep_tx, rx) = std::sync::mpsc::sync_channel(1);
+        RECENT_PREF.with(|cache| {
+            let mut c = cache.borrow_mut();
+            *c = RecentCache::default();
+            assert!(c.bind(Some(owner)));
+            let (ticket, _) = c.begin_read(now).unwrap();
+            assert!(c.finish(ticket, Some(RecentPolicy::initial(42)), now));
+            RECENT_WORKER.with(|slot| {
+                *slot.borrow_mut() = Some(RecentWorker {
+                    ticket,
+                    cancelled: cancelled.clone(),
+                    result: rx,
+                });
+            });
+        });
+        assert_eq!(recent_art_view(Some(owner)).confirmed, Some(true));
+
+        let origin = PreviewVisit { owner: 42, login: 1, visit: 5, since: 9, wake_epoch: 6 };
+        let ticket = PreviewRequest { frame: 40, origin, opener: Id::new("fixture"), sources: None };
+        PREVIEW_RECEIPT.with(|slot| {
+            slot.set(Some(PreviewReceipt { request: ticket, status: PreviewStatus::Started }));
+        });
+        let default_scope = Scope {
+            owner: 42, login: 1, connection: 1, playing_revision: 10, wake_epoch: 6, visit: 5,
+            apps: 1, local: 1, library: 1, on_ac: true, power_generation: 1, minutes: 5,
+            recent_art: Some(true), recent_revision: 1, shot_mode: Some(ShotMode::None),
+            shot_revision: 1, kind: Kind::Preview,
+        };
+        let saver = Saver {
+            scope: Some(default_scope),
+            started: Some(now),
+            slides: Some(slideshow::Slideshow::new(Vec::new(), now)),
+            preview_ticket: Some(ticket),
+            ..Saver::default()
+        };
+        ctx.data_mut(|d| d.insert_temp(state_id(), saver));
+
+        retire_shots(&ctx);
+
+        assert!(ctx.data(|d| d.get_temp::<Saver>(state_id())).is_none());
+        assert_eq!(preview_status(origin), Some(PreviewStatus::Revoked));
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(recent_art_view(Some(owner)).enabled, None);
+        assert!(!consume_pad_wake(&ctx, Press::A));
+        assert!(!consume_pad_confirm_wake(&ctx, true));
+
+        // Active WakeFence left by retire_replaced_root must survive retire_shots.
+        let mut fenced = Saver::default();
+        fenced.fence.begin();
+        assert!(fenced.drain_wake(30, now, true));
+        ctx.data_mut(|d| d.insert_temp(state_id(), fenced));
+
+        retire_shots(&ctx);
+
+        let kept = ctx.data(|d| d.get_temp::<Saver>(state_id()))
+            .expect("active WakeFence must not be deleted by retire_shots");
+        assert!(kept.fence.active);
+        assert_eq!(kept.fence.busy_frame, Some(30));
+
+        // Clean up thread-local state for sibling tests.
+        RECENT_WORKER.with(|slot| *slot.borrow_mut() = None);
+        RECENT_PREF.with(|cache| *cache.borrow_mut() = RecentCache::default());
+        PREVIEW_RECEIPT.with(|slot| slot.set(None));
     }
 }

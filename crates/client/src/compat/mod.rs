@@ -99,6 +99,18 @@ pub enum CompatWriteAction {
     },
 }
 
+impl CompatWriteAction {
+    /// A physical named selection needs the same registration for both scopes.
+    /// Clearing the global choice and per-game mode choices do not name a tool.
+    pub fn named_selection(&self) -> Option<&str> {
+        match self {
+            Self::SelectAppTool { choice: ToolChoice::Named(name), .. }
+            | Self::SetGlobalDefault { tool: Some(name) } => Some(name),
+            _ => None,
+        }
+    }
+}
+
 /// Snapshot of games and compatibility tools currently in active use.
 ///
 /// When `ambiguous` is true (e.g., multiple running launches or an active
@@ -1596,6 +1608,30 @@ pub fn verify_approval(
 
 pub const WINE_CELLAR_NEEDS_ARM64: bool = cfg!(all(target_os = "linux", target_arch = "aarch64"));
 
+/// Shared final gate. Never touch the preference before a named registration
+/// is verified against the current effective root; a clear must not scan at all.
+fn commit_wine_cellar_named_or_default(
+    name: Option<&str>,
+    witnessed: Option<&crate::runtime_config::WineCellarRegistration>,
+    needs_registration: bool,
+    current_catalog: impl FnOnce() -> Option<crate::runtime_config::GlobalCompatCatalog>,
+    write: impl FnOnce(Option<String>) -> Result<(), CompatWriteError>,
+) -> Result<(), CompatWriteError> {
+    if let Some(name) = name {
+        if !is_valid_tool_name(name) {
+            return Err(CompatWriteError::InvalidToolName(name.to_owned()));
+        }
+        if needs_registration {
+            let reviewed = witnessed.ok_or(CompatWriteError::SelectionRegistrationChanged)?;
+            let live = current_catalog().ok_or(CompatWriteError::SelectionRegistrationChanged)?;
+            if !reviewed.is_current(name, &live) {
+                return Err(CompatWriteError::SelectionRegistrationChanged);
+            }
+        }
+    }
+    write(name.map(str::to_owned))
+}
+
 /// Keep the old choice on any failure: the write closure is reached only
 /// after an exact current registration check. Mode choices never read a registry.
 pub(crate) fn commit_wine_cellar_game_choice(
@@ -1609,19 +1645,9 @@ pub(crate) fn commit_wine_cellar_game_choice(
         ToolChoice::Default => None,
         ToolChoice::Native => Some(crate::NATIVE.to_owned()),
         ToolChoice::DefaultProton => Some(crate::DEFAULT_PROTON.to_owned()),
-        ToolChoice::Named(name) => {
-            if !is_valid_tool_name(name) {
-                return Err(CompatWriteError::InvalidToolName(name.clone()));
-            }
-            if needs_registration {
-                let reviewed = witnessed.ok_or(CompatWriteError::SelectionRegistrationChanged)?;
-                let live = current_catalog().ok_or(CompatWriteError::SelectionRegistrationChanged)?;
-                if !reviewed.is_current(name, &live) {
-                    return Err(CompatWriteError::SelectionRegistrationChanged);
-                }
-            }
-            Some(name.clone())
-        }
+        ToolChoice::Named(name) => return commit_wine_cellar_named_or_default(
+            Some(name), witnessed, needs_registration, current_catalog, write,
+        ),
     };
     write(value)
 }
@@ -1651,15 +1677,11 @@ pub fn apply_local_selection(
                     .map_err(|error| CompatWriteError::IoFailed(error.to_string())),
             )
         }
-        CompatWriteAction::SetGlobalDefault { tool } => {
-            if let Some(name) = tool
-                && !is_valid_tool_name(name)
-            {
-                return Err(CompatWriteError::InvalidToolName(name.clone()));
-            }
-            crate::set_proton_override(tool.clone());
-            Ok(())
-        }
+        CompatWriteAction::SetGlobalDefault { tool } => commit_wine_cellar_named_or_default(
+            tool.as_deref(), registration, WINE_CELLAR_NEEDS_ARM64,
+            || crate::runtime_config::wine_cellar_current_catalog(review_root),
+            |value| { crate::set_proton_override(value); Ok(()) },
+        ),
         CompatWriteAction::InstallTool { .. } | CompatWriteAction::RemoveTool { .. } => {
             Err(CompatWriteError::PermissionRequired {
                 method: plan.permission_method(),
@@ -1873,6 +1895,18 @@ pub(crate) fn register_private_selection_fixtures(root: &Path, names: &[&str]) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn w53_wine_cellar_global_commit_requires_witness_but_clear_does_not_scan() {
+        let mut saved = Some("previous".to_owned());
+        let result = commit_wine_cellar_named_or_default(Some("fixture-proton"), None, true,
+            || panic!("no witness: do not scan"), |value| { saved = value; Ok(()) });
+        assert_eq!(result, Err(CompatWriteError::SelectionRegistrationChanged));
+        assert_eq!(saved.as_deref(), Some("previous"));
+        commit_wine_cellar_named_or_default(None, None, true,
+            || panic!("clear must not scan"), |value| { saved = value; Ok(()) }).unwrap();
+        assert!(saved.is_none());
+    }
+
     fn sample_tools(compat_root: &Path) -> Vec<CompatToolEntry> {
         vec![
             CompatToolEntry {
@@ -1960,12 +1994,10 @@ mod tests {
         let apply = |action| {
             let plan = CompatWritePlan { action, confined_path: None, fallback_notice: None };
             let root = home.join(".local/share/Steam");
-            let registered = match &plan.action {
-                CompatWriteAction::SelectAppTool { choice: ToolChoice::Named(name), .. } =>
-                    crate::runtime_config::wine_cellar_current_catalog(Some(&root))
-                        .and_then(|catalog| catalog.wine_cellar_registration(name)),
-                _ => None,
-            };
+            let registered = plan.action.named_selection().and_then(|name| {
+                crate::runtime_config::wine_cellar_current_catalog(Some(&root))
+                    .and_then(|catalog| catalog.wine_cellar_registration(name))
+            });
             apply_local_selection(&plan, &WriteApproval::for_plan(&plan), &ActiveSession::idle(),
                 Some(&root), registered.as_ref())
         };

@@ -1725,6 +1725,11 @@ impl PluginRecovery {
         self.entries.remove(plugin_name);
     }
 
+    fn clear_recoverable(&mut self) {
+        self.entries
+            .retain(|_, entry| !entry.last_fault.is_recoverable());
+    }
+
     #[cfg(test)]
     fn status(&self, plugin_name: &str, now: Instant) -> PluginHealth {
         match self.entries.get(plugin_name) {
@@ -1763,6 +1768,27 @@ fn record_plugin_healthy(plugin_name: &str) {
 #[allow(dead_code)]
 pub(super) fn clear_plugin_recovery(plugin_name: &str) {
     record_plugin_healthy(plugin_name);
+}
+
+/// Reset per-plugin recovery backoff for recoverable runtime/loader faults
+/// (such as renderer stops or Decky Loader disconnects/restarts) when the user
+/// explicitly invokes "Reconnect Decky". Non-recoverable faults (`Fault::Source`,
+/// `Failure::Steam`, etc.) are strictly preserved.
+pub(super) fn clear_recoverable_plugin_recovery() {
+    PLUGIN_RECOVERY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .clear_recoverable();
+}
+
+#[cfg(test)]
+pub(super) fn record_plugin_fault_for_test(plugin_name: &str, fault: Fault) {
+    record_plugin_fault(plugin_name, fault);
+}
+
+#[cfg(test)]
+pub(super) fn check_plugin_attach_for_test(plugin_name: &str) -> Result<(), Fault> {
+    check_plugin_attach(plugin_name)
 }
 
 enum RequestTarget {
@@ -7839,6 +7865,97 @@ mod tests {
         recovery.record_healthy("PowerTools");
         assert_eq!(recovery.status("PowerTools", now), PluginHealth::Healthy);
         assert_eq!(recovery.record_fault("PowerTools", crash, now), FAULT_BACKOFF_BASE);
+    }
+
+    #[test]
+    fn manual_reconnect_clears_only_recoverable_plugin_backoff_preserving_source_steam_and_siblings() {
+        let mut recovery = PluginRecovery::new();
+        let t0 = Instant::now();
+
+        // Trigger recoverable faults on two target plugins while leaving a sibling untouched.
+        let d_interrupted = recovery.record_fault(
+            "M30zuLoaderTarget",
+            Fault::Loader(loader::Failure::Interrupted),
+            t0,
+        );
+        let d_renderer = recovery.record_fault("M30zuRendererTarget", Fault::Renderer, t0);
+        assert_eq!(d_interrupted, FAULT_BACKOFF_BASE);
+        assert_eq!(d_renderer, FAULT_BACKOFF_BASE);
+
+        // Escalate once to simulate short visits (< FAULT_BACKOFF_MAX) not resetting consecutive_faults.
+        let d_escalated = recovery.record_fault(
+            "M30zuLoaderTarget",
+            Fault::Loader(loader::Failure::Interrupted),
+            t0 + Duration::from_millis(50),
+        );
+        assert_eq!(d_escalated, Duration::from_millis(1_000));
+
+        // Non-recoverable faults must never be cleared by manual reconnect.
+        let _ = recovery.record_fault("M30zuSourceTarget", Fault::Source, t0);
+        let _ = recovery.record_fault(
+            "M30zuSteamTarget",
+            Fault::Loader(loader::Failure::Steam),
+            t0,
+        );
+
+        let within_backoff = t0 + Duration::from_millis(100);
+        assert_eq!(
+            recovery.check_attach("M30zuLoaderTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Busy))
+        );
+        assert_eq!(
+            recovery.check_attach("M30zuRendererTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Busy))
+        );
+        assert_eq!(recovery.check_attach("M30zuSibling", within_backoff), Ok(()));
+        assert_eq!(
+            recovery.check_attach("M30zuSourceTarget", within_backoff),
+            Err(Fault::Source)
+        );
+        assert_eq!(
+            recovery.check_attach("M30zuSteamTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Steam))
+        );
+
+        // Clearing recoverable backoff unblocks Loader/Renderer targets immediately,
+        // keeps sibling healthy, and preserves Fault::Source + Failure::Steam blocks.
+        recovery.clear_recoverable();
+
+        assert_eq!(
+            recovery.check_attach("M30zuLoaderTarget", within_backoff),
+            Ok(())
+        );
+        assert_eq!(
+            recovery.check_attach("M30zuRendererTarget", within_backoff),
+            Ok(())
+        );
+        assert_eq!(recovery.check_attach("M30zuSibling", within_backoff), Ok(()));
+        assert_eq!(
+            recovery.status("M30zuLoaderTarget", within_backoff),
+            PluginHealth::Healthy
+        );
+        assert_eq!(
+            recovery.status("M30zuRendererTarget", within_backoff),
+            PluginHealth::Healthy
+        );
+        assert_eq!(
+            recovery.check_attach("M30zuSourceTarget", within_backoff),
+            Err(Fault::Source)
+        );
+        assert_eq!(
+            recovery.check_attach("M30zuSteamTarget", within_backoff),
+            Err(Fault::Loader(loader::Failure::Steam))
+        );
+
+        // A future fault after manual reconnect starts fresh at FAULT_BACKOFF_BASE.
+        assert_eq!(
+            recovery.record_fault(
+                "M30zuLoaderTarget",
+                Fault::Loader(loader::Failure::Interrupted),
+                within_backoff
+            ),
+            FAULT_BACKOFF_BASE
+        );
     }
 
     #[test]

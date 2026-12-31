@@ -518,8 +518,10 @@ pub(super) struct TelemetrySnapshot {
     pub display: DisplayTelemetry,
     pub compositor: CompositorKind,
     pub scanout: DirectScanoutStatus,
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
     plane_observed_at: Option<Instant>,
+    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+    plane_layer: Option<super::framegen_status::QamPlaneLayer>,
     pub framegen: FrameGenSnapshot,
     // Only the bounded mode and sanitizer warning, never arbitrary debug text.
     #[cfg(target_os = "linux")]
@@ -2389,8 +2391,10 @@ fn collect_snapshot_blocking(
         TelemetrySnapshot {
             turnip_config: playing.and_then(|app| client::odin_turnip::load(app).ok())
                 .map(|settings| settings.config_readout()),
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(test, target_arch = "aarch64"))]
             plane_observed_at: None,
+            #[cfg(any(test, target_arch = "aarch64"))]
+            plane_layer: None,
             armada: read_armada_sample(),
             // Both Odin QAM skins consume the existing SystemStatus worker
             // ticket. Do not start a second independent battery sample.
@@ -2455,6 +2459,26 @@ fn should_probe_planes(
     force || last_topology.is_none_or(|prev| prev != current_topology)
 }
 
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn plan_framegen_planes(
+    force: bool,
+    last_topology: Option<&DisplayTopology>,
+    previous_layer: Option<super::framegen_status::QamPlaneLayer>,
+    snapshot: &mut TelemetrySnapshot,
+    mut evidence: super::framegen_status::QamCounterWindow,
+    report: Option<(std::time::SystemTime, super::framegen_status::LayerReport)>,
+) -> bool {
+    let was_live_fg = evidence.is_advancing();
+    let live_fg = evidence.observe(report);
+    snapshot.plane_layer = report.and_then(|(_, layer)| layer.qam_plane_layer());
+    let layer_changed = previous_layer != snapshot.plane_layer;
+    should_probe_planes(
+        force || live_fg || was_live_fg != live_fg || layer_changed,
+        last_topology,
+        &snapshot.display.topology,
+    )
+}
+
 // ---- Lifecycle-managed Panel ----
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2508,7 +2532,7 @@ struct QamFrameGenVisit {
     output_stamp: Option<QamOutputStamp>,
     // Unbound never disables launch-scoped readback; only loss after proof does.
     lost_output: bool,
-    wait_for_output_sample: bool,
+    output_sample_after: Option<Instant>,
     retry_after_setback: Option<Instant>,
     epoch: super::framegen_status::QamReportEpoch,
     frame: u64,
@@ -2588,6 +2612,28 @@ impl Panel {
             .is_some_and(|age|age < STATUS_MAX_AGE)
     }
 
+    fn output_sample_unproven(&self) -> bool {
+        self.framegen_visit.as_ref()
+            .is_some_and(|visit| visit.lost_output || visit.output_sample_after.is_some())
+    }
+
+    fn timing_sample(&self, view: &TelemetrySnapshot, now: Instant, allowed: bool) -> Option<TimingSample> {
+        let visit = self.framegen_visit.as_ref()?;
+        if !allowed || self.output_sample_unproven() || !self.snapshot_is_current(now) {
+            return None;
+        }
+        let refresh_mhz = match &view.display.topology {
+            DisplayTopology::Internal { refresh_mhz } | DisplayTopology::DockedExternal { refresh_mhz, .. }
+                | DisplayTopology::Dual { refresh_mhz } => *refresh_mhz,
+            _ => None,
+        };
+        Some(TimingSample {
+            app: Some(visit.key.launch.0), revision: visit.key.launch.1,
+            direct: view.scanout.is_hardware_direct(), refresh_mhz,
+            sampled_at: self.last_updated,
+        })
+    }
+
     /// Read the same existing source as the hero, without another device query.
     /// A snapshot opening is tied to its exact generation and age. The native
     /// source's cache already rejects stale/wrong-scope reads.
@@ -2651,7 +2697,7 @@ impl Panel {
         self.leave();
         self.framegen_visit = key.map(|key| QamFrameGenVisit {
             key, frame, since: now, counter: Default::default(), lost_output: false,
-            wait_for_output_sample: false, retry_after_setback: None, epoch: Default::default(),
+            output_sample_after: None, retry_after_setback: None, epoch: Default::default(),
             report_lifetime: Default::default(),
             #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
             output_stamp: None,
@@ -2684,7 +2730,7 @@ impl Panel {
         visit.epoch.output_boundary(now);
         visit.counter = Default::default();
         visit.report_lifetime = Default::default();
-        visit.wait_for_output_sample = true;
+        visit.output_sample_after = Some(now);
         self.retire_output_projection();
         // Preserve the age of the independent battery/profile snapshot on loss
         // and reacquisition. A direct positive replacement keeps its old refresh policy.
@@ -2709,7 +2755,7 @@ impl Panel {
         visit.since = wall;
         visit.counter = Default::default();
         visit.report_lifetime = Default::default();
-        visit.wait_for_output_sample = true;
+        visit.output_sample_after = Some(now);
         visit.retry_after_setback = self.last_refresh_start.max(self.last_updated)
             .and_then(|at| at.checked_add(REFRESH_INTERVAL));
         self.retire_output_projection();
@@ -2724,8 +2770,11 @@ impl Panel {
             snapshot.framegen.report = None;
             snapshot.display = DisplayTelemetry::default();
             snapshot.scanout = DirectScanoutStatus::Unconfirmed;
-            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            { snapshot.plane_observed_at = None; }
+            #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+            {
+                snapshot.plane_observed_at = None;
+                snapshot.plane_layer = None;
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         { self.last_planes_topology = None; }
@@ -2750,7 +2799,10 @@ impl Panel {
         let advancing = visit.counter.observe(current.map(|(stamp, report, _)| (stamp, report)));
         let recovered = visit.epoch.confirm(current.map(|(stamp, _, until)| (stamp, until)), now);
         if !recovered { return None; }
-        if current.is_some() { visit.wait_for_output_sample = false; }
+        // Odin's output readback is proven by a fresh planes receipt, not
+        // by an LSFG report. Keep the fallback desktop behavior unchanged.
+        #[cfg(not(any(test, all(target_os = "linux", target_arch = "aarch64"))))]
+        if current.is_some() { visit.output_sample_after = None; }
         current.map(|(_, mut report, expires)| {
             // Proving an increment is separate from reporting producer FPS
             // or displaying configuration. Hide an unproved positive total.
@@ -2850,6 +2902,16 @@ impl Panel {
         };
         match rx.try_recv() {
             Ok(snapshot) => {
+                #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+                if let Some(visit) = self.framegen_visit.as_mut()
+                    && !visit.lost_output
+                    && visit.output_sample_after.zip(snapshot.plane_observed_at)
+                        .is_some_and(|(boundary, measured)| measured >= boundary)
+                {
+                    // Both output and clock boundaries discard the old receiver.
+                    // The surviving probe can recover scanout even without LSFG.
+                    visit.output_sample_after = None;
+                }
                 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
                 {
                     self.last_planes_topology = Some(snapshot.display.topology.clone());
@@ -2896,7 +2958,8 @@ impl Panel {
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
         let last_planes_topology = self.last_planes_topology.clone();
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let prev_scanout = self.snapshot.as_ref().map(|s| (s.scanout, s.plane_observed_at));
+        let previous_planes = self.snapshot.as_ref()
+            .map(|s| (s.scanout, s.plane_observed_at, s.plane_layer));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let _ = force_planes;
         let (tx, rx) = oneshot::channel();
@@ -2906,7 +2969,10 @@ impl Panel {
             .map(|visit| (visit.key.launch, visit.since));
         self.last_refresh_start = Some(Instant::now());
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let mut evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
+        let evidence = self.framegen_visit.as_ref().map(|visit| visit.counter).unwrap_or_default();
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        let needs_fresh_output = self.framegen_visit.as_ref()
+            .is_some_and(|visit| visit.output_sample_after.is_some());
         let task = frame.app._rt.spawn(async move {
             #[cfg_attr(not(all(target_os = "linux", target_arch = "aarch64")), allow(unused_mut))]
             let Ok(mut snap) = tokio::task::spawn_blocking(move || collect_snapshot_blocking(isolated, playing, scope))
@@ -2919,17 +2985,19 @@ impl Panel {
                 };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !isolated && output_allowed {
-                // A new live FG sample can coincide with a presentation-path
-                // change without changing connectors. Do not pair it with
-                // old DRM evidence just because the topology stayed put.
-                let live_fg = evidence.observe(scope.and_then(|(launch, since)|
-                    snap.framegen.take_qam_readout(launch, since, std::time::SystemTime::now())));
-                if should_probe_planes(force_planes || live_fg, last_planes_topology.as_ref(), &snap.display.topology) {
+                let report = scope.and_then(|(launch, since)|
+                    snap.framegen.take_qam_readout(launch, since, std::time::SystemTime::now()));
+                let previous_layer = previous_planes.and_then(|(_, _, plane_layer)| plane_layer);
+                // A route edge can occur without a connector change or a
+                // second increment sample. Probe before pairing either readback.
+                if plan_framegen_planes(force_planes || needs_fresh_output,
+                    last_planes_topology.as_ref(), previous_layer, &mut snap, evidence, report)
+                {
                     let virtual_hint = matches!(snap.display.topology, DisplayTopology::Virtual);
                     let probe = crate::odin_sway::drm_probe::probe_live_planes_snapshot(virtual_hint).await;
                     snap.scanout = classify_live_planes_probe(&probe);
                     snap.plane_observed_at = Some(Instant::now());
-                } else if let Some((prev, at)) = prev_scanout {
+                } else if let Some((prev, at, _)) = previous_planes {
                     snap.scanout = prev;
                     snap.plane_observed_at = at;
                 }
@@ -3100,9 +3168,7 @@ impl Panel {
         if matches!(view.display.topology, DisplayTopology::Virtual) && !view.scanout.is_virtual() {
             view.scanout = DirectScanoutStatus::VirtualOutput;
         }
-        let output_unproven = self.framegen_visit.as_ref()
-            .is_some_and(|v| v.lost_output || v.wait_for_output_sample);
-        if output_unproven { view.scanout = DirectScanoutStatus::Unconfirmed; }
+        if self.output_sample_unproven() { view.scanout = DirectScanoutStatus::Unconfirmed; }
         let _ = &live;
 
         let battery_text = if steam_battery {
@@ -3114,18 +3180,7 @@ impl Panel {
         let display_text = format_display_summary(&view.display);
         let compositor_text = compositor_label(view.compositor);
         let scanout_text = format_scanout_summary(view.scanout);
-        let measured_mhz = match &view.display.topology {
-            DisplayTopology::Internal { refresh_mhz } | DisplayTopology::DockedExternal { refresh_mhz, .. }
-                | DisplayTopology::Dual { refresh_mhz } => *refresh_mhz,
-            _ => None,
-        };
-        let timing = self.framegen_visit.as_ref()
-            .filter(|_| !output_unproven && snapshot_current && active && diagnostic_allowed)
-            .map(|visit| TimingSample {
-                app: Some(visit.key.launch.0), revision: visit.key.launch.1,
-                direct: view.scanout.is_hardware_direct(), refresh_mhz: measured_mhz,
-                sampled_at: self.last_updated,
-            });
+        let timing = self.timing_sample(&view, now, active && diagnostic_allowed);
         self.publish_timing(&ctx,timing);
         {
             use super::super::perf_hud_layout::{publish_hud_observation, HudObservation};
@@ -6363,6 +6418,100 @@ POWER_SUPPLY_POWER_NOW=72433729";
         );
         assert!(en.contains("unknown") && en.contains("no feedback"), "{en}");
         assert!(!en.to_ascii_lowercase().contains("direct scanout"), "{en}");
+    }
+
+    #[test]
+    fn w53_fg_toggle_triggers_planes_reprobe_and_inactive_fg_clears_output_wait() {
+        use super::super::framegen_status::{QamCounterWindow, TIMING_SAMPLE_KEY};
+        use QamOutputEvidence::{Unavailable, Verified};
+
+        let key = w38_fg_key();
+        let t = Instant::now();
+        let w = std::time::UNIX_EPOCH + Duration::from_secs(100);
+        let sec = Duration::from_secs(1);
+        let topology = DisplayTopology::Internal { refresh_mhz: Some(120_000) };
+        let direct = DirectScanoutStatus::HardwareDirect {
+            rotation_mask: 8, buffer: [1920, 1080], destination: [1080, 1920],
+        };
+        let composite = DirectScanoutStatus::GpuComposite { buffer: [1920, 1080] };
+        let mut previous = TelemetrySnapshot { scanout: direct, ..Default::default() };
+        let mut counter = QamCounterWindow::default();
+        for (dt, count, report_fields, reprobe, advancing) in [
+            (1, None, "", false, false), // no layer, topology unchanged
+            (2, None, r#","native_fps":60,"output_fps":120"#, true, false), // first report, no counter
+            (3, Some(7), r#","native_fps":60,"output_fps":120"#, false, false),
+            (4, Some(8), r#","native_fps":60,"output_fps":120"#, true, true),
+            (5, Some(8), r#","native_fps":60,"output_fps":120,"passthrough_active":true"#, true, false),
+            (6, Some(8), r#","native_fps":60,"output_fps":120,"passthrough_active":true"#, false, false),
+            (7, Some(9), r#","native_fps":60,"output_fps":120"#, true, false),
+            (8, Some(10), r#","native_fps":60,"output_fps":120"#, true, true),
+            (9, Some(10), r#","native_fps":0,"output_fps":0"#, true, false),
+            (10, None, "", true, false), // layer gone
+            (11, None, "", false, false), // inactive refresh budget unchanged
+        ] {
+            let mut next = if report_fields.is_empty() {
+                TelemetrySnapshot::default()
+            } else {
+                w53_qam_values(key, w + dt*sec, t + dt*sec, count, false, report_fields)
+            };
+            next.display.topology = topology.clone();
+            let report = next.framegen.take_qam_readout_at(key.launch, w, w + dt*sec, t + dt*sec);
+            assert_eq!(plan_framegen_planes(false, Some(&topology), previous.plane_layer,
+                &mut next, counter, report), reprobe, "sample {dt}");
+            assert_eq!(counter.observe(report), advancing, "sample {dt} counter");
+            previous = next;
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut panel = Panel::default();
+        let ctx = egui::Context::default();
+        let a = QamOutputStamp { connection: 2, output: 3, resource: 4 };
+        let b = QamOutputStamp { resource: 5, ..a };
+        panel.observe_framegen_visit(Some(key), 1, w);
+        panel.poll_with_native_output(Verified(a), w, t);
+        panel.snapshot = Some(TelemetrySnapshot { scanout: composite, ..Default::default() });
+        panel.last_updated = Some(t);
+        let (retired, rx) = oneshot::channel();
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        panel.poll_with_native_output(Verified(b), w + sec, t + sec);
+        assert!(retired.send(TelemetrySnapshot::default()).is_err(), "old receiver survives output edge");
+        assert_eq!(panel.snapshot.as_ref().unwrap().scanout, DirectScanoutStatus::Unconfirmed);
+        assert!(panel.output_sample_unproven());
+
+        // Even a plausible scanout value cannot stand in for a current probe.
+        // Cover both cached pre-boundary data and an absent receipt.
+        for (dt, no_proof) in [(2, Some(t)), (3, None)] {
+            let (tx, rx) = oneshot::channel();
+            panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+            assert!(tx.send(TelemetrySnapshot { scanout: direct, plane_observed_at: no_proof,
+                ..Default::default() }).is_ok());
+            panel.poll_with_native_output(Verified(b), w + dt*sec, t + dt*sec);
+            let timing = panel.timing_sample(panel.snapshot.as_ref().unwrap(), t + dt*sec, true);
+            assert!(timing.is_none());
+        }
+
+        let (tx, rx) = oneshot::channel();
+        panel.pending = Some((rx, rt.spawn(std::future::pending::<()>())));
+        let mut fresh = TelemetrySnapshot { scanout: direct, plane_observed_at: Some(t + 4*sec),
+            ..Default::default() };
+        fresh.display.topology = topology;
+        assert!(tx.send(fresh).is_ok()); // plain scanout receipt, no LSFG report
+        panel.poll_with_native_output(Verified(b), w + 4*sec, t + 4*sec);
+        assert!(!panel.output_sample_unproven());
+        assert!(panel.qam_framegen_report_at(w + 4*sec, t + 4*sec).is_none());
+        let timing = panel.timing_sample(panel.snapshot.as_ref().unwrap(), t + 4*sec, true);
+        panel.publish_timing(&ctx, timing);
+        let published = ctx.data(|d| d.get_temp::<TimingSample>(egui::Id::unique(TIMING_SAMPLE_KEY))).unwrap();
+        assert_eq!((published.app, published.revision, published.direct, published.refresh_mhz),
+            (Some(key.launch.0), key.launch.1, true, Some(120_000)));
+
+        // A plain output receipt must not let a pre-fence producer recover.
+        let stale = w53_qam_sample(key, w + sec, t + 4*sec, Some(999), false).framegen;
+        panel.snapshot.as_mut().unwrap().framegen = stale;
+        assert!(panel.qam_framegen_report_at(w + 4*sec, t + 4*sec).is_none());
+        panel.poll_with_native_output(Unavailable, w + 5*sec, t + 5*sec);
+        assert!(panel.output_sample_unproven());
+        assert!(ctx.data(|d| d.get_temp::<TimingSample>(egui::Id::unique(TIMING_SAMPLE_KEY))).is_none());
     }
 
     #[test]
