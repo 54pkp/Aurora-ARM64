@@ -16643,6 +16643,65 @@ mod themed_library_tests {
     }
 
     #[test]
+    fn w53_hidden_readonly_requires_loaded_current_owner_snapshot() {
+        let mut lib = Library::default();
+        let owner = 7;
+        lib.account = Some(owner);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { lib.switch_collections(Some(owner)); }
+        let read_count = |lib: &Library, requested, current| {
+            lib.managed_hidden_readonly(requested, current).map(BTreeSet::len)
+        };
+
+        // Initial wait and a failed load leave the same unconfirmed profile.
+        // Reopening a page can poll it twice without acquiring new evidence.
+        assert_eq!(read_count(&lib, owner, owner), None);
+        assert_eq!(read_count(&lib, owner, owner), None);
+        lib.collections_loaded = true;
+        lib.collections_base = Some((8, client::collections::Collections::default()));
+        assert_eq!(read_count(&lib, owner, owner), None, "a receipt for another owner is not evidence");
+        lib.collections_base = None;
+        assert_eq!(read_count(&lib, owner, owner), None, "a flag alone does not prove a load");
+
+        lib.merge_steam_collections(&[]);
+        assert_eq!(read_count(&lib, owner, owner), Some(0), "a real empty reply is evidence");
+        assert_eq!(read_count(&lib, owner, 8), None);
+        assert_eq!(read_count(&lib, 8, 8), None);
+    }
+
+    #[test]
+    fn w53_hidden_readonly_last_item_removed_and_relogin_reverify() {
+        let mut lib = Library::default();
+        let owner = 7;
+        lib.account = Some(owner);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { lib.switch_collections(Some(owner)); }
+        let mut hidden = model::SteamCollection {
+            id: "hidden".into(), name: String::new(), games: vec![42], dynamic: false,
+        };
+        lib.merge_steam_collections(std::slice::from_ref(&hidden));
+        assert_eq!(lib.managed_hidden_readonly(owner, owner), Some(&BTreeSet::from([42])));
+
+        hidden.games.clear();
+        lib.merge_steam_collections(std::slice::from_ref(&hidden));
+        assert_eq!(lib.managed_hidden_readonly(owner, owner), Some(&BTreeSet::new()));
+
+        // LoggedIn clears this marker even for the same account. Its parked
+        // baseline is still present and must not resurrect the previous zero.
+        lib.collections_loaded = false;
+        assert!(lib.collections_base.is_some());
+        assert_eq!(lib.managed_hidden_readonly(owner, owner), None);
+        lib.merge_steam_collections(&[]);
+        assert_eq!(lib.managed_hidden_readonly(owner, owner), Some(&BTreeSet::new()));
+
+        lib.account = Some(8);
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        { lib.switch_collections(Some(8)); }
+        assert_eq!(lib.managed_hidden_readonly(owner, 8), None);
+        assert_eq!(lib.managed_hidden_readonly(8, 8), None);
+    }
+
+    #[test]
     fn w183_hidden_management_restores_without_online_commands_and_bumps_once() {
         let mut library = Library::default();
         library.account = Some(7);
@@ -18765,6 +18824,16 @@ impl Library {
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
         let cache_owner = self.collections_base.as_ref().map(|(id, _)| *id);
         managed_hidden_policy::same_owner(owner, current, self.account, cache_owner).then_some(&self.hidden)
+    }
+
+    /// Collection-root, manager opener and read-only preview need a successful
+    /// read for this login. Parking or initializing an owned profile does not
+    /// prove a hidden list (even an empty one) and must not enable the opener.
+    pub(crate) fn managed_hidden_readonly(&self, owner: u64, current: u64) -> Option<&BTreeSet<AppId>> {
+        if !self.collections_loaded || self.collections_base.as_ref().map(|(id, _)| *id) != Some(owner) {
+            return None;
+        }
+        self.managed_hidden(owner, current)
     }
 
     /// Current account library property, not the local anonymous snapshot or
