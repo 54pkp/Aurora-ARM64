@@ -10,10 +10,10 @@
 //! Persists strictly under Aurora's local per-app config without mutating Steam's global config.
 
 #[cfg(any(target_os = "linux", test))]
-use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset};
+use client::device_emulation::{self, DeviceEmulationPolicy, DeviceEmulationPreset, DevicePreferenceChange};
 #[cfg(any(target_os = "linux", test))]
 use client::runtime_config::{
-    BinaryKind, CompatToolEligibilityError, CompatToolOrigin, DiscoveredTool, EffectiveRuntime,
+    BinaryKind, CompatToolEligibilityError, CompatToolOrigin, CompatToolRegistration, DiscoveredTool, EffectiveRuntime,
     GameRuntimeSnapshot, GuestSteamclientState, ProtonWaylandState, named_compat_tool_eligibility,
     tool_name_matches,
 };
@@ -29,7 +29,7 @@ use super::{BigPicture, paint};
 #[cfg(target_os = "linux")]
 use super::{Frame, Page, compact_row, heading};
 #[cfg(target_os = "linux")]
-use client::runtime_config::{self, CompatToolRegistration};
+use client::runtime_config;
 #[cfg(any(target_os = "linux", test))]
 use egui::{Id, Rect, Ui, pos2, vec2};
 #[cfg(target_os = "linux")]
@@ -102,16 +102,25 @@ pub(super) struct Panel {
     show_all_tools: bool,
     #[cfg(any(target_os = "linux", test))]
     known_choice_ids: Option<(AppId, Vec<Id>)>,
+    #[cfg(any(target_os = "linux", test))]
+    painted_choices: Vec<(InlineChoice, Id)>,
+    #[cfg(any(target_os = "linux", test))]
+    next_choice_generation: u64,
+    #[cfg(target_os = "linux")]
+    inline_scope: Option<(Id, Instant, Option<client::CloudReportSource>)>,
     #[cfg(target_os = "linux")]
     tweaks: Option<(AppId, Instant, bool)>,
     #[cfg(target_os = "linux")]
     emulation_open: bool,
+    #[cfg(target_os = "linux")]
+    device_readback: Option<(AppId, u64, DeviceEmulationPolicy)>,
 }
 
 impl Panel {
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn dismiss_tools(&mut self) -> bool {
         self.known_choice_ids = None;
+        self.painted_choices.clear();
         std::mem::take(&mut self.tools_open)
     }
 
@@ -125,12 +134,15 @@ impl Panel {
             self.metadata_probe = None;
             self.tweaks = None;
             self.emulation_open = false;
+            self.device_readback = None;
+            self.inline_scope = None;
         }
         #[cfg(any(target_os = "linux", test))]
         {
             self.tools_open = false;
             self.show_all_tools = false;
             self.known_choice_ids = None;
+            self.painted_choices.clear();
         }
     }
 
@@ -700,32 +712,41 @@ pub(super) fn device_preset_label(preset: DeviceEmulationPreset) -> &'static str
     }
 }
 
-/// Update only `preset` in Aurora's per-game `device-emulation.json` store,
-/// preserving any saved `face_layout` and `custom_env` without clobbering.
+/// The policy handed to us is the one the row actually painted; never read a
+/// newer value as the expected value of an old user action.
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn save_device_preset_preserving_at(
-    path: &std::path::Path,
-    app_id: model::AppId,
-    preset: DeviceEmulationPreset,
-) -> std::io::Result<DeviceEmulationPolicy> {
-    if app_id == 0 {
-        return Ok(DeviceEmulationPolicy::native_odin3());
-    }
-    let mut policy = device_emulation::persisted_policy_at(path, app_id);
-    policy.preset = preset;
-    let _ = device_emulation::persist_policy_at(path, app_id, policy.clone())?;
-    Ok(policy)
+fn save_inline_device_preference(
+    app_id: AppId,
+    painted: &DeviceEmulationPolicy,
+    change: DevicePreferenceChange,
+) -> std::io::Result<bool> {
+    device_emulation::save_device_preference(app_id, painted, change)
 }
 
 #[cfg(target_os = "linux")]
-fn save_device_preset_preserving(
-    app_id: AppId,
-    preset: DeviceEmulationPreset,
-) -> Option<DeviceEmulationPreset> {
-    let path = device_emulation::store_path();
-    let updated = save_device_preset_preserving_at(&path, app_id, preset).ok()?;
-    device_emulation::load(device_emulation::load_policies_from_path(&path));
-    Some(updated.preset)
+fn change_inline_device(
+    panel: &mut Panel, ui: &Ui, f: &mut Frame, id: AppId,
+    painted: &DeviceEmulationPolicy, change: DevicePreferenceChange,
+) {
+    match save_inline_device_preference(id, painted, change) {
+        Ok(_) => {
+            panel.device_readback = None;
+            panel.invalidate();
+            ui.ctx().request_repaint();
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            panel.emulation_open = false;
+            // An edit outside this UI need not have updated the process cache.
+            // Use a strict disk read to paint the new baseline, without publishing
+            // it or treating an unreadable file as a writable default.
+            let revision = client::preferences_revision();
+            panel.device_readback = device_emulation::read_device_preference_at(&device_emulation::store_path(), id)
+                .ok().map(|actual| (id, revision, actual));
+            f.actions.push(extensions::Action::Toast(t!("Settings changed. Open the picker again.").into()));
+            ui.ctx().request_repaint();
+        }
+        Err(_) => f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into())),
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -745,27 +766,107 @@ fn choice_matches(saved: Option<&str>, option: Option<&str>) -> bool {
     }
 }
 
+/// Snapshot of the actual row, not an identity inferred from a friendly label.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InlineChoice {
+    key: Option<String>,
+    label: String,
+    badge: &'static str,
+    expected: Option<String>,
+    resolved: Option<String>,
+    registration: Option<CompatToolRegistration>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl InlineChoice {
+    fn painted(opt: &ToolOption, snap: &GameRuntimeSnapshot, needs_arm64: bool) -> Self {
+        use client::runtime_config::{compat_tool_registration, requires_compat_tool_registration};
+        let key = opt.value.as_deref();
+        let resolved = if key == Some(client::DEFAULT_PROTON) {
+            snap.default_tool_key.clone()
+        } else {
+            key.filter(|_| requires_compat_tool_registration(key)).map(str::to_owned)
+        };
+        // The displayed default is a symbolic mode. It must still name exactly
+        // one eligible row, not merely have the same translated display text.
+        let registration = resolved.as_deref()
+            .filter(|name| snap.compat_catalog_observed
+                && named_compat_tool_eligibility(&snap.tools, name, needs_arm64)
+                    .is_ok_and(|live| live.name.as_str() == *name))
+            .and_then(|name| compat_tool_registration(&snap.tool_registrations, Some(name)))
+            .cloned();
+        Self { key: opt.value.clone(), label: opt.label.clone(), badge: opt.badge,
+            expected: snap.config.compat_tool.clone(), resolved, registration }
+    }
+
+    fn eligible(&self) -> bool {
+        let key = self.key.as_deref();
+        !(key == Some(client::DEFAULT_PROTON) || client::runtime_config::requires_compat_tool_registration(key))
+            || self.registration.is_some()
+    }
+
+    /// Last observation inside the client's checked edit. A friendly-name-only
+    /// change is harmless to focus, but cannot authorize an old confirmation.
+    fn accepts_catalog(&self, tools: &[DiscoveredTool], registrations: &[CompatToolRegistration],
+        default_key: Option<&str>, default_display: Option<&str>, observed: bool, needs_arm64: bool) -> bool {
+        let key = self.key.as_deref();
+        let resolved = if key == Some(client::DEFAULT_PROTON) { default_key } else { key };
+        observed && self.registration.is_some() && resolved == self.resolved.as_deref()
+            && resolved.is_some_and(|name| named_compat_tool_eligibility(tools, name, needs_arm64)
+                .is_ok_and(|tool| tool.name.as_str() == name))
+            && client::runtime_config::compat_tool_registration(registrations, resolved) == self.registration.as_ref()
+            && tool_choices_for_arch(false, true, default_display, tools, needs_arm64).iter()
+                .any(|row| row.value == self.key && row.label == self.label && row.badge == self.badge)
+    }
+
+    fn same_focus_owner(&self, other: &Self) -> bool {
+        self.eligible() && other.eligible() && self.key == other.key
+            && self.expected == other.expected && self.resolved == other.resolved
+            && self.registration == other.registration
+    }
+
+    /// Call the single checked writer only after comparing the actual painted row
+    /// with a fresh eligible snapshot. Reset remains possible even for a vanished pin.
+    fn commit_if_current<T>(&self, fresh: &GameRuntimeSnapshot, needs_arm64: bool,
+        write: impl FnOnce(&Self) -> std::io::Result<T>) -> std::io::Result<T> {
+        let eligible = tool_choices_for_arch(fresh.has_native_build, fresh.has_windows_build,
+            fresh.default_tool_display.as_deref(), &fresh.tools, needs_arm64);
+        if !self.eligible() || !eligible.iter().any(|o| o.value == self.key && Self::painted(o, fresh, needs_arm64) == *self) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                t!("The saved compatibility choice is unavailable for this installation.")));
+        }
+        write(self)
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn confirm_tool_choice(
-    id: AppId,
-    installed: &InstalledGame,
-    owned: Option<&OwnedApp>,
-    opened: &GameRuntimeSnapshot,
-    chosen: Option<&str>,
+    id: AppId, installed: &InstalledGame, owned: Option<&OwnedApp>,
+    choice: &InlineChoice, copy: Option<&client::CloudReportSource>, global: Option<&str>,
 ) -> std::io::Result<()> {
     let fresh = runtime_config::inspect_game(owned, id, &installed.install_dir);
-    let eligible = tool_choices(
-        fresh.has_native_build, fresh.has_windows_build, fresh.default_tool_display.as_deref(), &fresh.tools,
-    );
-    if fresh.config.compat_tool != opened.config.compat_tool
-        || !eligible.iter().any(|opt| opt.value.as_deref() == chosen)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            t!("The saved compatibility choice is unavailable for this installation."),
-        ));
-    }
-    runtime_config::set_compat_tool_if_current(id, opened.config.compat_tool.as_deref(), chosen).map(|_| ())
+    choice.commit_if_current(&fresh, HOST_NEEDS_ARM64, |shown| {
+        let key = shown.key.as_deref();
+        let saved = runtime_config::set_compat_tool_if_current_with_registration(
+            id, shown.expected.as_deref(), key, shown.registration.as_ref(), || {
+                // The client checks named physical registrations; also witness
+                // the presented label and re-resolve a symbolic default here.
+                if key == Some(client::DEFAULT_PROTON) || runtime_config::requires_compat_tool_registration(key) {
+                    let (tools, registrations, default, observed) = runtime_config::inspect_metadata_compat_tools(id);
+                    if !shown.accepts_catalog(&tools, &registrations, default.as_ref().map(|d| d.name.as_str()),
+                        default.as_ref().map(|d| d.display.as_str()), observed, HOST_NEEDS_ARM64) {
+                        return false;
+                    }
+                }
+                global == client::proton_override().as_deref()
+                    && copy.is_some_and(|copy| copy.app_id() == id && copy.still_current())
+            })?;
+        if saved.compat_tool != shown.key {
+            return Err(std::io::Error::other(t!("The saved compatibility selection could not be verified.")));
+        }
+        Ok(())
+    })
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -774,8 +875,34 @@ fn tool_opener_id(app_id: AppId) -> Id {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn tool_choice_id(app_id: AppId, value: Option<&str>) -> Id {
-    Id::unique(("bp-manage-compat-choice", app_id, value))
+impl Panel {
+    fn choice_id(&self, key: Option<&str>) -> Option<Id> {
+        self.painted_choices.iter().find(|(row, _)| row.key.as_deref() == key).map(|(_, id)| *id)
+    }
+
+    fn paint_choice_ids(&mut self, app: AppId, snap: &GameRuntimeSnapshot, opts: &[ToolOption],
+        needs_arm64: bool, focused: Option<Id>) -> Option<Id> {
+        let same_app = self.known_choice_ids.as_ref().is_none_or(|(old, _)| *old == app);
+        let old = std::mem::take(&mut self.painted_choices);
+        let old_focus = old.iter().find(|(_, id)| same_app && Some(*id) == focused);
+        self.painted_choices = opts.iter().enumerate().map(|(index, opt)| {
+            let row = InlineChoice::painted(opt, snap, needs_arm64);
+            // Even a renamed or reordered row needs a new input edge. Opaque
+            // registration equality includes the directory, command and arguments.
+            let id = old.get(index).filter(|(prev, _)| same_app && prev == &row).map(|(_, id)| *id)
+                .unwrap_or_else(|| {
+                    self.next_choice_generation = self.next_choice_generation.wrapping_add(1);
+                    Id::unique(("bp-manage-compat-choice", app, self.next_choice_generation))
+                });
+            (row, id)
+        }).collect();
+        // Rename/reorder within the same registration may carry *read-only*
+        // focus, but never the old id that owns an in-flight pointer or A edge.
+        let (prior, old_id) = old_focus?;
+        self.painted_choices.iter()
+            .find(|(new, new_id)| new_id != old_id && prior.same_focus_owner(new))
+            .map(|(_, id)| *id)
+    }
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -796,6 +923,7 @@ fn toggle_tools_open(
     panel.tools_open = !panel.tools_open;
     if !panel.tools_open {
         panel.known_choice_ids = None;
+        panel.painted_choices.clear();
         focus.redirect_direction(tool_opener_id(id));
     }
     ctx.request_repaint();
@@ -814,10 +942,7 @@ fn reconcile_picker_focus(
     valid: bool,
     just_opened: bool,
 ) {
-    let current_ids: Vec<Id> = choices
-        .iter()
-        .map(|opt| tool_choice_id(id, opt.value.as_deref()))
-        .collect();
+    let current_ids: Vec<Id> = choices.iter().filter_map(|opt| panel.choice_id(opt.value.as_deref())).collect();
     let prev_focused_vanished = !just_opened
         && focus.current.is_some_and(|cur| {
             !current_ids.contains(&cur)
@@ -828,8 +953,12 @@ fn reconcile_picker_focus(
         });
     if just_opened || prev_focused_vanished {
         // Focus only: opening or reloading a shrunk list must never rewrite the saved pin.
-        let target = tool_entry_index(choices, saved, valid)
-            .map_or_else(|| tool_opener_id(id), |index| current_ids[index]);
+        let index = if prev_focused_vanished {
+            choices.iter().position(|opt| opt.value.is_none())
+        } else {
+            tool_entry_index(choices, saved, valid)
+        };
+        let target = index.and_then(|i| current_ids.get(i).copied()).unwrap_or_else(|| tool_opener_id(id));
         if prev_focused_vanished {
             focus.take_press();
         }
@@ -899,7 +1028,7 @@ struct PickerRenderReport {
     choice_rects: Vec<(Option<String>, Rect)>,
     #[cfg(test)]
     unavailable_layouts: Vec<UnavailableRowLayout>,
-    confirmed_choice: Option<Option<String>>,
+    confirmed_choice: Option<InlineChoice>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -982,6 +1111,12 @@ fn show_tool_picker_for_arch(
             .bottom()
                 + 10.0 * s;
         }
+        let previous = bp.manage.runtime.painted_choices.iter().map(|(_, id)| *id).collect::<Vec<_>>();
+        if let Some(anchor) = bp.manage.runtime.paint_choice_ids(id, snap, &choices, needs_arm64, bp.focus.current) {
+            bp.focus.take_press();
+            bp.focus.redirect_direction(anchor);
+            ui.ctx().request_repaint();
+        }
         reconcile_picker_focus(
             &mut bp.manage.runtime,
             &mut bp.focus,
@@ -992,7 +1127,8 @@ fn show_tool_picker_for_arch(
             snap.resolution.selected_tool_valid,
             just_opened,
         );
-        for opt in choices {
+        for (index, opt) in choices.into_iter().enumerate() {
+            let row_id = bp.manage.runtime.painted_choices[index].1;
             let selected = choice_matches(snap.config.compat_tool.as_deref(), opt.value.as_deref());
             let status = if steam_skin {
                 if selected {
@@ -1022,7 +1158,7 @@ fn show_tool_picker_for_arch(
             if render_row(
                 bp,
                 ui,
-                tool_choice_id(id, opt.value.as_deref()),
+                row_id,
                 rect,
                 icon,
                 &opt.label,
@@ -1033,7 +1169,10 @@ fn show_tool_picker_for_arch(
                 && !busy
                 && !selected
             {
-                confirmed_choice = Some(opt.value.clone());
+                let (painted, _) = &bp.manage.runtime.painted_choices[index];
+                if previous.contains(&row_id) && painted.eligible() {
+                    confirmed_choice = Some(painted.clone());
+                }
             }
             #[cfg(test)]
             choice_rects.push((opt.value, rect));
@@ -1165,6 +1304,25 @@ pub(super) fn show(
     let snap = bp.manage.runtime.ensure_snapshot(id, installed, owned).clone();
     let steam_skin = bp.is_steam_skin();
     let plan = compat_display_plan(steam_skin, &snap);
+    // Bind this displayed catalogue to its actual game/user/visit, not a new
+    // same-path installation captured for the first time on activation.
+    let global = client::proton_override();
+    let owner = f.app.state.steam_id;
+    let epoch = f.app.state.launch_epoch;
+    let scope_key = Id::unique(("manage-inline-catalog", owner, epoch, id, &installed.install_dir, &installed.library,
+        bp.page_focus_epoch, bp.page_since.to_bits(), &global));
+    let panel = &mut bp.manage.runtime;
+    if !external_tool_picker && let Some(at) = panel.probed_at
+        && panel.inline_scope.as_ref().is_none_or(|(key, timed, _)| *key != scope_key || *timed != at) {
+        let copy = (installed.app_id == id).then(||
+            client::CloudReportSource::capture(owner, epoch, id, &installed.install_dir)).flatten();
+        if panel.inline_scope.as_ref().is_none_or(|(key, _, old)| *key != scope_key || old != &copy) {
+            panel.painted_choices.clear(); // retain old focused IDs solely for non-activating recovery
+        }
+        panel.inline_scope = Some((scope_key, at, copy));
+    }
+    let copy = panel.inline_scope.as_ref().filter(|(key, _, _)| *key == scope_key)
+        .and_then(|(_, _, source)| source.clone());
 
     if !plan.show_aurora_diagnostics {
         // Official `SteamGameMode` `GameManage -> Compatibility` (`tb1d2.properties.compatibility.png`):
@@ -1191,7 +1349,7 @@ pub(super) fn show(
             &snap,
             &plan.select_tool_label,
             &plan.selected_tool_display,
-            busy,
+            busy || copy.is_none(),
             true,
             false,
             f.t.text_dim,
@@ -1207,7 +1365,7 @@ pub(super) fn show(
             },
         );
         if let Some(chosen) = picker.confirmed_choice {
-            if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, chosen.as_deref()) {
+            if let Err(err) = confirm_tool_choice(id, installed, owned, &chosen, copy.as_ref(), global.as_deref()) {
                 f.actions.push(extensions::Action::Toast(t!(
                     "Compatibility tool could not be saved: {err}",
                     err = err.to_string()
@@ -1358,7 +1516,7 @@ pub(super) fn show(
             &snap,
             t!("Compatibility tool"),
             &tool_value,
-            busy,
+            busy || copy.is_none(),
             false,
             remedy.is_none() && snap.has_windows_build && snap.tools.is_empty(),
             text_dim,
@@ -1374,7 +1532,7 @@ pub(super) fn show(
             },
         );
         if let Some(chosen) = picker.confirmed_choice {
-            if let Err(err) = confirm_tool_choice(id, installed, owned, &snap, chosen.as_deref()) {
+            if let Err(err) = confirm_tool_choice(id, installed, owned, &chosen, copy.as_ref(), global.as_deref()) {
                 f.actions.push(extensions::Action::Toast(t!(
                     "Compatibility tool could not be saved: {err}",
                     err = err.to_string()
@@ -1582,7 +1740,9 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
     let row_h = paint::row_height(58.0, s);
     let row_step = row_h + 8.0 * s;
     // 5. Per-game handheld Device Emulation Preset selector (Aurora JSON only, preserves face_layout & custom_env).
-    let policy = device_emulation::effective_policy(id);
+    let revision = client::preferences_revision();
+    let policy = bp.manage.runtime.device_readback.as_ref().filter(|(app, rev, _)| (*app, *rev) == (id, revision))
+        .map(|(_, _, readback)| readback.clone()).unwrap_or_else(|| device_emulation::effective_policy(id));
     let current_preset = policy.preset;
     let preset_label = device_preset_label(current_preset);
     if runtime_row(
@@ -1623,11 +1783,8 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
                 && !busy
                 && !selected
             {
-                if save_device_preset_preserving(id, preset).is_some() {
-                    bp.manage.runtime.invalidate();
-                } else {
-                    f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into()));
-                }
+                change_inline_device(&mut bp.manage.runtime, ui, f, id, &policy,
+                    DevicePreferenceChange::Preset(preset));
             }
             *y += sub_step;
         }
@@ -1658,13 +1815,8 @@ pub(super) fn show_device_options(bp: &mut BigPicture, ui: &mut Ui, f: &mut Fram
     if runtime_row(bp, ui, f, Id::unique(("bp-manage-device-face", id)),
         Rect::from_min_size(pos2(left,*y),vec2(width,row_h)), icons::CONTROLLER,
         t!("Button label override"), current_face).activated && !busy {
-        let path = device_emulation::store_path();
-        let mut updated = device_emulation::persisted_policy_at(&path, id);
-        updated.face_layout = next_face;
-        match device_emulation::persist_policy_at(&path, id, updated) {
-            Ok(_) => device_emulation::load(device_emulation::load_policies_from_path(&path)),
-            Err(_) => f.actions.push(extensions::Action::Toast(t!("Could not save device emulation settings").into())),
-        }
+        change_inline_device(&mut bp.manage.runtime, ui, f, id, &policy,
+            DevicePreferenceChange::Face(next_face));
     }
     *y += row_step;
     let cache = &mut bp.manage.runtime.tweaks;
@@ -2383,36 +2535,63 @@ mod tests {
         assert_eq!(device_preset_label(DeviceEmulationPreset::Custom), t!("Custom"));
         assert_eq!(SELECTABLE_DEVICE_PRESETS.len(), 4);
 
-        let dir = tempfile::tempdir().unwrap();
-        let store = dir.path().join(device_emulation::STORE_FILE_NAME);
-        let initial = DeviceEmulationPolicy {
+        // The writer publishes its process-wide cache. Exercise the real entry
+        // point inside an exact child libtest with a fresh disposable profile.
+        // Never redirect the parent process, or touch a real configuration.
+        const CHILD: &str = "AURORA_M33A_MANAGE_DEVICE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--test-threads=1", "--nocapture"]).env(CHILD, "1")
+                .output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+            return;
+        }
+        let profile = client::store::begin_demo_preview(["--demo", "--no-local", "--no-auto-login"])
+            .unwrap().unwrap();
+        let path = device_emulation::store_path();
+        assert_eq!(path.parent(), Some(profile.path()));
+        let app = 553420;
+        let policy = DeviceEmulationPolicy {
             preset: DeviceEmulationPreset::SteamDeckOled,
             face_layout: Some(device_emulation::FaceButtonLayout::Nintendo),
             custom_env: std::collections::BTreeMap::from([("FOO".to_owned(), "bar".to_owned())]),
         };
-        device_emulation::persist_policy_at(&store, 553420, initial).unwrap();
-
-        let updated = save_device_preset_preserving_at(
-            &store,
-            553420,
-            DeviceEmulationPreset::GenericLinuxHandheld,
-        )
-        .unwrap();
-        assert_eq!(updated.preset, DeviceEmulationPreset::GenericLinuxHandheld);
-        assert_eq!(updated.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
-        assert_eq!(updated.custom_env.get("FOO").map(String::as_str), Some("bar"));
-
-        // Switching back to NativeOdin3 must also preserve saved face_layout & custom_env.
-        let native = save_device_preset_preserving_at(
-            &store,
-            553420,
-            DeviceEmulationPreset::NativeOdin3,
-        )
-        .unwrap();
-        assert_eq!(native.preset, DeviceEmulationPreset::NativeOdin3);
-        assert_eq!(native.face_layout, Some(device_emulation::FaceButtonLayout::Nintendo));
-        assert_eq!(native.custom_env.get("FOO").map(String::as_str), Some("bar"));
-        assert_eq!(device_emulation::persisted_policy_at(&store, 553420), native);
+        let mut entry = serde_json::to_value(&policy).unwrap();
+        entry["future"] = serde_json::json!({"keep": [1, 2]});
+        let neighbor = serde_json::json!({"extra": {"opaque": true}});
+        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({
+            "553420": entry, "17": neighbor
+        })).unwrap()).unwrap();
+        let mut before = policy;
+        for change in [
+            DevicePreferenceChange::Preset(DeviceEmulationPreset::GenericLinuxHandheld),
+            DevicePreferenceChange::Face(None),
+            DevicePreferenceChange::Preset(DeviceEmulationPreset::NativeOdin3),
+        ] {
+            let rev = client::preferences_revision();
+            assert!(save_inline_device_preference(app, &before, change).unwrap());
+            assert_eq!(client::preferences_revision(), rev + 1);
+            let saved = device_emulation::read_device_preference_at(&path, app).unwrap();
+            let mut expected = before.clone();
+            match change {
+                DevicePreferenceChange::Preset(p) => expected.preset = p,
+                DevicePreferenceChange::Face(face) => expected.face_layout = face,
+            }
+            assert_eq!(saved, expected);
+            assert_eq!(device_emulation::effective_policy(app), saved);
+            let bytes = std::fs::read(&path).unwrap();
+            let actual: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(actual["553420"]["future"], entry["future"]);
+            assert_eq!(actual["17"], neighbor);
+            assert_eq!(save_inline_device_preference(app, &before, change).unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock);
+            assert!(!save_inline_device_preference(app, &saved, change).unwrap());
+            assert_eq!(client::preferences_revision(), rev + 1);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            before = saved;
+        }
     }
 
     #[test]
@@ -2531,6 +2710,169 @@ mod tests {
     }
 
     #[test]
+    fn w53_inline_registration_replacement_retires_old_a_and_touch_before_checked_save() {
+        use client::runtime_config::inline_picker_fixture::{catalog, compare_and_set};
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Modifiers, PointerButton};
+        const APP: AppId = 553420;
+        const KEY: &str = "m33a-fixture";
+        const PEER: &str = "m33a-peer";
+        const LABEL: &str = "Synthetic shared title";
+
+        // Read-only evidence in a temporary directory. These incomplete ELF
+        // fixtures are never launched. Do not enumerate any installed tools.
+        let tmp = tempfile::tempdir().unwrap();
+        let candidate = |folder: &str, name: &str, label: &str, command: &str, machine: u16| {
+            let dir = tmp.path().join(folder);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut h = [0_u8; 120];
+            h[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            h[16..18].copy_from_slice(&3u16.to_le_bytes());
+            h[18..20].copy_from_slice(&machine.to_le_bytes());
+            h[20..24].copy_from_slice(&1u32.to_le_bytes());
+            h[32..40].copy_from_slice(&64u64.to_le_bytes());
+            h[52..54].copy_from_slice(&64u16.to_le_bytes());
+            h[54..56].copy_from_slice(&56u16.to_le_bytes());
+            h[56..58].copy_from_slice(&1u16.to_le_bytes());
+            std::fs::write(dir.join(command), h).unwrap();
+            std::fs::write(dir.join("toolmanifest.vdf"),
+                format!(r#""manifest" {{ "commandline" "{command} %verb%" }}"#)).unwrap();
+            local::compat::CompatTool { name: name.into(), display: label.into(), dir,
+                app_id: None, runtime_app: None }
+        };
+        let peer = candidate("peer", PEER, LABEL, "entry", 183);
+        let make = |mut candidates: Vec<local::compat::CompatTool>, default: &str| {
+            candidates.push(peer.clone());
+            let (tools, registrations) = catalog(candidates);
+            let display = tools.iter().find(|d| d.name == default).map(|d| d.display.clone());
+            let mut snap = snapshot_with(config_with_tool(Some("old-absent-pin")), tools,
+                display.as_deref(), EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+            snap.tool_registrations = registrations;
+            snap.default_tool_key = Some(default.into());
+            snap
+        };
+        let a = make(vec![candidate("a", KEY, LABEL, "entry", 183)], KEY);
+        let b = make(vec![candidate("b", KEY, LABEL, "entry", 183)], KEY);
+        let c = make(vec![candidate("b", KEY, LABEL, "other-entry", 183)], KEY);
+        let renamed = make(vec![candidate("b", KEY, "Renamed display", "other-entry", 183)], KEY);
+        let mut reordered = renamed.clone();
+        reordered.tools.reverse();
+        let removed = make(vec![], PEER);
+        let ambiguous = make(vec![candidate("a", KEY, LABEL, "entry", 183),
+            candidate("b", KEY, LABEL, "other-entry", 183)], PEER);
+        let incompatible = make(vec![candidate("x86", KEY, LABEL, "entry", 62)], PEER);
+        let mut rebound = b.clone();
+        rebound.default_tool_key = Some(PEER.into());
+
+        fn frame(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+            bp: &mut BigPicture, snap: &GameRuntimeSnapshot, s: f32, press: bool,
+            events: Vec<Event>) -> PickerRenderReport {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 900.0));
+            let mut report = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events,
+                ..Default::default() }, |ui| {
+                bp.focus.begin(ui, None, press);
+                let mut y = 32.0;
+                let steam = bp.is_steam_skin();
+                let h = paint::row_height(58.0, s);
+                report = Some(show_tool_picker_for_arch(bp, ui, APP, snap, "Tool", "",
+                    false, steam, false, ui.visuals().weak_text_color(), true,
+                    &mut y, 24.0, 680.0, s, h, h + 6.0,
+                    |bp, ui, id, rect, icon, label, status|
+                        headless_render_row(bp, ui, screen, s, id, rect, icon, label, status)));
+                bp.focus.end(&[tool_opener_id(APP)], tool_opener_id(APP));
+            });
+            textures.finish(&mut out);
+            report.expect("actual picker frame")
+        }
+        let edge = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary,
+            pressed, modifiers: Modifiers::NONE };
+        for (from, to, key, same_owner, selectable) in [
+            (&a, &b, KEY, false, true),   // same key and label, different directory
+            (&b, &c, KEY, false, true),   // same directory and key, different command
+            (&c, &renamed, KEY, true, true), (&renamed, &reordered, KEY, true, true),
+            (&b, &removed, KEY, false, false), (&b, &ambiguous, KEY, false, false),
+            (&b, &incompatible, KEY, false, false), (&a, &b, client::DEFAULT_PROTON, false, true),
+            (&b, &rebound, client::DEFAULT_PROTON, false, true), // same label, new resolved key
+        ] {
+            for (touch, skin, s) in [(false, ActiveSkin::AuroraDefault, 1.0_f32),
+                (true, ActiveSkin::SteamGameMode, 1.42_f32)] {
+                let ctx = egui::Context::default();
+                let mut tex = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(skin);
+                bp.sync_skin_with_ctx(&ctx);
+                bp.focus.current = Some(tool_opener_id(APP));
+                let first = frame(&ctx, &mut tex, &mut bp, from, s, true, vec![]);
+                assert!(bp.manage.runtime.tools_open && first.confirmed_choice.is_none());
+                let target = |r: &PickerRenderReport| r.choice_rects.iter()
+                    .find(|(k, _)| k.as_deref() == Some(key)).map(|(_, rect)| rect.center());
+                let at = target(&first).expect("original selectable row");
+                let old = bp.manage.runtime.choice_id(Some(key)).unwrap();
+                bp.focus.current = Some(old);
+                if touch {
+                    let down = frame(&ctx, &mut tex, &mut bp, from, s, false,
+                        vec![Event::PointerMoved(at), edge(at, true)]);
+                    assert!(down.confirmed_choice.is_none());
+                }
+                let changed = frame(&ctx, &mut tex, &mut bp, to, s, !touch, vec![]);
+                assert!(changed.confirmed_choice.is_none(), "old A cannot activate a replacement");
+                assert_ne!(bp.manage.runtime.choice_id(Some(key)), Some(old));
+                if !touch {
+                    let anchor = if same_owner {Some(key)} else {None};
+                    assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(anchor));
+                } else {
+                    let held = frame(&ctx, &mut tex, &mut bp, to, s, false, vec![]);
+                    assert!(held.confirmed_choice.is_none());
+                    let up = frame(&ctx, &mut tex, &mut bp, to, s, false, vec![edge(at, false)]);
+                    assert!(up.confirmed_choice.is_none(), "held contact outlived the old row");
+                }
+                assert_eq!(to.config.compat_tool, from.config.compat_tool);
+                if !selectable {
+                    assert!(target(&changed).is_none(), "ineligible row is not selectable");
+                    continue;
+                }
+                let point = target(&changed).unwrap();
+                let fresh = if touch {
+                    let down = frame(&ctx, &mut tex, &mut bp, to, s, false,
+                        vec![Event::PointerMoved(point), edge(point, true)]);
+                    assert!(down.confirmed_choice.is_none());
+                    frame(&ctx, &mut tex, &mut bp, to, s, false, vec![edge(point, false)])
+                } else {
+                    bp.focus.current = bp.manage.runtime.choice_id(Some(key));
+                    frame(&ctx, &mut tex, &mut bp, to, s, true, vec![])
+                };
+                let shown = fresh.confirmed_choice.expect("fresh independent activation");
+                assert_eq!(shown.key.as_deref(), Some(key));
+                let mut stored = from.config.compat_tool.clone();
+                let mut saves = 0;
+                let mut save = |preview: &GameRuntimeSnapshot, live: &GameRuntimeSnapshot, scope: bool| {
+                    shown.commit_if_current(preview, true, |row| {
+                        let allowed = scope && row.accepts_catalog(&live.tools, &live.tool_registrations,
+                            live.default_tool_key.as_deref(), live.default_tool_display.as_deref(),
+                            live.compat_catalog_observed, true);
+                        compare_and_set(&mut stored, row.expected.as_deref(), row.key.as_deref(),
+                            row.registration.as_ref(), live, true, allowed)?;
+                        saves += 1;
+                        Ok(())
+                    })
+                };
+                assert!(save(to, to, false).is_err(), "scope changed just before CAS");
+                // A changed name must be rejected even if the same registration
+                // survived. A pure reorder has already retired the input id.
+                if !same_owner || from.tools.iter().find(|d| d.name == key) != to.tools.iter().find(|d| d.name == key) {
+                    assert!(save(from, to, true).is_err(), "stale displayed row");
+                    assert!(save(to, from, true).is_err(), "late change inside checked edit");
+                }
+                save(to, to, true).unwrap();
+                assert!(save(to, to, true).is_err(), "the old expected pin cannot be replayed");
+                assert_eq!(saves, 1);
+                assert_eq!(stored.as_deref(), Some(key));
+            }
+        }
+    }
+
+    #[test]
     fn w53_picker_reload_vanished_choice_restores_focus_without_mutating_pin() {
         use crate::bigpicture::focus::Place;
         use crate::bigpicture::steam_skin_switch::ActiveSkin;
@@ -2541,8 +2883,6 @@ mod tests {
         let top_id = Id::unique(("bp-manage-fav", app));
         let tab_id = Id::unique("tab-library");
         let opener_id = tool_opener_id(app);
-        let auto_id = tool_choice_id(app, None);
-        let wc_id = tool_choice_id(app, Some("WC-Proton-10"));
         let show_all_id = Id::unique(("bp-manage-compat-show-all", app));
 
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
@@ -2590,7 +2930,7 @@ mod tests {
                                 assert!(bp.manage.runtime.tools_open);
                                 assert!(report.confirmed_choice.is_none());
                                 bp.focus.end(&[top_id], tab_id);
-                                assert_eq!(bp.focus.current, Some(wc_id));
+                                assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(Some("WC-Proton-10")));
                             },
                         );
                         textures.finish(&mut out);
@@ -2618,7 +2958,7 @@ mod tests {
                                 );
                                 assert!(report.confirmed_choice.is_none(), "vanished-choice redirect must not activate Automatic");
                                 bp.focus.end(&[top_id], tab_id);
-                                assert_eq!(bp.focus.current, Some(auto_id));
+                                assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(None));
                                 assert_eq!(snap.config.compat_tool.as_deref(), Some("WC-Proton-10"));
                             },
                         );
@@ -2632,7 +2972,6 @@ mod tests {
                             snap.config.compat_tool = None;
                             snap.resolution.selected_tool_valid = true;
                             bp.manage.runtime.show_all_tools = true;
-                            bp.focus.current = Some(wc_id);
                             let mut out = ctx.run_ui(
                                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                                 |ui| {
@@ -2647,8 +2986,12 @@ mod tests {
                                             headless_render_row(bp, ui, view, s, row_id, rect, icon, label, value)
                                         },
                                     );
+                                    // Reinstalled rows start a fresh identity. Focus it independently
+                                    // before filtering it away in the next frame.
+                                    bp.focus.current = bp.manage.runtime.choice_id(Some("WC-Proton-10"));
+                                    assert!(bp.focus.current.is_some());
                                     bp.focus.end(&[top_id], tab_id);
-                                    assert_eq!(bp.focus.current, Some(wc_id));
+                                    assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(Some("WC-Proton-10")));
                                 },
                             );
                             textures.finish(&mut out);
@@ -2669,7 +3012,7 @@ mod tests {
                                         },
                                     );
                                     bp.focus.end(&[top_id], tab_id);
-                                    assert_eq!(bp.focus.current, Some(auto_id));
+                                    assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(None));
                                 },
                             );
                             textures.finish(&mut out);
@@ -2687,6 +3030,7 @@ mod tests {
                                     &[], None, false, false,
                                 );
                                 assert_eq!(bp.focus.current, Some(show_all_id));
+                                let wc_id = Id::unique(("retired-fixture-choice", app));
                                 bp.manage.runtime.known_choice_ids = Some((app, vec![wc_id]));
                                 bp.focus.current = Some(wc_id);
                                 reconcile_picker_focus(
@@ -2714,7 +3058,6 @@ mod tests {
         let top_id = Id::unique(("bp-manage-fav", app));
         let tab_id = Id::unique("tab-library");
         let opener_id = tool_opener_id(app);
-        let proton_id = tool_choice_id(app, Some("proton_11-arm64"));
 
         for skin in [ActiveSkin::SteamGameMode, ActiveSkin::AuroraDefault] {
             let steam_skin = skin == ActiveSkin::SteamGameMode;
@@ -2764,7 +3107,7 @@ mod tests {
                                 assert!(rect.height() >= paint::MIN_HIT_TARGET_PX);
                             }
                             bp.focus.end(&[top_id], tab_id);
-                            assert_eq!(bp.focus.current, Some(proton_id));
+                            assert_eq!(bp.focus.current, bp.manage.runtime.choice_id(Some("proton_11-arm64")));
                         },
                     );
                     textures.finish(&mut out);
