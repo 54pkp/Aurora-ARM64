@@ -98,19 +98,26 @@ struct Scope {
     country: String,
     language: &'static str,
 }
-fn scope(bp: &BigPicture, app: &SteamApp) -> Option<Scope> {
+fn home_scope(bp: &BigPicture, app: &SteamApp) -> Option<Scope> {
     let owner = crate::offline_ui::session_owner(&app.state)?;
     let login = app.qam_identity_epochs().0;
     let launch = app.state.launch_epoch;
     if app.demo || app.exiting || login == 0 || launch == 0 || !bp.is_steam_skin()
-        || bp.page() != Page::Tab(Tab::Home) || bp.steam_home_tab != HomeTab::WhatsNew
-        || home_covered(bp) || home_under_drawer(bp) || bp.launch_dialog || bp.shortcut_picker.is_some()
+        || bp.page() != Page::Tab(Tab::Home)
     { return None; }
     let country = match app.state.country.trim() {
         "" => "us".to_owned(), cc => cc.to_ascii_lowercase(),
     };
     Some(Scope { owner, login, launch, visit: bp.page_focus_epoch, country,
         language: i18n::language().steam_name() })
+}
+
+fn menu_allowed(bp: &BigPicture) -> bool {
+    bp.steam_home_tab == HomeTab::WhatsNew && !home_covered(bp) && !home_under_drawer(bp)
+        && !bp.launch_dialog && bp.shortcut_picker.is_none()
+}
+fn scope(bp: &BigPicture, app: &SteamApp) -> Option<Scope> {
+    home_scope(bp, app).filter(|_| menu_allowed(bp))
 }
 
 fn live_matches(scope: &Scope, live: &HomeNewsLive) -> bool {
@@ -155,6 +162,36 @@ struct PendingEdit {
 }
 #[derive(Clone)]
 struct Preference { root: PathBuf, value: Option<Arc<Hidden>> }
+// Read-only presentation belongs to the authenticated Home visit, not to
+// the interactive sheet or to a locale/feed refresh. Menu State below only
+// borrows a snapshot for its guarded compare-and-persist operation.
+#[derive(Clone)]
+struct Projection {
+    session: (SteamId, u64, u64),
+    visit: u64,
+    prefs: Preference,
+    hidden_in_feed: bool,
+}
+fn projection_id(ctx: &egui::Context) -> Id { state_id(ctx).with("projection") }
+fn sync_projection(ctx: &egui::Context, current: Option<&Scope>, root: PathBuf, model: &HomeModel,
+    read: impl FnOnce(&Path, SteamId) -> io::Result<Hidden>) -> Option<Preference> {
+    let id = projection_id(ctx);
+    let Some(scope) = current else {
+        ctx.data_mut(|d| d.remove::<Projection>(id));
+        return None;
+    };
+    let session = (scope.owner, scope.login, scope.launch);
+    let old = ctx.data(|d| d.get_temp::<Projection>(id));
+    let prefs = match old.filter(|p| p.session == session && p.visit == scope.visit && p.prefs.root == root) {
+        Some(p) => p.prefs,
+        None => Preference { value: read(&root, scope.owner).ok().map(Arc::new), root },
+    };
+    let hidden_in_feed = prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|c|
+        v.entries.contains(&NewsKey(c.app_id, c.gid.clone()))));
+    ctx.data_mut(|d| d.insert_temp(id, Projection { session, visit: scope.visit, prefs: prefs.clone(), hidden_in_feed }));
+    Some(prefs)
+}
+
 #[derive(Clone)]
 struct State {
     scope: Scope,
@@ -172,13 +209,12 @@ struct State {
     start: bool,
     fresh: bool,
     retired: bool,
-    hidden_in_feed: bool,
 }
 impl State {
     fn new(scope: Scope, frame: u64, prefs: Preference) -> Self {
         Self { scope, frame, observed_frame: frame, prior: Vec::new(), drawn: Vec::new(), menu: None, back_restore: None,
             back_fence: None, prefs, pending: None, restore: None, previous_restore: None,
-            start: false, fresh: false, retired: false, hidden_in_feed: false }
+            start: false, fresh: false, retired: false }
     }
     fn advance(&mut self, frame: u64, start: bool, fresh: bool) {
         if self.frame != frame {
@@ -195,7 +231,9 @@ impl State {
 }
 
 fn state_id(ctx: &egui::Context) -> Id { Id::unique(("home-news-menu-v1", ctx.viewport_id())) }
-fn restore_id(scope: &Scope) -> Id { Id::unique(("home-news-restore", scope.owner, scope.login, scope.launch)) }
+fn restore_id((owner, login, launch): (SteamId, u64, u64)) -> Id {
+    Id::unique(("home-news-restore", owner, login, launch))
+}
 fn row_id(menu: &Menu, row: usize) -> Id { menu.card.id.with(("news-context-row", row)) }
 
 fn menu_input_pass(ctx: &egui::Context) -> bool {
@@ -715,15 +753,20 @@ fn consume_scoped_back(bp: &mut BigPicture, ctx: &egui::Context, current: Option
 }
 
 pub(super) fn begin(bp: &mut BigPicture, ui: &Ui, f: &Frame, model: &HomeModel, live: Option<&HomeNewsLive>) {
-    let current = scope(bp, f.app);
+    let current = home_scope(bp, f.app);
     let start = f.start && !f.lb && !f.rb && !f.x && !f.y && !f.lt && !f.rt && f.stick_scroll == 0.0;
-    begin_scoped(bp, ui, model, live, current, start, f.lb || f.rb);
+    let root = if cfg!(test) { PathBuf::new() } else { client::store::config_dir_for_read() };
+    begin_scoped(bp, ui, model, live, current, start, f.lb || f.rb, root);
 }
 
 fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&HomeNewsLive>,
-    current: Option<Scope>, start: bool, switching_tab: bool) {
+    current: Option<Scope>, start: bool, switching_tab: bool, root: PathBuf) {
     let ctx = ui.ctx();
-    let current = current.filter(|s| model.show_whats_new && model.active_tab == HomeTab::WhatsNew
+    let prefs = sync_projection(ctx, current.as_ref(), root, model, |root, owner| {
+        if cfg!(test) && root.as_os_str().is_empty() { Ok(Hidden::empty(owner)) }
+        else { read_hidden(root, owner) }
+    });
+    let current = current.filter(|s| menu_allowed(bp) && model.show_whats_new && model.active_tab == HomeTab::WhatsNew
         && home_art_interaction_allowed(bp, ui) && live.is_some_and(|live| live_matches(s, live)));
     if !menu_input_pass(ctx) {
         observe_skipped_menu_pass(ctx, current.as_ref());
@@ -747,20 +790,17 @@ fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&H
     };
     let observed = observed_through(ctx, &current, frame);
     mark_menu_observed(ctx, &current, frame);
-    let root = if cfg!(test) { PathBuf::new() } else { client::store::config_dir_for_read() };
+    let Some(prefs) = prefs else { return; };
     let mut state = match previous {
-        Some(state) if state.scope == current && state.prefs.root == root
+        Some(state) if state.scope == current && state.prefs.root == prefs.root
             && (frame.saturating_sub(state.observed_frame) <= 1
                 || observed.is_some_and(|seen| seen >= state.observed_frame)) => state,
         previous => {
             if let Some(menu) = previous.and_then(|s| s.menu) { close_menu(bp, &menu, false); }
-            let value = if cfg!(test) { Some(Arc::new(Hidden::empty(current.owner))) }
-                else { read_hidden(&root, current.owner).ok().map(Arc::new) };
-            State::new(current, frame, Preference { root, value })
+            State::new(current, frame, prefs.clone())
         }
     };
-    state.hidden_in_feed = state.prefs.value.as_ref().is_some_and(|v| model.news.iter().any(|card|
-        v.entries.contains(&NewsKey(card.app_id, card.gid.clone()))));
+    state.prefs = prefs;
     let back_observed = observed.unwrap_or(state.observed_frame);
     state.advance(frame, start, bp.recording_fresh_a);
     let order = |witness: &Witness| {
@@ -790,8 +830,8 @@ fn begin_scoped(bp: &mut BigPicture, ui: &Ui, model: &HomeModel, live: Option<&H
 }
 
 pub(super) fn hidden_projection(ctx: &egui::Context, model: &HomeModel) -> Option<HomeModel> {
-    let id = state_id(ctx);
-    let hidden = ctx.data(|d| d.get_temp::<State>(id)).and_then(|state| state.prefs.value)?;
+    let id = projection_id(ctx);
+    let hidden = ctx.data(|d| d.get_temp::<Projection>(id))?.prefs.value?;
     let is_hidden = |card: &HomeNewsCard| hidden.entries.contains(&NewsKey(card.app_id, card.gid.clone()));
     if !model.news.iter().any(is_hidden) { return None; }
     let mut projected = model.clone();
@@ -799,13 +839,14 @@ pub(super) fn hidden_projection(ctx: &egui::Context, model: &HomeModel) -> Optio
     Some(projected)
 }
 pub(super) fn hidden_in_feed(ctx: &egui::Context) -> bool {
-    let id = state_id(ctx);
-    ctx.data(|d| d.get_temp::<State>(id)).is_some_and(|state| state.hidden_in_feed)
+    let id = projection_id(ctx);
+    ctx.data(|d| d.get_temp::<Projection>(id)).is_some_and(|p| p.hidden_in_feed)
 }
 pub(super) fn restore_focus(ctx: &egui::Context) -> Option<Id> {
-    let id = state_id(ctx);
-    let state = ctx.data(|d| d.get_temp::<State>(id))?;
-    state.prefs.value.as_ref().is_some_and(|v| !v.entries.is_empty()).then(|| restore_id(&state.scope))
+    let id = projection_id(ctx);
+    let p = ctx.data(|d| d.get_temp::<Projection>(id))?;
+    p.prefs.value.as_ref().is_some_and(|v| !v.entries.is_empty())
+        .then(|| restore_id(p.session))
 }
 pub(super) fn blocking(ctx: &egui::Context) -> bool {
     let id = state_id(ctx);
@@ -872,10 +913,15 @@ pub(super) fn restore_row(bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, wid
     clip: Rect, scale: f32) -> f32 {
     let ctx = ui.ctx();
     let menu_state_id = state_id(ctx);
-    let Some(state) = ctx.data(|d| d.get_temp::<State>(menu_state_id)) else { return 0.0; };
-    let Some(value) = state.prefs.value.filter(|v| !v.entries.is_empty()) else { return 0.0; };
-    let active = !state.retired && state.menu.is_none() && ui.is_enabled();
-    let id = restore_id(&state.scope);
+    let projected = projection_id(ctx);
+    let Some(p) = ctx.data(|d| d.get_temp::<Projection>(projected)) else { return 0.0; };
+    let Some(value) = p.prefs.value.filter(|v| !v.entries.is_empty()) else { return 0.0; };
+    let id = restore_id(p.session);
+    let state = ctx.data(|d| d.get_temp::<State>(menu_state_id));
+    let active = ui.is_enabled() && menu_allowed(bp) && home_art_interaction_allowed(bp, ui)
+        && state.is_some_and(|s| !s.retired && s.menu.is_none()
+            && (s.scope.owner, s.scope.login, s.scope.launch) == p.session
+            && s.scope.visit == p.visit && s.prefs.root == p.prefs.root);
     let rect = Rect::from_min_size(pos2(left, top + 8.0*scale), vec2(width, (44.0*scale).max(32.0)));
     let complete = rect.is_finite() && rect.is_positive() && rect.intersect(clip).intersect(ui.clip_rect()) == rect;
     let controller = bp.focus.controller_press_on(id);
@@ -1196,6 +1242,18 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
                     f.app.toast(f.now, t!("What's New"), t!("Couldn't save local news preferences"));
                 }
             }
+            // A successful write or a failed compare/readback replaces the
+            // presentation snapshot too; never apply it to another session.
+            let projected = projection_id(ctx);
+            ctx.data_mut(|d| {
+                if let Some(mut p) = d.get_temp::<Projection>(projected)
+                    && p.session == (state.scope.owner, state.scope.login, state.scope.launch)
+                    && p.visit == state.scope.visit && p.prefs.root == state.prefs.root
+                {
+                    p.prefs = state.prefs.clone();
+                    d.insert_temp(projected, p);
+                }
+            });
             ctx.request_repaint();
         }
     }
@@ -1203,8 +1261,84 @@ pub(super) fn commit_pending(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, model:
 }
 
 #[cfg(test)]
+pub(super) fn with_synthetic_hidden(ctx: &egui::Context, model: &HomeModel, card: &HomeNewsCard) {
+    let scope = Scope { owner: 42, login: 9, launch: 1, visit: 1,
+        country: "us".into(), language: i18n::language().steam_name() };
+    sync_projection(ctx, Some(&scope), PathBuf::new(), model, |_, owner|
+        Hidden::empty(owner).edited(&Edit::Hide(NewsKey(card.app_id, card.gid.clone()))).ok_or_else(invalid));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn w53_hidden_news_projection_survives_tab_switch_and_drawer_without_false_dot() {
+        let root = tempfile::tempdir().unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        let mut model = super::super::tests::sample_home_model(HomeTab::WhatsNew);
+        model.news[0].gid = "fixture-hidden".into();
+        let a = model.news[0].clone();
+        let key = NewsKey(a.app_id, a.gid.clone());
+        let mut scope = Scope { owner: 42, login: 3, launch: 7, visit: 11, country: "us".into(), language: "english" };
+        persist_edit(root.path(), &Hidden::empty(scope.owner), &Edit::Hide(key.clone())).unwrap();
+        let mut live = HomeNewsLive { scope_valid: true, online: true, pending: false, failed: false,
+            exhausted: false, owner: scope.owner, login_epoch: scope.login, country: scope.country.clone(),
+            language: scope.language, articles: vec![(a.app_id, a.post_index, a.gid.clone())] };
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+        bp.tab = Tab::Home;
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(900.0, 600.0));
+        for step in 0..16 {
+            model.active_tab = match step { 1 => HomeTab::Friends, 2 => HomeTab::Recommended, _ => HomeTab::WhatsNew };
+            bp.steam_home_tab = model.active_tab;
+            bp.menu = (step == 3).then(|| crate::bigpicture::menu::Menu::new(1.0));
+            bp.quick_access = (step == 4).then(|| crate::bigpicture::quick_access::QuickAccess::new(1.0, Default::default()));
+            bp.launch_dialog = step == 5;
+            if step == 7 {
+                scope.language = "french";
+                live.language = scope.language;
+                let mut b = a.clone();
+                b.app_id += 1; // Same gid is a different game's real event.
+                live.articles.insert(0, (b.app_id, b.post_index, b.gid.clone()));
+                model.news.insert(0, b);
+            }
+            live.online = step != 8;
+            // Seed a disk change after the cached read. Relocalization, overlays
+            // and offline return do not reload, but a new login/launch/visit does.
+            if step == 1 {
+                let hidden = read_hidden(root.path(), scope.owner).unwrap();
+                persist_edit(root.path(), &hidden, &Edit::RestoreAll).unwrap();
+            }
+            if step == 10 { scope.login += 1; live.login_epoch = scope.login; }
+            if step == 11 {
+                persist_edit(root.path(), &Hidden::empty(scope.owner), &Edit::Hide(key.clone())).unwrap();
+                scope.launch += 1;
+            }
+            if step == 13 { scope.owner += 1; live.owner = scope.owner; }
+            if step == 15 { scope.owner = 42; live.owner = 42; scope.visit += 1; }
+            let dir = if step == 12 { other_root.path() } else { root.path() };
+            let mut sample = None;
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(view), focused: step != 6,
+                time: Some(step as f64), ..Default::default() }, |ui| {
+                begin_scoped(&mut bp, ui, &model, Some(&live), (step != 14).then(|| scope.clone()),
+                    false, false, dir.to_owned());
+                let filtered = hidden_projection(ui.ctx(), &model);
+                let visible = filtered.as_ref().unwrap_or(&model);
+                let menu_key = state_id(ui.ctx());
+                let has_menu_state = ui.ctx().data(|d| d.get_temp::<State>(menu_key).is_some());
+                sample = Some((visible.news.len(), visible.news.iter().any(|c| c.app_id == a.app_id),
+                    hidden_in_feed(ui.ctx()), has_menu_state, blocking(ui.ctx())));
+            });
+            textures.finish(&mut out);
+            let hidden = step < 10 || step == 11 || step == 15;
+            let menu_enabled = !matches!(step, 1..=6 | 14);
+            assert_eq!(sample, Some((model.news.len() - usize::from(hidden), !hidden, hidden, menu_enabled, false)),
+                "Home step {step}: hidden rows and menu authorization have independent lifetimes");
+        }
+    }
 
     #[test]
     fn w52_news_local_hidden_is_single_event_and_account_scoped() {
@@ -1339,14 +1473,15 @@ mod tests {
                 } else {
                     ui.ctx().data_mut(|d| take_home_temp::<State>(d, menu_id)).unwrap()
                 };
-                state.hidden_in_feed = true;
+                sync_projection(ui.ctx(), Some(&scope), PathBuf::new(), &model,
+                    |_, _| Ok((*hidden).clone()));
                 state.advance(frame, step == 1, true);
                 ui.ctx().data_mut(|d| d.insert_temp(menu_id, state));
                 assert!(hidden_in_feed(ui.ctx()));
                 let projected = hidden_projection(ui.ctx(), &model).unwrap();
                 assert_eq!(projected.news.len(), 1);
                 assert_eq!(projected.news[0].gid, "fixture-visible");
-                assert_eq!(restore_focus(ui.ctx()), Some(restore_id(&scope)));
+                assert_eq!(restore_focus(ui.ctx()), Some(restore_id((scope.owner, scope.login, scope.launch))));
                 assert!(!blocking(ui.ctx()));
                 if step == 0 {
                     let height = restore_row(&mut bp, ui, 30.0, 250.0, 280.0, clip, 1.0);
@@ -1440,7 +1575,7 @@ mod tests {
                         if step != 2 { bp.focus.begin(ui, None, false); }
                         let back = step == 4 && consume_scoped_back(&mut bp, ui.ctx(), Some(&current));
                         begin_scoped(&mut bp, ui, &model, Some(&live), Some(current.clone()),
-                            step == 1, step == 3 && scenario == 5);
+                            step == 1, step == 3 && scenario == 5, PathBuf::new());
                         ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
                         if step < 2 {
                             let hit = Hit { focused: true, activated: false, glow: 0.0, response: None };

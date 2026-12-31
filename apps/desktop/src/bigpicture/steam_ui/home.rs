@@ -2127,6 +2127,36 @@ impl HomeLabelMotion {
     }
 }
 
+// The host reconciles default focus after Home has finished painting. Keep
+// that first presentation separate from a user retarget, including when an
+// empty model was drawn first. This token never assigns a focus or an action.
+#[derive(Clone, Copy)]
+struct HomeCaptionTrack {
+    visit: (u64, u64, Option<(SteamId, u64)>),
+    awaiting_first: bool,
+    motion: HomeLabelMotion,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_presented_caption(ctx: &egui::Context, visit: (u64, u64, Option<(SteamId, u64)>),
+    focus: Option<Id>, visible: bool, default_card: bool, quiet: bool, now: f64,
+    moving: bool, visible_existing: bool) -> (f32, Option<std::time::Duration>) {
+    let key = Id::unique(("steam-home-carousel-caption-motion", ctx.viewport_id()));
+    ctx.data_mut(|data| {
+        let mut track = data.get_temp::<HomeCaptionTrack>(key).filter(|t| t.visit == visit)
+            .unwrap_or(HomeCaptionTrack { visit, awaiting_first: true,
+                motion: HomeLabelMotion { page_epoch: visit.1, focus, started: None } });
+        if track.awaiting_first && quiet && default_card && visible && moving {
+            track.motion.focus = focus;
+            track.motion.started = None;
+        }
+        if (visible && focus.is_some()) || !quiet { track.awaiting_first = false; }
+        let sample = track.motion.sample_owned(visit.1, focus, now, moving, visible_existing);
+        data.insert_temp(key, track);
+        sample
+    })
+}
+
 #[cfg(test)]
 mod carousel_label_motion_tests {
     use super::*;
@@ -2567,12 +2597,18 @@ fn draw_inner_with_open_scope(
     let layout = layout_at(carousel_pos);
     let strip_avail_w = (view.width() - 2.0 * layout.gutter).max(1.0);
 
+    let caption_visit = (bp.page_focus_epoch, bp.page_since.to_bits(), account);
+    let quiet_caption = !other_pad_input && !input.lb && !input.rb && !input.start && !fresh_confirm
+        && !bp.focus.by_pointer && bp.focus.last_dir.is_none()
+        && !bp.focus.current.is_some_and(|id| bp.focus.controller_press_on(id))
+        && !super::content_transition::pointer_or_key(ui.ctx())
+        && !ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { .. })));
     // 2. An empty recent-games strip must not hide independent news/friends/recommendations.
     if model.carousel.is_empty() {
         ui.ctx().data_mut(|d| d.remove::<RecentRailAnchor>(anchor_key));
         ui.ctx().data_mut(|data| data.remove::<RecentsTouch>(recents_touch_id()));
-        ui.ctx().data_mut(|data| data.insert_temp(Id::unique("steam-home-carousel-caption-motion"),
-            HomeLabelMotion { page_epoch: bp.page_since.to_bits(), focus: None, started: None }));
+        let _ = sample_presented_caption(ui.ctx(), caption_visit, None, false, false, quiet_caption,
+            input.now, false, false);
         hero_motion::clear(ui.ctx());
         clear_home_header_glow(ui.ctx());
         sync_home_backdrop(ui.ctx(), &mut bp.home_backdrop, None);
@@ -3146,15 +3182,9 @@ fn draw_inner_with_open_scope(
         && !bp.is_lock_screen_active() && !hero_motion::power_saver() && super::super::handoff::focused(ui.ctx());
     let moving=caption_motion && art_interactive;
     let visible_existing=caption_motion && home_under_drawer(bp);
-    let page_epoch = bp.page_since.to_bits();
-    let (label_t, repaint) = ui.ctx().data_mut(|data| {
-        let key = Id::unique("steam-home-carousel-caption-motion");
-        let mut motion = data.get_temp::<HomeLabelMotion>(key)
-            .unwrap_or(HomeLabelMotion { page_epoch, focus, started: None });
-        let sample = motion.sample_owned(page_epoch, focus, input.now, moving,visible_existing);
-        data.insert_temp(key, motion);
-        sample
-    });
+    let default_card = focus.is_some() && entry_focus == focus && entry_index == Some(0);
+    let (label_t, repaint) = sample_presented_caption(ui.ctx(), caption_visit, focus, label_visible,
+        default_card, quiet_caption, input.now, moving, visible_existing);
     if let Some(after) = repaint {
         ui.ctx().request_repaint_after(after);
     }
@@ -3995,9 +4025,11 @@ fn draw_lower_tabs(
     let tab_bar_rect =
         Rect::from_min_size(pos2(content_left, effective_tab_top), vec2(content_w, tab_bar_h));
 
-    let show_news_dot = model.show_whats_new
-        && !model.news.is_empty()
-        && !(lower_pane_active && model.active_tab == HomeTab::WhatsNew);
+    // This describes what's being viewed, not the calibrated strip's geometry
+    // or a durable read receipt. Other tabs still use the projected feed.
+    let browsing_news = model.active_tab == HomeTab::WhatsNew && (scrolled_to_lower
+        || bp.focus.current.is_some_and(|id| model.news_feed_focus(id) || observed_news_focus(ui.ctx(), model, id)));
+    let show_news_dot = model.show_whats_new && !model.news.is_empty() && !browsing_news;
     let tab_labels = HomeTab::ALL.map(HomeTab::label);
     let tab_items: [SpTabItem<'_>; 3] = std::array::from_fn(|i| {
         let tab = HomeTab::ALL[i];
@@ -8768,7 +8800,7 @@ mod tests {
         }
     }
 
-    fn sample_home_model(active_tab: HomeTab) -> HomeModel {
+    pub(super) fn sample_home_model(active_tab: HomeTab) -> HomeModel {
         HomeModel {
             installed_ready: true,
             carousel: vec![
@@ -10788,6 +10820,73 @@ mod tests {
     }
 
     #[test]
+    fn w53_home_whats_new_dot_respects_hidden_projection_and_scaled_active_pane() {
+        use i18n::Lang::{English, French, SimplifiedChinese};
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0));
+        for scale in [1.0, 1.42, 1.5] {
+            for (text_pct, contrast) in [(100, false), (150, false), (100, true), (150, true)] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| {
+                    d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), contrast);
+                    d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), text_pct);
+                });
+                let mut bp = BigPicture::default();
+                let mut model = sample_home_model(HomeTab::WhatsNew);
+                let mut hidden = model.news[0].clone();
+                hidden.gid = "fixture-retired".into();
+                let mut other = hidden.clone();
+                other.app_id += 1; // A background sync for another game is not a read receipt.
+                for step in 0..10 {
+                    let lang = match step { 0..=5 => SimplifiedChinese, 6..=7 => English, _ => French };
+                    crate::builtin::with_language(lang, || {
+                        model.active_tab = match step { 0 | 1 => HomeTab::Friends, 2 => HomeTab::Recommended, _ => HomeTab::WhatsNew };
+                        model.news = vec![hidden.clone()];
+                        if step != 0 && step != 3 { model.news.push(other.clone()); }
+                        model.news_loading = step == 8;
+                        bp.steam_home_tab = model.active_tab;
+                        bp.menu = (step == 3).then(|| crate::bigpicture::menu::Menu::new(1.0));
+                        let live = HomeNewsLive { scope_valid: true, online: step != 8, pending: false, failed: false,
+                            exhausted: false, owner: 42, login_epoch: 9, country: "us".into(), language: lang.steam_name(),
+                            articles: model.news.iter().map(|c| (c.app_id, c.post_index, c.gid.clone())).collect() };
+                        let mut action = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            time: Some(step as f64), focused: true, ..Default::default() }, |ui| {
+                            ui.set_clip_rect(screen);
+                            news_menu::with_synthetic_hidden(ui.ctx(), &model, &hidden);
+                            let filtered = news_menu::hidden_projection(ui.ctx(), &model);
+                            let projected = filtered.as_ref().unwrap_or(&model);
+                            ui.ctx().data_mut(|d| d.insert_temp(home_news_live_id(), live.clone()));
+                            bp.focus.begin(ui, None, false);
+                            bp.focus.current = match step {
+                                4 => Some(news_card_id(Some(&live), &other)),
+                                5 => Some(news_store_id()),
+                                7 => news_menu::restore_focus(ui.ctx()),
+                                _ => Some(model.carousel[0].focus_id),
+                            };
+                            let input = HomeDrawInput { view: screen, top: if step == 6 { -80.0 } else { 0.0 },
+                                scale, now: step as f64, lb: false, rb: false, start: false,
+                                glyph_family: GlyphFamily::Xbox, reduced_motion: true, odin_recents: !contrast };
+                            let css = (!contrast).then(|| home_calibrated_css_unit(
+                                screen, screen, scale, ui.ctx().pixels_per_point(), text_pct)).flatten();
+                            (_, action) = draw_lower_tabs(&mut bp, ui, &input, projected, 120.0, 1450.0,
+                                None, None, css, None, false, None, false, false, FavoriteRailView::default());
+                        });
+                        textures.finish(&mut out);
+                        let cell = ctx.read_response(HomeTab::WhatsNew.id()).expect("actual news tab").rect;
+                        let dot = flatten_clipped_shapes(&out.shapes).iter().any(|shape| matches!(shape,
+                            Shape::Circle(c) if cell.contains(c.center)
+                                && [SpPalette::BLUE_8, Color32::from_rgb(26,159,255), Color32::from_rgb(22,124,198)].contains(&c.fill)));
+                        assert_eq!(dot, matches!(step, 1 | 2 | 8 | 9), "{scale}/{text_pct}/{contrast} step {step}");
+                        assert!(action.is_none());
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
     fn w17_odin_tabs_never_invent_a_friend_count_or_unread_mark() {
         let ctx = egui::Context::default();
         let mut textures = crate::test_textures::FrameTextures::default();
@@ -12214,6 +12313,98 @@ mod tests {
             }
             assert!(out.shapes.iter().any(|item| matches!(&item.shape,
                 Shape::Text(t) if t.galley.job.text == c.status_label && t.pos.y > title.pos.y)));
+        }
+    }
+
+    #[test]
+    fn w53_home_cold_default_focus_paints_caption_on_first_witnessed_frame() {
+        use crate::bigpicture::{focus::Dir, steam_skin_switch::ActiveSkin, Tab};
+        use crate::builtin::library::MainAction;
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for initially_empty in [false, true] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::new(1).unwrap());
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960.0, 720.0));
+                    let scale = 1.5;
+                    let mut bp = BigPicture::default();
+                    bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                    bp.tab = Tab::Home;
+                    let mut model = sample_home_model(HomeTab::WhatsNew);
+                    model.carousel.truncate(2);
+                    for (i, c) in model.carousel.iter_mut().enumerate() {
+                        c.installed = true; c.running = false; c.soundtrack = false; c.friends_playing = 0;
+                        c.action = Some(MainAction::Play); c.recent_minutes = Some(60);
+                        c.title = if i == 0 { "Fixture A" } else { "Fixture B" }.into();
+                    }
+                    let a = model.carousel[0].focus_id;
+                    let b = model.carousel[1].focus_id;
+                    let duration = t!("{time} past 2 weeks|steam-home", time=t!("{n} min", n=60));
+                    let duration_text: &str = &duration;
+                    let mut draw = |bp: &mut BigPicture, m: &HomeModel, now, dir, reduced, clip: Rect, events| {
+                        let mut action = None;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), time: Some(now),
+                            focused: true, events, ..Default::default() }, |ui| {
+                            ui.set_clip_rect(clip);
+                            bp.preferred = None;
+                            bp.focus.begin(ui, dir, false);
+                            (_, action) = draw_inner_with_open_scope(bp, ui, HomeDrawInput {
+                                view: screen, top: 0.0, scale, now, lb: false, rb: false, start: false,
+                                glyph_family: GlyphFamily::Xbox, reduced_motion: reduced, odin_recents: true,
+                            }, m, HomeBackdropStyle::Off, None, None, None, &[], false, Some((42,3)),
+                                false, false, None, FavoriteRailView::default(), false);
+                            // Same post-draw order as the host. Do not preselect the preferred card.
+                            let first: Vec<_> = bp.preferred.into_iter().collect();
+                            bp.focus.end(&first, go_to_library_id());
+                        });
+                        textures.finish(&mut out);
+                        assert!(action.is_none(), "neither default focus nor navigation opens a game");
+                        let band = compute_home_carousel_layout(screen, 0.0, m.carousel.len(), 0.0, scale).label_band_rect;
+                        let rows: Vec<_> = out.shapes.iter().filter_map(|c| match &c.shape {
+                            Shape::Text(t) if t.pos.y >= band.top() && t.pos.y < band.bottom()
+                                && ["Fixture A", "Fixture B", duration_text].contains(&t.galley.job.text.as_str()) => {
+                                    assert!(c.clip_rect.is_positive() && clip.contains_rect(c.clip_rect));
+                                    Some((t.galley.job.text.to_string(), t.fallback_color, t.pos.y))
+                                }
+                            _ => None,
+                        }).collect();
+                        rows
+                    };
+                    if initially_empty {
+                        let mut empty = model.clone();
+                        empty.carousel.clear();
+                        assert!(draw(&mut bp, &empty, 9.0, None, false, screen, vec![]).is_empty());
+                        assert_eq!(bp.focus.current, Some(empty_go_to_library_id()));
+                    }
+                    assert!(draw(&mut bp, &model, 9.95, None, false, screen, vec![]).is_empty(),
+                        "registration/hero is not a witnessed caption");
+                    assert_eq!(bp.focus.current, Some(a), "host reconciled the real first card");
+                    let first = draw(&mut bp, &model, 10.0, None, false, screen, vec![]);
+                    assert_eq!(first.len(), 2, "both genuine caption rows");
+                    assert_eq!(first[0].0, "Fixture A");
+                    assert_eq!(first[1].0.as_str(), duration_text);
+                    assert!(first[0].2 < first[1].2);
+                    for now in [10.139, 10.640] {
+                        assert_eq!(draw(&mut bp, &model, now, None, false, screen, vec![]), first,
+                            "cold default has no hidden or partially faded interval");
+                    }
+                    assert!(draw(&mut bp, &model, 11.0, Some(Dir::Right), false, screen, vec![]).is_empty());
+                    assert_eq!(bp.focus.current, Some(b), "actual d-pad move");
+                    assert!(draw(&mut bp, &model, 11.139, None, false, screen, vec![]).is_empty());
+                    assert!(draw(&mut bp, &model, 11.641, None, false, screen, vec![]).iter().any(|r| r.0 == "Fixture B"));
+                    assert!(draw(&mut bp, &model, 12.0, Some(Dir::Left), true, screen, vec![]).iter().any(|r| r.0 == "Fixture A"));
+                    assert_eq!(bp.focus.current, Some(a));
+                    let cropped = Rect::from_min_max(screen.min, pos2(screen.right(), 48.0));
+                    assert!(draw(&mut bp, &model, 13.0, None, false, cropped, vec![]).is_empty());
+                    draw(&mut bp, &model, 14.0, None, false, screen,
+                        vec![egui::Event::PointerMoved(pos2(2.0,2.0))]);
+                    let tab = ctx.read_response(HomeTab::Friends.id()).expect("real lower tab hit rectangle").rect.center();
+                    assert!(draw(&mut bp, &model, 15.0, None, false, screen, vec![egui::Event::PointerMoved(tab)]).is_empty());
+                    assert_eq!(bp.focus.current, Some(HomeTab::Friends.id()), "same-pass lower hover wins without a click");
+                }
+            });
         }
     }
 
