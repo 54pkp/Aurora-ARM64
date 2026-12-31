@@ -2024,8 +2024,9 @@ fn matches_steam_library_filter(
     installed_local: bool,
     installed_remote: bool,
 ) -> bool {
-    if !filter.extra.catalog_matches(app.map_or(&[][..], |o| o.categories.as_slice()),
-        app.map_or(&[][..], |o| o.supported_languages.as_slice())) { return false; }
+    if !filter.extra.catalog_matches_declared(app.map_or(&[][..], |o| o.categories.as_slice()),
+        app.map_or(&[][..], |o| o.supported_languages.as_slice()),
+        app.map_or(&[][..], |o| o.denied_languages.as_slice())) { return false; }
     if great_on_deck && !app.is_some_and(is_steamos_compatible_app) {
         return false;
     }
@@ -9971,7 +9972,7 @@ fn build_steam_library_projection(bp: &mut BigPicture, ui: &Ui, f: &mut Frame, c
                     facet_members,
                 );
                 if collect_languages && facets.languages {
-                    languages.extend(o.supported_languages.iter().map(String::as_str).filter(|s| !s.trim().is_empty()));
+                    languages.extend(library_search::Gap16Facets::confirmed_library_languages(&o.supported_languages, &o.denied_languages));
                 }
                 if facets.genres {
                     count_steam_library_genres(&mut genre_counts, &o.genres);
@@ -38095,6 +38096,225 @@ mod m29l_library_facets_tests {
     }
 
     #[test]
+    fn w53_library_language_full_model_scoped_apply_refresh_clear_reenter() {
+        // Use the existing isolated demo-child harness pattern: no personal
+        // profile, local files, Steam session, service, or account connection.
+        const CHILD:&str="AURORA_W53_LANGUAGE_FACETS_CHILD";
+        const DONE:&str="W53_LANGUAGE_FACETS_OK";
+        if std::env::var_os(CHILD).is_none() {
+            let home=tempfile::tempdir().unwrap();
+            let module=module_path!().split_once("::").unwrap().1;
+            let test=format!("{module}::w53_library_language_full_model_scoped_apply_refresh_clear_reenter");
+            let mut child=std::process::Command::new(std::env::current_exe().unwrap());
+            child.args(["--exact",&test,"--nocapture","--skip","--demo",
+                "--skip","--no-local","--skip","--no-auto-login"])
+                .env(CHILD,"1").env("AURORA_WAYLAND_PROBE","1").env("RUST_MIN_STACK","8388608");
+            for key in ["HOME","USERPROFILE","APPDATA","LOCALAPPDATA","XDG_CONFIG_HOME","XDG_DATA_HOME","XDG_CACHE_HOME","STEAM_ROOT"] {
+                child.env(key,home.path());
+            }
+            let out=child.output().unwrap();
+            assert!(out.status.success()&&String::from_utf8_lossy(&out.stdout).contains(DONE),"{out:?}");
+            return;
+        }
+        let _profile=client::store::begin_demo_preview(std::env::args_os()).unwrap().unwrap();
+        store::disable_for_preview().unwrap();
+        use super::super::steam_ui::library::{self,FilterDraft,LibraryAction,LibraryFilterDrawerState};
+        use std::sync::Arc;
+        let ctx=egui::Context::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        let mut textures=crate::test_textures::FrameTextures::default();
+        let mut app=SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),None);
+        assert!(app.demo);
+        app.state=client::State::default();
+        app.state.apply(&client::Event::LoggedIn{steam_id:99,account:"synthetic-fixture".into()});
+        app.state.apply(&client::Event::LaunchEpoch{owner:99,epoch:4});
+        let fixture=|id,positive:&[&str],denied:&[&str]| model::OwnedApp {
+            app_id:id,name:format!("Synthetic {id}"),kind:"game".into(),categories:vec![2],
+            supported_languages:positive.iter().map(|v|(*v).into()).collect(),
+            denied_languages:denied.iter().map(|v|(*v).into()).collect(),..Default::default()
+        };
+        app.state.apps=Some([
+            fixture(11,&["korean"],&[]),
+            fixture(12,&["koreana"],&["ko"]),
+            fixture(13,&["schinese","brazilian"],&["tchinese","portuguese"]),
+        ].into_iter().map(|a|(a.app_id,a)).collect());
+        app.local.games=[11,12,13].into_iter().map(|id| model::InstalledGame {
+            app_id:id,name:format!("Synthetic {id}"),install_dir:format!("synthetic/common/{id}").into(),
+            library:"synthetic".into(),size_on_disk:10,last_updated:None,last_update_bytes:None,
+            last_played:None,playtime_minutes:None,state:model::InstallState::Installed,
+        }).collect();
+        #[cfg(all(target_os="linux",target_arch="aarch64"))]
+        { app.local.installations=app.local.games.clone(); }
+        let mut bp=BigPicture::default();
+        bp.open(Page::Tab(Tab::Library),1.0);
+        bp.steam_library_tab=LibraryTab::AllGames;
+        let screen=Rect::from_min_size(pos2(0.,0.),vec2(1280.,720.));
+        let mut now=1.0;
+        let mut frame=|bp:&mut BigPicture,app:&mut SteamApp,change:Option<LibraryAction>,drawer:bool| {
+            now+=0.2;
+            let mut answer=None;
+            let mut action_count=0;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(now),focused:true,..Default::default()},|ui| {
+                let mut actions=Vec::new();
+                let mut f=Frame{app:&mut *app,actions:&mut actions,t:ui::Theme::default(),s:1.0,view:screen,pad:24.,now,
+                    x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.};
+                if let Some(change)=change.clone() {
+                    if let Some(scope)=library_filter_scope(bp,&f) {
+                        apply_library_action(bp,ui,&mut f,LibraryAction::ScopedFilter{scope,collection:None,change:Box::new(change)});
+                    }
+                }
+                let (_,view)=load_library_view(bp,ui,99);
+                let rows=folder_rows(f.app);
+                let folders=FolderCheck {
+                    probe_stamp:FolderProbeStamp{steam_id:99,local_rev:f.app.local_rev,launch_epoch:4,demo:true,
+                        apps_rev:f.app.apps_rev,apps_len:Some(3),rows_ptr:rows.as_ptr() as usize,rows_len:rows.len()},
+                    fingerprint:1,ready:Default::default(),all_ready:Default::default(),
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))] ready_volumes:Default::default(),
+                    home_builds:Default::default(),hash_passes:1,
+                };
+                let _=folders.ready.set(rows.iter().enumerate().map(|(i,row)|(row.app_id,i)).collect());
+                let sources=SteamLibrarySources {
+                    collections_snapshot:Arc::new(crate::builtin::library::BpCollectionSnapshot {
+                        generation:1,collection_rev:1,favorites:Arc::new(BTreeSet::new()),hidden:Arc::new(BTreeSet::new()),
+                        collections:Arc::new(Vec::new()),
+                        #[cfg(all(target_os="linux",target_arch="aarch64"))] dynamic:Arc::new(Vec::new()),
+                    }),
+                    imported:None,discovered:Arc::new(Vec::new()),discovered_generation:0,
+                    shortcut_rows:Vec::new(),shortcut_sort_names:HashMap::new(),shortcut_stops:Vec::new(),
+                    shortcut_history:HashMap::new(),
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))] collection_catalog:None,
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))] collection_catalog_version:0,
+                    #[cfg(all(target_os="linux",target_arch="aarch64"))] manual_catalog:None,
+                };
+                let model=build_steam_library_projection(bp,ui,&mut f,true,SteamLibraryInputs {
+                    folders,sources,draw_deck_badges:false,steam_filter:view.steam_filter,explicit_search_sort:None,
+                    ready_apps:BTreeSet::new(),shortcut_view:Default::default(),shortcut_revision:0,sort_now:None,
+                });
+                if drawer {
+                    let mut overlay=LibraryFilterDrawerState::new(now-1.);
+                    let (action,_)=library::draw_library_overlay(&mut overlay,ui,screen,1.0,now,&model,true);
+                    action_count+=usize::from(action.is_some());
+                }
+                answer=Some(model);
+                action_count+=actions.len();
+            });
+            textures.finish(&mut out);
+            assert_eq!(action_count,0);
+            answer.unwrap()
+        };
+        for tab in [LibraryTab::AllGames,LibraryTab::Installed] {
+            bp.steam_library_tab=tab;
+            let before=frame(&mut bp,&mut app,Some(LibraryAction::ClearFilters),true);
+            assert!(before.filter_scope.is_some());
+            assert_eq!(before.games.len(),3);
+            assert!(before.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"ko")));
+            let mut draft=FilterDraft::default();
+            draft.gap16_facets.language=Some("KO".into());
+            draft.gap16_facets.categories=vec![2];
+            let chosen=frame(&mut bp,&mut app,Some(LibraryAction::ApplyFilters(draft)),false);
+            assert_eq!(chosen.games.iter().map(|r|r.app_id).collect::<Vec<_>>(),[11]);
+            app.state.apps.as_mut().unwrap().get_mut(&11).unwrap().denied_languages=vec!["koreana".into()];
+            app.apps_rev+=1;
+            let lost=frame(&mut bp,&mut app,None,true);
+            assert!(lost.games.is_empty());
+            assert_eq!(lost.gap16_facets.language.as_deref(),Some("KO"));
+            assert_eq!(lost.gap16_facets.count(),2);
+            assert!(lost.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"ko")));
+            let cleared=frame(&mut bp,&mut app,Some(LibraryAction::SetFacetLanguage(None)),true);
+            assert_eq!(cleared.games.len(),3);
+            assert_eq!(cleared.gap16_facets.count(),1);
+            assert!(!cleared.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"ko")));
+            assert!(cleared.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"zh-cn")));
+            assert!(cleared.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"pt-br")));
+            let reopened=frame(&mut bp,&mut app,Some(LibraryAction::ClearFilters),true);
+            assert_eq!(reopened.active_filter_count,0);
+            assert!(!reopened.gap16_languages.iter().any(|v|i18n::library_languages_match(v,"ko")));
+            app.state.apps.as_mut().unwrap().get_mut(&11).unwrap().denied_languages.clear();
+            app.apps_rev+=1;
+        }
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn w53_library_language_facets_revoke_contradicted_alias_and_keep_clearable_selection() {
+        use library_search::{LibraryFilterState,LibraryInstallScope};
+        // Synthetic parser-output-shaped OwnedApp rows. PICS parsing remains
+        // private to client; no duplicate decoder or actual account is used here.
+        let app=|id, positive:&[&str], denied:&[&str], categories:Vec<u32>| model::OwnedApp {
+            app_id:id, kind:"game".into(), name:format!("Fixture {id}"),
+            categories, supported_languages:positive.iter().map(|v|(*v).into()).collect(),
+            denied_languages:denied.iter().map(|v|(*v).into()).collect(), ..Default::default()
+        };
+        let initial=app(1,&["korean"],&[],vec![2]);
+        let mut contradicted=initial.clone();
+        contradicted.denied_languages=vec!["koreana".into()];
+        let legacy=app(2,&["koreana"],&["korean"],vec![2]);
+        let exact=app(3,&["KOREAN"],&["korean"],vec![2]);
+        let variants=app(4,&["schinese","brazilian","latam"],&["zh-tw","pt-pt","spanish"],vec![2]);
+        let no_metadata=app(5,&[],&[],vec![2]);
+        let legitimate=app(6,&["ko"],&[],vec![2]);
+        let other_category=app(7,&["korean"],&[],vec![29]);
+        let mut old_cached=serde_json::to_value(&legacy).unwrap();
+        old_cached.as_object_mut().unwrap().remove("denied_languages");
+        let old_cached:model::OwnedApp=serde_json::from_value(old_cached).unwrap();
+        assert!(old_cached.denied_languages.is_empty());
+        let installed=BTreeSet::from([1,2,3,4,5,7]);
+        let candidates=|tab, apps:&[model::OwnedApp], selected:Option<&str>| {
+            let mut languages=BTreeSet::new();
+            for app in apps {
+                let facets=steam_library_catalog_facets(tab,app.app_id,
+                    SteamLibraryFacetMember{installed:installed.contains(&app.app_id),
+                        compatible:false,favorite:false,remote_play:false},None);
+                if facets.languages {
+                    languages.extend(library_search::Gap16Facets::confirmed_library_languages(
+                        &app.supported_languages,&app.denied_languages));
+                }
+            }
+            let mut languages:Vec<_>=languages.into_iter().map(str::to_owned).collect();
+            retain_selected_facet(&mut languages,selected);
+            languages.into_iter().map(|v|i18n::library_language_key(&v).into_owned()).collect::<BTreeSet<_>>()
+        };
+        let selected=Some("KO");
+        let mut filter=LibraryFilterState{install_scope:LibraryInstallScope::InstalledLocal,..Default::default()};
+        filter.extra.categories=vec![2];
+        filter.extra.language=selected.map(str::to_owned);
+        let matches=|filter:&LibraryFilterState,apps:&[model::OwnedApp]| apps.iter()
+            .filter(|app|matches_steam_library_filter(filter,false,Some(app),installed.contains(&app.app_id),false))
+            .map(|app|app.app_id).collect::<Vec<_>>();
+        assert_eq!(matches(&filter,&[initial.clone()]),[1]);
+        let refreshed=vec![contradicted,legacy,exact,variants,no_metadata,legitimate,other_category];
+        // A refresh revokes both direct and alias positives, not the selected
+        // checkbox identity. The other category and installed scope stay exact.
+        assert!(matches(&filter,&refreshed).is_empty());
+        assert_eq!(filter.extra.count(),2);
+        let only_denied=&refreshed[..3];
+        for tab in [LibraryTab::AllGames,LibraryTab::Installed] {
+            assert!(candidates(tab,only_denied,None).is_empty());
+            assert_eq!(candidates(tab,only_denied,selected),BTreeSet::from(["koreana".to_owned()]));
+            let options=candidates(tab,&refreshed[3..5],None);
+            assert_eq!(options,BTreeSet::from(["brazilian".to_owned(),"latam".to_owned(),"schinese".to_owned()]));
+        }
+        assert_eq!(matches(&filter,&[old_cached]),[2]);
+        // Legitimate Korean is provided by another app, even when one
+        // conflicting record appears in the same catalog. Installed remains scoped.
+        assert!(candidates(LibraryTab::AllGames,&refreshed[0..6],None).contains("koreana"));
+        assert!(!candidates(LibraryTab::Installed,&refreshed[0..6],None).contains("koreana"));
+        filter.extra.language=None;
+        assert_eq!(matches(&filter,&refreshed),[1,2,3,4,5]);
+        assert_eq!(filter.extra.count(),1);
+        assert!(candidates(LibraryTab::Installed,only_denied,None).is_empty());
+        filter.extra.language=Some("zh-cn".into());
+        assert_eq!(matches(&filter,&refreshed),[4]);
+        filter.extra.language=Some("pt-br".into());
+        assert_eq!(matches(&filter,&refreshed),[4]);
+        filter.clear_filters();
+        assert_eq!(filter.active_filter_count(),0);
+        assert_eq!(matches(&filter,&refreshed),[1,2,3,4,5,6,7]);
+        // Re-entering with no active language never recreates the withdrawn option.
+        assert!(candidates(LibraryTab::Installed,only_denied,filter.extra.language.as_deref()).is_empty());
+    }
+
+    #[test]
     fn m29l_installed_and_steamos_facet_population_1000_plus_uninstalled_and_unknown() {
         // 1,200 uninstalled incompatible games span 12 popular genres and 6 languages;
         // 300 uninstalled unknown (steamos_compat=0) games carry Early Access + korean;
@@ -38203,12 +38423,7 @@ mod m29l_library_facets_tests {
                     count_steam_library_genres(&mut genre_counts, &app.genres);
                 }
                 if facets.languages {
-                    languages.extend(
-                        app.supported_languages
-                            .iter()
-                            .map(String::as_str)
-                            .filter(|s| !s.trim().is_empty()),
-                    );
+                    languages.extend(library_search::Gap16Facets::confirmed_library_languages(&app.supported_languages, &app.denied_languages));
                 }
             }
             let genres = ranked_steam_library_genres(genre_counts, selected_genre);

@@ -1,4 +1,17 @@
 //! Additional library facets. No fetch, file write, or fabricated default for missing catalog data.
+
+/// A library facet's affirmative evidence is defeated by an explicit denial
+/// of the same canonical library identity, even when Steam's raw tokens
+/// differ. Keep the original positive spelling for the established drawer's
+/// canonical grouping and captions. Missing denial fields in old cache rows
+/// are empty, not inferred refusals; unrelated script/region keys stay distinct.
+fn confirmed_library_languages<'a>(
+    positive: &'a [String], denied: &'a [String],
+) -> impl Iterator<Item = &'a str> + 'a {
+    positive.iter().map(String::as_str).filter(move |raw| {
+        !raw.trim().is_empty() && !denied.iter().any(|no| i18n::library_languages_match(raw, no))
+    })
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Extra {
     pub categories: Vec<u32>,
@@ -7,6 +20,12 @@ pub(crate) struct Extra {
 }
 
 impl Extra {
+    pub(crate) fn confirmed_library_languages<'a>(
+        positive: &'a [String], denied: &'a [String],
+    ) -> impl Iterator<Item = &'a str> + 'a {
+        confirmed_library_languages(positive, denied)
+    }
+
     /// Restore an exact old identity, or the closest surviving identity from the
     /// old presentation (following neighbor first on a tie). A new row occupying
     /// the same ordinal is never a substitute, and a recovery is focus-only.
@@ -54,12 +73,19 @@ impl Extra {
         }
     }
     pub fn catalog_matches(&self, categories: &[u32], languages: &[String]) -> bool {
+        self.catalog_matches_declared(categories, languages, &[])
+    }
+
+    pub(crate) fn catalog_matches_declared(
+        &self, categories: &[u32], positive: &[String], denied: &[String],
+    ) -> bool {
         self.categories.iter().all(|n| categories.contains(n))
             && self
                 .language
                 .as_deref()
                 .map(str::trim).filter(|wanted| !wanted.is_empty())
-                .is_none_or(|wanted| languages.iter().any(|v| i18n::library_languages_match(v, wanted)))
+                .is_none_or(|wanted| confirmed_library_languages(positive, denied)
+                    .any(|v| i18n::library_languages_match(v, wanted)))
     }
     pub fn history_matches(&self, minutes: Option<u64>, last: Option<u64>, never: bool) -> bool {
         match self.played {
@@ -139,6 +165,34 @@ mod tests {
         assert!(f.history_matches(Some(1), None, false));
         assert!(f.history_matches(None, Some(1), false));
         assert!(!f.history_matches(Some(0), None, true));
+    }
+
+    #[test]
+    fn w53_library_language_declared_denial_defeats_canonical_positive_only() {
+        let positive = ["korean", " KOREANA ", "zh-cn", "pt-br", "latam", "english", "foo_bar", "  "]
+            .map(str::to_owned);
+        let denied = [" KO ", "tchinese", "portuguese", "spanish", "ENGLISH", "FOO BAR", ""]
+            .map(str::to_owned);
+        let keys = confirmed_library_languages(&positive, &denied)
+            .map(|raw| i18n::library_language_key(raw).into_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(keys, ["schinese", "brazilian", "latam", "foo_bar"]);
+        for (raw, expected) in [("koreana",false),("ko",false),("korean",false),
+            ("en",false),("Simplified Chinese",true),("zh-tw",false),
+            ("brazilian",true),("pt-pt",false),("es-419",true),("es",false),("FOO_BAR",true)] {
+            let f=Extra { categories:vec![2],language:Some(raw.into()),played:None };
+            assert_eq!(f.catalog_matches_declared(&[2],&positive,&denied),expected, "{raw}");
+            assert!(!f.catalog_matches_declared(&[],&positive,&denied), "{raw}: category still required");
+            assert_eq!(f.count(),2);
+        }
+        // Exact contradictory cache token, unlike a missing old denial field.
+        let f=Extra { language:Some("KO".into()),..Default::default() };
+        let only_positive=["Korean".to_owned()];
+        assert!(!f.catalog_matches_declared(&[],&only_positive,&["korean".into()]));
+        assert!(f.catalog_matches_declared(&[],&only_positive,&[]));
+        assert!(f.catalog_matches(&[],&only_positive));
+        let no_language=Extra { categories:vec![2],language:None,played:None };
+        assert!(no_language.catalog_matches_declared(&[2],&positive,&denied));
     }
 
     #[test]
