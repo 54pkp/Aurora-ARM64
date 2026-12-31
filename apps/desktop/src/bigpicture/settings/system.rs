@@ -750,9 +750,26 @@ pub(super) struct BluetoothProbeSnapshot {
     // Timestamp from the worker before sampling, never the UI receipt time.
     pub(super) sampled_at: Option<Instant>,
     pub(super) witnesses: Vec<bluez_manager::BtDeviceWitness>,
+    pub(super) scan_controller: Option<bluez_manager::ScanController>,
     // Local presentation only, never evidence from BlueZ and never used by
     // the writer or a device ticket. Rebuilt from the current ROOT visit.
     pub(super) device_readout: Option<BtDeviceReadout>,
+}
+
+impl BluetoothProbeSnapshot {
+    fn scan_origin(&self) -> Option<bluez_manager::ScanOrigin> {
+        if !self.available || !self.adapter.powered || bt_radio_blocked(self) { return None; }
+        bluez_manager::ScanOrigin::from_inventory(self.scan_controller.as_ref(), &self.rfkill)
+    }
+}
+
+fn current_scan_click(
+    at: Option<Instant>, shown: Option<bluez_manager::ScanOrigin>,
+    live: Option<&(Instant, BluetoothProbeSnapshot)>,
+) -> Option<bluez_manager::ScanOrigin> {
+    let shown = shown?;
+    let (published, snap) = live?;
+    (Some(*published) == at && snap.scan_origin().as_ref() == Some(&shown)).then_some(shown)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2660,6 +2677,51 @@ fn audio_route_display(label: &str, ordinal: Option<usize>) -> String {
     ordinal.map_or_else(|| label.to_owned(), |n| format!("{n} · {label}"))
 }
 
+fn native_audio_route_admits(request: &SettingsAudioRequest, snap: &SettingsAudioSnapshot) -> bool {
+    #[cfg(any(target_os = "linux", test))]
+    {
+        if matches!(&request.edit, SettingsAudioEdit::FollowDefault { .. }) {
+            request.clear_default_if_fresh(snap).is_some()
+        } else {
+            request.command_if_fresh(snap).is_some()
+        }
+    }
+    #[cfg(not(any(target_os = "linux", test)))]
+    { let _ = (request, snap); false }
+}
+
+fn native_audio_device_denial(
+    request: &SettingsAudioRequest, snap: &SettingsAudioSnapshot, selected: bool,
+) -> Option<String> {
+    if selected {
+        // The checked mark already describes an unchanged setting. Explain only the
+        // important exception: the saved pin is not the currently observed route.
+        let mismatch = matches!(&request.edit, SettingsAudioEdit::Pin { .. })
+            && snap.current(request.target.kind).is_none_or(|n| n.target != request.target);
+        return Some(if mismatch { steam_system_text("Saved; another device is active",
+            "Enregistré ; un autre périphérique est actif", "Guardado; otro dispositivo está activo",
+            "Сохранено; активно другое устройство", "已保存；当前使用其他设备") } else { "" }.into());
+    }
+    if native_audio_route_admits(request, snap) { return None; }
+    let node = snap.nodes.iter().find(|node| node.target == request.target);
+    let reason = match (&request.edit, request.target.kind) {
+        (SettingsAudioEdit::FollowDefault { .. }, _) =>
+            steam_system_text("Cannot safely restore the default", "Rétablissement du réglage par défaut non vérifié",
+                "No se puede restablecer el valor predeterminado con seguridad", "Безопасный сброс не подтверждён", "无法安全恢复默认设备"),
+        (SettingsAudioEdit::Pin { ceiling, .. }, SettingsAudioKind::Output)
+            if node.and_then(|n| n.volume).is_some_and(|v| v > *ceiling) =>
+            steam_system_text("Above the volume limit", "Volume supérieur à la limite", "Supera el límite de volumen",
+                "Превышен предел громкости", "音量超过安全上限"),
+        (_, SettingsAudioKind::Input) if node.and_then(|n| n.mute).is_none() => t!("Mute status unavailable"),
+        (_, SettingsAudioKind::Input) if node.and_then(|n| n.mute) == Some(false)
+            && snap.current(SettingsAudioKind::Input).and_then(|n| n.mute) != Some(false) =>
+            t!("The selected input is not muted."),
+        _ => steam_system_text("Device routing is unverified", "Routage du périphérique non vérifié",
+            "Ruta del dispositivo sin verificar", "Маршрут устройства не подтверждён", "设备路由未核实"),
+    };
+    Some(reason.into())
+}
+
 fn audio_device_row(
     key: &'static str, label: &str, kind: SettingsAudioKind,
     snapshot: Option<&SettingsAudioSnapshot>, ready: bool, why: &str, mixer_reason: &str,
@@ -2711,18 +2773,24 @@ fn audio_device_row(
     let can_route = ready && !choices.is_empty()
         && (kind == SettingsAudioKind::Output
             || current_in_policy && snapshot.and_then(|s| s.captures_idle) == Some(true));
-    let can_follow = can_route && current_in_policy
-        && policy.as_ref().zip(current_target.as_ref()).zip(snapshot)
-        .is_some_and(|((policy, target), snapshot)| {
-            let request = SettingsAudioRequest { target: target.clone(), edit: SettingsAudioEdit::FollowDefault {
-                policy: policy.clone(), ceiling, input_mute: current_mute,
-            }};
-            // Pure check in the renderer. The worker independently resamples.
-            #[cfg(any(target_os = "linux", test))]
-            { request.clear_default_if_fresh(snapshot).is_some() }
-            #[cfg(not(any(target_os = "linux", test)))]
-            { let _ = (request, snapshot); false }
-        });
+    let mut requests = Vec::new();
+    let mut denied = Vec::new();
+    if can_route {
+        if let (Some(snap), Some(policy)) = (snapshot, policy.as_ref()) {
+            requests.push(current_target.as_ref().filter(|_| current_in_policy).map(|target| SettingsAudioRequest {
+                target: target.clone(), edit: SettingsAudioEdit::FollowDefault {
+                    policy: policy.clone(), ceiling, input_mute: current_mute,
+                },
+            }));
+            requests.extend(choices.iter().map(|(target, _, observed_mute)| Some(audio_device_pick_request(
+                kind, current_target.clone(), policy, target.clone(), ceiling, *observed_mute))));
+            denied.extend(requests.iter().enumerate().map(|(index, request)| match request {
+                Some(request) => native_audio_device_denial(request, snap, selected == Some(index)),
+                None => Some(reset_unavailable.to_owned()),
+            }));
+        }
+    }
+    let can_follow = matches!(denied.first(), Some(None));
     let follow_label = if matches!(configured, Some(Some(_))) && !can_follow {
         format!("{automatic} · {}", t!("Unavailable"))
     } else { automatic };
@@ -2757,34 +2825,19 @@ fn audio_device_row(
         Some(full) => full.to_owned(),
         None => note.to_owned(),
     };
-    choice(key, label, &note, value, true, true,
-        keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
-            // Left/right only navigates the dropdown. No direct device changes.
-            let ChoiceChange::Pick(index) = change else { return; };
-            if !can_route || (selected == Some(index) && !(index > 0 && pinned_mismatch)) { return; }
-            if index == 0 {
-                if !can_follow {
-                    f.actions.push(Action::Toast(reset_unavailable.into()));
-                    return;
-                }
-                let (Some(target), Some(policy)) = (current_target, policy) else { return; };
-                submit_settings_audio(bp, f, ctx, ticket, SettingsAudioRequest {
-                    target, edit: SettingsAudioEdit::FollowDefault { policy, ceiling, input_mute: current_mute },
-                });
-                return;
-            }
-            let Some((target, _, observed_mute)) = choices.get(index-1) else { return; };
-            let Some(policy) = policy.filter(|p| p.includes(target)) else { return; };
-            if kind == SettingsAudioKind::Input && *observed_mute != Some(true)
-                && current_mute != Some(false) {
-                f.actions.push(Action::Toast(t!("The selected input is not muted.").into()));
-                return;
-            }
-            submit_settings_audio(bp, f, ctx, ticket, audio_device_pick_request(
-                kind, current_target, &policy, target.clone(), ceiling, *observed_mute,
-            ));
-        }),
-    )
+    // Each paint supplies a fresh ticket and the exact current request. The
+    // renderer checks this frame's admission before closing, and the writer
+    // rechecks on its independent live snapshot before dispatch.
+    let mut admitted = requests.into_iter().enumerate().map(|(i, req)|
+        if matches!(denied.get(i), Some(None)) { req } else { None }).collect::<Vec<_>>();
+    let mut step = keyed_menu_step(menu, selected, move |bp, f, ctx, change| {
+        let ChoiceChange::Pick(index) = change else { return; };
+        if let Some(request) = admitted.get_mut(index).and_then(Option::take) {
+            submit_settings_audio(bp, f, ctx, ticket, request);
+        }
+    });
+    if let Some(menu) = step.menu.as_mut() { menu.denied = Some(denied); }
+    choice(key, label, &note, value, true, true, step)
 }
 
 fn audio_device_pick_request(
@@ -2876,6 +2929,115 @@ mod w50_audio_node_and_mixer_readback {
             "Settings\n └─ Default Configured Devices:", (2,3), &snapshot);
         assert!(snapshot.policy.is_some());
         snapshot
+    }
+
+    #[test]
+    fn settings_audio_picker_marks_guarded_input_and_unsafe_output_unavailable() {
+        use SettingsAudioKind::{Input,Output};
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese, i18n::Lang::French,
+            i18n::Lang::Russian, i18n::Lang::Spanish] {
+            crate::builtin::with_language(lang, || {
+                let mut graph = graph_with_second_input(true);
+                let long_label = steam_system_text("External desk microphone with a deliberately long description",
+                    "Microphone externe de bureau avec une description très longue",
+                    "Micrófono externo de escritorio con una descripción larga",
+                    "Внешний настольный микрофон с очень длинным описанием", "带有很长说明的外置桌面麦克风");
+                graph.nodes[2].label = long_label.into();
+                let input = graph.nodes[2].target.menu_key();
+                let menu = |g: &SettingsAudioSnapshot, kind, ceiling| {
+                    let Row::Choice { step, .. } = audio_device_row("fixture","Fixture",kind,
+                        Some(g),true,"","",None,ceiling) else { panic!("native choice missing") };
+                    step.menu.expect("actual menu")
+                };
+                graph.nodes[1].mute = Some(true);
+                for (mute, allowed) in [(Some(false),false),(None,false),(Some(true),true)] {
+                    graph.nodes[2].mute = mute;
+                    let pick = menu(&graph,Input,100);
+                    let i = pick.entries.iter().position(|(key,_)|key == &input).unwrap();
+                    assert_eq!(pick.entries[i].1,long_label);
+                    assert_eq!(pick.denied.as_ref().unwrap()[i].is_none(),allowed);
+                    assert_eq!(pick.selected,Some(0));
+                }
+                graph.policy.as_mut().unwrap().configured[1] = Some(graph.nodes[2].target.name.clone());
+                let saved = menu(&graph,Input,100);
+                assert_eq!(saved.entries[saved.selected.unwrap()].0,input);
+                assert!(saved.denied.as_ref().unwrap()[saved.selected.unwrap()].is_some(),
+                    "an already saved pin is not a request to reapply it to a different current route");
+                let speaker = graph.nodes[0].target.menu_key();
+                for (gain, allowed) in [(Some(81),false),(None,false),(Some(80),true)] {
+                    graph.nodes[0].volume = gain;
+                    let pick = menu(&graph,Output,80);
+                    let i = pick.entries.iter().position(|(key,_)|key == &speaker).unwrap();
+                    assert_eq!(pick.denied.as_ref().unwrap()[i].is_none(),allowed);
+                    assert!(pick.denied.as_ref().unwrap()[0].is_some());
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn settings_audio_picker_hotplug_updates_admission_and_back_restores_live_owner() {
+        use crate::bigpicture::Press;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese,i18n::Lang::French,
+            i18n::Lang::Russian,i18n::Lang::Spanish] {
+            crate::builtin::with_language(lang, || for pct in [100_u8,150] {
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                ctx.options_mut(|opt| opt.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.open_settings_at(AUDIO,0.0);
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                let owner = Id::unique(("bp-set-row",AUDIO,"audio-input-source"));
+                let survivor = Id::unique(("bp-set-row",AUDIO,"audio-output-device"));
+                bp.settings.root_rendered = true;
+                bp.settings.root_row_ids = vec![owner,survivor];
+                let screen = Rect::from_min_size(egui::Pos2::ZERO,vec2(416.0,650.0));
+                let mut graph = graph_with_second_input(true);
+                graph.nodes[1].mute = Some(true);
+                graph.nodes[2].label = format!("{} · {} · {}", t!("Input device"), t!("Input device"), t!("Input device"));
+                let mut drive = |bp: &mut BigPicture, g: Option<&SettingsAudioSnapshot>, open,
+                    key: Option<Press>, aim: bool| {
+                    let mut pressed: Vec<_> = key.map(|p|(p,false)).into_iter().collect();
+                    let mut picked = None;
+                    let mut raw = egui::RawInput {screen_rect:Some(screen),focused:true,..Default::default()};
+                    raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(1.42);
+                    let mut out = ctx.run_ui(raw, |ui| {
+                        settings_paint::publish_native_text_scale(&ctx,pct);
+                        let input = capture_settings_dropdown(bp,&ctx,&mut pressed,true,true);
+                        let Row::Choice { value,step,.. } = audio_device_row("audio-input-source","Input",
+                            SettingsAudioKind::Input,g,g.is_some(),"","",None,100) else {unreachable!()};
+                        route_listed_setting_row(bp,&ctx,owner,"Input",&value,true,open,step);
+                        if aim && let Some((origin, opened)) = &bp.settings.listed_dropdown.opened {
+                            bp.settings.listed_dropdown.focus.current = Some(origin.row.with(("listed-options",AUDIO,*opened)).with(2_usize));
+                        }
+                        if let Some((section,row,choice)) = bp.settings.listed_dropdown.draw(ui,screen,1.0,&input,None) {
+                            restore_listed_choice(bp,section,row);
+                            picked = choice.map(|(step,i)| step.menu.unwrap().entries[i].0.clone());
+                        }
+                    });
+                    textures.finish(&mut out);
+                    picked
+                };
+                drive(&mut bp,Some(&graph),true,None,false);
+                drive(&mut bp,Some(&graph),false,None,true);
+                assert!(drive(&mut bp,Some(&graph),false,Some(Press::A),true).is_none());
+                assert!(bp.settings.listed_dropdown.is_open(), "rejected A stays in the picker");
+                graph.nodes[2].mute = Some(true);
+                assert!(drive(&mut bp,Some(&graph),false,Some(Press::A),true).is_none(),
+                    "the release on the change frame must not select");
+                drive(&mut bp,Some(&graph),false,None,true);
+                assert_eq!(drive(&mut bp,Some(&graph),false,Some(Press::A),true),Some(graph.nodes[2].target.menu_key()));
+                drive(&mut bp,Some(&graph),true,None,false);
+                drive(&mut bp,Some(&graph),false,Some(Press::B),false);
+                assert_eq!(bp.settings.last_focus,Some(owner));
+                drive(&mut bp,Some(&graph),true,None,false);
+                bp.settings.root_row_ids = vec![survivor];
+                assert!(drive(&mut bp,None,false,None,false).is_none());
+                assert!(!bp.settings.listed_dropdown.is_open());
+                assert_eq!(bp.settings.last_focus,Some(survivor));
+            });
+        }
     }
 
     #[test]
@@ -7269,7 +7431,8 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let quiet_off = steam_launcher && bluetooth_quiet_off(known_snapshot.then_some(&snap),
         scan_handle.is_some() || bp.settings.bt_pair_session.as_ref().is_some_and(|session| session.active())
             || bp.settings.bt_forget_confirm.is_some());
-    let can_scan = known_snapshot && snap.available && adapter.powered && !bt_radio_blocked(&snap);
+    let scan_origin = snap.scan_origin();
+    let can_scan = known_snapshot && scan_origin.is_some();
     let mut visit = BtPresentedVisit { scope, rows: Vec::new() };
     let mut out = vec![
         toggle_enabled(
@@ -7305,7 +7468,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 }
             }),
         ),
-        Row::Button {
+        if !recovery_only && scan.is_none() && !can_scan { Row::Info { label: scan_label, value: t!("Unavailable").into() } } else { Row::Button {
             key: scan_key.into(),
             icon: icons::SEARCH,
             label: scan_label,
@@ -7323,19 +7486,18 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                         // Only the presented generation can be cancelled.
                         current.stop();
                     }
-                    (None, None) if can_scan && !recovery_only
-                        && bp.settings.bt_cache.as_ref().is_some_and(|(at, _)| Some(*at) == sample_at) =>
-                    {
+                    (None, None) if can_scan && !recovery_only => {
+                        let Some(origin) = current_scan_click(sample_at, scan_origin, bp.settings.bt_cache.as_ref()) else { return; };
                         let session = bluez_manager::BluetoothScanSession::new_default();
                         let worker = session.worker();
                         bp.settings.bt_scan = Some(session);
-                        start_bluetooth_scan(f, ctx.clone(), worker);
+                        start_bluetooth_scan(f, ctx.clone(), worker, origin);
                     }
                     _ => return,
                 }
                 ctx.request_repaint();
             }),
-        },
+        } },
         bluetooth_refresh_row(),
     ];
     if let Some(display) = attempt.as_ref().and_then(|a| a.detached_display(scope, body_visit, &snap, now, poll_ttl)) {
@@ -7361,7 +7523,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
             return out;
         }
     }
-    visit.rows.push(BtPresentedRow::Scan(scan_key));
+    if scan_handle_is_rendered(&out, scan_key) { visit.rows.push(BtPresentedRow::Scan(scan_key)); }
     if list_state != BluetoothListState::Visible {
         push_bluetooth_empty(&mut out, list_state);
     } else {
@@ -9285,6 +9447,8 @@ fn submit_settings_audio(
         readback.observe_visit(key, ctx.cumulative_frame_nr(), now);
         let Some(current) = readback.fresh(now).filter(|snapshot| Some(snapshot.ticket) == drawn) else { return; };
         let Some(graph)=current.graph.as_ref() else{return;};
+        if matches!(&request.edit, SettingsAudioEdit::Pin { .. } | SettingsAudioEdit::FollowDefault { .. } | SettingsAudioEdit::Route { .. })
+            && !native_audio_route_admits(&request, &graph.verified) { return; }
         let expected=graph.routes.clone();
         let drawn_at=current.ticket.started_at;
         #[cfg(all(target_os="linux",target_arch="aarch64"))]
@@ -10413,13 +10577,13 @@ pub(super) fn start_bluetooth_probe(
             let bus = zbus::Connection::system().await.map_err(|e| bluez_manager::native::native_failure(&e))?;
             bluez_manager::native::bound_snapshot(&bus, adapter_name).await
         }).await;
-        let (mut adapter, devices, witnesses, available, failure) = match observed {
-            Ok(Ok((adapter, devices, witnesses))) => (adapter, devices, witnesses, true, None),
-            Ok(Err(reason)) => (Default::default(), vec![], vec![], false, Some(reason)),
-            Err(_) => (Default::default(), vec![], vec![], false, Some(bluez_manager::BtNativeFailure::TimedOut)),
+        let (mut adapter, devices, witnesses, scan_controller, available, failure) = match observed {
+            Ok(Ok((adapter, devices, witnesses, controller))) => (adapter, devices, witnesses, controller, true, None),
+            Ok(Err(reason)) => (Default::default(), vec![], vec![], None, false, Some(reason)),
+            Err(_) => (Default::default(), vec![], vec![], None, false, Some(bluez_manager::BtNativeFailure::TimedOut)),
         };
         bluez_manager::apply_bluetooth_rfkill(&mut adapter, &rfkill);
-        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available, sampled_at, witnesses, failure, ..Default::default() });
+        let _ = tx.send(BluetoothProbeSnapshot { adapter, devices, rfkill, available, sampled_at, witnesses, scan_controller, failure, ..Default::default() });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
@@ -10437,6 +10601,7 @@ fn start_bluetooth_scan(
     f: &Frame,
     ctx: egui::Context,
     request: std::sync::Arc<bluez_manager::BluetoothDiscovery>,
+    origin: bluez_manager::ScanOrigin,
 ) {
     use bluez_manager::DiscoveryOutcome;
 
@@ -10450,26 +10615,14 @@ fn start_bluetooth_scan(
     f.app._rt.spawn(async move {
         // Queue delay, rfkill and BlueZ setup share one request-time limit.
         // The visible discovery window is separate and starts on worker ACK.
-        let expiry = tokio::time::Instant::from_std(request.startup_deadline());
-        let result = match tokio::time::timeout_at(expiry, read_rfkill()).await {
-            _ if request.was_stopped() => DiscoveryOutcome::Cancelled,
-            Ok(rfkill) => {
-                let entry = bluez_manager::find_bluetooth_rfkill(&rfkill);
-                if entry.is_some_and(|e| e.hard_blocked || e.soft_blocked) {
-                    DiscoveryOutcome::Blocked
-                } else {
-                    let name = entry.map_or(bluez_manager::DEFAULT_ADAPTER, |e| e.name.as_str());
-                    bluez_manager::native::scan(name, &request,
-                        || ctx.request_repaint_of(egui::ViewportId::ROOT)).await
-                }
-            }
-            Err(_) => DiscoveryOutcome::StartTimedOut,
-        };
+        let result = bluez_manager::native::scan(&origin, read_rfkill(), &request,
+            || ctx.request_repaint_of(egui::ViewportId::ROOT)).await;
         request.finish(result);
         ctx.request_repaint_of(egui::ViewportId::ROOT);
     });
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = origin;
         request.finish(DiscoveryOutcome::Unavailable);
         ctx.request_repaint();
     }
@@ -12586,7 +12739,7 @@ pub(super) fn draw_network_details_page(bp: &mut BigPicture, ui: &Ui, f: &Frame)
     {
         if ui.is_enabled() && !f.app.demo && !f.app.exiting {
             bp.system.refresh_network_details(ui.ctx());
-            bp.system.refresh_ethernet_details(ui.ctx());
+            bp.system.refresh_ethernet_details_for_visit(ui.ctx(), bp.settings.network_details.opened_at());
             bp.system.refresh_default_route_details(ui.ctx());
         }
         draw_live_network_details_from_cache(bp, ui, f.view, f.pad, f.s, f.app.demo || f.app.exiting, clock);
@@ -12719,7 +12872,14 @@ fn draw_live_network_details_from_cache(
         .and_then(|opened| control.scoped_wifi_readback_after(opened));
     let wifi_read_pending = !hide_host && control.wifi_read_pending();
     let ethernet = if !hide_host {
-        control.ethernet_readback().cloned()
+        control.ethernet_readback().cloned().map(|mut group| {
+            // Link status is a separate passive witness. Never attach the old
+            // adapter's addresses, link speed or reachability to this visit.
+            if bp.settings.network_details.opened_at().and_then(|opened| control.ethernet_readback_after(opened)).is_none() {
+                group.routes = None;
+            }
+            group
+        })
     } else {
         None
     };
@@ -12741,6 +12901,11 @@ mod w41_network_settings_tests {
         textures: &mut crate::test_textures::FrameTextures, covered: bool,
         mut draw: impl FnMut(&mut BigPicture, &Ui, Rect),
     ) -> Vec<String> {
+        live_details_frame_size(bp, ctx, textures, covered, vec2(1080.0, 1770.0))
+    }
+
+    fn live_details_frame_size(bp: &mut BigPicture, ctx: &egui::Context,
+        textures: &mut crate::test_textures::FrameTextures, covered: bool, size: egui::Vec2) -> Vec<String> {
         fn collect(shape: &egui::Shape, text: &mut Vec<String>) {
             match shape {
                 egui::Shape::Text(item) => text.push(item.galley.job.text.clone()),
@@ -12748,7 +12913,7 @@ mod w41_network_settings_tests {
                 _ => {}
             }
         }
-        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1080.0, 1770.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
         let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
             if covered { ui.disable(); }
             if !covered {
@@ -12873,6 +13038,73 @@ mod w41_network_settings_tests {
 
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
     #[test]
+    fn m30n_wired_details_reopen_retires_previsit_address_group() {
+        for language in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(language, || for pct in [100_u8, 150] {
+                let ctx = egui::Context::default();
+                ::ui::install_fonts(&ctx);
+                settings_paint::publish_native_text_scale(&ctx, pct);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode);
+                bp.open(Page::Settings, 1.0);
+                bp.settings.section = INTERNET;
+                let monitor = crate::bigpicture::system::SystemMonitor::offline_test_monitor();
+                let wired = |ip: &str, dns: &str, reachability| net_diag::EthernetReadback {
+                    status: net_diag::EthernetStatus::Connected,
+                    routes: Some(net_diag::EthernetRoutes { device: Some("eth0".into()),
+                        ipv4: ip.into(), dns: vec![dns.into()], reachability, ..Default::default() }),
+                };
+                let a = wired("192.0.2.7/24", "192.0.2.53", net_diag::EthernetReachability::Full);
+                let b = wired("198.51.100.8/24", "198.51.100.54", net_diag::EthernetReachability::NoInternet);
+                let mut paint = |bp: &mut BigPicture, at| {
+                    bp.sys_status = monitor.offline_cached_at(at);
+                    live_details_frame_size(bp, &ctx, &mut textures, false, vec2(530.0, 2900.0)).join(" ")
+                };
+                assert!(enter_network_details(&mut bp));
+                let first = bp.settings.network_details.opened_at().unwrap();
+                let old = first + Duration::from_micros(1);
+                assert_eq!(monitor.offline_ethernet_owners(Some(first),old,true),(true,false));
+                monitor.complete_offline_ethernet(old,Some(a.clone()));
+                assert!(paint(&mut bp,old).contains("192.0.2.7/24"));
+                // A short second visit starts an A read; B reopens while that exact slot
+                // is still occupied. No fake five-second wait or post-receipt resampling.
+                assert!(close_network_details(&mut bp));
+                assert!(enter_network_details(&mut bp));
+                let last_a_visit = bp.settings.network_details.opened_at().unwrap();
+                assert_eq!(monitor.offline_ethernet_owners(Some(last_a_visit),last_a_visit,true),(true,false));
+                let late_a_sampled = Instant::now();
+                assert!(close_network_details(&mut bp));
+                assert!(enter_network_details(&mut bp));
+                let opened = bp.settings.network_details.opened_at().unwrap();
+                assert!(opened > old);
+                assert_eq!(monitor.offline_ethernet_owners(Some(opened),opened,false),(true,false));
+                assert!(!paint(&mut bp,opened).contains("192.0.2.7/24"));
+                monitor.complete_offline_ethernet(late_a_sampled, Some(a));
+                assert!(monitor.offline_cached_at(opened).controls.ethernet_readback().is_some());
+                let waiting = paint(&mut bp,opened);
+                assert!(!waiting.contains("192.0.2.7") && !waiting.contains("192.0.2.53"));
+                assert_eq!(monitor.offline_ethernet_owners(Some(opened),opened,false),(false,true));
+                assert_eq!(monitor.offline_ethernet_owners(Some(opened),opened,true),(true,false));
+                let failed = opened + Duration::from_millis(1);
+                monitor.complete_offline_ethernet(failed,None);
+                assert_eq!(monitor.offline_ethernet_owners(Some(opened),failed,false),(false,false));
+                assert!(monitor.offline_cached_at(failed).controls.ethernet_readback_after(opened).is_none());
+                let retry = failed + Duration::from_secs(5);
+                assert_eq!(monitor.offline_ethernet_owners(Some(opened),retry,true),(true,false));
+                monitor.complete_offline_ethernet(retry,Some(b.clone()));
+                let visible = paint(&mut bp,retry);
+                assert!(visible.contains("198.51.100.8/24") && visible.contains("198.51.100.54"));
+                assert_eq!(bp.sys_status.controls.ethernet_readback_after(opened),Some(&b));
+                monitor.complete_offline_wifi_details(11,retry,retry,None,None);
+                assert!(paint(&mut bp,retry).contains("198.51.100.8/24"));
+                assert!(close_network_details(&mut bp));
+                assert!(matches!(bp.settings.network_transition_focus,Some((id,_)) if id == network_details::entry_id()));
+            });
+        }
+    }
+
+    #[test]
     fn w53_wifi_details_reentry_waits_for_post_open_observation() {
         use net_diag::WifiReachability::{Full, NoInternet, Portal};
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
@@ -12902,7 +13134,7 @@ mod w41_network_settings_tests {
                 let first = opened + Duration::from_micros(1);
                 let monitor = crate::bigpicture::system::SystemMonitor::offline_test_monitor();
                 monitor.seed_offline_network_details(Wifi::Connected, None, None, opened, 0);
-                monitor.complete_offline_wifi_details(1, first, first, Some(a.clone()), Some(wired));
+                monitor.complete_offline_wifi_details(1, first, first, Some(a.clone()), Some(wired.clone()));
                 bp.sys_status = monitor.offline_cached_at(first);
                 let a_frame = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
                 assert!(a_frame.contains("192.0.2.53"));
@@ -12922,7 +13154,7 @@ mod w41_network_settings_tests {
                 let early = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
                 assert!(!early.contains("192.0.2.53") && !early.contains("192.0.2.27/24"));
                 assert!(!early.contains(default_network_details::wifi_reachability_label(Portal)));
-                assert!(early.contains(t!("Connected")) && early.contains("203.0.113.22/24"));
+                assert!(early.contains(t!("Connected")) && !early.contains("203.0.113.22/24"));
 
                 // The boundary itself does not order an observation after
                 // open. Later delivery cannot turn equality into fresh data.
@@ -12930,9 +13162,9 @@ mod w41_network_settings_tests {
                 bp.sys_status = monitor.offline_cached_at(reopened + ms);
                 let covered = live_details_frame(&mut bp, &ctx, &mut textures, true).join("\n");
                 assert!(!covered.contains("192.0.2.53"));
-                assert!(covered.contains("203.0.113.22/24"));
+                assert!(!covered.contains("203.0.113.22/24"));
                 let failed = reopened + ms * 2;
-                monitor.complete_offline_wifi_details(4, failed, failed, None, None);
+                monitor.complete_offline_wifi_details(4, failed, failed, None, Some(wired));
                 bp.sys_status = monitor.offline_cached_at(failed);
                 let failure = live_details_frame(&mut bp, &ctx, &mut textures, false).join("\n");
                 assert!(!failure.contains("192.0.2.53") && failure.contains("203.0.113.22/24"));
@@ -14484,6 +14716,70 @@ mod wave8_settings_tests {
                 assert!(!armed);
             });
             textures.finish(&mut output);
+        }
+    }
+
+    #[test]
+    fn m30r_bt_scan_confirm_and_pointer_keep_the_displayed_empty_controller() {
+        use super::super::dropdowns::{W21BodyActivation, W21BodyInput};
+        let stamp = Instant::now();
+        let sample = |owner: &str, address: &str| BluetoothProbeSnapshot {
+            available: true, sampled_at: Some(stamp),
+            adapter: bluez_manager::BluetoothAdapterState { powered: true, ..Default::default() },
+            rfkill: bluez_manager::parse_rfkill_list("0: hci0: Bluetooth\n\tSoft blocked: no\n\tHard blocked: no\n"),
+            scan_controller: bluez_manager::offline_scan_controller(owner,address),
+            ..Default::default()
+        };
+        let a = sample(":1.100","02:00:00:00:00:01");
+        let b = sample(":1.101","02:00:00:00:00:02");
+        assert!(a.devices.is_empty() && b.devices.is_empty());
+        assert!(a.scan_origin().is_some() && b.scan_origin().is_some());
+        let unknown = BluetoothProbeSnapshot { scan_controller: None, ..a.clone() };
+        assert!(unknown.scan_origin().is_none());
+        for language in [i18n::Lang::SimplifiedChinese,i18n::Lang::English] {
+            crate::builtin::with_language(language, || for pct in [100_u8,150] {
+                for pointer in [false,true] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|opts|opts.max_passes=1.try_into().unwrap());
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let screen = Rect::from_min_size(egui::Pos2::ZERO,vec2(480.0,560.0));
+                    let height = 48.0 * f32::from(pct) / 100.0;
+                    let row = Rect::from_min_size(pos2(26.0,80.0),vec2(400.0,height));
+                    let id = Id::unique(("bp-set-row",BLUETOOTH,BT_SCAN_KEY));
+                    let mut focus = Focus::default();
+                    focus.redirect_direction(id);
+                    for fresh_b in [false,true] {
+                        let mut activations = 0;
+                        let mut accepted = 0;
+                        for phase in 0..3 {
+                            let events = if pointer {
+                                let mut ev = vec![egui::Event::PointerMoved(row.center())];
+                                if phase > 0 { ev.push(egui::Event::PointerButton { pos:row.center(),
+                                    button:egui::PointerButton::Primary,pressed:phase==1,modifiers:Default::default() }); }
+                                ev
+                            } else { vec![] };
+                            let mut raw = egui::RawInput {screen_rect:Some(screen),events,focused:true,..Default::default()};
+                            raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(1.42);
+                            let mut out = ctx.run_ui(raw,|ui| {
+                                settings_paint::publish_native_text_scale(&ctx,pct);
+                                focus.begin(ui,None,!pointer && phase==2);
+                                let body=W21BodyInput{native:true,active:true,scrolling:false,
+                                    direction:None,clip:screen,reveal:std::cell::Cell::new(None)};
+                                let hit=body.focus_item(&mut focus,ui,id,row,screen);
+                                let input=body.activate(ui,id,&hit,row,None);
+                                if input!=W21BodyActivation::None {
+                                    activations += 1;
+                                    let shown = if fresh_b { &b } else { &a };
+                                    let live = (stamp,b.clone()); // intentionally identical publication timestamp
+                                    accepted += usize::from(current_scan_click(Some(stamp),shown.scan_origin(),Some(&live)).is_some());
+                                }
+                            });
+                            textures.finish(&mut out);
+                        }
+                        assert_eq!((activations,accepted),(1,usize::from(fresh_b)));
+                    }
+                }
+            });
         }
     }
 

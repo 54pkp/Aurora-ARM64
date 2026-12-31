@@ -930,6 +930,7 @@ pub struct Controls {
     pub(crate) wifi_network_details: Option<WifiNetworkDetails>,
     scoped_wifi_readback: Option<(ScopedWifiReadback, Instant)>,
     ethernet_readback: Option<EthernetReadback>,
+    ethernet_sampled_at: Option<Instant>,
     default_route_interfaces: [DefaultRoute<String>; 2],
     connected_details_association: Option<(String, u64)>,
     /// Aggregate picker/serialization interlock, including discovery scans.
@@ -1252,6 +1253,13 @@ impl Controls {
     /// Wired evidence is independent of Wi-Fi power/pending state.
     pub(crate) fn ethernet_readback(&self) -> Option<&EthernetReadback> {
         self.ethernet_readback.as_ref()
+    }
+
+    /// The shared receipt remains usable on the root, but a Details visit
+    /// must not promote an earlier sample because it happened to arrive late.
+    pub(crate) fn ethernet_readback_after(&self, opened: Instant) -> Option<&EthernetReadback> {
+        self.ethernet_sampled_at.filter(|at| *at > opened)?;
+        self.ethernet_readback()
     }
 
     /// Independent, display-only IPv4 / IPv6 default-route observations.
@@ -3227,6 +3235,7 @@ struct State {
     qam_pulse_attempt_at: Option<Instant>,
     qam_output_receipt: Option<QamOutputReceipt>,
     network_details_at: Option<Instant>,
+    ethernet_visit_attempt: Option<(Instant, Instant)>,
     unplug_guard: HeadphoneUnplugGuard,
     audio_prefs_cache: Option<AudioPrefsCache>,
     #[cfg(test)]
@@ -3878,6 +3887,18 @@ impl State {
             job
         };
         self.active_fast.clone()
+    }
+
+    fn queue_ethernet_details(&mut self, opened: Option<Instant>, now: Instant) {
+        if self.unavailable || self.active.read_ethernet || self.queued.read_ethernet { return; }
+        let sampled = self.report.ethernet_readback.as_ref().map(|(_, stamp)| stamp.at);
+        let previsit = opened.is_some_and(|visit| sampled.is_none_or(|at| at <= visit));
+        if previsit && self.ethernet_visit_attempt.is_some_and(|(visit, at)|
+            Some(visit) == opened && now.saturating_duration_since(at) < ETHERNET_RECHECK) { return; }
+        if previsit || sampled.is_none_or(|at| now.saturating_duration_since(at) >= ETHERNET_RECHECK) {
+            if let Some(visit) = opened { self.ethernet_visit_attempt = Some((visit, now)); }
+            self.queued.read_ethernet = true;
+        }
     }
 
     fn next_slow(&mut self) -> (Job, u64, u64) {
@@ -5254,6 +5275,7 @@ impl State {
             }
         }
         if !state.unavailable {
+            state.ethernet_sampled_at = self.report.ethernet_readback.as_ref().map(|(_, stamp)| stamp.at);
             state.ethernet_readback = self.report.ethernet_readback.as_ref()
                 .filter(|(_, stamp)| now.checked_duration_since(stamp.at)
                     .is_some_and(|age| age < ETHERNET_VALID))
@@ -6534,14 +6556,11 @@ impl SystemMonitor {
     /// Only visible Steam Game Mode Internet panels queue this passive read;
     /// the UI never runs a device query or borrows the wireless cache.
     pub(crate) fn refresh_ethernet_details(&mut self, ctx: &egui::Context) {
-        self.update(Some(ctx), |s| {
-            if !s.unavailable && !s.active.read_ethernet && !s.queued.read_ethernet
-                && s.report.ethernet_readback.as_ref()
-                    .is_none_or(|(_, stamp)| stamp.at.elapsed() >= ETHERNET_RECHECK)
-            {
-                s.queued.read_ethernet = true;
-            }
-        });
+        self.refresh_ethernet_details_for_visit(ctx, None);
+    }
+
+    pub(crate) fn refresh_ethernet_details_for_visit(&mut self, ctx: &egui::Context, opened: Option<Instant>) {
+        self.update(Some(ctx), |s| s.queue_ethernet_details(opened, Instant::now()));
         ctx.request_repaint_after(ETHERNET_RECHECK);
     }
 
@@ -6913,6 +6932,24 @@ impl SystemMonitor {
         s.report.wifi_route_details = readback.map(|group| (group, stamp));
         s.network_details_at = Some(at);
         s.report.default_route_interfaces = defaults.map(|interfaces| (interfaces.map(DefaultRoute::from), stamp));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn offline_ethernet_owners(&self, visit: Option<Instant>, at: Instant, take: bool) -> (bool, bool) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.queue_ethernet_details(visit, at);
+        if take && s.queued.read_ethernet && !s.active.read_ethernet { s.next_slow(); }
+        (s.active.read_ethernet, s.queued.read_ethernet)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn complete_offline_ethernet(&self, sampled_at: Instant, value: Option<EthernetReadback>) {
+        let mut s = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(s.active.read_ethernet);
+        let generation = s.active.network_generation;
+        s.complete(Report { network_generation: generation,
+            ethernet_readback: Some((value, NetworkObservation { generation, at: sampled_at })),
+            ..Report::default() });
     }
 
     #[cfg(test)]

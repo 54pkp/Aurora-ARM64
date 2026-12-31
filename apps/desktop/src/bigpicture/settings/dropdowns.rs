@@ -112,6 +112,7 @@ pub(super) struct ChoiceOptions {
     // Stable values separate from visible text (e.g. two audio devices
     // with the same display name still have different identities).
     pub(super) entries: Vec<(String, String)>,
+    pub(super) denied: Option<Vec<Option<String>>>,
     pub(super) selected: Option<usize>,
 }
 
@@ -144,6 +145,7 @@ pub(super) fn keyed_menu_step(
 ) -> StepAct {
     let entries: Vec<_> = entries.into_iter().collect();
     let menu = (!entries.is_empty()).then(|| ChoiceOptions {
+        denied: None,
         selected: selected.filter(|i| *i < entries.len()),
         entries,
     });
@@ -1396,6 +1398,8 @@ pub(super) struct ListedDropdown {
     pub(super) focus: crate::bigpicture::focus::Focus,
     geometry: SettingsPickerGeometry,
     idle_review_contact: Option<u64>,
+    guarded_revision: Option<u64>,
+    retire_guarded_pointer: bool,
     reader_language_paint: Option<(u64, u64, Id)>,
     reader_language_owner: Option<(Id, super::super::ReaderLanguageOwner)>,
     pub(super) mode_preview: Option<ModePreviewUi>,
@@ -1565,9 +1569,23 @@ impl ListedDropdown {
     pub(super) fn route_row(&mut self, ctx: &egui::Context, origin: ListedChoiceOrigin, step: StepAct, open: bool) {
         if self.wishlist_categories.is_some() { return; }
         let frame = ctx.cumulative_frame_nr();
-        if let Some((opened, _)) = &self.opened {
+        if let Some((opened, opened_frame)) = &self.opened {
             if opened == &origin {
                 self.fresh = Some((frame, step));
+            } else if (opened.section, opened.row) == (origin.section, origin.row)
+                && opened.options.denied.is_some() && origin.options.denied.is_some()
+                && opened.options.selected == origin.options.selected
+                && opened.options.entries.iter().map(|(key, _)| key)
+                    .eq(origin.options.entries.iter().map(|(key, _)| key))
+            {
+                // Same ordered, witnessed endpoints, different admission or labels.
+                // Keep the focus owner but don't accept a held press across this boundary.
+                let opened_frame = *opened_frame;
+                self.opened = Some((origin, opened_frame));
+                self.fresh = Some((frame, step));
+                self.guarded_revision = Some(frame);
+                self.retire_guarded_pointer = true;
+                ctx.request_repaint();
             } else if (opened.section, opened.row) == (origin.section, origin.row) {
                 // Only the region stream can grow/reorder within the same
                 // request. Freeze the actual presented rows and focus; remap
@@ -1591,6 +1609,8 @@ impl ListedDropdown {
         self.focus = crate::bigpicture::focus::Focus::default();
         self.geometry = SettingsPickerGeometry::default();
         self.idle_review_contact = None;
+        self.guarded_revision = None;
+        self.retire_guarded_pointer = false;
         self.resolution_more_parent = None;
         self.resolution_back_frame = None;
         // A saved child value selects its real parent More entry, not a
@@ -1712,6 +1732,9 @@ impl ListedDropdown {
         }
         let old_idle_contact = !browse_only && self.idle_review_contact.is_some();
         let (reflow, retired_pointer) = self.geometry.observe_surface(ctx, screen, s, unit, pointer);
+        if !pointer { self.retire_guarded_pointer = false; }
+        let reflow = reflow || self.guarded_revision == Some(frame);
+        let retired_pointer = retired_pointer || self.retire_guarded_pointer;
         let moved_in_batch = input.raw_move || input.dir.is_some();
         let sheet_id = origin.row.with(("listed-options", origin.section, *opened_frame));
         let indices = game_cap_visible_indices(origin, self.resolution_more);
@@ -1750,7 +1773,11 @@ impl ListedDropdown {
         let draft = self.night_draft_hour.filter(|_| night_window);
         let minutes: Vec<_> = draft.map(|hour| (0u8..60)
             .map(|m| super::display::night_hour_label(hour, m)).collect()).unwrap_or_default();
+        let guarded_labels = origin.options.denied.as_ref().map(|guards| origin.options.entries.iter().enumerate()
+            .map(|(i, (_, label))| match guards.get(i) { Some(Some(reason)) if !reason.is_empty() => format!("{label} · {reason}"),
+                Some(_) => label.to_owned(), None => format!("{label} · {}", t!("Unavailable")) }).collect::<Vec<_>>());
         let names: Vec<_> = if draft.is_some() { minutes.iter().map(String::as_str).collect() }
+            else if let Some(labels) = &guarded_labels { labels.iter().map(String::as_str).collect() }
             else { origin.options.entries.iter().map(|(_, label)| label.as_str()).collect() };
         let checked_option = if draft.is_some() {
             names.iter().position(|&label| label == origin.value.as_str())
@@ -1781,6 +1808,9 @@ impl ListedDropdown {
                 } else if indices.is_some() {
                     crate::bigpicture::steam_ui::gap5_picker::show_settings_catalog(
                         ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, more_index, cancel_index)
+                } else if let Some(denied) = origin.options.denied.as_deref() {
+                    crate::bigpicture::steam_ui::gap5_picker::show_guarded_settings_options(
+                        ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index, denied)
                 } else {
                     crate::bigpicture::steam_ui::gap5_picker::show_settings_options(
                         ui, &mut self.focus, screen, sheet_id, &visible, checked, unit, s, cancel_index)
@@ -1866,6 +1896,9 @@ impl ListedDropdown {
                     if let Some((_, at)) = self.opened.as_mut() { *at = frame; }
                     ctx.request_repaint();
                     return None;
+                }
+                if origin.options.denied.as_ref().is_some_and(|guards| !matches!(guards.get(index), Some(None))) {
+                    ctx.request_repaint(); return None;
                 }
                 let valid = index < names.len() && Some(index) != checked_option;
                 let value = draft.and_then(|h| u8::try_from(index).ok().and_then(|m| super::display::night_minute_key(h, m))).unwrap_or(index);
@@ -3617,6 +3650,7 @@ fn w52_m24l_reader_option_accepts_only_the_typed_visible_sheet_row() {
     let locale = i18n::Lang::English;
     let parent = Id::unique(("bp-set-row", ACCESSIBILITY, "disp-reader-language"));
     let options = ChoiceOptions {
+        denied: None,
         entries: ReaderLanguage::ALL.into_iter().map(|x|
             (x.wire().into(), x.settings_caption_for_reader(locale))).collect(),
         selected: Some(2),
@@ -3646,7 +3680,7 @@ fn m29v_reader_color_filter_catalogue_rejects_private_captions_and_replaced_shee
     for locale in [i18n::Lang::SimplifiedChinese, i18n::Lang::French] {
         let mut origin = ListedChoiceOrigin { section: ACCESSIBILITY, row,
             title: "never uttered".into(), value: "never uttered".into(),
-            options: ChoiceOptions { selected: Some(0),
+            options: ChoiceOptions { selected: Some(0), denied: None,
                 entries: Mode::ALL.into_iter().enumerate().map(|(i, mode)|
                     (i.to_string(), mode.label(locale).to_owned())).collect() } };
         let sheet = row.with(("listed-options", ACCESSIBILITY, 42_u64));
@@ -5075,6 +5109,7 @@ mod w21_settings_body_tests {
         let origin = |request: u64, cells: &[&str], selected| ListedChoiceOrigin {
             section: DOWNLOADS, row: id, title: "Download region".into(), value: "Automatic".into(),
             options: ChoiceOptions {
+                denied: None,
                 entries: cells.iter().map(|cell| (format!("1:region-request:{request}:{cell}"), cell.to_string())).collect(),
                 selected,
             },
