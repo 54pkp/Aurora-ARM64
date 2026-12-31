@@ -166,13 +166,19 @@ struct Recovery {
     surface: Surface,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PickerFailure {
+    WriteUnconfirmed,
+    RefreshUnavailable,
+}
+
 pub(super) struct Picker {
     scope: Scope,
     opened: u64,
     root_scroll: (f32,f32),
     watch: WishlistCategoryWatch,
     pending: Option<Receiver<WishlistCategoryResult>>,
-    failed: bool,
+    failure: Option<PickerFailure>,
     recovery: Option<Recovery>,
     surface: Surface,
 }
@@ -214,7 +220,7 @@ pub(in crate::bigpicture::settings) fn append(rows: &mut Vec<Row>, bp: &BigPictu
         if watch.owner() != scope.owner || watch.login_epoch() != scope.epoch { return; }
         let scroll=bp.scroller("rows");
         let picker=Picker{scope,opened:frame,root_scroll:(scroll.pos,scroll.target),
-            watch,pending:None,failed:false,recovery:None,surface:Surface::default()};
+            watch,pending:None,failure:None,recovery:None,surface:Surface::default()};
         bp.settings.listed_dropdown.context=Some(ctx.clone());
         bp.settings.listed_dropdown.wishlist_categories=Some(picker);
         restore_listed_choice(bp,NOTIFICATIONS,opener());
@@ -521,7 +527,7 @@ fn draw_rows<'a>(surface:&mut Surface, ui:&Ui, screen:Rect, scale:f32, opened:u6
         } else {0};
         let is_category=|row: &&RowModel|matches!(row.choice,Choice::Category(_));
         surface.focus.current=items.iter().skip(start).find(is_category)
-            .or_else(||items.iter().find(is_category))
+            .or_else(||items[..start.min(items.len())].iter().rev().find(is_category))
             .or_else(||items.first()).map(|row|row.choice.id(root));
         surface.focus.by_pointer=false;
     }
@@ -663,15 +669,30 @@ fn confirmed_request(receipt:u64,receipt_current:bool,ready:Option<(u64,bool)>)-
     receipt_current&&ready==Some((receipt,true))
 }
 
-fn recovery_available(failed: bool, pending: bool, readout: &WishlistCategoryReadout) -> bool {
+fn recovery_available(failure: Option<PickerFailure>, pending: bool, readout: &WishlistCategoryReadout) -> bool {
     use client::WishlistCategoryError as Error;
     use WishlistCategoryReadout::*;
     if pending { return false; }
     match readout {
         Loading | Saving | Unavailable(Error::NotCurrent | Error::TooLarge) => false,
-        Ready(_) => failed,
+        Ready(_) => failure.is_some(),
         // In particular an ambiguous save gets a new read, not another flip.
         Unavailable(_) => true,
+    }
+}
+
+fn recovery_label(failure: Option<PickerFailure>) -> &'static str {
+    match failure {
+        Some(PickerFailure::WriteUnconfirmed) => t!("Wishlist category change could not be confirmed."),
+        Some(PickerFailure::RefreshUnavailable) | None => t!("Wishlist categories are unavailable."),
+    }
+}
+
+fn refresh_admission_failure(prior: Option<PickerFailure>) -> Option<PickerFailure> {
+    match prior {
+        // Keep an already unconfirmed write visible until a fresh watch succeeds.
+        Some(PickerFailure::WriteUnconfirmed) => Some(PickerFailure::WriteUnconfirmed),
+        Some(PickerFailure::RefreshUnavailable) | None => Some(PickerFailure::RefreshUnavailable),
     }
 }
 
@@ -695,9 +716,9 @@ fn refresh_watch(picker: &mut Picker, f: &Frame) {
         && watch.owner() == picker.scope.owner && watch.login_epoch() == picker.scope.epoch
     {
         picker.watch = watch;
-        picker.failed = false;
+        picker.failure = None;
     } else {
-        picker.failed = true;
+        picker.failure = refresh_admission_failure(picker.failure);
     }
 }
 
@@ -753,16 +774,15 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
                 let live=match &readout {Ready(live)=>Some((live.request_id(),live.is_current(&f.app.state))),_=>None};
                 if confirmed_request(snapshot.request_id(),snapshot.is_current(&f.app.state),live) {
                     confirmed=Some(snapshot);
-                } else {picker.failed=true;}
+                } else {picker.failure=Some(PickerFailure::WriteUnconfirmed);}
             }
-            Ok(Err(_))|Err(TryRecvError::Closed)=>{picker.pending=None;picker.failed=true;}
+            Ok(Err(_))|Err(TryRecvError::Closed)=>{picker.pending=None;picker.failure=Some(PickerFailure::WriteUnconfirmed);}
         }
     }
-    let may_refresh = recovery_available(picker.failed,picker.pending.is_some(),&readout);
+    let may_refresh = recovery_available(picker.failure,picker.pending.is_some(),&readout);
     if !may_refresh { picker.recovery=None; }
     if may_refresh {
-        let label=if picker.failed { t!("Wishlist category change could not be confirmed.") }
-            else { t!("Wishlist categories are unavailable.") };
+        let label=recovery_label(picker.failure);
         if draw_recovery(&mut picker,ui,body,f.s,input,label)
             && Scope::current(bp,f,ctx)==Some(picker.scope) && picker.pending.is_none()
             && !ctx.will_discard() && ctx.current_pass_index()==0
@@ -774,8 +794,8 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
             refresh_watch(&mut picker,f);
             ctx.request_repaint();
         }
-    } else if picker.failed {
-        message(&mut picker.surface,ui,body,f.s,t!("Wishlist category change could not be confirmed."));
+    } else if let Some(failure) = picker.failure {
+        message(&mut picker.surface,ui,body,f.s,recovery_label(Some(failure)));
         if matches!(&readout,Loading|Saving) {
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -800,7 +820,7 @@ pub(super) fn draw(bp:&mut BigPicture, ui:&Ui, f:&mut Frame, screen:Rect,input:&
                             } else if let Some(edit) = choice.edit() {
                                 picker.pending=f.app.client.try_set_wishlist_category_notifications(
                                     &f.app.state,&picker.watch,&snapshot,edit);
-                                if picker.pending.is_none(){picker.failed=true;}
+                                if picker.pending.is_none(){picker.failure=Some(PickerFailure::WriteUnconfirmed);}
                             }
                             ctx.request_repaint();
                         }
@@ -886,11 +906,11 @@ mod tests {
         for readout in [
             Loading, Saving, Unavailable(Error::NotCurrent), Unavailable(Error::TooLarge),
         ] {
-            assert!(!recovery_available(true,false,&readout));
+            assert!(!recovery_available(Some(PickerFailure::WriteUnconfirmed),false,&readout));
         }
         for error in [Error::WriteUnconfirmed, Error::ReadbackMismatch, Error::TimedOut] {
-            assert!(recovery_available(true,false,&Unavailable(error)));
-            assert!(!recovery_available(true,true,&Unavailable(error)));
+            assert!(recovery_available(Some(PickerFailure::WriteUnconfirmed),false,&Unavailable(error)));
+            assert!(!recovery_available(Some(PickerFailure::WriteUnconfirmed),true,&Unavailable(error)));
         }
         assert_eq!(Choice::Refresh.edit(),None);
         let ctx=egui::Context::default();
@@ -1362,5 +1382,145 @@ mod tests {
         assert_eq!(bp.focus.current,Some(opener()));
         let scroll=bp.scroller("rows");
         assert_eq!((scroll.pos,scroll.target),(27.0,53.0));
+    }
+
+    #[test]
+    fn w53_m30zy_wishlist_bottom_reselect_keeps_last_category_and_scroll_window() {
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 180.0));
+        let opened = ctx.cumulative_frame_nr();
+        let root = opener().with(("wishlist-checklist", opened));
+        let mut surface = Surface::default();
+        let mut time = 0.0;
+        let mut pass = |surface: &mut Surface, version: u64, len: u64, presses: &[(Press, bool)]| {
+            time += 1.0 / 120.0;
+            let (back, input) = input_batch(presses, false);
+            let mut picked = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                time: Some(time),
+                ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+                if !back {
+                    surface.observe_reselection(ctx.cumulative_frame_nr(), presses);
+                    let rows = project_values((1..=len).map(|id| (id, 42, false))).unwrap();
+                    picked = draw_ready(surface, ui, screen, 1.5, opened, version, rows,
+                        |_| Some("Synthetic bottom category"), &input);
+                }
+            });
+            textures.finish(&mut out);
+            picked
+        };
+
+        let down = [(Press::Move(Dir::Down), false)];
+        let confirm = [(Press::A, false)];
+        assert_eq!(pass(&mut surface, 1, 16, &[]), None);
+        assert_eq!(pass(&mut surface, 1, 16, &[]), None);
+        for _ in 1..16 {
+            assert_eq!(pass(&mut surface, 1, 16, &down), None);
+            assert_eq!(pass(&mut surface, 1, 16, &[]), None);
+        }
+        assert_eq!(surface.focus.current, Some(Choice::Category(16).id(root)));
+        let bottom_offset = surface.offset;
+        assert!(bottom_offset > 0.0);
+
+        // Removing the focused tail category retires focus without jumping to index 0.
+        assert_eq!(pass(&mut surface, 2, 15, &confirm), None);
+        assert_eq!(surface.focus.current, None);
+        assert_eq!(pass(&mut surface, 2, 15, &[]), None);
+        assert_eq!(surface.focus.current, None);
+
+        // In 240x180@1.5x (150% text scale), start lands on the trailing Refresh row.
+        // Reselecting with Down must pick the last remaining category (15) and stay near bottom.
+        assert_eq!(pass(&mut surface, 2, 15, &down), None);
+        assert_eq!(surface.focus.current, Some(Choice::Category(15).id(root)));
+        assert_ne!(surface.focus.current, Some(Choice::Category(1).id(root)));
+        assert!(surface.offset > bottom_offset * 0.85);
+        assert_eq!(pass(&mut surface, 2, 15, &confirm), Some(Choice::Category(15)));
+    }
+
+    #[test]
+    fn w53_m30zy_wishlist_readonly_refresh_admission_failure_reports_unavailable_not_write_unconfirmed() {
+        use client::WishlistCategoryError as Error;
+        use WishlistCategoryReadout::*;
+
+        let unavailable_text = t!("Wishlist categories are unavailable.");
+        let write_unconfirmed_text = t!("Wishlist category change could not be confirmed.");
+
+        let refresh_failed = refresh_admission_failure(None);
+        assert_eq!(refresh_failed, Some(PickerFailure::RefreshUnavailable));
+        assert_eq!(refresh_admission_failure(refresh_failed), Some(PickerFailure::RefreshUnavailable));
+        assert_eq!(recovery_label(refresh_failed), unavailable_text);
+        assert_ne!(recovery_label(refresh_failed), write_unconfirmed_text);
+        assert_eq!(recovery_label(None), unavailable_text);
+
+        let write_failed = Some(PickerFailure::WriteUnconfirmed);
+        assert_eq!(recovery_label(write_failed), write_unconfirmed_text);
+        assert_eq!(refresh_admission_failure(write_failed), write_failed);
+
+        for failure in [refresh_failed, write_failed] {
+            for readout in [
+                Loading, Saving, Unavailable(Error::NotCurrent), Unavailable(Error::TooLarge),
+            ] {
+                assert!(!recovery_available(failure, false, &readout));
+            }
+            for error in [Error::WriteUnconfirmed, Error::ReadbackMismatch, Error::TimedOut] {
+                assert!(recovery_available(failure, false, &Unavailable(error)));
+                assert!(!recovery_available(failure, true, &Unavailable(error)));
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(420.0, 360.0));
+        let mut tick = 0.0;
+        let mut paint_recovery = |surface: &mut Surface, opened: u64, label: &str, presses: &[(Press, bool)]| {
+            tick += 1.0 / 60.0;
+            let (_, input) = input_batch(presses, false);
+            let mut picked = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                focused: true,
+                screen_rect: Some(screen),
+                time: Some(tick),
+                ..Default::default()
+            }, |ui| {
+                crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, 150);
+                picked = draw_rows(surface, ui, screen, 1.5, opened, 1, vec![RowModel {
+                    choice: Choice::Refresh, checked: false, count: 0,
+                }], |_| None, &input, label, true);
+            });
+            let texts: Vec<String> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                _ => None,
+            }).collect();
+            textures.finish(&mut out);
+            (picked, texts)
+        };
+
+        // Read-only Refresh admission failure paints unavailable recovery, never write-unconfirmed.
+        let mut read_surface = Surface::default();
+        let read_opened = ctx.cumulative_frame_nr();
+        let (picked, texts) = paint_recovery(&mut read_surface, read_opened, recovery_label(refresh_failed), &[(Press::A, false)]);
+        assert_eq!(picked, None);
+        assert!(texts.iter().any(|text| text == unavailable_text));
+        assert!(!texts.iter().any(|text| text == write_unconfirmed_text));
+        let (picked, texts) = paint_recovery(&mut read_surface, read_opened, recovery_label(refresh_failed), &[(Press::A, false)]);
+        assert_eq!(picked, Some(Choice::Refresh));
+        assert_eq!(picked.and_then(Choice::edit), None);
+        assert!(texts.iter().any(|text| text == unavailable_text));
+        assert!(!texts.iter().any(|text| text == write_unconfirmed_text));
+
+        // Write failure recovery path continues to paint write-unconfirmed and allow read-only Refresh.
+        let mut write_surface = Surface::default();
+        let write_opened = ctx.cumulative_frame_nr();
+        let (picked, texts) = paint_recovery(&mut write_surface, write_opened, recovery_label(write_failed), &[(Press::A, false)]);
+        assert_eq!(picked, None);
+        assert!(texts.iter().any(|text| text == write_unconfirmed_text));
+        let (picked, texts) = paint_recovery(&mut write_surface, write_opened, recovery_label(write_failed), &[(Press::A, false)]);
+        assert_eq!(picked, Some(Choice::Refresh));
+        assert!(texts.iter().any(|text| text == write_unconfirmed_text));
     }
 }
