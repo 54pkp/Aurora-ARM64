@@ -3012,6 +3012,20 @@ fn record_qa_focus_label(id: Id, rect: Rect, clip: Rect, focused: bool, label: &
     }
 }
 
+// Test-only, opt-in capture of the actual local interaction registration.
+// The Context stores a per-draw sample, never the row witness or a cached Response.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+struct M36pGearLocalResponse {
+    frame: u64,
+    id: Id,
+    interact_rect: Rect,
+}
+#[cfg(test)]
+fn m36p_gear_local_response_key() -> Id {
+    Id::unique("m36p-gear-local-response-capture")
+}
+
 pub(crate) fn draw_gear_menu(
     state: &mut GameGearMenuState,
     ui: &mut Ui,
@@ -3348,6 +3362,19 @@ pub(crate) fn draw_gear_menu(
         let visible = rect.intersect(body_clip);
         let local_response = (enabled && local_pointer && visible.is_positive())
             .then(|| body_ui.interact(visible, id, egui::Sense::click()));
+        #[cfg(test)]
+        if let Some(response) = &local_response {
+            let sample = M36pGearLocalResponse {
+                frame, id: response.id, interact_rect: response.interact_rect,
+            };
+            let key = m36p_gear_local_response_key();
+            body_ui.ctx().data_mut(|data| {
+                if let Some(mut captured) = data.get_temp::<Vec<M36pGearLocalResponse>>(key) {
+                    captured.push(sample);
+                    data.insert_temp(key, captured);
+                }
+            });
+        }
         let clicked = local_response.as_ref().is_some_and(|r| r.clicked_by(egui::PointerButton::Primary));
         let witness = observed_login.filter(|_| pointer_eligible && positioned && !ui.ctx().will_discard()
             && gear_full_rect(rect, body_clip)).map(|(owner, epoch)| GearRowWitness {
@@ -23791,6 +23818,8 @@ mod tests {
         *tick += 0.1;
         super::super::settings_paint::publish_native_text_scale(ctx, pct);
         let now = *tick;
+        let key = m36p_gear_local_response_key();
+        ctx.data_mut(|data| data.insert_temp(key, Vec::<M36pGearLocalResponse>::new()));
         let mut action = (None, false);
         let mut out = ctx.run_ui(egui::RawInput {
             screen_rect: Some(screen), time: Some(now), events, ..Default::default()
@@ -23808,6 +23837,17 @@ mod tests {
         });
         textures.finish(&mut out);
         (out, action)
+    }
+
+    fn m36p_current_local_response(ctx: &egui::Context, gear: &GameGearMenuState, id: Id) -> Rect {
+        let frame = gear.input_guard.frame.expect("current Gear draw frame");
+        let key = m36p_gear_local_response_key();
+        let captured = ctx.data(|data| data.get_temp::<Vec<M36pGearLocalResponse>>(key))
+            .expect("capture enabled for this actual draw");
+        let mut matching = captured.iter().filter(|sample| sample.frame == frame && sample.id == id);
+        let sample = matching.next().expect("direct body_ui.interact response for this frame and row");
+        assert!(matching.next().is_none(), "one local response in the retained draw");
+        sample.interact_rect
     }
 
     #[test]
@@ -23858,7 +23898,7 @@ mod tests {
                             &model, wide, s, pct, wide, false, vec![], &mut tick);
                         assert_eq!(action, (None, false));
                         let w = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
-                        assert_eq!(w.rect, ctx.read_response(hide).unwrap().interact_rect);
+                        assert_eq!(w.rect, m36p_current_local_response(&ctx, &gear, hide));
                         assert!(w.clip.contains_rect(w.rect));
                         assert!(!gear.focus.exists(manage), "the painted breadcrumb cannot receive input");
                         assert!(out.shapes.iter().any(|sh| matches!(&sh.shape,
@@ -23898,7 +23938,8 @@ mod tests {
                                 "insufficient width or height must not squeeze a second column");
                             let w = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap();
                             assert!((w.rect.center().x - screen.center().x).abs() < 0.01);
-                            assert_eq!(w.rect, ctx.read_response(hide).unwrap().interact_rect);
+                            assert_eq!(w.rect, m36p_current_local_response(&ctx, &gear, hide));
+                            assert!(w.clip.contains_rect(w.rect));
                             if short {
                                 assert!(!gear.input_guard.observed.iter().any(|w| w.id == back));
                                 for _ in 0..child.len() {
@@ -23970,11 +24011,37 @@ mod tests {
             screen, s, 100, screen, false, pointer(old, true), &mut tick);
         assert_eq!(action, (None, false));
         assert!(gear.input_guard.tap.is_some());
-        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+        let (released_paint, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
             screen, s, 150, screen, false, pointer(old, false), &mut tick);
         assert_eq!(action, (None, false));
         assert!(!gear.take_accepted_confirm() && gear.input_guard.tap.is_none());
-        let after = gear.input_guard.observed.iter().find(|w| w.id == hide).unwrap().clone();
+        // The old contact is drained on the typography/bounds transition.
+        // This frame still paints the new single column, but cannot publish
+        // a complete hit witness while the old gesture is blocked.
+        assert!(gear.input_guard.drag_blocked);
+        assert!(!gear.input_guard.observed.iter().any(|w| w.id == hide));
+        assert_eq!(gear.focus.current, Some(hide));
+        let released_rect = m36p_current_local_response(&ctx, &gear, hide);
+        assert!((released_rect.center().x - screen.center().x).abs() < 0.01);
+        assert!(released_rect.height() > before.rect.height());
+        assert!(released_paint.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Rect(r) if r.rect == released_rect && r.fill == SpPalette::FOCUS_BG
+                && sh.clip_rect.contains_rect(released_rect))));
+        let passive = root.iter().find(|r| r.key == "favorite").unwrap();
+        assert!(!released_paint.shapes.iter().any(|sh| matches!(&sh.shape,
+            egui::Shape::Text(t) if t.galley.text() == passive.label)));
+        assert!(!gear.input_guard.continuous(&before));
+
+        // A fresh neutral frame in the new geometry must publish a full row.
+        let (_, action) = m36p_gear_frame(&ctx, &mut textures, &mut gear, &model,
+            screen, s, 150, screen, false, vec![], &mut tick);
+        assert_eq!(action, (None, false));
+        assert!(!gear.take_accepted_confirm() && gear.input_guard.tap.is_none());
+        let after = gear.input_guard.observed.iter().find(|w| w.id == hide)
+            .expect("next neutral frame must publish the new complete Hide witness").clone();
+        assert_eq!(after.rect, m36p_current_local_response(&ctx, &gear, hide));
+        assert_eq!(after.rect, released_rect);
+        assert!(gear_full_rect(after.rect, after.clip));
         assert!((after.rect.center().x - screen.center().x).abs() < 0.01);
         assert!(after.rect.height() > before.rect.height());
         assert!(!gear.input_guard.continuous(&before));
@@ -24013,6 +24080,7 @@ mod tests {
             screen, s, 150, screen, false, vec![], &mut tick);
         assert_eq!(action, (Some(GameGearAction::ToggleHidden(model.app_id)), true));
         assert!(gear.take_accepted_confirm());
+        assert!(!gear.take_accepted_confirm(), "only the fresh A emits one confirm");
     }
 
     #[test]
@@ -24305,19 +24373,24 @@ mod tests {
                     let label = gear_local_privacy_label(local, lang);
                     let state_label = if local { t!("On", @lang lang) } else { t!("Off", @lang lang) };
                     assert_eq!(label, format!("{}: {state_label}", t!("Local privacy", @lang lang)));
-                    let mut state = w29_gear_fixture(&model, view, "private");
-                    state.account_privacy_projection = projection;
-                    if projection.is_some() {
-                        state.account_privacy_scope = Some(AccountPrivacyScope {
-                            owner: model.steam_account, epoch: 1, app: model.app_id,
-                            visit: Id::new(("synthetic-privacy-face", local)),
-                        });
-                        state.account_privacy_origin = Some((23, 45));
-                    }
+                    let private_id = gear_row_id(model.app_id, view, "private", 0);
+                    let make_state = || {
+                        let mut state = w29_gear_fixture(&model, view, "private");
+                        state.account_privacy_projection = projection;
+                        if projection.is_some() {
+                            state.account_privacy_scope = Some(AccountPrivacyScope {
+                                owner: model.steam_account, epoch: 1, app: model.app_id,
+                                visit: Id::new(("synthetic-privacy-face", local)),
+                            });
+                            state.account_privacy_origin = Some((23, 45));
+                        }
+                        state
+                    };
                     let mut now = 1.0 + ctx.cumulative_frame_nr() as f64;
-                    let mut frame = |state: &mut GameGearMenuState, press| {
+                    let mut frame = |state: &mut GameGearMenuState, press: bool, back: bool| {
                         now += 0.1;
-                        if press { let _ = state.handle_press(Press::A, now); }
+                        if back { assert!(!state.handle_press(Press::B, now)); }
+                        if press { assert!(!state.handle_press(Press::A, now)); }
                         let mut actual = (None, false);
                         let mut rows = None;
                         let mut output = ctx.run_ui(egui::RawInput {
@@ -24329,8 +24402,13 @@ mod tests {
                         textures.finish(&mut output);
                         (actual, rows.unwrap())
                     };
-                    let (opening, rows) = frame(&mut state, false);
+                    // Deliberately try A in an independent opening/geometry
+                    // transition. It cannot consume a not-yet-observed row.
+                    let mut early = make_state();
+                    let (opening, rows) = frame(&mut early, true, false);
                     assert_eq!(opening, (None, false));
+                    assert!(!early.take_accepted_confirm());
+                    assert!(early.account_privacy_read.is_none());
                     let local_row = rows.rows.iter().find(|row| row.key == "private").unwrap();
                     assert_eq!(local_row.label, label);
                     assert_eq!(local_row.checked, Some(local));
@@ -24342,12 +24420,110 @@ mod tests {
                         assert_eq!(account.unavailable, !projection.unwrap().2);
                     }
 
-                    assert_eq!(frame(&mut state, true).0, (Some(GameGearAction::TogglePrivate(model.app_id)), true));
+                    if has_host && projection.is_some() {
+                        // The extra account row puts Private last in the
+                        // three-row core (no uninstall in this fixture).
+                        assert_eq!(gear_manage_core_counts(&rows.rows), Some((3, 0)));
+                        let mut moving = make_state();
+                        assert_eq!(frame(&mut moving, false, false).0, (None, false));
+                        assert!(!moving.take_accepted_confirm());
+                        assert!(moving.account_privacy_read.is_none());
+                        let initial = moving.input_guard.observed.iter().find(|w| w.id == private_id)
+                            .expect("initial private core row must publish its whole bottom-edge witness").clone();
+                        assert_eq!(initial.rect.bottom(), initial.clip.bottom());
+                        assert!(gear_full_rect(initial.rect, initial.clip));
+                        assert_eq!(moving.focus.current, Some(private_id));
+                        assert_eq!(frame(&mut moving, true, false).0, (None, false),
+                            "A on the naturally moved geometry must not toggle");
+                        assert!(!moving.take_accepted_confirm());
+                        assert!(moving.account_privacy_read.is_none());
+                        let moved = moving.input_guard.observed.iter().find(|w| w.id == private_id)
+                            .expect("revealed private row must publish its current whole geometry");
+                        assert!(gear_full_rect(moved.rect, moved.clip));
+                        assert!(moved.rect.top() < initial.rect.top() && moved.rect.bottom() < initial.clip.bottom(),
+                            "actual reveal must move the private row off the initial bottom edge: before={initial:?}, after={moved:?}");
+                        assert!(!moving.input_guard.continuous(moved), "a moved row is not the previous witness");
+                    }
+
+                    // Independently acquire actual adjacent neutral frames;
+                    // no manual scroll or witness seeding, no fixed sleep.
+                    // The finite bound must fail, not manufacture a receipt.
+                    let settle = |state: &mut GameGearMenuState,
+                        frame: &mut dyn FnMut(&mut GameGearMenuState, bool, bool)
+                            -> ((Option<GameGearAction>, bool), std::sync::Arc<GearRowCache>)| {
+                        let mut previous: Option<(u64, GearRowWitness)> = None;
+                        let mut settled = false;
+                        for _ in 0..4 {
+                            assert_eq!(frame(state, false, false).0, (None, false));
+                            assert!(!state.take_accepted_confirm());
+                            assert!(state.account_privacy_read.is_none());
+                            let nr = state.input_guard.frame.expect("actual neutral Gear frame");
+                            let current = state.input_guard.observed.iter().find(|w| w.id == private_id)
+                                .filter(|w| state.focus.current == Some(private_id) && gear_full_rect(w.rect, w.clip));
+                            if let Some(current) = current {
+                                assert_eq!((current.owner, current.epoch, current.app, current.view, current.visit),
+                                    (model.steam_account, 1, model.app_id, view, state.visit));
+                                assert_eq!(current.row.key, "private");
+                                if previous.as_ref().is_some_and(|(old_nr, old)|
+                                    old_nr.checked_add(1) == Some(nr) && old == current)
+                                    && state.input_guard.continuous(current) {
+                                    settled = true;
+                                    break;
+                                }
+                            }
+                            previous = current.cloned().map(|w| (nr, w));
+                        }
+                        assert!(settled, "no complete equal adjacent Private witness: lang={lang:?} host={has_host} local={local} projection={projection:?} focus={:?} expected={private_id:?} previous={:?} current={:?} scroll={}/{}",
+                            state.focus.current,
+                            state.input_guard.previous.iter().find(|w| w.id == private_id).map(|w| (w.rect, w.clip)),
+                            state.input_guard.observed.iter().find(|w| w.id == private_id).map(|w| (w.rect, w.clip)),
+                            state.scroll.pos, state.scroll.target);
+                    };
+                    let mut state = make_state();
+                    settle(&mut state, &mut frame);
+                    assert_eq!(frame(&mut state, true, false).0, (Some(GameGearAction::TogglePrivate(model.app_id)), true));
+                    assert!(state.take_accepted_confirm());
+                    assert!(!state.take_accepted_confirm(), "exactly one accepted pad receipt");
                     assert!(state.account_privacy_read.is_none());
-                    let mut changed = w29_gear_fixture(&model, view, "private");
-                    let _ = frame(&mut changed, false);
-                    changed.observe_login(model.steam_account + 1, 2);
-                    assert_eq!(frame(&mut changed, true).0, (None, true));
+
+                    if has_host && projection.is_some_and(|(_, _, allowed)| !allowed) {
+                        // Even a genuinely presented Ready account row loses
+                        // its old edge when the same account choice is restricted.
+                        let account_id = gear_row_id(model.app_id, view, "account_privacy", 0);
+                        let mut fenced = make_state();
+                        fenced.account_privacy_projection = Some((ready, 3, true));
+                        fenced.focus.current = Some(account_id);
+                        for _ in 0..3 {
+                            assert_eq!(frame(&mut fenced, false, false).0, (None, false));
+                            assert!(!fenced.take_accepted_confirm());
+                            assert!(fenced.account_privacy_read.is_none());
+                        }
+                        let shown = fenced.input_guard.observed.iter().find(|w| w.id == account_id)
+                            .expect("complete Ready account witness before restricting");
+                        assert_eq!(fenced.focus.current, Some(account_id));
+                        assert!(gear_full_rect(shown.rect, shown.clip) && fenced.input_guard.continuous(shown));
+                        assert!(!shown.row.unavailable && shown.row.privacy_revision == Some(3));
+                        fenced.account_privacy_projection = projection;
+                        assert_eq!(frame(&mut fenced, true, false).0, (None, false));
+                        assert!(!fenced.take_accepted_confirm());
+                        assert!(fenced.account_privacy_read.is_none());
+                    }
+
+                    let mut backed = make_state();
+                    settle(&mut backed, &mut frame);
+                    assert_eq!(frame(&mut backed, true, true).0, (None, false));
+                    assert_eq!(backed.view, GearMenuView::Root);
+                    assert!(!backed.take_accepted_confirm());
+                    assert!(backed.account_privacy_read.is_none());
+                    assert!(!backed.input_guard.observed.iter().any(|w| w.id == private_id));
+                    for owner in [model.steam_account + 1, model.steam_account] {
+                        let mut changed = make_state();
+                        settle(&mut changed, &mut frame);
+                        changed.observe_login(owner, 2);
+                        assert_eq!(frame(&mut changed, true, false).0, (None, true));
+                        assert!(!changed.take_accepted_confirm());
+                        assert!(changed.account_privacy_read.is_none());
+                    }
                 }
             });
         }
