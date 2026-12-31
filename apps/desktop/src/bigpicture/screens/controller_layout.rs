@@ -15974,6 +15974,7 @@ mod tests {
             bp: BigPicture,
             commands: tokio::sync::mpsc::UnboundedReceiver<client::Command>,
             scale: f32,
+            lang: i18n::Lang,
             device: CommunityDevice,
             saved: BindingChoice,
             evidence: ChooserEvidence,
@@ -16048,10 +16049,13 @@ mod tests {
                 content_handle: Some(id + 1), updated_at: Some(1234) }
         }
         impl Replay {
-            fn new(scale: f32) -> Self {
+            fn new(scale: f32, lang: i18n::Lang) -> Self {
                 let ctx = egui::Context::default();
                 ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
                 let mut app = SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+                // Startup selects the host/profile language. Every nested
+                // chooser must paint in the matrix language of this replay.
+                i18n::set_language(lang);
                 assert!(app.demo && app.local.games.is_empty());
                 let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
                 app.client = client::Client::from_sender(tx);
@@ -16077,7 +16081,7 @@ mod tests {
                 picker.choose_tab = 3;
                 let _ = picker.sync_device_roster(1, Some(roster(&d)));
                 picker.catalog_search.set_query(TERMS.into());
-                Self { ctx, app, bp, commands, scale, device: d, saved: BindingChoice::Auto,
+                Self { ctx, app, bp, commands, scale, lang, device: d, saved: BindingChoice::Auto,
                     evidence: ChooserEvidence::default(), review_width: 2048.0, chooser_width: 2048.0,
                     chooser_height: 0.0, chooser_offset: 0.0, visible_galleys: Vec::new(),
                     textures: crate::test_textures::FrameTextures::default() }
@@ -16089,6 +16093,7 @@ mod tests {
                 labels
             }
             fn paint_frame(&mut self, edges: Edges) -> Vec<String> {
+                assert_eq!(i18n::language(), self.lang, "replay language changed before paint");
                 let Self { ctx, app, bp, scale, device, saved, evidence, review_width, chooser_width,
                     chooser_height, chooser_offset, visible_galleys: drawn, textures, .. } = self;
                 // Wide enough that the Auto cap, if present, exceeds all
@@ -16257,8 +16262,8 @@ mod tests {
         for (lang, heading) in [(i18n::Lang::English, "Choose Layout"),
             (i18n::Lang::SimplifiedChinese, "\u{9009}\u{62e9}\u{5e03}\u{5c40}")] {
             for scale in [1.0, 1.42, 1.5] {
-                let mut r = Replay::new(scale);
                 crate::builtin::with_language(lang, || {
+                    let mut r = Replay::new(scale, lang);
                     let first = r.frame(Edges::default());
                     assert!(sees(&first, heading) && sees(&first, i18n::tr("Most popular")), "{lang:?} {scale}");
                     let (old, old_visit) = r.query(client::CommunitySort::Votes);
@@ -16352,7 +16357,7 @@ mod tests {
                     // chooser, focus, broker, cursor and Settings reducer
                     // carry exactly one continuation across multiple frames.
                     {
-                        let mut tail = Replay::new(scale);
+                        let mut tail = Replay::new(scale, lang);
                         tail.chooser_width = if scale == 1.5 { 680.0 } else { 2048.0 };
                         if scale == 1.0 || scale == 1.5 {
                             use crate::bigpicture::system::{accessibility::AccessibilityConfig,
@@ -16433,7 +16438,7 @@ mod tests {
 
                     // Fresh chooser: empty/whitespace query and an all-incompatible
                     // complete page, followed by real compatibility toggle edges.
-                    let mut blank = Replay::new(scale);
+                    let mut blank = Replay::new(scale, lang);
                     blank.bp.settings.layout.catalog_search.set_query(String::new());
                     let pending = blank.frame(Edges::default());
                     assert!(!sees(&pending, empty) && sees(&pending, t!("Loading…")));
@@ -16521,7 +16526,7 @@ mod tests {
                     // A is the attested Current row; B has the same legal long
                     // title but a different published ID/version and author.
                     // Follow the actual B card, not a synthetic review widget.
-                    let mut origin = Replay::new(scale);
+                    let mut origin = Replay::new(scale, lang);
                     use crate::bigpicture::system::{accessibility::AccessibilityConfig, display_ergonomics::ViewScalePreference as V};
                     origin.bp.settings.set_accessibility_for_test(AccessibilityConfig {
                         ui_view_scale: Some(if scale == 1.5 { V::Manual(1.5) } else { V::Auto { restore: 1.0 } }),
@@ -16946,8 +16951,16 @@ mod tests {
         let old = PersonalTemplate { id: 80002, revision: 3, scope: scope.clone(), origin,
             content: PersonalContent::Document(source.write()) };
         let mut saved = old.clone(); saved.revision += 1;
-        saved.content = PersonalContent::Document(
-            format!(r#""controller_mappings" {{ "title" "{zh}" "controller_type" "controller_xboxone" }}"#));
+        let fixture_vdf = |title: &str| format!(
+            r#""controller_mappings" {{ "title" "{title}" "controller_type" "controller_xboxone" }}"#);
+        let stored = |raw: &str| PersonalContent::Document(
+            LayoutDocument::parse(raw).expect("valid synthetic layout").write());
+        let raw = fixture_vdf(&zh);
+        // The store persists canonical VDF. A merely parseable noncanonical
+        // record must still be unreadable, not promoted to a collision row.
+        saved.content = PersonalContent::Document(raw.clone());
+        assert!(personal_readable_title(&saved).is_none());
+        saved.content = stored(&raw);
         let mut second = saved.clone(); second.id = 80003;
         let ctx = egui::Context::default();
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
@@ -16976,8 +16989,7 @@ mod tests {
                 assert!(!badge.contains("80002") && !badge.contains("synthetic-collision"));
                 let mut long_saved = saved.clone();
                 let long_title = format!("{zh} {}", "LongSyntheticName".repeat(4));
-                long_saved.content = PersonalContent::Document(
-                    format!(r#""controller_mappings" {{ "title" "{long_title}" "controller_type" "controller_xboxone" }}"#));
+                long_saved.content = stored(&fixture_vdf(&long_title));
                 let mut long_other = long_saved.clone(); long_other.id = 80004;
                 let long_rows = vec![long_saved.clone(),long_other];
                 let (long_caption,long_badge) = personal_detail_labels(&scope,&long_rows,&long_saved).unwrap();
