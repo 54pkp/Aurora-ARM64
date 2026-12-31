@@ -796,7 +796,13 @@ fn decode_staged(
         if !live() || w <= h || h == 0 {
             return None;
         }
-        let image = image.thumbnail(1920, 1080).into_rgba8();
+        // This is a texture ceiling, not an output size: enlarging small
+        // static sources invents pixels and can triple their upload cost.
+        let image = if w > 1920 || h > 1080 {
+            image.thumbnail(1920, 1080)
+        } else {
+            image
+        }.into_rgba8();
         if !live() {
             return None;
         }
@@ -1326,42 +1332,51 @@ mod tests {
     fn w52_covered_or_reduced_hero_cancels_decode_tail_and_resumes_real_poster() {
         use std::{cell::RefCell, sync::mpsc, thread};
         static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        for bytes in [APNG, WEBP] {
+        for (ext, bytes) in [("png", APNG), ("webp", WEBP)] {
             for reduced in [false, true] {
+                let root = tempfile::tempdir().unwrap();
+                let grid = root.path().join("userdata/7/config/grid");
+                std::fs::create_dir_all(&grid).unwrap();
+                let path = grid.join(format!("41_hero.{ext}"));
+                std::fs::write(&path, bytes).unwrap();
                 let ctx = Context::default();
-                let key = (std::path::PathBuf::from("fixture"), 7, 41);
+                let key = (root.path().to_owned(), 7, 41);
                 let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
                 let enqueue = |job| jobs.borrow_mut().push_back(job);
                 let pop = || jobs.borrow_mut().pop_front().expect("expected a decoder job");
-                let make = move |clip| Asset {
-                    uri: "fixture:hero".into(), source_digest: Sha256::digest(bytes).into(),
-                    clip, phase: Phase::default(), gpu: None,
-                };
                 let follow = |elapsed| Paint::Follow { elapsed, continuing: true, source: None };
                 let timeout = Duration::from_secs(5);
                 let (first_tx, first_rx) = mpsc::channel();
                 let (go_tx, go_rx) = mpsc::channel();
                 assert!(frame_with_staged_decoder(&ctx, key.clone(), follow(0.0), [None; 2],
-                    &POOL, enqueue, move |_, play, live, publish| {
-                        let clip = decode_staged(bytes, play, live, &|poster| {
-                            publish(make(poster));
+                    &POOL, enqueue, move |k, play, live, publish| {
+                        let clip = read_version(&k.0, k.1, k.2, play, live, &|poster| {
+                            publish(poster);
                             first_tx.send(()).unwrap();
                             go_rx.recv_timeout(timeout).unwrap();
-                        });
+                        }, None);
                         assert!(!live() && clip.is_none(), "do not advance the next codec frame");
                         None
                     }).is_err());
                 let worker = thread::spawn(pop());
                 first_rx.recv_timeout(timeout).unwrap();
                 let draw = |mode| frame_with_refresh(&ctx, key.clone(), mode, [None; 2],
-                    &POOL, enqueue, move |_, play, live, _, prior| {
-                        if prior.is_some() {
-                            assert!(!play, "a reduced same-version recheck only needs a poster");
-                            Some(Load::Unchanged)
+                    &POOL, enqueue, move |k, play, live, publish, prior| {
+                        let (uri, digest, upgrade) = prior.expect("interrupted poster version");
+                        assert_eq!(uri, reqwest::Url::from_file_path(k.0.join("userdata/7/config/grid")
+                            .join(format!("41_hero.{ext}"))).unwrap().as_str());
+                        let expected: [u8; 32] = Sha256::digest(bytes).into();
+                        assert_eq!(*digest, expected);
+                        assert_eq!(play, mode.wants_animation());
+                        let load = read_version(&k.0, k.1, k.2, play, live, publish, prior);
+                        if *upgrade {
+                            assert!(play, "only foreground animation upgrades this poster");
+                            assert!(matches!(&load, Some(Load::New(a)) if a.clip.samples.len() == 2));
                         } else {
-                            assert!(play);
-                            decode(bytes, play, live).map(|clip| Load::New(make(clip)))
+                            assert!(!play, "a reduced same-version recheck only needs a poster");
+                            assert!(matches!(&load, Some(Load::Unchanged)));
                         }
+                        load
                     }).unwrap().unwrap().1;
                 let held = draw(follow(1.0));
                 assert_eq!(uploaded_frame(&ctx, &key), Some(0));
@@ -2226,6 +2241,27 @@ mod tests {
         assert!(read(tmp.path(), 8, 42, true, &|| true, &|_| {}).is_none());
         assert!(read(tmp.path(), 7, 43, true, &|| true, &|_| {}).is_none());
         assert!(read(tmp.path(), 0, 42, true, &|| true, &|_| {}).is_none());
+    }
+
+    #[test]
+    fn m34y_static_hero_keeps_native_texels_and_caps_oversized_sources() {
+        for (w, h, size) in [(3, 2, [3, 2]), (2048, 64, [1920, 60])] {
+            let pixels = image::RgbaImage::from_fn(w, h, |x, y| {
+                image::Rgba([(x % 251) as u8, (y % 251) as u8, 73, 255])
+            });
+            let mut bytes = std::io::Cursor::new(Vec::new());
+            pixels.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+            let clip = decode(bytes.get_ref(), true, &|| true).unwrap();
+            assert!(!clip.can_play);
+            assert_eq!(clip.samples.len(), 1);
+            let frame = &clip.samples[0].image;
+            assert_eq!(frame.size, size);
+            if size == [3, 2] {
+                for (actual, native) in frame.pixels.iter().zip(pixels.pixels()) {
+                    assert_eq!(actual.to_array(), native.0, "small static source is never resampled");
+                }
+            }
+        }
     }
 
     #[test]
