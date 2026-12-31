@@ -5258,7 +5258,9 @@ mod tests {
                                            bp: &mut BigPicture,
                                            dir: Option<super::super::super::focus::Dir>,
                                            press: bool|
-                     -> Vec<String> {
+                     -> (Vec<String>, Option<Id>) {
+                        let mut painted_focus = None;
+                        let mut actions = Vec::new();
                         let now = 2.0 + ctx.cumulative_frame_nr() as f64 / 60.0;
                         let mut out = ctx.run_ui(
                             egui::RawInput {
@@ -5269,7 +5271,7 @@ mod tests {
                             },
                             |ui| {
                                 bp.focus.begin(ui, dir, press);
-                                let mut actions = Vec::new();
+                                let focus_at_paint = bp.focus.current;
                                 let mut f = Frame {
                                     app: &mut *app,
                                     actions: &mut actions,
@@ -5289,9 +5291,11 @@ mod tests {
                                 };
                                 let mut y = view.top();
                                 super::super::family_copy_show(bp, ui, &mut f, key, &mut y, view.left(), view.width());
+                                // Sample before end() can select a fallback. The reader witness requires this
+                                // pass's unique, enabled row and its whole rect inside the real draw clip.
+                                painted_focus = bp.focus.reader_visible_focus(ui.ctx()).filter(|id| Some(*id) == focus_at_paint);
                                 let pref = bp.preferred.unwrap_or(refresh_row_id(key));
                                 bp.focus.end(&[pref], pref);
-                                assert!(actions.is_empty(), "isolated family copy fixture emits no side actions");
                             },
                         );
                         textures.with_frame(&mut out, |frame, output| {
@@ -5308,7 +5312,8 @@ mod tests {
                                 resident_ids.remove(id);
                             }
                         });
-                        collect_texts(&out.shapes)
+                        assert!(actions.is_empty(), "isolated family copy fixture emits no side actions");
+                        (collect_texts(&out.shapes), painted_focus)
                     };
 
                     let preferred_suffix = format!("· {}", t!("PREFERRED COPY"));
@@ -5332,7 +5337,7 @@ mod tests {
                     );
                     deliver_idle_occupancy(&mut app);
 
-                    let initial_texts = paint_frame(&mut app, &mut bp, None, false);
+                    let (initial_texts, initial_painted_focus) = paint_frame(&mut app, &mut bp, None, false);
                     assert_eq!(
                         bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
                         PreferredCopyState::Owner(owner_a)
@@ -5343,7 +5348,26 @@ mod tests {
                     assert_eq!(bp.focus.current, Some(refresh_row_id(key)));
                     assert!(drain_commands(&mut cmd_rx).is_empty());
 
-                    // Trigger real Refresh via the Properties Family Copy painter.
+                    let refresh_id = refresh_row_id(key);
+                    assert_ne!(initial_painted_focus, Some(refresh_id), "the first paint only chose the fallback at end");
+                    assert!(!bp.manage.family_copy.loading);
+
+                    // A on the first visible focused paint is a reveal, not an activation.
+                    let (reveal_texts, revealed) = paint_frame(&mut app, &mut bp, None, true);
+                    assert_eq!(revealed, Some(refresh_id), "expected the same fully visible, focused Refresh row");
+                    assert!(reveal_texts.iter().any(|s| s == t!("Refresh family copies")));
+                    let reveal_cmds = drain_commands(&mut cmd_rx);
+                    assert!(reveal_cmds.is_empty(), "reveal A must not load or write: {reveal_cmds:?}");
+                    assert!(!bp.manage.family_copy.loading);
+
+                    // Staying on that row without an input edge must not replay the reveal A.
+                    let (_, still_visible) = paint_frame(&mut app, &mut bp, None, false);
+                    assert_eq!(still_visible, Some(refresh_id));
+                    let idle_cmds = drain_commands(&mut cmd_rx);
+                    assert!(idle_cmds.is_empty(), "no edge must not load or write: {idle_cmds:?}");
+                    assert!(!bp.manage.family_copy.loading);
+
+                    // Only a new independent A may trigger the real Refresh command.
                     let _ = paint_frame(&mut app, &mut bp, None, true);
                     let refresh_cmds = drain_commands(&mut cmd_rx);
                     assert_eq!(refresh_cmds.len(), 1);
@@ -5354,7 +5378,7 @@ mod tests {
                     deliver_family(&mut app, &mut bp, make_group(vec![], PreferredLendersStatus::Unverified));
                     deliver_idle_occupancy(&mut app);
                     bp.focus.current = Some(owner_row_id(key, owner_a));
-                    let failed_texts = paint_frame(&mut app, &mut bp, None, true);
+                    let (failed_texts, _) = paint_frame(&mut app, &mut bp, None, true);
                     assert!(!bp.manage.family_copy.fresh(key));
                     assert_eq!(
                         bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
@@ -5401,7 +5425,7 @@ mod tests {
                         deliver_family(&mut app, &mut bp, make_group(preferred, PreferredLendersStatus::Verified));
                         deliver_idle_occupancy(&mut app);
                         bp.focus.current = Some(owner_row_id(key, owner_a));
-                        let bad_texts = paint_frame(&mut app, &mut bp, None, true);
+                        let (bad_texts, _) = paint_frame(&mut app, &mut bp, None, true);
                         assert!(!bp.manage.family_copy.fresh(key));
                         assert!(bp.manage.family_copy.fresh((me, other_app)));
                         assert_eq!(
@@ -5433,7 +5457,7 @@ mod tests {
                     assert!(bp.manage.family_copy.fresh(key));
 
                     bp.focus.current = Some(owner_row_id(key, owner_a));
-                    let empty_first = paint_frame(&mut app, &mut bp, None, true);
+                    let (empty_first, _) = paint_frame(&mut app, &mut bp, None, true);
                     assert_eq!(
                         bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
                         PreferredCopyState::Absent
@@ -5454,7 +5478,7 @@ mod tests {
                     assert_eq!(review_a.lender, owner_a);
                     assert!(drain_commands(&mut cmd_rx).is_empty());
 
-                    let review_a_texts = paint_frame(&mut app, &mut bp, None, false);
+                    let (review_a_texts, _) = paint_frame(&mut app, &mut bp, None, false);
                     assert!(review_a_texts.iter().any(|s| s.contains(&label_a)));
                     assert_eq!(bp.focus.current, Some(Id::unique(("family-cancel", key))));
                     let confirm_a = Id::unique(("family-confirm", key, owner_a, review_a.frame));
@@ -5484,7 +5508,7 @@ mod tests {
                     };
                     app.state.apply(&ack_a);
                     bp.manage.family_event(&ack_a, me);
-                    let readback_texts = paint_frame(&mut app, &mut bp, None, false);
+                    let (readback_texts, _) = paint_frame(&mut app, &mut bp, None, false);
                     assert!(readback_texts.iter().any(|s| s == t!("Preferred copy updated.")));
 
                     // 4. Verified unique A refresh: A is Preferred, only B is Select by full owner ID.
@@ -5495,7 +5519,7 @@ mod tests {
                     );
                     deliver_idle_occupancy(&mut app);
                     bp.focus.current = Some(owner_row_id(key, owner_b));
-                    let unique_texts = paint_frame(&mut app, &mut bp, None, false);
+                    let (unique_texts, _) = paint_frame(&mut app, &mut bp, None, false);
                     assert_eq!(
                         bp.manage.family_copy.catalog.as_ref().unwrap().preferred,
                         PreferredCopyState::Owner(owner_a)
