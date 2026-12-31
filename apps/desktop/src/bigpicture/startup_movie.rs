@@ -58,6 +58,8 @@ struct Choice { id:u64, app_id:model::AppId, url:String }
 #[derive(Clone)]
 struct FailedSource {
     scope: Scope,
+    item_id: u64,
+    app_id: model::AppId,
     url: String,
     at: Instant,
 }
@@ -265,6 +267,9 @@ struct EntryGate {
     epoch: Option<u64>,
     since: Option<Instant>,
     last_safe: Option<Scope>,
+    // An ordinary overlay invalidates previews/decoders, but is not logout.
+    // This witness cannot mint a wake or a preview; only confirmed_wake can.
+    covered_safe: Option<Scope>,
     wake: Option<Scope>,
 }
 impl EntryGate {
@@ -306,10 +311,14 @@ impl EntryGate {
         true
     }
     fn confirmed_wake(&mut self) {
-        if let Some(scope) = self.last_safe.take() { self.wake = Some(scope); }
+        if let Some(scope) = self.last_safe.take().or(self.covered_safe.take()) { self.wake = Some(scope); }
     }
     fn take_wake(&mut self, scope: Scope) -> bool { self.wake.take() == Some(scope) }
-    fn retire(&mut self) { self.last_safe = None; self.wake = None; }
+    fn cover(&mut self, scope: Scope) {
+        self.covered_safe = self.last_safe.take().or(self.covered_safe).filter(|old| *old == scope);
+        self.wake = self.wake.filter(|old| *old == scope);
+    }
+    fn retire(&mut self) { self.last_safe = None; self.covered_safe = None; self.wake = None; }
 }
 struct Attempt {
     scope:Scope,
@@ -405,8 +414,16 @@ impl Runtime {
     pub(super) fn card_source_status(&self, owner: u64, epoch: u64, id: u64,
         inventory: Option<&[ProfileItemChoice]>, now: Instant) -> CardSourceStatus
     {
-        let Some(items) = inventory.filter(|_| owner != 0 && epoch != 0)
-            else { return CardSourceStatus::Unknown; };
+        let Some(login) = owned_cache::LoginScope::new(owner, epoch) else { return CardSourceStatus::Unknown; };
+        let scope = Scope { owner, epoch };
+        let Some(items) = inventory else {
+            // A disk copy (possibly just rejected) is not ownership. Consult the
+            // last confirmed inventory for this exact login, item and version.
+            return self.failed_sources.iter().filter(|f| f.item_id == id && f.scope == scope)
+                .find_map(|f| f.remaining(scope, now).filter(|_| owned_cache::offline_admits_source(
+                    login, id, f.app_id, &f.url)))
+                .map_or(CardSourceStatus::Unknown, CardSourceStatus::RecentFailure);
+        };
         let mut matching = items.iter().filter(|item| item.id == id);
         let Some(item) = matching.next() else { return CardSourceStatus::Missing; };
         if matching.next().is_some() { return CardSourceStatus::Missing; }
@@ -460,11 +477,20 @@ impl Runtime {
     }
 
     fn retire_cover(&mut self,ctx:&Context) {
+        self.gate.retire();
+        self.drop_cover(ctx);
+    }
+
+    fn drop_cover(&mut self,ctx:&Context) {
         if self.active.take().is_some_and(|attempt| !attempt.cause.preview()) {self.suppress_legacy=true;}
         self.preview_return=None;
         self.runtime_return=None;
-        self.gate.retire();
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
+    }
+
+    fn cover_same_login(&mut self, ctx: &Context, scope: Scope) {
+        self.gate.cover(scope);
+        self.drop_cover(ctx);
     }
 
     /// Called even without a root paint. A hidden player must be dropped,
@@ -488,7 +514,8 @@ impl Runtime {
             owned_cache::observe_cm(scope.login(), state);
             if !state.online() && self.active.as_ref().is_some_and(|a| {
                 a.source.as_ref().is_some_and(|s| !s.local_only()) ||
-                a.selected.as_ref().is_some_and(|c| !admitted_on_link(state, scope, c))
+                a.selected.as_ref().is_some_and(|c|
+                    !owned_cache::offline_admits_source(scope.login(), c.id, c.app_id, &c.url))
             }) {
                 self.retire_cover(ctx);
             }
@@ -503,6 +530,7 @@ impl Runtime {
         self.failed_sources.retain(|failed| failed.scope == next
             && failed.remaining(next, Instant::now()).is_some());
         if self.gate.last_safe.is_some_and(|old|old!=next)
+            || self.gate.covered_safe.is_some_and(|old|old!=next)
             || self.gate.wake.is_some_and(|old|old!=next)
             || self.active.as_ref().is_some_and(|a|a.scope!=next)
             || self.runtime_return.as_ref().is_some_and(|(scope, _)| *scope != next)
@@ -563,7 +591,15 @@ impl Runtime {
         let safe_scope = scope.filter(|_| safe);
         self.filter_preview_return(ctx, safe_scope, preview_visit);
         self.filter_runtime_return(ctx, safe_scope);
+        // poll() separately retires the entire gate for logout, game and PIN.
+        // Never retain even a wake witness across a live launch transition.
+        let covered_login = scope.filter(|_| app.state.playing.is_none() && app.state.launching.is_none()
+            && app.launch_popup.is_none() && app.overlay.ingame.is_none());
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
+            if !safe && let Some(live) = covered_login {
+                self.cover_same_login(ctx, live);
+                return false;
+            }
             return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
                 |choice| {
                     if app.state.online() {
@@ -586,11 +622,13 @@ impl Runtime {
         if !safe || scope.is_none() {
             // An ordinary Guide drawer covers the movie but remains in the
             // same session. The ROOT host will recheck the Home release fence.
-            if scope.is_some() { self.retire_cover(ctx); } else { self.wait_for_live_login(ctx); }
+            if let Some(live) = covered_login { self.cover_same_login(ctx, live); }
+            else { self.wait_for_live_login(ctx); }
             return false;
         }
         let scope=scope.unwrap();
         let prefs=Prefs::from_app(app);
+        self.gate.covered_safe=None;
         self.gate.last_safe=Some(scope);
         let preview=take_preview(ctx,scope,last,preview_visit);
         let wake=self.gate.take_wake(scope);
@@ -733,7 +771,8 @@ impl Runtime {
                 self.failed_sources.remove(0);
             }
             self.failed_sources.push(FailedSource {
-                scope: attempt.scope, url: choice.url.clone(), at: now,
+                scope: attempt.scope, item_id: choice.id, app_id: choice.app_id,
+                url: choice.url.clone(), at: now,
             });
         }
         self.finish(true)
@@ -788,10 +827,18 @@ impl Runtime {
         // No catch-up decoder poll or cover paint on a transitioning frame.
 
         let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
-        if !skip && !attempt.retiring && attempt.selected.as_ref().is_some_and(|choice|
-            !current_choice(app, attempt.scope, choice))
-        {
-            // Revocation is not a source/decoder failure even at the deadline.
+        if !skip && !attempt.retiring && let Some(choice) = &attempt.selected
+            && !current_choice(app, attempt.scope, choice) {
+            // The exact current offline ownership witness distinguishes a lost
+            // local file from a revoke. Skip/retirement still wins this frame.
+            if !app.state.online() && Scope::live(app) == Some(attempt.scope)
+                && attempt.source.as_ref().is_some_and(|s| s.local_only())
+                && owned_cache::offline_admits_source(attempt.scope.login(), choice.id, choice.app_id, &choice.url) {
+                if let Some(playback::PlaybackSource::Local { clip, .. }) = &attempt.source {
+                    owned_cache::reject_local(attempt.scope.login(), clip);
+                }
+                return self.finish_failed_source(Instant::now());
+            }
             return self.finish(true);
         }
         if let Some(result) = self.finish_if_due(skip, Instant::now()) {
@@ -881,7 +928,24 @@ impl Runtime {
             }
             let player=a.player.as_mut().expect("selected movie has its decoder attempt");
             match player.advance(app._rt.handle(),&ctx,source) {
-                playback::Progress::Failed=>return self.finish_failed_source(Instant::now()),
+                playback::Progress::Failed => {
+                    if player.rejected_local() && let playback::PlaybackSource::Local { clip, .. } = source {
+                        owned_cache::reject_local(login, clip);
+                        // Fallback is admitted *now*, not captured when the local
+                        // decoder opened. A disconnected local lease never probes
+                        // the network; an online attempt may try remote only once.
+                        if let Some(remote) = remote_retry(online, player.has_presented_frame(),
+                            app.state.owned_startup_movies(), choice) {
+                            a.retire_decoder();
+                            a.source = Some(remote);
+                            a.player = Some(playback::Movie::probe(app._rt.handle(), &ctx));
+                            cover.paint(scale, None);
+                            ctx.request_repaint_of(egui::ViewportId::ROOT);
+                            return FrameResult::Covered;
+                        }
+                    }
+                    return self.finish_failed_source(Instant::now());
+                }
                 playback::Progress::Ended=>return self.finish(false),
                 _=>{}
             }
@@ -904,6 +968,12 @@ impl Runtime {
         ctx.request_repaint_after_for(wake, egui::ViewportId::ROOT);
         FrameResult::Covered
     }
+}
+
+fn remote_retry(online: bool, presented: bool, inventory: Option<&[ProfileItemChoice]>,
+    choice: &Choice) -> Option<playback::PlaybackSource> {
+    (online && !presented && inventory.is_some_and(|items| choice_still_owned(items, choice)))
+        .then(|| playback::PlaybackSource::Remote(choice.url.clone()))
 }
 
 /// Prefer a verified locally cached clip over remote streaming. While offline,
@@ -1376,6 +1446,53 @@ mod tests {
     }
 
     #[test]
+    fn m32i_cover_keeps_only_real_same_login_wake_and_never_preview_or_reentry() {
+        let a = Scope {owner:17, epoch:8};
+        let b = Scope {owner:18, epoch:8};
+        let next = Scope {owner:17, epoch:9};
+        let mut gate = EntryGate::default();
+        gate.cover(a);
+        gate.confirmed_wake();
+        assert!(!gate.take_wake(a), "a power menu cannot mint a safe witness");
+        gate.last_safe = Some(a);
+        gate.cover(a); gate.cover(a);
+        assert!(gate.last_safe.is_none(), "a preview may not inherit the covered surface");
+        assert!(!gate.take_wake(a), "open/cancel is not a system wake");
+        gate.confirmed_wake(); gate.confirmed_wake();
+        gate.cover(a); // QAM/Guide still covers ROOT for the first wake frame.
+        assert!(gate.take_wake(a)); assert!(!gate.take_wake(a));
+        for other in [b, next] {
+            gate.last_safe = Some(a); gate.cover(a); gate.cover(other);
+            gate.confirmed_wake(); assert!(!gate.take_wake(other)); assert!(!gate.take_wake(a));
+        }
+        gate.last_safe = Some(a); gate.cover(a); gate.retire(); // logout/game/PIN path
+        gate.confirmed_wake(); assert!(!gate.take_wake(a));
+    }
+
+    #[test]
+    fn m32i_runtime_power_cover_drops_decoder_then_waits_for_exact_login_wake() {
+        let now = Instant::now();
+        let ctx = Context::default();
+        let mut rt = synthetic_launch(now, false);
+        let a = rt.active.as_ref().unwrap().scope;
+        rt.gate.last_safe = Some(a);
+        rt.cover_same_login(&ctx, a);
+        assert!(rt.active.is_none());
+        assert!(rt.gate.last_safe.is_none());
+        rt.confirmed_wake();
+        rt.cover_same_login(&ctx, a);
+        assert!(rt.active.is_none(), "confirmed wake never paints over the power menu");
+        // Resolving a safe ROOT frame consumes the same gate as prepare().
+        assert!(rt.gate.take_wake(a));
+        assert!(!rt.gate.take_wake(a));
+        rt.gate.last_safe = Some(a); rt.cover_same_login(&ctx, a);
+        rt.check_login(&ctx, a.owner, a.epoch + 1); rt.confirmed_wake();
+        assert!(!rt.gate.take_wake(a));
+        rt.gate.last_safe = Some(a); rt.cover_same_login(&ctx, a);
+        rt.retire(&ctx); rt.confirmed_wake(); assert!(!rt.gate.take_wake(a));
+    }
+
+    #[test]
     fn w49_launch_once_and_confirmed_wake_does_not_cross_login() {
         let old=Scope { owner:1,epoch:2 };
         let new=Scope { owner:1,epoch:3 };
@@ -1560,7 +1677,7 @@ mod tests {
         invalid.movie.clear();
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&invalid)), now), Missing);
         assert!(public_thumbnail(&invalid).is_some(), "poster is not a playable movie");
-        rt.failed_sources.push(FailedSource { scope: Scope { owner: 11, epoch: 1 },
+        rt.failed_sources.push(FailedSource { scope: Scope { owner: 11, epoch: 1 }, item_id:7, app_id:42,
             url: url.clone(), at: now });
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now),
             RecentFailure(FAILED_SOURCE_COOLDOWN));
@@ -1572,6 +1689,35 @@ mod tests {
         replaced.movie = "items/42/replacement.mp4".into();
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&replaced)), now), Unknown);
         assert_eq!(status(&rt, 11, 1, Some(std::slice::from_ref(&item)), now + FAILED_SOURCE_COOLDOWN), Unknown);
+    }
+
+    #[test]
+    fn m32i_recent_failure_uses_current_offline_ownership_not_disk_or_an_old_url() {
+        let now = Instant::now();
+        let mut rt = synthetic_launch(now, false);
+        let a = rt.active.as_ref().unwrap().scope;
+        let item = ProfileItemChoice {id:7, app_id:42, movie:"items/42/clip.mp4".into(), ..Default::default()};
+        let choice = Choice {id:7, app_id:42, url:playable_url(&item).unwrap()};
+        assert!(remote_retry(true, false, Some(std::slice::from_ref(&item)), &choice).is_some());
+        assert!(remote_retry(false, false, Some(std::slice::from_ref(&item)), &choice).is_none());
+        assert!(remote_retry(true, true, Some(std::slice::from_ref(&item)), &choice).is_none());
+        assert!(remote_retry(true, false, None, &choice).is_none());
+        assert!(remote_retry(true, false, Some(&[item.clone(), item.clone()]), &choice).is_none());
+        rt.active.as_mut().unwrap().selected = Some(choice.clone());
+        assert_eq!(rt.finish_failed_source(now), FrameResult::RestartIntro);
+        let status = |at, id| rt.card_source_status(a.owner, a.epoch, id, None, at);
+        assert_eq!(status(now, 7), CardSourceStatus::Unknown);
+        owned_cache::with_fixture_inventory(a.login(), std::slice::from_ref(&item), || {
+            assert_eq!(status(now, 7), CardSourceStatus::RecentFailure(FAILED_SOURCE_COOLDOWN));
+            assert_eq!(status(now, 8), CardSourceStatus::Unknown);
+            assert_eq!(status(now + FAILED_SOURCE_COOLDOWN, 7), CardSourceStatus::Unknown);
+            assert_eq!(rt.card_source_status(a.owner, a.epoch + 1, 7, None, now), CardSourceStatus::Unknown);
+        });
+        let replacement = ProfileItemChoice {movie:"items/42/next.mp4".into(), ..item};
+        assert!(remote_retry(true, false, Some(std::slice::from_ref(&replacement)), &choice).is_none());
+        owned_cache::with_fixture_inventory(a.login(), &[replacement], || {
+            assert_eq!(status(now, 7), CardSourceStatus::Unknown);
+        });
     }
 
     #[test]

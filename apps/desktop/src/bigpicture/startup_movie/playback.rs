@@ -88,6 +88,9 @@ pub(super) struct Movie {
     probe_started: bool,
     player:Option<video::Player>,
     local: LocalState,
+    // Only a genuine local open/decoder error rejects the pinned source.
+    // A revoked visibility lease, skip, timeout, and remote error do not.
+    rejected_local: bool,
     // A decoder texture alone is not proof that this cover displayed anything.
     output: CoverOutput,
     clock:PlaybackClock,
@@ -122,6 +125,7 @@ impl Movie {
             probe_started: true,
             player: None,
             local: LocalState::None,
+            rejected_local: false,
             output: CoverOutput::default(),
             clock: PlaybackClock::default(),
         };
@@ -146,6 +150,7 @@ impl Movie {
             probe_started: false,
             player: None,
             local: LocalState::None,
+            rejected_local: false,
             output: CoverOutput::default(),
             clock: PlaybackClock::default(),
         }
@@ -178,6 +183,7 @@ impl Movie {
             probe_started: true,
             player: None,
             local: LocalState::None,
+            rejected_local: false,
             output: CoverOutput::default(),
             clock: PlaybackClock::default(),
         }
@@ -195,6 +201,8 @@ impl Movie {
             lease.cancel();
         }
     }
+
+    pub(super) fn rejected_local(&self) -> bool { self.rejected_local }
 
     pub(super) fn stall_remaining(&self, now: Instant) -> Option<Duration> {
         self.clock.remaining(now)
@@ -266,6 +274,7 @@ impl Movie {
     }
 
     pub(super) fn advance(&mut self, rt: &Handle, ctx: &Context, target: &PlaybackSource) -> Progress {
+        self.rejected_local = false;
         if self.player.is_none() {
             match target {
                 PlaybackSource::Local { clip, remote_fallback } => {
@@ -280,6 +289,7 @@ impl Movie {
                             };
                         }
                         Err(_) => {
+                            self.rejected_local = clip.format.local_player_supported();
                             let Some(url) = remote_fallback.as_deref() else {
                                 return Progress::Failed;
                             };
@@ -306,6 +316,8 @@ impl Movie {
         let p=self.player.as_mut().unwrap();
         p.poll(ctx);
         let status = p.status();
+        self.rejected_local = matches!(self.local, LocalState::Active { .. })
+            && matches!(status, video::Status::Failed);
         let decoded = p.texture().is_some();
         let position = (decoded && matches!(status, video::Status::Playing)).then(|| p.position());
         self.sample(status, decoded, position, Instant::now())
@@ -593,6 +605,8 @@ mod tests {
         let mut movie = Movie::local_ready();
         assert!(matches!(movie.advance(rt.handle(), &ctx, &target), Progress::Failed));
         assert!(!movie.probe_started, "offline local failure must never probe remote fallback");
+        assert_eq!(movie.rejected_local(), video::local_decode_available(),
+            "reject a real local open failure, not the unavailability of a platform decoder");
 
         // Initial decoded frame from Player::new_local starts Paused before paint;
         // it must wait for cover paint + play() rather than failing immediately.
