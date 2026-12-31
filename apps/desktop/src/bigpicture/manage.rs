@@ -2203,7 +2203,7 @@ fn gap5_project_tool_labels(choices: Vec<runtime_ui::ToolOption>) -> Vec<(Option
         // Keep the discriminator at the leading edge of the actual wrapped row.
         let prefix = format!("{ordinal} \u{00b7} ");
         let visible_name: String = rows[idx].1.trim().chars().take(96 - prefix.chars().count()).collect();
-        rows[idx].1 = prefix + &visible_name;
+        rows[idx].1 = prefix + visible_name.as_str();
     }
     rows
 }
