@@ -2705,7 +2705,6 @@ impl Gate {
         // if an independently observed mute keeps this track selected.
         let gain_response = gain_enabled.then(|| ctx.read_response(qa_id(&key))).flatten();
         let gain_rect = gain_geometry.filter(|_| gain_response.is_some());
-        let gain_visible = gain_rect.is_some();
         if label_overflows {
             draw_track_overflow(rows, name);
         }
@@ -2743,6 +2742,9 @@ impl Gate {
         let mute_response = (show_mute && mute_enabled && mute_readback_visible)
             .then(|| ctx.read_response(mute_id)).flatten();
         let mute_rect = mute_geometry.filter(|_| mute_response.is_some());
+        let (gain_rect, mute_rect) = separate_mixer_contact_regions(
+            gain_rect, mute_rect, ctx.pixels_per_point());
+        let gain_visible = gain_rect.is_some();
         let mute_visible = mute_rect.is_some();
         let consecutive = self.last_frame.and_then(|old| old.checked_add(1)) == Some(frame)
             && self.displayed.as_ref() == binding.as_ref()
@@ -3331,6 +3333,26 @@ fn control_geometry(rows: &DrawerRows<'_>, height: f32) -> Option<egui::Rect> {
     (rows.active && rows.ui.is_enabled() && !rows.ui.ctx().will_discard()
         && rect.is_positive() && rect.is_finite()
         && rows.clip.intersect(rows.ui.clip_rect()).contains_rect(rect)).then_some(rect)
+}
+
+// Adjacent Steam fields share a painted edge. Rect::contains/intersects are
+// inclusive, so the seam must not belong to *both* independent contacts.
+// Only restrict the logical admission geometry; the native row paint and
+// its full visible focus registration remain untouched.
+fn separate_mixer_contact_regions(
+    gain: Option<egui::Rect>, mute: Option<egui::Rect>, ppp: f32,
+) -> (Option<egui::Rect>, Option<egui::Rect>) {
+    let (Some(mut g), Some(mut m)) = (gain, mute) else { return (gain, mute); };
+    if !g.intersects(m) { return (gain, mute); }
+    if !ppp.is_finite() || ppp <= 0.0 { return (None, None); }
+    let margin = 0.5 / ppp;
+    let upper_end = g.bottom();
+    let lower_start = m.top();
+    g.max.y = upper_end.min(lower_start - margin);
+    m.min.y = lower_start.max(upper_end + margin);
+    if g.intersects(m) { return (None, None); }
+    (g.is_finite().then_some(g).filter(|r| r.is_positive()),
+        m.is_finite().then_some(m).filter(|r| r.is_positive()))
 }
 
 /// Return from the inline mixer without reusing a tail row's hit area,
@@ -7178,12 +7200,13 @@ use crate::test_textures::FrameTextures;
         let theme = Theme::default();
         let mut focus = Focus::default();
         let mut mixer = Mixer::default();
-        let mut frame = |streams: &[AppAudioStream], id, press, delta| {
+        let mut frame = |streams: &[AppAudioStream], id: Id, press: bool, delta: i32, fresh: bool| {
             let publication = w33_publication(streams);
             let mut intent = None;
             let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                 |ui| {
+                    if fresh { stamp_gain_direction(ui.ctx(), delta.signum()); }
                     focus.current = Some(id);
                     focus.begin_drawer(ui, None, press, |_| false, false);
                     let mut rows = DrawerRows {
@@ -7201,27 +7224,29 @@ use crate::test_textures::FrameTextures;
             textures.finish(&mut output);
             intent
         };
-        assert!(frame(&complete, gain_id, false, 0).is_none());
-        let held = frame(&reordered, gain_id, false, 1).unwrap();
+        assert!(frame(&complete, gain_id, false, 0, false).is_none());
+        let held = frame(&reordered, gain_id, false, 1, false).unwrap();
         assert_eq!(held.authorize(latest), Some(("42", TrackChange::Volume(26))));
-        assert!(frame(&gain_missing, gain_id, false, 1).is_none());
+        assert!(frame(&gain_missing, gain_id, false, 1, false).is_none());
         assert!(!held.active());
-        assert!(frame(&complete, gain_id, false, 1).is_none(),
+        assert!(frame(&complete, gain_id, false, 1, false).is_none(),
             "the independently visible mute control cannot arm a restored gain row");
-        assert!(frame(&complete, gain_id, false, 0).is_none());
-        assert_eq!(frame(&complete, gain_id, false, 1).unwrap().authorize(latest),
+        assert!(frame(&complete, gain_id, false, 0, false).is_none());
+        assert!(frame(&complete, gain_id, false, 1, false).is_none(),
+            "neutral alone cannot give the restored gain a new direction witness");
+        assert_eq!(frame(&complete, gain_id, false, 1, true).expect("fresh direction on restored gain").authorize(latest),
             Some(("42", TrackChange::Volume(26))));
 
-        assert!(frame(&complete, mute_id, false, 0).is_none());
-        let old_mute = frame(&complete, mute_id, true, 0).unwrap();
-        assert!(frame(&mute_missing, mute_id, false, 0).is_none());
+        assert!(frame(&complete, mute_id, false, 0, false).is_none());
+        let old_mute = frame(&complete, mute_id, true, 0, false).unwrap();
+        assert!(frame(&mute_missing, mute_id, false, 0, false).is_none());
         assert!(!old_mute.active());
-        assert!(frame(&complete, mute_id, true, 0).is_none(),
+        assert!(frame(&complete, mute_id, true, 0, false).is_none(),
             "the independently visible gain cannot arm the restored mute row");
-        assert!(frame(&muted, mute_id, true, 0).is_none(),
+        assert!(frame(&muted, mute_id, true, 0, false).is_none(),
             "a changed readback on the same geometry cannot turn a queued confirm into unmute");
-        assert!(frame(&muted, mute_id, false, 0).is_none());
-        assert_eq!(frame(&muted, mute_id, true, 0).unwrap().authorize(w33_publication(&muted)),
+        assert!(frame(&muted, mute_id, false, 0, false).is_none());
+        assert_eq!(frame(&muted, mute_id, true, 0, false).unwrap().authorize(w33_publication(&muted)),
             Some(("42", TrackChange::Mute { was: true, set: false })));
     }
 
@@ -8098,12 +8123,13 @@ use crate::test_textures::FrameTextures;
                     let mut focus = Focus::default();
                     let mut mixer = Mixer::default();
 
-                    let mut draw_state = |latest: Option<Publication<'_>>, target: Option<Id>, press: bool, delta: i32| {
+                    let mut draw_state = |latest: Option<Publication<'_>>, target: Option<Id>, press: bool, delta: i32, fresh: bool| {
                         if let Some(id) = target { focus.current = Some(id); }
                         let mut intent = None;
                         let mut out = ctx.run_ui(
                             egui::RawInput { screen_rect: Some(screen), ..Default::default() },
                             |ui| {
+                                if fresh { stamp_gain_direction(ui.ctx(), delta.signum()); }
                                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(pane));
                                 child.set_clip_rect(pane);
                                 let prev = focus.current;
@@ -8126,30 +8152,34 @@ use crate::test_textures::FrameTextures;
                     };
 
                     // Confirmed empty vs Unknown render distinct messages with zero actions.
-                    let (empty_act, empty_texts) = draw_state(Some(pub_confirmed_empty), None, true, 1);
+                    let (empty_act, empty_texts) = draw_state(Some(pub_confirmed_empty), None, true, 1, false);
                     assert!(empty_act.is_none());
                     assert!(empty_texts.iter().any(|s| s == mixer_empty_roster_note()),
                         "confirmed empty must show dedicated empty copy: {empty_texts:?}");
                     assert!(!empty_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
 
-                    let (unk_act, unk_texts) = draw_state(None, None, true, 1);
+                    let (unk_act, unk_texts) = draw_state(None, None, true, 1, false);
                     assert!(unk_act.is_none());
                     assert!(unk_texts.iter().any(|s| s == super::super::t!("Cannot read audio output.")));
                     assert!(!unk_texts.iter().any(|s| s == mixer_empty_roster_note()));
 
                     // Read-only WirePlumber fallback renders row with zero write authority.
-                    let (fb_act, fb_texts) = draw_state(Some(fallback_pub), None, true, 1);
+                    let (fb_act, fb_texts) = draw_state(Some(fallback_pub), None, true, 1, false);
                     assert!(fb_act.is_none());
                     assert!(fb_texts.iter().any(|s| s.contains("Previous Song")));
 
                     // Same-page reconnect: v1 -> ConfirmedEmpty -> same-name new-serial v2.
-                    assert!(draw_state(Some(pub_v1), Some(id_v1), false, 0).0.is_none());
-                    let old = draw_state(Some(pub_v1), Some(id_v1), false, 1).0.expect("v1 step");
-                    assert!(draw_state(Some(pub_confirmed_empty), None, true, 1).0.is_none());
+                    assert!(draw_state(Some(pub_v1), Some(id_v1), false, 0, false).0.is_none());
+                    let old = draw_state(Some(pub_v1), Some(id_v1), false, 1, false).0.expect("v1 step");
+                    assert!(draw_state(Some(pub_confirmed_empty), None, true, 1, false).0.is_none());
                     assert!(!old.active());
-                    assert!(draw_state(Some(pub_v2), Some(id_v2), false, 1).0.is_none(),
+                    assert!(draw_state(Some(pub_v2), Some(id_v2), false, 1, false).0.is_none(),
                         "new-serial returning row must not consume old gesture on first paint");
-                    let fresh = draw_state(Some(pub_v2), Some(id_v2), false, 1).0
+                    for delta in [1, 0, -1, 1] {
+                        assert!(draw_state(Some(pub_v2), Some(id_v2), false, delta, false).0.is_none(),
+                            "held/neutral directions have no current proof after roster loss");
+                    }
+                    let fresh = draw_state(Some(pub_v2), Some(id_v2), false, 1, true).0
                         .expect("fresh gesture on settled new-serial row");
                     assert_eq!(fresh.authorize(pub_v2), Some(("41", TrackChange::Volume(57))));
                     assert!(fresh.authorize(pub_v1).is_none());
@@ -8550,6 +8580,55 @@ use crate::test_textures::FrameTextures;
         }
     }
 
+    // egui 0.37 derives repeat from its prior keys_down, overwriting the
+    // incoming raw event flag. A fixture repeat must follow a real down;
+    // an independent edge must contain an actual release followed by down.
+    fn fixture_direction_key_edge(key: egui::Key, repeat: bool) -> Vec<Event> {
+        let event = |pressed, repeat| Event::Key {
+            key, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE,
+        };
+        if repeat { vec![event(true, true)] }
+        else { vec![event(false, false), event(true, false)] }
+    }
+
+    #[test]
+    fn m34x_mixer_contact_regions_never_expand_or_share_a_seam() {
+        for ppp in [1.0_f32, 1.42, 1.5] {
+            let gain = Rect::from_min_max(Pos2::ZERO, egui::pos2(220.0, 64.0 * ppp));
+            let mute = Rect::from_min_max(gain.left_bottom(), gain.left_bottom() + vec2(220.0, 48.0 * ppp));
+            assert!(gain.intersects(mute), "painted fields intentionally share an inclusive edge");
+            let (g, m) = separate_mixer_contact_regions(Some(gain), Some(mute), ppp);
+            let (g, m) = (g.unwrap(), m.unwrap());
+            let seam = Pos2::new(gain.center().x, gain.bottom());
+            assert!(gain.contains_rect(g) && mute.contains_rect(m));
+            assert!(g.contains(gain.center()) && m.contains(mute.center()));
+            assert!(!g.intersects(m) && !g.contains(seam) && !m.contains(seam));
+            let separated = mute.translate(vec2(0.0, 2.0));
+            assert_eq!(separate_mixer_contact_regions(Some(gain), Some(separated), ppp), (Some(gain), Some(separated)));
+            assert_eq!(separate_mixer_contact_regions(Some(gain), None, ppp), (Some(gain), None));
+        }
+    }
+
+    #[test]
+    fn m34x_egui_direction_fixture_distinguishes_held_repeat_and_independent_edge() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let target = Id::new("synthetic-mixer-direction");
+        for (events, expected) in [
+            (fixture_direction_key_edge(egui::Key::ArrowRight, false), true),
+            (vec![], false),
+            (fixture_direction_key_edge(egui::Key::ArrowRight, true), false),
+            (fixture_direction_key_edge(egui::Key::ArrowRight, false), true),
+        ] {
+            let mut seen = false;
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                seen = fresh_gain_direction(ui.ctx(), Step { item: Some(target), delta: 1 });
+            });
+            textures.finish(&mut output);
+            assert_eq!(seen, expected);
+        }
+    }
+
     #[test]
     fn w53_m30w_dedicated_gate_fences_sink_reconnect_and_cohort_single_switches() {
         let _witness = SyntheticLaunch::new(w52_observed_launch());
@@ -8572,13 +8651,7 @@ use crate::test_textures::FrameTextures;
         assert_eq!(id_orig, id_cohort_41, "cohort and single share logical row_id for track 41");
         let fallback_id = Id::new("w53-m30w-fallback-other");
 
-        let key_edge = |repeat: bool| vec![Event::Key {
-            key: egui::Key::ArrowRight,
-            physical_key: None,
-            pressed: true,
-            repeat,
-            modifiers: Modifiers::NONE,
-        }];
+        let key_edge = |repeat| fixture_direction_key_edge(egui::Key::ArrowRight, repeat);
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
@@ -8623,6 +8696,11 @@ use crate::test_textures::FrameTextures;
                     let initial = step_game(&mut gate, &mut focus, Some(pub_orig), 1, false, vec![]).0
                         .expect("normal first-focus step succeeds");
                     assert_eq!(initial.authorize(pub_orig), Some(("41", TrackChange::Volume(43))));
+                    // A real key-down while the original row is settled,
+                    // before replacing its route, supplies the later repeat.
+                    let keyboard_begin = step_game(&mut gate, &mut focus, Some(pub_orig), 1, false, key_edge(false)).0
+                        .expect("independent original-route keyboard edge succeeds");
+                    assert_eq!(keyboard_begin.authorize(pub_orig), Some(("41", TrackChange::Volume(43))));
 
                     // 1. Single stream switches sink (9 -> 11) with identical row_id:
                     //    held repeats and neutral delta=0 must NOT write until a fresh edge arrives.
@@ -9063,6 +9141,15 @@ use crate::test_textures::FrameTextures;
                     let mute_in = mute_rect.center();
                     let mute_out = Pos2::new(mute_rect.center().x, mute_rect.bottom() + 24.0);
 
+                    // The drawn fields can meet exactly, but inclusive
+                    // pointer admission must never share that seam.
+                    let seam = Pos2::new(gain_rect.center().x, (gain_rect.bottom() + mute_rect.top()) * 0.5);
+                    assert!(!gain_rect.contains(seam) && !mute_rect.contains(seam));
+                    assert!(run(&mut mixer, true, mouse_down(seam)).is_none());
+                    assert!(!mixer.rows[&41].pointer_owner && !mixer.rows[&41].mute_pointer_owner);
+                    assert!(run(&mut mixer, true, mouse_up(seam)).is_none());
+                    assert!(run(&mut mixer, true, vec![]).is_none());
+
                     // --- Slider A: Mouse drag out of gain_rect then back inside without lifting ---
                     let pressed = run(&mut mixer, true, mouse_down(gain_at(0.55)))
                         .expect("fresh mouse press on slider writes");
@@ -9098,6 +9185,9 @@ use crate::test_textures::FrameTextures;
                     assert!(run(&mut mixer, true, touch_move(1, gain_at(0.84))).is_none(),
                         "original finger cannot resume after multi-touch eviction");
                     assert!(run(&mut mixer, true, touch_end(1, gain_at(0.84))).is_none());
+                    // End the other synthetic contact too; a neutral pointer
+                    // frame cannot itself declare that second finger lifted.
+                    assert!(run(&mut mixer, true, vec![touch_ev(2, TouchPhase::End, gain_at(0.78))]).is_none());
                     assert!(run(&mut mixer, true, vec![]).is_none());
 
                     // TouchPhase::Cancel alone (while primary is still down) evicts slider immediately.
@@ -9170,6 +9260,7 @@ use crate::test_textures::FrameTextures;
                     assert!(!mixer.rows[&41].mute_pointer_owner, "second finger must clear mute_pointer_owner");
                     assert!(run(&mut mixer, true, touch_end(10, mute_in)).is_none(),
                         "release after multi-touch eviction must not toggle mute");
+                    assert!(run(&mut mixer, true, vec![touch_ev(11, TouchPhase::End, mute_in)]).is_none());
                     assert!(run(&mut mixer, true, vec![]).is_none());
 
                     assert!(run(&mut mixer, true, touch_start(12, mute_in)).is_none());
@@ -9230,13 +9321,7 @@ use crate::test_textures::FrameTextures;
         let mix_id_2 = select_stream(None, pub_rev2, &tracks_rev2[0]).unwrap().row_id();
         assert_ne!(mix_id_1, mix_id_2);
 
-        let key_edge = |key: egui::Key, repeat: bool| vec![Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat,
-            modifiers: Modifiers::NONE,
-        }];
+        let key_edge = fixture_direction_key_edge;
         let unused_fallback = Id::new("w53-m31u-unused-fallback");
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
@@ -9291,6 +9376,10 @@ use crate::test_textures::FrameTextures;
                     let rev1_intent = step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev1), 1, false, vec![]).0
                         .expect("initial Steam launch accepts unstamped first step");
                     assert_eq!(rev1_intent.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
+                    let started_key = step_game(&mut textures, &mut gate, &mut focus, Some(pub_rev1),
+                        1, false, key_edge(egui::Key::ArrowRight, false)).0
+                        .expect("original Steam key-down succeeds before restart");
+                    assert_eq!(started_key.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
 
                     // Steam same-name restart (playing_revision 1 -> 2): Panel::sync_audio_scope +
                     // Panel::set_game_volume_view call retire_steam_launch() (possibly multiple times).
@@ -9321,7 +9410,10 @@ use crate::test_textures::FrameTextures;
 
                     // Steam -> Ambiguous -> Steam bounce: set_game_volume_view + draw_ambiguous_game call retire_steam_launch.
                     gate.retire_steam_launch();
-                    let mut raw_amb = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+                    // The left key is actually pressed while the ambiguous view
+                    // is unavailable, before its held repeat reaches the game.
+                    let mut raw_amb = egui::RawInput { screen_rect: Some(screen),
+                        events: key_edge(egui::Key::ArrowLeft, false), ..Default::default() };
                     raw_amb.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
                     let mut amb_out = ctx.run_ui(raw_amb, |ui| {
                         let prev = focus.current;
@@ -9407,6 +9499,10 @@ use crate::test_textures::FrameTextures;
                     let sc7_intent = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_7, Some(pub_sc_7), 1, false, vec![])
                         .expect("initial shortcut step succeeds");
                     assert_eq!(sc7_intent.authorize(pub_sc_7), Some(("41", TrackChange::Volume(43))));
+                    let sc_key = step_shortcut(&mut textures, &mut sc_gate, &mut sc_focus, &lease_7,
+                        Some(pub_sc_7), 1, false, key_edge(egui::Key::ArrowRight, false))
+                        .expect("original shortcut key-down succeeds");
+                    assert_eq!(sc_key.authorize(pub_sc_7), Some(("41", TrackChange::Volume(43))));
 
                     // Shortcut restarts (serial 7 -> 8): set_game_volume_view calls retire_steam_launch.
                     live_7.store(false, Ordering::Release);
@@ -9469,6 +9565,9 @@ use crate::test_textures::FrameTextures;
                     let mix1_intent = step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev1), 1, false, vec![])
                         .expect("initial mixer step succeeds");
                     assert_eq!(mix1_intent.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
+                    let mix_key = step_mixer(&mut textures, &mut mixer, &mut mix_focus, Some(pub_rev1),
+                        1, false, key_edge(egui::Key::ArrowRight, false)).expect("original mixer key-down succeeds");
+                    assert_eq!(mix_key.authorize(pub_rev1), Some(("41", TrackChange::Volume(43))));
 
                     // Repeated Mixer::reset() (e.g. scope rev1 -> None -> rev2) latches and preserves fence.
                     mixer.reset();
@@ -9515,13 +9614,7 @@ use crate::test_textures::FrameTextures;
         assert_ne!(sc_id_41, sc_id_42);
 
         let sibling_id = Id::new("w53-m31u-sibling-row");
-        let key_edge = |repeat: bool| vec![Event::Key {
-            key: egui::Key::ArrowRight,
-            physical_key: None,
-            pressed: true,
-            repeat,
-            modifiers: Modifiers::NONE,
-        }];
+        let key_edge = |repeat| fixture_direction_key_edge(egui::Key::ArrowRight, repeat);
 
         for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
             crate::builtin::with_language(lang, || {
@@ -9579,6 +9672,9 @@ use crate::test_textures::FrameTextures;
                         .expect("initial track #41 writes");
                     assert_eq!(old.authorize(pub_41), Some(("41", TrackChange::Volume(43))));
                     assert_eq!(gate.focus_hold.0.as_ref().map(|h| h.id), Some(id_41));
+                    let started_key = step_game(&mut textures, &mut gate, &mut focus, Some(pub_41),
+                        1, false, key_edge(false), &[id_41]).0.expect("original #41 key-down succeeds");
+                    assert_eq!(started_key.authorize(pub_41), Some(("41", TrackChange::Volume(43))));
 
                     // Track switches #41 -> #42 (same game, same PID): healthy #42 renders without
                     // stale Unavailable anchor below it, focus falls onto #42, and fence arms.
