@@ -1204,6 +1204,119 @@ mod tests {
     }
 
     #[test]
+    fn m38s_calibration_frame_same_id_action_scope() {
+        // This is a synthetic renderer entry, not a claim that the actual
+        // service publishes Idle -> TimedOut in one frame. The exact same
+        // gamepad, bound instance, view, source and geometry survive it.
+        let ctx = test_context();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = FrameTextures::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(720.,480.));
+        let pad = Device { id:"m38s-same-pad".into(), name:"Synthetic gamepad".into(),
+            backend:"SDL3", vendor:1, product:2, has_gyro:true };
+        let view = View { bound:Some(std::sync::Arc::new(pad.clone())),
+            live:Some(LiveInput {has_motion:true,..Default::default()}), ..Default::default() };
+        let idle = GyroCalUi {state:CalibrationState::Idle,progress:0.,bias:GyroBias::default(),
+            can_calibrate:true,failure:None};
+        let retry = GyroCalUi {state:CalibrationState::Cancelled,
+            failure:Some(super::super::MotionFailure::TimedOut),..idle};
+        let sampling_end = GyroCalUi {state:CalibrationState::Sampling {
+            collected:119,target:120,rejected_spikes:0},progress:119./120.,..idle};
+        let unavailable = GyroCalUi {can_calibrate:false,..retry};
+        let id = Id::unique("calibrate-gyro-drift");
+        let mut prior = None;
+        let mut time = 0.0;
+        let mut frame = |label: &str, cal:GyroCalUi, leaving:bool,
+            events:Vec<egui::Event>, clickable:bool, actions:(bool,bool,bool)| {
+            let controls = TestControls {gyro_recovery_at:None,gyro:Some(cal),
+                can_probe:true,probe_count:2,probe_interval_ms:Some(600),
+                receipt:super::super::ProbeReceipt::Unverified};
+            let mut actual = (false,false,false);
+            let mut out = ctx.run_ui(RawInput {focused:true,screen_rect:Some(screen),
+                time:Some(time),events,..Default::default()}, |ui| {
+                ui.set_clip_rect(screen);
+                actual=draw_with_gyro(ui,&Theme::default(),1.5,&pad,&view,
+                    PadCalibration::default(),leaving,false,Some(controls));
+            });
+            textures.finish(&mut out); // Every frame consumes the same real cache first.
+            time+=0.05;
+            let widget=crate::test_textures::last_pass_widget(&ctx,id)
+                .expect("same actual calibration widget in every completed pass");
+            assert!(widget.visible && widget.rect.is_positive() && screen.contains_rect(widget.rect),"{label}");
+            assert_eq!(widget.interact_rect,widget.rect,"{label}: no clipped/shifted target");
+            assert_eq!(widget.enabled && widget.sense.senses_click(),clickable,"{label}: actual click eligibility");
+            if !clickable {assert!(!widget.sense.senses_click(),"{label}: hover-only widget");}
+            if let Some(rect)=prior {assert_eq!(widget.rect,rect,"{label}: exact same rectangle");}
+            prior=Some(widget.rect);
+            // In particular, the first enabled -> enabled inverse must fail
+            // if the action-kind/failure components are removed from scope.
+            assert_eq!(actual,actions,"{label}: close/calibrate/rumble");
+            let key=id.with(("pad-test-touch",ctx.viewport_id()));
+            let witness=ctx.data(|data|data.get_temp::<TouchWitness>(key))
+                .expect("real pointer witness produced by Canvas");
+            if leaving {
+                for id in ["close-controller-test","pad-test-vibration"] {
+                    let row=crate::test_textures::last_pass_widget(&ctx,Id::unique(id))
+                        .expect("actual leaving footer target");
+                    assert!(row.visible && !row.sense.senses_click(),"{label}: leaving {id} disabled");
+                }
+            }
+            (widget.rect,witness)
+        };
+        let zero=(false,false,false);
+        let only_calibrate=(false,true,false);
+        let (rect,_) = frame("Idle visible",idle,false,vec![],true,zero);
+        let (_,stable_idle)=frame("Idle stable",idle,false,vec![],true,zero);
+        let pos=rect.center();
+        let event=|pressed|vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,pressed,
+                modifiers:egui::Modifiers::NONE},
+        ];
+
+        let (_,idle_down)=frame("Idle down",idle,false,event(true),true,zero);
+        assert_eq!(idle_down.shown,stable_idle.shown);
+        assert!(idle_down.down && idle_down.armed.is_some(),"the actual enabled Idle down was armed");
+        // No idle or disabled pass between down and the next enabled Retry.
+        let (_,old_release)=frame("enabled Idle -> enabled TimedOut Retry release",
+            retry,false,event(false),true,zero);
+        assert_eq!(idle_down.frame.checked_add(1),Some(old_release.frame));
+        assert!(old_release.shown.is_some() && old_release.shown!=idle_down.shown
+            && !old_release.down && old_release.armed.is_none(),"same ID/rect, different action scope");
+        let (_,fresh_retry_down)=frame("fresh Retry down",retry,false,event(true),true,zero);
+        assert!(fresh_retry_down.down && fresh_retry_down.armed.is_some());
+        assert_eq!(fresh_retry_down.shown,old_release.shown);
+        let (_,fresh_retry_up)=frame("fresh Retry release once",retry,false,event(false),true,only_calibrate);
+        assert_eq!(fresh_retry_up.consumed,Some(fresh_retry_up.frame));
+        frame("Retry neutral",retry,false,vec![],true,zero);
+
+        let (_,held)=frame("another Retry down",retry,false,event(true),true,zero);
+        assert!(held.down && held.armed.is_some());
+        let (_,sample)=frame("last sampling frame 119/120, held without new input",
+            sampling_end,false,vec![],false,zero);
+        assert!(sample.down && sample.shown.is_none() && sample.armed.is_none());
+        let (_,failed)=frame("TimedOut unavailable hover-only, held without new input",
+            unavailable,false,vec![],false,zero);
+        assert!(failed.down && failed.shown.is_none() && failed.armed.is_none());
+        let (_,recovered_release)=frame("Retry usable again, old release",
+            retry,false,event(false),true,zero);
+        assert!(recovered_release.shown.is_some() && !recovered_release.down
+            && recovered_release.armed.is_none());
+        let (_,new_down)=frame("recovered fresh down",retry,false,event(true),true,zero);
+        assert!(new_down.down && new_down.armed.is_some());
+        let (_,new_up)=frame("recovered fresh release once",retry,false,event(false),true,only_calibrate);
+        assert_eq!(new_up.consumed,Some(new_up.frame));
+        frame("recovered neutral",retry,false,vec![],true,zero);
+
+        let (_,exit_down)=frame("Retry down before leaving",retry,false,event(true),true,zero);
+        assert!(exit_down.down && exit_down.armed.is_some());
+        let (_,leaving)=frame("leaving, held without input",retry,true,vec![],false,zero);
+        assert!(leaving.down && leaving.shown.is_none() && leaving.armed.is_none());
+        let (_,exit_release)=frame("leaving old release",retry,true,event(false),false,zero);
+        assert!(!exit_release.down && exit_release.armed.is_none());
+    }
+
+    #[test]
     fn w53_gyro_wizard_calibrate_touch_rejects_reopened_scope_same_rect() {
         use client::pads::{GyroReportSource, GyroReportStamp};
         let pad = Device { id: "w53-gyro-contact".into(),
