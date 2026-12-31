@@ -384,13 +384,15 @@ impl SearchIme {
             self.preediting = false;
         }
 
-        let can_start_fresh = self.retired_boundary && current;
         let mut committed = String::new();
         let mut retire_boundary = false;
         let mut rearm_after_frame = false;
         events.retain(|event| {
             let Event::Ime(event) = event else { return true };
             fenced = true;
+            // Wayland zwp_text_input_v3 can coalesce the retired candidate's
+            // terminal event and the next fresh Preedit into one frame batch.
+            let can_start_fresh = (self.retired_boundary || retire_boundary) && current;
             match event {
                 ImeEvent::Preedit { text, .. } => {
                     if !text.is_empty() && !focused {
@@ -402,7 +404,7 @@ impl SearchIme {
                     retire_boundary |= focused && text.is_empty();
                 }
                 ImeEvent::Commit(text) => {
-                    let renewed = self.needs_new_preedit && can_start_fresh && self.preediting;
+                    let renewed = can_start_fresh && self.preediting;
                     if current && (!self.retired || renewed) {
                         committed.extend(text.chars().filter(|ch| {
                             !ch.is_control() && !matches!(*ch, '\u{2028}' | '\u{2029}')
@@ -4236,36 +4238,18 @@ impl Entry {
                 let grid_bottom = grid.bottom(cards.len());
                 let visible = grid.visible_slots(cards.len(), clip);
                 let current = bp.focus.current;
-                let anchor_at = |slot: usize| cards.get(slot)
-                    .and_then(|card| card.retained_grid_anchor(&self.visit, slot))
-                    .map(focus_id);
-                let anchor = current.filter(|_| browse).and_then(|id| {
-                    if self.visit.store_retry_key().is_some_and(|key| id == focus_id(FocusAnchor::Retry(key))) {
-                        // A controller backing up from the action below the
-                        // grid still has the last result row as its neighbour.
-                        return cards.len().checked_sub(1);
-                    }
-                    if id == top_search_id() || tabs.iter().any(|&tab| id == tab_focus_id(tab)) {
-                        return None;
-                    }
-                    // Routine inertial scrolling keeps even a deep, exact
-                    // anchor in O(1). Only explicit relocations search past
-                    // the window, and do not allocate offscreen geometry.
-                    if let Some(old) = self.ext.grid_focus.filter(|old| old.tab == self.ext.tab
-                        && focus_id(old.anchor) == id && anchor_at(old.slot) == Some(id))
-                    {
-                        return Some(old.slot);
-                    }
-                    if let Some(slot) = visible.clone().find(|slot| anchor_at(*slot) == Some(id)) {
-                        return Some(slot);
-                    }
-                    if current != before_reveal || grid_back.is_some()
-                        || friend_update != FriendGridUpdate::Unchanged || bp.focus.moved
-                    {
-                        return (0..cards.len()).find(|slot| anchor_at(*slot) == Some(id));
-                    }
-                    None
-                });
+                let anchor = search_grid_anchor(
+                    &cards,
+                    &self.visit,
+                    self.ext.tab,
+                    tabs,
+                    self.ext.grid_focus,
+                    visible.clone(),
+                    browse,
+                    current,
+                    current != before_reveal || grid_back.is_some()
+                        || friend_update != FriendGridUpdate::Unchanged || bp.focus.moved,
+                );
                 let slots = search_grid_slots(cards.len(), visible, browse, anchor);
                 for &slot in &slots {
                     let item = &cards[slot];
@@ -5061,6 +5045,54 @@ impl SearchGridMetrics {
     }
 }
 
+fn search_grid_anchor(
+    cards: &[UnifiedCard<'_>],
+    visit: &Visit,
+    tab: SearchTab,
+    tabs: &[SearchTab],
+    grid_focus: Option<GridFocusStamp>,
+    visible: std::ops::Range<usize>,
+    browse: bool,
+    current: Option<Id>,
+    allow_full_scan: bool,
+) -> Option<usize> {
+    let id = current.filter(|_| browse)?;
+    if visit.store_retry_key().is_some_and(|key| id == focus_id(FocusAnchor::Retry(key))) {
+        // A controller backing up from the action below the
+        // grid still has the last result row as its neighbour.
+        return cards.len().checked_sub(1);
+    }
+    if id == top_search_id() || tabs.iter().any(|&t| id == tab_focus_id(t)) {
+        return None;
+    }
+    let anchor_at = |slot: usize| cards.get(slot)
+        .and_then(|card| card.retained_grid_anchor(visit, slot))
+        .map(focus_id);
+    // Routine inertial scrolling keeps even a deep, exact
+    // anchor in O(1). Only explicit relocations search past
+    // the window, and do not allocate offscreen geometry.
+    if let Some(old) = grid_focus.filter(|old| old.tab == tab
+        && focus_id(old.anchor) == id && anchor_at(old.slot) == Some(id))
+    {
+        return Some(old.slot);
+    }
+    // Friend cards live in Visit's focus anchor instead of grid_focus; check
+    // their exact slot in O(1) and fall back to identity scan if shifted.
+    if let Some(prior @ FocusAnchor::Friend { slot, .. }) = visit.focus_anchor()
+        && focus_id(prior) == id
+    {
+        return if anchor_at(slot) == Some(id) {
+            Some(slot)
+        } else {
+            (0..cards.len()).find(|&s| anchor_at(s) == Some(id))
+        };
+    }
+    if let Some(slot) = visible.clone().find(|slot| anchor_at(*slot) == Some(id)) {
+        return Some(slot);
+    }
+    allow_full_scan.then(|| (0..cards.len()).find(|slot| anchor_at(*slot) == Some(id))).flatten()
+}
+
 fn search_grid_slots(
     count: usize, visible: std::ops::Range<usize>, browse: bool, anchor: Option<usize>,
 ) -> Vec<usize> {
@@ -5197,13 +5229,14 @@ fn re5_paint_store_link(
 
 fn re5_paint_art_title(p: &egui::Painter, art: Rect, title: &str, s: f32) {
     let inner = art.shrink(8.0 * s);
-    if !inner.is_positive() {
+    let clip = p.clip_rect().intersect(inner);
+    if !inner.is_positive() || !clip.is_positive() {
         return;
     }
     let title = title.trim();
     let text = if title.is_empty() { t!("Unknown game") } else { title };
     let ink = Color32::from_rgb(0xDC, 0xE1, 0xE8);
-    let label = p.with_clip_rect(inner);
+    let label = p.with_clip_rect(clip);
     let mut job = egui::text::LayoutJob::simple(
         text.to_owned(), w::font_semibold(14.0 * search_text_scale(p, s)), ink, (inner.width() - 4.0 * s).max(1.0),
     );
@@ -6292,6 +6325,206 @@ mod tests {
         assert_eq!(by_game[0].steam_id, 101);
 
         assert!(search_friends(&state, "   ").is_empty());
+    }
+
+    #[test]
+    fn w53_search_sparse_window_retains_offscreen_friend_anchor_across_scroll_and_late_store() {
+        let (mut visit, _owner) = w19_friend_visit(42);
+        let target_steam = 0x1_0000_0555_u64;
+        let namesake_steam = 0x2_0000_0555_u64;
+        let target_friend = w19_friend(target_steam);
+        let namesake_friend = w19_friend(namesake_steam);
+
+        let mut cards: Vec<UnifiedCard<'_>> = (1..=60)
+            .map(|id| UnifiedCard::Library { id, title: "synthetic", source: Source::Library })
+            .collect();
+        cards.push(UnifiedCard::Friend(&target_friend));
+        cards.push(UnifiedCard::Friend(&namesake_friend));
+        cards.extend((62..=100).map(|id| UnifiedCard::Library {
+            id,
+            title: "synthetic",
+            source: Source::Library,
+        }));
+
+        let target_key = visit.friend_key(target_steam).unwrap();
+        let initial_anchor = FocusAnchor::Friend { key: target_key, slot: 60 };
+        let target_id = focus_id(initial_anchor);
+        visit.remember_focus(initial_anchor);
+
+        let mut bp = BigPicture::default();
+        bp.open(Page::Search, 1.0);
+        bp.focus.current = Some(target_id);
+
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let clip = Rect::from_min_size(pos2(38.0, 96.0), vec2(1277.5, 300.0));
+        let grid = SearchGridMetrics::reference(38.0, 104.0, 1.0);
+        let visible = grid.visible_slots(cards.len(), clip);
+        assert!(!visible.contains(&60), "deep friend starts outside visible window");
+
+        // Frame 1: steady inertial/wheel scroll or Back smooth scroll where
+        // reconcile_friend_grid is Unchanged, bp.focus.moved is false, and
+        // grid_focus is None (Friend never writes painted_grid_focus).
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &cards), FriendGridUpdate::Unchanged);
+            assert!(!bp.focus.moved);
+            let anchor = search_grid_anchor(
+                &cards,
+                &visit,
+                SearchTab::All,
+                &SearchTab::ALL,
+                None,
+                visible.clone(),
+                true,
+                bp.focus.current,
+                false,
+            );
+            assert_eq!(anchor, Some(60));
+            let slots = search_grid_slots(cards.len(), visible.clone(), true, anchor);
+            assert!(slots.contains(&60) && slots.len() <= 70, "sparse upper bound: {}", slots.len());
+            let mut actual = None;
+            for &slot in &slots {
+                if let Some(card_anchor) = cards[slot].retained_grid_anchor(&visit, slot) {
+                    let fid = focus_id(card_anchor);
+                    let _ = bp.focus.item(ui, fid, grid.card(slot).container, clip, Place::Page);
+                    if bp.focus.current == Some(fid) {
+                        actual = Some(card_anchor);
+                    }
+                }
+            }
+            assert_eq!(actual, Some(initial_anchor));
+            assert_eq!(visit.reconcile_focus(actual, true), None);
+            assert_eq!(bp.focus.current, Some(target_id));
+            assert_eq!(visit.focus_anchor(), Some(initial_anchor));
+        });
+        textures.finish(&mut out);
+
+        // Frame 2: late Store results insert ahead of the friend, moving it
+        // from slot 60 to slot 68 while a namesake occupies slot 67.
+        let late_store: Vec<store::Item> = (1000..1008)
+            .map(|app_id| store::Item {
+                app_id,
+                name: format!("Late Store {app_id}"),
+                header: String::new(),
+                large: None,
+                price: Default::default(),
+                windows: false,
+            })
+            .collect();
+        let mut shifted_cards: Vec<UnifiedCard<'_>> = (1..=59)
+            .map(|id| UnifiedCard::Library { id, title: "synthetic", source: Source::Library })
+            .collect();
+        shifted_cards.extend(late_store.iter().map(UnifiedCard::Store));
+        shifted_cards.push(UnifiedCard::Friend(&namesake_friend)); // slot 67
+        shifted_cards.push(UnifiedCard::Friend(&target_friend));   // slot 68
+        shifted_cards.extend((62..=100).map(|id| UnifiedCard::Library {
+            id,
+            title: "synthetic",
+            source: Source::Library,
+        }));
+        let shifted_visible = grid.visible_slots(shifted_cards.len(), clip);
+        assert!(!shifted_visible.contains(&68));
+
+        let moved_anchor = FocusAnchor::Friend { key: target_key, slot: 68 };
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            // Even before allow_full_scan, FocusAnchor::Friend falls back to
+            // exact steam_id identity scan when the cached slot shifted.
+            assert_eq!(
+                search_grid_anchor(
+                    &shifted_cards,
+                    &visit,
+                    SearchTab::All,
+                    &SearchTab::ALL,
+                    None,
+                    shifted_visible.clone(),
+                    true,
+                    bp.focus.current,
+                    false,
+                ),
+                Some(68),
+            );
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &shifted_cards), FriendGridUpdate::Reveal);
+            let slots = search_grid_slots(shifted_cards.len(), shifted_visible.clone(), true, Some(68));
+            assert!(slots.contains(&68) && slots.len() <= 70, "sparse upper bound: {}", slots.len());
+            let mut actual = None;
+            for &slot in &slots {
+                if let Some(card_anchor) = shifted_cards[slot].retained_grid_anchor(&visit, slot) {
+                    let fid = focus_id(card_anchor);
+                    let _ = bp.focus.item(ui, fid, grid.card(slot).container, clip, Place::Page);
+                    if bp.focus.current == Some(fid) {
+                        actual = Some(card_anchor);
+                    }
+                }
+            }
+            assert_eq!(actual, Some(moved_anchor));
+            assert_eq!(visit.reconcile_focus(actual, true), None);
+            assert_eq!(visit.focus_anchor(), Some(moved_anchor));
+            assert_eq!(bp.focus.current, Some(target_id));
+        });
+        textures.finish(&mut out);
+
+        // Frame 3: next smooth-scroll frame uses O(1) fast path at slot 68.
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &shifted_cards), FriendGridUpdate::Unchanged);
+            assert!(!bp.focus.moved);
+            let anchor = search_grid_anchor(
+                &shifted_cards,
+                &visit,
+                SearchTab::All,
+                &SearchTab::ALL,
+                None,
+                shifted_visible.clone(),
+                true,
+                bp.focus.current,
+                false,
+            );
+            assert_eq!(anchor, Some(68));
+            let slots = search_grid_slots(shifted_cards.len(), shifted_visible.clone(), true, anchor);
+            assert!(slots.contains(&68) && slots.len() <= 70);
+            let mut actual = None;
+            for &slot in &slots {
+                if let Some(card_anchor) = shifted_cards[slot].retained_grid_anchor(&visit, slot) {
+                    let fid = focus_id(card_anchor);
+                    let _ = bp.focus.item(ui, fid, grid.card(slot).container, clip, Place::Page);
+                    if bp.focus.current == Some(fid) {
+                        actual = Some(card_anchor);
+                    }
+                }
+            }
+            assert_eq!(actual, Some(moved_anchor));
+            assert_eq!(visit.reconcile_focus(actual, true), None);
+            assert_eq!(bp.focus.current, Some(target_id));
+        });
+        textures.finish(&mut out);
+
+        // Frame 4: if all friends disappear, focus cleanly retires to the tab.
+        let no_friends: Vec<UnifiedCard<'_>> = (1..=80)
+            .map(|id| UnifiedCard::Library { id, title: "synthetic", source: Source::Library })
+            .collect();
+        let no_friend_visible = grid.visible_slots(no_friends.len(), clip);
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(clip), ..Default::default() }, |ui| {
+            bp.focus.begin(ui, None, false);
+            assert_eq!(reconcile_friend_grid(&mut bp, &visit, &no_friends), FriendGridUpdate::Unchanged);
+            assert_eq!(
+                search_grid_anchor(
+                    &no_friends,
+                    &visit,
+                    SearchTab::All,
+                    &SearchTab::ALL,
+                    None,
+                    no_friend_visible.clone(),
+                    true,
+                    bp.focus.current,
+                    false,
+                ),
+                None,
+            );
+            assert!(visit.reconcile_focus(None, true).is_some());
+        });
+        textures.finish(&mut out);
     }
 }
 
@@ -7608,6 +7841,230 @@ mod re5_search_geometry_tests {
         assert_eq!(txt, ["8+","5","2","\u{2014}","1"]);
         let txt=re5_count_text([Some(0),Some(0),Some(0),Some(0),Some(0)]);
         assert_eq!(txt, ["0","0","0","0","0"]);
+    }
+
+    #[test]
+    fn w53_search_art_title_stays_inside_partial_footer_and_osk_clip_at_100_to_150_percent() {
+        let ctx = search_paint_context();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1353.5, 761.5));
+        // Row 5 card geometry matching tb1d1.search.all (y=664, h=80.5; footer at y=719.5).
+        let art = Rect::from_min_size(pos2(38.0, 664.0), vec2(172.0, 80.5));
+        let inner = art.shrink(8.0);
+        let footer_clip = Rect::from_min_max(pos2(0.0, 96.0), pos2(1353.5, 719.5));
+        let osk_clip = Rect::from_min_max(pos2(0.0, 96.0), pos2(1353.5, 708.0));
+        let header_clip = Rect::from_min_max(pos2(0.0, 700.0), pos2(1353.5, 761.5));
+        let outside_clip = Rect::from_min_max(pos2(0.0, 96.0), pos2(1353.5, 670.0));
+        assert!(art.intersects(outside_clip) && !outside_clip.intersect(inner).is_positive());
+
+        let go_to_store = i18n::steam_loc("#GamepadHome_GoToStore");
+        let continue_store = t!("Load more").to_owned();
+        let cases: [(&str, bool); 5] = [
+            ("\u{65e0}\u{5c01}\u{9762}\u{8d85}\u{957f}\u{4e2d}\u{6587}\u{6e38}\u{620f}\u{6807}\u{9898}\u{6d4b}\u{8bd5}\u{661f}\u{6cb3}\u{6f2b}\u{6e38}\u{8005}\u{7279}\u{522b}\u{8c6a}\u{534e}\u{5178}\u{85cf}\u{7248}", false),
+            ("Titre exceptionnellement long de jeu sans couverture et raccourci non-Steam", false),
+            ("\u{041e}\u{0447}\u{0435}\u{043d}\u{044c} \u{0434}\u{043b}\u{0438}\u{043d}\u{043d}\u{043e}\u{0435} \u{043d}\u{0430}\u{0437}\u{0432}\u{0430}\u{043d}\u{0438}\u{0435} \u{0438}\u{0433}\u{0440}\u{044b} \u{0431}\u{0435}\u{0437} \u{043e}\u{0431}\u{043b}\u{043e}\u{0436}\u{043a}\u{0438} \u{0438} \u{044f}\u{0440}\u{043b}\u{044b}\u{043a}\u{0430} \u{0432} \u{0431}\u{0438}\u{0431}\u{043b}\u{0438}\u{043e}\u{0442}\u{0435}\u{043a}\u{0435}", false),
+            (go_to_store.as_str(), true),
+            (continue_store.as_str(), true),
+        ];
+
+        for text_pct in [100, 150] {
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&ctx, text_pct);
+            for (title, store_link) in cases {
+                // Record unclipped layout origin to verify partial clipping never causes jitter.
+                let mut unclipped = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(screen);
+                    if store_link {
+                        re5_paint_store_link(&p, art, title, 1.0, None);
+                    } else {
+                        re5_paint_art_title(&p, art, title, 1.0);
+                    }
+                });
+                let unclipped_pos = textures.with_frame(&mut unclipped, |_, output| {
+                    output.shapes.iter().find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == title.trim() => Some(text.pos),
+                        _ => None,
+                    }).expect("unclipped title shape")
+                });
+
+                for viewport_clip in [footer_clip, osk_clip, header_clip] {
+                    let expected_clip = viewport_clip.intersect(inner);
+                    assert!(expected_clip.is_positive());
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let p = ui.painter().with_clip_rect(viewport_clip);
+                        if store_link {
+                            re5_paint_store_link(&p, art, title, 1.0, None);
+                        } else {
+                            re5_paint_art_title(&p, art, title, 1.0);
+                        }
+                    });
+                    textures.with_frame(&mut out, |frame, output| {
+                        let mut saw_text = false;
+                        for shape in &output.shapes {
+                            if let egui::Shape::Text(text) = &shape.shape {
+                                saw_text = true;
+                                assert_eq!(text.galley.job.text, title.trim());
+                                assert_eq!(shape.clip_rect, expected_clip, "text_pct={text_pct}");
+                                assert!(viewport_clip.expand(0.01).contains_rect(shape.clip_rect));
+                                assert_eq!(text.pos, unclipped_pos, "centering must stay anchored to inner");
+                            }
+                        }
+                        assert!(saw_text, "expected partially visible title for {title}");
+
+                        let mut saw_lit_glyph_pixel = false;
+                        for entry in ctx.tessellate(output.shapes.clone(), output.pixels_per_point) {
+                            assert!(
+                                viewport_clip.expand(0.01).contains_rect(entry.clip_rect),
+                                "tessellated primitive clip {:?} escaped viewport {:?}",
+                                entry.clip_rect,
+                                viewport_clip,
+                            );
+                            if entry.clip_rect == expected_clip
+                                && let egui::epaint::Primitive::Mesh(mesh) = entry.primitive
+                            {
+                                let img = frame.image(mesh.texture_id).expect("live font atlas texture");
+                                let [w, h] = img.size;
+                                assert!(w > 0 && h > 0 && !img.pixels.is_empty());
+                                for tri in mesh.indices.chunks_exact(3) {
+                                    let verts = [
+                                        mesh.vertices[tri[0] as usize],
+                                        mesh.vertices[tri[1] as usize],
+                                        mesh.vertices[tri[2] as usize],
+                                    ];
+                                    let tri_rect = Rect::from_points(&[verts[0].pos, verts[1].pos, verts[2].pos]);
+                                    if !tri_rect.intersects(entry.clip_rect) {
+                                        continue;
+                                    }
+                                    let uv_min = pos2(
+                                        verts[0].uv.x.min(verts[1].uv.x).min(verts[2].uv.x),
+                                        verts[0].uv.y.min(verts[1].uv.y).min(verts[2].uv.y),
+                                    );
+                                    let uv_max = pos2(
+                                        verts[0].uv.x.max(verts[1].uv.x).max(verts[2].uv.x),
+                                        verts[0].uv.y.max(verts[1].uv.y).max(verts[2].uv.y),
+                                    );
+                                    let x0 = ((uv_min.x * w as f32).floor() as isize).clamp(0, w as isize - 1) as usize;
+                                    let x1 = ((uv_max.x * w as f32).ceil() as isize).clamp(0, w as isize - 1) as usize;
+                                    let y0 = ((uv_min.y * h as f32).floor() as isize).clamp(0, h as isize - 1) as usize;
+                                    let y1 = ((uv_max.y * h as f32).ceil() as isize).clamp(0, h as isize - 1) as usize;
+                                    for py in y0..=y1 {
+                                        for px in x0..=x1 {
+                                            if img.pixels[py * w + px].a() > 0 {
+                                                saw_lit_glyph_pixel = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        assert!(
+                            saw_lit_glyph_pixel,
+                            "clipped text mesh must carry visible atlas pixels inside {:?}",
+                            expected_clip,
+                        );
+                    });
+                }
+
+                // When art intersects viewport_clip but inner is completely outside,
+                // re5_paint_art_title must early-return and emit zero Text shapes.
+                let mut hidden = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let p = ui.painter().with_clip_rect(outside_clip);
+                    if store_link {
+                        re5_paint_store_link(&p, art, title, 1.0, None);
+                    } else {
+                        re5_paint_art_title(&p, art, title, 1.0);
+                    }
+                });
+                textures.with_frame(&mut hidden, |_, output| {
+                    assert!(!output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(_))));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn w53_search_ime_coalesced_boundary_and_fresh_preedit_commits_without_leaking_stale_terminal() {
+        use egui::{Event, ImeEvent};
+        let base = SearchImeScope {
+            visit: 11,
+            account: 42,
+            session: (3, 7),
+            language: "schinese",
+            edit_epoch: 5,
+        };
+        let preedit = |s: &str| Event::Ime(ImeEvent::Preedit { text: s.into(), active_range_chars: None });
+        let commit = |s: &str| Event::Ime(ImeEvent::Commit(s.into()));
+
+        #[derive(Clone, Copy)]
+        enum Trigger { BackCancel, ExplicitReplace, TabSwitch }
+
+        let retire = |trigger: Trigger| -> (SearchIme, SearchImeScope) {
+            let mut ime = SearchIme::default();
+            ime.take(base, 0, true, &mut vec![]);
+            assert_eq!(ime.take(base, 1, true, &mut vec![preedit("ni")]), (String::new(), true));
+            assert!(ime.preediting);
+            match trigger {
+                Trigger::BackCancel => {
+                    assert!(ime.cancel_candidate_on_back(base, 2, false));
+                    assert_eq!(ime.take(base, 2, true, &mut vec![]), (String::new(), true));
+                    (ime, base)
+                }
+                Trigger::ExplicitReplace => {
+                    let next = SearchImeScope { edit_epoch: base.edit_epoch + 1, ..base };
+                    ime.retire_explicit_replacement(2);
+                    assert_eq!(ime.take(next, 2, true, &mut vec![]), (String::new(), true));
+                    (ime, next)
+                }
+                Trigger::TabSwitch => {
+                    ime.leave_tab();
+                    assert_eq!(ime.take(base, 2, true, &mut vec![]), (String::new(), true));
+                    (ime, base)
+                }
+            }
+        };
+
+        for trigger in [Trigger::BackCancel, Trigger::ExplicitReplace, Trigger::TabSwitch] {
+            // 1. Coalesced Preedit("") + fresh Preedit("wo") in one frame, then Commit("我") next frame.
+            let (mut ime, scope) = retire(trigger);
+            assert_eq!(
+                ime.take(scope, 3, true, &mut vec![preedit(""), preedit("wo")]),
+                (String::new(), true),
+            );
+            assert!(ime.preediting, "fresh preedit after same-frame boundary must arm");
+            assert_eq!(
+                ime.take(scope, 4, true, &mut vec![commit("\u{6211}")]),
+                ("\u{6211}".into(), true),
+            );
+
+            // 2. Coalesced Disabled + fresh Preedit("wo") + Commit("我") in one frame.
+            let (mut ime, scope) = retire(trigger);
+            assert_eq!(
+                ime.take(scope, 3, true, &mut vec![Event::Ime(ImeEvent::Disabled), preedit("wo"), commit("\u{6211}")]),
+                ("\u{6211}".into(), true),
+            );
+
+            // 3. Coalesced stale Commit("旧") + fresh Preedit("wo") + Commit("我"):
+            // stale terminal is dropped while the fresh candidate commits.
+            let (mut ime, scope) = retire(trigger);
+            assert_eq!(
+                ime.take(scope, 3, true, &mut vec![commit("\u{65e7}"), preedit("wo"), commit("\u{6211}")]),
+                ("\u{6211}".into(), true),
+            );
+
+            // 4. Stale Commit / duplicate terminal WITHOUT a fresh non-empty Preedit
+            // must still be rejected.
+            for stale_batch in [
+                vec![preedit(""), commit("\u{65e7}")],
+                vec![Event::Ime(ImeEvent::Disabled), commit("\u{65e7}")],
+                vec![commit("\u{65e7}1"), commit("\u{65e7}2")],
+                vec![preedit("echo"), commit("\u{65e7}")],
+            ] {
+                let (mut ime, scope) = retire(trigger);
+                let mut batch = stale_batch;
+                assert_eq!(ime.take(scope, 3, true, &mut batch), (String::new(), true));
+                assert!(batch.is_empty());
+                assert!(!ime.preediting);
+            }
+        }
     }
 }
 
