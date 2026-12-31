@@ -5404,31 +5404,178 @@ mod row_renderer {
         crate::test_textures::finish_frame(&ctx, &mut out);
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum AudioContact {
+        Mouse,
+        Touch(egui::TouchDeviceId, egui::TouchId),
+    }
+
     #[derive(Clone)]
     struct AudioPointerLease<T> {
         id: Id,
         state: T,
         hitbox: Rect,
+        contact: AudioContact,
         last_frame: u64,
+    }
+
+    struct AudioPointerTrace {
+        contact: AudioContact,
+        began: bool,
+        end: Option<egui::Pos2>,
+    }
+
+    fn audio_pointer_trace(
+        events: &[egui::Event], prior: Option<AudioContact>, hitbox: Rect,
+    ) -> Option<AudioPointerTrace> {
+        use egui::{Event, PointerButton, TouchPhase};
+        let native = matches!(prior, Some(AudioContact::Touch(..)))
+            || events.iter().any(|e| matches!(e, Event::Touch { .. }));
+        if native && prior == Some(AudioContact::Mouse) {
+            return None;
+        }
+        let mut contact = prior;
+        let mut began = false;
+        let mut end = None;
+        let mut primary_down = false;
+        let mut primary_up = false;
+        for event in events {
+            match *event {
+                Event::WindowFocused(false) => return None,
+                Event::PointerGone if contact.is_some() && end.is_none() && !primary_up => return None,
+                Event::PointerButton { button: PointerButton::Primary, pressed, pos, .. } => {
+                    if !hitbox.contains(pos) {
+                        return None;
+                    }
+                    if pressed {
+                        if prior.is_some() || primary_down || primary_up {
+                            return None;
+                        }
+                        primary_down = true;
+                        if !native {
+                            contact = Some(AudioContact::Mouse);
+                            began = true;
+                        }
+                    } else {
+                        if primary_up {
+                            return None;
+                        }
+                        primary_up = true;
+                        if !native {
+                            if contact != Some(AudioContact::Mouse) {
+                                return None;
+                            }
+                            end = Some(pos);
+                        }
+                    }
+                }
+                // Native Touch provides the authoritative order and identity.
+                // Its accompanying PointerMoved samples are projections, not
+                // evidence that a different contact owns this drag.
+                Event::Touch { device_id, id, phase, pos, .. } => {
+                    if !hitbox.contains(pos) || end.is_some() {
+                        return None;
+                    }
+                    let observed = AudioContact::Touch(device_id, id);
+                    match phase {
+                        TouchPhase::Start if contact.is_none() => {
+                            contact = Some(observed);
+                            began = true;
+                        }
+                        TouchPhase::Move if contact == Some(observed) => {}
+                        TouchPhase::End if contact == Some(observed) => end = Some(pos),
+                        _ => return None,
+                    }
+                }
+                Event::PointerMoved(pos) if !native && contact.is_some()
+                    && end.is_none() && !hitbox.contains(pos) => return None,
+                _ => {}
+            }
+        }
+        // Do not accept a native end as a projected release of another contact,
+        // or a projected release with no end from the leased finger.
+        if native && (began != primary_down || end.is_some() != primary_up) {
+            return None;
+        }
+        Some(AudioPointerTrace { contact: contact?, began, end })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn audio_pointer_release<T: Clone + PartialEq>(
         slot: &mut Option<AudioPointerLease<T>>, id: Id, state: &T, hitbox: Rect,
         frame: u64, visible: bool, in_track: bool, pressed: bool, down: bool, released: bool,
-    ) -> bool {
-        if pressed && visible && in_track {
-            *slot = Some(AudioPointerLease { id, state: state.clone(), hitbox, last_frame: frame });
+        events: &[egui::Event],
+    ) -> Option<egui::Pos2> {
+        let prior = slot.as_ref().filter(|lease| lease.id == id && lease.state == *state
+            && lease.hitbox == hitbox && frame.wrapping_sub(lease.last_frame) <= 1
+            && !(pressed && lease.last_frame == frame)).map(|lease| lease.contact);
+        let trace = audio_pointer_trace(events, prior, hitbox);
+        if pressed && visible && in_track && let Some(trace) = trace.as_ref().filter(|p| p.began) {
+            *slot = Some(AudioPointerLease {
+                id, state: state.clone(), hitbox, contact: trace.contact, last_frame: frame,
+            });
         }
-        let Some(lease) = slot.as_mut().filter(|lease| lease.id == id) else { return false; };
-        let valid = visible && in_track && lease.state == *state && lease.hitbox == hitbox
+        let lease = slot.as_mut().filter(|lease| lease.id == id)?;
+        let valid = visible && in_track && trace.as_ref().is_some_and(|p| p.contact == lease.contact)
+            && lease.state == *state && lease.hitbox == hitbox
             && frame.wrapping_sub(lease.last_frame) <= 1;
         if !valid || released || !down {
             *slot = None;
-            return valid && released;
+            return if valid && released { trace.and_then(|p| p.end) } else { None };
         }
         lease.last_frame = frame;
-        false
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audio_rail_pointer_pick(
+        ui: &Ui, id: Id, visit: (u64, u64), audio: &system::AudioSliderView,
+        touch: Rect, span: Rect, allowed: bool, accessible: String,
+    ) -> (Option<ChoiceChange>, bool, bool) {
+        let ctx = ui.ctx();
+        let viewport = ctx.viewport_id();
+        let drag_id = Id::new(("w13-settings-audio-pointer", viewport));
+        let lease_id = id.with(visit);
+        let frame = ctx.cumulative_frame_nr();
+        let response = touch.is_positive().then(|| ui.interact(
+            touch, id.with("w13-audio-track"), egui::Sense::click_and_drag(),
+        ));
+        let pointed = response.as_ref().is_some_and(|response| response.contains_pointer());
+        type Lease = AudioPointerLease<(system::AudioSliderView, Rect)>;
+        let mut slot = ctx.data(|data| data.get_temp::<Lease>(drag_id));
+        let (position, down, released) = ui.input(|input| {
+            let pointer = &input.pointer;
+            let pressed = pointer.primary_pressed();
+            let down = pointer.primary_down();
+            let released = pointer.primary_released();
+            let in_track = pointer.interact_pos().is_some_and(|pos| touch.contains(pos))
+                && (!pressed || pointed);
+            let position = audio_pointer_release(&mut slot, lease_id, &(audio.clone(), span),
+                touch, frame, allowed, in_track, pressed, down, released, &input.events);
+            (position, down, released)
+        });
+        ctx.data_mut(|data| {
+            if let Some(slot) = slot { data.insert_temp(drag_id, slot); }
+            else { data.remove::<Lease>(drag_id); }
+        });
+        if let Some(response) = response {
+            response.on_hover_text(accessible);
+        }
+        let change = if let (Some(pos), Some(pct)) = (position, audio.percent)
+            && allowed && span.width() > 0.0
+        {
+            let desired = (((pos.x-span.left())/span.width()).clamp(0., 1.)
+                * f32::from(audio.maximum)).round() as u8;
+            (desired != pct).then_some(ChoiceChange::Pick(usize::from(desired)))
+        } else { None };
+        (change, down, released)
+    }
+
+    #[cfg(test)]
+    fn audio_test_mouse_edge(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        }
     }
 
     #[test]
@@ -5436,8 +5583,14 @@ mod row_renderer {
         let id = Id::new("audio-test");
         let r = Rect::from_min_size(pos2(10., 20.), vec2(130., 35.));
         let mut slot = None;
-        let handle = |slot: &mut Option<AudioPointerLease<u32>>, state, frame, visible, inside, down, release|
-            audio_pointer_release(slot, id, &state, r, frame, visible, inside, down && frame == 1, down, release);
+        let handle = |slot: &mut Option<AudioPointerLease<u32>>, state, frame, visible, inside, down, release| {
+            let pressed = down && frame == 1;
+            let p = if inside { r.center() } else { pos2(r.right() + 1.0, r.center().y) };
+            let event = if pressed || release { audio_test_mouse_edge(p, pressed) }
+                else { egui::Event::PointerMoved(p) };
+            audio_pointer_release(slot, id, &state, r, frame, visible, inside, pressed, down,
+                release, &[event]).is_some()
+        };
         assert!(!handle(&mut slot, 81, 1, true, false, true, false));
         assert!(!handle(&mut slot, 81, 2, true, true, false, true)); // initial press outside
         assert!(!handle(&mut slot, 81, 1, true, true, true, false));
@@ -5626,9 +5779,12 @@ mod row_renderer {
         assert_eq!(before.target, muted.target);
         assert_eq!(before.percent, muted.percent);
         assert!(muted.enabled);
-        assert!(!audio_pointer_release(&mut slot, id, &before, rect, 1, true, true, true, true, false));
-        assert!(!audio_pointer_release(&mut slot, id, &muted, rect, 2, true, true, false, true, false));
-        assert!(!audio_pointer_release(&mut slot, id, &before, rect, 3, true, true, false, false, true));
+        assert!(audio_pointer_release(&mut slot, id, &before, rect, 1, true, true, true, true,
+            false, &[audio_test_mouse_edge(rect.center(), true)]).is_none());
+        assert!(audio_pointer_release(&mut slot, id, &muted, rect, 2, true, true, false, true,
+            false, &[]).is_none());
+        assert!(audio_pointer_release(&mut slot, id, &before, rect, 3, true, true, false, false,
+            true, &[audio_test_mouse_edge(rect.center(), false)]).is_none());
         let _ = witness(Some(true));
         for key_edge in [false, true] {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -5647,6 +5803,166 @@ mod row_renderer {
         let unknown = witness(None);
         assert!(!unknown.enabled && unknown.mute.is_none());
     }
+
+    #[test]
+    fn w53_m35g_native_audio_retires_coalesced_lane_exit_until_fresh_press() {
+        use egui::{Event, TouchDeviceId, TouchId, TouchPhase};
+        const CHILD: &str = "AURORA_W53_M35G_AUDIO_RAIL_FIXTURE";
+        const DONE: &str = "w53-m35g-audio-rail-finished";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", thread.name().unwrap(), "--nocapture", "--skip", "--demo",
+                    "--skip", "--no-local", "--skip", "--no-auto-login"])
+                .env(CHILD, "1").env("RUST_MIN_STACK", "8388608").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE),
+                "{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        let _profile = client::store::begin_demo_preview(std::env::args_os()).unwrap().expect("isolated profile");
+        store::disable_for_preview().unwrap();
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = crate::app::SteamApp::new(&cc, None);
+        assert!(app.demo);
+        app.prefs.bigpicture_instant_menus = true;
+        let mut now = 1.0;
+        for (scale, dpr, lang) in [(1.0, 1.25, i18n::Lang::English),
+            (1.5, 1.42, i18n::Lang::SimplifiedChinese)]
+        {
+            i18n::set_language(lang);
+            ctx.set_pixels_per_point(dpr);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(388.0, 220.0));
+            let area = Rect::from_min_max(pos2(70.0, 18.0), pos2(376.0, 206.0));
+            for mic in [false, true] {
+                for native_touch in [false, true] {
+                    let key = if mic { "audio-mic-gain" } else { "audio-master-volume" };
+                    let row = Id::unique(("bp-set-row", AUDIO, key));
+                    let mut bp = BigPicture::default();
+                    bp.open_settings_at(AUDIO, now);
+                    apply_live_skin_with_path(&ctx, &mut bp.settings, ActiveSkin::SteamGameMode, None);
+                    bp.sync_skin_with_ctx(&ctx);
+                    let mut frame = |events, covered: bool, available: bool, revisit: bool, mute: bool| {
+                        now += 1.0 / 60.0;
+                        if revisit {
+                            bp.open_settings_at(DISPLAY, now - 0.001);
+                            bp.open_settings_at(AUDIO, now);
+                        }
+                        let mut result = (None, None, false, false);
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen),
+                            focused: true, time: Some(now), events, ..Default::default() }, |ui| {
+                            let mut actions = Vec::new();
+                            let mut f = Frame { app: &mut app, actions: &mut actions,
+                                t: ui::Theme::default(), s: scale, view: screen, pad: 24.0,
+                                now, x: false, y: false, lt: false, rt: false, lb: false, rb: false,
+                                start: false, stick_scroll: 0.0 };
+                            bp.focus.begin(ui, None, false);
+                            let fixture = system::rail_fixture(ui.ctx(), mic,
+                                available.then_some(60), Some(mute), available);
+                            let render = SettingsRowPass {
+                                area, rows_top: area.top(), x: area.left(), width: area.width(),
+                                header_scrolls: false, reduced_motion: true, steam_skin: true,
+                                steam_launcher: true, launcher_page_scale: Some(scale), reference: None,
+                                gap_style: None, gap_group: None, gap2: false, gap2_system: false,
+                                gap7_screen: false, gap8_downloads: false, gap1b_cards: false,
+                                gap19_security: false, download_unit: None, controller_inventory: false,
+                                visible_controller_cards: 0, gap18_inventory: false, gap18_advanced: false,
+                                security_grouped: false, security_more_open: false, security_more_id: Id::NULL,
+                                skin_overlay: covered, dir: None,
+                            };
+                            let body = dropdowns::W21BodyInput { native: true, active: !covered,
+                                scrolling: false, direction: None, clip: area.intersect(ui.clip_rect()),
+                                reveal: std::cell::Cell::new(None) };
+                            let painted = render.render(&mut bp, ui, &mut f, vec![fixture], &body);
+                            let stamp = ui.ctx().data(|data| data.get_temp::<super::SettingsAudioFooterStamp>(
+                                super::settings_audio_footer_key(row)));
+                            let (pick, other_step) = match painted.picked_step {
+                                Some((_, ChoiceChange::Pick(value))) => (Some(value), false),
+                                None => (None, false),
+                                _ => (None, true),
+                            };
+                            // Observe the real submitted choice, never dispatch any audio write.
+                            result = (pick, stamp, painted.picked.is_some() || other_step, !f.actions.is_empty());
+                            let rail = nav_id(AUDIO);
+                            bp.focus.end(&[rail], rail);
+                        });
+                        textures.finish(&mut out);
+                        assert!(!result.2 && !result.3);
+                        result
+                    };
+                    let touch = |id, phase, pos| Event::Touch {
+                        device_id: TouchDeviceId(1), id: TouchId(id), phase, pos, force: None,
+                    };
+                    let press = |pos| {
+                        let mut events = vec![Event::PointerMoved(pos), audio_test_mouse_edge(pos, true)];
+                        if native_touch { events.push(touch(1, TouchPhase::Start, pos)); }
+                        events
+                    };
+                    let finish = |pos| {
+                        let mut events = vec![audio_test_mouse_edge(pos, false)];
+                        if native_touch {
+                            events.extend([touch(1, TouchPhase::End, pos), Event::PointerGone]);
+                        }
+                        events
+                    };
+                    let move_to = |pos| if native_touch {
+                        vec![Event::PointerMoved(pos), touch(1, TouchPhase::Move, pos)]
+                    } else { vec![Event::PointerMoved(pos)] };
+                    frame(Vec::new(), false, true, false, false);
+                    let stamp = frame(Vec::new(), false, true, false, false).1.expect("actual Audio rail");
+                    assert!(stamp.clip.contains_rect(stamp.track));
+                    let u = steam_settings_control_scale(scale, true);
+                    let span = primitives::compute_sp_slider_geometry(stamp.track, 0.6, u).track;
+                    assert!(stamp.track.contains_rect(span) && stamp.track.width() > span.width());
+                    let inside = span.center();
+                    let outside = pos2(stamp.track.right() + 3.0, inside.y);
+                    let low = pos2(span.left(), inside.y);
+                    let high = pos2(span.right(), inside.y);
+                    for reason in 0..7 {
+                        assert_eq!(frame(press(inside), false, true, false, false).0, None);
+                        match reason {
+                            0 => {
+                                // Only the touch batch deliberately omits the outside
+                                // projected mouse point; the native contact must win.
+                                let events = if native_touch {
+                                    vec![touch(1, TouchPhase::Move, outside), Event::PointerMoved(inside),
+                                        touch(1, TouchPhase::Move, inside)]
+                                } else {
+                                    vec![Event::PointerMoved(outside), Event::PointerMoved(inside)]
+                                };
+                                assert_eq!(frame(events, false, true, false, false).0, None);
+                            }
+                            1 => {
+                                assert_eq!(frame(move_to(outside), false, true, false, false).0, None);
+                                assert_eq!(frame(move_to(inside), false, true, false, false).0, None);
+                            }
+                            2 => { frame(Vec::new(), true, true, false, false); }
+                            3 => { frame(Vec::new(), false, false, false, false); }
+                            4 => { frame(Vec::new(), false, true, true, false); }
+                            5 => { frame(Vec::new(), false, true, false, true); }
+                            _ => {
+                                let events = if native_touch {
+                                    vec![touch(2, TouchPhase::Move, inside)]
+                                } else { vec![Event::PointerGone] };
+                                frame(events, false, true, false, false);
+                            }
+                        }
+                        assert_eq!(frame(finish(high), false, true, false, false).0, None,
+                            "retired gesture {reason}, mic={mic}, touch={native_touch}, scale={scale}");
+                    }
+                    for (end, expected) in [(low, 0), (high, 100)] {
+                        assert_eq!(frame(press(inside), false, true, false, false).0, None);
+                        assert_eq!(frame(move_to(end), false, true, false, false).0, None);
+                        assert_eq!(frame(finish(end), false, true, false, false).0, Some(expected));
+                        assert_eq!(frame(Vec::new(), false, true, false, false).0, None);
+                    }
+                }
+            }
+        }
+        println!("{DONE}");
+    }
+
 
     fn paint_audio_mic(p: &egui::Painter, c: egui::Pos2, u: f32, ink: Color32) {
         let stroke = egui::Stroke::new(1.5 * u, ink);
@@ -7936,32 +8252,11 @@ mod row_renderer {
                             );
                             super::publish_audio_footer(child.ctx(), id, bp.page_focus_epoch,
                                 bp.page_since.to_bits(), track, actual_clip, steps);
-                            let (pos, pressed, down, released) = child.input(|i| (
-                                i.pointer.interact_pos(), i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released(),
-                            ));
-                            let response = touch.is_positive().then(|| child.interact(
-                                touch, id.with("w13-audio-track"), egui::Sense::click_and_drag(),
-                            ));
-                            let in_track = pos.is_some_and(|pos| touch.contains(pos))
-                                && (!pressed || response.as_ref().is_some_and(|r| r.contains_pointer()));
-                            if let Some(response) = response {
-                                response.on_hover_text(readout.accessible);
-                            }
-                            let drag_id = Id::new("w13-settings-audio-pointer");
-                            let frame = child.ctx().cumulative_frame_nr();
-                            let commit = child.ctx().data_mut(|data| {
-                                let mut slot = data.get_temp::<AudioPointerLease<system::AudioSliderView>>(drag_id);
-                                let apply = audio_pointer_release(&mut slot, id, &audio, touch, frame,
-                                    allowed, in_track, pressed, down, released);
-                                if let Some(slot) = slot { data.insert_temp(drag_id, slot); }
-                                else { data.remove::<AudioPointerLease<system::AudioSliderView>>(drag_id); }
-                                apply
-                            });
-                            let change = if allowed && commit
-                                && let (Some(pos), Some(pct)) = (pos, audio.percent) && span.width() > 0.0 {
-                                let desired = (((pos.x-span.left())/span.width()).clamp(0., 1.)
-                                    * f32::from(audio.maximum)).round() as u8;
-                                (desired != pct).then_some(ChoiceChange::Pick(usize::from(desired)))
+                            let (pointer_pick, down, released) = audio_rail_pointer_pick(&child, id,
+                                (bp.page_focus_epoch, bp.page_since.to_bits()), &audio, touch, span,
+                                allowed, readout.accessible);
+                            let change = if pointer_pick.is_some() {
+                                pointer_pick
                             } else if audio.enabled && !skin_overlay && child.is_enabled()
                                 && (body_input.native || allowed) {
                                 let pending = bp.settings.pending_step.filter(|(target, delta)| *target == id
