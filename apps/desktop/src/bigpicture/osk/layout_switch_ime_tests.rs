@@ -538,3 +538,66 @@ fn w53_pinyin_narrow_preedit_keeps_edit_tail_and_limit_receipt() {
         assert_eq!(state.activity_selection_range(&draft), Some(1..5));
     }
 }
+
+
+#[test]
+fn w53_toggle_lang_multipass_fences_double_flip_and_same_frame_rt() {
+    use OskInputLanguage::{EnUsQwerty as En, FrFrAzerty as Fr, ZhCnPinyin as Zh};
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+    let globe = Id::unique(("bp-osk-k", 4usize, 1usize));
+    for (scale, pct) in [(1.0, 100), (1.42, 142), (1.5, 150)] {
+        for cycle in [vec![Zh, En], vec![Zh, En, Fr]] {
+            let ctx = m5_steam_context();
+            let mut textures = crate::test_textures::FrameTextures::default();
+            let mut state = w41_steam_fixture();
+            state.allow_pinyin(true);
+            state.apply_preferences(OskPreferences {
+                enabled_languages: cycle.clone(), current_layout: Some(Zh), scale_pct: pct,
+                ..Default::default()
+            });
+            state.sync_target(Id::unique("w53-multipass-owner"), "甲\n乙");
+            let mut tick = |state: &mut OskState, now, activate: bool, discard: bool| {
+                let mut passes = 0usize;
+                let mut actions = Vec::new();
+                let mut views = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(now), ..Default::default()
+                }, |ui| {
+                    state.set_confirm_down(activate);
+                    actions.extend(draw_overlay(state, ui, &Theme::default(), scale, screen, now, "Done",
+                        OskInput { confirm: activate, rt: activate, ..Default::default() }));
+                    views.push((state.current_language(), state.globe_switch.as_ref().map(|r| (r.from, r.to))));
+                    passes += 1;
+                    if discard && passes == 1 { ui.ctx().request_discard("w53 candidate bar reflow"); }
+                });
+                textures.finish(&mut output);
+                (passes, actions, views)
+            };
+            tick(&mut state, 1.0, false, false);
+            tick(&mut state, 1.2, false, false);
+            let mut now = 1.5;
+            for (from, to) in cycle.iter().copied().zip(cycle.iter().copied().cycle().skip(1)) {
+                state.focus.current = Some(globe);
+                let (passes, actions, views) = tick(&mut state, now, true, true);
+                assert!(passes >= 2, "discard must exercise a real second pass");
+                assert!(actions.is_empty(), "RT cannot submit on the replacement matrix: {actions:?}");
+                assert!(views.iter().all(|v| *v == (to, Some((from, to)))), "{views:?}");
+                // take_globe_switch still rejects consumption on a different pass.
+                let mut confirmed = state.prefs.clone();
+                confirmed.current_layout = Some(to);
+                state.accept_globe_confirmation(confirmed);
+                tick(&mut state, now + 0.08, false, false);
+                now += 0.2;
+            }
+            assert_eq!(state.current_language(), Zh);
+            preedit(&mut state, "shi");
+            tick(&mut state, now, false, false);
+            assert!(state.composing());
+            state.focus.current = Some(globe);
+            let (passes, actions, views) = tick(&mut state, now + 0.1, true, true);
+            assert!(passes >= 2 && actions.is_empty(), "{passes} {actions:?}");
+            assert!(views.iter().all(|v| *v == (En, None)), "preedit retires durable writes: {views:?}");
+            assert!(!state.composing());
+        }
+    }
+}

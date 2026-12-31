@@ -514,7 +514,39 @@ pub(in crate::bigpicture) fn keyboard_input(bp: &mut BigPicture, f: &Frame, ctx:
 
 fn edit_physical_draft(
     state: &mut osk::OskState, text: &mut String, ctx: &egui::Context, chinese_ui: bool,
-) {
+) -> bool {
+    // Validate the original literal, not the sanitized single-line text. A
+    // rejected frame must not change selection, spelling, caret or hit Save.
+    let rejected = ctx.input(|i| {
+        // Raw controls are never repairable. For literal-only input, also
+        // enforce the combined size before replacing the selection. A real
+        // editing shortcut (e.g. Ctrl+A then Paste in the same packet) can
+        // alter the available room; its ordinary final-size guard still runs.
+        let mut chars = if state.selected_all { 0 } else { text.chars().count() };
+        let mut bytes = if state.selected_all { 0 } else { text.len() };
+        let mut simple = true;
+        let mut literal = false;
+        for event in &i.events {
+            match event {
+                egui::Event::Text(s) | egui::Event::Paste(s) => {
+                    if !valid_phrase(s) { return true; }
+                    literal = true;
+                    chars = chars.saturating_add(s.chars().count());
+                    bytes = bytes.saturating_add(s.len());
+                }
+                egui::Event::Cut | egui::Event::Key { pressed: true, .. } => simple = false,
+                _ => {}
+            }
+        }
+        literal && simple && (chars > MAX_CHARS || bytes > MAX_BYTES)
+    });
+    if rejected {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut
+            | egui::Event::Key { pressed:true, .. })));
+        state.reserve_physical_draft_frame(ctx);
+        return true;
+    }
     // The shared editor drains accepted events. Count only that receipt:
     // a Pinyin correction can change candidates without changing text.
     let events = ctx.input(|input| input.events.len());
@@ -524,6 +556,7 @@ fn edit_physical_draft(
         // and other soft presses before they can compose or publish.
         state.reserve_physical_draft_frame(ctx);
     }
+    false
 }
 
 // Native commits are already literal. Do not feed them to the local
@@ -1140,8 +1173,13 @@ pub(in crate::bigpicture) fn draw_editor(bp: &mut BigPicture, ui: &Ui, f: &mut F
     }
     // Ordinary physical Text retains the pre-existing local Pinyin path.
     if can_input && !draft.native_ime.composing() && !rejected_native {
-        edit_physical_draft(&mut state, &mut draft.text, ctx,
-            i18n::language() == i18n::Lang::SimplifiedChinese);
+        let chinese = i18n::language() == i18n::Lang::SimplifiedChinese;
+        if edit_physical_draft(&mut state, &mut draft.text, ctx, chinese) {
+            // Do not include the rejected private phrase in feedback.
+            let message = if chinese { "快捷回复限单行，最多 256 个字符。" }
+                else { "Use a single line of up to 256 characters." };
+            f.actions.push(Action::Toast(message.into()));
+        }
     }
     // Reserve the same live context geometry the actual OSK will use,
     // including custom top docking and Pinyin candidates. Captured paint
@@ -1264,7 +1302,7 @@ mod tests {
     use super::*;
 
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange }
+    enum QuickChatCase { Native, Preview, HotSwitch, ScopeChange, PhysicalLiteral }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum QuickChatStep { Open, Paint, Back, ForceCancel, PreviewOpen, PreviewPaint, PreviewBack, Owner, Epoch, Visit }
@@ -1425,7 +1463,7 @@ mod tests {
             steam_skin_switch::publish_active_skin(&ctx,steam_skin_switch::ActiveSkin::SteamGameMode);
             bp.sync_skin_with_ctx(&ctx);bp.open_settings_at(KEYBOARD,1.0);
             bp.settings.osk_prefs_loaded=true;
-            if case == QuickChatCase::HotSwitch {
+            if matches!(case, QuickChatCase::HotSwitch | QuickChatCase::PhysicalLiteral) {
                 bp.settings.osk_prefs.enabled_languages = vec![EnUsQwerty, ZhCnPinyin];
                 bp.settings.osk_prefs.current_layout = Some(ZhCnPinyin);
             }
@@ -1439,6 +1477,10 @@ mod tests {
                 let mut raw=egui::RawInput{focused:true,screen_rect:Some(screen),time:Some(now),events,..Default::default()};
                 raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point=Some(scale);
                 let mut first=true;
+                let mut frame_error=None;
+                macro_rules! check_frame {
+                    ($condition:expr,$message:literal) => { if !$condition {frame_error=Some($message);return;} };
+                }
                 let mut output=ctx.run_ui(raw,|ui|{
                     if !std::mem::take(&mut first){return;}
                     let ctx=ui.ctx();
@@ -1460,23 +1502,23 @@ mod tests {
                     let mut f=Frame{app:&mut app,actions:&mut actions,t: ::ui::Theme::default(),
                         s:scale,view:screen,pad:24.0,now,x:false,y:false,lt:false,rt:false,lb:false,rb:false,start:false,stick_scroll:0.0};
                     if matches!(step, Step::PreviewOpen | Step::PreviewPaint | Step::PreviewBack) {
-                        if step==Step::PreviewOpen {assert!(super::super::keyboard_preview::open(bp,&f,ctx));}
-                        if step==Step::PreviewBack {assert!(super::super::keyboard_preview::reserve_back(bp));}
+                        if step==Step::PreviewOpen {check_frame!(super::super::keyboard_preview::open(bp,&f,ctx),"preview did not open");}
+                        if step==Step::PreviewBack {check_frame!(super::super::keyboard_preview::reserve_back(bp),"preview did not reserve Back");}
                         // Run actual root admission under the actual cover,
                         // followed by its real preview A/paint/B consumption.
                         prepare(bp,&f,ctx);
-                        assert!(!host_prepared(bp,ctx));
-                        assert!(read(ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()));
+                        check_frame!(!host_prepared(bp,ctx),"covered editor host must not be prepared");
+                        check_frame!(read(ctx).is_some_and(|v|v.draft.is_none()&&v.parked.is_some()),"covered draft must be parked");
                         super::super::keyboard_preview::draw(bp,ui,&f,screen);
                         return;
                     }
                     // Test writer intentionally denies all actual IO. Supply
                     // the fixture readback to the normal Visit projection.
-                    let live = super::scope(bp, &f, ctx).expect("live synthetic Settings owner");
+                    let Some(live)=super::scope(bp,&f,ctx) else {frame_error=Some("live synthetic Settings owner");return;};
                     if matches!(step, Step::Owner | Step::Epoch | Step::Visit) {
-                        assert!(prior.is_some_and(|old| old != live));
-                        let retired = read(ctx).expect("root admitted the new scope");
-                        assert!(retired.scope == live && retired.draft.is_none() && retired.parked.is_none(),
+                        check_frame!(prior.is_some_and(|old| old!=live),"owner must have changed");
+                        let Some(retired)=read(ctx) else {frame_error=Some("root did not admit the new scope");return;};
+                        check_frame!(retired.scope == live && retired.draft.is_none() && retired.parked.is_none(),
                             "root must retire the old editor before any test readback");
                     }
                     let snapshot = if live.owner == scope.owner { before.clone() }
@@ -1484,19 +1526,23 @@ mod tests {
                     write(ctx,refresh_visit(live,Pass::read(ctx),Some(snapshot),read(ctx)));
                     if step==Step::Open {
                         open(bp,&mut f,ctx,7,false);
-                        let k=read(ctx).unwrap().draft.unwrap().keyboard;
-                        k.lock().unwrap().nav_sounds=false;
+                        let Some(k)=read(ctx).and_then(|v|v.draft).map(|d|d.keyboard) else {
+                            frame_error=Some("opened draft has no keyboard");return;
+                        };
+                        let Ok(mut k)=k.lock() else {frame_error=Some("draft keyboard lock poisoned");return;};
+                        k.nav_sounds=false;
                     }
-                    if step==Step::Back {assert!(consume_back(bp,ctx));return;}
-                    if step==Step::ForceCancel {assert!(cancel_editor(bp,ctx));return;}
+                    if step==Step::Back {check_frame!(consume_back(bp,ctx),"Back must be consumed");return;}
+                    if step==Step::ForceCancel {check_frame!(cancel_editor(bp,ctx),"cancel must retire the editor");return;}
                     for press in crate::bigpicture::input::keyboard(ctx,true){nav.handle_press(press,true);}
                     draw_editor(bp,ui,&mut f,nav,false,false);
                     // Access the public field while its host pass is current.
-                    assert_eq!(field_value(bp,ctx,KEYS[7]).as_deref(),Some(""),
+                    check_frame!(field_value(bp,ctx,KEYS[7]).as_deref()==Some(""),
                         "the field shows the supplied readback, never the unsaved draft");
                 });
-                let offered=output.platform_output.ime.is_some();
                 textures.finish(&mut output);
+                assert!(frame_error.is_none(),"{frame_error:?}");
+                let offered=output.platform_output.ime.is_some();
                 (offered,actions)
             };
             let idle=osk::OskInput::default();
@@ -1505,6 +1551,37 @@ mod tests {
             for _ in 0..4 {offered|=render(&mut bp,vec![],Step::Paint,idle).0;}
             assert!(offered,"real visible field must offer native caret geometry");
             let attempts = prefs::denied_save_attempts();
+            if case == QuickChatCase::PhysicalLiteral {
+                let key = read(&ctx).unwrap().draft.unwrap().keyboard;
+                render(&mut bp, vec![Event::Text("草稿".into())], Step::Paint, idle);
+                // Use the visible N key rather than an unbound fake spelling.
+                key.lock().unwrap().focus.current = Some(Id::unique(("bp-osk-k",3usize,6usize)));
+                render(&mut bp,vec![],Step::Paint,osk::OskInput{confirm:true,..idle});
+                render(&mut bp,vec![],Step::Paint,idle);
+                { let mut k=key.lock().unwrap(); k.caret=1; k.selected_all=true; }
+                let spelling = key.lock().unwrap().demo_composition().map(|(s,n)|(s.to_owned(),n));
+                assert!(spelling.is_some());
+                let full = "甲🙂".repeat(128);
+                for event in [Event::Paste("甲\r\n乙".into()), Event::Text("甲\u{2028}乙".into()),
+                    Event::Text(format!("{full}字"))] {
+                    let (_, effects)=render(&mut bp,vec![event],Step::Paint,osk::OskInput{rt:true,..idle});
+                    let draft=read(&ctx).unwrap().draft.unwrap();
+                    let k=draft.keyboard.lock().unwrap();
+                    assert_eq!(draft.text,"草稿");
+                    assert_eq!((k.caret,k.selected_all),(1,true));
+                    assert_eq!(k.demo_composition().map(|(s,n)|(s.to_owned(),n)),spelling);
+                    assert!(effects.iter().any(|effect|matches!(effect,Action::Toast(_))));
+                    assert_eq!(prefs::denied_save_attempts(),attempts);
+                }
+                render(&mut bp,vec![Event::Paste(full.clone())],Step::Paint,osk::OskInput{rt:true,..idle});
+                assert_eq!(read(&ctx).unwrap().draft.unwrap().text,full);
+                assert_eq!(prefs::denied_save_attempts(),attempts);
+                render(&mut bp,vec![],Step::Paint,idle);
+                render(&mut bp,vec![enter()],Step::Paint,idle);
+                assert_eq!(prefs::denied_save_attempts(),attempts+1);
+                retire(&ctx);
+                continue;
+            }
             if case == QuickChatCase::HotSwitch {
                 // A real local Pinyin spelling must not be reinterpreted as literal text
                 // when the live Settings layout switches before the next physical edit.
@@ -1635,6 +1712,11 @@ mod tests {
     #[test]
     fn w53_quick_chat_parked_text_survives_only_same_theme_preview_visit() {
         w53_private_native_quick_chat(QuickChatCase::Preview);
+    }
+
+    #[test]
+    fn w53_quick_chat_physical_multiline_is_rejected_before_sanitization() {
+        w53_private_native_quick_chat(QuickChatCase::PhysicalLiteral);
     }
 
     #[test]
