@@ -7067,25 +7067,22 @@ fn draw_recommended_panel(
     let card_h = img_h + meta_h;
     let mut action = None;
     let mut end = top;
+    let mut bands = Vec::with_capacity(HomeRecommendationRail::ALL.len());
 
+    // Registration may transfer focus to a later card in the same pass.
+    // Preserve the order of interaction and scrolling, but don't commit ink
+    // for the old selection before both shelves have registered.
     for rail in HomeRecommendationRail::ALL {
         let cards = model.recommended.iter().filter(|card| rail.accepts(card));
         let count = cards.clone().count();
         if count == 0 { continue; }
         let band_top = if end == top { top } else { end + 24.0 * s };
-        let heading = rail.heading();
-        paint::line(&ui.painter().with_clip_rect(clip), pos2(left, band_top), Align2::LEFT_TOP,
-            &heading, w::font_medium(18.0 * s), Color32::WHITE, width);
+
         let row_top = band_top + 32.0 * s;
         let row = Rect::from_min_size(pos2(left, row_top), vec2(width, card_h));
         let content_w = (count as f32 * (card_w + gap) - gap).max(0.0);
         let input = HomeRailInput::begin(bp, ui, rail.key(), row, clip, content_w, s, true);
-        // Keep moving artwork within this rail's horizontal viewport without
-        // clipping its focus ring/zoom vertically. The child has no input.
-        let paint_clip = Rect::from_min_max(pos2(row.left(), clip.top()), pos2(row.right(), clip.bottom()))
-            .intersect(clip).intersect(ui.clip_rect());
-        let mut artwork_ui = ui.new_child(egui::UiBuilder::new().id_salt(rail.key()).max_rect(row));
-        artwork_ui.set_clip_rect(paint_clip);
+        let mut registered = Vec::with_capacity(count);
         for (i, rec) in cards.enumerate() {
             let local_x = i as f32 * (card_w + gap);
             let rect = Rect::from_min_size(pos2(left + local_x - input.scroll, row_top), vec2(card_w, card_h));
@@ -7094,12 +7091,34 @@ fn draw_recommended_panel(
             if open && action.is_none() {
                 action = Some(rail.action(rec.app_id));
             }
-            let shown = if calibrated { rect } else { primitives::sp_capsule_card_rect(rect, hit.glow, reduced_motion) };
+            // Per-card glow is only geometry: an outgoing card may keep its
+            // scale while its selected surface and border transfer immediately.
+            registered.push((rec, id, rect, hit.glow));
+        }
+        input.finish(bp, ui, content_w);
+        end = row.bottom();
+        bands.push((rail, band_top, row, registered));
+    }
+
+    let mut selection = bp.focus.current;
+    for (rail, band_top, row, cards) in bands {
+        paint::line(&ui.painter().with_clip_rect(clip), pos2(left, band_top), Align2::LEFT_TOP,
+            &rail.heading(), w::font_medium(18.0 * s), Color32::WHITE, width);
+        // Keep moving artwork within this rail's horizontal viewport without
+        // clipping its focus ring/zoom vertically. The child has no input.
+        let paint_clip = Rect::from_min_max(pos2(row.left(), clip.top()), pos2(row.right(), clip.bottom()))
+            .intersect(clip).intersect(ui.clip_rect());
+        let mut artwork_ui = ui.new_child(egui::UiBuilder::new().id_salt(rail.key()).max_rect(row));
+        artwork_ui.set_clip_rect(paint_clip);
+        for (rec, id, rect, glow) in cards {
+            let shown = if calibrated { rect } else { primitives::sp_capsule_card_rect(rect, glow, reduced_motion) };
             if !shown.intersect(paint_clip).is_positive() { continue; }
 
+            let focused = selection == Some(id) && rect.is_finite() && rect.is_positive();
+            if focused { selection = None; }
             let p = artwork_ui.painter();
             if !calibrated {
-                p.rect_filled(shown, cr, if hit.focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
+                p.rect_filled(shown, cr, if focused { SpPalette::GREYNEUTRAL_7 } else { SpPalette::GREYNEUTRAL_6 });
             }
             let img_rect = Rect::from_min_size(shown.min, vec2(shown.width(), shown.height() * (img_h / card_h)));
             let header_u = art::header(rec.app_id);
@@ -7110,7 +7129,7 @@ fn draw_recommended_panel(
             }
             if calibrated {
                 let footer = Rect::from_min_max(pos2(shown.left(), img_rect.bottom()), shown.max);
-                let footer_bg = if hit.focused { Color32::from_rgb(56, 58, 65) }
+                let footer_bg = if focused { Color32::from_rgb(56, 58, 65) }
                     else { Color32::from_rgba_unmultiplied(255, 255, 255, 36) };
                 p.rect_filled(footer, CornerRadius::ZERO, footer_bg);
             }
@@ -7129,17 +7148,15 @@ fn draw_recommended_panel(
                     w::font(if calibrated { 12.0 * s } else { SpTypography::ACTIVITY_META * s }), sub_col, max_text_w);
             }
             if calibrated {
-                if hit.focused {
+                if focused {
                     bp.focus.hide_ring();
                     paint_news_entry_border(p, shown, paint_clip, s, true);
                 }
             } else {
                 p.rect_stroke(shown, cr, Stroke::new(1.0, SpPalette::GREYNEUTRAL_8.gamma_multiply(0.6)), StrokeKind::Inside);
-                if hit.focused { bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s); }
+                if focused { bp.focus.ring_around(shown, SpMetrics::RADIUS_SM * s); }
             }
         }
-        input.finish(bp, ui, content_w);
-        end = row.bottom();
     }
     (end - top, action)
 }
@@ -13345,6 +13362,203 @@ mod tests {
                     assert!(y[1] > y[0], "Play Next and Store must register on different rows");
                 }
                 assert_eq!(bp.scroller(HOME_STORE_RECS_RAIL).pos, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn m35k_recommended_paints_only_the_final_selected_card() {
+        use egui::load::{LoadError, SizeHint, SizedTexture, TextureLoadResult, TextureLoader, TexturePoll};
+        use egui::{Event, Modifiers, PointerButton, TextureOptions};
+
+        struct RecommendationArtwork {
+            headers: [String; 2],
+            ready: std::sync::Mutex<[Option<SizedTexture>; 2]>,
+        }
+
+        impl TextureLoader for RecommendationArtwork {
+            fn id(&self) -> &str { "m35k-recommendation-artwork" }
+            fn load(&self, _: &egui::Context, uri: &str, _: TextureOptions, _: SizeHint)
+                -> TextureLoadResult {
+                let source = uri.split_once("#sir-fit=").map_or(uri, |(source, _)| source);
+                let Some(i) = self.headers.iter().position(|header| header == source) else {
+                    return Err(LoadError::NotSupported);
+                };
+                Ok(match self.ready.lock().unwrap()[i] {
+                    Some(texture) => TexturePoll::Ready { texture },
+                    None => TexturePoll::Pending { size: None },
+                })
+            }
+            fn forget(&self, _: &str) {}
+            fn forget_all(&self) {}
+            fn byte_size(&self) -> usize { 0 }
+        }
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        for text_pct in [100_u8, 150] {
+            let css = home_calibrated_css_unit(screen, screen, 1.42, 1.0, text_pct);
+            let calibrated = css.is_some();
+            let s = css.unwrap_or(1.42 * f32::from(text_pct) / 100.0);
+            let (card_w, img_h, meta_h, gap) = if calibrated {
+                (300.0 * s, 169.0 * s, 49.0 * s, 12.0 * s)
+            } else {
+                (280.0 * s, 158.0 * s, 60.0 * s, SpMetrics::CAROUSEL_CARD_GAP * s)
+            };
+            let (left, top) = (28.0, 40.0);
+            let width = 2.0 * card_w + gap - 32.0 * s; // B is partially visible.
+            let row_top = top + 32.0 * s;
+            let x = [left, left + card_w + gap];
+            let pointer = x.map(|x| pos2(x + card_w / 2.0, row_top + img_h / 2.0));
+            let touch = |pos, pressed| vec![
+                Event::Touch {
+                    device_id: egui::TouchDeviceId(1), id: egui::TouchId(1),
+                    phase: if pressed { egui::TouchPhase::Start } else { egui::TouchPhase::End },
+                    pos, force: None,
+                },
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                },
+            ];
+            for owned in [true, false] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                let mut model = sample_home_model(HomeTab::Recommended);
+                let apps = if owned { [35_750_015, 35_750_016] } else { [35_750_025, 35_750_026] };
+                let ids = apps.map(|app| home_recommendation_id(app, owned));
+                let titles = [
+                    "甲：推荐给玩家的一段很长的合成游戏名称，用来检查同帧焦点和窄屏里的裁剪".repeat(3),
+                    "Bravo: A deliberately long synthetic game title for a clipped final-focus card".repeat(3),
+                ];
+                model.recommended = apps.iter().zip(&titles).map(|(&app_id, title)| HomeRecommendedCard {
+                    app_id, title: title.clone(), subtitle: String::new(), update_size: None, owned_play_next: owned,
+                }).collect();
+
+                // These real egui uploads use only small synthetic images. B
+                // goes from pending to a wide image to a different portrait.
+                let images = [
+                    ([8, 4], Color32::RED),
+                    ([12, 4], Color32::GREEN),
+                    ([4, 12], Color32::BLUE),
+                ];
+                let handles = std::array::from_fn::<_, 3, _>(|i| ctx.load_texture(
+                    format!("m35k-fixture-{i}"), egui::ColorImage::filled(images[i].0, images[i].1),
+                    TextureOptions::LINEAR,
+                ));
+                let art = std::array::from_fn::<_, 3, _>(|i| SizedTexture {
+                    id: handles[i].id(), size: vec2(images[i].0[0] as f32, images[i].0[1] as f32),
+                });
+                let loader = Arc::new(RecommendationArtwork {
+                    headers: apps.map(art::header),
+                    ready: std::sync::Mutex::new([Some(art[0]), None]),
+                });
+                ctx.add_texture_loader(loader.clone());
+                bp.focus.current = Some(ids[0]);
+
+                let mut render = |bp: &mut BigPicture, now, events, covered, selected: Option<usize>,
+                                  b_art: Option<usize>| {
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        time: Some(now), events, focused: true, screen_rect: Some(screen), ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(screen);
+                        if covered { bp.focus.pause_frame(); }
+                        else { bp.focus.begin(ui, None, false); }
+                        action = draw_recommended_panel(bp, ui, left, top, width, screen,
+                            &model, calibrated, false, s).1;
+                        if !covered { bp.focus.end(&[], HomeTab::Recommended.id()); }
+                    });
+                    let selected_rect = textures.with_frame(&mut out, |frame, out| {
+                        let Some(selected) = selected else { return None; };
+                        assert_eq!(bp.focus.current, Some(ids[selected]));
+                        let shapes = flatten_clipped_shapes(&out.shapes);
+                        let selected_fill = if calibrated { Color32::from_rgb(56, 58, 65) }
+                            else { SpPalette::GREYNEUTRAL_7 };
+                        let ink: Vec<_> = shapes.iter().filter_map(|shape| match shape {
+                            Shape::Rect(r) if r.fill == selected_fill && r.rect.width() >= card_w - 0.1
+                                && r.rect.height() >= (if calibrated { meta_h } else { img_h + meta_h }) - 0.1
+                                => Some(r.rect),
+                            _ => None,
+                        }).collect();
+                        assert_eq!(ink.len(), 1, "one selected surface, pct={text_pct}, owned={owned}, t={now}");
+                        assert!(ink[0].contains(pos2(pointer[selected].x, ink[0].center().y)));
+                        if calibrated {
+                            let borders: Vec<_> = out.shapes.iter().filter_map(|part| match &part.shape {
+                                Shape::Rect(r) if r.stroke.color == Color32::from_white_alpha(190)
+                                    && (r.stroke.width - 2.5 * s).abs() < 0.01 => Some((r.rect, part.clip_rect)),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(borders.len(), 1, "outgoing card cannot keep an outline");
+                            assert!(borders[0].0.contains(pointer[selected]));
+                            assert!((borders[0].1.right() - (left + width)).abs() < 0.1);
+                        }
+                        for (i, prefix) in ["甲：", "Bravo:"].into_iter().enumerate() {
+                            assert!(out.shapes.iter().any(|part| matches!(&part.shape, Shape::Text(t)
+                                if t.galley.job.text.starts_with(prefix)
+                                    && (t.pos.x - x[i]).abs() < card_w * 0.2
+                                    && (part.clip_rect.right() - (left + width)).abs() < 0.1)),
+                                "each long title still belongs to its clipped card");
+                        }
+                        let meshes = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+                        for (i, tex) in art.iter().enumerate() {
+                            let owner = if i == 0 { Some(0) } else if b_art == Some(i) { Some(1) } else { None };
+                            let painted: Vec<_> = out.shapes.iter().filter_map(|part| match &part.shape {
+                                Shape::Rect(r) if r.brush.as_ref().is_some_and(|b| b.fill_texture_id == tex.id)
+                                    => Some((r.rect, part.clip_rect)),
+                                Shape::Mesh(m) if m.texture_id == tex.id => Some((m.calc_bounds(), part.clip_rect)),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(painted.len(), usize::from(owner.is_some()), "texture {i} t={now}");
+                            let mesh: Vec<_> = meshes.iter().filter_map(|part| match &part.primitive {
+                                egui::epaint::Primitive::Mesh(m) if m.texture_id == tex.id
+                                    => Some((m, part.clip_rect)),
+                                _ => None,
+                            }).collect();
+                            assert_eq!(!mesh.is_empty(), owner.is_some());
+                            if let Some(owner) = owner {
+                                assert!(frame.image(tex.id).is_some(), "real uploaded texture");
+                                assert!(painted[0].0.contains(pointer[owner]));
+                                assert!((painted[0].1.right() - (left + width)).abs() < 0.1);
+                                assert!(mesh.iter().all(|(m, clip)| {
+                                    !m.vertices.is_empty()
+                                        && m.vertices.iter().all(|v| (v.pos.x - pointer[owner].x).abs() < card_w * 0.7)
+                                        && (clip.right() - (left + width)).abs() < 0.1
+                                }), "the real textured mesh cannot move to another card or escape the shelf");
+                                // The 2:1/3:1 sources crop on X; the new 1:3 source crops on Y.
+                                let min_uv = mesh.iter().flat_map(|(m, _)| &m.vertices).map(|v| v.uv)
+                                    .fold(pos2(1.0, 1.0), |min, uv| pos2(min.x.min(uv.x), min.y.min(uv.y)));
+                                assert!(if i == 2 { min_uv.y > 0.35 && min_uv.x < 0.01 }
+                                    else { min_uv.x > 0.03 && min_uv.y < 0.01 }, "center crop belongs to the current image");
+                            }
+                        }
+                        Some(ink[0])
+                    });
+                    (action, selected_rect)
+                };
+
+                assert_eq!(render(&mut bp, 1.0, vec![Event::PointerMoved(pointer[0])], false, Some(0), None).0, None);
+                // Earliest card A was painted in a complete prior frame. This
+                // hover moves to later-enumerated B without activation.
+                assert_eq!(render(&mut bp, 2.0, vec![Event::PointerMoved(pointer[1])], false, Some(1), None).0, None);
+                loader.ready.lock().unwrap()[1] = Some(art[1]);
+                assert_eq!(render(&mut bp, 2.1, vec![], false, Some(1), Some(1)).0, None);
+                let settled = render(&mut bp, 3.0, vec![], false, Some(1), Some(1));
+                loader.ready.lock().unwrap()[1] = Some(art[2]);
+                assert_eq!(render(&mut bp, 4.0, vec![], false, Some(1), Some(2)), settled,
+                    "replacement art cannot restart selected geometry without a focus change");
+                assert_eq!(render(&mut bp, 5.0, vec![Event::PointerMoved(pointer[0])], false, Some(0), Some(2)).0, None);
+
+                // A real down followed by a covered up cannot activate.
+                assert_eq!(render(&mut bp, 5.1, touch(pointer[0], true), false, None, None).0, None);
+                assert_eq!(render(&mut bp, 5.2, touch(pointer[0], false), true, None, None).0, None);
+                assert_eq!(render(&mut bp, 5.3, vec![], false, Some(0), Some(2)).0, None);
+                assert_eq!(render(&mut bp, 5.4, touch(pointer[0], false), false, None, None).0, None);
+                assert_eq!(render(&mut bp, 5.6, touch(pointer[0], true), false, None, None).0, None);
+                let open = if owned { HomeAction::OpenGame(apps[0]) }
+                    else { HomeAction::OpenStoreRecommendation(apps[0], false) };
+                assert_eq!(render(&mut bp, 5.7, touch(pointer[0], false), false, Some(0), Some(2)).0,
+                    Some(open), "a fresh tap still routes to A's exact AppID");
             }
         }
     }
