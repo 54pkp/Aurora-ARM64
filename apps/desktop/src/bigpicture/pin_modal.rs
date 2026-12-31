@@ -42,6 +42,17 @@ pub(crate) enum PinModalPurpose {
     VerifyToDisable,
 }
 
+/// Only the presentation identifies the mandatory device lock. The same
+/// controller/challenge still owns all verification and dismissal rules.
+pub(super) fn pin_modal_title(purpose: PinModalPurpose, mandatory: bool) -> &'static str {
+    match purpose {
+        PinModalPurpose::Unlock if mandatory => t!("Lock screen"),
+        PinModalPurpose::Unlock => t!("Unlock Family View"),
+        PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
+        PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
+    }
+}
+
 /// Outcome returned each frame by [`PinLockModal::show`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PinModalOutcome {
@@ -1528,6 +1539,61 @@ impl PinLockModal {
         self.display_feedback(danger, accent, body_fg)
     }
 
+    fn paint_native_title(&self, p: &egui::Painter, rect: Rect, scale: f32, color: Color32) {
+        let title = pin_modal_title(self.purpose, self.mandatory.is_some());
+        let title_line = format!("{}  {}", icons::LOCK, title);
+        super::steam_ui::modals::paint_pin_label(p, rect, &title_line, w::font_bold(22.0 * scale), color);
+    }
+
+    fn refresh_cooldown_feedback(
+        &mut self, ctrl: &PinLockController, now_secs: u64, ctx: &egui::Context,
+    ) -> u64 {
+        let cooldown_secs = if matches!(self.purpose, PinModalPurpose::ConfigureNew) {
+            0
+        } else {
+            ctrl.remaining_cooldown_secs(now_secs)
+        };
+        if cooldown_secs > 0 {
+            self.feedback = Some(PinFeedback::Cooldown { remaining_secs: cooldown_secs });
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        } else if matches!(self.feedback, Some(PinFeedback::Cooldown { .. })) {
+            // A cooldown can start during dispatch and expire before the
+            // next paint (e.g. suspend). The old status is still a witness.
+            self.cooldown_reentry.observe_cooldown();
+            self.feedback = None;
+        }
+        cooldown_secs
+    }
+
+    pub(super) fn unlock_notice(&self) -> String {
+        if self.mandatory.is_some() {
+            format!("{} · {}", t!("Lock screen"), t!("Unlocked"))
+        } else {
+            t!("Unlock Family View").to_owned()
+        }
+    }
+
+    fn feedback_for_paint(
+        &self, now_secs: u64, danger: Color32, accent: Color32, body_fg: Color32, steam: bool,
+    ) -> Option<(String, Color32)> {
+        // Zero is the host's unavailable-clock sentinel. A running controller
+        // timer can still be required even when its duration isn't readable.
+        // Mirror Settings Security's presentation bound, not a separate timer.
+        if self.mandatory.is_some()
+            && let Some(PinFeedback::Cooldown { remaining_secs }) = self.feedback
+            && (now_secs == 0 || !super::system::family_pin::cooldown_secs_for_failures(u32::MAX)
+                .is_some_and(|max| remaining_secs > 0 && remaining_secs <= max))
+        {
+            return Some((format!("{} · {}: {}", t!("PIN configured · Locked"),
+                t!("Countdown timer"), t!("Unavailable")), danger));
+        }
+        if steam {
+            self.display_steam_feedback(danger, accent, body_fg)
+        } else {
+            self.display_feedback(danger, accent, body_fg)
+        }
+    }
+
     /// Only pointer intentions from the view are accepted here. The real
     /// controller queue, B semantics, cooldown and persistence stay in their
     /// original receiver. Discard the rest of a dismissed pointer frame.
@@ -1791,24 +1857,8 @@ impl PinLockModal {
             ctx.request_repaint();
         }
 
-        // The controller remains the only authority for the countdown. Repaint
-        // it independently from the UI-only fresh-input boundary on expiry.
-        let cooldown_secs = if matches!(self.purpose, PinModalPurpose::ConfigureNew) {
-            0
-        } else {
-            ctrl.remaining_cooldown_secs(now_secs)
-        };
-        if cooldown_secs > 0 {
-            self.feedback = Some(PinFeedback::Cooldown {
-                remaining_secs: cooldown_secs,
-            });
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        } else if matches!(self.feedback, Some(PinFeedback::Cooldown { .. })) {
-            // A cooldown can start during dispatch and expire before the
-            // next paint (e.g. suspend). The old status is still a witness.
-            self.cooldown_reentry.observe_cooldown();
-            self.feedback = None;
-        }
+        // Read the existing controller gate independently of the countdown copy.
+        let cooldown_secs = self.refresh_cooldown_feedback(ctrl, now_secs, &ctx);
 
         let (entry_ready, rotate_input) = self.cooldown_reentry.present(
             frame_nr, cooldown_secs > 0, armed && neutral && self.pending_presses.is_empty(),
@@ -1903,7 +1953,9 @@ impl PinLockModal {
             PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
                 .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
             let feedback = if entry_ready {
-                self.display_steam_feedback(palette.destructive_accent, palette.accent_blue, palette.body_text)
+                self.feedback_for_paint(
+                    now_secs, palette.destructive_accent, palette.accent_blue, palette.body_text, true,
+                )
             } else {
                 Some((t!("Release controls to continue.").to_owned(), palette.body_text))
             };
@@ -2138,16 +2190,10 @@ impl PinLockModal {
         let mut y = inner.top();
 
         // Title row with Lock icon.
-        let title_text = match self.purpose {
-            PinModalPurpose::Unlock => t!("Unlock Family View"),
-            PinModalPurpose::ConfigureNew => t!("Set Family View PIN"),
-            PinModalPurpose::VerifyToDisable => t!("Remove PIN"),
-        };
-        let title_line = format!("{}  {}", icons::LOCK, title_text);
-        super::steam_ui::modals::paint_pin_label(
+        self.paint_native_title(
             &p, Rect::from_min_size(pos2(inner.left(), y),
                 vec2(inner.width(), compact.map_or(28.0 * s, |l| l.title_h))),
-            &title_line, w::font_bold(22.0 * key_text_scale), header_fg,
+            key_text_scale, header_fg,
         );
         y += compact.map_or(34.0 * s, |l| l.title_h);
 
@@ -2188,7 +2234,7 @@ impl PinLockModal {
         y = compact.map_or(dots_y + dot_r + 12.0 * s, |l| y + l.dots_h);
 
         // Feedback line (wrong attempts remaining / cooldown countdown / confirm mismatch / saved notice).
-        let feedback_text = if entry_ready { self.display_feedback(danger, accent, body_fg) }
+        let feedback_text = if entry_ready { self.feedback_for_paint(now_secs, danger, accent, body_fg, false) }
             else { Some((t!("Release controls to continue.").to_owned(), body_fg)) };
         PinFeedbackPresentation::new(entry_ready, self.feedback, self.error_started_at)
             .reset_if_replaced(&mut self.feedback_presentation, &ctx, ui.layer_id());
@@ -5720,6 +5766,90 @@ mod tests {
                     assert_eq!(ctrl.state(), PinLockState::Locked);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn w53_mandatory_pin_device_copy_and_clock_readback_in_real_modal() {
+        use super::super::steam_ui::{modals, settings_paint};
+        use super::super::system::family_pin::MandatoryPinTrigger;
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for pct in [100, 150] {
+                    for steam in [false, true] {
+                        let mut ctrl = configured_controller("1234"); // synthetic only
+                        let scope = PinSessionScope::new(Some(17), 5).unwrap();
+                        assert!(ctrl.engage_mandatory(MandatoryPinTrigger::Wake, Some(scope)));
+                        let challenge = ctrl.mandatory_challenge().unwrap();
+                        let mut modal = PinLockModal::open_mandatory(challenge, 100);
+                        for now in [100, 101, 102] {
+                            for _ in 0..MIN_PIN_LEN { assert!(modal.push_digit(9, &ctrl, now)); }
+                            assert_eq!(modal.submit(&mut ctrl, now), PinModalOutcome::Pending);
+                        }
+                        let PinLockState::CooldownUntil(until) = ctrl.state() else { panic!("fixture must be cooling down"); };
+                        let ctx = egui::Context::default();
+                        let mut textures = crate::test_textures::FrameTextures::default();
+                        ui::install_fonts(&ctx);
+                        settings_paint::publish_native_text_scale(&ctx, pct);
+                        let device_label = t!("Lock screen");
+                        let family_label = t!("Unlock Family View");
+                        assert_ne!(device_label, family_label);
+                        let ordinary = PinLockModal::open(PinModalPurpose::Unlock, 100);
+                        assert_eq!(ordinary.unlock_notice(), family_label);
+                        assert_eq!(modal.unlock_notice(), format!("{device_label} · {}", t!("Unlocked")));
+
+                        for (n, now) in [until - 3, 0, 1, until - 1].into_iter().enumerate() {
+                            let expected = if now == 0 || now == 1 {
+                                format!("{} · {}: {}", t!("PIN configured · Locked"),
+                                    t!("Countdown timer"), t!("Unavailable"))
+                            } else {
+                                t!("Too many incorrect attempts. Try again in {secs}s.", secs = until - now)
+                            };
+                            let mut out = ctx.run_ui(egui::RawInput {
+                                screen_rect: Some(screen), time: Some(n as f64 / 10.0),
+                                focused: true, ..Default::default()
+                            }, |ui| {
+                                let remaining = modal.refresh_cooldown_feedback(&ctrl, now, ui.ctx());
+                                assert!(remaining > 0);
+                                let (msg, color) = modal.feedback_for_paint(
+                                    now, Color32::RED, Color32::BLUE, Color32::WHITE, steam,
+                                ).unwrap();
+                                assert_eq!(msg, expected);
+                                if steam {
+                                    let spec = modal.steam_view_spec(remaining > 0, Some((&msg, color)),
+                                        None, paint::GlyphFamily::SteamDeck);
+                                    assert!(spec.locked_out);
+                                    let (events, _) = modals::draw_pin_modal(ui, screen, 1.42, false, &spec,
+                                        modals::PinHostEntrance { opened_frame: 0, active: true,
+                                            allow_motion: false, feedback_scroll: 0.0 });
+                                    assert!(events.clicked_cell.is_none() && events.clicked_quick_key.is_none());
+                                } else {
+                                    let layout = native_pin_layout(screen, 1.42, PinInputMode::Numeric).unwrap();
+                                    let title = Rect::from_min_size(layout.inner.min, vec2(layout.inner.width(), 45.0));
+                                    modal.paint_native_title(ui.painter(), title, 1.42, Color32::WHITE);
+                                    ordinary.paint_native_title(ui.painter(), title.translate(vec2(0.0, 55.0)),
+                                        1.42, Color32::WHITE);
+                                    let feedback = Rect::from_min_size(title.min + vec2(0.0, 110.0),
+                                        vec2(layout.inner.width(), 75.0));
+                                    paint_native_pin_feedback(ui, ui.painter(), feedback,
+                                        Id::new("w53-pin-clock"), &msg, color, 1.42, false, 0.0);
+                                }
+                            });
+                            textures.finish(&mut out);
+                            let has = |text: &str| out.shapes.iter().any(|shape|
+                                matches!(&shape.shape, egui::Shape::Text(s) if s.galley.job.text.contains(text)));
+                            assert!(has(device_label));
+                            assert_eq!(has(family_label), !steam);
+                            assert!(has(&expected));
+                            assert!(!modal.push_digit(1, &ctrl, now));
+                            assert_eq!(modal.back_batch(10 + n as u64, false), PinModalOutcome::Pending);
+                            assert_eq!(ctrl.mandatory_challenge(), Some(challenge));
+                            assert_eq!(ctrl.state(), PinLockState::CooldownUntil(until));
+                        }
+                    }
+                }
+            });
         }
     }
 
