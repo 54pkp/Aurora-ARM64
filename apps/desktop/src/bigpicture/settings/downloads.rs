@@ -9709,6 +9709,7 @@ mod volume_snapshot_tests {
         );
 
         let mut entry_a = entry(&a);
+        entry_a.breakdown.library = a.clone();
         entry_a.free_bytes = Some(20_000);
         entry_a.breakdown.free_space_bytes = Some(20_000);
         entry_a.breakdown.games_bytes = 30_000;
@@ -9719,6 +9720,7 @@ mod volume_snapshot_tests {
             install_dir: a.join("steamapps/common/PrimaryGame"),
         });
         let mut entry_b = entry(&b);
+        entry_b.breakdown.library = b.clone();
         entry_b.free_bytes = None; // secondary root on same volume: no legacy action sentinel
         entry_b.breakdown.free_space_bytes = None;
         entry_b.breakdown.games_bytes = 10_000;
@@ -9729,9 +9731,15 @@ mod volume_snapshot_tests {
             install_dir: b.join("steamapps/common/SecondaryGame"),
         });
         let mut entry_other = entry(&other_vol);
+        entry_other.breakdown.library = other_vol.clone();
         entry_other.free_bytes = Some(10_000);
         entry_other.breakdown.free_space_bytes = Some(10_000);
         entry_other.breakdown.games_bytes = 10_000;
+        // Accounting a sibling root is read-only, never a legacy action receipt.
+        let mut crossed = entry_b.clone();
+        crossed.breakdown.library = a.clone();
+        assert!(storage_top_apps::accounted_detail_games(&crossed, true).is_none());
+        assert!(storage_top_apps::copy_by_app(&entry_b).is_empty());
         let entries = [entry_a, entry_b, entry_other];
 
         let key_a = storage_details::VolumeKey { root: a.clone(), mount: identities[&a].clone(), receipt };
@@ -9972,6 +9980,7 @@ mod volume_snapshot_tests {
         assert!(readouts[&root_a].runtimes.iter().all(|rt| rt.library == root_a));
 
         let mut entry_a = entry(&root_a);
+        entry_a.breakdown.library = root_a.clone();
         entry_a.free_bytes = Some(total_cap - used_games);
         entry_a.breakdown.free_space_bytes = Some(total_cap - used_games);
         entry_a.breakdown.games_bytes = (560 + 500 + 445) * MIB;
@@ -9982,6 +9991,7 @@ mod volume_snapshot_tests {
             install_dir: g.install_dir.clone(),
         }).collect();
         let mut entry_b = entry(&root_b);
+        entry_b.breakdown.library = root_b.clone();
         entry_b.free_bytes = None;
         entry_b.breakdown.free_space_bytes = None;
         entry_b.breakdown.games_bytes = (999 + 120) * MIB;
@@ -9991,6 +10001,11 @@ mod volume_snapshot_tests {
             base_bytes: g.size_on_disk,
             install_dir: g.install_dir.clone(),
         }).collect();
+        // A measured capacity cannot authorize a catalogue from another root.
+        let mut crossed = entry_a.clone();
+        crossed.breakdown.library = root_b.clone();
+        assert!(storage_top_apps::project(std::slice::from_ref(&crossed)).is_empty());
+        assert!(storage_top_apps::accounted_detail_runtimes(&crossed, true, &runtimes_a).is_none());
         let entries = [entry_a.clone(), entry_b];
 
         // Global top apps (`project`) never includes runtimes.
