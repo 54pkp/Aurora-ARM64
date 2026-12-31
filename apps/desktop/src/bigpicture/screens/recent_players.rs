@@ -686,6 +686,77 @@ mod tests {
     }
 
     #[test]
+    fn w53_recent_players_late_results_keep_the_latest_focused_row_in_a_narrow_window() {
+        use client::{Event, RecentPlayersReadTicket};
+        let owner = 76561198000000001;
+        let epoch = 3;
+        let mut state = client::State::default();
+        state.apply(&Event::LoggedIn { steam_id: owner, account: "fixture-owner".into() });
+        state.apply(&Event::LaunchEpoch { owner, epoch });
+        state.apply(&Event::Link(client::Link::Online));
+        state.apply(&Event::CoplayRecorded { steam_id: owner + 1, app_id: 42, time: 0 });
+        let first = RecentPlayersReadTicket { owner, epoch, ordinal: 1 };
+        let latest = RecentPlayersReadTicket { ordinal: 2, ..first };
+        for ticket in [first, latest] {
+            state.apply(&Event::RecentPlayersStarted { ticket });
+        }
+        let players = (1..=12).map(|n| model::RecentPlayer {
+            steam_id: owner + n, name: "Same name".into(), ..Default::default()
+        }).collect();
+        state.apply(&Event::RecentPlayers { ticket: latest, result: Ok(players) });
+
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let mut bp = BigPicture::default();
+        bp.switch_tab(Tab::Friends, 0.1, true);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("bp-friends-steam-tab"), 2usize));
+        let target = row_id(owner + 9);
+        bp.focus.current = Some(target);
+        let clip = Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 185.0));
+        let scale = 1.5_f32;
+        let row_h = (56.0 * scale).max(paint::MIN_HIT_TARGET_PX);
+        let pitch = row_h + 4.0 * scale;
+        let mut reveal = None;
+        for result in [None, Some(Ok(Vec::new())), Some(Err("late failure".into()))] {
+            if let Some(result) = result {
+                state.apply(&Event::RecentPlayers { ticket: first, result });
+            }
+            let rows = collect_rows(&state);
+            assert_eq!(classify_state(&state, &rows), ListState::Rows);
+            assert_eq!((rows.len(), count(&state)), (12, 12));
+            let ids: Vec<_> = rows.iter().map(|row| row.steam_id).collect();
+            assert_eq!(ids[0], owner + 1);
+            assert_eq!(row_id(ids[8]), target);
+            let mut repaired = None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(clip), focused: true, ..Default::default()
+            }, |ui| {
+                bp.focus.begin(ui, None, false);
+                repaired = Some(repair_live_refresh(&mut bp, ui, Some(owner), epoch, &ids, false));
+                let index = ids.iter().position(|id| Some(row_id(*id)) == bp.focus.current);
+                let y = -bp.scroller("page").pos;
+                for i in friend_window(ids.len(), y, row_h, pitch, clip, true, index) {
+                    let rect = Rect::from_min_size(pos2(0.0, y + pitch * i as f32), vec2(clip.width(), row_h));
+                    bp.focus.item(ui, row_id(ids[i]), rect, clip, Place::Page);
+                }
+            });
+            textures.finish(&mut out);
+            assert_eq!(repaired, Some(false));
+            assert_eq!(bp.focus.current, Some(target));
+            let (rect, place) = bp.focus.focused().expect("focused row retained by virtualization");
+            assert_eq!(place, Place::Page);
+            let page = bp.scroller("page");
+            if reveal.is_some() { assert!(clip.contains_rect(rect)); }
+            page.reveal(page.pos + rect.top(), page.pos + rect.bottom(), clip.height(), 8.0);
+            page.clamp(rows.len() as f32 * pitch, clip.height());
+            assert!(page.target > 0.0);
+            assert_eq!(*reveal.get_or_insert(page.target), page.target);
+            page.pos = page.target;
+        }
+    }
+
+    #[test]
     fn w53_recent_players_native_entry_profile_b_round_trip() {
         let ctx = egui::Context::default();
         ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
