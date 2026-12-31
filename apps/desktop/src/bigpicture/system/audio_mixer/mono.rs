@@ -52,6 +52,38 @@ pub(crate) struct MonoSnapshot {
     pub(crate) input_epoch: u64,
 }
 
+/// Previous observations may reject an input but never select a new default.
+#[derive(Clone, Debug)]
+pub(in crate::bigpicture) struct PhysicalOutput {
+    pub(in crate::bigpicture) target: super::SettingsAudioTarget,
+    pub(in crate::bigpicture) port: Option<String>,
+    pub(in crate::bigpicture) epoch: u64,
+    pub(in crate::bigpicture) lease: Arc<std::sync::atomic::AtomicBool>,
+    pub(in crate::bigpicture) sampled_at: Instant,
+}
+
+impl PhysicalOutput {
+    pub(in crate::bigpicture) fn same_route(&self, newer: &Self) -> bool {
+        self.target == newer.target && self.port == newer.port && self.epoch == newer.epoch
+            && Arc::ptr_eq(&self.lease, &newer.lease)
+            // A fresh look after an unobserved interval cannot renew a held press.
+            && newer.sampled_at.checked_duration_since(self.sampled_at)
+                .is_some_and(|gap| gap < Duration::from_secs(6))
+    }
+
+    pub(in crate::bigpicture) fn current(&self, now: Instant) -> bool {
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        if self.epoch != crate::bigpicture::system::Controls::settings_output_epoch() {
+            return false;
+        }
+        self.lease.load(std::sync::atomic::Ordering::Acquire)
+            && now.checked_duration_since(self.sampled_at).is_some_and(|age| age < Duration::from_secs(6))
+            && self.target.kind == super::SettingsAudioKind::Output && self.target.serial != 0
+            && self.target.index != u32::MAX && !self.target.name.is_empty()
+            && self.target.server.cookie != 0 && self.target.server.socket_inode != 0
+    }
+}
+
 const RECEIPT_AGE: Duration = Duration::from_millis(1800);
 
 // The independent mono worker changes the playback graph without changing the
@@ -126,6 +158,8 @@ pub(in crate::bigpicture) fn mixer_stable() -> bool {
 
 #[derive(Debug, Default)]
 struct State {
+    // Consumed once by the worker of the accepted Off -> On revision.
+    requested_output: Option<PhysicalOutput>,
     desired: bool,
     revision: u64,
     closed: bool,
@@ -241,22 +275,26 @@ impl MonoController {
             .unwrap_or(MonoSnapshot { failure: Some(MonoFailure::Readback), ..Default::default() })
     }
 
-    pub(crate) fn request_if_current(&mut self, observed: MonoSnapshot, enabled: bool) {
-        self.request_inner(enabled, Some(observed));
+    pub(crate) fn request_if_current(&mut self, observed: MonoSnapshot, enabled: bool,
+        output: Option<PhysicalOutput>)
+    {
+        if enabled && !output.as_ref().is_some_and(|out| out.current(Instant::now())) { return; }
+        self.request_inner(enabled, Some(observed), output);
     }
 
     #[cfg(test)]
     fn request(&mut self, enabled: bool) {
-        self.request_inner(enabled, None);
+        self.request_inner(enabled, None, None);
     }
 
-    fn request_inner(&mut self, enabled: bool, observed: Option<MonoSnapshot>) {
+    fn request_inner(&mut self, enabled: bool, observed: Option<MonoSnapshot>, output: Option<PhysicalOutput>) {
         let Ok(mut state) = self.shared.state.lock() else { return };
         let accepted = match observed {
             Some(observed) => state.request_if_current(observed, enabled, Instant::now()),
             None => state.request(enabled),
         };
         if !accepted { return; }
+        state.requested_output = output;
         #[cfg(target_os = "linux")]
         {
             mixer_route_begin(&self.shared);
@@ -307,7 +345,7 @@ impl Drop for MonoController {
 #[cfg(target_os = "linux")]
 fn worker(shared: Arc<Shared>) {
     loop {
-        let revision = {
+        let (revision, output) = {
             let mut s = match shared.state.lock() { Ok(s) => s, Err(_) => return };
             while !s.closed && !s.desired {
                 if s.pending {
@@ -318,10 +356,11 @@ fn worker(shared: Arc<Shared>) {
                 s = match shared.change.wait(s) { Ok(s) => s, Err(_) => return };
             }
             if s.closed { mixer_route_settle(&shared); return; }
-            s.revision
+            (s.revision, s.requested_output.take())
         };
         let current = || shared.state.lock().is_ok_and(|s| s.current(revision));
-        let (mut lease, mut failure) = match route::Lease::activate(&current) {
+        let activation = output.as_ref().ok_or(false).and_then(|target| route::Lease::activate(target, &current));
+        let (mut lease, mut failure) = match activation {
             Ok(lease) => (Some(lease), None),
             Err(true) => (None, Some(MonoFailure::Cleanup)),
             Err(false) => (None, current().then_some(MonoFailure::Activation)),

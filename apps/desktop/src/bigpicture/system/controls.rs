@@ -327,6 +327,37 @@ fn w52_settings_output_join_requires_exact_peer_namespace_serial_port_generation
 }
 
 #[test]
+fn w53_m34k_mono_projects_only_a_current_pinned_physical_default() {
+    use audio_mixer::{SettingsAudioKind, SettingsAudioServer, SettingsAudioTarget};
+    let now = Instant::now();
+    let target = SettingsAudioTarget {
+        server: SettingsAudioServer { cookie:7, socket_device:9, socket_inode:11 },
+        kind: SettingsAudioKind::Output, index:5, serial:50, name:"alsa_output.speaker".into(),
+    };
+    let managed = Target::PulsePort { name:target.name.clone(), index:5, port:"speaker".into() };
+    let mut c = Controls::default();
+    c.current = Some(Output { target:managed.clone(), label:"same".into() });
+    c.raw_volume = Some(83);
+    c.qam_observed_output_muted = Some(false);
+    assert!(c.mono_output_witness(now).is_none(), "displayed route alone is not a witness");
+    c.settings_output = Some(SettingsOutputWitness { target, managed, port:Some("speaker".into()),
+        host_epoch:Controls::settings_output_epoch(), observed_at:now });
+    c.settings_output_lease = Some(SettingsOutputLease::new());
+    let first = c.mono_output_witness(now).unwrap();
+    assert!(c.mono_output_witness(now + Duration::from_secs(6)).is_none());
+    c.settings_output.as_mut().unwrap().port = Some("headphones".into());
+    assert!(c.mono_output_witness(now).is_none(), "same index/serial cannot select another port");
+    c.settings_output.as_mut().unwrap().port = Some("speaker".into());
+    c.settings_output_lease.take().unwrap().retire();
+    assert!(!first.current(now) && c.mono_output_witness(now).is_none());
+    c.settings_output_lease = Some(SettingsOutputLease::new());
+    let new = c.mono_output_witness(now).unwrap();
+    assert!(!first.same_route(&new), "reappearance cannot renew the held gesture");
+    c.pending_audio = true;
+    assert!(c.mono_output_witness(now).is_none());
+}
+
+#[test]
 fn w52_settings_output_observed_same_index_replacement_retires_only_its_lease() {
     use audio_mixer::{SettingsAudioTarget,SettingsAudioKind,SettingsAudioServer};
     let epoch=Controls::settings_output_epoch();
@@ -1151,6 +1182,30 @@ impl Controls {
             && witness.target==output.target
             && output.volume.map(u16::from)==self.raw_volume && output.volume.is_some()
             && output.mute==self.qam_observed_output_muted && output.mute.is_some()
+    }
+
+    /// Read only the last pinned native output already accepted by the
+    /// managed worker. A plain QAM target, level, name or index is not a
+    /// physical identity. This accessor never starts or refreshes a read.
+    pub(in crate::bigpicture) fn mono_output_witness(&self, now: Instant) -> Option<audio_mixer::mono::PhysicalOutput> {
+        let current = self.qam_audio_endpoint()?;
+        let witness = self.settings_output.as_ref()?;
+        if self.pending_audio || self.audio_error || current != &witness.managed
+            || mono_inlet_target(current) || self.raw_volume.is_none() || self.qam_observed_output_muted.is_none()
+        { return None; }
+        let exact = match (current, witness.port.as_ref()) {
+            (Target::Pulse { name, index }, None) =>
+                name == &witness.target.name && *index == witness.target.index,
+            (Target::PulsePort { name, index, port }, Some(proved)) =>
+                name == &witness.target.name && *index == witness.target.index && proved == port,
+            _ => false,
+        };
+        if !exact { return None; }
+        let output = audio_mixer::mono::PhysicalOutput {
+            target: witness.target.clone(), port: witness.port.clone(), epoch: witness.host_epoch,
+            sampled_at: witness.observed_at, lease: self.settings_output_lease()?,
+        };
+        output.current(now).then_some(output)
     }
 
     pub(in crate::bigpicture) fn settings_output_generation(&self)->u64 {
