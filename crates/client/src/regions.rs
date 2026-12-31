@@ -170,9 +170,17 @@ fn collect_reply(v: &serde_json::Value, found: &mut CellCatalog, cdns: &mut CdnC
 }
 
 fn normalize_regions(mut regions: Vec<model::DownloadRegion>) -> Vec<model::DownloadRegion> {
-    // One entry per city: keep the fastest.
-    let mut seen = std::collections::HashSet::new();
-    regions.retain(|r| seen.insert(r.name.clone()));
+    // Labels are presentation. Keep the first ranked row for each selectable
+    // policy key: a positive cell ID or the exact validated partner host.
+    let mut cells = std::collections::HashSet::new();
+    let mut hosts = std::collections::HashSet::new();
+    regions.retain(|r| {
+        if r.cell_id != 0 {
+            cells.insert(r.cell_id)
+        } else {
+            depot::cdn::valid_host(&r.host) && hosts.insert(r.host.clone())
+        }
+    });
     for r in &mut regions {
         if r.cell_id == 0 {
             match r.name.as_str() {
@@ -242,6 +250,10 @@ async fn collect_completed_batch(
     for (_, v) in ordered {
         collect_reply(&v, found, cdns);
     }
+}
+
+fn ping_rank(r: &model::DownloadRegion) -> (u32, u32) {
+    (r.ping_ms.unwrap_or(u32::MAX), r.load)
 }
 
 /// Look up every region, time a connection to one server in each, then
@@ -315,7 +327,7 @@ pub(crate) async fn probe_with_catalog(
     }))
     .await;
     let mut out: Vec<(model::DownloadRegion, String, bool)> = timed;
-    out.sort_by_key(|(r, _, _)| (r.ping_ms.unwrap_or(u32::MAX), r.load));
+    out.sort_by_key(|(r, _, _)| ping_rank(r));
     // 3) Download speed, one server at a time so they don't share the line.
     let chunk = match steam_root {
         Some(root) => tokio::task::spawn_blocking(move || test_chunk(&root)).await.ok().flatten(),
@@ -392,6 +404,73 @@ mod tests {
         }
         assert_eq!(batches.len(), 1);
         assert_eq!(found[&7].0, "cache1-fra.steamcontent.com", "final keeps original request order");
+    }
+
+    #[test]
+    fn w53_region_catalog_keeps_exact_keys_across_refresh_rerank() {
+        use super::*;
+        use futures_util::FutureExt;
+
+        let nrt = serde_json::json!({"type":"SteamCache","cell_id":11,"host":"cache1-nrt.steamcontent.com"});
+        let hnd = serde_json::json!({"type":"SteamCache","cell_id":12,"host":"cache1-hnd.steamcontent.com"});
+        let other_nrt = serde_json::json!({"type":"SteamCache","cell_id":11,"host":"cache2-nrt.steamcontent.com"});
+        let partner_a = serde_json::json!({"type":"CDN","host":"edge-a.akamai.example"});
+        let partner_b = serde_json::json!({"type":"CDN","host":"edge-b.akamai.example"});
+        let invalid = serde_json::json!({"type":"CDN","host":"bad/path"});
+        let reply = |servers: Vec<serde_json::Value>| serde_json::json!({"response":{"servers":servers}});
+        let run = |replies: Vec<serde_json::Value>| {
+            let (mut found, mut cdns) = (CellCatalog::new(), CdnCatalog::new());
+            let mut early = EarlyCatalog::default();
+            let mut initial = Vec::new();
+            let source = futures_util::stream::iter(replies.into_iter().enumerate().map(|(i, v)| (i, Some(v))));
+            collect_completed_batch(source, &mut early, &mut |rows| initial.push(rows), &mut found, &mut cdns)
+                .now_or_never().expect("synthetic replies are immediately ready");
+            (initial, catalog_rows(&found, &cdns))
+        };
+        let ids = |rows: &[model::DownloadRegion]| rows.iter().map(|r| r.cell_id).collect::<Vec<_>>();
+
+        let (initial, first) = run(vec![reply(vec![nrt.clone()])]);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(ids(&initial[0]), [11]);
+        assert_eq!(ids(&first), [11]);
+
+        let (initial, complete) = run(vec![
+            reply(vec![]),
+            reply(vec![hnd.clone()]),
+            reply(vec![nrt.clone(), other_nrt, hnd.clone(), partner_a.clone(), partner_b.clone(), partner_a, invalid]),
+        ]);
+        assert_eq!(initial.len(), 1);
+        assert_eq!(ids(&initial[0]), [12]);
+        assert_eq!(ids(&complete), [11, 12, 0, 0]);
+        assert_eq!((&*complete[0].name, &*complete[1].name), ("Tokyo", "Tokyo"));
+        assert_eq!(complete[0].host, "cache1-nrt.steamcontent.com");
+        assert_eq!(complete[2].name, complete[3].name);
+        assert_eq!((&*complete[2].host, &*complete[3].host), ("edge-a.akamai.example", "edge-b.akamai.example"));
+        assert!(complete.iter().all(|r| r.ping_ms.is_none() && r.speed_kbps.is_none()));
+
+        // Feed synthetic probe outcomes to the same ranking and final
+        // normalization as production. 11 can time out or simply be slower.
+        for nrt_ping in [None, Some(51)] {
+            let mut ranked = complete[..2].to_vec();
+            ranked[0].ping_ms = nrt_ping;
+            ranked[1].ping_ms = Some(15);
+            let mut duplicate = ranked[0].clone();
+            duplicate.load = u32::MAX;
+            ranked.push(duplicate);
+            ranked.sort_by_key(ping_rank);
+            let final_rows = normalize_regions(ranked);
+            assert_eq!(ids(&final_rows), [12, 11]);
+            assert_eq!(final_rows[1].ping_ms, nrt_ping);
+            assert_eq!(final_rows[1].speed_kbps, None);
+        }
+
+        // A new request cannot inherit 11 (or a partner) from earlier results.
+        let (initial, missing) = run(vec![reply(vec![hnd])]);
+        assert_eq!(ids(&initial[0]), [12]);
+        assert_eq!(ids(&normalize_regions(missing)), [12]);
+        let (initial, empty) = run(vec![reply(vec![])]);
+        assert!(initial.is_empty());
+        assert!(normalize_regions(empty).is_empty());
     }
 
     #[test]
