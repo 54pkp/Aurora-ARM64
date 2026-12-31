@@ -6402,8 +6402,28 @@ fn property_update_review(f:&mut Frame<'_>,owner:model::SteamId,id:AppId)->Optio
     })
 }
 
+// Keep this narrowly scoped copy in the properties module. If a locale later
+// supplies the key, its translation wins; Simplified Chinese has a local fallback.
+fn property_update_note(english: &'static str, chinese: &'static str) -> &'static str {
+    let lang = i18n::language();
+    let translated = i18n::tr_for_language(lang, english);
+    if lang == i18n::Lang::SimplifiedChinese && translated == english { chinese } else { translated }
+}
+
 fn property_background_update_label(mode:u8,global:Option<bool>)->(&'static str,Option<&'static str>) {
-    if mode>2 {return (t!("Unavailable"),None);}
+    if mode > 2 {
+        // The engine falls back to the observed global setting for an unknown
+        // byte. The stored per-game choice itself remains unavailable and unchecked.
+        let fallback = match global {
+            Some(true) => property_update_note(
+                "Global fallback while playing: allow background downloads", "游戏期间的全局回退：允许后台下载"),
+            Some(false) => property_update_note(
+                "Global fallback while playing: pause background downloads", "游戏期间的全局回退：暂停后台下载"),
+            None => property_update_note(
+                "Global fallback while playing: unknown", "游戏期间的全局回退：未知"),
+        };
+        return (t!("Unavailable"), Some(fallback));
+    }
     property_update_policy_label(mode,global,t!("Allow downloads while playing"),
         t!("Pause background downloads while playing"),manage::background_dl_label)
 }
@@ -6432,6 +6452,13 @@ fn update_picker_labels(kind: PropertiesDropdownKind, review: UpdatePolicyReview
     if kind == PropertiesDropdownKind::AutoUpdate {
         AUTO_UPDATE_MODES.into_iter().map(|mode| {
             let (primary, subtitle) = property_auto_update_readout(mode, review.global_auto, review.hard_gate);
+            let subtitle = subtitle.or_else(|| match (mode, review.hard_gate) {
+                (3, Some(true)) => Some(property_update_note(
+                    "Follows the schedule; does not start a download.", "按计划调度；选择此项不会开始下载。")),
+                (2, Some(true)) => Some(property_update_note(
+                    "Prioritizes eligible updates; does not start a download.", "仅将已符合条件的更新排在前面；选择此项不会开始下载。")),
+                _ => None,
+            });
             stack(primary, subtitle)
         }).collect()
     } else {
@@ -6715,7 +6742,8 @@ fn w52_updates_rows_and_picker_agree_and_reject_stale_revision() {
     assert_eq!(explicit_source, None);
     let labels = update_picker_labels(AutoUpdate, current);
     assert_eq!(labels[0], format!("{inherited}\n{}", source.unwrap()));
-    assert_eq!(labels[auto_update_choice(3)], explicit);
+    assert_eq!(labels[auto_update_choice(3)].lines().next(), Some(explicit.as_str()));
+    assert_eq!(labels[auto_update_choice(3)].lines().count(), 2);
     let (background, source) = property_background_update_label(0, current.global_background);
     assert_eq!(update_picker_labels(BackgroundDownloads, current)[0],
         format!("{background}\n{}", source.unwrap()));
@@ -6832,6 +6860,90 @@ fn m34q_updates_actual_picker_accepts_fresh_choice_but_cancel_never_writes() {
             }
             assert_eq!(writes, usize::from(target == 1));
         }
+    }
+}
+
+#[test]
+fn w53_updates_actual_picker_paints_scheduling_explanations_without_writes() {
+    use i18n::Lang::{English, SimplifiedChinese};
+
+    let kind = PropertiesDropdownKind::AutoUpdate;
+    let read = UpdatePolicyReview {
+        auto: 0, background: 0, global_auto: Some(true), global_auto_revision: 4,
+        hard_gate: Some(true), global_background: Some(false),
+    };
+    for lang in [English, SimplifiedChinese] {
+        crate::builtin::with_language(lang, || {
+            let labels = update_picker_labels(kind, read);
+            let ordinary = auto_update_choice(3);
+            let priority = auto_update_choice(2);
+            assert!(labels[0].starts_with(manage::auto_update_label(0)));
+            assert_eq!(labels[auto_update_choice(1)], manage::auto_update_label(1));
+            let (normal_note, priority_note) = if lang == SimplifiedChinese {
+                ("按计划调度；选择此项不会开始下载。", "仅将已符合条件的更新排在前面；选择此项不会开始下载。")
+            } else {
+                ("Follows the schedule; does not start a download.", "Prioritizes eligible updates; does not start a download.")
+            };
+            assert_eq!(labels[ordinary].lines().nth(1), Some(normal_note));
+            assert_eq!(labels[priority].lines().nth(1), Some(priority_note));
+            for (global, en, zh) in [
+                (Some(true), "Global fallback while playing: allow background downloads", "游戏期间的全局回退：允许后台下载"),
+                (Some(false), "Global fallback while playing: pause background downloads", "游戏期间的全局回退：暂停后台下载"),
+                (None, "Global fallback while playing: unknown", "游戏期间的全局回退：未知"),
+            ] {
+                assert_eq!(property_background_update_label(u8::MAX, global),
+                    (t!("Unavailable"), Some(if lang == SimplifiedChinese { zh } else { en })));
+                assert_eq!(background_update_choice(u8::MAX), usize::MAX);
+            }
+            for (gate, reason) in [(Some(false), t!("Paused")), (None, t!("Global setting unavailable"))] {
+                let blocked = update_picker_labels(kind, UpdatePolicyReview { hard_gate: gate, ..read });
+                assert_eq!(blocked[ordinary].lines().nth(1), Some(reason));
+                assert_eq!(blocked[priority].lines().nth(1), Some(reason));
+                assert_eq!(blocked[auto_update_choice(1)], labels[auto_update_choice(1)]);
+            }
+
+            let options = labels.iter().map(String::as_str).collect::<Vec<_>>();
+            for (width, scale, text_pct) in [(720.0, 1.0, 100), (392.0, 1.5, 150)] {
+                let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, 480.0));
+                for selected in [ordinary, priority] {
+                    let ctx = egui::Context::default();
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    ui::install_fonts(&ctx);
+                    super::settings_paint::publish_native_text_scale(&ctx, text_pct);
+                    let id = kind.origin(42).with("w53-update-admission");
+                    let mut focus = Focus::default();
+                    let mut input = PropertiesDropdownInput::default();
+                    let current = UpdatePolicyReview { auto: AUTO_UPDATE_MODES[selected], ..read };
+                    for step in 0..5 {
+                        let mut outcome = SpDropdownOutcome::Open;
+                        let mut frame = 0;
+                        let mut out = ctx.run_ui(egui::RawInput {
+                            screen_rect: Some(screen), focused: true, ..Default::default()
+                        }, |ui| {
+                            // Put real focus on Cancel on a neutral frame first,
+                            // allowing the narrow picker to reveal it before A.
+                            if step == 2 { focus.current = Some(id.with(options.len())); }
+                            focus.begin(ui, None, step == 4);
+                            frame = ui.ctx().cumulative_frame_nr();
+                            outcome = show_properties_adaptive_picker(ui, &mut focus, screen, id,
+                                super::gap5_geometry::Menu::Resolution, &options, Some(selected), scale,
+                                t!("Automatic updates"), &mut input);
+                        });
+                        textures.finish(&mut out);
+                        if step == 1 {
+                            assert_eq!(focus.current, Some(id.with(selected)));
+                            assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(ink)
+                                if ink.galley.job.text == labels[selected] && !ink.galley.elided
+                                    && shape.clip_rect.contains_rect(Rect::from_min_size(ink.pos, ink.galley.size())))),
+                                "focused scheduling explanation must be fully painted");
+                        }
+                        assert_eq!(outcome, if step == 4 { SpDropdownOutcome::Cancelled } else { SpDropdownOutcome::Open });
+                        assert!(apply_properties_update_choice(id, kind, Some(current), Some(current), outcome, frame,
+                            |_, _| panic!("painting or cancel cannot write")).is_none());
+                    }
+                }
+            }
+        });
     }
 }
 
@@ -7021,12 +7133,22 @@ fn w53_background_download_question_survives_narrow_and_wide_readouts() {
     ] {
         for width in [280.0_f32, 760.0] {
             for scale in [1.0_f32, 1.5] {
-                for (mode, locked) in [(0, false), (2, false), (0, true), (2, true)] {
+                for (mode, global, locked) in [
+                    (0, Some(false), false), (2, Some(false), false),
+                    (0, Some(false), true), (2, Some(false), true),
+                    (u8::MAX, Some(true), false), (u8::MAX, Some(false), false),
+                    (u8::MAX, None, true),
+                ] {
                     let ctx = egui::Context::default();
                     ui::install_fonts(&ctx);
                     let screen = Rect::from_min_size(Pos2::ZERO, vec2(width + 40.0, 620.0));
                     let row = PropertiesDropdownKind::BackgroundDownloads.origin(42);
-                    let (value, source) = property_background_update_label(mode, Some(false));
+                    let (value, source) = property_background_update_label(mode, global);
+                    if mode == u8::MAX {
+                        assert_eq!(value, t!("Unavailable"));
+                        assert_eq!(background_update_choice(mode), usize::MAX);
+                        assert!(source.is_some(), "the unavailable raw mode still explains the global fallback");
+                    }
                     let reason = t!("Busy");
                     let blocked = locked.then_some(reason);
                     let inherited_and_busy = source.filter(|_| locked).map(|s| format!("{s}\n{reason}"));
