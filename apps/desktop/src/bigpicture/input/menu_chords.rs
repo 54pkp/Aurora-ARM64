@@ -450,6 +450,11 @@ impl Draft {
         Self { scope, which, initial, value, frame, conflict, reserved, invalid: false, pad: None }
     }
     pub(crate) fn retire_pad(&mut self) { self.pad = None; }
+    /// Read the reducer's exact queued pad edge without consuming it.
+    pub(crate) fn current_pad_edge(&self, frame: u64, mark: Option<u64>) -> Option<DraftEdge> {
+        self.pad.filter(|(at, _, proof)| *at == frame && *proof == mark
+            && proof.is_none_or(|m| m & 1 != 0)).map(|(_, edge, _)| edge)
+    }
     pub(crate) fn fresh_inventory_pad(&self, ctx: &Context) -> bool {
         let frame = ctx.cumulative_frame_nr();
         self.pad.is_some_and(|(at, _, mark)| at == frame && mark.is_some()
@@ -637,8 +642,8 @@ pub(crate) fn take_draft_edge(ctx: &Context, draft: &mut Draft) -> DraftEdge {
         _ => true,
     }));
     let mark = super::capture_pad_mark(ctx);
-    let pad = draft.pad.take().filter(|(at,_, proof)| *at == frame && *proof == mark
-        && proof.is_none_or(|m| m & 1 != 0)).map(|(_,e,_)|e);
+    let pad = draft.current_pad_edge(frame, mark);
+    draft.retire_pad();
     // Cancel is safe even when another input owner in this batch would
     // make confirmation ambiguous. Treat fresh bare Escape like pad Back.
     if pad == Some(DraftEdge::Cancel)

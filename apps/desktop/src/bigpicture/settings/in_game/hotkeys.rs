@@ -128,12 +128,15 @@ struct ConfirmationView {
     opened: u64,
     pair: Option<menu_chords::MenuChords>,
     conflict: Option<ConflictTarget>,
+    candidate: Option<menu_chords::Chord>,
+    invalid: bool,
 }
 
 impl ConfirmationView {
     fn from_draft(draft: &Draft) -> Self {
         Self { scope: draft.scope, which: draft.which, opened: draft.frame,
-            pair: draft.replacement(), conflict: conflict_target(draft) }
+            pair: draft.replacement(), conflict: conflict_target(draft),
+            candidate: draft.value.clone(), invalid: draft.invalid }
     }
 
     fn confirmed(&self, draft: &Draft, stable: bool, edited: bool, confirm: bool)
@@ -150,6 +153,7 @@ struct ConfirmationFence {
     blocked: bool,
     retire_pointer: bool,
     review: ReviewFence,
+    edit: DraftEditFence,
 }
 
 impl ConfirmationFence {
@@ -178,6 +182,7 @@ impl ConfirmationFence {
         self.shown = None;
         self.retire_pointer |= pointer;
         self.review.retire(pointer);
+        self.edit = DraftEditFence::default();
     }
 }
 
@@ -310,6 +315,24 @@ fn witness_key(ctx: &egui::Context) -> Id {
     Id::unique(("w52-menu-chord-confirmation", ctx.viewport_id()))
 }
 
+fn retire_inventory_review(ctx: &egui::Context, witness: Id) {
+    ctx.data_mut(|data| data.remove::<ConfirmationFence>(witness));
+}
+
+fn capture_mark_current(ctx: &egui::Context, witness: Id, observed: Option<u64>,
+    before_capture: &Draft) -> bool
+{
+    if observed == crate::bigpicture::input::capture_pad_mark(ctx) { return true; }
+    // Neither an old input nor a review observed before replacement/neutral
+    // may survive. All Context keys are constructed before taking its lock.
+    let mut retired = before_capture.clone();
+    retired.retire_pad();
+    retire_inventory_review(ctx, witness);
+    menu_chords::store_draft(ctx, Some(retired));
+    ctx.request_repaint();
+    false
+}
+
 fn clear_capture_temp(ctx: &egui::Context) {
     menu_chords::set_waiting_release(ctx, None);
     let pads = pad_session_key(ctx);
@@ -394,6 +417,21 @@ fn capture_edge(ctx: &egui::Context, draft: &mut Draft) -> (CaptureKeys, DraftEd
     (keys, edge, false, false)
 }
 
+fn capture_edge_if_current(ctx: &egui::Context, draft: &mut Draft, before_capture: &Draft,
+    witness: Id, mark: Option<u64>) -> Option<(CaptureKeys, DraftEdge, bool, bool)>
+{
+    let fresh_escape = ctx.input(|i| i.events.iter().any(|event| matches!(event,
+        egui::Event::Key { key: egui::Key::Escape, pressed: true, repeat: false,
+            modifiers, .. } if *modifiers == egui::Modifiers::NONE)));
+    let input = capture_edge(ctx, draft);
+    #[cfg(test)]
+    tests::advance_inventory_probe(ctx, tests::InventoryProbePoint::AfterInput);
+    // The independent, fresh Escape still owns Cancel. A queued old pad Back
+    // is not an Escape and cannot close the replacement's review.
+    (capture_mark_current(ctx, witness, mark, before_capture)
+        || (input.1 == DraftEdge::Cancel && fresh_escape)).then_some(input)
+}
+
 fn confirm_intent(edge: DraftEdge, pointer_confirm: bool, keys: CaptureKeys, pointer_batch: bool) -> bool {
     match edge {
         DraftEdge::Cancel | DraftEdge::Previous | DraftEdge::Next | DraftEdge::Reset => false,
@@ -431,19 +469,140 @@ fn cancel_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, draft
     close_capture(bp, f, ctx, draft);
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftEdit { Unbind, Reset }
+
+impl DraftEdit {
+    const ALL: [Self; 2] = [Self::Unbind, Self::Reset];
+    fn index(self) -> usize {
+        match self { Self::Unbind => 0, Self::Reset => 1 }
+    }
+    fn apply(self, draft: &mut Draft) {
+        match self { Self::Unbind => draft.update(None), Self::Reset => draft.reset() }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EditLayout {
+    review: ReviewGeometry,
+    buttons: [(Id, Rect, Rect); 2],
+}
+
+#[derive(Clone, Debug, Default)]
+struct DraftEditFence {
+    shown: Option<(u64, EditLayout)>,
+    held: Option<(u64, DraftEdit, EditLayout)>,
+}
+
+impl DraftEditFence {
+    fn intent(&mut self, ctx: &egui::Context, panel: &egui::containers::modal::ModalResponse<ReviewPaint>,
+        permitted: bool) -> Option<DraftEdit>
+    {
+        let painted = &panel.inner;
+        if !permitted || !panel.is_top_modal || painted.scrolling
+            || ctx.current_pass_index() != 0 || ctx.will_discard()
+        {
+            *self = Self::default();
+            return None;
+        }
+
+        let layout = EditLayout { review: painted.geometry,
+            buttons: std::array::from_fn(|index| {
+                let r = &painted.edits[index];
+                (r.id, r.rect, r.interact_rect)
+            }) };
+        let visible = |action: DraftEdit| {
+            let (_, rect, hit) = layout.buttons[action.index()];
+            rect.is_finite() && rect.is_positive() && hit.is_finite()
+                && hit.contains_rect(rect) && layout.review.candidate_clip.contains_rect(rect)
+                && layout.review.screen.contains_rect(rect)
+        };
+        let frame = ctx.cumulative_frame_nr();
+        let previously_shown = self.shown.replace((frame, layout));
+        let previous_hold = self.held.take();
+        let (pressed, released, down, origin, position, exclusive, tap) = ctx.input(|i| {
+            let mut boundaries = i.events.iter().filter_map(|event| match event {
+                egui::Event::PointerButton { button, pressed, pos, .. } => Some((*button, *pressed, *pos)),
+                _ => None,
+            });
+            let first = boundaries.next();
+            let second = boundaries.next();
+            let released = i.pointer.primary_released();
+            let interrupted = i.events.iter().any(|event| match event {
+                egui::Event::WindowFocused(false)
+                | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => true,
+                egui::Event::PointerGone => !released,
+                _ => false,
+            });
+            let tap = match (first, second) {
+                (Some((egui::PointerButton::Primary, true, start)),
+                 Some((egui::PointerButton::Primary, false, end))) => Some((start, end)),
+                _ => None,
+            };
+            let exclusive = !interrupted && boundaries.next().is_none()
+                && first.is_none_or(|(button, _, _)| button == egui::PointerButton::Primary)
+                && (second.is_none() || tap.is_some());
+            (i.pointer.primary_pressed(), released, i.pointer.primary_down(),
+                i.pointer.press_origin(), i.pointer.interact_pos(), exclusive, tap)
+        });
+        if !exclusive { return None; }
+        let target = |action: DraftEdit| &painted.edits[action.index()];
+        let stable_layout = previously_shown.is_some_and(|(at, old)|
+            at.checked_add(1) == Some(frame) && old == layout);
+        let click = |action| target(action).clicked_by(egui::PointerButton::Primary)
+            && DraftEdit::ALL.into_iter().all(|other| other == action
+                || !target(other).clicked_by(egui::PointerButton::Primary));
+        if let Some((start, end)) = tap {
+            // Fast taps can arrive in one render batch. The complete new
+            // contact must still match the previous and current actual paint.
+            return (pressed && released && !down && previous_hold.is_none() && stable_layout)
+                .then(|| DraftEdit::ALL.into_iter().find(|&action| visible(action)
+                    && target(action).rect.contains(start) && target(action).rect.contains(end)
+                    && click(action))).flatten();
+        }
+        if pressed {
+            if released || !down || !stable_layout { return None; }
+            let mut hits = DraftEdit::ALL.into_iter().filter(|&action| {
+                let response = target(action);
+                visible(action) && response.is_pointer_button_down_on()
+                    && origin.is_some_and(|origin| response.rect.contains(origin))
+            });
+            if let (Some(action), None) = (hits.next(), hits.next()) {
+                self.held = Some((frame, action, layout));
+            }
+            return None;
+        }
+
+        let (at, action, old) = previous_hold?;
+        let action_response = target(action);
+        if at.checked_add(1) != Some(frame) || old != layout || !visible(action)
+            || !position.is_some_and(|pos| action_response.rect.contains(pos))
+        { return None; }
+        if released {
+            // A release matching the exact same painted action is a proposal
+            // only. The host still checks the live visit, prefs and inventory.
+            return (!down && click(action)).then_some(action);
+        }
+        if down && action_response.is_pointer_button_down_on() {
+            self.held = Some((frame, action, layout));
+        }
+        None
+    }
+}
+
 struct ReviewPaint {
     geometry: ReviewGeometry,
     scrolling: bool,
-    edited: bool,
+    edits: [egui::Response; 2],
     confirm: bool,
     cancel: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
-    draft: &mut Draft, view: &MenuChordView, shown: &ConfirmationView,
+    draft: &Draft, view: &MenuChordView, shown: &ConfirmationView,
     admitted_pass: bool, waiting_release: bool, stable: bool, key_batch: CaptureKeys,
-    edge: DraftEdge, first_review: bool,
+    edge: DraftEdge, competing_pad: bool, first_review: bool,
 ) -> egui::containers::modal::ModalResponse<ReviewPaint> {
     let screen = ctx.content_rect();
     let scale = scale.max(0.5);
@@ -507,26 +666,23 @@ fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
                 if draft.conflict {
                     ui.label(t!("Choose a different key combination."));
                 }
-                let edited = ui.horizontal_wrapped(|ui| {
-                    let pointer_edit = admitted_pass && stable && key_batch == CaptureKeys::Quiet && edge != DraftEdge::Confirm;
-                    let unbind = ui.add_enabled(pointer_edit, egui::Button::new(t!("Unbind")))
-                        .clicked_by(egui::PointerButton::Primary);
-                    let reset = ui.add_enabled(pointer_edit, egui::Button::new(t!("Reset to default")))
-                        .clicked_by(egui::PointerButton::Primary);
-                    match (unbind, reset) {
-                        (true, false) => draft.update(None),
-                        (false, true) => draft.reset(),
-                        _ => {}
-                    }
-                    unbind || reset
+                let edits = ui.horizontal_wrapped(|ui| {
+                    let enabled = admitted_pass && !waiting_release && stable
+                        && key_batch == CaptureKeys::Quiet && edge == DraftEdge::None && !competing_pad;
+                    [
+                        ui.add_enabled(enabled, egui::Button::new(t!("Unbind"))),
+                        ui.add_enabled(enabled, egui::Button::new(t!("Reset to default"))),
+                    ]
                 }).inner;
-                (candidate, ui.clip_rect(), edited, revealing)
+                (candidate, ui.clip_rect(), edits, revealing)
             });
-            let (candidate, candidate_clip, edited, revealing) = body.inner;
+            let (candidate, candidate_clip, edits, revealing) = body.inner;
             let candidate_clip = candidate_clip.intersect(body.inner_rect).intersect(screen);
             let candidate_visible = candidate.is_finite() && candidate.is_positive()
                 && candidate_clip.contains_rect(candidate) && screen.contains_rect(candidate);
-            let valid = admitted_pass && !waiting_release && stable && !edited && candidate_visible
+            let edit_released = edits.iter().any(|response|
+                response.clicked_by(egui::PointerButton::Primary));
+            let valid = admitted_pass && !waiting_release && stable && !edit_released && candidate_visible
                 && !scroll_requested && !revealing && key_batch != CaptureKeys::Competing && shown.pair.is_some();
             let (confirm, cancel, footer_clip) = ui.horizontal(|ui| {
                 let half = ((ui.available_width()-ui.spacing().item_spacing.x)*0.5).max(1.0);
@@ -544,7 +700,9 @@ fn paint_capture_review(ctx: &egui::Context, scale: f32, stick_scroll: f32,
             };
             let scrolling = scroll_requested || revealing || body.state.velocity() != egui::Vec2::ZERO
                 || body.state.overscroll() != egui::Vec2::ZERO;
-            ReviewPaint { geometry, scrolling, edited,
+            #[cfg(test)]
+            tests::advance_inventory_probe(ctx, tests::InventoryProbePoint::InPaint);
+            ReviewPaint { geometry, scrolling, edits,
                 confirm:confirm.clicked_by(egui::PointerButton::Primary),
                 cancel:cancel.clicked() && footer_clip.contains_rect(cancel.rect) }
         })
@@ -580,6 +738,7 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         return;
     }
     let mark = crate::bigpicture::input::capture_pad_mark(ctx);
+    let witness = witness_key(ctx);
     let pad_transition = if admitted_pass {
         let key = pad_session_key(ctx);
         let mut session = ctx.data(|d| d.get_temp::<CapturePadSession>(key));
@@ -609,21 +768,16 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let fresh_pad = draft.fresh_inventory_pad(ctx);
     if reconnected || mark.is_some_and(|m| m & 1 == 0) {
         if !fresh_pad { draft.retire_pad(); }
-        let witness = witness_key(ctx);
-        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness); });
+        retire_inventory_review(ctx, witness);
     }
     let before_capture = draft.clone();
     let before_reconnect = (reconnected && !fresh_pad).then(|| draft.clone());
-    let (key_batch, edge, waiting_release, clear_release) = capture_edge(ctx, &mut draft);
-    if mark != crate::bigpicture::input::capture_pad_mark(ctx) {
-        let mut retired = before_capture;
-        retired.retire_pad();
-        let witness = witness_key(ctx);
-        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness); });
-        menu_chords::store_draft(ctx, Some(retired));
-        ctx.request_repaint();
-        return;
-    }
+    // The reducer applies draft-only pad edits and returns None, including
+    // a no-op Reset. Inspect the same admitted pad edge before reducing.
+    let competing_pad = draft.current_pad_edge(ctx.cumulative_frame_nr(), mark).is_some();
+    let Some((key_batch, edge, waiting_release, clear_release)) =
+        capture_edge_if_current(ctx, &mut draft, &before_capture, witness, mark)
+    else { return; };
     if edge == DraftEdge::Cancel {
         cancel_capture(bp,f,ctx,&draft);
         return;
@@ -644,25 +798,23 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
     let (down, pointer_edge) = ctx.input(|i| (i.pointer.primary_down(),
         i.pointer.primary_pressed() || i.pointer.primary_released()));
     let pointer = down || pointer_edge;
-    let witness_key = witness_key(ctx);
-    let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness_key)).unwrap_or_default();
-    let stable = fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(), pointer,
+    let mut fence = ctx.data(|d| d.get_temp::<ConfirmationFence>(witness)).unwrap_or_default();
+    let semantic_stable = fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(), pointer,
         key_batch == CaptureKeys::Competing);
-    let panel = paint_capture_review(ctx, f.s, f.stick_scroll, &mut draft, &view, &shown,
-        admitted_pass, waiting_release, stable, key_batch, edge, fence.review.shown.is_none());
+    let panel = paint_capture_review(ctx, f.s, f.stick_scroll, &draft, &view, &shown,
+        admitted_pass, waiting_release, semantic_stable, key_batch, edge, competing_pad,
+        fence.review.shown.is_none());
     let review = &panel.inner;
-    let (confirm,cancel,edited) = (review.confirm,review.cancel,review.edited);
     let geometry = review.geometry;
     let review_stable = review_admission(&mut fence.review, ctx, &panel,
         pointer, edge, key_batch, waiting_release);
-    let stable = stable && review_stable;
+    let stable = semantic_stable && review_stable;
     if !admitted_pass { return; }
-    if mark != crate::bigpicture::input::capture_pad_mark(ctx) {
-        let mut retired = before_capture;
-        retired.retire_pad();
-        ctx.data_mut(|d| { d.remove::<ConfirmationFence>(witness_key); });
-        menu_chords::store_draft(ctx, Some(retired));
-        ctx.request_repaint();
+    let cancel = panel.is_top_modal && (review.cancel || panel.should_close());
+    let proposed_edit = fence.edit.intent(ctx, &panel, semantic_stable && !waiting_release
+        && key_batch == CaptureKeys::Quiet && edge == DraftEdge::None && !competing_pad);
+    if !capture_mark_current(ctx, witness, mark, &before_capture) {
+        if cancel && !ctx.will_discard() { cancel_capture(bp, f, ctx, &before_capture); }
         return;
     }
     if ctx.will_discard() {
@@ -670,6 +822,19 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
         return;
     }
+    // A fresh modal cancel wins before either kind of edit. The body painter
+    // has no write access to the draft, even on reflow or provisional passes.
+    if cancel {
+        cancel_capture(bp, f, ctx, &draft);
+        return;
+    }
+    let edited = if let Some(edit) = proposed_edit
+        && owns_capture(&draft, Visit::current(bp, f, ctx).map(edit_scope), bp.focus.current)
+        && f.app.prefs.menu_chord_view(Some(draft.scope.owner)) == view
+    {
+        edit.apply(&mut draft);
+        true
+    } else { false };
     if clear_release {
         menu_chords::set_waiting_release(ctx, None);
         ctx.request_repaint();
@@ -679,22 +844,19 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
         ctx.request_repaint();
     }
     if edited { fence.edited(pointer); }
-    ctx.data_mut(|d| d.insert_temp(witness_key, fence));
+    ctx.data_mut(|d| d.insert_temp(witness, fence));
     // Paint a quiet frame after a retired release as well as after a key edit.
     if edited || (!stable && !down && geometry.full()) { ctx.request_repaint(); }
-    // A fresh explicit modal action only; B/Escape never confirms or enters
-    // lower settings navigation. A stale owner or visit cannot save.
-    if cancel || panel.should_close() {
-        cancel_capture(bp,f,ctx,&draft);
-        return;
-    }
+    // B/Escape never confirms or enters lower settings navigation. A stale
+    // owner or visit cannot save, and an inventory change retires the batch.
     if let Some(replacement) = shown.confirmed(&draft, stable, edited,
-        confirm_intent(edge, confirm, key_batch, pointer)) {
+        confirm_intent(edge, review.confirm, key_batch, pointer)) {
         let current = Visit::current(bp,f,ctx).map(edit_scope);
         if owns_capture(&draft, current, bp.focus.current)
             && f.app.prefs.menu_chord_view(Some(draft.scope.owner)) == view
             && ctx.current_pass_index() == 0 && !ctx.will_discard()
         {
+            if !capture_mark_current(ctx, witness, mark, &before_capture) { return; }
             if draft.which.recording() && replacement == view.pair {
                 // A valid duplicate confirmation (including clearing an
                 // already unbound key) does not warrant a preference write.
@@ -708,7 +870,9 @@ fn show_capture(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Context, current
             }
         }
     }
-    menu_chords::store_draft(ctx,Some(draft));
+    if capture_mark_current(ctx, witness, mark, &before_capture) {
+        menu_chords::store_draft(ctx,Some(draft));
+    }
 }
 
 fn begin_row(key: &'static str, title: &str, visit: Option<Visit>, frame: u64,
@@ -1112,6 +1276,221 @@ mod tests {
         assert_eq!(draft.initial,original);
     }
 
+    use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum InventoryProbePoint { AfterInput, InPaint }
+
+    #[derive(Clone)]
+    struct InventoryProbe {
+        point: InventoryProbePoint,
+        mark: Arc<AtomicU64>,
+        next: u64,
+    }
+
+    fn inventory_probe_id() -> Id { Id::new("m33i-hotkey-inventory-test-probe") }
+
+    pub(super) fn advance_inventory_probe(ctx: &egui::Context, point: InventoryProbePoint) {
+        let id = inventory_probe_id();
+        let probe = ctx.data_mut(|data| {
+            let probe = data.get_temp::<InventoryProbe>(id).filter(|p| p.point == point);
+            if probe.is_some() { data.remove::<InventoryProbe>(id); }
+            probe
+        });
+        if let Some(probe) = probe { probe.mark.store(probe.next, Ordering::Release); }
+    }
+
+    #[test]
+    fn w53_hotkey_mid_paint_inventory_swap_retires_without_context_lock() {
+        // Keep the watchdog off the Context lock. It must fail rather than
+        // waiting forever if a Context key is read inside the retirement lock.
+        let (finished, completion) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            for (point, before, after) in [
+                (InventoryProbePoint::AfterInput, 3, 4),
+                (InventoryProbePoint::InPaint, 3, 4),
+                (InventoryProbePoint::AfterInput, 4, 5),
+                (InventoryProbePoint::InPaint, 4, 5),
+            ] {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let inventory = Arc::new(AtomicU64::new(before));
+                // Same typed Context entry read by the production pad reader.
+                let inventory_key = Id::new("w53-capture-pad-inventory");
+                let mut draft = synthetic_draft();
+                let mut warm = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let ctx = ui.ctx();
+                    let witness = witness_key(ctx);
+                    ctx.data_mut(|d| {
+                        d.insert_temp(inventory_key, inventory.clone());
+                        d.insert_temp(witness, ConfirmationFence::default());
+                    });
+                    draft.frame = ctx.cumulative_frame_nr();
+                    menu_chords::store_draft(ctx, Some(draft.clone()));
+                });
+                textures.finish(&mut warm);
+                let original = ConfirmationView::from_draft(&draft);
+                let mut retired = false;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    events: vec![egui::Event::Key { key: egui::Key::J, physical_key: None,
+                        pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT }],
+                    ..Default::default()
+                }, |ui| {
+                    let ctx = ui.ctx();
+                    if ctx.current_pass_index() != 0 { return; }
+                    let witness = witness_key(ctx);
+                    ctx.data_mut(|d| d.insert_temp(inventory_probe_id(),
+                        InventoryProbe { point, mark: inventory.clone(), next: after }));
+                    let snapshot = draft.clone();
+                    let Some((keys, edge, waiting, _)) = capture_edge_if_current(
+                        ctx, &mut draft, &snapshot, witness, Some(before),
+                    ) else {
+                        retired = point == InventoryProbePoint::AfterInput;
+                        return;
+                    };
+                    let view = MenuChordView { pair: draft.initial.clone(), pending: false, failed: false };
+                    let shown = ConfirmationView::from_draft(&draft);
+                    let _paint = paint_capture_review(ctx, 1.0, 0.0, &draft, &view, &shown,
+                        true, waiting, true, keys, edge, false, false);
+                    retired = point == InventoryProbePoint::InPaint
+                        && !capture_mark_current(ctx, witness, Some(before), &snapshot);
+                });
+                textures.finish(&mut out);
+                assert!(retired, "changed generation/neutral bit did not retire at its input or paint gate");
+                assert_eq!(inventory.load(Ordering::Acquire), after);
+                assert_eq!(ConfirmationView::from_draft(&menu_chords::draft(&ctx).unwrap()), original);
+                let witness = witness_key(&ctx);
+                assert!(ctx.data(|d| d.get_temp::<ConfirmationFence>(witness)).is_none());
+            }
+            finished.send(()).unwrap();
+        });
+        let complete = completion.recv_timeout(std::time::Duration::from_secs(20));
+        if matches!(complete, Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+            panic!("inventory retirement blocked the real modal paint pass");
+        }
+        test.join().unwrap();
+        complete.unwrap();
+    }
+
+    #[test]
+    fn w53_hotkey_draft_edit_reflow_and_competing_inputs_require_fresh_contact() {
+        use egui::{Event, Modifiers, PointerButton, RawInput};
+        let touch = |p, pressed| Event::PointerButton {
+            pos: p, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+        };
+        let large = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+        let reflow = Rect::from_min_size(pos2(0.0, 0.0), vec2(1276.0, 720.0));
+        let short = Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 260.0));
+        for scale in [1.0, 1.5, 2.0] {
+            for action in DraftEdit::ALL {
+                let ctx = egui::Context::default();
+                let mut textures = FrameTextures::default();
+                let mut draft = Draft::new(synthetic_draft().scope, Which::Guide,
+                    menu_chords::MenuChords::default(), 0);
+                if action == DraftEdit::Reset { draft.update(None); }
+                let original = ConfirmationView::from_draft(&draft);
+                let view = MenuChordView { pair: draft.initial.clone(), pending: false, failed: false };
+                let mut fence = ConfirmationFence::default();
+                let paint = |textures: &mut FrameTextures, fence: &mut ConfirmationFence,
+                    draft: &mut Draft, viewport, stick, events, pad: Option<DraftEdge>| {
+                    let mut seen = None;
+                    let mut out = ctx.run_ui(RawInput {
+                        screen_rect: Some(viewport), events, ..Default::default()
+                    }, |ui| {
+                        let ctx = ui.ctx();
+                        if ctx.current_pass_index() != 0 { return; }
+                        if let Some(pad) = pad {
+                            menu_chords::store_draft(ctx, Some(draft.clone()));
+                            menu_chords::queue_draft_pad(ctx, pad);
+                            if let Some(queued) = menu_chords::draft(ctx) { *draft = queued; }
+                        }
+                        let frame = ctx.cumulative_frame_nr();
+                        let competing = draft.current_pad_edge(frame, None).is_some();
+                        let shown_before = draft.clone();
+                        let witness = witness_key(ctx);
+                        let Some((keys, edge, waiting, _)) = capture_edge_if_current(
+                            ctx, draft, &shown_before, witness, None,
+                        ) else { return; };
+                        let pointer = ctx.input(|i| i.pointer.primary_down()
+                            || i.pointer.primary_pressed() || i.pointer.primary_released());
+                        let shown = ConfirmationView::from_draft(draft);
+                        let stable = fence.observe_input(frame, shown.clone(), pointer,
+                            keys == CaptureKeys::Competing);
+                        let panel = paint_capture_review(ctx, scale, stick, draft, &view, &shown,
+                            true, waiting, stable, keys, edge, competing, fence.review.shown.is_none());
+                        let _ = review_admission(&mut fence.review, ctx, &panel, pointer,
+                            edge, keys, waiting);
+                        let edit = fence.edit.intent(ctx, &panel, stable && !waiting
+                            && keys == CaptureKeys::Quiet && edge == DraftEdge::None && !competing);
+                        if ctx.will_discard() { return; }
+                        if let Some(edit) = edit {
+                            edit.apply(draft);
+                            fence.edited(pointer);
+                        }
+                        seen = Some((panel.inner.edits[action.index()].rect, edit, edge));
+                    });
+                    textures.finish(&mut out);
+                    seen
+                };
+
+                // Settle the real modal before a primary contact. No
+                // synthetic response is supplied to the painter or arbiter.
+                let mut rect = Rect::NOTHING;
+                for _ in 0..6 {
+                    rect = paint(&mut textures, &mut fence, &mut draft, large, 0.0,
+                        vec![], None).unwrap().0;
+                }
+                let pos = rect.center();
+                let press = || vec![Event::PointerMoved(pos), touch(pos, true)];
+                let release = || vec![Event::PointerMoved(pos), touch(pos, false)];
+                assert!(paint(&mut textures, &mut fence, &mut draft, large, 0.0,
+                    press(), None).unwrap().1.is_none());
+                let (moved, edit, _) = paint(&mut textures, &mut fence, &mut draft,
+                    reflow, 0.0, release(), None).unwrap();
+                assert!(moved.contains(pos), "old contact must still hit the new button");
+                assert_eq!(edit, None);
+                assert_eq!(ConfirmationView::from_draft(&draft), original);
+
+                for _ in 0..6 {
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0, vec![], None);
+                }
+                paint(&mut textures, &mut fence, &mut draft, large, 0.0, press(), None);
+                assert_eq!(paint(&mut textures, &mut fence, &mut draft, short, 25.0,
+                    release(), None).unwrap().1, None);
+                assert_eq!(ConfirmationView::from_draft(&draft), original);
+
+                for _ in 0..6 {
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0, vec![], None);
+                }
+                paint(&mut textures, &mut fence, &mut draft, large, 0.0, press(), None);
+                // The Guide reducer returns None and changes nothing for pad
+                // Reset, but it remains a competing admitted input in this batch.
+                let (_, edit, edge) = paint(&mut textures, &mut fence, &mut draft,
+                    large, 0.0, release(), Some(DraftEdge::Reset)).unwrap();
+                assert_eq!(edge, DraftEdge::None);
+                assert_eq!(edit, None);
+                assert_eq!(ConfirmationView::from_draft(&draft), original);
+
+                for _ in 0..6 {
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0, vec![], None);
+                }
+                let edit = if scale == 2.0 {
+                    // A complete fast tap is new contact, not an old release.
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0,
+                        vec![Event::PointerMoved(pos), touch(pos, true), touch(pos, false)],
+                        None).unwrap().1
+                } else {
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0, press(), None);
+                    paint(&mut textures, &mut fence, &mut draft, large, 0.0,
+                        release(), None).unwrap().1
+                };
+                assert_eq!(edit, Some(action));
+                assert_ne!(ConfirmationView::from_draft(&draft), original);
+                assert_eq!(draft.initial, view.pair);
+            }
+        }
+    }
+
     #[test]
     fn w53_hotkey_capture_requires_visible_candidate_and_confirm_after_reflow() {
         let ctx = egui::Context::default();
@@ -1150,14 +1529,16 @@ mod tests {
                 let admitted=fence.observe_input(ctx.cumulative_frame_nr(), shown.clone(),
                     pointer, keys==CaptureKeys::Competing);
                 let panel=paint_capture_review(ctx,1.5,stick,draft,&view,&shown,true,waiting,
-                    admitted,keys,edge,fence.review.shown.is_none());
+                    admitted,keys,edge,false,fence.review.shown.is_none());
                 let review=review_admission(&mut fence.review,ctx,&panel,pointer,edge,keys,waiting);
                 if ctx.will_discard(){return;}
                 let painted=&panel.inner;
-                let accepted=shown.confirmed(draft,admitted && review,painted.edited,
+                let edit = fence.edit.intent(ctx, &panel,
+                    admitted && !waiting && keys == CaptureKeys::Quiet && edge == DraftEdge::None);
+                if let Some(edit) = edit { edit.apply(draft); fence.edited(pointer); }
+                let accepted=shown.confirmed(draft,admitted && review,edit.is_some(),
                     confirm_intent(edge,painted.confirm,keys,pointer)).is_some();
                 let cancelled=painted.cancel || panel.should_close();
-                if painted.edited { fence.edited(pointer); }
                 seen=Some((Some(painted.geometry),accepted,cancelled));
             });
             textures.finish(&mut out);
