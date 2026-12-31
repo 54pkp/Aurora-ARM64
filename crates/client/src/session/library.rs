@@ -64,6 +64,9 @@ pub(super) struct StoreOsLane {
     retired_scope:Option<StoreOsScope>,
     task: Option<JoinHandle<()>>,
     order: Vec<AppId>,
+    // Immutable exact initial sweep targets (including MAX_SWEEP truncation).
+    // A later receipt or resume may only narrow this set, never add an AppID.
+    admitted: HashSet<AppId>,
     rows: HashMap<AppId, u8>,
     projected: bool,
     leg:u8,
@@ -90,11 +93,13 @@ impl StoreOsLane {
         self.retired_scope=None;
         let ids = candidate_ids(apps, priority);
         self.order = apps.iter().map(|a| a.app_id).collect();
+        self.admitted = ids.iter().copied().collect();
         self.requested = Some(scope);
         self.leg=0;
         self.offer=None;
-        // A complete current PICS list with no unknown game is a real
-        // terminal result, including a truly empty library or all category 1.
+        // No remaining lawful StoreBrowse targets is not necessarily full
+        // coverage: an eligible demo may lack a PICS verdict, and is outside
+        // the existing game-only request policy. Never certify it as empty.
         if ids.is_empty() {
             return Some(coverage(apps.iter(), &self.rows, true));
         }
@@ -128,8 +133,8 @@ impl StoreOsLane {
         // receipt cannot retract the first proof for an app.
         let mut changed = false;
         for (id, category) in receipt.rows {
-            if !matches!(category, 1 | 2)
-                || !apps.get(&id).is_some_and(|app| app.kind == "game" && app.steamos_compat == 0)
+            if !matches!(category, 1 | 2) || !self.admitted.contains(&id)
+                || !apps.get(&id).is_some_and(|app| app.app_id == id && sweep_unknown_game(app))
             {
                 continue;
             }
@@ -141,7 +146,7 @@ impl StoreOsLane {
         if !changed && !receipt.finished {
             return None;
         }
-        let view=if changed {projection(&self.order,apps,&self.rows)}else{None};
+        let view=if changed {projection(&self.order,apps,&self.admitted,&self.rows)}else{None};
         self.projected |= view.is_some();
         let coverage=coverage(apps.values(),&self.rows,receipt.finished);
         // Terminal-only one-use offer. A manual leg never offers another.
@@ -156,8 +161,9 @@ impl StoreOsLane {
         // Same exact accepted catalogue only; remove independently verified
         // entries rather than re-requesting them. Any missing/non-game ID
         // is a changed catalog, not permission to look up a new target.
-        if work.ids.iter().any(|id| *id==0 || !apps.get(id).is_some_and(|a|a.kind=="game")){return None;}
-        work.ids.retain(|id| apps.get(id).is_some_and(|a|a.steamos_compat==0)&&!self.rows.contains_key(id));
+        if work.ids.iter().any(|id| !self.admitted.contains(id) ||
+            !apps.get(id).is_some_and(|a|a.app_id==*id && a.app_id!=0 && a.kind=="game")){return None;}
+        work.ids.retain(|id| apps.get(id).is_some_and(sweep_unknown_game)&&!self.rows.contains_key(id));
         work.trim_remaining(now)?;
         let serial=self.serial.checked_add(1)?;
         let offer=StoreOsResumeOffer{owner:scope.owner,epoch:scope.epoch,generation:scope.generation,turn:scope.turn,
@@ -174,8 +180,9 @@ impl StoreOsLane {
         let (_,mut work)=self.offer.take()?;
         // Consume even if a matching late attempt has lost its time or proof.
         if !offer.valid_at(now.into_std())
-            ||work.ids.iter().any(|id| *id==0||!apps.get(id).is_some_and(|a|a.kind=="game")){return None;}
-        work.ids.retain(|id|apps.get(id).is_some_and(|a|a.steamos_compat==0)&&!self.rows.contains_key(id));
+            ||work.ids.iter().any(|id| !self.admitted.contains(id) ||
+                !apps.get(id).is_some_and(|a|a.app_id==*id && a.app_id!=0 && a.kind=="game")){return None;}
+        work.ids.retain(|id|apps.get(id).is_some_and(sweep_unknown_game)&&!self.rows.contains_key(id));
         work.trim_remaining(now)?;
         work.next=now+MIN_GAP;
         self.leg=1;
@@ -208,6 +215,7 @@ impl StoreOsLane {
         self.offer=None;
         self.leg=0;
         self.rows.clear();
+        self.admitted.clear();
         let order = std::mem::take(&mut self.order);
         std::mem::take(&mut self.projected).then(|| {
             order.iter().filter_map(|id| apps.get(id).cloned()).collect()
@@ -215,11 +223,23 @@ impl StoreOsLane {
     }
 }
 
-/// Complete only when every actual game in the accepted catalogue has an
-/// explicit SteamOS verdict, not merely when the worker ran out of work.
+/// The compatible library page includes explicit catalog games and demos.
+fn steamos_catalog_kind(app: &OwnedApp) -> bool {
+    matches!(app.kind.as_str(), "game" | "demo")
+}
+
+// Existing, narrower request policy. An eligible demo's missing PICS verdict
+// does not grant StoreBrowse lookup authority; do not expand these targets.
+fn sweep_unknown_game(app: &OwnedApp) -> bool {
+    app.app_id != 0 && app.kind == "game" && app.steamos_compat == 0
+}
+
+/// Complete only when every page-eligible catalog game/demo has an explicit
+/// SteamOS verdict. A demo may be proven by existing PICS, never by an
+/// unsolicited StoreBrowse row, and cannot disappear from the denominator.
 fn coverage<'a>(apps:impl IntoIterator<Item=&'a OwnedApp>,rows:&HashMap<AppId,u8>,finished:bool)->StoreOsCoverage {
-    if apps.into_iter().filter(|a|a.kind=="game").all(|a|
-        a.app_id!=0 && (matches!(a.steamos_compat,1|2) || (a.steamos_compat==0 &&
+    if apps.into_iter().filter(|a|steamos_catalog_kind(a)).all(|a|
+        a.app_id!=0 && (matches!(a.steamos_compat,1|2) || (sweep_unknown_game(a) &&
             rows.get(&a.app_id).is_some_and(|v|matches!(*v,1|2))))) {
         StoreOsCoverage::Complete
     }else if finished{StoreOsCoverage::Incomplete}else{StoreOsCoverage::Loading}
@@ -229,7 +249,7 @@ fn coverage<'a>(apps:impl IntoIterator<Item=&'a OwnedApp>,rows:&HashMap<AppId,u8
 /// subset. No catalog awards, membership, Linux flag or Deck substitution.
 fn candidate_ids(apps: &[OwnedApp], priority: Option<AppId>) -> Vec<AppId> {
     let mut ids: Vec<_> = apps.iter()
-        .filter(|app| app.app_id != 0 && app.kind == "game" && app.steamos_compat == 0)
+        .filter(|app| sweep_unknown_game(app))
         .map(|app| app.app_id)
         .collect();
     ids.sort_unstable();
@@ -449,18 +469,20 @@ async fn resolve(
 }
 
 fn projection(
-    order: &[AppId], apps: &HashMap<AppId, OwnedApp>, rows: &HashMap<AppId, u8>,
+    order: &[AppId], apps: &HashMap<AppId, OwnedApp>, admitted: &HashSet<AppId>, rows: &HashMap<AppId, u8>,
 ) -> Option<Vec<OwnedApp>> {
-    let verdict = |app: &OwnedApp| {
-        (app.steamos_compat == 0 && app.kind == "game").then(|| rows.get(&app.app_id).copied()).flatten()
+    let verdict = |id: AppId, app: &OwnedApp| {
+        (app.app_id==id && sweep_unknown_game(app) && admitted.contains(&id))
+            .then(|| rows.get(&id).copied()).flatten()
             .filter(|category| matches!(*category, 1 | 2))
     };
-    if !order.iter().filter_map(|id| apps.get(id)).any(|app| verdict(app).is_some()) {
+    let ordered = || order.iter().filter_map(move |id| apps.get(id).map(|app| (*id, app)));
+    if !ordered().any(|(id,app)| verdict(id,app).is_some()) {
         return None;
     }
-    Some(order.iter().filter_map(|id| apps.get(id)).map(|app| {
+    Some(ordered().map(|(id,app)| {
         let mut projected = app.clone();
-        if let Some(category) = verdict(app) {
+        if let Some(category) = verdict(id,app) {
             projected.steamos_compat = category;
         }
         projected
@@ -526,9 +548,10 @@ mod tests {
             assert_eq!(candidate_ids(&candidates, Some(invalid)), [4, 9]);
         }
         let apps = HashMap::from([(4, game(4, 0)), (2, game(2, 1)), (5, game(5, 2)), (6, game(6, 0))]);
-        assert!(projection(&[2, 5], &apps, &HashMap::from([(2, 2), (5, 1)])).is_none());
-        let projected = projection(&[2, 40, 4, 5, 6], &apps,
-            &HashMap::from([(2, 2), (4, 2), (5, 1), (40, 2)])).unwrap();
+        let admitted = HashSet::from([4]);
+        assert!(projection(&[2, 5], &apps, &admitted, &HashMap::from([(2, 2), (5, 1)])).is_none());
+        let projected = projection(&[2, 40, 4, 5, 6], &apps, &admitted,
+            &HashMap::from([(2, 2), (4, 2), (5, 1), (40, 2), (6, 2)])).unwrap();
         assert_eq!(projected.iter().map(|a| (a.app_id, a.steamos_compat)).collect::<Vec<_>>(),
             [(2, 1), (4, 2), (5, 2), (6, 0)]);
         assert_eq!(apps[&4].steamos_compat, 0); // persist/authority stays PICS
@@ -542,6 +565,7 @@ mod tests {
         lane.pending = Some(current);
         lane.requested = Some(current);
         lane.order = vec![9];
+        lane.admitted = HashSet::from([9]);
         assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
         let receipt = |scope| StoreOsReceipt { scope, rows: HashMap::from([(9, 2)]), finished: true,leg:0,remainder:None};
         for stale in [
@@ -576,6 +600,7 @@ mod tests {
         lane.pending = Some(live);
         lane.requested = Some(live);
         lane.order = order;
+        lane.admitted = HashSet::from([8, 4, 9, 10]);
         assert!(lane.task.is_none() && lane.rows.is_empty() && !lane.projected);
         let delta = |scope, rows, finished| StoreOsReceipt { scope, rows, finished,leg:0,remainder:None };
         let values = |view: Vec<OwnedApp>| view.into_iter().map(|a| a.steamos_compat).collect::<Vec<_>>();
@@ -598,6 +623,7 @@ mod tests {
         let apps:HashMap<_,_>=(1..=66).map(|id|(id,game(id,0))).collect();
         let mut lane=StoreOsLane::default();
         lane.pending=Some(live);lane.requested=Some(live);lane.order=(1..=66).collect();
+        lane.admitted=(1..=66).collect();
         // Exact first batch is already accepted; only the second batch fails.
         let first=lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,
             rows:(1..=64).map(|id|(id,if id==1{2}else{1})).collect(),finished:false,remainder:None},&apps).unwrap();
@@ -641,7 +667,8 @@ mod tests {
         let live=scope();let now=Instant::now();
         let apps=HashMap::from([(1,game(1,0)),(2,game(2,0))]);
         let setup=||{
-            let mut lane=StoreOsLane::default();lane.requested=Some(live);lane.order=vec![1,2];lane
+            let mut lane=StoreOsLane::default();lane.requested=Some(live);lane.order=vec![1,2];
+            lane.admitted=HashSet::from([1,2]);lane
         };
         let mut lane=setup();
         let mut exhausted=SweepWork::initial(vec![1,2],now);
@@ -681,6 +708,7 @@ mod tests {
         let live=scope();let mut lane=StoreOsLane::default();
         let apps=HashMap::from([(1,game(1,0)),(2,game(2,0))]);
         lane.order=vec![1,2];lane.pending=Some(live);lane.requested=Some(live);
+        lane.admitted=HashSet::from([1,2]);
         let pending=StoreOsReceipt {scope:live,rows:HashMap::new(),finished:false,leg:0,remainder:None};
         assert!(lane.accept_update(live,pending,&apps).is_none());
         let first=lane.accept_update(live,StoreOsReceipt {scope:live,rows:HashMap::from([(1,2)]),finished:false,leg:0,remainder:None},&apps).unwrap();
@@ -690,10 +718,60 @@ mod tests {
         assert_eq!(tail.coverage,StoreOsCoverage::Complete);
         assert_eq!(tail.view.unwrap().iter().filter(|a|a.steamos_compat==2).count(),2);
         let mut lane=StoreOsLane::default();lane.pending=Some(live);lane.order=vec![1,2];
+        lane.admitted=HashSet::from([1,2]);
         let terminal=lane.accept_update(live,StoreOsReceipt {scope:live,rows:HashMap::new(),finished:true,leg:0,remainder:None},&apps).unwrap();
         assert!(terminal.view.is_none());assert_eq!(terminal.coverage,StoreOsCoverage::Incomplete);
         assert_eq!(coverage([&game(1,1),&game(2,1)],&HashMap::new(),true),StoreOsCoverage::Complete);
         assert_eq!(coverage(std::iter::empty(),&HashMap::new(),true),StoreOsCoverage::Complete);
+    }
+
+    #[test]
+    fn w53_demo_coverage_requires_proof_without_widening_store_os_sweep() {
+        let demo=|id,known|OwnedApp{kind:"demo".into(),..game(id,known)};
+        let mut tool=game(5,0);tool.kind="tool".into();
+        let mut dlc=game(6,0);dlc.kind="dlc".into();
+        let mut music=game(7,0);music.kind="music".into();
+        let mut untyped=game(8,0);untyped.kind.clear();
+        let mut unknown_demo=demo(3,0);unknown_demo.deck=3;
+        let rows=vec![game(1,0),game(2,1),unknown_demo.clone(),demo(4,2),
+            tool,dlc,music,untyped];
+        let ids=candidate_ids(&rows,Some(3));
+        assert_eq!(ids,[1]); // no extra demo or non-game lookup, even with priority
+        assert_eq!(coverage([&unknown_demo],&HashMap::from([(3,2)]),true),
+            StoreOsCoverage::Incomplete); // unsolicited row cannot prove demo
+        assert_eq!(coverage([&game(2,1),&demo(3,1)],&HashMap::new(),true),StoreOsCoverage::Complete);
+        assert_eq!(coverage([&demo(4,2)],&HashMap::new(),true),StoreOsCoverage::Complete);
+        assert_eq!(coverage(rows.iter().skip(4),&HashMap::new(),true),StoreOsCoverage::Complete);
+        let live=scope();
+        let mut lane=StoreOsLane::default();
+        lane.pending=Some(live);lane.requested=Some(live);
+        lane.order=rows.iter().map(|a|a.app_id).collect();
+        lane.admitted=ids.into_iter().collect();
+        // A current but non-admitted game simulates a same-turn changed
+        // or budget-truncated catalog. Neither it nor a demo can be added.
+        let mut apps:HashMap<_,_>=rows.into_iter().map(|a|(a.app_id,a)).collect();
+        apps.insert(9,game(9,0));lane.order.push(9);
+        let late=StoreOsReceipt{scope:StoreOsScope{turn:live.turn-1,..live},leg:0,
+            rows:HashMap::from([(1,2)]),finished:false,remainder:None};
+        assert!(lane.accept_update(live,late,&apps).is_none());
+        let terminal=lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,
+            rows:HashMap::from([(1,2),(2,2),(3,2),(4,1),(5,2),(6,2),(7,2),(8,2),(9,2)]),
+            finished:true,remainder:Some(SweepWork::initial(vec![3,9],Instant::now()))},&apps).unwrap();
+        assert_eq!(lane.rows,HashMap::from([(1,2)]));
+        assert_eq!(terminal.coverage,StoreOsCoverage::Incomplete);
+        assert!(terminal.resume.is_none());
+        let view:HashMap<_,_>=terminal.view.unwrap().into_iter().map(|a|(a.app_id,a.steamos_compat)).collect();
+        assert_eq!(view[&1],2);
+        assert_eq!(view[&2],1);
+        assert_eq!(view[&3],0);
+        assert_eq!(view[&4],2);
+        assert_eq!(view[&9],0);
+        let base=lane.retire_exact(live,&apps).unwrap();
+        assert_eq!(base.iter().find(|a|a.app_id==1).unwrap().steamos_compat,0);
+        assert!(lane.admitted.is_empty());
+        assert_eq!(lane.retired_scope,Some(live));
+        assert!(lane.accept_update(live,StoreOsReceipt{scope:live,leg:0,rows:HashMap::from([(1,2)]),
+            finished:true,remainder:None},&apps).is_none());
     }
 
     #[test]

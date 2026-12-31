@@ -556,6 +556,16 @@ impl LibraryTabCounts {
         }
     }
 
+    /// A visible eligible catalog row without current membership and an
+    /// explicit SteamOS rating invalidates an overoptimistic Complete.
+    /// Merely seeing a row never supplies a resolver offer or a new scope.
+    pub(crate) fn observe_steamos_catalog_witness(&mut self, current:bool, rated:bool) {
+        if self.steamos_coverage==client::StoreOsCoverage::Complete && !(current && rated) {
+            self.steamos_coverage=client::StoreOsCoverage::Incomplete;
+            self.steamos_resume=None;
+        }
+    }
+
     /// Only a complete current catalogue can certify the exact compatibility
     /// total (including zero). Rows already proved compatible remain visible.
     fn display_count(self,tab:LibraryTab)->Option<usize>{
@@ -14832,6 +14842,69 @@ mod tests {
         assert!(compatibility_empty(C::Complete).is_none());
         m.counts.great_on_deck=2;
         assert_eq!(m.counts.display_count(LibraryTab::GreatOnDeck),Some(2));
+    }
+
+    #[test]
+    fn w53_steamos_incomplete_demo_receipt_paints_distinct_from_confirmed_empty() {
+        use client::StoreOsCoverage as C;
+        let ctx=egui::Context::default();
+        let mut textures=crate::test_textures::FrameTextures::default();
+        ctx.options_mut(|o|o.max_passes=1.try_into().unwrap());
+        ui::install_fonts(&ctx);
+        let screen=Rect::from_min_size(Pos2::ZERO,vec2(1920.0,1080.0));
+        let view=screen.shrink2(vec2(0.0,72.0));
+        let theme=Theme::default();
+        let mut model=sample_model(LibraryTab::GreatOnDeck);
+        model.games.clear();
+        model.counts.great_on_deck=0;
+        model.counts.steamos_resume=None;
+        for lang in [i18n::Lang::SimplifiedChinese,i18n::Lang::English] {
+            crate::builtin::with_language(lang,||{
+                for (scale,auto) in [(1.42_f32,true),(1.5,false)] {
+                    let mut bp=BigPicture::default();
+                    let mut frame=|model:&LibraryModel|{
+                        let mut action=None;
+                        let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),
+                            ..Default::default()},|ui|{
+                            let mut page=ui.new_child(egui::UiBuilder::new().max_rect(view));
+                            page.set_clip_rect(view);
+                            bp.focus.begin(&page,None,false);
+                            let mut input=base_draw_input(view,&theme);
+                            input.scale=scale;
+                            input.gallery_contrast=Some(false);
+                            input.standard_auto_grid=standard_auto_library_grid(view,scale,auto,model);
+                            input.strip_unit=super::super::gap14::reference(view,1.0,scale,true);
+                            action=draw_inner(&mut bp,&mut page,input,model).1;
+                        });
+                        textures.finish(&mut out);
+                        assert!(action.is_none());
+                        flatten_clipped_shapes(&out.shapes).into_iter().filter_map(|shape|
+                            if let Shape::Text(t)=shape{Some(t.galley.job.text.clone())}else{None})
+                            .collect::<Vec<_>>()
+                    };
+                    model.counts.steamos_coverage=C::Complete;
+                    model.counts.observe_steamos_catalog_witness(true,false);
+                    assert_eq!(model.counts.display_count(LibraryTab::GreatOnDeck),None);
+                    assert!(store_os_resume_action(&model).is_none());
+                    let incomplete=frame(&model);
+                    assert!(incomplete.iter().any(|s|s==t!("SteamOS compatibility incomplete")));
+                    assert!(!incomplete.iter().any(|s|s==t!("No games here")));
+                    // Another unlicensed rated row cannot turn uncertainty
+                    // into zero, nor introduce an action/offer.
+                    model.counts.observe_steamos_catalog_witness(false,true);
+                    assert_eq!(model.counts.steamos_coverage,C::Incomplete);
+                    assert!(store_os_resume_action(&model).is_none());
+                    assert!(frame(&model).iter().any(|s|s==t!("SteamOS compatibility incomplete")));
+                    // A new fully confirmed empty catalog, not a same-frame
+                    // row count or local gesture, may publish Complete.
+                    model.counts.steamos_coverage=C::Complete;
+                    assert_eq!(model.counts.display_count(LibraryTab::GreatOnDeck),Some(0));
+                    let empty=frame(&model);
+                    assert!(empty.iter().any(|s|s==t!("No games here")));
+                    assert!(!empty.iter().any(|s|s==t!("SteamOS compatibility incomplete")));
+                }
+            });
+        }
     }
 
     #[test]
