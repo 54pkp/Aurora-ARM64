@@ -32285,6 +32285,8 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
             bp.focus.current
         };
         bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Keyboard, opener);
+        bp.drafts.emoticon_search.retire(ui.ctx());
+        bp.drafts.emoticon_variants = None;
         bp.chat_emoticon_picker = false;
         bp.chat_keys = true;
         bp.osk.reset_chat_focus(Id::unique(("bp-osk-chat", target)));
@@ -32429,29 +32431,16 @@ fn chat_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, target: 
     // Do not retire an in-flight native/OSK composition just to open the tray.
     // An already visible tray may still close using its normal Back owner.
     let can_open_picker = bp.drafts.can_open_emoticons() && !bp.osk.composing();
-    if first_pass && chat_interactive && (bp.chat_emoticon_picker || can_open_picker)
-        && (emo_hit.activated || (!bp.chat_keys && f.y))
-    {
-        use super::chat_drafts::{ChatOverlay, restore_overlay_focus};
-        bp.chat_emoticon_picker = !bp.chat_emoticon_picker;
-        if bp.chat_emoticon_picker {
-            let opener = if bp.chat_keys {
-                bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Keyboard)
-            } else { bp.focus.current };
-            bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, opener);
-            bp.chat_keys = false;
-            bp.focus.redirect_direction(chat_emoticons::first_item_id());
-        } else {
-            restore_overlay_focus(bp, target, ChatOverlay::Emoticons);
-        }
-        ui.ctx().request_repaint();
-    }
-    if chat_interactive && peer_send_allowed && !empty_box && send_visible
+    let picker_closed = first_pass && chat_interactive
+        && chat_emoticons::toggle_from_composer(
+            bp, ui.ctx(), target, can_open_picker, emo_hit.activated, f.y,
+        );
+    if chat_interactive && !picker_closed && peer_send_allowed && !empty_box && send_visible
         && send_hit.activated && !bp.osk.composing()
     {
         bp.drafts.request(target);
     }
-    if chat_interactive {
+    if chat_interactive && !picker_closed {
         bp.preferred = Some(input_id);
     }
 

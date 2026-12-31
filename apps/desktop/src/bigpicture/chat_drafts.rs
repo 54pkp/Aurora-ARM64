@@ -327,6 +327,7 @@ struct ChatOverlayOpener {
 pub(super) fn restore_overlay_focus(bp: &mut super::BigPicture, target: ChatTarget, overlay: ChatOverlay) {
     if overlay == ChatOverlay::Emoticons {
         bp.drafts.emoticon_variants = None;
+        bp.drafts.emoticon_search = Default::default();
     }
     let focus = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, overlay)
         .unwrap_or_else(super::screens::chat_input_id);
@@ -570,6 +571,14 @@ impl EmoticonSearch {
     pub(super) fn current(&self, scope: egui::Id, frame: u64) -> bool {
         self.visit.is_some_and(|(previous, seen)| previous == scope
             && frame.checked_sub(seen).is_some_and(|gap| gap <= 1))
+    }
+
+    pub(super) fn retire(&mut self, ctx: &egui::Context) {
+        if let Some((scope, _)) = self.visit {
+            let query = scope.with("emoticon-search").with("query");
+            ctx.memory_mut(|memory| memory.surrender_focus(query));
+        }
+        *self = Self::default();
     }
 
     pub(super) fn remember_token(&mut self, token: egui::Id) {

@@ -545,6 +545,54 @@ fn apply_cell_focus_ring(bp: &mut BigPicture, cell: Rect, s: f32, steam_skin: bo
 /// Horizontal movement follows reading order; vertical movement wraps in the
 /// same column. B/Y still close the picker in the host.
 // A picker returns focus without resetting the physical/OSK caret or selection.
+// Both the controller shortcut and the drawn opener own the same tray.
+pub(super) fn toggle_from_composer(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    target: ChatTarget,
+    can_open: bool,
+    button: bool,
+    shortcut_y: bool,
+) -> bool {
+    use super::super::chat_drafts::ChatOverlay;
+
+    if !(button || (!bp.chat_keys && shortcut_y)) {
+        return false;
+    }
+    if bp.chat_emoticon_picker {
+        close_picker(bp, ctx, target, true);
+        return true;
+    }
+    if can_open {
+        let opener = if bp.chat_keys {
+            bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Keyboard)
+        } else {
+            bp.focus.current
+        };
+        bp.drafts.remember_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons, opener);
+        bp.chat_keys = false;
+        bp.chat_emoticon_picker = true;
+        bp.focus.redirect_direction(first_item_id());
+        ctx.request_repaint();
+    }
+    false
+}
+
+fn close_picker(bp: &mut BigPicture, ctx: &egui::Context, target: ChatTarget, restore_focus: bool) {
+    use super::super::chat_drafts::{ChatOverlay, restore_overlay_focus};
+
+    bp.drafts.emoticon_search.retire(ctx);
+    bp.drafts.emoticon_variants = None;
+    bp.chat_emoticon_picker = false;
+    if restore_focus {
+        restore_overlay_focus(bp, target, ChatOverlay::Emoticons);
+    } else {
+        let _ = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons);
+    }
+    // The composer button was already drawn as active on this pass.
+    ctx.request_repaint();
+}
+
 pub(super) fn return_to_composer(bp: &mut BigPicture) {
     let id = super::chat_input_id();
     let _ = bp.focus.take_press();
@@ -1026,6 +1074,42 @@ fn picker_scale(base: f32, width: f32, height: f32) -> Option<f32> {
     Some(base.min(height / 160.0).min(height_scale).min(width / 168.0))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn tray_layout_or_retire(
+    bp: &mut BigPicture,
+    ctx: &egui::Context,
+    target: ChatTarget,
+    bounds: Rect,
+    base_scale: f32,
+    scope: Id,
+    cache_key: Id,
+    cached: Option<&TrayCursor>,
+    active: bool,
+) -> Option<(TrayLayout, f32)> {
+    let layout = picker_scale(base_scale, bounds.width(), bounds.height())
+        .and_then(|scale| tray_layout(bounds, scale).map(|layout| (layout, scale)));
+    if layout.is_none() && ctx.current_pass_index() == 0 && !ctx.will_discard() {
+        // Avoid an invisible tray trapping the composer. The focus handoff
+        // belongs only to this presentation, never another overlay's widget.
+        let frame = ctx.cumulative_frame_nr();
+        ctx.data_mut(|data| { data.remove::<TrayCursor>(cache_key); });
+        let search = scope.with("emoticon-search");
+        ctx.memory_mut(|memory| memory.surrender_focus(search.with("query")));
+        let owned_focus = bp.focus.current == Some(first_item_id())
+            || bp.focus.current == Some(search)
+            || cached.is_some_and(|cursor| cursor.scope == scope
+                && frame.checked_sub(cursor.frame).is_some_and(|gap| gap <= 1)
+                && bp.focus.current.is_some_and(|id| tray_owns_focus(cursor, id)));
+        if active {
+            close_picker(bp, ctx, target, owned_focus);
+        } else {
+            bp.drafts.emoticon_search.retire(ctx);
+            bp.drafts.emoticon_variants = None;
+        }
+    }
+    layout
+}
+
 fn inventory_read(inv: Option<&model::Inventory>, pending: bool) -> InventoryRead {
     match inv {
         Some(inv) if inv.error.is_none() => InventoryRead::Ready,
@@ -1236,32 +1320,9 @@ pub(super) fn draw_tray(
     let outer_bottom = bottom;
     let bounds = Rect::from_min_max(pos2(left, head_bottom), pos2(right, bottom))
         .intersect(ui.clip_rect()).intersect(f.view);
-    let Some((layout, s)) = picker_scale(f.s, bounds.width(), bounds.height())
-        .and_then(|s| tray_layout(bounds, s).map(|layout| (layout, s))) else {
-        // Avoid an invisible tray trapping the composer, but retire only a
-        // focus we know belongs to this scoped picker.
-        if first_pass {
-            ui.ctx().data_mut(|d| { d.remove::<TrayCursor>(cache_key); });
-            let search = scope.with("emoticon-search");
-            let editor = search.with("query");
-            ui.ctx().memory_mut(|m| m.surrender_focus(editor));
-            bp.drafts.emoticon_search = Default::default();
-            bp.drafts.emoticon_variants = None;
-            let owned_focus = bp.focus.current == Some(first_item_id())
-                || bp.focus.current == Some(search)
-                || cached.as_ref().is_some_and(|c| c.scope == scope
-                    && frame.checked_sub(c.frame).is_some_and(|gap| gap <= 1)
-                    && bp.focus.current.is_some_and(|id| tray_owns_focus(c, id)));
-            if active {
-                use super::super::chat_drafts::{ChatOverlay, restore_overlay_focus};
-                bp.chat_emoticon_picker = false;
-                if owned_focus {
-                    restore_overlay_focus(bp, target, ChatOverlay::Emoticons);
-                } else {
-                    let _ = bp.drafts.take_overlay_opener(target, bp.page_focus_epoch, ChatOverlay::Emoticons);
-                }
-            }
-        }
+    let Some((layout, s)) = tray_layout_or_retire(
+        bp, ui.ctx(), target, bounds, f.s, scope, cache_key, cached.as_ref(), active,
+    ) else {
         return 0.0;
     };
     let left = layout.bounds.left();
@@ -2236,6 +2297,77 @@ mod tests {
             assert!(layout.search);
             let empty_tray = tray_fixed_height(s, true) + 52.0 * s;
             assert!(layout.bounds.height() - empty_tray >= 40.0 * s);
+        }
+    }
+
+    #[test]
+    fn w53_picker_search_retires_on_composer_toggle_and_unfit_tray() {
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                for scale in [1.0, 1.5] {
+                    let ctx = egui::Context::default();
+                    ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+                    let mut textures = crate::test_textures::FrameTextures::default();
+                    let target = ChatTarget::Friend(2);
+                    let opener = Id::new("synthetic-picker-opener");
+                    let viewport = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+                    for (button, y, resized, restore_opener) in [
+                        (false, true, false, true),
+                        (true, false, false, false),
+                        (false, false, true, true),
+                    ] {
+                        let mut bp = BigPicture::default();
+                        bp.drafts.bind(1);
+                        bp.drafts.select(Some(target));
+                        bp.chat_emoticon_picker = true;
+                        bp.drafts.text = "synthetic composer".into();
+                        let parent = if restore_opener { Some(opener) } else { None };
+                        bp.drafts.remember_overlay_opener(
+                            target, bp.page_focus_epoch,
+                            super::super::super::chat_drafts::ChatOverlay::Emoticons, parent,
+                        );
+                        let scope = super::super::super::chat_drafts::EmoticonSearch::scope(
+                            1, 3, 5, target, bp.page_focus_epoch, true,
+                        ).with((bp.in_game(), ctx.viewport_id()));
+                        let search = scope.with("emoticon-search");
+                        let query = search.with("query");
+                        bp.focus.current = Some(search);
+                        let mut warmed = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                            bp.drafts.emoticon_search.observe(scope, ctx.cumulative_frame_nr(), false);
+                            bp.drafts.emoticon_search.editing = true;
+                            bp.drafts.emoticon_search.query = "synthetic query".into();
+                            ctx.memory_mut(|memory| memory.request_focus(query));
+                            ui.add(egui::TextEdit::singleline(&mut bp.drafts.emoticon_search.query).id(query));
+                        });
+                        textures.finish(&mut warmed);
+                        assert!(ctx.memory(|memory| memory.has_focus(query)));
+
+                        let mut retired = false;
+                        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(viewport), ..Default::default() }, |ui| {
+                            if resized {
+                                let clipped = Rect::from_min_size(pos2(0.0, 0.0), vec2(105.0, 74.0));
+                                retired = tray_layout_or_retire(
+                                    &mut bp, ui.ctx(), target, clipped, scale, scope,
+                                    Id::new("synthetic-tray-cache"), None, true,
+                                ).is_none();
+                            } else {
+                                retired = toggle_from_composer(&mut bp, ui.ctx(), target, false, button, y);
+                            }
+                        });
+                        textures.finish(&mut out);
+                        assert!(retired && !bp.chat_emoticon_picker);
+                        assert!(!ctx.memory(|memory| memory.has_focus(query)));
+                        assert!(!bp.drafts.emoticon_search.editing);
+                        assert!(bp.drafts.emoticon_search.query.is_empty());
+                        let expected = parent.unwrap_or_else(super::super::chat_input_id);
+                        assert_eq!(bp.focus.current, Some(expected));
+                        assert_eq!(bp.preferred, Some(expected));
+                        assert_eq!(bp.drafts.text, "synthetic composer");
+                        assert!(bp.drafts.take_send(1, target, true, false).is_none());
+                        assert!(out.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
+                    }
+                }
+            });
         }
     }
 
