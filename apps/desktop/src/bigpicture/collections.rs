@@ -1267,6 +1267,28 @@ fn collection_d01_identity(identity: Id, card: Rect, screen: Rect, clip: Rect, s
     identity.with((bits(card), bits(screen), bits(clip.intersect(screen)), scale.to_bits()))
 }
 
+fn collection_editor_base_id(
+    owner: SteamId,
+    subject: EditSubject,
+    page_focus_epoch: u64,
+    edit_target: Option<u64>,
+    valid_target: bool,
+    shelf_generation: Option<u64>,
+    draft_empty: bool,
+    rule_mode: bool,
+    rule_preview: Option<(usize, usize, usize)>,
+    rename_read_only: bool,
+    rename_pending: bool,
+    text_pct: u8,
+) -> Id {
+    Id::new((
+        ("collection-editor", owner, subject, page_focus_epoch),
+        (edit_target, valid_target, shelf_generation),
+        (draft_empty, rule_mode, rule_preview, rename_read_only, rename_pending),
+        text_pct,
+    ))
+}
+
 // Keep real hit processing separate from dispatch. Focus::item consumes a
 // controller A even when a registered item is clipped; no blocked click or
 // confirm may be queued/replayed once the 500ms card is visible.
@@ -2266,7 +2288,26 @@ fn edit_page(bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, owner: S
                 .or_else(|| (!valid_target).then(|| message(Error::Stale)));
             let rule_preview = ready_review.map(|r| (r.members.len(), r.added, r.removed));
             let shelf_generation = bp.local_groups.shelf.as_ref().map(Shelf::generation);
-            let identity = collection_d01_identity(Id::new((owner,subject,bp.page_focus_epoch,edit_target,valid_target,shelf_generation,draft.trim().is_empty(),rule_mode,rule_preview,rename_read_only,rename_pending,text_pct,"collection-editor")), card, screen, ui.clip_rect(), vs);
+            let identity = collection_d01_identity(
+                collection_editor_base_id(
+                    owner,
+                    subject,
+                    bp.page_focus_epoch,
+                    edit_target,
+                    valid_target,
+                    shelf_generation,
+                    draft.trim().is_empty(),
+                    rule_mode,
+                    rule_preview,
+                    rename_read_only,
+                    rename_pending,
+                    text_pct,
+                ),
+                card,
+                screen,
+                ui.clip_rect(),
+                vs,
+            );
             let active = ui.is_enabled() && !bp.library_search_open && (!rule_mode || preview_ui_active(ui));
             let (card,chrome,entrance) = zoo::paint_d01_entrance_gated(ui,screen,card,vs,active,identity,!bp.library_search_open,1.0);
             let ready = entrance.confirmation_allowed();
@@ -7199,5 +7240,52 @@ mod tests {
         assert_eq!(local.mode, Mode::Browse);
         assert_eq!(local.reveal_group, Some(GroupReturn::Group(77)));
         assert!(!local.editing());
+    }
+
+    #[test]
+    fn w53_collection_editor_base_id_preserves_all_discriminators() {
+        let base = collection_editor_base_id(
+            41,
+            EditSubject::Steam(570),
+            3,
+            Some(9),
+            true,
+            Some(12),
+            false,
+            false,
+            Some((4, 1, 0)),
+            false,
+            false,
+            100,
+        );
+        let variants = [
+            ("owner", collection_editor_base_id(42, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("subject", collection_editor_base_id(41, EditSubject::Root(9), 3, Some(9), true, Some(12), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("epoch", collection_editor_base_id(41, EditSubject::Steam(570), 4, Some(9), true, Some(12), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("edit_target", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(10), true, Some(12), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("valid_target", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), false, Some(12), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("shelf_generation", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(13), false, false, Some((4, 1, 0)), false, false, 100)),
+            ("draft_empty", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), true, false, Some((4, 1, 0)), false, false, 100)),
+            ("rule_mode", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, true, Some((4, 1, 0)), false, false, 100)),
+            ("rule_preview", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, false, Some((5, 2, 0)), false, false, 100)),
+            ("rename_read_only", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, false, Some((4, 1, 0)), true, false, 100)),
+            ("rename_pending", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, false, Some((4, 1, 0)), false, true, 100)),
+            ("text_pct", collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(12), false, false, Some((4, 1, 0)), false, false, 150)),
+        ];
+        for (name, other) in variants {
+            assert_ne!(base, other, "collection_editor_base_id must distinguish {name}");
+        }
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 540.0));
+        let card = Rect::from_center_size(screen.center(), vec2(500.0, 220.0));
+        assert_ne!(
+            collection_d01_identity(base, card, screen, screen, 1.0),
+            collection_d01_identity(
+                collection_editor_base_id(41, EditSubject::Steam(570), 3, Some(9), true, Some(13), false, false, Some((4, 1, 0)), false, false, 100),
+                card,
+                screen,
+                screen,
+                1.0,
+            ),
+        );
     }
 }
