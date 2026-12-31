@@ -1594,16 +1594,29 @@ mod tests {
         let idat = corrupt_png.windows(4).position(|w| w == b"IDAT").unwrap();
         corrupt_png[idat + 4..idat + 7].fill(0);
 
-        let sos = valid_jpg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        let mut pos = 2;
+        let sos = loop {
+            assert_eq!(valid_jpg[pos], 0xff);
+            while valid_jpg[pos] == 0xff {
+                pos += 1;
+            }
+            let marker = valid_jpg[pos];
+            pos += 1;
+            if marker == 0xda {
+                break pos - 2;
+            }
+            let seg_len = u16::from_be_bytes([valid_jpg[pos], valid_jpg[pos + 1]]) as usize;
+            assert!(seg_len >= 2);
+            pos += seg_len;
+        };
         let scan_header_len =
             u16::from_be_bytes([valid_jpg[sos + 2], valid_jpg[sos + 3]]) as usize;
-        let scan_start = sos + 2 + scan_header_len;
-        assert!(scan_start < valid_jpg.len() - 2);
-        let mut corrupt_jpg = valid_jpg[..scan_start].to_vec();
-        // Keep the full SOS header and EOI, but make the first Huffman code invalid.
-        // JPEG forbids an all-ones code; 0xff data bytes need a stuffed 0x00.
-        corrupt_jpg.extend([0xff, 0x00].repeat(4));
-        corrupt_jpg.extend_from_slice(&[0xff, 0xd9]);
+        assert!(scan_header_len >= 8 && valid_jpg[sos + 4] >= 1);
+        let mut corrupt_jpg = valid_jpg.clone();
+        // Keep valid SOF/DHT/SOS framing and EOI, but point component 0 at undefined
+        // Huffman tables (3/3): into_dimensions() still succeeds, while zune-jpeg's
+        // non-strict pixel decode stably rejects the missing table in check_tables().
+        corrupt_jpg[sos + 6] = 0x33;
         assert!(image::load_from_memory_with_format(&corrupt_jpg, image::ImageFormat::Jpeg).is_err());
 
         let mut corrupt_webp = valid_webp.clone();
@@ -1619,7 +1632,8 @@ mod tests {
             ("png", corrupt_png),
             ("jpg", truncated_jpg.clone()),
             ("jpeg", truncated_jpg),
-            ("jpg", corrupt_jpg),
+            ("jpg", corrupt_jpg.clone()),
+            ("jpeg", corrupt_jpg),
             ("webp", truncated_webp),
             ("webp", corrupt_webp),
         ] {
