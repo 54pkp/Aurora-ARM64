@@ -8485,7 +8485,7 @@ mod tests {
                                 publish_root_launcher_geometry_with_text(
                                     ui.ctx(), screen, Some(mode), picture, text,
                                 );
-                                let mut shared_bot = None;
+                                let mut shared_bot: Option<f32> = None;
                                 let mut shared_gap6 = None;
                                 for (page, page_scale) in [
                                     (Page::Tab(Tab::Home), picture * (5.0 / 6.0)),

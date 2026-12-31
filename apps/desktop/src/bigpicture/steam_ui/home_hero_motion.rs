@@ -3403,7 +3403,7 @@ mod tests {
                         panic!("Hero must emit textured meshes");
                     };
                     let alpha = mesh.vertices.iter().map(|v| v.color.a()).max().unwrap_or(0);
-                    let positions = mesh.vertices.iter().map(|v| v.pos).collect();
+                    let positions: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.pos).collect();
                     meshes.push((mesh.texture_id, alpha, positions));
                 }
             });

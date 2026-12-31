@@ -2429,7 +2429,7 @@ mod a04_idle_preference_tests {
                             // during the read; its offset survives the receipt.
                             let wheel = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
                                 delta: vec2(0.0, -8.0), phase: egui::TouchPhase::Move,
-                                modifiers: egui::Modifiers::NONE };
+                                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
                             assert!(!drive(&mut bp, 3_010, false, vec![], vec![
                                 egui::Event::PointerMoved(position), wheel,
                             ]));
@@ -2439,7 +2439,7 @@ mod a04_idle_preference_tests {
                             // selectable at both compact interface scales.
                             let undo = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point,
                                 delta: vec2(0.0, 8.0), phase: egui::TouchPhase::Move,
-                                modifiers: egui::Modifiers::NONE };
+                                source: egui::MouseWheelSource::Wheel, modifiers: egui::Modifiers::NONE };
                             assert!(!drive(&mut bp, 3_020, false, vec![], vec![undo]));
                             bp.settings.listed_dropdown.focus.focused().unwrap().0.center()
                         } else { position };
@@ -2680,11 +2680,13 @@ mod a04_idle_preference_tests {
                     transition(crate::odin_resume::Action::PrepareForSleep);
                     transition(crate::odin_resume::Action::Resume);
                 }
-                FollowCase::PowerSource => ctx.data_mut(|d| d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
-                    boundary, requested: Instant::now(),
-                    stamp: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
-                    battery: BatterySourceFence::default(),
-                })),
+                FollowCase::PowerSource => ctx.data_mut(|d| {
+                    d.insert_temp(ChargePowerObservation::key(), ChargePowerObservation {
+                        boundary, requested: Instant::now(),
+                        stamp: ChargePowerStamp { revision: 2, source: Some(IdlePowerSource::Battery) },
+                        battery: BatterySourceFence::default(),
+                    });
+                }),
                 FollowCase::Revision => ctx.data_mut(|d| {
                     let mut changed = d.get_temp::<PowerPreferenceReadback>(preference_key()).unwrap();
                     changed.charge_revision += 2; // Same value after a different origin.
