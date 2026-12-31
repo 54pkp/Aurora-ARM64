@@ -543,7 +543,7 @@ fn m34d_passive_name_rank_receipt_preserves_exact_child_and_boundaries() {
         let (front, end) = if sort == Sort::NameAsc { ("Pack 000", "Pack 999") }
             else { ("Pack 999", "Pack 000") };
         rows[0].1 = front.to_owned();
-        let mut projection = ProjectionCache::default();
+        let mut projection = dlc_filter::ProjectionCache::default();
         let before = projection.project(&rows, &[], query, sort);
         let index = unique_child_rank(&rows, &before, selected).unwrap();
         assert_eq!(index, 0);
