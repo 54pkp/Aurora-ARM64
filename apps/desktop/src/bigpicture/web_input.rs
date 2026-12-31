@@ -16,6 +16,7 @@ use i18n::t;
 use serde_json::Value;
 use std::{
     borrow::Cow,
+    collections::VecDeque,
     time::{Duration, Instant},
 };
 use ui::{Theme, widgets as w};
@@ -162,6 +163,30 @@ impl PreviewTap {
     }
 }
 
+// Only UI-state witnesses are retained; no text/candidate bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WebBackspaceDomain {
+    language: &'static str,
+    local: bool,
+    caret: usize,
+    has_selection: bool,
+    symbols: bool,
+    emoji: bool,
+}
+
+impl WebBackspaceDomain {
+    fn current(draft: &Draft) -> Self {
+        Self {
+            language: draft.osk.qa_language(),
+            local: draft.osk.composing(),
+            caret: draft.osk.caret,
+            has_selection: draft.anchor.is_some() || draft.osk.selected_all,
+            symbols: draft.osk.symbols,
+            emoji: draft.osk.emoji_mode,
+        }
+    }
+}
+
 struct Draft {
     osk: OskState,
     web_id: Option<u64>,
@@ -170,6 +195,8 @@ struct Draft {
     fresh: bool,
     web_open_frame: Option<u64>,
     physical_preedit: bool,
+    physical_backspace: Option<WebBackspaceDomain>,
+    physical_backspace_frame: Option<u64>,
     preview_tap: PreviewTap,
     dom_ack_capable: bool,
     needs_dom_ack: bool,
@@ -284,6 +311,8 @@ impl Draft {
             fresh: true,
             web_open_frame: None,
             physical_preedit: false,
+            physical_backspace: None,
+            physical_backspace_frame: None,
             preview_tap: PreviewTap::default(),
             dom_ack_capable: false,
             needs_dom_ack: false,
@@ -321,6 +350,8 @@ impl Draft {
 
     fn reject_dom_attempt(&mut self) {
         self.awaiting_dom_ack = None;
+        self.physical_backspace = None;
+        self.physical_backspace_frame = None;
         self.preview_tap = PreviewTap::default();
         self.dom_rejected = true;
         self.osk.discard_presses();
@@ -760,6 +791,8 @@ impl WebInput {
             // close the new field. A second pass of the same frame stays inert.
             draft.fresh = false;
             draft.web_open_frame = Some(frame_nr);
+            draft.physical_backspace = None;
+            draft.physical_backspace_frame = None;
             keys.clear();
             retire_web_frame(ui.ctx());
             // frame() receives a shared &Ui from both platform routes.
@@ -796,12 +829,23 @@ impl WebInput {
             input = OskInput::default();
         }
         let waiting_for_dom = draft.awaiting_dom_ack.is_some();
-        let raw = collect_raw_web_keys(ui.ctx());
-        let from_ime = raw.iter().any(|event| matches!(event, RawWebKey::ImeCommit(_)));
+        if draft
+            .physical_backspace_frame
+            .is_some_and(|prev| prev != frame_nr && prev.checked_add(1) != Some(frame_nr))
+        {
+            draft.physical_backspace = None;
+            draft.physical_backspace_frame = None;
+        }
+        let mut batch = collect_raw_web_keys(ui.ctx());
+        let from_ime = batch
+            .raw
+            .iter()
+            .any(|event| matches!(event, RawWebKey::ImeCommit(_)));
+        let physical_allowed = physical && !waiting_for_dom && !input.back && ui.is_enabled();
         let plan = plan_physical_web_frame(
-            &raw,
+            &batch.raw,
             fresh,
-            physical && !waiting_for_dom && !input.back && ui.is_enabled(),
+            physical_allowed,
             draft.secret,
             draft.physical_preedit,
         );
@@ -811,6 +855,29 @@ impl WebInput {
             retire_web_frame(ui.ctx());
             ui.ctx().request_repaint();
             return None;
+        }
+        let accept_physical_edits = physical_allowed && !fresh && !draft.secret;
+        let distinct_pad = mapped_input
+            || input.back
+            || input.confirm
+            || input.dir.is_some()
+            || input.x
+            || input.y
+            || input.toggle
+            || input.l3
+            || input.lt
+            || input.lb
+            || input.rb
+            || input.rt;
+        if !accept_physical_edits
+            || distinct_pad
+            || batch.distinct_input
+            || plan.preedit_active
+            || draft
+                .physical_backspace
+                .is_some_and(|old| old != WebBackspaceDomain::current(draft))
+        {
+            draft.physical_backspace = None;
         }
         let physical_changed = !plan.edits.is_empty();
         let physical_owner = physical_changed || plan.preedit_active || waiting_for_dom;
@@ -835,12 +902,15 @@ impl WebInput {
         let spelling = draft.osk.draft_spelling();
         let input = web_shortcuts(input, composing_before_draw);
         let navigating = input.dir.is_some() || input.lt || input.l3;
-        let allow_tap = !fresh && !mapped_input && !physical_owner && raw.is_empty()
+        let allow_tap = !fresh && !mapped_input && !physical_owner && batch.raw.is_empty()
             && !composing_before_draw;
         let (mut actions, preview_competed) = draft.draw(ui, screen, s, t, now, input, allow_tap);
         if preview_competed {
             // A preview edge is not Done. A competing RT/Enter cannot write.
             draft.osk.cancel_confirm();
+        }
+        if preview_competed || !actions.is_empty() {
+            draft.physical_backspace = None;
         }
         // Draw first, so an actual Cancel release can outrank the proposed
         // physical edit. No other overlay operation may share its frame.
@@ -848,36 +918,75 @@ impl WebInput {
             for edit in plan.edits {
                 match edit {
                     DirectEdit::InsertText(text) => {
-                        draft.osk.retire_for_physical_text();
+                        draft.physical_backspace = None;
                         if from_ime {
                             draft.replace_composed(&text);
                         } else {
                             draft.replace(&text);
                         }
+                        if !draft.too_long {
+                            draft.osk.retire_for_physical_text();
+                        } else {
+                            // Rejected literal did not commit any text:
+                            // keep the spelling, page, caret and selection,
+                            // but retire old touch/confirmation capabilities.
+                            draft.osk.cancel_confirm();
+                            draft.osk.discard_presses();
+                        }
                     }
                     DirectEdit::Backspace => {
-                        draft.osk.retire_for_physical_text();
-                        draft.edit(OverlayAction::Backspace);
+                        let Some(bs) = batch.backspace_presses.pop_front() else {
+                            continue;
+                        };
+                        if bs.released_before {
+                            draft.physical_backspace = None;
+                        }
+                        let domain = WebBackspaceDomain::current(draft);
+                        if bs.repeat && draft.physical_backspace != Some(domain) {
+                            draft.physical_backspace = None;
+                            continue;
+                        }
+                        let deletion = draft.osk.physical_draft_backspace();
+                        for action in deletion {
+                            draft.edit(action);
+                        }
+                        let after = WebBackspaceDomain::current(draft);
+                        draft.physical_backspace = ((domain.local || !domain.has_selection)
+                            && domain.local == after.local
+                            && domain.language == after.language
+                            && domain.symbols == after.symbols
+                            && domain.emoji == after.emoji)
+                            .then_some(after);
                     }
                     DirectEdit::ForwardDelete => {
+                        draft.physical_backspace = None;
                         draft.osk.retire_for_physical_text();
                         draft.edit(OverlayAction::ForwardDelete);
                     }
                     DirectEdit::Home => {
+                        draft.physical_backspace = None;
                         draft.osk.retire_for_physical_text();
                         draft.edit(OverlayAction::Home);
                     }
                     DirectEdit::End => {
+                        draft.physical_backspace = None;
                         draft.osk.retire_for_physical_text();
                         draft.edit(OverlayAction::End);
                     }
                     DirectEdit::SelectAll => {
+                        draft.physical_backspace = None;
                         draft.osk.retire_for_physical_text();
                         draft.edit(OverlayAction::SelectAll);
                     }
                 }
             }
+        } else if physical_owner {
+            draft.physical_backspace = None;
         }
+        if batch.backspace_released_tail {
+            draft.physical_backspace = None;
+        }
+        draft.physical_backspace_frame = draft.physical_backspace.is_some().then_some(frame_nr);
         // A shoulder shortcut and a tap on Done can both emit actions.
         // Deliver only an isolated confirmation, never a mixed edit.
         if plan.inhibit_submit || navigating || preview_competed || actions.len() > 1 {
@@ -910,43 +1019,82 @@ impl WebInput {
     }
 }
 
-fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
-    let mut raw = Vec::new();
+struct WebBackspacePress {
+    repeat: bool,
+    released_before: bool,
+}
+
+#[derive(Default)]
+struct RawWebKeyBatch {
+    raw: Vec<RawWebKey>,
+    backspace_presses: VecDeque<WebBackspacePress>,
+    backspace_released_tail: bool,
+    distinct_input: bool,
+}
+
+fn collect_raw_web_keys(ctx: &egui::Context) -> RawWebKeyBatch {
+    let mut batch = RawWebKeyBatch::default();
+    let mut released_since_last_bs = false;
     ctx.input_mut(|i| {
         i.events.retain(|event| {
             match event {
                 egui::Event::Text(text) => {
-                    raw.push(RawWebKey::Text(text.clone()));
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::Text(text.clone()));
                     false
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
-                    raw.push(RawWebKey::ImeCommit(text.clone()));
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::ImeCommit(text.clone()));
                     false
                 }
                 egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
-                    raw.push(RawWebKey::ImePreedit(text.clone()));
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::ImePreedit(text.clone()));
                     false
                 }
                 egui::Event::Ime(_) => {
-                    raw.push(RawWebKey::ImeOther);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::ImeOther);
                     false
                 }
                 egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut => {
-                    raw.push(RawWebKey::Clipboard);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::Clipboard);
                     false
                 }
                 e if osk::draft_escape_edge(e) => {
-                    raw.push(RawWebKey::Escape);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::Escape);
+                    false
+                }
+                egui::Event::Key {
+                    key: egui::Key::Backspace,
+                    pressed: false,
+                    ..
+                } => {
+                    released_since_last_bs = true;
                     false
                 }
                 egui::Event::Key {
                     key: egui::Key::Backspace,
                     pressed: true,
+                    repeat,
                     modifiers,
                     ..
-                } if modifiers.matches_logically(egui::Modifiers::NONE) => {
-                    raw.push(RawWebKey::Backspace);
-                    false
+                } => {
+                    if modifiers.matches_logically(egui::Modifiers::NONE) {
+                        batch.backspace_presses.push_back(WebBackspacePress {
+                            repeat: *repeat,
+                            released_before: std::mem::take(&mut released_since_last_bs),
+                        });
+                        batch.raw.push(RawWebKey::Backspace);
+                        false
+                    } else {
+                        released_since_last_bs = true;
+                        batch.distinct_input = true;
+                        true
+                    }
                 }
                 egui::Event::Key {
                     key: egui::Key::Delete,
@@ -954,7 +1102,8 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     modifiers,
                     ..
                 } if modifiers.matches_logically(egui::Modifiers::NONE) => {
-                    raw.push(RawWebKey::Delete);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::Delete);
                     false
                 }
                 egui::Event::Key {
@@ -963,7 +1112,8 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     modifiers,
                     ..
                 } if modifiers.matches_logically(egui::Modifiers::NONE) => {
-                    raw.push(RawWebKey::Home);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::Home);
                     false
                 }
                 egui::Event::Key {
@@ -972,7 +1122,8 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     modifiers,
                     ..
                 } if modifiers.matches_logically(egui::Modifiers::NONE) => {
-                    raw.push(RawWebKey::End);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::End);
                     false
                 }
                 egui::Event::Key {
@@ -981,7 +1132,8 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     modifiers,
                     ..
                 } if modifiers.command_only() => {
-                    raw.push(RawWebKey::SelectAll);
+                    batch.distinct_input = true;
+                    batch.raw.push(RawWebKey::SelectAll);
                     false
                 }
                 egui::Event::Key {
@@ -991,7 +1143,7 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     modifiers,
                     ..
                 } => {
-                    raw.push(RawWebKey::Enter {
+                    batch.raw.push(RawWebKey::Enter {
                         repeat: *repeat,
                         unmodified: modifiers.matches_logically(egui::Modifiers::NONE),
                     });
@@ -999,11 +1151,24 @@ fn collect_raw_web_keys(ctx: &egui::Context) -> Vec<RawWebKey> {
                     // composition needs it to pick candidate #1.
                     true
                 }
+                egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::Touch { phase: egui::TouchPhase::Start, .. }
+                | egui::Event::WindowFocused(false) => {
+                    batch.distinct_input = true;
+                    true
+                }
+                egui::Event::Key { key, pressed: true, .. }
+                    if *key != egui::Key::Backspace && *key != egui::Key::Enter =>
+                {
+                    batch.distinct_input = true;
+                    true
+                }
                 _ => true,
             }
         });
     });
-    raw
+    batch.backspace_released_tail = released_since_last_bs;
+    batch
 }
 
 #[cfg(test)]
@@ -2360,6 +2525,245 @@ mod tests {
                         "fresh preview tap after popup dismissal must move caret"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_web_pinyin_physical_backspace_edits_preedit_and_fences_repeat_and_rejected_literal() {
+        use super::super::osk_prefs::{OskInputLanguage, OskPreferences};
+
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        let theme = Theme::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 800.0));
+        let mut now = 1.0_f64;
+
+        let bs = |pressed: bool, repeat: bool| egui::Event::Key {
+            key: egui::Key::Backspace,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        };
+
+        let mut run = |editor: &mut WebInput, scale: f32, pressed: &[Press], events: Vec<egui::Event>| {
+            now += 0.25;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(now),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut reply = None;
+            let mut keys = Some(pressed.to_vec());
+            let mut out = ctx.run_ui(raw, |ui| {
+                if let Some(mut keys) = keys.take() {
+                    reply = editor.web_frame(ui, screen, scale, &theme, now, &mut keys, true);
+                }
+            });
+            textures.finish(&mut out);
+            reply
+        };
+
+        let type_pinyin = |editor: &mut WebInput, scale: f32, letters: &str,
+                           run: &mut dyn FnMut(&mut WebInput, f32, &[Press], Vec<egui::Event>) -> Option<Value>| {
+            for letter in letters.chars() {
+                let (row, col) = ["qwertyuiop", "asdfghjkl'", "zxcvbnm"]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(r, keys)| keys.find(letter).map(|c| (r + 1, c + 1)))
+                    .unwrap();
+                choose_rendered_key(
+                    editor,
+                    Id::unique(("bp-osk-k", row, col)),
+                    |e| &e.draft.as_ref().unwrap().osk,
+                    |e, keys| assert_eq!(run(e, scale, keys, Vec::new()), None),
+                );
+            }
+        };
+
+        let prefs = OskPreferences {
+            enabled_languages: vec![OskInputLanguage::ZhCnPinyin, OskInputLanguage::EnUsQwerty],
+            ..Default::default()
+        };
+        let prefs_key = Id::unique("aurora_osk_prefs");
+        ctx.data_mut(|d| d.insert_temp(prefs_key, prefs));
+
+        let mut next_id = 100u64;
+        for scale in [1.0_f32, 1.5_f32] {
+            for lang in [ZH, EN] {
+                let mut editor = WebInput::default();
+                let initial = "前👩‍💻";
+                let initial_u16 = initial.encode_utf16().count();
+                let initial_chars = initial.chars().count();
+                assert_eq!((initial_u16, initial_chars), (6, 4));
+
+                // 1. Segmented preedit `fan'gan` -> physical Backspace -> `fan'ga`,
+                //    then single-letter `n` held repeat must not cross into `👩‍💻`,
+                //    and release + fresh press deletes `👩‍💻` as one grapheme cluster.
+                next_id += 1;
+                let msg = json!({
+                    "type": "keyboard",
+                    "id": next_id,
+                    "secret": false,
+                    "inputType": "search",
+                    "value": initial,
+                    "selectionStart": initial_u16,
+                    "selectionEnd": initial_u16,
+                    "maxLength": 8,
+                });
+                assert!(editor.message_with_ui_language(&msg, lang).is_none() && editor.is_open());
+                assert_eq!(run(&mut editor, scale, &[], vec![]), None);
+                if lang == EN {
+                    assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "EnUsQwerty");
+                    choose_rendered_key(
+                        &mut editor,
+                        Id::unique(("bp-osk-k", 4usize, 1usize)),
+                        |e| &e.draft.as_ref().unwrap().osk,
+                        |e, keys| assert_eq!(run(e, scale, keys, Vec::new()), None),
+                    );
+                }
+                assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
+
+                type_pinyin(&mut editor, scale, "fan'gan", &mut run);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert_eq!(draft.osk.demo_composition(), Some(("fan'gan", 1)));
+                    assert_eq!(draft.value, initial);
+                }
+
+                // Single physical Backspace trims only the trailing preedit letter.
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, false), bs(false, false)]), None);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert_eq!(draft.osk.demo_composition(), Some(("fan'ga", 1)));
+                    assert_eq!(draft.value, initial);
+                    assert_eq!(draft.osk.caret, initial_chars);
+                }
+
+                // Held repeat continues inside preedit, then stops at the preedit boundary.
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, false)]), None);
+                assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("fan'g", 1)));
+                for expected in ["fan'", "fan", "fa", "f"] {
+                    assert_eq!(run(&mut editor, scale, &[], vec![bs(true, true)]), None);
+                    assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some((expected, 1)));
+                }
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, true)]), None);
+                assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("", 0)));
+                assert_eq!(editor.draft.as_ref().unwrap().value, initial);
+                // Continuing to hold repeat after preedit empties must NOT delete `👩‍💻`.
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, true)]), None);
+                assert_eq!(editor.draft.as_ref().unwrap().value, initial);
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(false, false)]), None);
+
+                // Single-letter `n`: press erases `n`, held repeat cannot delete `👩‍💻`,
+                // release + fresh press deletes `👩‍💻` leaving `前`.
+                type_pinyin(&mut editor, scale, "n", &mut run);
+                assert_eq!(editor.draft.as_ref().unwrap().osk.demo_composition(), Some(("n", 1)));
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, false)]), None);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert!(!draft.osk.composing());
+                    assert_eq!(draft.value, initial);
+                    assert_eq!(draft.osk.caret, initial_chars);
+                }
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, true)]), None);
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, true)]), None);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert_eq!(draft.value, initial);
+                    assert_eq!(draft.osk.caret, initial_chars);
+                }
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(false, false)]), None);
+                assert_eq!(run(&mut editor, scale, &[], vec![bs(true, false), bs(false, false)]), None);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert_eq!(draft.value, "前");
+                    assert_eq!(draft.osk.caret, 1);
+                }
+                assert_eq!(
+                    run(&mut editor, scale, &[Press::B], vec![]),
+                    Some(json!({"id": next_id, "cancel": true}))
+                );
+                assert!(!editor.is_open());
+
+                // 2. Over-limit physical Text and IME Commit must preserve original draft,
+                //    active Pinyin preedit on candidate page 2, and `too_long`.
+                next_id += 1;
+                let msg2 = json!({
+                    "type": "keyboard",
+                    "id": next_id,
+                    "secret": false,
+                    "inputType": "text",
+                    "value": initial,
+                    "selectionStart": initial_u16,
+                    "selectionEnd": initial_u16,
+                    "maxLength": 8,
+                });
+                assert!(editor.message_with_ui_language(&msg2, lang).is_none() && editor.is_open());
+                assert_eq!(run(&mut editor, scale, &[], vec![]), None);
+                if lang == EN {
+                    choose_rendered_key(
+                        &mut editor,
+                        Id::unique(("bp-osk-k", 4usize, 1usize)),
+                        |e| &e.draft.as_ref().unwrap().osk,
+                        |e, keys| assert_eq!(run(e, scale, keys, Vec::new()), None),
+                    );
+                }
+                assert_eq!(editor.draft.as_ref().unwrap().osk.qa_language(), "ZhCnPinyin");
+
+                type_pinyin(&mut editor, scale, "shi", &mut run);
+                assert_eq!(run(&mut editor, scale, &[Press::Rb], vec![]), None);
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert_eq!(draft.osk.demo_composition(), Some(("shi", 2)));
+                    assert_eq!(draft.value, initial);
+                    assert!(!draft.too_long);
+                }
+
+                // Rejected physical Text preserves preedit + page 2 + draft + too_long.
+                assert_eq!(
+                    run(&mut editor, scale, &[], vec![egui::Event::Text("超限文本".into())]),
+                    None
+                );
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert!(draft.too_long);
+                    assert_eq!(draft.value, initial);
+                    assert_eq!(draft.osk.demo_composition(), Some(("shi", 2)));
+                }
+
+                // Rejected platform IME Commit also preserves preedit + page 2 + draft + too_long.
+                assert_eq!(
+                    run(&mut editor, scale, &[], vec![egui::Event::Ime(egui::ImeEvent::Commit("超限提交".into()))]),
+                    None
+                );
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert!(draft.too_long);
+                    assert_eq!(draft.value, initial);
+                    assert_eq!(draft.osk.demo_composition(), Some(("shi", 2)));
+                }
+
+                // Accepted fitting literal commits, clears too_long, and retires preedit.
+                assert_eq!(
+                    run(&mut editor, scale, &[], vec![egui::Event::Text("好".into())]),
+                    None
+                );
+                {
+                    let draft = editor.draft.as_ref().unwrap();
+                    assert!(!draft.too_long);
+                    assert_eq!(draft.value, "前👩‍💻好");
+                    assert!(!draft.osk.composing());
+                }
+                assert_eq!(
+                    run(&mut editor, scale, &[Press::B], vec![]),
+                    Some(json!({"id": next_id, "cancel": true}))
+                );
+                assert!(!editor.is_open());
             }
         }
     }
