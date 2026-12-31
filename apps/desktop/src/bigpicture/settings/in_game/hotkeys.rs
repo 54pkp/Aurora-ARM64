@@ -1913,33 +1913,56 @@ mod tests {
 
         // Non-ROOT viewport with a fenced draft also consumes without mutating.
         let secondary = ViewportId::from_hash_of("w53-external-shot-secondary");
-        let mut sec_raw = RawInput::default();
-        sec_raw.viewport_id = secondary;
+        let mut sec_raw = RawInput { viewport_id: secondary, ..Default::default() };
+        // Use a focused child so that only the viewport rule, not focus loss,
+        // prevents an external screenshot from changing its draft.
+        sec_raw.viewports.insert(secondary, egui::ViewportInfo {
+            parent: Some(ViewportId::ROOT),
+            focused: Some(true),
+            ..Default::default()
+        });
+        sec_raw.viewports.entry(ViewportId::ROOT).or_default().focused = Some(false);
+        let mut child_result = None;
         let mut out = ctx.run_ui(sec_raw, |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
             let mut other = draft.clone();
             other.scope.viewport = secondary;
             menu_chords::store_draft(ctx, Some(other));
-            assert!(menu_chords::capture_external_screenshot(ctx));
-            let active = menu_chords::draft(ctx).unwrap();
-            assert_eq!(active.reserved, None);
-            assert!(!active.conflict);
+            let consumed = menu_chords::capture_external_screenshot(ctx);
+            child_result = Some((ctx.viewport_id(), ctx.input(|i| i.viewport().focused),
+                consumed, menu_chords::draft(ctx)));
             menu_chords::store_draft(ctx, None);
         });
         textures.finish(&mut out);
+        let (id, focused, consumed, active) = child_result.expect("secondary viewport frame");
+        assert_eq!((id, focused, consumed), (secondary, Some(true), true));
+        let active = active.expect("child draft retained");
+        assert_eq!(active.scope.viewport, secondary);
+        assert_eq!(active.reserved, None);
+        assert!(!active.conflict && !active.invalid);
+        assert_eq!(active.value, initial);
 
         // Once ROOT is focused and waiting_release has cleared, external F12
         // records the explanatory Screenshot reservation conflict as before.
+        let mut root_result = None;
         let mut out = ctx.run_ui(RawInput::default(), |ui| {
             let ctx = ui.ctx();
             if ctx.current_pass_index() != 0 { return; }
-            assert!(menu_chords::capture_external_screenshot(ctx));
-            let active = menu_chords::draft(ctx).unwrap();
-            assert_eq!(active.reserved, Some(FixedAction::Screenshot));
-            assert!(active.conflict && !active.invalid && active.replacement().is_none());
+            let before = menu_chords::draft(ctx);
+            let consumed = menu_chords::capture_external_screenshot(ctx);
+            root_result = Some((before, consumed, menu_chords::draft(ctx)));
         });
         textures.finish(&mut out);
+        let (before, consumed, active) = root_result.expect("root frame after child closed");
+        let before = before.expect("root draft retained");
+        assert_eq!(before.scope, draft.scope);
+        assert_eq!(before.value, initial);
+        assert!(before.reserved.is_none() && !before.conflict && !before.invalid);
+        assert!(consumed);
+        let active = active.expect("root draft after fresh F12");
+        assert_eq!(active.reserved, Some(FixedAction::Screenshot));
+        assert!(active.conflict && !active.invalid && active.replacement().is_none());
     }
 
     #[test]
