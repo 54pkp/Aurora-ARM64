@@ -380,6 +380,38 @@ fn can_append(rows: &[FriendThreadComment], next: &[FriendThreadComment]) -> boo
     rows.len() == seen.len() && next.iter().all(|r| r.id != 0 && seen.insert(r.id))
 }
 
+fn cancel_action_state(
+    actions: &mut Actions,
+    intent: &mut Option<ActionIntent>,
+    suspended: &mut Option<SuspendedReply>,
+    rows: &mut Vec<FriendThreadComment>,
+    cursor: &mut Option<FriendThreadCursor>,
+    access: &mut Option<HomeFriendThreadAccess>,
+    stage: &mut Stage,
+    revision: &mut u64,
+    screen: Id,
+    has_transient: bool,
+) -> Id {
+    *intent = None;
+    if actions.sending {
+        actions.cancel();
+        *suspended = None;
+        rows.clear();
+        *cursor = None;
+        *access = None;
+        *stage = Stage::Unknown;
+        *revision = revision.saturating_add(1);
+        return screen.with("heading");
+    }
+    if has_transient {
+        actions.cancel_transient(None);
+    } else {
+        actions.cancel();
+        *suspended = None;
+    }
+    actions.focus(screen)
+}
+
 impl Reader {
     fn set_failed(&mut self, stage: Stage) {
         self.visit.cancel_actions();
@@ -475,15 +507,12 @@ impl Reader {
     }
 
     fn cancel_action(&mut self,ctx:&Context)->Id {
-        let uncertain=self.actions.sending;
+        let screen=self.origin.screen(ctx.viewport_id());
         self.visit.cancel_actions();
-        self.actions.cancel(); self.intent=None; self.suspended=None;
-        if uncertain {
-            self.rows.clear(); self.cursor=None; self.access=None;
-            self.stage=Stage::Unknown; self.revision=self.revision.saturating_add(1);
-            return self.origin.screen(ctx.viewport_id()).with("heading");
-        }
-        self.actions.focus(self.origin.screen(ctx.viewport_id()))
+        let has_transient=self.actions.offer.is_some() || self.actions.pending.is_some();
+        cancel_action_state(&mut self.actions,&mut self.intent,&mut self.suspended,
+            &mut self.rows,&mut self.cursor,&mut self.access,
+            &mut self.stage,&mut self.revision,screen,has_transient)
     }
     fn action_failed(&mut self,bp:&mut BigPicture,ctx:&Context,reason:&'static str,preserve_draft:bool) {
         let scroll = ThreadScroll::capture(bp.scroller("page"), self.scale);
@@ -995,5 +1024,114 @@ mod tests {
         assert!(actions.busy());
         actions.cancel();
         assert!(!actions.engaged() && !actions.busy());
+    }
+
+    #[test]
+    fn w53_thread_review_cancel_and_back_preserve_unsent_draft_only_before_send() {
+        let event = Id::new("w53-home-review-cancel");
+        let origin = Origin {
+            owner: 7,
+            event,
+            object: home::status_thread_object(event),
+            launch: 2,
+            login: 3,
+            language: "english",
+            reader_epoch: 4,
+        };
+        let screen = origin.screen(egui::ViewportId::ROOT);
+        let draft = "长回复草稿 typo check · review before send";
+        let cursor = ActivityCursor::capture(draft, 6, Some(3), false);
+
+        // (A) offer.is_some() / !sending pending.is_some(): preserves draft & cursor, clears intent, returns focus to card, BackFence blocks same-frame duplicate B.
+        for (choice_tag, expected_tag) in [(Choice::PrepareReply, "reply"), (Choice::PrepareRating(true), "rating")] {
+            let mut actions = Actions::default();
+            actions.availability.0 = Some(true);
+            actions.draft = draft.to_owned();
+            actions.cursor = Some(cursor);
+            actions.set_return(choice_tag);
+            let mut intent = Some(if matches!(choice_tag, Choice::PrepareReply) {
+                ActionIntent::Reply
+            } else {
+                ActionIntent::Rating(true)
+            });
+            let mut suspended = None;
+            let mut rows = vec![comment(10)];
+            let mut page_cursor = None;
+            let mut access = None;
+            let mut stage = Stage::Ready;
+            let mut revision = 3u64;
+
+            let focus = cancel_action_state(
+                &mut actions, &mut intent, &mut suspended, &mut rows, &mut page_cursor,
+                &mut access, &mut stage, &mut revision, screen, true,
+            );
+            assert_eq!(focus, screen.with(("thread-action-card", expected_tag)));
+            assert_eq!(actions.draft, draft);
+            assert_eq!(actions.cursor, Some(cursor));
+            assert_eq!(intent, None);
+            assert_eq!(actions.feedback, None);
+            assert_eq!(stage, Stage::Ready);
+            assert_eq!(rows.len(), 1);
+            assert_eq!(revision, 3);
+
+            let fence = BackFence { origin, frame: 12, keyboard: true };
+            assert!(fence.blocks(origin, 12, false, true));
+            assert!(fence.blocks(origin, 13, true, false));
+            assert!(!fence.blocks(origin, 13, true, true));
+        }
+
+        // (B) Settled draft card explicit Cancel (has_transient == false, !sending): discards draft & cursor.
+        {
+            let mut actions = Actions::default();
+            actions.availability.0 = Some(true);
+            actions.draft = draft.to_owned();
+            actions.cursor = Some(cursor);
+            actions.set_return(Choice::Edit);
+            let mut intent = None;
+            let mut suspended = None;
+            let mut rows = vec![comment(10)];
+            let mut page_cursor = None;
+            let mut access = None;
+            let mut stage = Stage::Ready;
+            let mut revision = 4u64;
+
+            let focus = cancel_action_state(
+                &mut actions, &mut intent, &mut suspended, &mut rows, &mut page_cursor,
+                &mut access, &mut stage, &mut revision, screen, false,
+            );
+            assert_eq!(focus, screen.with(("thread-action-card", "reply")));
+            assert!(actions.draft.is_empty());
+            assert!(actions.cursor.is_none());
+            assert_eq!(stage, Stage::Ready);
+        }
+
+        // (C) sending == true: keeps uncertain-send Stage::Unknown, clears draft & rows, focuses heading with original feedback.
+        {
+            let mut actions = Actions::default();
+            actions.availability.0 = Some(true);
+            actions.draft = draft.to_owned();
+            actions.cursor = Some(cursor);
+            actions.sending = true;
+            let mut intent = Some(ActionIntent::Reply);
+            let mut suspended = None;
+            let mut rows = vec![comment(10)];
+            let mut page_cursor = None;
+            let mut access = None;
+            let mut stage = Stage::Ready;
+            let mut revision = 5u64;
+
+            let focus = cancel_action_state(
+                &mut actions, &mut intent, &mut suspended, &mut rows, &mut page_cursor,
+                &mut access, &mut stage, &mut revision, screen, true,
+            );
+            assert_eq!(focus, screen.with("heading"));
+            assert_eq!(stage, Stage::Unknown);
+            assert!(actions.draft.is_empty());
+            assert!(actions.cursor.is_none());
+            assert!(rows.is_empty());
+            assert_eq!(actions.availability, (None, None));
+            assert_eq!(actions.feedback, Some("Action unconfirmed. Reload before trying again."));
+            assert_eq!(revision, 6);
+        }
     }
 }
