@@ -4456,6 +4456,20 @@ impl LibraryCardActivation {
         self.allow_with_copy(bp, ui, id, rect, clip, hit, copy)
     }
 
+    fn allow_recent_date_tail(&mut self, bp: &mut BigPicture, ui: &Ui, card_id: Id,
+        index: usize, unix: u64, base: Rect, tail: Rect, clip: Rect) -> bool
+    {
+        // allow_capsule retired the preceding full-card proof if the manifest copy changed.
+        // Never let a small date-only rectangle certify an unproved or hidden card.
+        if self.paint.current.complete.get(&card_id) != Some(&base)
+            || self.paint.previous.complete.get(&card_id) != Some(&base) { return false; }
+        let id = card_id.with(("recent-focus-date-tail", index, unix));
+        let response = ui.interact(tail, id, egui::Sense::CLICK);
+        let pointer = Hit { activated: response.clicked_by(egui::PointerButton::Primary),
+            response: Some(response), focused: false, glow: 0.0 };
+        self.allow(bp, ui, id, tail, clip, &pointer)
+    }
+
     pub(super) fn allow(&mut self, bp: &mut BigPicture, ui: &Ui, id: Id,
         rect: Rect, clip: Rect, hit: &Hit) -> bool
     {
@@ -5718,27 +5732,6 @@ fn draw_capsule_grid(
     // final owner last. Keep the ordinary zoom fade on cards that lost focus.
     let paint_focus = bp.focus.current;
     let paint_focus_index = paint_focus.and_then(|id| plan.index_of(id));
-    if interactive {
-        // Pointer registration and an RT/LT jump may pick a different item
-        // this very frame. Store what was actually focused, not its predecessor.
-        let index = paint_focus_index;
-        let anchor = index.and_then(|index| super::super::screens::library_search::GridAnchor::at(
-            index, ids.len(), |i| ids[i]));
-        let reflow = reflow_geometry.zip(index).map(|(geometry, ordinal)| LibraryGridReflowWitness {
-            geometry, ordinal, source: ids[ordinal], source_app: plan.app_ids[ordinal],
-        });
-        ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
-            scope, tab: model.active_tab, collection: collection.cloned(),
-            focused: paint_focus.zip(index.map(|i| tile(i).top() - top)),
-            geometry: index.map(|i| (tile(i), clip.intersect(input.view))),
-            reflow,
-            anchor,
-            revealing: recovering.filter(|id| Some(*id) == paint_focus),
-            manual_owner: manual_owner.filter(|id| Some(*id) == paint_focus),
-            empty: false,
-            opened_detail: action.is_some() && !input.x && !input.y && !input.lb && !input.rb,
-        }));
-    }
     let menu_registration = (activation.active && ordinary_game_gallery(model.active_tab))
         .then(|| paint_focus.zip(paint_focus_index)).flatten()
         .and_then(|(focus, index)| {
@@ -5746,7 +5739,6 @@ fn draw_capsule_grid(
             let complete = activation.paint.current.complete.get(&focus.with(item.app_id)).copied();
             Some((focus, index, complete))
         });
-    activation.finish(ui);
     let reduced_motion = paint::is_reduced_motion_ctx(ui.ctx());
     for (idx, _, hit) in &mut visible_cells {
         hit.focused = paint_focus == Some(ids[*idx]);
@@ -5960,6 +5952,7 @@ fn draw_capsule_grid(
                 paint_cover_focus(ui.painter(), painted, clip, s,
                     input.gallery_contrast.unwrap_or_else(|| is_high_contrast_ctx(ui.ctx())));
             }
+            let mut focused_date = None;
             if let Some(unit) = measured {
                 let badges = live_card_badges(input.family_state, item);
                 let date = timestamp(item_idx).map(|unix| format_recent_card_date(unix, today));
@@ -5979,6 +5972,13 @@ fn draw_capsule_grid(
                 };
                 gallery_paint::paint_library_card_decorations_with_download(ui.painter(), painted, unit, decor,
                     live_deck_status(item), badges.demo, badges.download, !painted_material);
+                // Use precisely the artwork raster handed to the date painter, not its shadow.
+                if let Some(unix) = timestamp(item_idx) {
+                    let raster = if painted_material {
+                        super::library_material_paint::focused_compositor_rect(painted, ppp)
+                    } else { painted };
+                    focused_date = Some((unix, raster, gallery_paint::bound_library_date_rect(raster, true, unit), unit));
+                }
             } else {
                 let unit = input.view.width()/gallery_paint::RECENT_REFERENCE_WIDTH;
                 let badges = live_card_badges(input.family_state, item);
@@ -5992,6 +5992,26 @@ fn draw_capsule_grid(
                     let focus_date_h = date_h * (shown.width() / card_size.x);
                     paint_recent_date_strip(ui.painter(), shown, focus_date_h, unix, today, true, s,
                         reference.is_some() && quiet_portrait_edge && ui.is_enabled());
+                    focused_date = Some((unix, shown, recent_date_strip_rect(shown, focus_date_h), s));
+                }
+            }
+            // Keep the grid's focus graph, reveal/scroll geometry and menu receipts on the
+            // original tile. Only the focused, actually painted date adds a pointer surface.
+            if let Some((unix, raster, date, unit)) = focused_date
+                && raster.width() > resting.width() && show_recent_gallery(model)
+                && scope.is_some() && !item.soundtrack && !ui.ctx().will_discard()
+                && action.is_none() && !returning && !replaced && recovering != Some(item.focus_id)
+                && focused == Some((item.focus_id, item_idx)) && paint_focus_index == Some(item_idx)
+                && hit.response.as_ref().is_some_and(|r| r.enabled()) && !hit.activated
+                && (model.active_tab != LibraryTab::Installed || activation.installed_copies.is_some())
+                && paint_clip.contains_rect(raster)
+                && let Some(tail) = recent_focus_date_tail(tile(item_idx), date, unit, ppp, paint_clip)
+                && !visible_cells.iter().any(|(other, _, _)| *other != item_idx && tile(*other).intersects(tail))
+            {
+                if activation.allow_recent_date_tail(bp, ui, item.focus_id.with(item.app_id),
+                    item_idx, unix, tile(item_idx), tail, paint_clip)
+                {
+                    action = collection_member_action(model, item.focus_id, LibraryAction::OpenGame(item.app_id));
                 }
             }
             if let Some(text) = metric_caption(item_idx) {
@@ -6004,6 +6024,29 @@ fn draw_capsule_grid(
             bp.focus.hide_ring();
         }
         bp.bg_want = Some(item.app_id);
+    }
+
+    activation.finish(ui);
+    if interactive {
+        // Pointer registration and an RT/LT jump may pick a different item
+        // this very frame. Store what was actually focused, not its predecessor.
+        let index = paint_focus_index;
+        let anchor = index.and_then(|index| super::super::screens::library_search::GridAnchor::at(
+            index, ids.len(), |i| ids[i]));
+        let reflow = reflow_geometry.zip(index).map(|(geometry, ordinal)| LibraryGridReflowWitness {
+            geometry, ordinal, source: ids[ordinal], source_app: plan.app_ids[ordinal],
+        });
+        ui.ctx().data_mut(|data| data.insert_temp(observation_key, LibraryGridFocusObservation {
+            scope, tab: model.active_tab, collection: collection.cloned(),
+            focused: paint_focus.zip(index.map(|i| tile(i).top() - top)),
+            geometry: index.map(|i| (tile(i), clip.intersect(input.view))),
+            reflow,
+            anchor,
+            revealing: recovering.filter(|id| Some(*id) == paint_focus),
+            manual_owner: manual_owner.filter(|id| Some(*id) == paint_focus),
+            empty: false,
+            opened_detail: action.is_some() && !input.x && !input.y && !input.lb && !input.rb,
+        }));
     }
 
     // Actual visible painting owns the loader first. Afterwards reserve at
@@ -6091,6 +6134,23 @@ fn recent_date_strip_rect(cover: Rect, height: f32) -> Rect {
 
 fn recent_tile_target(cover: Rect, height: f32, has_date: bool) -> Rect {
     if has_date { cover.union(recent_date_strip_rect(cover, height)) } else { cover }
+}
+
+// Pointer-only: never fill the gap above the date, its rounded corners, shadow,
+// side overhang, or the fractional-DPR trim in paint_recent_date_face.
+fn recent_focus_date_tail(tile: Rect, date: Rect, unit: f32, dpr: f32, clip: Rect) -> Option<Rect> {
+    if !tile.is_finite() || !date.is_finite() || !clip.is_finite() || !date.is_positive()
+        || !unit.is_finite() || unit <= 0.0 || !dpr.is_finite() || dpr <= 0.0
+        || !clip.contains_rect(tile) { return None; }
+    let trim = if (dpr - 1.0).abs() > 0.01 && date.height() > 4.0 / dpr {
+        (0.24 * unit).min(0.40 / dpr)
+    } else { 0.0 };
+    let face = Rect::from_min_max(date.min, pos2(date.right(), date.bottom() - trim));
+    if !clip.contains_rect(face) { return None; }
+    let corner = f32::from(primitives::corner_radius(2.0 * unit).sw);
+    let tail = Rect::from_min_max(pos2(tile.left().max(face.left() + corner), tile.bottom().max(face.top())),
+        pos2(tile.right().min(face.right() - corner), face.bottom()));
+    tail.is_positive().then_some(tail)
 }
 
 fn recent_card_timestamp(last: Option<u64>, now: Option<u64>) -> Option<u64> {
@@ -17094,6 +17154,169 @@ mod tests {
                         && r.rect == art)).expect("rim on all four artwork edges");
                 assert_eq!(rim.clip_rect,art);
                 assert!(body.contains_rect(art));
+            }
+        }
+    }
+
+    #[test]
+    fn m39r_recent_focused_date_tail_requires_adjacent_paint_and_fresh_contact() {
+        use crate::bigpicture::steam_skin_switch::ActiveSkin;
+        use egui::{Event, Modifiers, PointerButton, TouchPhase};
+        let theme = Theme::default();
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let state = w41_fixture_identity();
+        let view = Rect::from_min_size(Pos2::ZERO, vec2(1353.5, 1060.0));
+        let wall = 1_797_739_200;
+        for dpr in [1.0_f32, 1.42] {
+            for scale in [1.0_f32, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.set_pixels_per_point(dpr);
+                ctx.options_mut(|o| o.max_passes = 1.try_into().unwrap());
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let mut bp = BigPicture::default();
+                bp.skin.set_skin(ActiveSkin::SteamGameMode);
+                let (mut model, _, _) = multirow_fixture(view);
+                model.active_tab = LibraryTab::Installed;
+                model.sort_mode = LibrarySortMode::Recent;
+                let auto = standard_auto_library_grid(view, scale, scale == 1.0, &model);
+                let m = auto.unwrap_or_else(|| shelf_metrics_for_model(view, scale, &model));
+                let grid = shelf_grid_for_model(view, scale, 1.0, &model, auto);
+                assert_eq!(grid.installed_recent_css.is_some(), scale == 1.0, "real six-column threshold");
+                model.games.truncate(m.cols + 1); // a full head row plus exactly one tail card
+                let root = std::path::Path::new(if cfg!(windows) { r"C:\synthetic" } else { "/synthetic" });
+                let copies: InstalledCardCopies = model.games.iter_mut().map(|g| {
+                    g.last_played_unix = Some(wall - 86400);
+                    g.installed = true;
+                    (g.app_id, InstalledCardCopy { app: g.app_id, library: root.into(),
+                        install_dir: root.join(format!("game{}", g.app_id)) })
+                }).collect();
+                model.counts.installed = model.games.len();
+                let first = model.games[0].clone();
+                let last = model.games[m.cols].clone();
+                let covers: Vec<_> = model.games.iter().map(|g| (g.app_id, FixtureArt::Ready, FixtureArt::Missing)).collect();
+                let (texture, _) = install_fixture_covers(&ctx, &covers);
+                let mut time = 5.0;
+                let mut draw = |bp: &mut BigPicture, model: &LibraryModel, copies: &InstalledCardCopies,
+                    clip: Rect, events: Vec<Event>, dt: f64| {
+                    time += dt;
+                    let model = std::sync::Arc::new(model.clone());
+                    let mut action = None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(view), time: Some(time), focused: true, events, ..Default::default()
+                    }, |ui| {
+                        ui.set_clip_rect(clip);
+                        publish_installed_card_copies(ui, &model, std::sync::Arc::new(copies.clone()));
+                        bp.focus.begin(ui, None, false);
+                        let mut input = base_draw_input(view, &theme);
+                        input.now = time;
+                        input.wall_unix = Some(wall);
+                        input.scale = scale;
+                        input.reduced_motion = false;
+                        input.family_state = Some(&state);
+                        input.gallery_contrast = Some(false);
+                        input.model_source = Some(&model);
+                        input.standard_auto_grid = auto;
+                        input.shelf = Some(gap15::Reference { grid, steam_root: root, installed: &[], runtime: runtime.handle() });
+                        action = draw_capsule_grid(bp, ui, m.gutter, 110.0, view.width() - 2.0*m.gutter,
+                            clip, &input, &m, &model, scale).1;
+                        let prefer: Vec<_> = bp.preferred.into_iter().collect();
+                        bp.focus.end(&prefer, model.active_tab.id());
+                    });
+                    let face = textures.with_frame(&mut out, |cache, out| {
+                        assert!(cache.image(texture.id()).is_some(), "real fixture texture");
+                        let (anchor, _) = bp.focus.focused()?;
+                        // Read the submitted face (including fractional-DPR trim), NOT
+                        // the new auxiliary widget or a guessed multiple of card height.
+                        flatten_clipped_shapes(&out.shapes).iter().find_map(|s| match s {
+                            Shape::Rect(r) if r.fill == SpPalette::SURFACE_TRANSLUCENT_15
+                                && r.rect.left() < anchor.center().x && anchor.center().x < r.rect.right()
+                                && r.rect.top() < anchor.bottom() && r.rect.bottom() > anchor.bottom() =>
+                                Some((anchor, r.rect)),
+                            _ => None,
+                        })
+                    });
+                    (action, face)
+                };
+                let edges = |pos: Pos2, down: bool, finger: bool| {
+                    let button = Event::PointerButton { pos, button:PointerButton::Primary,
+                        pressed:down, modifiers:Modifiers::NONE };
+                    let mut events = Vec::new();
+                    if finger { events.push(Event::Touch { device_id:egui::TouchDeviceId(1), id:egui::TouchId(7),
+                        phase:if down {TouchPhase::Start} else {TouchPhase::End}, pos, force:None }); }
+                    if down { events.push(Event::PointerMoved(pos)); }
+                    events.push(button);
+                    if !down && finger { events.push(Event::PointerGone); }
+                    events
+                };
+                for (index, game) in [(0, &first), (m.cols, &last)] {
+                    bp.focus.current = Some(game.focus_id);
+                    let mut shown = None;
+                    for _ in 0..4 {
+                        let (action, face) = draw(&mut bp, &model, &copies, view, vec![], 0.60);
+                        assert_eq!(action, None);
+                        shown = face;
+                    }
+                    let (anchor, face) = shown.expect("actual enlarged focused date paint");
+                    let point = pos2(face.center().x, face.bottom() - 0.51/dpr);
+                    assert!(!anchor.contains(point) && view.contains_rect(face), "tail beyond immutable keyboard tile");
+                    let gutter = pos2(face.center().x, face.bottom() + 2.0);
+                    for (pos, edge) in [(gutter,true),(gutter,false)] {
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(pos,edge,false),0.016).0,None, "shadow/gap");
+                    }
+                    for finger in [false, true] {
+                        // A clipped presentation invalidates the held contact. Re-showing
+                        // identical geometry before the late up must not reacquire it.
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,finger),0.016).0,None);
+                        let partial = Rect::from_min_max(view.min,pos2(view.right(),point.y + 0.1/dpr));
+                        assert_eq!(draw(&mut bp,&model,&copies,partial,vec![],0.016).0,None);
+                        for _ in 0..2 { assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.016).0,None); }
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,finger),0.016).0,None);
+                        // Native drag/cancel cannot be turned back into a tap on return.
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,finger),0.016).0,None);
+                        let away = pos2(1.0, point.y); // outside all tiles; never hover a different row
+                        let mut drag = vec![];
+                        if finger { drag.push(Event::Touch { device_id:egui::TouchDeviceId(1), id:egui::TouchId(7),
+                            phase:TouchPhase::Move, pos:away, force:None }); }
+                        drag.push(Event::PointerMoved(away));
+                        assert_eq!(draw(&mut bp,&model,&copies,view,drag,0.016).0,None);
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,finger),0.016).0,None);
+                        if finger {
+                            assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,true),0.016).0,None);
+                            assert_eq!(draw(&mut bp,&model,&copies,view,vec![Event::Touch {
+                                device_id:egui::TouchDeviceId(1), id:egui::TouchId(7),phase:TouchPhase::Cancel,
+                                pos:point,force:None },Event::PointerGone],0.016).0,None);
+                            assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,true),0.016).0,None);
+                        }
+                        // Identical coordinates and app do not replace the missing copy
+                        // or an intervening frame owned by a different focused card.
+                        for lose_focus in [false,true] {
+                            assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,finger),0.016).0,None);
+                            let mut changed = copies.clone();
+                            if lose_focus {
+                                bp.focus.current = Some(model.games[1].focus_id);
+                            } else {
+                                changed.get_mut(&game.app_id).unwrap().install_dir = root.join("replaced-copy");
+                            }
+                            assert_eq!(draw(&mut bp,&model,&changed,view,vec![],0.016).0,None);
+                            bp.focus.current = Some(game.focus_id);
+                            for _ in 0..3 { assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.016).0,None); }
+                            assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,finger),0.016).0,None);
+                            for _ in 0..3 { assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.60).0,None); }
+                        }
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,finger),0.016).0,None);
+                        assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,finger),0.016).0,
+                            Some(LibraryAction::OpenGame(game.app_id)), "fresh only: index={index} DPR={dpr} scale={scale} touch={finger}");
+                        assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.016).0,None);
+                    }
+                    // The next row does not inherit the first card's old contact, even
+                    // when the original order is restored before its physical release.
+                    assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,true,false),0.016).0,None);
+                    model.games.swap(0,m.cols);
+                    assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.016).0,None);
+                    model.games.swap(0,m.cols);
+                    for _ in 0..2 { assert_eq!(draw(&mut bp,&model,&copies,view,vec![],0.016).0,None); }
+                    assert_eq!(draw(&mut bp,&model,&copies,view,edges(point,false,false),0.016).0,None);
+                }
             }
         }
     }
