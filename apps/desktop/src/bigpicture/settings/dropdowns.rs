@@ -7440,18 +7440,51 @@ pub(super) fn draw_choice(
     });
     let compatibility_face = launcher_compatibility_selector(section, &key, listed_row, steam_launcher);
     let position_face = osk_position_measured_face(section, &key, position_row, listed_row);
-    let measured_face = if position_face || reader_language_selector(section, &key, listed_row) || compatibility_face {
+    let internal_resolution_face =
+        steam_launcher && section == DISPLAY && listed_row && key == "disp-internal-resolution";
+    let measured_face = if position_face || reader_language_selector(section, &key, listed_row) || compatibility_face
+        || internal_resolution_face
+    {
         dropdown_layout.map(|layout| {
             let measure = |text: &str, font: &egui::FontId| {
                 let g = q.layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER);
                 measured_dropdown_ink(&g).width()
             };
-            let label_width = measure(&label, field_label_font).max(measure(&note, field_note_font));
+            let label_ink = measure(&label, field_label_font);
+            let caption = label_ink.max(measure(&note, field_note_font));
             if position_face {
-                MeasuredDropdownFace::for_osk_position(q, layout, &value, label_width)
-            } else {
-                MeasuredDropdownFace::new(q, layout, &value, label_width)
+                return MeasuredDropdownFace::for_osk_position(q, layout, &value, caption);
             }
+            let mut face = MeasuredDropdownFace::new(q, layout, &value, caption);
+            if !internal_resolution_face || !face.stacked {
+                return face;
+            }
+
+            // Prefer two actual lines of timing to pushing the focused selector below
+            // its history. The full value stays in one galley; only the budget changes.
+            let Some((size, rate)) = value.split_once(" @ ") else { return face; };
+            let s = layout.paint_scale;
+            let font = settings_dropdown_value_font(q, s);
+            let timing_ink = measure(size, &font).max(measure(&format!("@ {rate}"), &font));
+            let field = timing_ink.ceil() + 3.0 * face.margin + 52.0 * s;
+            let mut columns = layout.columns;
+            columns.selector_left = columns.selector_right - field;
+            columns.label_right = columns.selector_left - 12.0 * s;
+            if columns.label_right - columns.label_left < label_ink + face.margin {
+                return face;
+            }
+            let room = measured_dropdown_text_room(field, s) - 2.0 * face.margin;
+            let galley = q.layout(value.clone(), font, Color32::PLACEHOLDER, room);
+            let ink = measured_dropdown_ink(&galley);
+            if galley.rows.len() == 2 && !galley.elided && ink.width() <= room {
+                face.layout.columns = columns;
+                face.height = (steam_skin_settings::SETTINGS_SELECTOR_HEIGHT * s)
+                    .max(ink.height() + 8.0 * s + 2.0 * face.margin);
+                face.galley = galley;
+                face.ink = ink;
+                face.stacked = false;
+            }
+            face
         })
     } else { None };
     let dropdown_layout = measured_face.as_ref().map(|face| face.layout).or(dropdown_layout);
