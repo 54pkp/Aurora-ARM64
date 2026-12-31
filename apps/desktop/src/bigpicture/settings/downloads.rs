@@ -7210,7 +7210,7 @@ mod volume_snapshot_tests {
                     bp.focus.begin(ui, None, false);
                     if let Some(anchor) = anchor { bp.focus.redirect_direction(anchor); }
                     assert_eq!(draw_storage_details_body(bp, ui, screen, 18.0, 1.0,
-                        &roots, now, false, valid, None, &[], stick), (false, None));
+                        &roots, now, false, valid, None, &[], stick, storage_details::DetailPresentation::default()), (false, None));
                     let geometry = storage_details::test_detail_geometry(&ctx);
                     let work = storage_details::take_detail_work();
                     if check_extent {
@@ -8970,6 +8970,7 @@ mod volume_snapshot_tests {
                     &[],
                     |_| String::new(),
                     None,
+                    storage_details::DetailPresentation::default(),
                 );
                 runtime_detail_blocked = !body.manage;
             });
@@ -9072,7 +9073,8 @@ pub(super) fn draw_cached_storage_details(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant,
 ) {
-    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, None, &[], 0.0);
+    draw_storage_details_body(bp, ui, view, pad, scale, current_roots, now, false, true, None, &[], 0.0,
+        storage_details::DetailPresentation::default());
 }
 
 pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Frame) {
@@ -9093,8 +9095,21 @@ pub(super) fn draw_live_storage_details(bp: &mut BigPicture, ui: &Ui, f: &mut Fr
     let media = selected.as_ref().filter(|_| bp.is_steam_skin() && requested.is_none() && valid_scope)
         .map(|selection| storage_media_rows(bp, f, ui.ctx(), selection)).unwrap_or_default();
     let media_owner = storage_media_owner(f);
+    // Do not call storage_media_rows or start any probe for a selected copy.
+    // Only this exact scope's already valid read-only evidence may preserve an
+    // accounting classification. The body still checks receipt/mount/scope.
+    #[cfg(target_os = "linux")]
+    let copy_media_verified = selected.as_ref()
+        .filter(|_| requested.is_some() && bp.is_steam_skin() && valid_scope)
+        .and_then(|selection| storage_media_scope(f, selection))
+        .is_some_and(|scope| crate::bigpicture::screens::media::cached_storage_media_verified(ui.ctx(), &scope, now));
+    #[cfg(not(target_os = "linux"))]
+    let copy_media_verified = false;
+    let presentation = storage_details::DetailPresentation::current(
+        &f.app.state, f.app.apps_rev, bp.is_steam_skin() && !f.app.demo, copy_media_verified,
+    );
     let (manage, media_action) = draw_storage_details_body(bp, ui, f.view, f.pad, f.s,
-        &f.app.local.libraries, now, can_manage, valid_scope, media_owner, &media, f.stick_scroll);
+        &f.app.local.libraries, now, can_manage, valid_scope, media_owner, &media, f.stick_scroll, presentation);
     if bp.is_steam_skin() && let Some(action) = media_action && let Some(selected) = selected {
         activate_storage_media(bp, f, ui.ctx(), &selected, action, true);
         return;
@@ -9214,7 +9229,7 @@ fn draw_storage_details_body(
     bp: &mut BigPicture, ui: &Ui, view: Rect, pad: f32, scale: f32,
     current_roots: &[PathBuf], now: Instant, can_manage: bool, valid_scope: bool,
     media_owner: Option<(u64, u64)>, media: &[StorageMediaRow],
-    stick_scroll: f32,
+    stick_scroll: f32, presentation: storage_details::DetailPresentation<'_>,
 ) -> (bool, Option<StorageMediaAction>) {
     let Some(parent) = bp.settings.storage_detail_parent.as_ref() else { return (false, None) };
     let selection = parent.selected.clone();
@@ -9290,7 +9305,7 @@ fn draw_storage_details_body(
     if !valid_scope { snapshot = storage_details::VolumeSnapshot::Expired; }
     let result = storage_details::draw_observed(
         ui, &mut bp.focus, body, origin, s, text, ui.is_enabled(), &selection, snapshot, copy.as_ref(), can_manage, media,
-        observed_storage_summary, Some(drag_id),
+        observed_storage_summary, Some(drag_id), presentation,
     );
     if result.back {
         if close_storage_details(bp) {

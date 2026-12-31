@@ -1319,6 +1319,16 @@ impl VolumeUsage {
         }
     }
 
+    // The selected-copy page has no media actions. It still needs a live,
+    // read-only witness before presenting a previously Verified media total.
+    // Never add bytes from that independent witness or change capacity.
+    fn for_copy_media(mut self, verified: bool) -> Self {
+        if self.volume_sample && self.media_state == VolumeMediaState::Verified && !verified {
+            self.media_state = VolumeMediaState::Unverified;
+        }
+        self
+    }
+
     fn categories(self, media: &[StorageMediaRow], grouped: bool) -> [Option<u64>; 6] {
         let [common, shaders, compat, workshop, residual, free] = self.observed;
         let mut games = common.and_then(|n| n.checked_sub(
@@ -2486,9 +2496,55 @@ fn admitted_detail_copy(
         && observed_detail_copy(selected, entry, copy)
 }
 
+/// Frame-local display inputs only. Neither the localized catalog nor the
+/// cached media witness can admit an action or change storage identity.
+#[derive(Clone, Copy, Default)]
+pub(super) struct DetailPresentation<'a> {
+    titles: storage_top_apps::VolumeTitles<'a>,
+    title_generation: (Option<u64>, u64, u64, bool),
+    copy_media_verified: bool,
+}
+
+impl<'a> DetailPresentation<'a> {
+    pub(super) fn current(state: &'a client::State, apps_rev: u64, steam: bool,
+        copy_media_verified: bool) -> Self
+    {
+        Self {
+            titles: storage_top_apps::VolumeTitles::current(state, steam),
+            title_generation: (crate::offline_ui::session_owner(state), state.launch_epoch, apps_rev, steam),
+            copy_media_verified,
+        }
+    }
+
+    fn usage(self, usage: VolumeUsage, copy: Option<&StorageCopyRow>) -> VolumeUsage {
+        if copy.is_some() { usage.for_copy_media(self.copy_media_verified) } else { usage }
+    }
+}
+
+fn presented_volume_detail(
+    selected: &ReadOnlyLibrarySelection, entry: &StorageEntry, snapshot: VolumeSnapshot<'_>,
+    copy: Option<&StorageCopyRow>, titles: storage_top_apps::VolumeTitles<'_>,
+    summarize: impl FnOnce(&StorageEntry) -> String,
+) -> (DetailView, VolumeUsage) {
+    // Reuse the exact volume accounting and duplicate/unknown semantics on a
+    // cold build, then retain only the admitted copy. No full inventory,
+    // residual, or runtime projection is rebuilt on a stable selected frame.
+    let (mut view, mut usage) = volume_detail(entry, snapshot, summarize);
+    usage.read_only = selected.volume()
+        .is_some_and(|key| super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
+    if let Some(copy) = copy {
+        view.games.retain(|game| game.app_id == copy.app_id);
+        usage.residue = None;
+    }
+    for game in &mut view.games { titles.apply(game.app_id, &mut game.name); }
+    (view, usage)
+}
+
 #[derive(Clone)]
 struct DetailVisitProjection {
     selected: ReadOnlyLibrarySelection,
+    copy: Option<StorageCopyRow>,
+    title_generation: (Option<u64>, u64, u64, bool),
     visit: Id,
     frame: u64,
     entry: usize,
@@ -2525,7 +2581,7 @@ fn draw_observed_fixture(
     summarize: impl FnOnce(&StorageEntry) -> String,
 ) -> BodyResult {
     draw_observed(ui, focus, clip, origin, s, text, active, selected, snapshot, copy,
-        can_manage, media, summarize, None)
+        can_manage, media, summarize, None, DetailPresentation::default())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2533,7 +2589,7 @@ pub(super) fn draw_observed(
     ui: &Ui, focus: &mut Focus, clip: Rect, origin: f32, s: f32, text: f32, active: bool,
     selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>,
     copy: Option<&StorageCopyRow>, can_manage: bool, media: &[StorageMediaRow],
-    summarize: impl FnOnce(&StorageEntry) -> String, visit: Option<Id>,
+    summarize: impl FnOnce(&StorageEntry) -> String, visit: Option<Id>, presentation: DetailPresentation<'_>,
 ) -> BodyResult {
     let observed = observed_volume(selected, snapshot).and_then(|entry| {
         if copy.is_none_or(|copy| admitted_detail_copy(selected, entry, snapshot, copy)) {
@@ -2542,8 +2598,8 @@ pub(super) fn draw_observed(
             Err(VolumeIssue::Unavailable)
         }
     });
-    if let (Ok(entry), Some(visit), None, VolumeSnapshot::Accounted { usage: accounting, app_usage_complete, runtimes, .. })
-        = (observed, visit, copy, snapshot)
+    if let (Ok(entry), Some(visit), VolumeSnapshot::Accounted { usage: accounting, app_usage_complete, runtimes, .. })
+        = (observed, visit, snapshot)
         && selected.volume().is_some() && active && ui.is_enabled()
     {
         // The host only issues Accounted after validating the live probe and
@@ -2556,17 +2612,19 @@ pub(super) fn draw_observed(
         let runtimes_key = Id::new(runtimes);
         let language = i18n::language().code();
         let current = ctx.data(|data| data.get_temp::<DetailVisitProjection>(key));
-        if let Some(cache) = current.as_ref().filter(|cache| cache.visit != visit) {
+        if let Some(cache) = current.as_ref().filter(|cache| cache.visit != visit
+            || cache.selected != *selected || cache.copy.as_ref() != copy)
+        {
             let sort = sort_id(cache.selected.root()).with(cache.selected.row_id());
             ctx.data_mut(|data| {
                 data.remove::<(u64, DetailOrder)>(sort.with(cache.visit).with("order"));
             });
         }
         let stored = current.filter(|cache| frame >= cache.frame && frame - cache.frame <= 1
-            && cache.visit == visit && cache.selected == *selected && cache.entry == entry_address
-            && cache.accounting == accounting && cache.complete == app_usage_complete
-            && cache.runtimes_key == runtimes_key
-            && cache.language == language);
+            && cache.visit == visit && cache.selected == *selected && cache.copy.as_ref() == copy
+            && cache.entry == entry_address && cache.accounting == accounting
+            && cache.complete == app_usage_complete && cache.runtimes_key == runtimes_key
+            && cache.title_generation == presentation.title_generation && cache.language == language);
         let stored = if let Some(mut cache) = stored {
             cache.frame = frame;
             cache
@@ -2579,19 +2637,23 @@ pub(super) fn draw_observed(
             });
             #[cfg(test)]
             record_detail_work(0);
-            let (view, mut usage) = volume_detail(entry, snapshot, summarize);
-            usage.read_only = selected.volume().is_some_and(|key|
-                super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
-            let contents = Id::unique((&view.library, &view.summary, &view.games));
+            let (view, usage) = presented_volume_detail(selected, entry, snapshot, copy, presentation.titles, summarize);
+            // A visually identical row after an owner/login/locale edge is
+            // still a new presentation; retire any contact from the old scope.
+            let contents = Id::unique((&view.library, &view.summary, &view.games,
+                presentation.title_generation, language, copy.map(StorageCopyRow::row_id)));
             DetailVisitProjection {
-                selected: selected.clone(), visit, frame, entry: entry_address, accounting,
-                complete: app_usage_complete, runtimes_key, language, content: Arc::new((view, usage, contents)),
+                selected: selected.clone(), copy: copy.cloned(), title_generation: presentation.title_generation,
+                visit, frame, entry: entry_address, accounting, complete: app_usage_complete,
+                runtimes_key, language, content: Arc::new((view, usage, contents)),
             }
         };
         let content = Arc::clone(&stored.content);
         ctx.data_mut(|data| data.insert_temp(key, stored));
         let result = draw_detail(ui, focus, clip, origin, s, text, active, selected.root(),
-            Some(&content.0), Some(content.1), None, None, Some((selected, media)),
+            Some(&content.0), Some(presentation.usage(content.1, copy)), None,
+            copy.filter(|_| can_manage && selected.volume().is_some()),
+            copy.is_none().then_some((selected, media)),
             Some(selected.row_id()), Some((visit, content.2)));
         if result.back { retire_detail_projection(ctx); }
         return result;
@@ -2599,15 +2661,9 @@ pub(super) fn draw_observed(
     retire_detail_projection(ui.ctx());
     match observed {
         Ok(entry) => {
-            let (mut view, mut usage) = volume_detail(entry, snapshot, summarize);
-            usage.read_only = selected.volume()
-                .is_some_and(|key| super::downloads::mountinfo_line_is_read_only(&key.mount.mount));
-            if let Some(copy) = copy {
-                view.games.retain(|game| game.app_id == copy.app_id);
-                usage.residue = None;
-            }
+            let (view, usage) = presented_volume_detail(selected, entry, snapshot, copy, presentation.titles, summarize);
             draw_detail(ui, focus, clip, origin, s, text, active, selected.root(), Some(&view),
-                Some(usage), None, copy.filter(|_| can_manage && selected.volume().is_some()),
+                Some(presentation.usage(usage, copy)), None, copy.filter(|_| can_manage && selected.volume().is_some()),
                 if copy.is_none() { Some((selected, media)) } else { None }, Some(selected.row_id()), None)
         }
         Err(issue) => draw_detail(ui, focus, clip, origin, s, text, active, selected.root(),
@@ -6098,6 +6154,310 @@ mod tests {
         assert!(texts_a.contains(&format!("{} (1)", usage_bytes(613))));
     }
 
+    // Real root projection supplies exact Inspect tickets, and the same
+    // detail painter used by the host consumes those tickets.
+    fn m33k_storage_usage(games: u64, free: u64) -> VolumeStorageUsage {
+        VolumeStorageUsage {
+            capacity: VolumeCapacity::measured(2_000_000, free),
+            categories: Some(local::storage_breakdown::VolumeCategoryTotals {
+                games, dlc: Some(0), music: 1300, shaders: 700, compatdata: 500, workshop: 600,
+                media_state: VolumeMediaState::Verified,
+                ..Default::default()
+            }),
+        }
+    }
+
+    fn m33k_storage_scope() -> client::State {
+        let mut state = client::State::default();
+        state.phase = client::state::Phase::LoggedIn;
+        state.steam_id = 7;
+        state.launch_epoch = 1;
+        state
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn m33k_copy_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus,
+        selected: &ReadOnlyLibrarySelection, snapshot: VolumeSnapshot<'_>, copy: &StorageCopyRow,
+        visit: Id, presentation: DetailPresentation<'_>, media: &[StorageMediaRow],
+        can_manage: bool, confirm: bool,
+    ) -> (BodyResult, [usize; 4], Option<DetailVisitProjection>, Vec<String>) {
+        let _ = take_detail_work();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, 1400.0));
+        let pane = Rect::from_min_size(pos2(20.0, 20.0), egui::vec2(1120.0, 1320.0));
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput { focused: true, screen_rect: Some(screen), ..Default::default() }, |ui| {
+            focus.begin(ui, None, confirm);
+            result = Some(draw_observed(ui, focus, pane, pane.top(), 1.0, 1.0, true,
+                selected, snapshot, Some(copy), can_manage, media, |_| "old fallback".into(), Some(visit), presentation));
+        });
+        textures.finish(&mut out);
+        let text = out.shapes.iter().filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+            _ => None,
+        }).collect();
+        let key = detail_projection_key(ctx);
+        let stored = ctx.data(|data| data.get_temp::<DetailVisitProjection>(key));
+        (result.unwrap(), take_detail_work(), stored, text)
+    }
+
+    #[test]
+    fn storage_copy_projection_is_stable_and_invalidates_on_owner_volume_receipt_generation() {
+        use super::super::{Act, Row};
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let key_a = root_focus_volume("/fixture/first/Steam", 101, receipt);
+        let key_b = root_focus_volume("/fixture/second/Steam", 102, receipt);
+        let make = |key: &VolumeKey, own: u64, name: &str| {
+            let mut entry = w37_observed_entry(key.root.to_str().unwrap(), 100_000, 42);
+            entry.cached_copies[0].base_bytes = own;
+            entry.cached_copies[0].name = name.into();
+            entry.breakdown.games_bytes = 500_000;
+            entry.cached_copies.extend((1000..1512).map(|id| CachedCopy {
+                app_id: id, name: format!("Unselected fixture {id}"), base_bytes: 40,
+                install_dir: entry.path.join(format!("game-{id}")),
+            }));
+            entry
+        };
+        let entries = [make(&key_a, 300, "First exact copy"), make(&key_b, 900, "Second exact copy")];
+        let usage_a = m33k_storage_usage(500_000, 100_000);
+        let usage_b = m33k_storage_usage(600_000, 200_000);
+        let snapshot = |receipt, usage| VolumeSnapshot::Accounted {
+            receipt, entries: &entries, usage, app_usage_complete: true, runtimes: &[],
+        };
+        let a = ReadOnlyLibrarySelection::from_volume(&key_a);
+        let b = ReadOnlyLibrarySelection::from_volume(&key_b);
+        let copy_from_root = |textures: &mut crate::test_textures::FrameTextures,
+            selected: &ReadOnlyLibrarySelection, key: &VolumeKey, usage: VolumeStorageUsage| {
+            let mut rows = vec![Row::StorageTabs {
+                tabs: [&key_a, &key_b].into_iter().map(|key| VolumeTab {
+                    key: key.clone(), title: "Synthetic".into(), capacity: "Known".into(),
+                    preferred: false, read_only: false, kind: StorageKind::InternalStorage,
+                }).collect(), selected: key.clone(),
+            }];
+            let mut published = false;
+            let mut capacity = None;
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                published = append_observed_rows(&mut rows, ui.ctx(), selected,
+                    snapshot(receipt, usage), |copy| Act::InspectStorageCopy(copy.clone()));
+                capacity = root_capacity(ui.ctx(), key);
+            });
+            textures.finish(&mut out);
+            assert!(published);
+            let capacity = capacity.unwrap();
+            assert_eq!(capacity.total, Some(2_000_000));
+            assert_eq!(capacity.values[5], usage.capacity.map(|cap| cap.available));
+            let focus_rows = StorageRootFocusRows::from_rows(&rows);
+            let ticket = rows.into_iter().find_map(|row| match row {
+                Row::Button { act: Act::InspectStorageCopy(copy), .. } if copy.app_id == 42 => Some(copy),
+                _ => None,
+            }).unwrap();
+            (ticket, focus_rows)
+        };
+        let (copy_a, root_a) = copy_from_root(&mut textures, &a, &key_a, usage_a);
+        let (copy_b, root_b) = copy_from_root(&mut textures, &b, &key_b, usage_b);
+        assert_ne!(copy_a.row_id(), copy_b.row_id());
+        assert_ne!(copy_a.install_dir, copy_b.install_dir);
+
+        let mut state = m33k_storage_scope();
+        let mut focus = Focus::default();
+        focus.current = Some(back_id());
+        let va = Id::unique("m33k-exact-first");
+        let vb = Id::unique("m33k-exact-second");
+        let (_, cold, first, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &a,
+            snapshot(receipt, usage_a), &copy_a, va, DetailPresentation::current(&state, 1, true, true),
+            &[], false, false);
+        let first = first.unwrap();
+        assert_eq!(cold[0], 1);
+        assert_eq!(first.content.0.games, [GameLine { app_id: 42, name: "First exact copy".into(), bytes: 300 }]);
+        assert_eq!(first.content.1.categories(&[], false)[5], Some(100_000));
+        assert_eq!(test_detail_geometry(&ctx).map(|(count, _, _)| count), Some(1));
+        assert!(focus.focused().is_some());
+        for _ in 0..4 {
+            let (result, stable, projected, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &a,
+                snapshot(receipt, usage_a), &copy_a, va, DetailPresentation::current(&state, 1, true, true),
+                &[], false, false);
+            assert!(Arc::ptr_eq(&projected.unwrap().content, &first.content));
+            assert_eq!(stable[0], 0);
+            assert!(!result.manage && !result.back && result.media.is_none());
+        }
+        // After an owner/login edge, even a same-receipt fixture cannot reuse
+        // an earlier owner's presented title/content. Production also rechecks
+        // host admission before providing an Accounted snapshot.
+        state.steam_id = 8;
+        state.launch_epoch = 2;
+        let (_, changed, owner_projection, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &a,
+            snapshot(receipt, usage_a), &copy_a, va, DetailPresentation::current(&state, 1, true, true),
+            &[], false, false);
+        assert_eq!(changed[0], 1);
+        let owner_projection = owner_projection.unwrap();
+        assert!(!Arc::ptr_eq(&owner_projection.content, &first.content));
+        assert_ne!(owner_projection.content.2, first.content.2,
+            "a visually identical title/capacity cannot replay an old-owner contact");
+
+        // A filtering/volume switch starts a distinct root action and visit,
+        // even though the two rows share AppId and a display format.
+        focus.current = Some(back_id());
+        let (back, _, retired, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &a,
+            snapshot(receipt, usage_a), &copy_a, va, DetailPresentation::current(&state, 1, true, true),
+            &[], false, true);
+        assert!(back.back && retired.is_none());
+        set_root_order_for_test(&ctx, &key_a, storage_top_apps::RootOrder::Smallest);
+        let (returned_a, reordered_a) = copy_from_root(&mut textures, &a, &key_a, usage_a);
+        assert_eq!(returned_a, copy_a);
+        assert_ne!(root_a.copy_rank(copy_a.row_id()), reordered_a.copy_rank(copy_a.row_id()));
+        assert_eq!(reordered_a.focus_after_change(Some(&root_a), Some(copy_a.row_id())), Some(copy_a.row_id()));
+        set_root_order_for_test(&ctx, &key_b, storage_top_apps::RootOrder::Smallest);
+        let (reordered_b, after_b) = copy_from_root(&mut textures, &b, &key_b, usage_b);
+        assert_eq!(reordered_b, copy_b);
+        assert_eq!(after_b.focus_after_change(Some(&root_b), Some(copy_b.row_id())), Some(copy_b.row_id()));
+        let (_, cold, second, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &b,
+            snapshot(receipt, usage_b), &copy_b, vb, DetailPresentation::current(&state, 1, true, true),
+            &[], false, false);
+        let second = second.unwrap();
+        assert_eq!(cold[0], 1);
+        assert_eq!(second.content.0.games, [GameLine { app_id: 42, name: "Second exact copy".into(), bytes: 900 }]);
+        assert_eq!(second.content.1.categories(&[], false)[5], Some(200_000));
+        let mut renewed = key_b.clone();
+        renewed.receipt = receipt + Duration::from_millis(1);
+        let renewed_selection = ReadOnlyLibrarySelection::from_volume(&renewed);
+        let (_, work, fresh, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &renewed_selection,
+            snapshot(renewed.receipt, usage_b), &copy_b, vb, DetailPresentation::current(&state, 1, true, true),
+            &[], false, false);
+        assert_eq!(work[0], 1);
+        assert!(!Arc::ptr_eq(&second.content, &fresh.unwrap().content));
+
+        // Stale installation or a same-appid sibling is not an admissible
+        // action, regardless of prior cache contents.
+        let (blocked, work, absent, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &renewed_selection,
+            snapshot(renewed.receipt, usage_b), &copy_a, vb, DetailPresentation::current(&state, 1, true, true),
+            &[], true, true);
+        assert!(absent.is_none() && !blocked.manage && blocked.media.is_none());
+        assert_eq!(work[0], 0);
+        assert_eq!(focus.current, Some(back_id()));
+    }
+
+    #[test]
+    fn storage_copy_title_uses_current_catalog_and_locale() {
+        // i18n is process-global. Keep the real locale transition isolated
+        // from unrelated parallel tests, without opening any real app/profile.
+        const CHILD: &str = "AURORA_M33K_TITLE_FIXTURE";
+        const DONE: &str = "M33K_TITLE_FIXTURE_DONE";
+        if std::env::var_os(CHILD).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let module = module_path!().split_once("::").unwrap().1;
+            let out = std::process::Command::new(exe)
+                .args(["--exact", &format!("{module}::storage_copy_title_uses_current_catalog_and_locale"),
+                    "--nocapture", "--test-threads=1"]).env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains(DONE), "{out:?}");
+            return;
+        }
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let key = root_focus_volume("/fixture/title/Steam", 105, receipt);
+        let selection = ReadOnlyLibrarySelection::from_volume(&key);
+        let mut entry = w37_observed_entry(key.root.to_str().unwrap(), 100_000, 42);
+        entry.cached_copies[0].name = "Manifest fixture".into();
+        entry.breakdown.games_bytes = 500_000;
+        let copy = StorageCopyRow { volume: selection.clone(), app_id: 42, install_dir: entry.cached_copies[0].install_dir.clone() };
+        let entries = [entry];
+        let usage = m33k_storage_usage(500_000, 100_000);
+        let snapshot = VolumeSnapshot::Accounted { receipt, entries: &entries, usage,
+            app_usage_complete: true, runtimes: &[] };
+        let mut state = m33k_storage_scope();
+        let named = |name: &str| model::OwnedApp { app_id: 42, kind: "game".into(), name: name.into(), ..Default::default() };
+        state.apps = Some(std::collections::BTreeMap::from([(42, named("Catalog first"))]));
+        let visit = Id::unique("m33k-title");
+        let mut focus = Focus::default();
+        focus.current = Some(back_id());
+        i18n::set_language(i18n::Lang::French);
+        let (_, work, projection, text) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &selection, snapshot,
+            &copy, visit, DetailPresentation::current(&state, 4, true, true), &[], false, false);
+        assert_eq!(work[0], 1);
+        assert_eq!(projection.unwrap().content.0.games[0].name, "Catalog first");
+        assert!(text.iter().any(|t| t.contains("Catalog first")));
+        state.apps.as_mut().unwrap().insert(42, named("Catalog next"));
+        let (_, work, projection, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &selection, snapshot,
+            &copy, visit, DetailPresentation::current(&state, 5, true, true), &[], false, false);
+        assert_eq!(work[0], 1);
+        assert_eq!(projection.unwrap().content.0.games[0].name, "Catalog next");
+        i18n::set_language(i18n::Lang::SimplifiedChinese);
+        let (_, work, projection, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &selection, snapshot,
+            &copy, visit, DetailPresentation::current(&state, 5, true, true), &[], false, false);
+        let projection = projection.unwrap();
+        assert_eq!(work[0], 1);
+        assert_eq!(projection.language, i18n::language().code());
+        assert_eq!(projection.content.0.games[0].name, "Catalog next");
+        // Missing, wrong-account, or inadmissible catalog title falls back to
+        // the exact manifest without changing the size or any copy ticket.
+        state.apps.as_mut().unwrap().clear();
+        let (_, work, fallback, _) = m33k_copy_frame(&ctx, &mut textures, &mut focus, &selection, snapshot,
+            &copy, visit, DetailPresentation::current(&state, 6, true, true), &[], false, false);
+        let fallback = fallback.unwrap();
+        assert_eq!(work[0], 1);
+        assert_eq!(fallback.content.0.games[0].name, "Manifest fixture");
+        assert_eq!(fallback.copy.as_ref(), Some(&copy));
+        assert_eq!(fallback.content.0.games[0].bytes, 13);
+        assert_eq!(entries[0].cached_copies[0].name, "Manifest fixture");
+        println!("{DONE}");
+    }
+
+    #[test]
+    fn storage_copy_media_category_revokes_without_media_actions() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let receipt = Instant::now();
+        let key = root_focus_volume("/fixture/media/Steam", 106, receipt);
+        let selected = ReadOnlyLibrarySelection::from_volume(&key);
+        let mut entry = w37_observed_entry(key.root.to_str().unwrap(), 100_000, 42);
+        entry.breakdown.games_bytes = 500_000;
+        let copy = StorageCopyRow { volume: selected.clone(), app_id: 42, install_dir: entry.cached_copies[0].install_dir.clone() };
+        let entries = [entry];
+        let usage = m33k_storage_usage(500_000, 100_000);
+        let snapshot = VolumeSnapshot::Accounted { receipt, entries: &entries, usage,
+            app_usage_complete: true, runtimes: &[] };
+        let state = m33k_storage_scope();
+        let media = [
+            storage_media_row(StorageMediaAction::Screenshots, &[(StorageMediaAction::Screenshots, 2, 900)], true, ""),
+            storage_media_row(StorageMediaAction::Recordings, &[(StorageMediaAction::Recordings, 1, 80)], true, ""),
+        ];
+        assert!(media.iter().all(|row| row.enabled));
+        let mut focus = Focus::default();
+        focus.current = Some(back_id());
+        let visit = Id::unique("m33k-media");
+        let render = |textures: &mut crate::test_textures::FrameTextures, focus: &mut Focus, valid, press| {
+            let presentation = DetailPresentation::current(&state, 1, true, valid);
+            let (result, work, cached, texts) = m33k_copy_frame(&ctx, textures, focus, &selected, snapshot,
+                &copy, visit, presentation, &media, false, press);
+            assert!(result.media.is_none() && !result.manage);
+            let cached = cached.unwrap();
+            let categories = presentation.usage(cached.content.1, Some(&copy)).categories(&[], false);
+            (work, cached, categories, texts)
+        };
+        let (_, first, known, _) = render(&mut textures, &mut focus, true, false);
+        assert_eq!(known[3], Some(1300)); // existing accounting, not independently sampled 980
+        assert!(known[4].is_some());
+        focus.current = Some(StorageMediaAction::Screenshots.detail_id(&selected));
+        let (work, revoked, unknown, texts) = render(&mut textures, &mut focus, false, true);
+        assert_eq!(work[0], 0);
+        assert!(Arc::ptr_eq(&first.content, &revoked.content), "validity is live, not part of cached authority");
+        assert_eq!(unknown[3..5], [None, None]);
+        assert_eq!(unknown[..3], known[..3]);
+        assert_eq!(unknown[5], known[5]);
+        assert!(texts.iter().filter(|t| t.as_str() == t!("Unknown")).count() >= 2);
+        for action in [StorageMediaAction::Screenshots, StorageMediaAction::Recordings, StorageMediaAction::RecordingSettings] {
+            assert!(!texts.iter().any(|t| t.as_str() == action.label()), "copy gained a media row");
+        }
+        let (work, _, restored, _) = render(&mut textures, &mut focus, true, false);
+        assert_eq!(work[0], 0);
+        assert_eq!(known, restored);
+    }
+
     #[test]
     fn m30zg_detail_projection_refresh_switch_and_back_do_not_reenter_ctx_lock() {
         use local::storage_breakdown::VolumeCategoryTotals;
@@ -6182,6 +6542,7 @@ mod tests {
                     result = Some(draw_observed(
                         ui, &mut focus, pane, pane.top(), 1.0, 1.0, true, selected,
                         snapshot, None, false, &[], |_| "500 B free / 2000 B".into(), visit,
+                        DetailPresentation::default(),
                     ));
                 },
             );
