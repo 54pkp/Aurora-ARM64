@@ -2709,6 +2709,107 @@ mod tests {
         }
     }
 
+    // Inert, incomplete headers and a local manifest exercise the real registry
+    // parser without launching a tool or reading any installed catalog.
+    fn picker_candidate(
+        root: &std::path::Path, folder: &str, name: &str, label: &str, command: &str, machine: u16,
+    ) -> local::compat::CompatTool {
+        let dir = root.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut h = [0_u8; 120];
+        h[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        h[16..18].copy_from_slice(&3u16.to_le_bytes());
+        h[18..20].copy_from_slice(&machine.to_le_bytes());
+        h[20..24].copy_from_slice(&1u32.to_le_bytes());
+        h[32..40].copy_from_slice(&64u64.to_le_bytes());
+        h[52..54].copy_from_slice(&64u16.to_le_bytes());
+        h[54..56].copy_from_slice(&56u16.to_le_bytes());
+        h[56..58].copy_from_slice(&1u16.to_le_bytes());
+        std::fs::write(dir.join(command), h).unwrap();
+        std::fs::write(dir.join("toolmanifest.vdf"),
+            format!(r#""manifest" {{ "commandline" "{command} %verb%" }}"#)).unwrap();
+        local::compat::CompatTool { name: name.into(), display: label.into(), dir,
+            app_id: None, runtime_app: None }
+    }
+
+    #[test]
+    fn m35g_properties_visible_tool_survives_hidden_peer_but_not_replacement_or_missing_runtime() {
+        use super::super::{Gap5Catalog, Gap5Tools, Gap5Work, gap5_project_tool_labels, gap5_registered_choices};
+        use client::runtime_config::inline_picker_fixture::{catalog, compare_and_set};
+        const KEY: &str = "m35g-visible";
+        const PEER: &str = "m35g-hidden";
+        const TITLE: &str = "Same display";
+        const RUNTIME: AppId = 702;
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = |folder: &str| {
+            let mut row = picker_candidate(tmp.path(), folder, KEY, TITLE, "entry", 183);
+            row.runtime_app = Some(RUNTIME);
+            row
+        };
+        let peer = picker_candidate(tmp.path(), "wine-cellar/peer", PEER, TITLE, "entry", 183);
+        let make = |rows| {
+            let (tools, registrations) = catalog(rows);
+            let mut snap = snapshot_with(config_with_tool(None), tools, None,
+                EffectiveRuntime::NativeArm64, BinaryKind::WindowsX64ViaProtonFex);
+            snap.tool_registrations = registrations;
+            snap
+        };
+        let sheet = |snap: &GameRuntimeSnapshot, show_all| {
+            let choices = tool_choices_for_arch(false, true, None, &snap.tools, true);
+            let (visible, registrations) = gap5_registered_choices(
+                choices, &snap.tool_registrations, None, show_all, false,
+            );
+            Gap5Tools {
+                owner: 7, id: 42, path: Some("fixture/game".into()), current: None,
+                properties_generation: 9, initial_index: 0, armed: true,
+                options: gap5_project_tool_labels(visible), registrations,
+                catalog: Gap5Catalog { windows: true, observed: snap.compat_catalog_observed,
+                    show_all, ..Gap5Catalog::default() },
+            }
+        };
+        let first = tool("first");
+        let original = make(vec![first.clone()]);
+        let live = make(vec![first, peer.clone()]);
+        let changed = make(vec![tool("replaced"), peer.clone()]);
+        let removed = make(vec![peer]);
+        let shown = sheet(&original, false);
+        let arrived = sheet(&live, false);
+        let wide = sheet(&live, true);
+        let key = Some(KEY);
+        assert_eq!(shown.options, arrived.options);
+        assert!(shown.selection_still_eligible(&arrived, key));
+        assert!(arrived.selection_still_eligible(&shown, key));
+        assert!(!shown.selection_still_eligible(&wide, key));
+        assert!(arrived.registration(Some(PEER)).is_none());
+        assert!(wide.registration(Some(PEER)).is_some());
+        let replaced = sheet(&changed, false);
+        assert!(shown.same_visible_selection(&replaced, key));
+        assert!(!shown.selection_still_eligible(&replaced, key));
+        assert!(!shown.selection_still_eligible(&sheet(&removed, false), key));
+
+        // This dependency is checked independently of the registration stamp.
+        let idle = |_: AppId| (None, false, false);
+        assert_eq!(arrived.dependency_work(key, idle), Gap5Work::Idle);
+        let mut missing = sheet(&live, false);
+        missing.catalog.missing_runtime_entries.insert(RUNTIME + 1);
+        assert!(!missing.dependency_work(key, idle).blocks_choice());
+        missing.catalog.missing_runtime_entries.insert(RUNTIME);
+        assert!(shown.selection_still_eligible(&missing, key));
+        assert_eq!(missing.dependency_work(key, idle), Gap5Work::MissingRuntime);
+        assert!(missing.dependency_work(key, idle).blocks_choice());
+
+        let stamp = shown.registration(key);
+        let mut stored = None;
+        for (snapshot, current_scope) in [(&changed, true), (&removed, true), (&live, false)] {
+            assert!(compare_and_set(&mut stored, None, key, stamp, snapshot, true, current_scope).is_err());
+            assert_eq!(stored, None);
+        }
+        compare_and_set(&mut stored, None, key, stamp, &live, true, true).unwrap();
+        assert_eq!(stored.as_deref(), key);
+        assert!(compare_and_set(&mut stored, None, key, stamp, &live, true, true).is_err());
+        assert_eq!(stored.as_deref(), key);
+    }
+
     #[test]
     fn w53_inline_registration_replacement_retires_old_a_and_touch_before_checked_save() {
         use client::runtime_config::inline_picker_fixture::{catalog, compare_and_set};
@@ -2723,22 +2824,7 @@ mod tests {
         // fixtures are never launched. Do not enumerate any installed tools.
         let tmp = tempfile::tempdir().unwrap();
         let candidate = |folder: &str, name: &str, label: &str, command: &str, machine: u16| {
-            let dir = tmp.path().join(folder);
-            std::fs::create_dir_all(&dir).unwrap();
-            let mut h = [0_u8; 120];
-            h[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
-            h[16..18].copy_from_slice(&3u16.to_le_bytes());
-            h[18..20].copy_from_slice(&machine.to_le_bytes());
-            h[20..24].copy_from_slice(&1u32.to_le_bytes());
-            h[32..40].copy_from_slice(&64u64.to_le_bytes());
-            h[52..54].copy_from_slice(&64u16.to_le_bytes());
-            h[54..56].copy_from_slice(&56u16.to_le_bytes());
-            h[56..58].copy_from_slice(&1u16.to_le_bytes());
-            std::fs::write(dir.join(command), h).unwrap();
-            std::fs::write(dir.join("toolmanifest.vdf"),
-                format!(r#""manifest" {{ "commandline" "{command} %verb%" }}"#)).unwrap();
-            local::compat::CompatTool { name: name.into(), display: label.into(), dir,
-                app_id: None, runtime_app: None }
+            picker_candidate(tmp.path(), folder, name, label, command, machine)
         };
         let peer = candidate("peer", PEER, LABEL, "entry", 183);
         let make = |mut candidates: Vec<local::compat::CompatTool>, default: &str| {

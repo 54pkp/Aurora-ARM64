@@ -2050,6 +2050,20 @@ impl Gap5Tools {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn work(&self, key: Option<&str>, state: &client::State) -> Gap5Work {
+        self.dependency_work(key, |id| {
+            let phase = state.downloads.get(&id).map(|download| download.phase);
+            let queued = state.download_queue.contains(&id) || state.download_held(id);
+            let occupied = local_storage_worker_active(state, id)
+                || crate::builtin::downloads::held_ui::worker_active(state, id);
+            (phase, queued, occupied)
+        })
+    }
+
+    fn dependency_work(
+        &self,
+        key: Option<&str>,
+        observe: impl Fn(AppId) -> (Option<model::DownloadPhase>, bool, bool),
+    ) -> Gap5Work {
         let default = key.is_none() || key == Some(client::DEFAULT_PROTON);
         let registration = if default { self.catalog.default.as_ref() } else { self.registration(key) };
         let fallback = if default { self.catalog.global.as_deref() } else { key };
@@ -2058,10 +2072,7 @@ impl Gap5Tools {
             client::runtime_config::CompatToolRegistration::dependency_app_ids,
         );
         ids.into_iter().flatten().filter(|&id| id != 0).map(|id| {
-            let phase = state.downloads.get(&id).map(|download| download.phase);
-            let queued = state.download_queue.contains(&id) || state.download_held(id);
-            let occupied = local_storage_worker_active(state, id)
-                || crate::builtin::downloads::held_ui::worker_active(state, id);
+            let (phase, queued, occupied) = observe(id);
             gap5_dependency_work(phase, queued, occupied, registration.is_some(),
                 self.catalog.missing_runtime_entries.contains(&id))
         }).max().unwrap_or(Gap5Work::Idle)
@@ -2411,10 +2422,35 @@ fn w53_compat_duplicate_marker_is_painted_in_large_text_and_esc_cancels() {
     }
 }
 
+/// Filter before disambiguating labels. A hidden row must affect neither
+/// the visible caption nor the registration used to validate a selection.
+#[cfg(any(target_os = "linux", test))]
+fn gap5_registered_choices(
+    choices: Vec<runtime_ui::ToolOption>,
+    registrations: &[client::runtime_config::CompatToolRegistration],
+    current: Option<&str>,
+    show_all: bool,
+    default_available: bool,
+) -> (Vec<runtime_ui::ToolOption>, Vec<client::runtime_config::CompatToolRegistration>) {
+    use client::runtime_config::{compat_tool_registration, requires_compat_tool_registration};
+    let mut visible_registrations = Vec::new();
+    let choices: Vec<_> = choices.into_iter().filter(|opt| {
+        let key = opt.value.as_deref();
+        let listed = gap5_option_is_listed(opt, current, show_all);
+        if !listed || (key == Some(client::DEFAULT_PROTON) && !default_available) { return false; }
+        if requires_compat_tool_registration(key) {
+            let Some(registration) = compat_tool_registration(registrations, key) else { return false };
+            visible_registrations.push(registration.clone());
+        }
+        true
+    }).collect();
+    (choices, visible_registrations)
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: AppId,
     installed: Option<&model::InstalledGame>, app: &model::OwnedApp, show_all: bool) -> Gap5Tools {
-    use client::runtime_config::{compat_tool_registration, requires_compat_tool_registration};
+    use client::runtime_config::compat_tool_registration;
     let global = client::proton_override();
     let (current, valid, choices, registrations, default_key, windows, observed) = if let Some(g) = installed {
         let snap = bp.manage.runtime.ensure_snapshot(id, g, Some(app));
@@ -2428,17 +2464,9 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
         (client::runtime_config::get(id).compat_tool, true, choices, registrations, default_key, windows, observed)
     };
     let default = compat_tool_registration(registrations, default_key).cloned();
-    let mut visible_registrations = Vec::new();
-    let choices: Vec<_> = choices.into_iter().filter(|opt| {
-        let key = opt.value.as_deref();
-        let listed = gap5_option_is_listed(opt, current.as_deref(), show_all);
-        if !listed || (key == Some(client::DEFAULT_PROTON) && default.is_none()) { return false; }
-        if requires_compat_tool_registration(key) {
-            let Some(registration) = compat_tool_registration(registrations, key) else { return false };
-            visible_registrations.push(registration.clone());
-        }
-        true
-    }).collect();
+    let (choices, visible_registrations) = gap5_registered_choices(
+        choices, registrations, current.as_deref(), show_all, default.is_some(),
+    );
     let initial_index = runtime_ui::tool_entry_index(&choices, current.as_deref(), valid).unwrap_or(0);
     let options = gap5_project_tool_labels(choices);
     let missing_runtime_entries = client::runtime_config::missing_properties_compat_runtime_entries(
