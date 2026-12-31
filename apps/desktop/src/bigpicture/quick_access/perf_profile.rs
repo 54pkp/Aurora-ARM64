@@ -9471,7 +9471,7 @@ fn profile_rail<T: Copy + PartialEq, const N: usize>(
     let value = text(current);
     let ticks = choices.map(text);
     let labels = super::steam_perf_tick_labels(rows, Some(&ticks));
-    super::qa_notch_slider_impl(rows, step, key, icon, label, value, N, index,
+    super::qa_notch_slider_impl(rows, step, key, icon, label, value, N, Some(index),
         labels, None, true, Some(allowed)).and_then(|i| choices.get(i).copied())
 }
 
@@ -11444,6 +11444,63 @@ mod tests {
                 assert_eq!(frame(1, start, 0, vec![button(true)]), None);
                 assert_eq!(frame(2, start, 0, vec![button(false)]), None, "old visit's release must not select a mode");
             }
+        }
+    }
+
+
+    #[test]
+    fn w53_m34r_profile_rail_known_index_and_missing_or_disabled_stop_are_exact() {
+        use super::super::{QamPerfEditInput, begin_qam_perf_edits, end_qam_perf_edits, qam_perf_edit_profile};
+        use super::super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+        let item=qa_id("perf-profile-scaling-mode");
+        for scale in [1.0,1.5] {
+            let ctx=egui::Context::default();
+            let mut textures=crate::test_textures::FrameTextures::default();
+            ui::install_fonts(&ctx);
+            ctx.data_mut(|d|d.insert_temp(egui::Id::unique("aurora_active_skin"),ActiveSkin::SteamGameMode));
+            let screen=egui::Rect::from_min_size(pos2(0.0,0.0),vec2(1000.0,650.0));
+            let name=|i:u8|match i {0=>"A",1=>"B",2=>"C",_=>panic!("missing index has no label")};
+            let mut frame=|current:u8,allowed:u8,delta:i32,events:Vec<egui::Event>| {
+                let theme=ui::Theme::daylight();
+                let mut focus=Focus::default();
+                let mut result=None;
+                let mut painted=None;
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),events,..Default::default()},|ui|{
+                    focus.current=Some(item);
+                    focus.begin(ui,None,false);
+                    begin_qam_perf_edits(ui.ctx(),egui::Id::new("w53-m34r-profile-rail"),screen,
+                        QamPerfEditInput{eligible:true,focus:Some(item),touch:true,..Default::default()});
+                    qam_perf_edit_profile(ui.ctx(),ProfileScope::PerGame(42),false,false);
+                    let mut rows=DrawerRows{ui,theme:&theme,focus:&mut focus,clip:screen,
+                        span:egui::Rangef::new(40.0,560.0),y:150.0,s:scale,active:true,place:Place::Page,open_style:true};
+                    result=profile_rail(&mut rows,Step{item:Some(item),delta},"perf-profile-scaling-mode",
+                        icons::MONITOR,"Synthetic choice",[0u8,1,2],current,name,allowed);
+                    painted=ui.ctx().data(|d|
+                        d.get_temp::<super::super::QamPerfEditGate>(super::super::qam_perf_edit_key())
+                            .and_then(|gate|gate.current).and_then(|frame|frame.profile_rails[0]).map(|(_,bar,_,_,_)|bar));
+                    let _=end_qam_perf_edits(ui.ctx());
+                });
+                textures.finish(&mut out);
+                (result,painted)
+            };
+            // Missing value cannot be mistaken for a zero notch, and no
+            // previous witness can turn that absence into a write.
+            assert_eq!(frame(99,0b101,1,vec![]),(None,None));
+            let (change,bar)=frame(0,0b101,0,vec![]);
+            assert_eq!(change,None);
+            let bar=bar.expect("known stop zero must still be painted");
+            let disabled=bar.center();
+            let event=|pressed|egui::Event::PointerButton{pos:disabled,button:egui::PointerButton::Primary,
+                pressed,modifiers:egui::Modifiers::NONE};
+            assert_eq!(frame(0,0b101,0,vec![egui::Event::PointerMoved(disabled)]).0,None);
+            assert_eq!(frame(0,0b101,0,vec![event(true)]).0,None);
+            assert_eq!(frame(0,0b101,0,vec![event(false)]).0,None,"disabled pointer stop cannot be selected");
+            assert_eq!(frame(0,0b101,0,vec![]).0,None);
+            assert_eq!(frame(0,0b101,1,vec![]).0,Some(2),"explicit direction skips the disabled stop");
+            let (change,painted)=frame(1,0b101,0,vec![]);
+            assert_eq!(change,None);
+            assert!(painted.is_some(),"already-selected disabled stop is still known, not silently reset");
+            assert_eq!(frame(99,0b101,-1,vec![]),(None,None));
         }
     }
 
