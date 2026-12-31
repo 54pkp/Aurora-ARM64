@@ -2169,6 +2169,7 @@ struct SectionState {
     // Once the user scrolls away, don't pull this row back until focus moves.
     steam_manual_row: Option<Id>,
     perf_focus_owner: Option<Id>,
+    perf_mode_anchor: Option<QamPerfModeAnchor>,
     soundtrack_presented: QamPresentedGate<QamSoundtrackPaintKey>,
     soundtrack_resume: Option<QamSoundtrackResume>,
     soundtrack_return_seed: Option<(QamSoundtrackScope, QamSoundtrackBookmark)>,
@@ -2270,6 +2271,54 @@ fn take_steam_sticky_header(ctx: &egui::Context) -> Option<StickyDeckyHeader> {
     ctx.data_mut(|d| d.remove_temp::<Option<StickyDeckyHeader>>(Id::unique("decky-sticky-header")).flatten())
 }
 
+// Presentation-only handoff from the accepted old mode to its immediate next
+// paint. It never supplies a hit or reader receipt: those still use the actual
+// new face and clip registered by view_mode_button.
+#[derive(Clone, Copy)]
+struct QamPerfModeAnchor {
+    pass_frame: u64,
+    owner: Id,
+    scope: client::perf_profile::ProfileScope,
+    viewport: Rect,
+    aperture: Rect,
+    old_face: Rect,
+    old_scroll: f32,
+    next_basic: bool,
+}
+
+impl QamPerfModeAnchor {
+    fn offset(
+        self, frame: u64, owner: Id, scope: client::perf_profile::ProfileScope,
+        viewport: Rect, aperture: Rect, basic: bool, per_game_extent: f32, fade: f32,
+    ) -> Option<f32> {
+        if self.pass_frame.checked_add(1) != Some(frame) || self.owner != owner
+            || self.scope != scope || self.viewport != viewport || self.aperture != aperture
+            || self.next_basic != basic
+            || !aperture.is_finite() || !aperture.is_positive()
+            || !self.old_face.is_finite() || !self.old_face.is_positive()
+            || !aperture.contains_rect(self.old_face) || !self.old_scroll.is_finite()
+            || self.old_scroll < 0.0 || !per_game_extent.is_finite() || per_game_extent < 0.0
+        {
+            return None;
+        }
+        // The stock profile prefix is identical between the two views except
+        // for the measured per-game switch. In particular, don't infer a
+        // face from a hidden registration or reuse an unscoped scroll offset.
+        let delta = if basic { -per_game_extent } else { per_game_extent };
+        let face = self.old_face.translate(vec2(0.0, delta));
+        if !face.is_finite() || face.height() > aperture.height() { return None; }
+        let fade = fade.min((aperture.height() - face.height()).max(0.0));
+        let move_y = if face.top() < aperture.top() {
+            face.top() - (aperture.top() + fade)
+        } else if face.bottom() > aperture.bottom() - fade {
+            face.bottom() - (aperture.bottom() - fade)
+        } else { 0.0 };
+        let offset = (self.old_scroll + move_y).max(0.0);
+        let placed = face.translate(vec2(0.0, self.old_scroll - offset));
+        (offset.is_finite() && aperture.contains_rect(placed)).then_some(offset)
+    }
+}
+
 impl SectionState {
     // The same widget IDs are re-used by different games. A fresh edit gate
     // blocks the last click, but cannot by itself retire logical focus/scroll.
@@ -2281,6 +2330,7 @@ impl SectionState {
         self.focus.current = self.focus.current.filter(|id| is_qa_tab(*id));
         self.scroll = Scroller::default();
         self.steam_manual_row = None;
+        self.perf_mode_anchor = None;
         true
     }
 
@@ -10022,7 +10072,38 @@ fn show_with_geometry(
         close |= live_banner(&mut rows, bp, f, &mut drawer.stop, playing, download.as_ref(),
             stop_key, destructive_ready);
     }
-    let top = viewport.top() - section.scroll.pos;
+    let mode_aperture = qam::performance::view_mode_button_clip(&body_ui, body_clip);
+    let mode_anchor_owner = Id::new((
+        f.app.state.steam_id, login, wake_epoch, drawer.instance, drawer.visit,
+        bp.page_focus_epoch, active_steam_tab.tab_id(),
+    )).with((playing, perf_app, f.app.state.playing_revision, game_instance))
+      .with((s.to_bits(), ppp.to_bits(), body_ui.ctx().viewport_id(), ui_text_scale_pct,
+          i18n::language().steam_name(), span.min.to_bits(), span.max.to_bits()));
+    let mode_frame = body_ui.ctx().cumulative_frame_nr();
+    let mode_anchor_ready = steam_skin && drawer_surface && active_steam_tab == SteamRailTab::Performance
+        && body_active && source_active && !close && !animating && !perf_scroll_gesture
+        && !native_recalling && !settings_recalling && !perf_detail && bp.active && modal_clear
+        && !f.app.exiting && !body_ui.ctx().will_discard() && !body_ui.is_sizing_pass()
+        && body_ui.opacity() >= 0.99 && drawer.tab_motion.slide.is_none()
+        && native_qam_uncovered(bp, body_ui.ctx()) && super::handoff::focused(body_ui.ctx());
+    if let Some(anchor) = section.perf_mode_anchor.take()
+        && mode_anchor_ready && !manual_scroll && input.dir.is_none()
+        && section.focus.current == Some(qa_id("perf-advanced-view"))
+        && let Some(app) = perf_app.filter(|app| *app != 0)
+        && let Some(scope) = drawer.perf_profile.view_anchor_scope(app)
+    {
+        let extent = steam_qam_switch_height(body_ui.painter(), span.span(), s,
+            qa_id("perf-profile-per-game"), icons::TAG, t!("Use per-game profile")) * s;
+        if let Some(target) = anchor.offset(mode_frame, mode_anchor_owner, scope, viewport, mode_aperture,
+            drawer.perf_profile.steam_basic_view(), extent, STEAM_QAM_FADE * s)
+        {
+            // Set both positions before the body or its focus rows are drawn.
+            section.scroll.pos = target;
+            section.scroll.target = target;
+        }
+    }
+    let painted_scroll = section.scroll.pos;
+    let top = viewport.top() - painted_scroll;
     let body_start_y = if hide_outer_header {
         top
     } else if steam_skin && !help_active && active_section == Section::System {
@@ -10952,6 +11033,20 @@ fn show_with_geometry(
             && !f.app.exiting && modal_clear && native_qam_uncovered(bp, body_ui.ctx())
             && super::handoff::focused(body_ui.ctx());
         if take_qam_perf_view_boundary(body_ui.ctx(), owner, viewport, was_basic, live) {
+            if mode_anchor_ready && perf_app == perf_app_now && playing == playing_now
+                && login == login_now && game_instance == game_instance_now
+                && section.focus.current == Some(qa_id("perf-advanced-view"))
+                && let Some((face, Place::Page)) = section.focus.focused()
+                && mode_aperture.contains_rect(face)
+                && let Some(app) = perf_app.filter(|app| *app != 0)
+                && let Some(scope) = drawer.perf_profile.view_anchor_scope(app)
+            {
+                section.perf_mode_anchor = Some(QamPerfModeAnchor {
+                    pass_frame: mode_frame, owner: mode_anchor_owner, scope, viewport,
+                    aperture: mode_aperture,
+                    old_face: face, old_scroll: painted_scroll, next_basic: !was_basic,
+                });
+            }
             drawer.perf_profile.commit_view_mode(was_basic);
             // The old hidden rows must not donate geometry, directional
             // stepping, or a manual reveal offset to the next mode.
@@ -14108,13 +14203,17 @@ fn is_stock_performance_switch(item: Id) -> bool {
         .into_iter().any(|key| item == qa_id(key))
 }
 
-fn steam_qam_switch_rect(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) -> Rect {
-    let height = if is_stock_performance_switch(item) {
-        let width = rows.span.span() + 2.0 * steam_skin_panels::QAM_CONTENT_PAD_X * rows.s;
-        super::steam_ui::qam::performance::stock_performance_toggle_height(rows.ui.painter(), width, icon, label, rows.s)
+fn steam_qam_switch_height(painter: &egui::Painter, span_width: f32, s: f32, item: Id, icon: &str, label: &str) -> f32 {
+    if is_stock_performance_switch(item) {
+        let width = span_width + 2.0 * steam_skin_panels::QAM_CONTENT_PAD_X * s;
+        super::steam_ui::qam::performance::stock_performance_toggle_height(painter, width, icon, label, s)
     } else {
         48.0
-    };
+    }
+}
+
+fn steam_qam_switch_rect(rows: &mut DrawerRows<'_>, item: Id, icon: &str, label: &str) -> Rect {
+    let height = steam_qam_switch_height(rows.ui.painter(), rows.span.span(), rows.s, item, icon, label);
     steam_qam_field_rect(rows, height)
 }
 

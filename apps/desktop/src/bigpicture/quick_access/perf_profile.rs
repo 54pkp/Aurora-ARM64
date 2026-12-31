@@ -5574,6 +5574,12 @@ impl Panel {
         self.steam_basic_view
     }
 
+    // Loading/unavailable rows use different measured geometry; never hand
+    // a ready header's mode anchor across that transition.
+    pub(super) fn view_anchor_scope(&self, app: AppId) -> Option<client::perf_profile::ProfileScope> {
+        self.store_ready().then(|| self.store.active_scope(Some(app)))
+    }
+
     pub(super) fn dismiss_launch_help(&mut self) -> bool {
         std::mem::take(&mut self.launch_help.open)
     }
@@ -10422,6 +10428,120 @@ fn w17_view_mode_real_focus_uses_face_and_consumes_one_activation() {
         assert!(frame(false, clip, click(visible, false)));
         assert!(!frame(false, clip, vec![]));
         assert!(!basic); // exactly one A + one visible click, no blank/clipped clicks
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn w53_native_view_mode_first_retained_paint_reveals_current_complete_face() {
+    use super::super::{focus::{Focus, Place}, steam_skin_switch::ActiveSkin};
+    use super::QamPerfModeAnchor;
+
+    let game = Some(42);
+    let mut state = client::State::default();
+    state.playing = game;
+    let scope = ProfileScope::Global;
+    let theme = ui::Theme::daylight();
+    let id = qa_id("perf-advanced-view");
+    let owner = egui::Id::new("slot86-current-game-visit");
+    for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+        crate::builtin::with_language(lang, || {
+            for s in [1.0, 1.42, 1.5] {
+                let ctx = egui::Context::default();
+                ctx.options_mut(|o| o.max_passes = std::num::NonZeroUsize::MIN);
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("aurora_active_skin"), ActiveSkin::SteamGameMode));
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1024.0, 768.0));
+                let view = Rect::from_min_size(pos2(80.0, 80.0), vec2(280.0 * s, 150.0 * s));
+                let span = egui::Rangef::new(view.left() + 8.0 * s, view.right() - 8.0 * s);
+                let mut panel = Panel::default();
+                panel.loaded = true;
+                let mut focus = Focus::default();
+                focus.current = Some(id);
+                let mut scroll = 0.0;
+                let mut anchor: Option<QamPerfModeAnchor> = None;
+                let mut commits = 0;
+                for index in 0..8 {
+                    let old_basic = panel.steam_basic_view();
+                    let label = if old_basic { t!("Advanced View") } else { t!("Basic View") };
+                    let mut painted = None;
+                    let mut edit_accepted = false;
+                    let mut shifted = None;
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), focused: true,
+                        ..Default::default() }, |ui| {
+                        let press = matches!(index, 2 | 5 | 6 | 7);
+                        let repeat = index == 6;
+                        let number = ui.ctx().cumulative_frame_nr();
+                        let mut body = ui.new_child(egui::UiBuilder::new().max_rect(view));
+                        body.set_clip_rect(view);
+                        let aperture = super::super::steam_ui::qam::performance::view_mode_button_clip(&body, view);
+                        let extent = super::steam_qam_switch_height(body.painter(), span.span(), s,
+                            qa_id("perf-profile-per-game"), icons::TAG, t!("Use per-game profile")) * s;
+                        if let Some(saved) = anchor.take() {
+                            let offset = |o, sc, clip| saved.offset(number, o, sc, view, clip, old_basic,
+                                extent, super::STEAM_QAM_FADE * s);
+                            let target = offset(owner, scope, aperture);
+                            let short = Rect::from_min_size(view.min, vec2(view.width(), 20.0 * s));
+                            shifted = Some((target, offset(owner.with("other"), scope, aperture),
+                                offset(owner, ProfileScope::PerGame(42), aperture),
+                                QamPerfModeAnchor { aperture: short, ..saved }.offset(number, owner, scope,
+                                    view, short, old_basic, extent, super::STEAM_QAM_FADE * s)));
+                            if let Some(target) = target { scroll = target; }
+                        }
+                        let painted_scroll = scroll;
+                        focus.begin_drawer(&body, None, press, |_| false, false);
+                        let input = super::PendingInput { press, ..Default::default() };
+                        super::begin_qam_perf_edits(body.ctx(), owner, view,
+                            super::QamPerfEditInput::from_pending(&input, true, Some(id), repeat));
+                        super::qam_perf_edit_profile(body.ctx(), scope, old_basic, false);
+                        let mut rows = DrawerRows { ui: &body, theme: &theme, focus: &mut focus,
+                            clip: view, span, y: view.top() + 240.0 * s - scroll, s, active: true,
+                            place: Place::Page, open_style: true };
+                        // Actual production header (including responsive per-game row)
+                        // and native button painter, not a mock height for either mode.
+                        let _ = panel.profile_header(&mut rows, Step { item: None, delta: 0 },
+                            game, &state, true, true);
+                        panel.draw_view_mode_toggle(&mut rows);
+                        let face = rows.focus.focused().map(|(face, _)| face);
+                        painted = face;
+                        let _ = super::end_qam_perf_edits(body.ctx());
+                        edit_accepted = super::take_qam_perf_view_boundary(body.ctx(), owner, view, old_basic, true);
+                        if edit_accepted {
+                            if let Some(face) = face.filter(|face| aperture.contains_rect(*face)) {
+                                anchor = Some(QamPerfModeAnchor { pass_frame: number, owner, scope,
+                                    viewport: view, aperture, old_face: face, old_scroll: painted_scroll,
+                                    next_basic: !old_basic });
+                            }
+                            panel.commit_view_mode(old_basic);
+                            rows.focus.clear_page_geometry();
+                            rows.focus.redirect_direction(id);
+                        }
+                        // Manual scroll to near the bottom of the actually measured face.
+                        if matches!(index, 0 | 3) && let Some(face) = face {
+                            scroll = (painted_scroll + face.bottom() - (view.bottom() - 3.0 * s)).max(0.0);
+                        }
+                    });
+                    textures.finish(&mut out);
+                    let face = painted.expect("real mode face registered");
+                    assert_eq!(edit_accepted, matches!(index, 2 | 5 | 7));
+                    if edit_accepted { commits += 1; }
+                    if index > 0 {
+                        assert!(view.contains_rect(face), "first retained layout must show the entire button at {index}");
+                        assert!(out.shapes.iter().any(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => text.galley.text() == label && !text.galley.elided
+                                && shape.clip_rect.contains_rect(Rect::from_min_size(text.pos, text.galley.size())),
+                            _ => false,
+                        }), "actual current-mode caption is visible");
+                    }
+                    if matches!(index, 3 | 6) {
+                        let (valid, owner_changed, scope_changed, too_short) = shifted.expect("immediate handoff measured");
+                        assert!(valid.is_some() && owner_changed.is_none() && scope_changed.is_none() && too_short.is_none());
+                    }
+                }
+                assert_eq!(commits, 3, "only fresh A presses switch modes");
+            }
+        });
     }
 }
 
