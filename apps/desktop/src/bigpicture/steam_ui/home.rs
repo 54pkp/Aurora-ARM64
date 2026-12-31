@@ -1396,6 +1396,14 @@ fn home_open_item(
     bp: &mut BigPicture, ui: &Ui, id: Id, target: HomeOpenTarget, rect: Rect, clip: Rect,
     local_motion: bool, contact_in_progress: bool, fence_pointer: bool, native_tap: bool,
 ) -> HomeOpenHit {
+    home_open_item_impl(bp, ui, id, target, rect, clip, local_motion, contact_in_progress, fence_pointer, native_tap, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn home_open_item_impl(
+    bp: &mut BigPicture, ui: &Ui, id: Id, target: HomeOpenTarget, rect: Rect, clip: Rect,
+    local_motion: bool, contact_in_progress: bool, fence_pointer: bool, native_tap: bool, stable_pointer: bool,
+) -> HomeOpenHit {
     let state_id = home_open_state_id(ui);
     let frame = ui.ctx().cumulative_frame_nr();
     let clip = clip.intersect(ui.clip_rect());
@@ -1451,7 +1459,7 @@ fn home_open_item(
     let mut hit = bp.focus.item(ui, id, rect, if pointer_allowed { clip } else { Rect::NOTHING }, Place::Page);
     let genuine_touch = native_tap && active && !manual && !direction && still && stable;
     let pointer = pointer_allowed && home_open_pointer(ui, state_id, item, visible, hit.response.as_ref());
-    let accept = (pad && full && still && stable) || pointer || genuine_touch;
+    let accept = (pad && full && still && stable) || (pointer && (!stable_pointer || stable)) || genuine_touch;
     let open = accept && ui.ctx().data_mut(|d| {
         let state = d.get_temp_mut_or_default::<HomeOpenState>(state_id);
         if state.opened {
@@ -4177,6 +4185,7 @@ fn draw_lower_tabs(
         HomeTab::Friends => draw_home_friends(
             bp, ui, content_left, panel_top, content_w, feed_clip, model,
             cal_css, portrait_art, input.reduced_motion, s, view, friend_online, favorite_view,
+            !pane_animated && !interrupted && prior_action.is_none() && !input.lb && !input.rb,
         ),
         HomeTab::Recommended => {
             let entry = Rect::from_min_size(
@@ -5608,7 +5617,7 @@ fn draw_whats_new_cards(
 fn draw_home_friends(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect, model: &HomeModel,
     css: Option<f32>, portrait_art: Option<gap15::PortraitArt<'_>>, reduced_motion: bool, s: f32,
-    view: Rect, online: bool, favorite_view:FavoriteRailView,
+    view: Rect, online: bool, favorite_view:FavoriteRailView, passive_reflow: bool,
 ) -> (f32, Option<HomeAction>) {
     let scale = css.unwrap_or(s);
     let favorites=if favorite_view.owner.is_some(){model.friend_favorites.as_slice()}else{&[]};
@@ -5629,6 +5638,7 @@ fn draw_home_friends(
     let (activity_h, activity_action) = draw_home_friend_activity(
         bp, ui, left, live_top + live_h, width, clip, &model.friend_activity, model.friend_owner, scale,
         clip.intersect(view), online,
+        passive_reflow && favorite_action.is_none() && live_action.is_none(),
     );
     (favorites_h + live_h + activity_h, favorite_action.or(live_action).or(activity_action))
 }
@@ -5852,10 +5862,39 @@ fn friend_activity_notice(activity: &HomeFriendActivity, online: bool) -> Option
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum FriendActivityIdentity {
+    Author(SteamId),
+    Object { author: SteamId, target: HomeActivityTarget },
+}
+
+// One retained paint proves one exact activity action, never the feed contents.
+#[derive(Clone, Copy)]
+struct FriendActivityWitness {
+    session: FriendReaderSession,
+    scope: HomeOpenScope,
+    frame: u64,
+    scroll: f32,
+    item: HomePresented,
+    identity: FriendActivityIdentity,
+}
+
+fn friend_activity_action_rect(card: Rect, body: Rect, header_bottom: f32, scale: f32) -> Rect {
+    if body.is_positive() && card.height() > body.height() {
+        // Long text can extend below the viewport. Only the real author
+        // band, including its label and hit area, represents this action.
+        let height = header_bottom.max(44.0 * scale).max(paint::MIN_HIT_TARGET_PX).min(card.height());
+        Rect::from_min_size(card.min, vec2(card.width(), height))
+    } else {
+        card
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_home_friend_activity(
     bp: &mut BigPicture, ui: &Ui, left: f32, top: f32, width: f32, clip: Rect,
     activity: &HomeFriendActivity, owner: Option<SteamId>, s: f32, hit_clip: Rect, online: bool,
+    passive_reflow: bool,
 ) -> (f32, Option<HomeAction>) {
     // Preserve the exact reader origin while a live feed briefly loads.
     // Retire on manual navigation, revoked scope or a missing/ambiguous row.
@@ -5868,7 +5907,32 @@ fn draw_home_friend_activity(
             state.as_ref().is_some_and(|s|s.active),state.as_ref().is_some_and(|s|s.manual),
             state.as_ref().is_some_and(|s|s.fresh_confirm),d.get_temp::<FriendReaderOrigin>(origin_id))
     });
-    let pass=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+    let ctx = ui.ctx();
+    let pass=ctx.current_pass_index()==0&&!ctx.will_discard();
+    let frame = ctx.cumulative_frame_nr();
+    let witness_key = Id::unique(("steam-home-friend-action-witness", ctx.viewport_id()));
+    let prior = pass.then(|| ctx.data_mut(|d| take_home_temp::<FriendActivityWitness>(d, witness_key))).flatten();
+    let body = hit_clip.intersect(ui.clip_rect());
+    let scroll = bp.scroller("page").pos;
+    let observed_focus = bp.focus.current;
+    let eligible = scope.zip(session).filter(|(scope, session)| {
+        passive_reflow && pass && active && online && !manual && !fresh
+            && !bp.focus.by_pointer && !bp.focus.moved && bp.focus.last_dir.is_none()
+            && scope.tab == HomeTab::Friends && scope.visit == bp.page_focus_epoch
+            && owner == Some(session.owner) && scope.account == Some((session.owner, session.launch))
+            && scroll.is_finite() && scroll == bp.scroller("page").target
+            && body.is_finite() && body.is_positive()
+            && !super::content_transition::pointer_or_key(ctx)
+            && !ui.input(|i| i.pointer.primary_down() || i.raw.events.iter().any(|event| matches!(event, egui::Event::Touch { .. })))
+    });
+    let mut observed = None;
+    let mut matches = 0u8;
+    let mut observe = |id: Id, target: Option<HomeOpenTarget>, rect: Rect, identity| {
+        if eligible.is_some() && observed_focus == Some(id) {
+            matches = matches.saturating_add(1);
+            observed = target.map(|target| (HomePresented { id, target, rect, clip: body }, identity));
+        }
+    };
     let mut restore=None;
     if pass && active && let Some(origin)=origin
         && origin.arrived && scope.is_some_and(|scope|origin.returning(session,scope))
@@ -5977,8 +6041,14 @@ fn draw_home_friend_activity(
         } else { row.name.clone() };
         let (height, lines) = home_activity_card_text(&p, row, &meta, width, s);
         let rect = Rect::from_min_size(pos2(left,y), vec2(width,height));
-        let checked = home_open_item(bp, ui, row.focus_id, HomeOpenTarget::Activity(owner, row.author),
-            rect, hit_clip, false, false, false, false);
+        let header_bottom = lines.first().map_or(0.0, |line| line.offset.y + line.galley.size().y + 6.0 * s);
+        let author_rect = friend_activity_action_rect(rect, body, header_bottom, s);
+        let author_target = HomeOpenTarget::Activity(owner, row.author);
+        let header_only = author_rect != rect;
+        observe(row.focus_id, Some(author_target), author_rect, FriendActivityIdentity::Author(row.author));
+        let checked = home_open_item_impl(bp, ui, row.focus_id, author_target,
+            author_rect, hit_clip, false, false, header_only && !body.expand(0.005).contains_rect(author_rect),
+            false, header_only);
         let hit = checked.hit;
         if checked.open && action.is_none() {
             bp.focus.current = Some(row.focus_id);
@@ -5996,7 +6066,7 @@ fn draw_home_friend_activity(
             }
             if hit.focused {
                 bp.focus.hide_ring();
-                paint_news_entry_border(&p, rect, clip, s, true);
+                paint_news_entry_border(&p, author_rect, body, s, true);
             }
         }
         previous_date = Some(row.date.as_str());
@@ -6005,10 +6075,12 @@ fn draw_home_friend_activity(
             let inset = 18.0 * s;
             let rect = Rect::from_min_size(pos2(left + inset, y), vec2((width - inset).max(1.0), 38.0*s));
             let openable = object.target.openable() && owner.is_some();
+            let object_target = HomeOpenTarget::ActivityObject(owner, row.focus_id, object.focus_id);
+            observe(object.focus_id, openable.then_some(object_target), rect,
+                FriendActivityIdentity::Object { author: row.author, target: object.target });
             let mut focused = false;
             if openable {
-                let checked = home_open_item(bp, ui, object.focus_id,
-                    HomeOpenTarget::ActivityObject(owner, row.focus_id, object.focus_id),
+                let checked = home_open_item(bp, ui, object.focus_id, object_target,
                     rect, hit_clip, false, false, false, false);
                 focused = checked.hit.focused;
                 if let Some(origin)=restore.filter(|origin|origin.event==row.focus_id&&origin.object==object.focus_id) {
@@ -6056,6 +6128,35 @@ fn draw_home_friend_activity(
                 }
             }
             y += 42.0*s;
+        }
+    }
+    if let Some((scope, session)) = eligible
+        && matches == 1 && restore.is_none() && action.is_none()
+        && bp.focus.current == observed_focus
+        && let Some((item, identity)) = observed
+        && item.rect.is_finite() && item.rect.is_positive()
+        && item.rect.left() >= body.left() && item.rect.right() <= body.right()
+        && item.rect.height() <= body.height()
+    {
+        if body.contains_rect(item.rect) && bp.focus.reader_visible_focus(ctx) == Some(item.id) {
+            ctx.data_mut(|d| d.insert_temp(witness_key, FriendActivityWitness {
+                session, scope, frame, scroll, item, identity,
+            }));
+        } else if let Some(old) = prior
+            && old.session == session && old.scope == scope && old.scroll == scroll
+            && old.frame.checked_add(1) == Some(frame)
+            && old.item.id == item.id && old.item.target == item.target && old.identity == identity
+            && old.item != item
+        {
+            // Let the existing page scroller clamp and settle. This paint
+            // does not activate or transfer focus to a different registration.
+            let start = scroll + item.rect.top() - body.top();
+            let page = bp.scroller("page");
+            page.reveal(start, start + item.rect.height(), body.height(), 0.0);
+            if page.target != scroll {
+                bp.focus.take_press();
+                ctx.request_repaint();
+            }
         }
     }
     (y-top, action)
@@ -6766,7 +6867,7 @@ mod tests {
             // Exercise the actual read with a mismatched current scope.
             begin_home_open_frame(&bp, ui, screen, HomeTab::Friends, Some((43, 9)), 1.0, false, false);
             let (height, action) = draw_home_friend_activity(&mut bp, ui, 20.0, 20.0, 400.0, screen,
-                &HomeFriendActivity::Loading, Some(42), 1.0, screen, true);
+                &HomeFriendActivity::Loading, Some(42), 1.0, screen, true, false);
             assert!(height > 0.0);
             assert_eq!(action, None);
             let key = home_open_state_id(ui);
@@ -7197,7 +7298,7 @@ mod tests {
                         bp.focus.begin(ui, None, false);
                         begin_home_open_frame(&bp, ui, view, HomeTab::Friends, None, s, false, true);
                         let (_, action) = draw_home_friend_activity(
-                            &mut bp, ui, 10.0, 10.0, width, view, &activity, Some(owner), s, view, true,
+                            &mut bp, ui, 10.0, 10.0, width, view, &activity, Some(owner), s, view, true, false,
                         );
                         assert_eq!(action, None);
                         bp.focus.end(&[], HomeTab::Friends.id());
@@ -7314,7 +7415,7 @@ mod tests {
                     bp.focus.begin(ui, None, true);
                     begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((owner, 3)), scale, false, true);
                     let (_, action) = draw_home_friend_activity(
-                        &mut bp, ui, 20.0, 20.0, 720.0, view, &activity, Some(owner), scale, view, false,
+                        &mut bp, ui, 20.0, 20.0, 720.0, view, &activity, Some(owner), scale, view, false, false,
                     );
                     assert_eq!(action, None);
                     bp.focus.end(&[], HomeTab::Friends.id());
@@ -7383,7 +7484,7 @@ mod tests {
                 let (_, action) = draw_home_friend_activity(
                     &mut bp, ui, 20.0, 20.0, 720.0, view,
                     &HomeFriendActivity::Ready(vec![other_row.clone(), target_row.clone()]),
-                    Some(7), return_scale, view, true,
+                    Some(7), return_scale, view, true, false,
                 );
                 assert_eq!(action, None);
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some(),
@@ -7405,7 +7506,7 @@ mod tests {
                 begin_home_open_frame(&bp, ui, view, HomeTab::Friends, Some((7, 3)), return_scale, false, false);
                 let (_, action) = draw_home_friend_activity(
                     &mut bp, ui, 20.0, 20.0, 720.0, view,
-                    &HomeFriendActivity::Loading, Some(7), return_scale, view, true,
+                    &HomeFriendActivity::Loading, Some(7), return_scale, view, true, false,
                 );
                 assert_eq!(action, None);
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_some());
@@ -7427,13 +7528,184 @@ mod tests {
                 let (_, action) = draw_home_friend_activity(
                     &mut bp, ui, 20.0, 20.0, 720.0, view,
                     &HomeFriendActivity::Ready(vec![other_row.clone(), target_row.clone()]),
-                    Some(7), return_scale, view, true,
+                    Some(7), return_scale, view, true, false,
                 );
                 assert_eq!(action, None, "reposition frame must never trigger an action");
                 assert!(ui.ctx().data(|d| d.get_temp::<FriendReaderOrigin>(origin_id)).is_none());
             });
             textures.finish(&mut out);
         }
+    }
+
+    fn reflow_activity_row(id: Id, author: SteamId, grown: bool) -> HomeFriendActivityRow {
+        HomeFriendActivityRow {
+            focus_id: id, author, date: "12 Sep".into(), name: "Synthetic friend".into(),
+            action: "published a note".into(), title: "Title".into(), body: "Short body".into(),
+            comments: None, likes: grown.then(|| "a long label with wrapping ".repeat(32)), objects: vec![],
+        }
+    }
+
+    // The production activity painter registers real focus/hit geometry. The
+    // outer test provides only the viewport and the page scroller's settled step.
+    #[allow(clippy::too_many_arguments)]
+    fn reflow_activity_frame(
+        ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        bp: &mut BigPicture, body: Rect, scale: f32, owner: SteamId,
+        rows: &HomeFriendActivity, press: bool, fresh: bool, manual: bool,
+        events: Vec<egui::Event>,
+    ) -> (Option<HomeAction>, Rect, f32) {
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(430.0, 260.0));
+        let session_id = friend_reader_session_key(ctx);
+        ctx.data_mut(|d| d.insert_temp(session_id, FriendReaderSession {
+            owner, launch: 3, login: 4, language: "english",
+        }));
+        let top = 340.0 - bp.scroller("page").pos;
+        let mut result = None;
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(screen), focused: true, events, ..Default::default()
+        }, |ui| {
+            ui.set_clip_rect(body);
+            bp.focus.begin(ui, None, press);
+            begin_home_open_frame(bp, ui, screen, HomeTab::Friends, Some((owner, 3)), scale, manual, fresh);
+            let (height, action) = draw_home_friend_activity(
+                bp, ui, 40.0, top, 210.0, body, rows, Some(owner), scale, body, true, true,
+            );
+            result = Some((action, bp.focus.focused().map_or(Rect::NOTHING, |(rect, _)| rect), height));
+            bp.focus.end(&[], HomeTab::Friends.id());
+        });
+        textures.finish(&mut out);
+        result.expect("production activity paint")
+    }
+
+    #[test]
+    fn w53_home_friend_activity_same_id_reflow_keeps_real_focus_clear_of_footer() {
+        let body = Rect::from_min_max(pos2(8.0, 30.0), pos2(420.0, 225.0));
+        let target = Id::new("reflow-current-friend");
+        let above = Id::new("reflow-previous-friend");
+        for scale in [1.0, 1.5] {
+            // Exercise an exact author or child action, explicit scrolling,
+            // a changed destination under the same ID, duplicates, and account changes.
+            for variant in 0..7 {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                ui::install_fonts(&ctx);
+                let mut bp = BigPicture::default();
+                bp.tab = crate::bigpicture::Tab::Home;
+                bp.steam_home_tab = HomeTab::Friends;
+                bp.page_focus_epoch = 7;
+                let child = Id::new("reflow-current-child");
+                let focus_id = if variant >= 5 { child } else { target };
+                bp.focus.current = Some(focus_id);
+                let mut target_row = reflow_activity_row(target, 19, false);
+                if variant >= 5 {
+                    target_row.objects.push(HomeActivityObject {
+                        focus_id: child, label: "Synthetic object".into(), target: HomeActivityTarget::Game(42),
+                    });
+                }
+                let stable = HomeFriendActivity::Ready(vec![
+                    reflow_activity_row(above, 17, false), target_row.clone(),
+                ]);
+                let (_, initial, _) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                    body, scale, 7, &stable, false, false, false, vec![]);
+                let settled = initial.top() - body.top() - 12.0;
+                bp.scroller("page").pos = settled;
+                bp.scroller("page").target = settled;
+                let (_, visible, _) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                    body, scale, 7, &stable, false, false, false, vec![]);
+                assert!(body.contains_rect(visible), "ordinary action initially fully shown");
+                let mut updated = vec![reflow_activity_row(above, 17, true), target_row.clone()];
+                if variant == 2 { updated[1].author = 99; }
+                if variant == 3 { updated.push(target_row); }
+                if variant == 6 { updated[1].objects[0].target = HomeActivityTarget::Game(43); }
+                let updated = HomeFriendActivity::Ready(updated);
+                let (action, clipped, _) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                    body, scale, if variant == 4 { 8 } else { 7 }, &updated,
+                    false, false, variant == 1, vec![]);
+                assert!(clipped.top() >= body.bottom(), "fixture must actually occlude the target");
+                assert_eq!(action, None, "reflow is navigation only");
+                assert_eq!(bp.focus.current, Some(focus_id));
+                let desired = bp.scroller("page").target;
+                if variant == 0 || variant == 5 {
+                    assert!(desired > settled, "same still-focused action is revealed without A");
+                    bp.scroller("page").pos = desired;
+                    let (action, visible, _) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                        body, scale, 7, &updated, false, false, false, vec![]);
+                    assert_eq!(action, None);
+                    assert!(body.expand(0.005).contains_rect(visible));
+                    assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                        body, scale, 7, &updated, true, false, false, vec![]).0, None);
+                    let expected = if variant == 5 {
+                        HomeAction::OpenActivityObject(Some(7), target, child)
+                    } else { HomeAction::OpenFriend(19) };
+                    assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                        body, scale, 7, &updated, true, true, false, vec![]).0, Some(expected));
+                } else {
+                    assert_eq!(desired, settled, "no passive scroll for variant {variant}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_home_friend_oversize_activity_can_confirm_only_its_visible_action() {
+        let body = Rect::from_min_max(pos2(8.0, 30.0), pos2(420.0, 220.0));
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let mut bp = BigPicture::default();
+        bp.tab = crate::bigpicture::Tab::Home;
+        bp.steam_home_tab = HomeTab::Friends;
+        bp.page_focus_epoch = 7;
+        let id = Id::new("reflow-oversize-friend");
+        bp.focus.current = Some(id);
+        let short = HomeFriendActivity::Ready(vec![reflow_activity_row(id, 19, false)]);
+        let tall = HomeFriendActivity::Ready(vec![reflow_activity_row(id, 19, true)]);
+        let scale = 1.5;
+        let (_, _, short_height) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &short, false, false, false, vec![]);
+        let (_, initial, tall_height) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &tall, false, false, false, vec![]);
+        assert!(tall_height - short_height > body.height(), "painted layout proves oversize");
+        assert!(initial.height() < body.height(), "author action is a distinct, reachable band");
+        let resting = initial.top() - body.top() - 8.0;
+        bp.scroller("page").pos = resting;
+        bp.scroller("page").target = resting;
+        let (first, header, _) = reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &tall, true, true, false, vec![]);
+        assert_eq!(first, None, "not yet seen in this geometry");
+        assert!(body.contains_rect(header));
+        assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &tall, true, true, false, vec![]).0, Some(HomeAction::OpenFriend(19)));
+
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+        };
+        for (pos, expected) in [
+            (pos2(header.center().x, header.bottom() + 15.0), None),
+            (header.center(), Some(HomeAction::OpenFriend(19))),
+        ] {
+            assert!(body.contains(pos));
+            assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                body, scale, 7, &tall, false, false, false,
+                vec![egui::Event::PointerMoved(pos), button(pos, true)]).0, None);
+            assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+                body, scale, 7, &tall, false, false, false, vec![button(pos, false)]).0, expected);
+        }
+        let pos = header.center();
+        assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &tall, false, false, false, vec![button(pos, true)]).0, None);
+        let moved = resting + 4.0;
+        bp.scroller("page").pos = moved;
+        bp.scroller("page").target = moved;
+        assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            body, scale, 7, &tall, false, false, false, vec![button(pos, false)]).0, None,
+            "old mouse release no longer owns the shifted author action");
+        bp.focus.by_pointer = false;
+        bp.focus.current = Some(id);
+        // An otherwise valid old action now touches the synthetic sticky strip.
+        let occluded = Rect::from_min_max(pos2(body.left(), header.center().y), body.max);
+        assert_eq!(reflow_activity_frame(&ctx, &mut textures, &mut bp,
+            occluded, scale, 7, &tall, true, true, false, vec![]).0, None);
     }
 
     #[test]
@@ -7476,7 +7748,7 @@ mod tests {
                             .then_some(HomeAction::OpenDiscoveryQueue)
                     } else {
                         draw_home_friend_activity(bp, ui, 20.0, top, 620.0, view,
-                            &activity, Some(owner), 1.0, view, true).1
+                            &activity, Some(owner), 1.0, view, true, false).1
                     };
                     assert_eq!(bp.focus.current, Some(id));
                 });
@@ -14134,7 +14406,7 @@ mod tests {
                         } else {
                             begin_home_open_frame(bp, ui, bounds, HomeTab::Friends, None, 1.0, false, true);
                             draw_home_friend_activity(bp, ui, 10.0, 10.0, 780.0, bounds,
-                                &activity, Some(author), 1.0, bounds, true)
+                                &activity, Some(author), 1.0, bounds, true, false)
                         };
                         action = action.or(next);
                         bp.focus.end(&[], HomeTab::Friends.id());
