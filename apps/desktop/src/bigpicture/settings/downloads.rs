@@ -3647,50 +3647,81 @@ fn install_drive_menu_target<T: Clone>(catalog: &[InstallDriveChoice<T>], index:
     Some((Some(target), StorageUiPrefs { default_library_path: Some(path) }))
 }
 
-fn append_default_install_drive(
-    out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
-    entries: &[StorageEntry], labels: &[(String, String)],
-) {
-    let admitted = storage_probe_state(ctx).and_then(|state| {
-        let scan = state.lock().unwrap_or_else(|err| err.into_inner());
-        match &scan.phase {
-            ProbePhase::Ready { installable, .. } if scan.ticket == receipt => Some(installable.clone()),
-            _ => None,
-        }
-    }).unwrap_or_default();
-    // Readout remains independent from temporary write permission.
-    let catalog = install_drive_catalog(receipt, entries, labels, &admitted);
-    let expected = bp.settings.storage_prefs.clone();
-    let saved = expected.default_library_path.as_deref();
-    let selected = if saved.is_none() { Some(0) } else { install_drive_selected(&catalog, saved).map(|i| i + 1) };
-    let value = if bp.settings.storage_prefs_loaded {
-        install_drive_value(&catalog, saved, entries, labels)
-    } else { t!("Unavailable").into() };
-    let title = t!("Default install drive");
-    let edit_key = install_drive_edit_key(ctx);
-    let busy = ctx.data(|data| data.get_temp::<InstallDriveEdit>(edit_key)).is_some();
-    let note = if !install_drive_edit_allowed(bp, f, ctx) || busy
-        || saved.is_some() && selected.is_none() {
-        default_install_drive_unavailable_note()
-    } else { t!("Preferred Aurora library folder for new game installations.").to_owned() };
-    if !install_drive_edit_allowed(bp, f, ctx) || busy || (catalog.is_empty() && saved.is_none()) {
-        out.push(unavailable_install_drive(&note, value));
-        return;
+fn install_drive_only_read_only(
+    receipt: Instant, entries: &[StorageEntry], identities: &VolumeIdentities, readouts: &VolumeReadouts,
+) -> bool {
+    if entries.is_empty() { return false; }
+    // Use the same exact, unique current roots as the volume rows. If any
+    // library lacks a matching mount or measured capacity, do not turn an
+    // empty writable catalog into an assertion that all drives are read-only.
+    let keys = paint_volume_keys(receipt, entries, identities, Some(readouts));
+    keys.len() == entries.len() && keys.iter().all(|(_, key)| {
+        mountinfo_line_is_read_only(&key.mount.mount)
+            && sampled_volume(readouts, receipt, key).is_some_and(|usage| usage.capacity.is_some())
+    })
+}
+
+fn ready_install_drive_row<T: 'static>(
+    receipt: Instant, catalog: Vec<InstallDriveChoice<T>>, saved: Option<&str>, value: String,
+    blocked: bool, only_read_only: bool,
+    run: impl FnOnce(Vec<InstallDriveChoice<T>>, &mut BigPicture, &mut Frame, &egui::Context, ChoiceChange) + 'static,
+) -> Row {
+    if blocked {
+        return unavailable_install_drive(&default_install_drive_unavailable_note(), value);
     }
+    if saved.is_none() && catalog.is_empty() {
+        let note = if only_read_only { t!("All library folders are read-only.") }
+            else { t!("No verified writable library folder.") };
+        return unavailable_install_drive(note, value);
+    }
+    let selected = if saved.is_none() { Some(0) } else { install_drive_selected(&catalog, saved).map(|i| i + 1) };
+    let note = if saved.is_some() && selected.is_none() { default_install_drive_unavailable_note() }
+        else { t!("Preferred Aurora library folder for new game installations.").to_owned() };
     let menu_scope = Id::new(("storage-default", receipt, saved));
     let mut choices = vec![(format!("{menu_scope:?}:automatic"), t!("Automatic").to_owned())];
     choices.extend(catalog.iter().map(|choice| (
         format!("{:?}", menu_scope.with(&choice.root)), choice.label.clone(),
     )));
-    let scope = install_drive_edit_scope(bp, f);
-    out.push(choice(DEFAULT_INSTALL_DRIVE_ROW, title, &note, value,
+    choice(DEFAULT_INSTALL_DRIVE_ROW, t!("Default install drive"), &note, value,
         selected == Some(0), selected == Some(choices.len() - 1),
-        keyed_menu_step(choices, selected, move |bp, f, ctx, change| {
+        keyed_menu_step(choices, selected, move |bp, f, ctx, change| run(catalog, bp, f, ctx, change)))
+}
+
+fn append_default_install_drive(
+    out: &mut Vec<Row>, bp: &BigPicture, f: &Frame, ctx: &egui::Context, receipt: Instant,
+    entries: &[StorageEntry], labels: &[(String, String)],
+) {
+    let edit_key = install_drive_edit_key(ctx);
+    let blocked = !install_drive_edit_allowed(bp, f, ctx)
+        || ctx.data(|data| data.get_temp::<InstallDriveEdit>(edit_key)).is_some();
+    let expected = bp.settings.storage_prefs.clone();
+    let saved = expected.default_library_path.as_deref();
+    // Readout remains independent from temporary write permission. Acquire
+    // both the catalog and the explanation from the same Ready receipt.
+    let (catalog, only_read_only) = storage_probe_state(ctx).and_then(|state| {
+        let scan = state.lock().unwrap_or_else(|err| err.into_inner());
+        match &scan.phase {
+            ProbePhase::Ready { identities, installable, readouts, .. } if scan.ticket == receipt => {
+                let catalog = install_drive_catalog(receipt, entries, labels, installable);
+                let only_read_only = !blocked && saved.is_none() && catalog.is_empty()
+                    && install_drive_only_read_only(receipt, entries, identities, readouts);
+                Some((catalog, only_read_only))
+            }
+            _ => None,
+        }
+    }).unwrap_or_default();
+    let value = if bp.settings.storage_prefs_loaded {
+        install_drive_value(&catalog, saved, entries, labels)
+    } else { t!("Unavailable").into() };
+    let scope = install_drive_edit_scope(bp, f);
+    let expected_for_edit = expected.clone();
+    out.push(ready_install_drive_row(receipt, catalog, saved, value, blocked, only_read_only,
+        move |catalog, bp, f, ctx, change| {
             let ChoiceChange::Pick(index) = change else { return; };
             let Some((target, desired)) = install_drive_menu_target(&catalog, index) else {
                 default_drive_rejected(bp, f, ctx); return;
             };
-            let edit = InstallDriveEdit { scope, receipt, expected, desired,
+            let edit = InstallDriveEdit { scope, receipt, expected: expected_for_edit, desired,
                 target, checked: Arc::new(std::sync::OnceLock::new()),
                 revoked: Arc::new(AtomicBool::new(false)) };
             if !install_drive_edit_current(bp, f, ctx, &edit) {
@@ -3705,7 +3736,7 @@ fn append_default_install_drive(
                 let _ = edit.checked.set(ok);
                 wake.request_repaint();
             });
-        })));
+        }));
 }
 
 fn order_steam_volume_keys(
@@ -8319,6 +8350,90 @@ mod volume_snapshot_tests {
         assert_eq!(install_drive_selected(&catalog, Some(&saved)), None);
         let value = install_drive_value(&catalog, Some(&saved), &entries, &labels);
         assert!(value.starts_with("Removed") && value.contains(t!("Drive unavailable")));
+    }
+
+    #[test]
+    fn w53_default_install_drive_explains_disabled_automatic_until_writable_receipt() {
+        let at = Instant::now();
+        let a = w53_storage_key(std::path::Path::new("/fixture/card/SteamLibrary"), at, 11);
+        let b = w53_storage_key(std::path::Path::new("/fixture/usb/SteamLibrary"), at, 12);
+        let observed = |key: &storage_details::VolumeKey| {
+            let mut e = entry(&key.root);
+            e.breakdown.library = key.root.clone();
+            e.breakdown.free_space_bytes = Some(8);
+            e.free_bytes = Some(8);
+            e
+        };
+        let entries = [observed(&a), observed(&b)];
+        let labels = [(a.root.display().to_string(), "Card".into()), (b.root.display().to_string(), "USB".into())];
+        let identities = VolumeIdentities::from([(a.root.clone(), a.mount.clone()), (b.root.clone(), b.mount.clone())]);
+        let sample = |key: &storage_details::VolumeKey, capacity| AccountedVolume {
+            mount: key.mount.clone(), usage: VolumeStorageUsage { capacity, ..Default::default() },
+            app_usage_complete: false, media_owner: None, media_agreement: None, runtimes: Arc::from([]),
+        };
+        let capacity = local::storage_breakdown::VolumeCapacity::measured(16, 8);
+        let reads = |first, second| Arc::new(std::collections::BTreeMap::from(
+            [(a.root.clone(), first), (b.root.clone(), second)]));
+        let read_only = reads(sample(&a, capacity), sample(&b, capacity));
+        let unknown_capacity = reads(sample(&a, capacity), sample(&b, None));
+        let mut older = b.clone();
+        older.mount.inode -= 1;
+        let stale = reads(sample(&a, capacity), sample(&older, capacity));
+        let mut rw_identities = identities.clone();
+        rw_identities.get_mut(&b.root).unwrap().mount =
+            format!("42 1 8:2 / {} rw,nosuid,nodev - ext4 /dev/synthetic rw", b.root.display());
+        let rw = storage_details::VolumeKey { mount: rw_identities[&b.root].clone(), ..b.clone() };
+        let writable_unknown = reads(sample(&a, capacity), sample(&rw, capacity));
+        assert!(!install_drive_only_read_only(at, &[], &identities, &read_only));
+        assert!(!install_drive_only_read_only(at, &[observed(&a), observed(&a)], &identities, &read_only));
+
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang, || {
+                let unadmitted = std::collections::BTreeMap::<PathBuf, u64>::new();
+                for (mounts, readouts, note) in [
+                    (&identities, &read_only, t!("All library folders are read-only.")),
+                    (&identities, &unknown_capacity, t!("No verified writable library folder.")),
+                    (&identities, &stale, t!("No verified writable library folder.")),
+                    (&rw_identities, &writable_unknown, t!("No verified writable library folder.")),
+                ] {
+                    let catalog = install_drive_catalog(at, &entries, &labels, &unadmitted);
+                    let value = install_drive_value(&catalog, None, &entries, &labels);
+                    let only_ro = install_drive_only_read_only(at, &entries, mounts, readouts);
+                    let row = ready_install_drive_row(at, catalog, None, value, false, only_ro,
+                        |_, _, _, _, _| panic!("the disabled row cannot invoke a picker"));
+                    assert!(matches!(row, Row::Choice { key, note: shown, value, at_start: true, at_end: true, step, .. }
+                        if key == DEFAULT_INSTALL_DRIVE_ROW && shown == note
+                            && value == t!("Automatic") && step.menu.is_none()));
+                }
+
+                let scanned = unavailable_install_drive(t!("Scanning…"), t!("Automatic").into());
+                assert!(matches!(scanned, Row::Choice { note, step, .. }
+                    if note == t!("Scanning…") && step.menu.is_none()));
+                let blocked = ready_install_drive_row::<u64>(at, vec![], None, t!("Automatic").into(), true, true,
+                    |_, _, _, _, _| panic!("blocked editing cannot invoke a picker"));
+                assert!(matches!(blocked, Row::Choice { note, step, .. }
+                    if note == default_install_drive_unavailable_note() && step.menu.is_none()));
+
+                let saved = b.root.to_str().unwrap();
+                let catalog = install_drive_catalog(at, &entries, &labels, &unadmitted);
+                let value = install_drive_value(&catalog, Some(saved), &entries, &labels);
+                let saved_row = ready_install_drive_row(at, catalog, Some(saved), value, false, true, |_, _, _, _, _| {});
+                assert!(matches!(saved_row, Row::Choice { note, value, step, .. }
+                    if note == default_install_drive_unavailable_note() && value.contains(t!("Drive unavailable"))
+                        && step.menu.as_ref().is_some_and(|menu| menu.selected.is_none()
+                            && menu.entries.len() == 1 && menu.entries[0].1 == t!("Automatic"))));
+
+                let refreshed = at + Duration::from_millis(1);
+                let admitted = std::collections::BTreeMap::from([(b.root.clone(), 2u64)]);
+                let catalog = install_drive_catalog(refreshed, &entries, &labels, &admitted);
+                let value = install_drive_value(&catalog, None, &entries, &labels);
+                let restored = ready_install_drive_row(refreshed, catalog, None, value, false, false, |_, _, _, _, _| {});
+                assert!(matches!(restored, Row::Choice { key, note, value, at_start: true, at_end: false, step, .. }
+                    if key == DEFAULT_INSTALL_DRIVE_ROW && note == t!("Preferred Aurora library folder for new game installations.")
+                        && value == t!("Automatic") && step.menu.as_ref().is_some_and(|menu| menu.selected == Some(0)
+                            && menu.entries.len() == 2 && menu.entries[0].1 == t!("Automatic") && menu.entries[1].1 == "USB")));
+            });
+        }
     }
 
     #[test]
