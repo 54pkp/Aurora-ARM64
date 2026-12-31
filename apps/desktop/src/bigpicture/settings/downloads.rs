@@ -2977,11 +2977,17 @@ pub(super) fn storage_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Conte
     clear_storage_first_cards(ctx);
     storage_details::clear_root_capacity(ctx);
     if let Some(visit) = recorded_storage_visit(bp, f, ctx) {
-        // This alternate view never assembles the volume's actions/capacity
-        // rows, opens a copy, or consumes an install-drive preference edit.
-        // Use the same existing Storage receipt refresh, not a new scanner.
-        let state = update_storage_probe(bp, f, ctx, Instant::now());
-        return recorded_storage_rows(bp, f, ctx, visit, state);
+        if bp.settings.storage_rank_back == Some((visit.scope, true))
+            && recorded_storage_control_current(bp, f, ctx, visit.scope)
+        {
+            close_recorded_storage(bp, ctx, visit);
+        } else {
+            // A covered or unfocused frame cannot defer its input to a later
+            // visit. The read-only view still uses the existing scan receipt.
+            bp.settings.storage_rank_back = Some((visit.scope, false));
+            let state = update_storage_probe(bp, f, ctx, Instant::now());
+            return recorded_storage_rows(bp, f, ctx, visit, state);
+        }
     }
     let _ = current_install_root_preference(bp, f, ctx);
     poll_install_drive_edit(bp, f, ctx);
@@ -3204,20 +3210,54 @@ fn recorded_storage_key(ctx: &egui::Context) -> Id {
 fn recorded_storage_row(key: &str) -> Id { Id::unique(("bp-set-row", STORAGE, key)) }
 fn recorded_storage_app_key(id: model::AppId) -> String { format!("storage-recorded-rank-app-{id}") }
 
-fn recorded_storage_visit(bp: &BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordedStorageVisit> {
+fn recorded_storage_visit(bp: &mut BigPicture, f: &Frame, ctx: &egui::Context) -> Option<RecordedStorageVisit> {
     let key = recorded_storage_key(ctx);
     let scope = storage_volume_visit(bp, f, ctx);
     let frame = ctx.cumulative_frame_nr();
-    ctx.data_mut(|d| {
+    let result = ctx.data_mut(|d| {
         let mut visit = d.get_temp::<RecordedStorageVisit>(key)?;
-        if visit.scope != scope || (frame != visit.frame && frame != visit.frame.wrapping_add(1)) {
+        if visit.scope != scope || bp.settings.storage_rank_back.map(|(owner, _)| owner) != Some(scope)
+            || (frame != visit.frame && frame != visit.frame.wrapping_add(1))
+        {
             d.remove::<RecordedStorageVisit>(key);
             return None;
         }
         visit.frame = frame;
         d.insert_temp(key, visit.clone());
         Some(visit)
-    })
+    });
+    if result.is_none() { bp.settings.storage_rank_back = None; }
+    result
+}
+
+pub(super) fn reserve_recorded_storage_back(bp: &mut BigPicture) -> bool {
+    let Some((scope, _)) = bp.settings.storage_rank_back else { return false; };
+    if scope.visit != bp.page_focus_epoch || scope.opened != bp.page_since.to_bits()
+        || bp.settings.section != STORAGE || bp.in_game() || bp.is_lock_screen_active()
+        || !listed_dropdown_root(bp) || !bp.w21_settings_body_confirm_scope()
+    {
+        return false;
+    }
+    // Consume repeated edges as one dismissal, never popping the Settings root.
+    bp.settings.storage_rank_back = Some((scope, true));
+    true
+}
+
+fn close_recorded_storage(bp: &mut BigPicture, ctx: &egui::Context, visit: RecordedStorageVisit) {
+    let key = recorded_storage_key(ctx);
+    ctx.data_mut(|d| d.remove::<RecordedStorageVisit>(key));
+    bp.settings.storage_rank_back = None;
+    bp.scroller("rows").pos = visit.opener_scroll.0;
+    bp.scroller("rows").target = visit.opener_scroll.1;
+    let focus = recorded_storage_row(RECORDED_STORAGE_ENTRY);
+    bp.settings.storage_return_expected = Some(focus);
+    bp.settings.pending_step = None;
+    bp.focus.take_press();
+    bp.focus.retire_drawer_pointer_for_repaint();
+    bp.focus.redirect_direction(focus);
+    bp.preferred = Some(focus);
+    bp.settings.last_focus = Some(focus);
+    ctx.request_repaint();
 }
 
 fn recorded_storage_control_current(bp: &BigPicture, f: &Frame, ctx: &egui::Context,
@@ -3247,19 +3287,19 @@ fn recorded_storage_entry(bp: &BigPicture, f: &Frame, ctx: &egui::Context, open:
             let edit_key = install_drive_edit_key(ctx);
             if !open && ctx.data(|d| d.get_temp::<InstallDriveEdit>(edit_key)).is_some() { return; }
             if let Some(visit) = current {
-                ctx.data_mut(|d| d.remove::<RecordedStorageVisit>(key));
-                bp.scroller("rows").pos = visit.opener_scroll.0;
-                bp.scroller("rows").target = visit.opener_scroll.1;
-            } else {
-                let scroll = *bp.scroller("rows");
-                let visit = RecordedStorageVisit {
-                    scope, frame: ctx.cumulative_frame_nr(), selected_app: None,
-                    opener_scroll: (scroll.pos, scroll.target), presented: None,
-                };
-                ctx.data_mut(|d| d.insert_temp(key, visit));
-                bp.scroller("rows").pos = 0.0;
-                bp.scroller("rows").target = 0.0;
+                close_recorded_storage(bp, ctx, visit);
+                return;
             }
+            let scroll = *bp.scroller("rows");
+            let visit = RecordedStorageVisit {
+                scope, frame: ctx.cumulative_frame_nr(), selected_app: None,
+                opener_scroll: (scroll.pos, scroll.target), presented: None,
+            };
+            ctx.data_mut(|d| d.insert_temp(key, visit));
+            bp.settings.storage_rank_back = Some((scope, false));
+            bp.settings.storage_return_expected = None;
+            bp.scroller("rows").pos = 0.0;
+            bp.scroller("rows").target = 0.0;
             let focus = recorded_storage_row(RECORDED_STORAGE_ENTRY);
             bp.focus.take_press();
             bp.focus.retire_drawer_pointer_for_repaint();
@@ -7038,6 +7078,8 @@ pub(super) fn apply_storage_transition_focus(bp: &mut BigPicture) {
 pub(super) fn check_storage_return_row(bp: &mut BigPicture, rows: &[Row]) {
     let Some(expected) = bp.settings.storage_return_expected.take() else { return };
     let exists = rows.iter().any(|row| match row {
+        Row::Button { key, act: Act::Effect(_), .. } if key == RECORDED_STORAGE_ENTRY =>
+            expected == recorded_storage_row(RECORDED_STORAGE_ENTRY),
         Row::Button { act: Act::EnterStorageDetails(selected), .. } =>
             selected.row_id() == expected,
         Row::Button { act: Act::InspectStorageCopy(copy), .. } => copy.row_id() == expected,
@@ -7966,17 +8008,47 @@ mod volume_snapshot_tests {
                     let returned=draw(&mut bp,&mut app,None);
                     assert!(ranked_keys(&returned).is_empty());
                     assert!(returned.iter().any(|r|matches!(r,Row::StorageTabs {selected,..} if selected.root==roots[0])));
+                    check_storage_return_row(&mut bp, &returned);
+                    assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
+                    assert!(!reserve_recorded_storage_back(&mut bp));
+
+                    // B and bridged Escape reach the same context-free root.
+                    // Repeated input before the next paint cannot pop Settings.
+                    draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    draw(&mut bp,&mut app,Some(&app42));
+                    assert!(consume_active_settings_back(&mut bp));
+                    assert!(consume_active_settings_back(&mut bp));
+                    let returned=draw(&mut bp,&mut app,None);
+                    assert!(ranked_keys(&returned).is_empty());
+                    assert!(returned.iter().any(|r|matches!(r,Row::StorageTabs {..})));
+                    check_storage_return_row(&mut bp, &returned);
+                    assert_eq!(bp.page(),Page::Settings);
+                    assert_eq!(bp.settings.section,STORAGE);
+                    assert_eq!(bp.focus.current,Some(recorded_storage_row(RECORDED_STORAGE_ENTRY)));
+                    assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(27.0,31.0));
+                    assert!(bp.settings.storage_rank_back.is_none());
+                    assert!(!reserve_recorded_storage_back(&mut bp));
 
                     // A new launch/owner is not the previous ranking visit.
                     draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    assert!(consume_active_settings_back(&mut bp));
                     app.state.launch_epoch=38;
                     app.state.steam_id=72;
                     let reentered=draw(&mut bp,&mut app,None);
                     assert!(ranked_keys(&reentered).is_empty());
                     let visit_key=recorded_storage_key(&ctx);
                     assert!(ctx.data(|d|d.get_temp::<RecordedStorageVisit>(visit_key)).is_none());
+                    assert!(bp.settings.storage_rank_back.is_none());
+                    assert!(bp.settings.storage_return_expected.is_none());
+                    assert_eq!((bp.scroller("rows").pos,bp.scroller("rows").target),(0.0,0.0),
+                        "a stale Back may not restore the previous owner's scroll");
                     app.state.launch_epoch=37;
                     app.state.steam_id=71;
+                    draw(&mut bp,&mut app,Some(RECORDED_STORAGE_ENTRY));
+                    assert!(bp.settings.storage_rank_back.is_some());
+                    bp.settings.open_at(SYSTEM);
+                    assert!(bp.settings.storage_rank_back.is_none());
+                    assert!(!reserve_recorded_storage_back(&mut bp));
                 }
             });
         }

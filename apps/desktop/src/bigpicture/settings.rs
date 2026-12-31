@@ -489,6 +489,9 @@ pub struct SettingsState {
     storage_volume_view: Option<storage_details::VolumeKey>,
     // Transient read-only explanation, never a storage setting or operation.
     storage_other_info: Option<storage_details::RootOtherInfoVisit>,
+    // Back can arrive without a Context. The next Storage pass must still
+    // validate the exact viewport, account, connection and rendered visit.
+    storage_rank_back: Option<(storage_details::StorageRootFocusScope, bool)>,
     storage_volume_tab_ids: Vec<Id>,
     storage_copy_return: Option<downloads::StorageCopyReturn>,
     storage_detail_parent: Option<StorageDetailParent>,
@@ -1192,6 +1195,7 @@ pub(super) fn consume_active_settings_back(bp: &mut BigPicture) -> bool {
     (listed_dropdown_root(bp) && consume_listed_back(bp))
         || consume_osk_position_back(bp) || consume_osk_theme_back(bp)
         || keyboard_preview::reserve_back(bp)
+        || downloads::reserve_recorded_storage_back(bp)
         || close_storage_details(bp)
         || account::chat_filter::back(bp)
         || SettingsPageLayout::close_display_color_readout(bp)

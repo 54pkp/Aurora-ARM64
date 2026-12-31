@@ -12353,6 +12353,7 @@ mod page_session {
             self.storage_transition_focus = None;
             self.storage_return_expected = None;
             self.storage_other_info = None;
+            self.storage_rank_back = None;
             self.storage_volume_view = None;
             self.storage_volume_tab_ids.clear();
             self.storage_copy_return = None;
@@ -12457,6 +12458,9 @@ mod page_session {
             }
             super::in_game::prepare_recording_hotkey_route(bp, f, ui.ctx());
             observe_saver_power_return(bp, f, ui.ctx());
+            if bp.settings.section != STORAGE || !launcher {
+                bp.settings.storage_rank_back = None;
+            }
             if steam_skin {
                 downloads::restore_storage_media_visit(bp, f, ui.ctx());
             }
@@ -12524,6 +12528,7 @@ mod page_session {
                 let compat_return = (bp.settings.section == STORAGE)
                     .then(|| bp.settings.storage_return_expected.take())
                     .flatten();
+                let compat_rank = bp.settings.storage_rank_back.take();
                 let compat_anchor = (bp.settings.section == STORAGE)
                     .then(|| bp.settings.storage_copy_return.take())
                     .flatten()
@@ -12531,6 +12536,7 @@ mod page_session {
                 bp.settings.reset_themes_navigation();
                 bp.settings.storage_detail_parent = compat_detail;
                 bp.settings.storage_return_expected = compat_return;
+                bp.settings.storage_rank_back = compat_rank;
                 bp.settings.storage_copy_return = compat_anchor;
                 if storage_details_open(bp) {
                     downloads::draw_live_storage_details(bp, ui, f);
