@@ -4699,6 +4699,7 @@ mod tests {
                 let mut scrolled_row_or_line = false;
                 let mut fully_revealed_b = true;
                 let mut observed_pres_b: Option<Id> = None;
+                let mut footer_hit = None;
 
                 let mut out = ctx.run_ui(egui::RawInput {
                     screen_rect: Some(screen),
@@ -4850,9 +4851,23 @@ mod tests {
                                 });
                         });
                     }
+                    // Production registers Recheck outside the scroll list, including pending frames.
+                    // This focus-only fixture never grants a recovery action.
+                    let clip = ui.clip_rect().intersect(screen);
+                    let label = "Recheck storage";
+                    let btn_w = install_recheck_button_width(ui.painter(), label, list_rect.width(), 0.0, ms);
+                    let rect = Rect::from_min_size(
+                        pos2(list_rect.right() - btn_w, list_rect.bottom() + row_gap), vec2(btn_w, row_h),
+                    );
+                    let hit = zoo::zoo_focus_button(
+                        ui, &mut bp.focus, refresh, rect, clip, Some(icons::DRIVES), label,
+                        zoo::ZooButtonState::Idle, false, false, ms,
+                    );
+                    footer_hit = Some((install_row_fully_visible(rect, clip), hit.activated));
                     bp.focus.end(&[focus_transition.unwrap_or(refresh)], refresh);
                 });
                 textures.finish(&mut out);
+                assert_eq!(footer_hit, Some((true, false)), "visible Recheck must not activate at scale {scale}");
 
                 *focus_proof = painted_focus
                     .filter(|v| bp.focus.current == Some(v.key))
@@ -4876,6 +4891,7 @@ mod tests {
             assert_eq!(cur, Some(refresh));
             assert_eq!(trans, Some(refresh));
             assert!(focus_proof.as_ref().is_some_and(|p| p.waiting && p.read_line == Some(1)));
+            assert!(focus_proof.as_ref().is_some_and(|p| p.key == read_line_1 && p.root == long_path && p.volume == vol_b));
 
             // Batch settles with updated free space (first increments, presentation changes) on the SAME physical volume.
             picker.rows.set(vec![(main.clone(), probe_a.clone()), (long_path.clone(), probe_b_2.clone())]).unwrap();
