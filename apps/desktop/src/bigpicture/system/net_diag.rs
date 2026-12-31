@@ -764,7 +764,7 @@ pub(super) fn scoped_wifi_lease(
     // literals from the other family and never classify a lookup from this.
     let invalid = sample.dns_invalid;
     sample.detail.dns.retain(|value| !invalid[value.contains(':') as usize]);
-    sample.detail.dns_report_complete = !invalid.into_iter().any(|bad| bad);
+    sample.detail.dns_report_complete = !sample.dns_foreign_zone && !invalid.into_iter().any(|bad| bad);
     Some((identity, sample.detail, sample.ipv6))
 }
 
@@ -1158,7 +1158,7 @@ pub(in crate::bigpicture) fn ethernet_samples(raw: &str) -> Option<Vec<EthernetS
                 ipv6: sample.ipv6.address,
                 gateway6: sample.ipv6.gateway,
                 dns,
-                dns_report_complete: !invalid.into_iter().any(|bad| bad),
+                dns_report_complete: !sample.dns_foreign_zone && !invalid.into_iter().any(|bad| bad),
                 link_rate_kbps: None,
                 reachability: EthernetReachability::Unknown,
             },
@@ -1467,6 +1467,31 @@ mod w49_ethernet_projection_tests {
     }
 
     #[test]
+    fn m35a_foreign_dns_zone_is_not_a_broken_local_family_or_a_proof_of_empty() {
+        let base = WIRED.lines().filter(|line| !line.starts_with("IP6.DNS"))
+            .collect::<Vec<_>>().join("\n");
+        for (lines, expected, complete) in [
+            ("IP6.DNS[1]:fe80::53%eth-fixture", Some("fe80::53"), true),
+            ("IP6.DNS[1]:fe80::53%usb-fixture", None, false),
+            ("IP6.DNS[1]:fe80::53%usb-fixture\nIP6.DNS[2]:fe80::53%eth-fixture", Some("fe80::53"), false),
+            ("IP6.DNS[1]:fe80::53%eth-fixture\nIP6.DNS[2]:fe80::53%usb-fixture", Some("fe80::53"), false),
+            ("IP6.DNS[1]:fe80::53%eth-fixture\nIP6.DNS[2]:2001:db8::53%usb-fixture", None, false),
+            ("IP6.DNS[1]:fe80::53%eth-fixture\nIP6.DNS[bad]:fe80::53%usb-fixture", None, false),
+        ] {
+            let raw = format!("{base}\n{lines}\n");
+            let mut wanted = vec!["192.0.2.53"];
+            wanted.extend(expected);
+            let routes = project_ethernet(ethernet_samples(&raw).unwrap(), vec![witness(true, [4, 4])])
+                .unwrap().routes.unwrap();
+            assert_eq!(routes.dns, wanted, "{lines}");
+            assert_eq!(routes.dns_report_complete, complete, "{lines}");
+            let (_, wifi, _) = scoped_wifi_lease(&raw.replace("GENERAL.TYPE:ethernet", "GENERAL.TYPE:wifi")).unwrap();
+            assert_eq!(wifi.dns, wanted, "{lines}");
+            assert_eq!(wifi.dns_report_complete, complete, "{lines}");
+        }
+    }
+
+    #[test]
     fn w52_ethernet_scope_follows_the_selected_lease_even_with_identical_link_local_ips() {
         let eth_record = WIRED.replace("2001:db8::2/64", "fe80::17%eth-fixture/64")
             .replace("IP6.GATEWAY:fe80::1", "IP6.GATEWAY:fe80::1%eth-fixture")
@@ -1739,6 +1764,7 @@ struct NmcliDeviceSample {
     state: Option<u32>,
     connectivity: [Option<u8>; 2],
     dns_invalid: [bool; 2],
+    dns_foreign_zone: bool,
     device_path: String,
     activation_path: String,
     identity_changed: bool,
@@ -1759,6 +1785,7 @@ impl NmcliDeviceSample {
         self.ipv6 = WifiIpv6Readback::default();
         self.connectivity = [None; 2];
         self.dns_invalid = [false; 2];
+        self.dns_foreign_zone = false;
     }
 
     fn is_wifi(&self) -> bool {
@@ -1978,6 +2005,16 @@ fn nmcli_device_samples(raw: &str) -> std::collections::BTreeMap<String, NmcliDe
                 let ip = if !indexed(key, field) {
                     None
                 } else if v6 {
+                    // A well-formed link-local resolver explicitly belongs to its zone.
+                    // Ignore another port's entry without discarding good entries here.
+                    // Its presence cannot prove an empty resolver list for this lease.
+                    if let Some((_, zone)) = value.split_once('%')
+                        && zone != row.detail.device
+                        && ipv6(value, zone).is_some()
+                    {
+                        row.dns_foreign_zone = true;
+                        continue;
+                    }
                     ipv6(value, &row.detail.device).map(std::net::IpAddr::V6)
                 } else {
                     value.parse::<std::net::Ipv4Addr>().ok().filter(|ip| !ip.is_unspecified())

@@ -3246,7 +3246,9 @@ mod tests {
 
             // Replug another interface with the SAME name (`eth-fixture`) and unknown evidence ([0, 0]):
             // wired Internet is Unknown and old DNS/speed are completely gone.
-            let replug_sample = ethernet_samples(REPLACEMENT_SAME_NAME).unwrap();
+            // An explicitly foreign resolver does not authenticate an empty local list.
+            let partial = format!("{REPLACEMENT_SAME_NAME}IP6.DNS[1]:fe80::53%usb-fixture\n");
+            let replug_sample = ethernet_samples(&partial).unwrap();
             let replugged = project_ethernet(
                 replug_sample,
                 vec![witness_v4(true, false, [0, 0])],
@@ -3260,6 +3262,17 @@ mod tests {
             assert_eq!(replug_rows[6].value, t!("Unknown"));
             assert_eq!(replug_rows[7].value, t!("Unknown"));
             assert!(!replug_rows.iter().any(|row| row.value.contains("192.0.2.53") || row.value.contains("1000 Mbit/s")));
+            // A fresh, complete empty lease is a different result even when its
+            // connectivity is still unknown. Neither visit can reuse the old port.
+            let fresh = project_ethernet(
+                ethernet_samples(REPLACEMENT_SAME_NAME).unwrap(),
+                vec![witness_v4(true, false, [0, 0])],
+            ).unwrap();
+            let fresh_rows = ethernet_readouts(&fresh);
+            assert_eq!(fresh_rows[1].value, t!("Unknown"));
+            assert_eq!(fresh_rows[2].value, "203.0.113.40/24");
+            assert_eq!(fresh_rows[6].value, t!("Not reported"));
+            assert_eq!(fresh_rows[7].value, t!("Unknown"));
         });
     }
 }
