@@ -410,13 +410,19 @@ struct View {
 }
 
 impl View {
-    fn new(lease: Lease, client: &client::Client) -> Self {
-        Self {
-            lease,
-            receiver: client.try_watch_notification_preferences(lease.scope.owner, lease.scope.epoch),
-            pending: None,
-            notice: None,
+    fn for_lease(slot: &mut Option<Self>, lease: Lease,
+        open: impl FnOnce() -> Option<watch::Receiver<PrefState>>) -> &mut Self
+    {
+        if slot.as_ref().is_some_and(|view| !view.lease.continues(lease)) {
+            // Close the old watch and discard its receipt before opening a
+            // replacement. A queued actor read is for this new visit alone.
+            drop(slot.take());
         }
+        let view = slot.get_or_insert_with(|| Self {
+            lease, receiver: open(), pending: None, notice: None,
+        });
+        view.lease = lease;
+        view
     }
 
     fn read(&self) -> PrefState {
@@ -610,13 +616,8 @@ pub(super) fn append(rows: &mut Vec<Row>, bp: &mut BigPicture, f: &mut Frame, ct
         rows.push(info(title, t!("Notifications unavailable")));
         return;
     };
-    if guard.as_ref().is_some_and(|view| !view.lease.continues(lease)) {
-        // Retire the receiver before requesting a new actor watch. Never
-        // carry a pending receipt across a new visit or family identity.
-        drop(guard.take());
-    }
-    let view = guard.get_or_insert_with(|| View::new(lease, &f.app.client));
-    view.lease = lease;
+    let view = View::for_lease(&mut guard, lease, ||
+        f.app.client.try_watch_notification_preferences(lease.scope.owner, lease.scope.epoch));
     if let Some(receipt) = view.take_receipt() {
         f.actions.push(Action::Toast(receipt.into()));
     }
@@ -857,6 +858,29 @@ mod tests {
         assert!(matrix_key(0, 3).is_none());
         assert!(Delivery::Feed.linked_feed(0x08));
         assert!(!Delivery::Feed.linked_feed(0x01));
+    }
+
+    #[test]
+    fn w53_delivery_new_visit_closes_old_watch_before_open_and_never_replays_notice() {
+        // The same mount/read/receipt path used by append(), with isolated
+        // channels rather than a real account. The actor tests own GET/SET.
+        let mut slot = None;
+        let scope = Scope { owner: 7, epoch: 4, visit: 19, viewport: egui::ViewportId::ROOT, family: None };
+        let first = Lease { scope, frame: 8, pass: 8 };
+        let (old, rx) = watch::channel(PrefState::Loading);
+        let previous = View::for_lease(&mut slot, first, || Some(rx));
+        previous.notice = Some(ViewNotice::Feedback("previous visit"));
+        let still_here = View::for_lease(&mut slot, first, || panic!("same visit reopened"));
+        assert!(still_here.notice.is_some());
+        let next = Lease { scope: Scope { visit: 20, ..scope }, frame: 9, pass: 9 };
+        let (fresh, rx) = watch::channel(PrefState::Loading);
+        let mounted = View::for_lease(&mut slot, next, || {
+            assert!(old.is_closed());
+            Some(rx)
+        });
+        old.send_replace(PrefState::Unavailable(PrefError::WriteUnconfirmed));
+        assert!(mounted.notice.is_none() && mounted.pending.is_none() && mounted.take_receipt().is_none());
+        assert!(matches!(mounted.read(), PrefState::Loading) && !fresh.is_closed());
     }
 
     #[test]
