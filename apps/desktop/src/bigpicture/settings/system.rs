@@ -4593,6 +4593,131 @@ mod w28_bluetooth_list_tests {
         assert_eq!(labels.iter().collect::<std::collections::BTreeSet<_>>().len(), labels.len());
     }
 
+    #[test]
+    fn w53_bt_scan_start_failure_survives_empty_probe_and_retires_exact_visit() {
+        use bluez_manager::{BluetoothScanSession, DiscoveryOutcome::*};
+        let ctx = egui::Context::default();
+        let scope = RadioSettingsVisit { page_epoch: 1, viewport: egui::ViewportId::ROOT,
+            owner: Some(7), login_epoch: 2, online: true };
+        let visit = observe_bt_device_visit_scope(&ctx, scope, true);
+        assert!(visit.is_some());
+        let empty = snapshot(vec![]);
+        let filtered = snapshot(vec![device("02:00:00:00:00:01", false, false)]);
+        for (outcome, reason) in [(StartRejected, BtScanStartFailure::Rejected),
+            (StartTimedOut, BtScanStartFailure::TimedOut)]
+        {
+            let scan = BluetoothScanSession::new_default();
+            let worker = scan.worker();
+            let started = Instant::now();
+            begin_bt_scan_feedback(&ctx, scope, visit, &worker);
+            assert_eq!(scan.status_at(started), DiscoveryStatus::Starting);
+            assert_eq!(observe_bt_scan_feedback(&ctx, scope, visit, Some(&worker),
+                Some(scan.status_at(started)), started), None);
+            assert_eq!(bluetooth_list_state(Some(&empty), true, Some(DiscoveryStatus::Starting)), Starting);
+            worker.finish(outcome); // Actual synthetic worker terminal receipt, no BlueZ call.
+            assert_eq!(observe_bt_scan_feedback(&ctx, scope, visit, Some(&worker),
+                Some(scan.status_at(started)), started), Some((reason, BT_SCAN_START_FEEDBACK_TTL)));
+            drop(scan);
+            let later = started + Duration::from_millis(5);
+            // An ordinary read-only probe can arrive after the scan handle is retired.
+            let current = observe_bt_scan_feedback(&ctx, scope, visit, None, None, later);
+            assert_eq!(current.map(|(value, _)| value), Some(reason));
+            for (probe, show_all) in [(Some(&empty), true), (Some(&empty), false), (Some(&filtered), false)] {
+                let state = bluetooth_list_state(probe, show_all, None);
+                for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                    let mut rows = probe_controls();
+                    let controls = rows.len();
+                    push_bt_list_and_scan_feedback(&mut rows, state, None, bt_scan_failure_row(state, Some(reason), lang));
+                    assert_eq!(rows.len(), controls + 1);
+                    assert!(matches!(rows.last(), Some(Row::Info { label, value })
+                        if label == i18n::tr_for_language(lang, "Scan for devices") && value == reason.text(lang)));
+                    assert!(rows.iter().any(|row| matches!(row, Row::Button { key, .. } if key == BT_REFRESH_KEY)));
+                    assert_ne!(Some(reason.text(lang)), bluetooth_empty_text(state));
+                }
+            }
+            assert!(bt_scan_failure_row(Unknown, Some(reason), i18n::Lang::English).is_some());
+            for state in [Blocked, PermissionDenied, Off, ControllerMissing, AdapterUnavailable] {
+                assert!(bt_scan_failure_row(state, Some(reason), i18n::Lang::English).is_none());
+            }
+            assert_eq!(observe_bt_scan_feedback(&ctx, scope, visit, None, None,
+                started + BT_SCAN_START_FEEDBACK_TTL), None);
+        }
+
+        // Replacement during Starting cannot turn the old worker into a new receipt.
+        let old = BluetoothScanSession::new_default();
+        begin_bt_scan_feedback(&ctx, scope, visit, &old.worker());
+        old.worker().finish(StartRejected);
+        let next = BluetoothScanSession::new_default();
+        let now = Instant::now();
+        assert_eq!(observe_bt_scan_feedback(&ctx, scope, visit, Some(&next.worker()),
+            Some(old.status_at(now)), now), None);
+        for outcome in [Cancelled, Ended] {
+            let next = BluetoothScanSession::new_default();
+            let worker = next.worker();
+            begin_bt_scan_feedback(&ctx, scope, visit, &worker);
+            if outcome == Cancelled { next.stop(); }
+            worker.finish(outcome);
+            assert_eq!(observe_bt_scan_feedback(&ctx, scope, visit, Some(&worker),
+                Some(next.status_at(now)), now), None);
+            let mut rows = Vec::new();
+            push_bt_list_and_scan_feedback(&mut rows, EmptyAll, None, None);
+            assert!(matches!(rows.as_slice(), [Row::Info {value, ..}]
+                if Some(value.as_str()) == bluetooth_empty_text(EmptyAll)));
+        }
+
+        begin_bt_scan_feedback(&ctx, scope, visit, &old.worker());
+        assert!(observe_bt_scan_feedback(&ctx, scope, visit, Some(&old.worker()),
+            Some(old.status_at(now)), now).is_some());
+        // The child/covered ROOT surface cannot borrow the old terminal receipt,
+        // and reopening the same page/owner after its retirement does not replay it.
+        let covered = observe_bt_device_visit_scope(&ctx, scope, false);
+        assert_eq!(observe_bt_scan_feedback(&ctx, scope, covered, None, None, now), None);
+        let returned = observe_bt_device_visit_scope(&ctx, scope, true);
+        assert_ne!(returned, visit);
+        assert_eq!(observe_bt_scan_feedback(&ctx, scope, returned, Some(&old.worker()),
+            Some(old.status_at(now)), now), None);
+    }
+
+    #[test]
+    fn w53_bt_scan_start_failure_paints_passive_en_and_zh_at_100_and_150_percent() {
+        fn has_value(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text == expected && !text.galley.elided,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_value(shape, expected)),
+                _ => false,
+            }
+        }
+        let ctx = egui::Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 400.0));
+        for (lang, expected) in [(i18n::Lang::English, "Bluetooth scan could not start."),
+            (i18n::Lang::SimplifiedChinese, "无法开始蓝牙扫描。")]
+        {
+            for scale in [1.0, 1.5] {
+                let row = bt_scan_failure_row(EmptyPaired, Some(BtScanStartFailure::Rejected), lang).unwrap();
+                let Row::Info { label, value } = row else { panic!("scan readout is not an action"); };
+                assert_eq!(value, expected);
+                let mut fits = false;
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    let width = 250.0;
+                    let inset = steam_skin_settings::settings_field_inset(width, scale);
+                    let inner = width - inset * 2.0;
+                    let title = SettingsPageLayout::layout_wrapped(ui.painter(), &label,
+                        w::font_semibold(16.0 * scale), egui::Color32::WHITE, inner, 4);
+                    let detail = SettingsPageLayout::layout_wrapped(ui.painter(), &value,
+                        w::font_semibold(15.0 * scale), egui::Color32::WHITE, inner, 4);
+                    let height = SettingsPageLayout::steam_wrapped_info_row_height(title.size().y, detail.size().y, scale);
+                    let rect = Rect::from_min_size(pos2(30.0, 50.0), vec2(width, height));
+                    fits = screen.contains_rect(rect) && detail.size().x <= inner + 1.0;
+                    steam_skin_settings::paint_wrapped_settings_info(ui.painter(), rect, inset, title, detail, scale);
+                });
+                textures.finish(&mut output);
+                assert!(fits);
+                assert!(output.shapes.iter().any(|shape| has_value(&shape.shape, expected)));
+            }
+        }
+    }
+
     fn probe_controls() -> Vec<Row> {
         vec![
             toggle_enabled("bt-power", "Bluetooth", "", false, false, act(|_, _, _| {})),
@@ -4761,6 +4886,120 @@ mod w28_bluetooth_list_tests {
             }
         }
     }
+}
+
+const BT_SCAN_START_FEEDBACK_TTL: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BtScanStartFailure { Rejected, TimedOut }
+
+impl BtScanStartFailure {
+    fn from_outcome(outcome: bluez_manager::DiscoveryOutcome) -> Option<Self> {
+        match outcome {
+            bluez_manager::DiscoveryOutcome::StartRejected => Some(Self::Rejected),
+            bluez_manager::DiscoveryOutcome::StartTimedOut => Some(Self::TimedOut),
+            _ => None,
+        }
+    }
+
+    fn text(self, lang: i18n::Lang) -> &'static str {
+        match self {
+            Self::Rejected => steam_system_text_for(lang, "Bluetooth scan could not start.",
+                "Impossible de lancer la recherche Bluetooth.", "No se pudo iniciar la búsqueda Bluetooth.",
+                "Не удалось запустить поиск Bluetooth.", "无法开始蓝牙扫描。"),
+            Self::TimedOut => i18n::tr_for_language(lang, "Bluetooth scan timed out"),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum BtScanStartFeedback {
+    Awaiting(std::sync::Weak<bluez_manager::BluetoothDiscovery>),
+    Failed { reason: BtScanStartFailure, observed_at: Instant },
+}
+
+#[derive(Clone)]
+struct BtScanFeedbackVisit {
+    scope: RadioSettingsVisit,
+    visit: u64,
+    state: BtScanStartFeedback,
+}
+
+fn bt_scan_feedback_key(ctx: &egui::Context) -> Id {
+    Id::unique(("bp-bt-scan-start-feedback", ctx.viewport_id()))
+}
+
+fn begin_bt_scan_feedback(ctx: &egui::Context, scope: RadioSettingsVisit, visit: Option<u64>,
+    worker: &std::sync::Arc<bluez_manager::BluetoothDiscovery>) {
+    let key = bt_scan_feedback_key(ctx);
+    ctx.data_mut(|data| {
+        data.remove::<BtScanFeedbackVisit>(key);
+        if let Some(visit) = visit {
+            data.insert_temp(key, BtScanFeedbackVisit {
+                scope, visit, state: BtScanStartFeedback::Awaiting(std::sync::Arc::downgrade(worker)),
+            });
+        }
+    });
+}
+
+fn observe_bt_scan_feedback(ctx: &egui::Context, scope: RadioSettingsVisit, visit: Option<u64>,
+    worker: Option<&std::sync::Arc<bluez_manager::BluetoothDiscovery>>,
+    status: Option<bluez_manager::DiscoveryStatus>, now: Instant)
+    -> Option<(BtScanStartFailure, Duration)>
+{
+    let key = bt_scan_feedback_key(ctx);
+    ctx.data_mut(|data| {
+        let mut feedback = data.get_temp::<BtScanFeedbackVisit>(key)?;
+        if feedback.scope != scope || Some(feedback.visit) != visit {
+            data.remove::<BtScanFeedbackVisit>(key);
+            return None;
+        }
+        match feedback.state {
+            BtScanStartFeedback::Awaiting(ref expected)
+                if worker.is_some_and(|current| expected.as_ptr() == std::sync::Arc::as_ptr(current)) =>
+            {
+                let Some(bluez_manager::DiscoveryStatus::Terminal(outcome)) = status else { return None; };
+                if let Some(reason) = BtScanStartFailure::from_outcome(outcome) {
+                    feedback.state = BtScanStartFeedback::Failed { reason, observed_at: now };
+                    data.insert_temp(key, feedback);
+                    return Some((reason, BT_SCAN_START_FEEDBACK_TTL));
+                }
+            }
+            BtScanStartFeedback::Failed { reason, observed_at } if worker.is_none() => {
+                if let Some(left) = now.checked_duration_since(observed_at)
+                    .and_then(|age| BT_SCAN_START_FEEDBACK_TTL.checked_sub(age)).filter(|left| !left.is_zero()) {
+                    return Some((reason, left));
+                }
+            }
+            _ => {}
+        }
+        data.remove::<BtScanFeedbackVisit>(key);
+        None
+    })
+}
+
+fn bt_scan_failure_row(state: BluetoothListState, reason: Option<BtScanStartFailure>,
+    lang: i18n::Lang) -> Option<Row>
+{
+    // The independent probe may still be checking after the worker exits.
+    // Keep that Unknown status, but do not outrank known permission, block,
+    // power or service failures.
+    if state.recovery_only() && state != BluetoothListState::Unknown { return None; }
+    Some(Row::Info { label: i18n::tr_for_language(lang, "Scan for devices").into(), value: reason?.text(lang).into() })
+}
+
+fn push_bt_list_and_scan_feedback(out: &mut Vec<Row>, state: BluetoothListState,
+    detached: Option<Row>, failure: Option<Row>) {
+    if let Some(row) = failure {
+        out.push(row);
+        // A current failed search is not a successful empty search. Keep
+        // independent pair/connect feedback and never add an action for this.
+        if matches!(state, BluetoothListState::Filtered | BluetoothListState::EmptyPaired | BluetoothListState::EmptyAll) {
+            out.extend(detached);
+            return;
+        }
+    }
+    push_bt_list_feedback(out, state, detached);
 }
 
 fn scan_notice(outcome: bluez_manager::DiscoveryOutcome) -> Option<String> {
@@ -8004,6 +8243,14 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let now = Instant::now();
     use bluez_manager::DiscoveryStatus;
     let mut scan = bp.settings.bt_scan.as_ref().map(|s| s.status_at(now));
+    let (scan_start_failure, scan_feedback_left) = {
+        let worker = bp.settings.bt_scan.as_ref().map(|session| session.worker());
+        // Observe the exact admitted worker before its terminal branch retires
+        // the handle. Ordinary inventory is not a discovery receipt.
+        observe_bt_scan_feedback(ctx, scope, body_visit, worker.as_ref(), scan, now)
+            .map_or((None, None), |(reason, left)| (Some(reason), Some(left)))
+    };
+    if let Some(left) = scan_feedback_left { ctx.request_repaint_after(left); }
     if let Some(DiscoveryStatus::Terminal(outcome)) = scan {
         // This is the result of the currently held generation only. Drop any
         // snapshots queued before its terminal event, never after other scans.
@@ -8146,6 +8393,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                         let Some(origin) = current_scan_click(sample_at, scan_origin, bp.settings.bt_cache.as_ref()) else { return; };
                         let session = bluez_manager::BluetoothScanSession::new_default();
                         let worker = session.worker();
+                        begin_bt_scan_feedback(ctx, scope, body_visit, &worker);
                         bp.settings.bt_scan = Some(session);
                         start_bluetooth_scan(f, ctx.clone(), worker, origin);
                     }
@@ -8162,6 +8410,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
     let detached = bt_detached_feedback_row(
         attempt.as_deref(), scope, body_visit, &snap, actual_show_all, feedback_now, poll_ttl,
     );
+    let scan_failure = bt_scan_failure_row(list_state, scan_start_failure, i18n::language());
     if steam_launcher {
         out.insert(1, toggle_enabled("bt-show-all", t!("Show all devices"), "", show_all,
             snap.available && adapter.powered && !bt_radio_blocked(&snap), act(move |_, _, ctx| {
@@ -8172,6 +8421,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
                 }
             })));
         if project_bluetooth_recovery_rows(&mut out, list_state, scan, quiet_off) {
+            out.extend(scan_failure);
             out.extend(detached);
             if bluetooth_quiet_off_rows(&out) {
                 retire_hidden_bluetooth_overview_focus(bp);
@@ -8184,7 +8434,7 @@ pub(super) fn bluetooth_rows(bp: &mut BigPicture, f: &mut Frame, ctx: &egui::Con
         }
     }
     if scan_handle_is_rendered(&out, scan_key) { visit.rows.push(BtPresentedRow::Scan(scan_key)); }
-    push_bt_list_feedback(&mut out, list_state, detached);
+    push_bt_list_and_scan_feedback(&mut out, list_state, detached, scan_failure);
     if list_state == BluetoothListState::Visible {
         let mut previous_group = None;
         for dev in bt_grouped_devices(&snap.devices, actual_show_all).into_iter().flatten() {
