@@ -406,16 +406,16 @@ impl MicrophoneReadout {
 }
 
 
-fn mic_caption_galley(painter: &egui::Painter, label: &str, width: f32, scale: f32) -> std::sync::Arc<egui::Galley> {
+fn mic_caption_galley(painter: &egui::Painter, label: &str, width: f32, scale: f32, max_rows: usize) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(label.to_owned(), ui::widgets::font_medium(16.0 * scale),
         SteamSkinPalette::steam_deck_dark().text_secondary, width.max(1.0));
-    job.wrap.max_rows = 2;
+    job.wrap.max_rows = max_rows;
     job.wrap.break_anywhere = true;
     painter.layout_job(job)
 }
 
-fn paint_mic_caption(rows: &mut DrawerRows<'_>, label: &str) {
-    let galley = mic_caption_galley(rows.ui.painter(), label, rows.span.span(), rows.s);
+fn paint_media_caption(rows: &mut DrawerRows<'_>, label: &str, max_rows: usize) {
+    let galley = mic_caption_galley(rows.ui.painter(), label, rows.span.span(), rows.s, max_rows);
     let rect = rows.next_rect((galley.size().y / rows.s + 5.0).max(26.0));
     let painter = rows.ui.painter().with_clip_rect(rows.clip.intersect(rect));
     painter.galley(rect.left_top() - galley.rect.min.to_vec2(), galley,
@@ -472,6 +472,17 @@ fn party_readout_row(rows: &mut DrawerRows<'_>, name: &str, activity: &str, soun
     p.galley(at + egui::vec2(status_x, status_y) - status.rect.min.to_vec2(), status, activity_color);
 }
 
+fn paint_playback_caption(rows: &mut DrawerRows<'_>, fallback: &str,
+    playback: Option<&(String, Option<String>, Option<&'static str>)>) {
+    qa_caption(rows, playback.map_or(fallback, |(label, _, _)| label.as_str()));
+    if let Some((_, _, Some(notice))) = playback {
+        // A switch failure is not a lost speaker or an input failure. Keep
+        // the actual playback label and show a passive, direction-tagged note
+        // after the actionable rows.
+        paint_media_caption(rows, &format!("{}: {notice}", t!("Speakers or headphones")), 4);
+    }
+}
+
 fn paint_call(
     rows: &mut DrawerRows<'_>, gestures: &mut Gestures, owner: Id,
     scope: VoiceCallScope, state: &State,
@@ -506,7 +517,7 @@ fn paint_call(
         qa_caption(rows, &name);
     }
     let mic = MicrophoneReadout::read(state, scope, media.as_ref().map(|m| m.local_talking()))?;
-    let party_media = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, scope));
+    let playback = media.as_ref().and_then(|_| crate::bigpicture::screens::qam_party_media(state, scope));
     let mute = action_row(rows, gestures, owner, Action::Mute(scope),
         t!("Microphone mute"), mic.row_label(), true, presented, can_act);
     let leave = action_row(rows, gestures, owner, Action::Leave(scope),
@@ -515,9 +526,9 @@ fn paint_call(
     // Status comes after the safety rows so a device loss/recovery
     // cannot shift the Leave hit target under an active gesture.
     if let Some(status) = feedback { qa_caption(rows, status.label); }
-    if let Some(status) = mic.secondary_label() { paint_mic_caption(rows, status); }
+    if let Some(status) = mic.secondary_label() { paint_media_caption(rows, status, 2); }
     if !leave_pending && let Some(status) = fallback_sound_caption(current.deaf, media.is_some()) {
-        paint_mic_caption(rows, status);
+        paint_media_caption(rows, status, 2);
     }
     // Leave stays above optional media details even at 150% and after
     // room retirement. Navigation uses the existing QAM return owner;
@@ -529,15 +540,16 @@ fn paint_call(
                 t!("People in voice chat"), "", true, presented, can_act)
         } else { None };
         if let Some(media) = media.as_ref() {
-            let output = party_media.map_or_else(|| media.playback_label(), |(output, _)| output);
-            qa_caption(rows, &output);
+            paint_playback_caption(rows, &media.playback_label(), playback.as_ref());
             for person in media.party_roster(state, scope) {
                 party_readout_row(rows, &person.name, person.activity, person.sound_off);
             }
         }
         open
     } else {
-        if let Some(media) = media { qa_caption(rows, &media.playback_label()); }
+        if let Some(media) = media {
+            paint_playback_caption(rows, &media.playback_label(), playback.as_ref());
+        }
         None
     };
     mute.or(leave).or(party)
@@ -599,6 +611,121 @@ mod tests {
         });
         s.voice_call_scope = Some(scope);
         scope
+    }
+
+    #[test]
+    fn w53_m33v_qam_keeps_live_playback_and_reports_scoped_output_switch_failure() {
+        use model::voice::{VoiceSettingsReceipt, VoiceSettingsTicket};
+        const CHILD: &str = "AURORA_M33V_QAM_OUTPUT_NOTICE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::w53_m33v_qam_keeps_live_playback_and_reports_scoped_output_switch_failure");
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("M33V_QAM_OUTPUT_OK"), "{out:?}");
+            return;
+        }
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            i18n::set_language(lang);
+            for scale in [1.0, 1.5] {
+                for is_room in [false, true] {
+                    let (mut state, room) = party_fixture();
+                    let scope = if is_room { room } else {
+                        let peer = state.voice.call.as_ref().unwrap().people[0].steam_id;
+                        state.friends.insert(peer, Relationship::Friend);
+                        let scope = VoiceCallScope { target: CallTarget::Friend(peer), ..room };
+                        state.voice_call_scope = Some(scope);
+                        state.voice.call.as_mut().unwrap().target = scope.target;
+                        state.voice_settings.readback.output_device.verified_route =
+                            Some((scope, "synthetic-out".into()));
+                        scope
+                    };
+                    state.voice_settings.output = Some("synthetic-out".into());
+                    let ctx = egui::Context::default();
+                    ui::install_fonts(&ctx);
+                    let mut textures = FrameTextures::default();
+                    let bounds = Rect::from_min_size(pos2(0., 0.), vec2(400., 800.));
+                    let theme = super::super::Theme::default();
+                    let mut gestures = Gestures::default();
+                    let mut focus = crate::bigpicture::focus::Focus::default();
+                    let mut frame = |state: &State, scope, live_room, leave| {
+                        let mut result = None;
+                        let mut out = ctx.run_ui(RawInput { screen_rect: Some(bounds), focused: true,
+                            ..Default::default() }, |ui| {
+                            focus.begin(ui, None, false);
+                            focus.current = Some(Action::Mute(scope).id());
+                            let mut rows = DrawerRows { ui, focus: &mut focus, theme: &theme, clip: bounds,
+                                span: egui::Rangef::new(24., 370.), y: 20., s: scale, active: true,
+                                place: crate::bigpicture::focus::Place::Page, open_style: true };
+                            result = paint_call(&mut rows, &mut gestures, Id::new("m33v-output"),
+                                scope, state, |_, _, _| live_room, leave, true, true, true);
+                        });
+                        textures.finish(&mut out);
+                        assert!(result.is_none(), "passive labels cannot produce an action");
+                        assert_eq!(focus.current, Some(Action::Mute(scope).id()));
+                        let mut lines = Vec::new();
+                        fn read(shape: &egui::Shape, lines: &mut Vec<(String, f32)>) {
+                            match shape {
+                                egui::Shape::Text(t) => lines.push((t.galley.job.text.clone(), t.pos.y)),
+                                egui::Shape::Vec(shapes) => for shape in shapes { read(shape, lines); },
+                                _ => {}
+                            }
+                        }
+                        for shape in &out.shapes { read(&shape.shape, &mut lines); }
+                        lines
+                    };
+                    let failure = t!("Device or stream unavailable. Kept the previous setting.");
+                    let has = |lines: &[(String, f32)], label: &str| lines.iter()
+                        .any(|(text, _)| text.to_uppercase().contains(&label.to_uppercase()));
+                    let leave_position = |lines: &[(String, f32)]| lines.iter().find_map(|(text, y)|
+                        (text == t!("Leave voice chat")).then_some(*y)).unwrap();
+                    let failure_ticket = VoiceSettingsTicket { session: scope.session, call: Some(scope),
+                        revision: state.voice_settings.readback.revision, request: 4 };
+                    state.voice_settings.readback.output_device.pending =
+                        Some((failure_ticket, Some("replacement".into())));
+                    let pending = frame(&state, scope, true, None);
+                    assert!(has(&pending, t!("Pending")) && !has(&pending, failure));
+                    state.voice_settings.readback.output_device.pending = None;
+                    let receipt = VoiceSettingsReceipt { ticket: failure_ticket,
+                        change: VoiceSettingsChange::Output(Some("replacement".into())),
+                        outcome: VoiceSettingsOutcome::Unavailable };
+                    state.voice_settings.readback.output_device.receipt = Some(receipt.clone());
+                    let failed = frame(&state, scope, true, None);
+                    assert!(has(&failed, failure) && has(&failed, &format!("{}: {}", t!("Speakers or headphones"), t!("On"))));
+                    assert_eq!(leave_position(&failed), leave_position(&pending));
+                    assert!(!has(&failed, t!("Speakers unavailable")) && !has(&failed, "replacement"));
+                    state.voice_settings.output_volume = 0.0;
+                    let silent = frame(&state, scope, true, None);
+                    assert!(has(&silent, failure) && has(&silent, "0%"));
+                    state.voice.call.as_mut().unwrap().deaf = true;
+                    let deaf = frame(&state, scope, true, None);
+                    assert!(has(&deaf, failure) && has(&deaf, t!("Sound off")));
+                    state.voice.call.as_mut().unwrap().deaf = false;
+                    state.voice_settings.output_volume = 1.0;
+                    state.voice.call.as_mut().unwrap().speaker_problem = Some("synthetic fault".into());
+                    let lost = frame(&state, scope, true, None);
+                    assert!(has(&lost, t!("Speakers unavailable")) && has(&lost, failure));
+                    state.voice.call.as_mut().unwrap().speaker_problem = None;
+
+                    let newer = VoiceSettingsTicket { request: 5, ..failure_ticket };
+                    state.voice_settings.readback.output_device.pending = Some((newer, None));
+                    assert!(!has(&frame(&state, scope, true, None), failure));
+                    state.voice_settings.readback.output_device.pending = None;
+                    state.voice_settings.readback.output_device.receipt = Some(VoiceSettingsReceipt {
+                        ticket: newer, outcome: VoiceSettingsOutcome::Applied, ..receipt.clone()
+                    });
+                    assert!(!has(&frame(&state, scope, true, None), failure));
+                    state.voice_settings.readback.output_device.receipt = Some(receipt);
+                    if is_room { assert!(!has(&frame(&state, scope, false, None), failure)); }
+                    assert!(!has(&frame(&state, scope, true,
+                        Some(leave_label(LeaveStatus::ProcessedLocally, 1., 2.))), failure));
+                    let next = VoiceCallScope { generation: scope.generation + 1, ..scope };
+                    state.voice_call_scope = Some(next);
+                    assert!(!has(&frame(&state, next, true, None), failure));
+                }
+            }
+        }
+        println!("M33V_QAM_OUTPUT_OK");
     }
 
     #[test]
@@ -1005,7 +1132,7 @@ mod tests {
         for scale in [1.0, 1.5] {
             let mut out = ctx.run_ui(RawInput::default(), |ui| {
                 for text in [t!("Microphone unavailable"), t!("Push to talk"), t!("Not confirmed")] {
-                    let galley = mic_caption_galley(ui.painter(), text, 310.0, scale);
+                    let galley = mic_caption_galley(ui.painter(), text, 310.0, scale, 2);
                     assert!(galley.size().x <= 310.1);
                     assert!(!galley.elided);
                     assert!(galley.rows.len() <= 2);
@@ -1051,7 +1178,7 @@ mod tests {
         assert_eq!(media(&s, scope).unwrap().1, None, "ambiguous duplicate is not a speaker");
         s.voice.call.as_mut().unwrap().people = vec![peer];
         s.voice.call.as_mut().unwrap().deaf = true;
-        assert_eq!(media(&s, scope), Some((t!("Sound off").to_owned(), None)));
+        assert_eq!(media(&s, scope), Some((t!("Sound off").to_owned(), None, None)));
         s.voice.call.as_mut().unwrap().deaf = false;
         let new_target = CallTarget::Room {group: 20, room: 32};
         let next = VoiceCallScope { generation: 11, target: new_target, ..scope };
