@@ -107,6 +107,7 @@
             Moving(Option<(u64, u64)>),
             Updating(Option<(u64, u64)>),
             Verifying(Option<(u64, u64)>),
+            ScopedVerifyBlocked(&'static str),
             BackingUp(Option<(u64, u64)>),
             Restoring(Option<(u64, u64)>),
             Launching,
@@ -122,6 +123,7 @@
                     Self::Moving(_) => Some(t!("Moving game…")),
                     Self::Updating(_) => Some(if online { t!("Downloading") } else { t!("Offline") }),
                     Self::Verifying(_) => Some(t!("Verifying files…")),
+                    Self::ScopedVerifyBlocked(reason) => Some(reason),
                     Self::BackingUp(_) | Self::Restoring(_) | Self::Launching | Self::Busy => Some(t!("Busy")),
                 }
             }
@@ -141,7 +143,7 @@
                     Self::Updating(bytes) => Some(format_bytes(if online { t!("Downloading") } else { t!("Offline") }, bytes)),
                     Self::Verifying(bytes) => Some(format_bytes(t!("Verifying files…"), bytes)),
                     Self::BackingUp(bytes) | Self::Restoring(bytes) => Some(format_bytes(t!("Busy"), bytes)),
-                    Self::Idle | Self::Launching | Self::Busy => None,
+                    Self::Idle | Self::Launching | Self::Busy | Self::ScopedVerifyBlocked(_) => None,
                 }
             }
         }
@@ -152,7 +154,7 @@
             download: Option<&model::DownloadStatus>,
             queued: bool,
             held: bool,
-            verifying_scoped: bool,
+            scoped_verify_reason: Option<&'static str>,
             backing_up: Option<&client::state::TransferProgress>,
             restoring: Option<&client::state::RestoreProgress>,
             launching: bool,
@@ -161,7 +163,7 @@
             let bytes = |done: u64, total: u64| (total > 0).then_some((done.min(total), total));
             if uninstalling { return InstalledWorkState::Uninstalling; }
             if let Some(m) = moving { return InstalledWorkState::Moving(bytes(m.done_bytes, m.total_bytes)); }
-            if verifying_scoped { return InstalledWorkState::Verifying(None); }
+            if let Some(reason) = scoped_verify_reason { return InstalledWorkState::ScopedVerifyBlocked(reason); }
             if let Some(d) = download {
                 if d.phase == model::DownloadPhase::Verifying {
                     let (done, total) = d.shown();
@@ -294,6 +296,18 @@
         ) -> Option<Id> {
             (scale.is_finite() && scale > 0.0 && pixels_per_point.is_finite() && pixels_per_point > 0.0)
                 .then(|| inventory.with((locale, scale.to_bits(), pixels_per_point.to_bits(), connection)))
+        }
+
+        // The stacked action uses the same unelided text lane for disabled
+        // reasons and title/caption, including long other-copy explanations.
+        fn installed_action_text_galley(p: &egui::Painter, text: &str, font: egui::FontId, lane: f32)
+            -> std::sync::Arc<egui::Galley>
+        {
+            let mut job = egui::text::LayoutJob::simple(
+                text.to_owned(), font, Color32::PLACEHOLDER, lane.max(1.0),
+            );
+            job.wrap.break_anywhere = true;
+            p.layout_job(job)
         }
 
         // The native integrity status and the cross-platform Browse receipt
@@ -747,10 +761,10 @@
                 || f.app.state.integrity_verifies.get(&id).is_some_and(|snap|
                     snap.ticket.matches_context(f.app.state.steam_id, f.app.state.launch_epoch) && snap.phase.active()));
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-            let scoped_other_copy_active = scoped_blocking
-                && scoped.as_ref().is_none_or(|row| !row.has_job)
-                && installed.as_ref().is_some_and(|g|
-                    manage::install::properties_integrity_other_copy_active(bp, f, g));
+            let scoped_other_copy = if scoped_blocking && !running && f.app.state.launching != Some(id) {
+                installed.as_ref().zip(scoped.as_ref()).and_then(|(g, row)|
+                    manage::install::properties_integrity_other_copy_activity(bp, f, g, row))
+            } else { None };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             let scoped_review = (transfer_state == manage::PropertiesTransferState::Idle)
                 .then(|| installed.as_ref().and_then(|g|
@@ -776,14 +790,9 @@
                         if fill.is_positive() { p.rect_filled(fill, paint::radius(2.0*s), SpPalette::PLAY_GREEN); }
                         *y = track.bottom()+12.0*s;
                     }
-                } else if let Some(status) = crate::builtin::downloads::installed_verify_other_copy_label(
-                    scoped_other_copy_active, scoped.as_ref().is_some_and(|row| row.has_job), i18n::language())
-                {
-                    let p = ui.painter().with_clip_rect(clip);
-                    let galley = installed_verify_status_galley(&p, status, width, s);
-                    *y = paint::line_galley(&p, pos2(left, *y + 4.0*s), Align2::LEFT_TOP,
-                        status, galley, SpPalette::HIGH_EMPHASIS).bottom() + 8.0*s;
                 }
+                // Other-copy contention appears solely as the disabled action's
+                // grey reason, never as a selected-copy readout or progress bar.
             };
             #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
             if !scoped_blocking
@@ -1119,6 +1128,34 @@
 
         #[cfg(test)]
         #[test]
+        fn m34e_installed_scoped_block_reason_has_no_progress_and_wraps() {
+            let reason = t!("Another installation copy is waiting for verification acceptance.", @lang i18n::Lang::English);
+            let blocked = installed_work_state(false, None, None, false, false, Some(reason), None, None, false, false);
+            assert!(blocked.active() && blocked.conflicting());
+            assert_eq!(blocked.reason(true), Some(reason));
+            assert_eq!(blocked.reason(false), Some(reason));
+            assert!(blocked.progress_readout(true).is_none(), "another copy owns all progress");
+            assert_ne!(blocked.reason(true), Some(t!("Verifying files…")));
+            for scale in [1.42_f32, 1.5] {
+                let ctx = egui::Context::default();
+                let mut textures = crate::test_textures::FrameTextures::default();
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+                let mut seen = Vec::new();
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    for label in [reason, "另一份安装副本正在等待验证请求被受理。",
+                        "Otra copia de la instalación está esperando que se acepte la solicitud de verificación."] {
+                        let lane = 140.0*scale;
+                        let g = installed_action_text_galley(ui.painter(), label, w::font(SpTypography::FIELD_DESC*scale), lane);
+                        seen.push((g.text() == label, !g.elided, g.size().x <= lane+1.0, g.rows.len()>1));
+                    }
+                });
+                textures.finish(&mut out);
+                assert_eq!(seen, vec![(true, true, true, true); 3]);
+            }
+        }
+
+        #[cfg(test)]
+        #[test]
         fn w52_installed_local_state_fallbacks_and_duplicate_action_guard() {
             let move_half = client::state::TransferProgress { done_bytes: 512, total_bytes: 1024 };
             let move_unknown = client::state::TransferProgress { done_bytes: 0, total_bytes: 0 };
@@ -1134,12 +1171,12 @@
             verifying.disk_done = 400;
             verifying.disk_total = 800;
 
-            let uninst = installed_work_state(true, Some(&move_half), Some(&dl), true, true, true, None, None, true, true);
+            let uninst = installed_work_state(true, Some(&move_half), Some(&dl), true, true, Some(t!("Verifying files…")), None, None, true, true);
             assert_eq!(uninst, InstalledWorkState::Uninstalling);
             assert!(uninst.active() && uninst.conflicting());
             assert_eq!(uninst.reason(true), Some(t!("Uninstalling…")));
 
-            let moving = installed_work_state(false, Some(&move_half), Some(&dl), false, false, false, None, None, false, true);
+            let moving = installed_work_state(false, Some(&move_half), Some(&dl), false, false, None, None, None, false, true);
             assert_eq!(moving, InstalledWorkState::Moving(Some((512, 1024))));
             assert!(moving.conflicting());
             assert_eq!(moving.reason(true), Some(t!("Moving game…")));
@@ -1147,37 +1184,37 @@
             assert!(msg.contains(t!("Moving game…")) && msg.contains("50%"));
             assert!((frac.unwrap() - 0.5).abs() < 0.01);
 
-            let moving_unknown = installed_work_state(false, Some(&move_unknown), None, false, false, false, None, None, false, false);
+            let moving_unknown = installed_work_state(false, Some(&move_unknown), None, false, false, None, None, None, false, false);
             assert_eq!(moving_unknown, InstalledWorkState::Moving(None));
             let (msg, frac) = moving_unknown.progress_readout(true).unwrap();
             assert_eq!(msg, t!("Moving game…"));
             assert!(frac.is_none());
 
-            let updating = installed_work_state(false, None, Some(&dl), false, false, false, None, None, false, false);
+            let updating = installed_work_state(false, None, Some(&dl), false, false, None, None, None, false, false);
             assert_eq!(updating, InstalledWorkState::Updating(Some((300, 1000))));
             assert_eq!(updating.reason(true), Some(t!("Downloading")));
             assert_eq!(updating.reason(false), Some(t!("Offline")));
             let (offline_msg, offline_frac) = updating.progress_readout(false).unwrap();
             assert!(offline_msg.contains(t!("Offline")) && offline_frac.is_some());
 
-            let queued = installed_work_state(false, None, None, true, false, false, None, None, false, false);
+            let queued = installed_work_state(false, None, None, true, false, None, None, None, false, false);
             assert_eq!(queued, InstalledWorkState::Updating(None));
             assert_eq!(queued.reason(false), Some(t!("Offline")));
 
-            let verify = installed_work_state(false, None, Some(&verifying), false, false, false, None, None, false, false);
+            let verify = installed_work_state(false, None, Some(&verifying), false, false, None, None, None, false, false);
             assert_eq!(verify, InstalledWorkState::Verifying(Some((400, 800))));
             assert_eq!(verify.reason(false), Some(t!("Verifying files…")));
             assert!((verify.progress_readout(false).unwrap().1.unwrap() - 0.5).abs() < 0.01);
 
-            let restoring = installed_work_state(false, None, None, false, false, false, None, Some(&restore), false, false);
+            let restoring = installed_work_state(false, None, None, false, false, None, None, Some(&restore), false, false);
             assert_eq!(restoring, InstalledWorkState::Restoring(Some((250, 1000))));
             assert!(restoring.conflicting());
 
-            let launching = installed_work_state(false, None, None, false, false, false, None, None, true, false);
+            let launching = installed_work_state(false, None, None, false, false, None, None, None, true, false);
             assert_eq!(launching, InstalledWorkState::Launching);
             assert!(launching.active() && !launching.conflicting());
 
-            let idle = installed_work_state(false, None, None, false, false, false, None, None, false, false);
+            let idle = installed_work_state(false, None, None, false, false, None, None, None, false, false);
             assert_eq!(idle, InstalledWorkState::Idle);
             assert!(!idle.active() && idle.reason(true).is_none() && idle.progress_readout(true).is_none());
 
@@ -1471,16 +1508,17 @@
         }
 
         #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        let verifying_scoped = scoped_blocking;
+        let scoped_verify_reason = scoped_blocking.then(||
+            manage::install::properties_integrity_block_reason(scoped.as_ref(), scoped_other_copy, i18n::language()));
         #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
-        let verifying_scoped = false;
+        let scoped_verify_reason = None;
         let work_state = installed_work_state(
             snap.uninstalling,
             f.app.state.moving.get(&id),
             f.app.state.downloads.get(&id),
             f.app.state.download_queue.contains(&id),
             f.app.state.download_held(id),
-            verifying_scoped,
+            scoped_verify_reason,
             f.app.state.backing_up.get(&id),
             f.app.state.restoring.as_ref().filter(|job| job.app_id == id),
             launch_pending || f.app.state.launching == Some(id),
@@ -1858,13 +1896,8 @@
                     return (hit && installed_action_visible(target, clip), target);
                 }
 
-                let layout = |text: &str, font: egui::FontId, lane: f32| {
-                    let mut job = egui::text::LayoutJob::simple(
-                        text.to_owned(), font, Color32::PLACEHOLDER, lane.max(1.0),
-                    );
-                    job.wrap.break_anywhere = true;
-                    p.layout_job(job)
-                };
+                let layout = |text: &str, font: egui::FontId, lane: f32|
+                    installed_action_text_galley(p, text, font, lane);
                 let title_g = layout(title, font.clone(), inner);
                 let reason_g = disabled.map(|reason| layout(reason, desc, inner));
                 let button_pad_x = (8.0 * s).min(inner * 0.12);
@@ -2109,7 +2142,7 @@
                     else if scan_pending { t!("Scan requested") }
                     else if running { t!("Available when no game is running") }
                     else if let Some(status) = verify_pending { status }
-                    else if scoped_other_copy_active { t!("Another installation copy is being verified.") }
+                    else if let Some(other) = scoped_other_copy { other.label(i18n::language()) }
                     else if scoped_blocking || op_busy || conflicting_work { work_reason.unwrap_or_else(|| t!("Busy")) }
                     else if !signed_in { t!("Sign in") }
                     else { t!("Unavailable") }
