@@ -3711,6 +3711,16 @@ mod tests {
         cache.test_seed_disk(&b_shared_cold_url, &b_png);
         cache.test_seed_disk(&b_shared_sized_url, &b_png);
 
+        // The test harness drives the secondary viewport manually. egui still
+        // needs its parent to declare it on every ROOT pass, including the
+        // one which unmounts Home. Recreating the child would schedule an
+        // immediate initial repaint and mask the pending decode deadline.
+        let secondary = std::cell::Cell::new(None::<egui::ViewportId>);
+        let retain_secondary = |ui: &mut egui::Ui| {
+            if let Some(id) = secondary.get() {
+                ui.ctx().show_viewport_deferred(id, Default::default(), |_, _| {});
+            }
+        };
         let mut backdrop = None;
         let run_home = |textures: &mut crate::test_textures::FrameTextures,
                         backdrop: &mut Option<String>,
@@ -3722,6 +3732,7 @@ mod tests {
          -> W53HomeFrame {
             let mut meshes = Vec::new();
             let mut out = ctx.run_ui(make_raw(egui::ViewportId::ROOT, at), |ui| {
+                retain_secondary(ui);
                 ui.set_clip_rect(rect);
                 let mut shapes = Vec::new();
                 let uri = paint(
@@ -4101,6 +4112,8 @@ mod tests {
 
         // ---------- Stage C: Secondary viewport already has a visible watch + Home unmount ----------
         let other_vp = egui::ViewportId::from_hash_of(("w53-secondary-watch", lang.code(), scale.to_bits()));
+        ctx.set_embed_viewports(false);
+        secondary.set(Some(other_vp));
         for step in 0..3 {
             let mut out = ctx.run_ui(make_raw(other_vp, 166.0 + 0.01 * f64::from(step)), |_| {});
             textures.finish(&mut out);
@@ -4147,6 +4160,8 @@ mod tests {
         // C1: Secondary viewport watches cold bytes -> Home warms -> Home unmounts -> only other_vp wakes.
         let _ = mount_static_a(&mut textures, &mut backdrop, 170.0, 3, &mut queue);
         assert!(poll_other_vp(&mut textures, &b_shared_cold_uri, 222.0).0.is_none());
+        let cold_pass = ctx.cumulative_pass_nr_for(other_vp);
+        assert!(cold_pass >= 4, "ROOT must preserve the warmed child");
         assert!(cache.test_is_pending(&b_shared_cold_url));
         assert_eq!(cache.test_waiter_count(&b_shared_cold_url), 1);
         assert_eq!(cache.test_admitted_in_flight(), 1);
@@ -4158,8 +4173,9 @@ mod tests {
         assert_eq!(cache.test_admitted_in_flight(), 1, "shared warm must not duplicate bytes task");
         assert_eq!(cache.test_waiter_count(&b_shared_cold_url), 1, "warm must not add ROOT waiter");
         // Unmount Home on ROOT without forgetting other_vp's canonical key.
-        let mut unmount_c1 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 222.06), |_| {});
+        let mut unmount_c1 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 222.06), retain_secondary);
         textures.finish(&mut unmount_c1);
+        assert_eq!(ctx.cumulative_pass_nr_for(other_vp), cold_pass);
         backdrop = None;
         assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
         assert!(cache.test_is_pending(&b_shared_cold_url), "Home leave must not forget shared bytes key");
@@ -4177,7 +4193,8 @@ mod tests {
         assert_eq!(sized.test_queued_jobs(), 1);
         let (c1_pending, _, c1_delay) = poll_other_vp(&mut textures, &b_shared_cold_uri, 222.075);
         assert!(c1_pending.is_none());
-        assert!(c1_delay > Duration::ZERO && c1_delay <= Duration::from_millis(325));
+        assert!(c1_delay > Duration::ZERO && c1_delay <= Duration::from_millis(325),
+            "cold join deadline {c1_delay:?}, scale={scale}");
         assert_eq!(sized.test_queued_jobs(), 1);
         let _ = take_wakes();
         assert!(sized.test_run_next_job(&mut queue));
@@ -4198,6 +4215,7 @@ mod tests {
         assert!(c2_delay > Duration::ZERO && c2_delay <= Duration::from_millis(325));
         assert_eq!(sized.test_queued_jobs(), 1);
         assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1));
+        let sized_pass = ctx.cumulative_pass_nr_for(other_vp);
         let root_warm_c2 = run_home(
             &mut textures, &mut backdrop, &[card_a.clone(), card_b_shared_sized.clone()],
             Some(0), 282.05, true, 4,
@@ -4205,8 +4223,9 @@ mod tests {
         assert_eq!(root_warm_c2.delay, Duration::MAX);
         assert_eq!(sized.test_queued_jobs(), 1, "shared warm must not duplicate decode job");
         assert_eq!(sized.test_pending_waiters(&b_shared_sized_uri), Some(1), "warm must not add ROOT waiter");
-        let mut unmount_c2 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 282.06), |_| {});
+        let mut unmount_c2 = ctx.run_ui(make_raw(egui::ViewportId::ROOT, 282.06), retain_secondary);
         textures.finish(&mut unmount_c2);
+        assert_eq!(ctx.cumulative_pass_nr_for(other_vp), sized_pass);
         backdrop = None;
         assert!(ctx.data(|d| d.get_temp::<Scene>(key())).is_none());
         assert!(sized.test_has_entry(&b_shared_sized_uri), "Home leave must not forget shared sized key");
@@ -4222,6 +4241,7 @@ mod tests {
         let (c2_ready, c2_uploaded, _) = poll_other_vp(&mut textures, &b_shared_sized_uri, 282.07);
         assert_eq!(c2_uploaded.iter().filter(|u| *u == &b_shared_sized_uri).count(), 1);
         assert!(w53_pixel_matches(c2_ready.expect("secondary viewport drew shared B").1, B_RGB));
+        secondary.set(None);
 
         // ---------- Stage D: Localized ?aurora_art= alias warm-only vs visible join ----------
         let loc_warm_url = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/53010/zh/library_hero.jpg?aurora_art=schinese,en/library_hero.jpg";
