@@ -5819,6 +5819,7 @@ struct SteamCompatScope {
     // None denotes a metadata-only app, never an unverified installed copy.
     copy: Option<(std::path::PathBuf, client::CloudReportSource)>,
     global_proton: Option<String>,
+    show_all: Option<bool>,
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -5861,6 +5862,14 @@ impl SteamCompatVisit {
         }
         (changed, input_ready)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn observed_compat_show_all(app: &crate::app::SteamApp) -> Option<bool> {
+    let value=app.compatibility_show_all();
+    #[cfg(test)]
+    let value=value.or_else(||app.properties_compatibility_fixture_show_all());
+    value
 }
 
 fn compat_picker_block(eligible: bool, busy: bool) -> Option<&'static str> {
@@ -11548,8 +11557,11 @@ fn draw_properties_inner(
             Some(SteamCompatScope { owner, epoch, app: id,
                 visit: (bp.page_focus_epoch, bp.page_since.to_bits()), copy,
                 global_proton: client::proton_override(),
+                show_all: observed_compat_show_all(f.app),
             })
         });
+    #[cfg(target_os = "linux")]
+    let compat_show_all=compat_scope.as_ref().and_then(|scope|scope.show_all);
     #[cfg(target_os = "linux")]
     let compat_eligible = compat_scope.is_some();
     #[cfg(not(target_os = "linux"))]
@@ -11596,7 +11608,7 @@ fn draw_properties_inner(
             && sheet.owner == f.app.state.steam_id && sheet.properties_generation == compat_visit.generation
             && sheet.path.as_deref() == installed.as_ref().map(|g| g.install_dir.as_path())
             && bp.manage.property_tab == GamePropertiesTab::Compatibility && live_scope.is_some()
-            && sheet.preferences_current();
+            && sheet.preferences_current() && sheet.visible_policy_current(compat_show_all);
         let can_replay = same_parent && replay_parent_ink(ui, live_scope, orig_view, orig_s);
         if can_replay && let Some(app) = owned.as_ref()
             && let Some(scope) = live_scope
@@ -11664,7 +11676,7 @@ fn draw_properties_inner(
                             // installation. Compare it before showing retained focus;
                             // the activation path still rechecks independently.
                             refresh_steam_compat_display(ui, bp, sheet.owner, id);
-                            let mut fresh = manage::gap5_tool_choices(bp, sheet.owner, id, installed.as_ref(), app, true);
+                            let mut fresh = manage::gap5_tool_choices(bp, sheet.owner, id, installed.as_ref(), app, sheet.show_all());
                             fresh.properties_generation = compat_visit.generation;
                             if !sheet.selection_still_eligible(&fresh, Some(choice))
                                 || fresh.work(Some(choice), &f.app.state).blocks_choice()
@@ -11718,15 +11730,17 @@ fn draw_properties_inner(
                     // one checked write with the registration shown at open.
                     let choice = sheet.options[i].0.as_deref();
                     refresh_steam_compat_display(ui, bp, sheet.owner, id);
-                    let mut fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,true);
+                    let mut fresh = manage::gap5_tool_choices(bp,sheet.owner,id,installed.as_ref(),app,sheet.show_all());
                     fresh.properties_generation = compat_visit.generation;
-                    if sheet.selection_still_eligible(&fresh, choice)
+                    if sheet.visible_policy_current(observed_compat_show_all(f.app))
+                        && sheet.selection_still_eligible(&fresh, choice)
                         && (choice.is_none() || !fresh.work(choice, &f.app.state).blocks_choice())
                     {
                         let scope_is_current = || compat_scope.as_ref().is_some_and(|scope| {
                             scope.app == id && scope.owner == f.app.state.steam_id
                                 && scope.epoch == f.app.state.launch_epoch
                                 && scope.global_proton == client::proton_override()
+                                && sheet.visible_policy_current(observed_compat_show_all(f.app))
                                 && scope.copy.as_ref().is_none_or(|(_, copy)| copy.still_current())
                         });
                         match client::runtime_config::set_compat_tool_if_current_with_registration(
@@ -11760,6 +11774,7 @@ fn draw_properties_inner(
         // current parent, instead of targeting a blocked or foreign opener.
         bp.focus.current = Some(bp.manage.property_tab.id());
         bp.focus.take_press();
+        bp.focus.retire_drawer_pointer_for_repaint();
         bp.focus.set_first_page_entry(false);
         retired_dropdown = true;
         ui.ctx().request_repaint();
@@ -13840,10 +13855,7 @@ fn draw_properties_inner(
             {
                 // The filter belongs to the local preferences, not to this
                 // game's visit/sheet. An unknown scope never borrows its value.
-                let show_all = compat_scope.as_ref().and_then(|_| f.app.compatibility_show_all());
-                #[cfg(test)]
-                let show_all = show_all.or_else(|| compat_scope.as_ref().and_then(|_|
-                    f.app.properties_compatibility_fixture_show_all()));
+                let show_all = compat_show_all;
                 let selection = owned.as_ref().zip(compat_scope.as_ref()).map(|(app, scope)| {
                     cached_steam_compat_selection(ui, bp, scope, installed.as_ref(), app)
                 });
@@ -13882,14 +13894,15 @@ fn draw_properties_inner(
                     s,
                 );
                 y = next_y;
-                if outcome.open_tool_picker
+                if outcome.open_tool_picker && !retired_dropdown
                     && compat_input_ready
+                    && let Some(show_all)=show_all
                     && let Some(scope) = live_properties_dropdown_scope(bp, ui, id, dropdown_owner, has_inline_confirm)
                     && let Some(app) = owned.as_ref()
                 {
                     refresh_steam_compat_display(ui, bp, f.app.state.steam_id, id);
                     let mut sheet = manage::gap5_tool_choices(
-                        bp, f.app.state.steam_id, id, installed.as_ref(), app, show_all.unwrap_or(false),
+                        bp, f.app.state.steam_id, id, installed.as_ref(), app, show_all,
                     );
                     sheet.properties_generation = compat_visit.generation;
                     let back = PropertiesPickerReturn::capture(bp, ui.ctx(), scope, f.app.state.launch_epoch, opener);
@@ -13897,7 +13910,7 @@ fn draw_properties_inner(
                     bp.manage.gap5_tools = Some(sheet);
                     ui.ctx().request_repaint();
                 }
-                if outcome.toggled_show_all && compat_input_ready && let Some(show_all) = show_all {
+                if outcome.toggled_show_all && !retired_dropdown && compat_input_ready && let Some(show_all) = show_all {
                     if f.app.commit_compatibility_show_all(show_all).is_err() {
                         f.actions.push(extensions::Action::Toast(
                             t!("Could not save settings.").into(),
@@ -15989,6 +16002,12 @@ mod tests {
         run_properties_frames_fixture(PropertiesFixture::RailRefresh);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn m35g_compat_catalog_policy_retires_real_properties_picker() {
+        run_properties_frames_fixture(PropertiesFixture::CompatCatalog);
+    }
+
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum PropertiesFixture {
         General,
@@ -15997,6 +16016,7 @@ mod tests {
         DlcReflow,
         RailRefresh,
         BetaVisit,
+        CompatCatalog,
     }
 
     fn run_properties_frames_fixture(case: PropertiesFixture) {
@@ -16013,6 +16033,7 @@ mod tests {
                 PropertiesFixture::Overlay => "m34q_overlay_general_readback_real_page",
                 PropertiesFixture::General => "wave7_draw_properties_multiframe",
                 PropertiesFixture::BetaVisit => "m32h_beta_private_presentation_lease_multiframe",
+                PropertiesFixture::CompatCatalog => "m35g_compat_catalog_policy_retires_real_properties_picker",
             };
             let test = format!("{module}::{fixture}");
             let mut command = std::process::Command::new(std::env::current_exe().unwrap());
@@ -16158,7 +16179,7 @@ mod tests {
                 println!("{DONE}");
                 return;
             }
-            if installed && !cloud_only && case != PropertiesFixture::Overlay { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
+            if installed && !cloud_only && case != PropertiesFixture::Overlay && case != PropertiesFixture::CompatCatalog { wave21b_review_and_shortcut_cancel(&mut app, id, &move_dest); }
             let mut bp = BigPicture::default();
             let skin = crate::bigpicture::steam_skin_switch::ActiveSkin::SteamGameMode;
             ctx.data_mut(|d| d.insert_temp(Id::unique("aurora_active_skin"), skin));
@@ -16178,6 +16199,55 @@ mod tests {
             );
             let mut scene = PropertiesFrames { ctx: &ctx, app: &mut app, bp, id, scroll: Scroller::default(), last_labels: Vec::new(), visible_labels: Vec::new() };
 
+            #[cfg(target_os = "linux")]
+            if case == PropertiesFixture::CompatCatalog {
+                let compat=GamePropertiesTab::Compatibility;
+                let opener=Id::unique(("bp-manage-compat-tool",id));
+                for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+                    crate::builtin::with_language(lang,||for (mode,text,size) in [
+                        (ViewScalePreference::Auto{restore:1.0},100,vec2(1280.,720.)),
+                        (ViewScalePreference::Manual(1.5),150,vec2(960.,720.))] {
+                        scene.bp.settings.set_accessibility_for_test(crate::bigpicture::system::accessibility::AccessibilityConfig {
+                            ui_view_scale:Some(mode),ui_text_scale_pct:text,..Default::default()});
+                        scene.bp.manage.property_tab=compat;scene.bp.focus=Focus::default();scene.bp.focus.current=Some(compat.id());
+                        scene.scroll=Scroller::default();
+                        for _ in 0..3 {scene.frame_on(None,false,0,size);}
+                        scene.bp.focus.current=Some(opener);
+                        for _ in 0..2 {scene.frame_on(None,false,0,size);}
+                        scene.frame_on(None,true,0,size);
+                        let shown=scene.bp.manage.gap5_tools.as_ref().expect("real scoped Compatibility picker opened");
+                        assert!(!shown.show_all()&&shown.visible_policy_current(Some(false)));
+                        let generation=shown.properties_generation;
+                        let before=shown.current.clone();
+                        scene.frame_on(None,false,0,size);
+                        // An already opened sheet projected with a different filter
+                        // must retire before any old input can reach the save path.
+                        // Build it through the real catalog function using the isolated
+                        // app's synthetic metadata/install only; never change settings.
+                        let owned=scene.app.state.apps.as_ref().unwrap().get(&id).unwrap().clone();
+                        let installed=scene.app.local.games.iter().find(|g|g.app_id==id).cloned();
+                        let mut different=manage::gap5_tool_choices(&mut scene.bp,scene.app.state.steam_id,id,installed.as_ref(),&owned,true);
+                        different.properties_generation=generation;different.armed=true;
+                        assert!(different.show_all()&&!different.visible_policy_current(Some(false)));
+                        scene.bp.manage.gap5_tools=Some(different);
+                        scene.frame_on(None,true,0,size);
+                        assert!(scene.bp.manage.gap5_tools.is_none());
+                        assert_eq!(client::runtime_config::get(id).compat_tool,before);
+                        assert_eq!(observed_compat_show_all(scene.app),Some(false));
+                        for _ in 0..3 {scene.frame_on(None,false,0,size);}
+                        scene.bp.focus.current=Some(opener);
+                        for _ in 0..2 {scene.frame_on(None,false,0,size);}
+                        scene.frame_on(None,true,0,size);
+                        assert!(scene.bp.manage.gap5_tools.as_ref().is_some_and(|s|!s.show_all()));
+                        assert!(dismiss_compat_picker_on_back(&mut scene.bp,scene.ctx,Some(scene.app.state.steam_id)));
+                        assert!(scene.bp.manage.gap5_tools.is_none());
+                        assert_eq!(client::runtime_config::get(id).compat_tool,before);
+                        scene.frame_on(None,false,0,size);
+                    });
+                }
+                println!("{DONE}");
+                return;
+            }
             if case == PropertiesFixture::Overlay {
                 scene.exercise_general_overlay_readback();
                 println!("{DONE}");
@@ -19174,7 +19244,7 @@ mod tests {
 
     #[test]
     fn w41_shared_compatibility_filter_does_not_let_a_new_visit_inherit_a_gesture() {
-        let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None, global_proton: None };
+        let first = SteamCompatScope { owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None, global_proton: None, show_all:Some(false) };
         let mut view = SteamCompatVisit::default();
         assert_eq!(view.update(Some(first.clone()), 1, true, false, false), (true, false));
         let original = view.generation;
@@ -19194,7 +19264,7 @@ mod tests {
     fn w52_game_compat_inherited_retires_old_scope_and_held_edges() {
         let first = SteamCompatScope {
             owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: None,
-            global_proton: Some("fixture-tool-a".into()),
+            global_proton: Some("fixture-tool-a".into()), show_all:Some(false),
         };
         for updated in [
             SteamCompatScope { owner: 9, ..first.clone() },
@@ -19203,6 +19273,8 @@ mod tests {
             SteamCompatScope { visit: (2, 3), ..first.clone() },
             SteamCompatScope { global_proton: Some("fixture-tool-b".into()), ..first.clone() },
             SteamCompatScope { global_proton: None, ..first.clone() },
+            SteamCompatScope { show_all: Some(true), ..first.clone() },
+            SteamCompatScope { show_all: None, ..first.clone() },
         ] {
             let mut visit = SteamCompatVisit::default();
             assert_eq!(visit.update(Some(first.clone()), 1, true, false, false), (true, false));
@@ -19238,7 +19310,7 @@ mod tests {
         };
         let first = SteamCompatScope {
             owner: 7, epoch: 3, app: 42, visit: (1, 2), copy: fixture_copy(a.path()),
-            global_proton: Some("fixture-tool-a".into()),
+            global_proton: Some("fixture-tool-a".into()), show_all:Some(false),
         };
         let second = SteamCompatScope { copy: fixture_copy(b.path()), ..first.clone() };
         let mut view = SteamCompatVisit::default();

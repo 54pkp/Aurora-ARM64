@@ -1975,6 +1975,8 @@ pub(crate) struct Gap5Tools {
 pub(crate) struct Gap5Catalog {
     windows: bool,
     observed: bool,
+    // The policy used to project this exact visible label and registration list.
+    show_all: bool,
     global: Option<String>,
     default: Option<client::runtime_config::CompatToolRegistration>,
     missing_runtime_entries: std::collections::HashSet<AppId>,
@@ -2088,20 +2090,35 @@ impl Gap5Tools {
         })
     }
 
-    /// A named row cannot inherit an earlier gesture merely by keeping its
-    /// key and label when the registered target is replaced.
-    pub(crate) fn selection_still_eligible(&self, fresh: &Self, key: Option<&str>) -> bool {
+    pub(crate) fn show_all(&self) -> bool { self.catalog.show_all }
+
+    pub(crate) fn visible_policy_current(&self, observed: Option<bool>) -> bool {
+        observed == Some(self.show_all())
+    }
+
+    // This is only the presentation/scope half of the selection proof. It
+    // never authorizes a named tool without the live registration below.
+    fn same_visible_selection(&self, fresh: &Self, key: Option<&str>) -> bool {
         let shown = self.options.iter().find(|(value, _)| value.as_deref() == key);
         let live = fresh.options.iter().find(|(value, _)| value.as_deref() == key);
         self.owner == fresh.owner && self.id == fresh.id && self.path == fresh.path
             && self.properties_generation == fresh.properties_generation
             && self.current == fresh.current && self.catalog.global == fresh.catalog.global
+            && self.show_all() == fresh.show_all()
             && shown.is_some() && shown == live
+    }
+
+    /// A named row cannot inherit an earlier gesture merely by keeping its
+    /// key and label when the registered target is replaced.
+    pub(crate) fn selection_still_eligible(&self, fresh: &Self, key: Option<&str>) -> bool {
+        self.same_visible_selection(fresh,key)
             && if key == Some(client::DEFAULT_PROTON) {
-                self.catalog.default.as_ref().is_some_and(|stamp| fresh.catalog.default.as_ref() == Some(stamp))
+                self.catalog.observed && fresh.catalog.observed
+                    && self.catalog.default.as_ref().is_some_and(|stamp| fresh.catalog.default.as_ref() == Some(stamp))
             } else {
                 !client::runtime_config::requires_compat_tool_registration(key)
-                    || self.registration(key).is_some_and(|stamp| fresh.registration(key) == Some(stamp))
+                    || (self.catalog.observed && fresh.catalog.observed
+                        && self.registration(key).is_some_and(|stamp| fresh.registration(key) == Some(stamp)))
             }
     }
 }
@@ -2223,6 +2240,45 @@ fn gap5_duplicate_label_fixture(long: &str) -> Vec<client::runtime_config::Disco
     ]
 }
 
+#[test]
+fn m35g_compat_same_visible_catalog_preserves_exact_label_gate_without_faking_registration() {
+    let tools=gap5_duplicate_label_fixture("Fixture runtime");
+    let a=Some("fixture-z");let b=Some("fixture-a");
+    let without_hidden:Vec<_>=tools.iter().filter(|tool|tool.name!="fixture-a").cloned().collect();
+    let make=|tools:&[client::runtime_config::DiscoveredTool],show_all,observed| {
+        let options=gap5_project_tool_labels(runtime_ui::tool_choices(false,true,None,tools).into_iter()
+            .filter(|opt|gap5_option_is_listed(opt,None,show_all)).collect());
+        Gap5Tools { owner:7,id:42,path:Some(PathBuf::from("fixture/game")),current:None,properties_generation:9,
+            initial_index:0,options,registrations:Vec::new(),armed:true,
+            catalog:Gap5Catalog{show_all,observed,..Gap5Catalog::default()} }
+    };
+    let shown=make(&without_hidden,false,true);
+    let arrived=make(&tools,false,true);
+    let wide=make(&tools,true,true);
+    assert!(shown.visible_policy_current(Some(false))&&!shown.visible_policy_current(Some(true))&&!shown.visible_policy_current(None));
+    assert!(shown.same_visible_selection(&arrived,a),"hidden B arrival must not change the visible A label witness");
+    assert!(arrived.same_visible_selection(&shown,a),"hidden B departure likewise");
+    assert!(!arrived.same_visible_selection(&arrived,b),"hidden B is not a selectable row");
+    assert!(!shown.same_visible_selection(&wide,a),"different Show All policy cannot revive a previous gesture");
+    let a_label=wide.options.iter().find(|(key,_)|key.as_deref()==a).unwrap().1.as_str();
+    let b_label=wide.options.iter().find(|(key,_)|key.as_deref()==b).unwrap().1.as_str();
+    assert_ne!(a_label,b_label);assert!(a_label.contains("Same display")&&b_label.contains("Same display"));
+    assert!(wide.same_visible_selection(&make(&tools,true,true),a));
+    let removed:Vec<_>=tools.iter().filter(|tool|tool.name!="fixture-z").cloned().collect();
+    assert!(!shown.same_visible_selection(&make(&removed,false,true),a));
+    let mut different=make(&tools,false,true);different.owner+=1;
+    assert!(!shown.same_visible_selection(&different,a));different.owner=shown.owner;different.id+=1;
+    assert!(!shown.same_visible_selection(&different,a));different.id=shown.id;different.properties_generation+=1;
+    assert!(!shown.same_visible_selection(&different,a));different.properties_generation=shown.properties_generation;different.path=None;
+    assert!(!shown.same_visible_selection(&different,a));
+    // The permission boundary is intentionally not a fake registration stamp.
+    // A same-caption observation alone must never admit an actual named write.
+    assert!(!shown.selection_still_eligible(&arrived,a));
+    assert!(!shown.selection_still_eligible(&make(&tools,false,false),a));
+    assert!(!wide.selection_still_eligible(&wide,b));
+    assert!(shown.selection_still_eligible(&arrived,None));
+    assert!(!shown.selection_still_eligible(&wide,None));
+}
 #[test]
 fn w53_compat_duplicate_labels_show_all_keeps_keys_and_order() {
     let long = "ARM64 \u{517c}\u{5bb9}\u{5de5}\u{5177} ".repeat(12);
@@ -2391,7 +2447,7 @@ pub(crate) fn gap5_tool_choices(bp: &mut BigPicture, owner: model::SteamId, id: 
     );
     Gap5Tools { owner, id, path: installed.map(|g| g.install_dir.clone()), current,
         properties_generation: 0, options, registrations: visible_registrations,
-        catalog: Gap5Catalog { windows, observed, global, default, missing_runtime_entries },
+        catalog: Gap5Catalog { windows, observed, show_all, global, default, missing_runtime_entries },
         armed: false, initial_index }
 }
 
