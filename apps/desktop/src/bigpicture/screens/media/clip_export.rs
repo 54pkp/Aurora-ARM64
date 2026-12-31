@@ -1517,16 +1517,68 @@ mod tests {
         Box::write(Box::<BigPicture>::new_uninit(), BigPicture::default())
     }
 
-    // The prior boxing patch removed the long-lived stack owners but left
-    // the by-value constructor results and several phase-local return slots
-    // nested inside the same debug replay closure. Keep those lifetimes in
-    // independent non-inlined calls, and move the constructed value into the
-    // already allocated box (no raw/uninitialized field access).
+    // Allocate the unpolled generator separately from the call that drives it.
+    // The actual host/page lives across the await, in the pinned allocation.
+    // Replay borrows that slot. The real constructors may still have internal
+    // by-value temporaries; the fixed stage markers bracket those calls.
     #[inline(never)]
-    fn m37n_clip_case_view(app: &SteamApp, owner: u64, login: u64, visit: u64, game: AppId,
-        orig_stamp: FileStamp, other_stamp: FileStamp, text_scale_pct: u8) -> Box<BigPicture>
+    fn m39a_clip_frame_storage<T>(
+        make: impl FnOnce() -> T,
+        visit: impl FnOnce(&mut T),
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = ()>>> {
+        Box::pin(async move {
+            let mut fixture = make();
+            std::future::ready(()).await;
+            visit(&mut fixture);
+        })
+    }
+
+    #[inline(never)]
+    fn m39a_with_clip_fixture<T>(make: impl FnOnce() -> T, visit: impl FnOnce(&mut T)) {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let mut storage = m39a_clip_frame_storage(make, visit);
+        // The only await is ready. No executor, worker thread, or stack override.
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+    }
+
+    #[test]
+    fn w53_m39a_clip_fixture_borrows_pinned_storage_on_the_test_thread() {
+        use std::cell::Cell;
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let thread = std::thread::current().id();
+        let host_address = Cell::new(0usize);
+        let page_count = Cell::new(0usize);
+        let mut storage = m39a_clip_frame_storage(|| [0u8; 8192], |host| {
+            assert_eq!(std::thread::current().id(), thread);
+            host_address.set(host.as_ptr() as usize);
+            for case in [1u8, 2] {
+                m39a_with_clip_fixture(|| [0u8; 4096], |page| {
+                    assert_eq!(std::thread::current().id(), thread);
+                    assert_eq!(host[0], case - 1); // same host across fresh pages
+                    assert_eq!(page[0], 0);
+                    page[0] = case;
+                    host[0] = page[0];
+                    page_count.set(page_count.get() + 1);
+                });
+            }
+        });
+        let generator = storage.as_ref().get_ref();
+        let start = std::ptr::from_ref(generator) as usize;
+        let end = start + std::mem::size_of_val(generator);
+        assert!(storage.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_ready());
+        assert_eq!(page_count.get(), 2);
+        // A temporary owner on the poller's stack cannot satisfy this test.
+        assert!(host_address.get() >= start && host_address.get() + 8192 <= end);
+    }
+
+    #[inline(never)]
+    fn m39a_prepare_clip_view(bp: &mut BigPicture, app: &SteamApp, owner: u64, login: u64,
+        visit: u64, game: AppId, orig_stamp: FileStamp, other_stamp: FileStamp, text_scale_pct: u8)
     {
-        let mut bp = boxed_clip_view();
         let mut acc = crate::bigpicture::system::accessibility::AccessibilityConfig::default();
         acc.ui_text_scale_pct = text_scale_pct;
         bp.settings.set_accessibility_for_test(acc);
@@ -1557,7 +1609,6 @@ mod tests {
             inspected: Some(orig_stamp),
             selected_id: Some(FileIdentity(1, 2)),
         });
-        bp
     }
 
     #[inline(never)]
@@ -1797,6 +1848,20 @@ mod tests {
         ui::install_fonts(&ctx);
         crate::bigpicture::paint::set_reduced_motion_ctx(&ctx, false);
 
+        eprintln!("[clip-stack] host:begin");
+        m39a_with_clip_fixture(
+            || SteamApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None),
+            |app| {
+                eprintln!("[clip-stack] host:ready");
+                m39a_clip_replay(&ctx, &mut textures, app);
+            },
+        );
+    }
+
+    #[inline(never)]
+    fn m39a_clip_replay(ctx: &egui::Context, textures: &mut crate::test_textures::FrameTextures,
+        app: &mut SteamApp)
+    {
         let owner = 76561197960265729_u64;
         let login = 8_u64;
         let visit = 9_u64;
@@ -1805,7 +1870,6 @@ mod tests {
         let orig_stamp = FileStamp(1, 2, 1024, 4, 5, (6, 7));
         let replaced_stamp = FileStamp(1, 2, 2048, 4, 6, (6, 8));
         let other_stamp = FileStamp(1, 3, 4096, 4, 7, (6, 9));
-        let mut app = boxed_clip_app(&ctx);
         app.demo = false;
         app.state.phase = client::state::Phase::LoggedIn;
         app.state.steam_id = owner;
@@ -1817,15 +1881,24 @@ mod tests {
         for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
             for text_scale_pct in [100_u8, 150_u8] {
                 crate::builtin::with_language(lang, || {
-                    let mut bp = m37n_clip_case_view(&app, owner, login, visit, game,
-                        orig_stamp, other_stamp, text_scale_pct);
-                    let mut step = |bp: &mut BigPicture, app: &mut SteamApp| {
-                        m37n_clip_frame(&ctx, &mut textures, bp, app, game, area, &mut now)
-                    };
-                    m37n_clip_claimed(&mut bp, &mut app, game, visit, replaced_stamp, &mut instance, &mut step);
-                    m37n_clip_unclaimed(&mut bp, &mut app, game, visit, orig_stamp, replaced_stamp, &mut instance, &mut step);
-                    m37n_clip_presented(&mut bp, &mut app, game, visit, orig_stamp, replaced_stamp, &mut instance, &mut step);
-                    m37n_clip_switched(&mut bp, &mut app, game, visit, orig_stamp, other_stamp, &mut instance, &mut step);
+                    eprintln!("[clip-stack] page:begin");
+                    m39a_with_clip_fixture(BigPicture::default, |bp| {
+                        eprintln!("[clip-stack] page:ready");
+                        m39a_prepare_clip_view(bp, app, owner, login, visit, game,
+                            orig_stamp, other_stamp, text_scale_pct);
+                        let mut first = true;
+                        let mut step = |bp: &mut BigPicture, app: &mut SteamApp| {
+                            let mark = std::mem::take(&mut first);
+                            if mark { eprintln!("[clip-stack] first-frame:begin"); }
+                            let handled = m37n_clip_frame(ctx, textures, bp, app, game, area, &mut now);
+                            if mark { eprintln!("[clip-stack] first-frame:finished"); }
+                            handled
+                        };
+                        m37n_clip_claimed(bp, app, game, visit, replaced_stamp, &mut instance, &mut step);
+                        m37n_clip_unclaimed(bp, app, game, visit, orig_stamp, replaced_stamp, &mut instance, &mut step);
+                        m37n_clip_presented(bp, app, game, visit, orig_stamp, replaced_stamp, &mut instance, &mut step);
+                        m37n_clip_switched(bp, app, game, visit, orig_stamp, other_stamp, &mut instance, &mut step);
+                    });
                 });
             }
         }
