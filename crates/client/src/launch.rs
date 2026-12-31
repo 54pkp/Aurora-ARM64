@@ -3199,11 +3199,25 @@ impl LaunchArgs {
 
     /// Validate local draft text without opening any file or starting a process.
     pub fn validate_shortcut_properties(exe: &str, start_dir: &str, args: &str) -> Result<(), String> {
-        if exe.contains('\0') || start_dir.contains('\0') {
-            return Err("Invalid shortcut path".into());
-        }
+        Self::validate_shortcut_target(exe)?;
+        Self::validate_shortcut_start_dir(start_dir)?;
+        Self::validate_shortcut_launch_options(args)
+    }
+
+    /// Separate pure validation entry points let Properties identify the input
+    /// without parsing diagnostics or disclosing the player's text.
+    pub fn validate_shortcut_target(exe: &str) -> Result<(), String> {
+        if exe.contains('\0') { return Err("Invalid shortcut path".into()); }
         if shortcut_path_text(exe)?.trim().is_empty() { return Err("Invalid shortcut executable".into()); }
-        shortcut_path_text(start_dir)?;
+        Ok(())
+    }
+
+    pub fn validate_shortcut_start_dir(start_dir: &str) -> Result<(), String> {
+        if start_dir.contains('\0') { return Err("Invalid shortcut path".into()); }
+        shortcut_path_text(start_dir).map(|_| ())
+    }
+
+    pub fn validate_shortcut_launch_options(args: &str) -> Result<(), String> {
         validate_shortcut_args(args)
     }
 

@@ -1721,6 +1721,58 @@ mod shortcut_cover_override_json {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutPropertyField { Name, Target, StartIn, LaunchOptions }
+
+impl ShortcutPropertyField {
+    pub(crate) fn message(self, lang: i18n::Lang) -> &'static str {
+        match (self, lang == i18n::Lang::SimplifiedChinese) {
+            (Self::Name, false) => "Name: enter a name.",
+            (Self::Name, true) => "名称：请输入名称。",
+            (Self::Target, false) => "Target: enter a valid program path.",
+            (Self::Target, true) => "目标：请输入有效的程序路径。",
+            (Self::StartIn, false) => "Start in: check the directory path and its quotes.",
+            (Self::StartIn, true) => "起始目录：请检查目录路径和引号。",
+            (Self::LaunchOptions, false) => "Launch Options: check the text and close any open quotes.",
+            (Self::LaunchOptions, true) => "启动选项：请检查文本并补全引号。",
+        }
+    }
+
+    pub(crate) fn slot(self) -> usize {
+        match self { Self::Name => 0, Self::Target => 1, Self::StartIn => 2, Self::LaunchOptions => 3 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShortcutPropertySaveError {
+    Field(ShortcutPropertyField),
+    Other(&'static str),
+}
+
+impl From<&'static str> for ShortcutPropertySaveError {
+    fn from(message: &'static str) -> Self { Self::Other(message) }
+}
+
+impl ShortcutPropertySaveError {
+    fn message(self) -> &'static str {
+        match self { Self::Field(field) => field.message(i18n::language()), Self::Other(message) => message }
+    }
+}
+
+impl ShortcutPropertyValues {
+    // This is syntax only: neither drafts nor diagnostics touch a path, parse
+    // a command for execution, or normalise the player's stored literals.
+    pub(crate) fn validate_text_fields(&self) -> Result<(), ShortcutPropertyField> {
+        use ShortcutPropertyField::*;
+        if self.name.trim().is_empty() { return Err(Name); }
+        client::LaunchArgs::validate_shortcut_target(Library::shortcut_property_launch_path(&self.exe))
+            .map_err(|_| Target)?;
+        client::LaunchArgs::validate_shortcut_start_dir(Library::shortcut_property_launch_path(&self.start_dir))
+            .map_err(|_| StartIn)?;
+        client::LaunchArgs::validate_shortcut_launch_options(&self.args).map_err(|_| LaunchOptions)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShortcutPropertyDraft {
     pub(crate) owner: SteamId,
@@ -9035,12 +9087,22 @@ impl Library {
         values: ShortcutPropertyValues,
         active_catalog: Option<&[(Option<String>, String)]>,
     ) -> Result<egui::Id, &'static str> {
+        self.commit_shortcut_properties_reviewed(expected, values, active_catalog)
+            .map_err(ShortcutPropertySaveError::message)
+    }
+
+    pub(crate) fn commit_shortcut_properties_reviewed(
+        &mut self,
+        expected: &ShortcutPropertyDraft,
+        values: ShortcutPropertyValues,
+        active_catalog: Option<&[(Option<String>, String)]>,
+    ) -> Result<egui::Id, ShortcutPropertySaveError> {
         // Most unit projections intentionally avoid touching any store. The native
         // re-entry regression opts into the real writer using its own private fixture.
         #[cfg(test)]
         let isolated = self.shortcut_cover_store_fixture.as_ref().and_then(|p| p.parent())
             .map(|root| root.join("properties"));
-        self.commit_shortcut_properties_with_catalog(expected, values, active_catalog, |before, after| {
+        self.commit_shortcut_properties_reviewed_with(expected, values, active_catalog, |before, after| {
             #[cfg(not(test))]
             before.commit(&client::store::config_dir(), after).map_err(|_| "Could not save shortcut properties.")?;
             #[cfg(test)]
@@ -9060,18 +9122,28 @@ impl Library {
         self.commit_shortcut_properties_with_catalog(expected, values, catalog.as_deref(), persist)
     }
 
+    #[cfg(test)]
     fn commit_shortcut_properties_with_catalog(&mut self, expected: &ShortcutPropertyDraft,
-        mut values: ShortcutPropertyValues,
+        values: ShortcutPropertyValues,
         active_catalog: Option<&[(Option<String>, String)]>,
         persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
     ) -> Result<egui::Id, &'static str> {
+        self.commit_shortcut_properties_reviewed_with(expected, values, active_catalog, persist)
+            .map_err(ShortcutPropertySaveError::message)
+    }
+
+    fn commit_shortcut_properties_reviewed_with(&mut self, expected: &ShortcutPropertyDraft,
+        mut values: ShortcutPropertyValues,
+        active_catalog: Option<&[(Option<String>, String)]>,
+        persist: impl FnOnce(&ShortcutPropertyBook, &ShortcutPropertyBook) -> Result<(), &'static str>,
+    ) -> Result<egui::Id, ShortcutPropertySaveError> {
         if self.shortcut_property_draft(expected.owner, expected.key).as_ref() != Some(expected) {
-            return Err(t!("No matching games"));
+            return Err(t!("No matching games").into());
         }
         if expected.plugin {
             if values.name != expected.values.name || values.exe != expected.values.exe
                 || values.start_dir != expected.values.start_dir || values.args != expected.values.args {
-                return Err(t!("No matching games"));
+                return Err(t!("No matching games").into());
             }
         } else {
             // Persist the explicitly reviewed literal metadata, never the
@@ -9080,30 +9152,25 @@ impl Library {
             if [&values.name, &values.exe, &values.start_dir, &values.args].into_iter()
                 .zip([&expected.values.name, &expected.values.exe, &expected.values.start_dir, &expected.values.args])
                 .any(|(value, old)| value != old && value.chars().count() > 4096) {
-                return Err(t!("Character limit"));
+                return Err(t!("Character limit").into());
             }
             // Validate through the very same historical single-quote adapter
             // that the resolved shortcut uses; the existing parser handles
             // double quotes, empty and malformed paths and launch options.
-            if values.name.trim().is_empty() || values.exe.trim().is_empty()
-                || client::LaunchArgs::validate_shortcut_properties(
-                    Self::shortcut_property_launch_path(&values.exe),
-                    Self::shortcut_property_launch_path(&values.start_dir), &values.args).is_err() {
-                return Err(t!("Choose a program and enter a name."));
-            }
+            values.validate_text_fields().map_err(ShortcutPropertySaveError::Field)?;
         }
         // Only verify pin shape and exact active-catalog membership when the
         // compatibility pin is actually changing. An existing unavailable stored
         // pin must survive unrelated text or cover edits untouched.
         if values.pin != expected.values.pin {
             if values.pin.as_ref().is_some_and(|pin| !valid_shortcut_pin_shape(pin)) {
-                return Err(t!("No matching games"));
+                return Err(t!("No matching games").into());
             }
             let Some(catalog) = active_catalog else {
-                return Err(t!("No matching games"));
+                return Err(t!("No matching games").into());
             };
             if !catalog.iter().any(|(pin, _)| pin == &values.pin) {
-                return Err(t!("No matching games"));
+                return Err(t!("No matching games").into());
             }
         }
         if values.cover != expected.values.cover {
@@ -9119,7 +9186,7 @@ impl Library {
                 .map(|record| record.anchors.clone()).unwrap_or_default()
         };
         if !anchors.contains(&expected.fingerprint) { anchors.push(expected.fingerprint.clone()); }
-        if anchors.len() > 128 { return Err(t!("No matching games")); }
+        if anchors.len() > 128 { return Err(t!("No matching games").into()); }
         let mut local_update = None;
         let next_key = if expected.plugin { expected.key } else {
             let index = self.custom.iter().position(|game| game.owner_account_id == Some(expected.owner)
@@ -9140,7 +9207,7 @@ impl Library {
                 candidate.normalize();
                 candidate.key() == canonical_key
             }) {
-                return Err(t!("Already imported"));
+                return Err(t!("Already imported").into());
             }
             local_update = Some((index, next));
             key
@@ -16088,7 +16155,8 @@ mod themed_library_tests {
         assert!(library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&missing_catalog), |_, _| {
             panic!("changed pin absent from active catalog must not persist")
         }).is_err());
-        assert!(library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&catalog), |_, _| Err("synthetic IO")).is_err());
+        assert_eq!(library.commit_shortcut_properties_reviewed_with(&original, changed.clone(), Some(&catalog),
+            |_, _| Err("synthetic IO")), Err(ShortcutPropertySaveError::Other("synthetic IO")));
         assert_eq!(library.shortcut_property_draft(7, row.key()), Some(original.clone()));
         assert_eq!(library.custom[1].property_values(), other.property_values());
         let key = library.commit_shortcut_properties_with_catalog(&original, changed.clone(), Some(&catalog), |before, after| {
@@ -16176,9 +16244,13 @@ mod themed_library_tests {
         assert_eq!(current.values.name.as_bytes(), row.name.as_bytes());
         assert_eq!(current.values.exe.as_bytes(), row.exe.as_bytes());
         assert_eq!(current.values.start_dir.as_bytes(), row.start_dir.as_bytes());
-        for value in ["  \"/synthetic/another game.exe\"  ".to_owned(), "\"unclosed".to_owned()] {
-            let mut invalid = current.values.clone(); invalid.exe = value;
-            assert!(library.commit_shortcut_properties_with(&current, invalid, |_, _| panic!("must not persist invalid or duplicate")).is_err());
+        for (value, reason) in [
+            ("  \"/synthetic/another game.exe\"  ", ShortcutPropertySaveError::Other(t!("Already imported"))),
+            ("\"unclosed", ShortcutPropertySaveError::Field(ShortcutPropertyField::Target)),
+        ] {
+            let mut invalid = current.values.clone(); invalid.exe = value.into();
+            assert_eq!(library.commit_shortcut_properties_reviewed_with(&current, invalid, None,
+                |_, _| panic!("must not persist invalid or duplicate")), Err(reason));
         }
         let mut too_long = current.values.clone(); too_long.args = "x".repeat(4097);
         assert_eq!(library.commit_shortcut_properties_with(&current, too_long, |_, _| panic!("must not persist too long")), Err(t!("Character limit")));
@@ -16193,6 +16265,95 @@ mod themed_library_tests {
         assert_eq!(projected.exe, "/synthetic/unique game.exe");
         assert_eq!(projected.start_dir, "/synthetic/working dir");
         assert_eq!(projected.launch_options, single.args);
+    }
+
+    #[test]
+    fn w53_shortcut_property_field_syntax_and_safe_localized_reason() {
+        use ShortcutPropertyField::*;
+        let mut values = ShortcutPropertyValues {
+            name: " 双语 Example ".repeat(12), exe: " '/synthetic/program name' ".into(),
+            start_dir: "  \"/synthetic/work dir\"  ".into(), args: " --flag 'two words' ".into(),
+            ..Default::default()
+        };
+        let saved = values.clone();
+        assert_eq!(values.validate_text_fields(), Ok(()));
+        for (field, slot, bad) in [
+            (LaunchOptions, 3, "--value \"synthetic private"),
+            (StartIn, 2, "\"/synthetic/private"),
+            (Target, 1, "x\0y"),
+            (Name, 0, "  "),
+        ] {
+            let literal = match field {
+                Name => &mut values.name, Target => &mut values.exe,
+                StartIn => &mut values.start_dir, LaunchOptions => &mut values.args,
+            };
+            *literal = bad.into();
+            let before = values.clone();
+            assert_eq!(values.validate_text_fields(), Err(field));
+            assert_eq!(values, before);
+            assert_eq!(field.slot(), slot);
+            let en = field.message(i18n::Lang::English);
+            let zh = field.message(i18n::Lang::SimplifiedChinese);
+            assert_ne!(en, zh);
+            assert!(!en.contains("synthetic") && !zh.contains("synthetic"));
+        }
+        for invalid in ["'unclosed", "x\0y"] {
+            let mut candidate = saved.clone();
+            candidate.args = invalid.into();
+            assert_eq!(candidate.validate_text_fields(), Err(LaunchOptions));
+            candidate.args = saved.args.clone();
+            candidate.start_dir = "x\0y".into();
+            assert_eq!(candidate.validate_text_fields(), Err(StartIn));
+        }
+        assert_eq!(saved.validate_text_fields(), Ok(()));
+    }
+
+    #[test]
+    fn w53_shortcut_property_fields_retry_full_draft_only_on_fresh_explicit_save() {
+        use ShortcutPropertyField::*;
+        use ShortcutPropertySaveError::{Field, Other};
+        let mut library = Library { account: Some(7), ..Default::default() };
+        let row = CustomGame { owner_account_id: Some(7), name: "Before".into(),
+            exe: "/synthetic/program".into(), ..Default::default() };
+        library.custom.push(row.clone());
+        let original = library.shortcut_property_draft(7, row.key()).unwrap();
+        let mut edited = original.values.clone();
+        edited.name = "保留原样 / Keep literal ".repeat(18);
+        edited.start_dir = "  \"/synthetic/working dir\"  ".into();
+        edited.args = "--name \"synthetic secret".into();
+        let original_dir = edited.start_dir.clone();
+        let original_name = edited.name.clone();
+        let mut writes = 0;
+        for (field, values) in [
+            (LaunchOptions, edited.clone()),
+            (StartIn, ShortcutPropertyValues { start_dir: "\"unclosed".into(), args: String::new(), ..edited.clone() }),
+            (Name, ShortcutPropertyValues { name: "   ".into(), args: String::new(), ..edited.clone() }),
+        ] {
+            assert_eq!(library.commit_shortcut_properties_reviewed_with(&original, values, None,
+                |_, _| { writes += 1; Ok(()) }), Err(Field(field)));
+            assert_eq!(library.shortcut_property_draft(7, row.key()).as_ref(), Some(&original));
+            for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+                assert!(!field.message(lang).contains("synthetic"));
+            }
+        }
+        assert_eq!(writes, 0);
+        // Correct only the rejected field: editing and a stale-account Save cannot publish.
+        edited.args.push('"');
+        library.account = Some(8);
+        assert_eq!(library.commit_shortcut_properties_reviewed_with(&original, edited.clone(), None,
+            |_, _| panic!("other account must not reach writer")), Err(Other(t!("No matching games"))));
+        library.account = Some(7);
+        assert_eq!(edited.name, original_name);
+        assert_eq!(edited.start_dir, original_dir);
+        let key = library.commit_shortcut_properties_reviewed_with(&original, edited.clone(), None, |_, after| {
+            writes += 1;
+            assert_eq!(after.records.values().next().unwrap().values, edited);
+            Ok(())
+        }).unwrap();
+        assert_eq!(writes, 1);
+        assert_eq!(library.shortcut_property_draft(7, key).unwrap().values, edited);
+        assert_eq!(library.commit_shortcut_properties_reviewed_with(&original, edited, None,
+            |_, _| panic!("retired revision must never publish twice")), Err(Other(t!("No matching games"))));
     }
 
     #[test]

@@ -7,7 +7,8 @@ use super::screens::{apply_page_target, button, compact_row, empty, heading, lib
 use super::steam_skin::SpPalette;
 use super::steam_ui::modals::zoo;
 use super::{BigPicture, Frame, Page, Tab};
-use crate::builtin::library::{ResolvedShortcutLaunch, ShortcutPropertyDraft, ShortcutPropertyValues};
+use crate::builtin::library::{ResolvedShortcutLaunch, ShortcutPropertyDraft, ShortcutPropertyField,
+    ShortcutPropertySaveError, ShortcutPropertyValues};
 use egui::{Id, Rect, Stroke, StrokeKind, Ui, pos2, vec2};
 use extensions::Action;
 use i18n::t;
@@ -5756,6 +5757,7 @@ struct ShortcutPropertiesEditor {
     keyboard: Option<usize>,
     keyboard_started: u64,
     limit_rejected: bool,
+    field_error: Option<ShortcutPropertyField>,
     compatible: ShortcutRuntimeRows,
     runtime: ShortcutRuntimeRead,
 }
@@ -6192,6 +6194,64 @@ mod property_keyboard_tests {
     }
 
     #[test]
+    fn w53_shortcut_props_multifield_error_paints_only_the_scoped_reason() {
+        let ctx = egui::Context::default();
+        let mut textures = FrameTextures::default();
+        ui::install_fonts(&ctx);
+        let theme = ui::Theme::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(360.0, 480.0));
+        for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+            for scale in [1.0, 1.5] {
+                for bad in [ShortcutPropertyField::LaunchOptions, ShortcutPropertyField::StartIn, ShortcutPropertyField::Name] {
+                    let names = [t!("Name", @lang lang), t!("Target", @lang lang),
+                        t!("Start in", @lang lang), t!("Launch Options", @lang lang)];
+                    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                        let mut at = pos2(12.0, 12.0);
+                        for (slot, name) in names.iter().enumerate() {
+                            let r = paint_shortcut_property_heading(ui.painter(), at, name, slot,
+                                Some(bad), lang, &theme, scale, 155.0);
+                            at.y = r.bottom() + 7.0;
+                        }
+                    });
+                    textures.finish(&mut out);
+                    let texts: Vec<_> = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+                        _ => None,
+                    }).collect();
+                    for (slot, name) in names.iter().enumerate() {
+                        let expected = if slot == bad.slot() { bad.message(lang) } else { *name };
+                        assert!(texts.contains(&expected), "missing Properties heading: {expected}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn w53_shortcut_props_error_locates_only_the_rejected_visible_visit_field() {
+        use ShortcutPropertyField::*;
+        let visit = owner().visit;
+        let clip = Rect::from_min_size(egui::Pos2::ZERO, vec2(460.0, 310.0));
+        for scale in [1.0_f32, 1.5] {
+            for (field, slot) in [(Name, 0), (Target, 1), (StartIn, 2), (LaunchOptions, 3)] {
+                let mut bp = BigPicture::default();
+                bp.focus.current = Some(visit.property_control(5));
+                bp.scroller("page").pos = 640.0;
+                bp.scroller("page").target = 640.0;
+                let row = Rect::from_min_size(pos2(0.0, -200.0), vec2(460.0, 80.0 * scale));
+                locate_shortcut_field_error(&mut bp, &visit, field, row, clip, 48.0 * scale, 8.0 * scale);
+                assert_eq!(bp.focus.current, Some(visit.property_control(slot)));
+                assert!(!bp.focus.by_pointer);
+                let scroll = *bp.scroller("page");
+                assert_eq!(scroll.pos, scroll.target);
+                let shown = row.translate(vec2(0.0, 640.0 - scroll.pos));
+                assert!(shown.top() >= clip.top() && shown.bottom() + 48.0 * scale <= clip.bottom());
+                assert!(!bp.focus.take_press());
+            }
+        }
+    }
+
+    #[test]
     fn w52_shortcut_pad_back_then_escape_cancel_preedit_then_hide_without_submit() {
         let ctx = egui::Context::default();
         let mut textures = FrameTextures::default();
@@ -6202,8 +6262,13 @@ mod property_keyboard_tests {
         state.apply_preferences(Default::default());
         state.configure_private_field_pinyin(true, true);
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
-        let field = owner();
-        let mut draft = "fixture".to_owned();
+        let mut field = owner();
+        field.slot = ShortcutPropertyField::LaunchOptions.slot();
+        let mut fields = ShortcutPropertyValues { name: "Keep 精确 name".into(),
+            exe: "/synthetic/tool".into(), start_dir: "\"/synthetic/work dir\"".into(),
+            args: "fixture".into(), ..Default::default() };
+        let original = fields.clone();
+        let mut draft = std::mem::take(shortcut_property_field(&mut fields, field.slot));
         state.sync_target(field.visit.property_control(field.slot), &draft);
         let mut spelling = Pinyin::default();
         let _ = spelling.push('n');
@@ -6244,6 +6309,8 @@ mod property_keyboard_tests {
             });
             textures.finish(&mut out);
         }
+        *shortcut_property_field(&mut fields, field.slot) = draft;
+        assert_eq!(fields, original);
     }
 }
 
@@ -6538,6 +6605,36 @@ fn retire_shortcut_runtime_inputs(ui: &Ui, include_save: bool) {
     });
 }
 
+fn paint_shortcut_property_heading(
+    p: &egui::Painter, at: egui::Pos2, label: &str, slot: usize,
+    error: Option<ShortcutPropertyField>, lang: i18n::Lang, t: &ui::Theme, s: f32, width: f32,
+) -> Rect {
+    let reason = error.filter(|field| field.slot() == slot);
+    let heading = reason.map_or(label, |field| field.message(lang));
+    paint::wrapped(p, at, heading, ui::widgets::font_semibold(17.0 * s),
+        if reason.is_some() { t.danger } else { t.text }, width,
+        if reason.is_some() { usize::MAX } else { 2 })
+}
+
+// Field failures are view state, not a new input ticket. Locate the rejected
+// row once, revealing its localized heading even if Save was on another screen.
+fn locate_shortcut_field_error(
+    bp: &mut BigPicture, visit: &ShortcutVisit, field: ShortcutPropertyField,
+    mut row: Rect, clip: Rect, message_height: f32, margin: f32,
+) {
+    bp.focus.pause_frame();
+    bp.focus.current = Some(visit.property_control(field.slot()));
+    bp.focus.by_pointer = false;
+    // Measured field and heading from this pass plus room for the wrapped reason.
+    row.max.y += message_height;
+    if row.is_positive() && clip.is_positive() && !clip.contains_rect(row) {
+        let scroll = bp.scroller("page");
+        let start = row.top() - clip.top() + scroll.pos;
+        scroll.reveal(start, start + row.height(), clip.height(), margin);
+        scroll.pos = scroll.target;
+    }
+}
+
 fn shortcut_properties_page(
     bp: &mut BigPicture, ui: &mut Ui, f: &mut Frame, top: f32, mut y: f32,
     visit: ShortcutVisit, row: &crate::builtin::library::ShortcutRow,
@@ -6566,7 +6663,7 @@ fn shortcut_properties_page(
         (None, Some(expected)) => Some(ShortcutPropertiesEditor {
             visit: visit.clone(), page_epoch: bp.page_focus_epoch,
             values: expected.values.clone(), expected, keyboard: None,
-            keyboard_started: 0, limit_rejected: false,
+            keyboard_started: 0, limit_rejected: false, field_error: None,
             compatible: Arc::new(crate::builtin::library::non_steam_runtime_catalog_from(false, std::iter::empty())),
             runtime: Default::default(),
         }),
@@ -6632,10 +6729,11 @@ fn shortcut_properties_page(
         }
     }
     let mut requested = None;
+    let mut field_bounds = [Rect::NOTHING; 4];
     for (slot, (label, action)) in [(t!("Name"), "property-name"), (t!("Target"), "property-target"),
         (t!("Start in"), "property-start-in"), (t!("Launch Options"), "property-args")].into_iter().enumerate() {
-        let r = paint::wrapped(ui.painter(), pos2(left, y), label,
-            ui::widgets::font_semibold(17.0 * s), f.t.text, width, 2);
+        let r = paint_shortcut_property_heading(ui.painter(), pos2(left, y), label, slot,
+            editor.field_error, i18n::language(), &f.t, s, width);
         y = r.bottom() + 6.0 * s;
         let value = shortcut_property_field(&mut editor.values, slot);
         if editor.expected.plugin {
@@ -6653,6 +6751,7 @@ fn shortcut_properties_page(
         } else {
             let id = editor_id(slot);
             let rect = Rect::from_min_size(pos2(left, y), vec2(width, 58.0 * s));
+            field_bounds[slot] = r.union(rect);
             let controller_before = bp.focus.controller_press_on(id);
             let hit = bp.focus.item(ui, id, rect, ui.clip_rect(), super::focus::Place::Page);
             let steam = f.is_steam_skin();
@@ -6783,7 +6882,7 @@ fn shortcut_properties_page(
                 active_shortcut_count(lib, ctx.state, visit.owner)?;
                 let fresh = lib.shortcut_property_draft(visit.owner, visit.key);
                 if !origin.as_ref()?.accepts(&visit, editor.page_epoch, fresh.as_ref()) { return None; }
-                let saved = lib.commit_shortcut_properties_in_catalog(
+                let saved = lib.commit_shortcut_properties_reviewed(
                     editor.expected.as_ref(),
                     editor.values.clone(),
                     commit_catalog,
@@ -6818,7 +6917,20 @@ fn shortcut_properties_page(
                     ui.ctx().request_repaint();
                     return y - top + 76.0 * s;
                 }
-                Some(Err(error)) => f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error))),
+                Some(Err(ShortcutPropertySaveError::Field(field))) => {
+                    editor.field_error = Some(field);
+                    let reason = field.message(i18n::language());
+                    let message_height = ui.painter().layout(reason.to_owned(),
+                        ui::widgets::font_semibold(17.0 * s), f.t.danger, width).size().y;
+                    locate_shortcut_field_error(bp, &visit, field, field_bounds[field.slot()],
+                        clip, message_height, 8.0 * s);
+                    retire_shortcut_runtime_inputs(ui, true);
+                    ui.ctx().request_repaint();
+                }
+                Some(Err(ShortcutPropertySaveError::Other(error))) => {
+                    editor.field_error = None;
+                    f.actions.push(Action::Toast(crate::builtin::library::format_generic_io_error(error)));
+                }
                 None => {
                     retire_shortcut_properties_to_back(bp, ui, back_id);
                     return y - top + 76.0 * s;
@@ -6861,6 +6973,10 @@ fn shortcut_properties_page(
             if close {
                 retire_property_ime(ui.ctx());
                 editor.keyboard = None;
+                if editor.field_error.is_some_and(|field| field.slot() == slot
+                    && editor.values.validate_text_fields().err() != Some(field)) {
+                    editor.field_error = None;
+                }
                 bp.osk.reset_focus();
                 bp.focus.current = Some(field_id);
                 bp.focus.by_pointer = false;
@@ -9358,6 +9474,7 @@ mod m29l_library_facets_tests {
             keyboard: None,
             keyboard_started: 0,
             limit_rejected: false,
+            field_error: None,
             compatible: Arc::new(catalog_a.clone()),
             runtime: Default::default(),
         };
@@ -9526,6 +9643,7 @@ mod m29l_library_facets_tests {
             keyboard: None,
             keyboard_started: 0,
             limit_rejected: false,
+            field_error: None,
             compatible: Arc::new(catalog_a),
             runtime: Default::default(),
         };
