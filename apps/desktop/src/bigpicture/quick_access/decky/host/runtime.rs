@@ -1163,6 +1163,72 @@ fn read_live_theme_and_lock(ctx: &egui::Context, read_css: Option<fn(&egui::Cont
     (theme_css, lock_screen)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn push_live_theme_and_lock<'a>(
+    client: &Client,
+    next_css: String,
+    next_lock: bool,
+    last_theme_css: &mut String,
+    last_lock_screen: &mut bool,
+    projection: &mut services::tech::ViewLease,
+    view_token: u64,
+    install_prompt_qa: &mut Option<InstallPromptQa<'a>>,
+    fence_closed: bool,
+    write: &mpsc::Sender<Value>,
+) -> R<()> {
+    if (next_lock || fence_closed)
+        && let Some(mut trace) = install_prompt_qa.take()
+    {
+        trace.retire(if next_lock { "locked" } else { "fence_closed" });
+    }
+    let css_diff = (next_css != *last_theme_css).then(|| {
+        last_theme_css.clone_from(&next_css);
+        next_css
+    });
+    let lock_diff = (next_lock != *last_lock_screen).then(|| {
+        if next_lock {
+            projection.cancel_native(None);
+            if let Some(hub) = client.modal_hub.clone() {
+                hub.cancel_for_view(view_token);
+            }
+        }
+        *last_lock_screen = next_lock;
+        next_lock
+    });
+    if let Some(cmd) = renderer::live_state_update_command(css_diff, lock_diff) {
+        send(write, cmd).await?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_live_theme_and_lock<'a>(
+    client: &Client,
+    read_css: Option<fn(&egui::Context) -> String>,
+    last_theme_css: &mut String,
+    last_lock_screen: &mut bool,
+    projection: &mut services::tech::ViewLease,
+    view_token: u64,
+    install_prompt_qa: &mut Option<InstallPromptQa<'a>>,
+    fence_closed: bool,
+    write: &mpsc::Sender<Value>,
+) -> R<()> {
+    let (next_css, next_lock) = read_live_theme_and_lock(&client.ctx, read_css);
+    push_live_theme_and_lock(
+        client,
+        next_css,
+        next_lock,
+        last_theme_css,
+        last_lock_screen,
+        projection,
+        view_token,
+        install_prompt_qa,
+        fence_closed,
+        write,
+    )
+    .await
+}
+
 /// Default (non-strict) full local allow: consent-only native sheets
 /// (collection sync/remove, custom artwork, backend route) are confirmed
 /// immediately instead of being shown. Functional pickers (open_file_picker)
@@ -4456,6 +4522,23 @@ async fn serve<'a>(
                             }
                         }
                         sanitize_page_action(&mut value);
+                        if mounted
+                            && value.get("action").and_then(Value::as_str) == Some("visible")
+                            && value.get("data").and_then(Value::as_bool) == Some(true)
+                        {
+                            sync_live_theme_and_lock(
+                                client,
+                                hooks.live_theme_css,
+                                &mut last_theme_css,
+                                &mut last_lock_screen,
+                                &mut projection,
+                                view_token,
+                                &mut install_prompt_qa,
+                                fence.closed,
+                                write,
+                            )
+                            .await?;
+                        }
                         send(write,value).await?;
                     }
                     Some(native @ Action::Decide(id,allow))=>{
@@ -4687,6 +4770,23 @@ async fn serve<'a>(
                             }
                         }
                     }
+                    Some(Action::SyncLiveTheme)=>{
+                        if client.events.is_closed(){return Ok(())}
+                        if mounted {
+                            sync_live_theme_and_lock(
+                                client,
+                                hooks.live_theme_css,
+                                &mut last_theme_css,
+                                &mut last_lock_screen,
+                                &mut projection,
+                                view_token,
+                                &mut install_prompt_qa,
+                                fence.closed,
+                                write,
+                            )
+                            .await?;
+                        }
+                    }
                 }
             }
             event=receive.recv()=>{
@@ -4724,6 +4824,18 @@ async fn serve<'a>(
                         if msg["alwaysRender"].as_bool() == Some(true) {
                             let _ = client.post(Notice::AlwaysRender(true));
                         }
+                        sync_live_theme_and_lock(
+                            client,
+                            hooks.live_theme_css,
+                            &mut last_theme_css,
+                            &mut last_lock_screen,
+                            &mut projection,
+                            view_token,
+                            &mut install_prompt_qa,
+                            fence.closed,
+                            write,
+                        )
+                        .await?;
                     }
                     Some("back"|"close")=>{
                         teardown_view(
@@ -6270,23 +6382,19 @@ async fn serve<'a>(
                     if let Some(trace) = install_prompt_qa.as_mut() { trace.sample(); }
                 }
                 if !mounted { continue; }
-                let css_diff = (next_css != last_theme_css).then(|| {
-                    last_theme_css.clone_from(&next_css);
-                    next_css
-                });
-                let lock_diff = (next_lock != last_lock_screen).then(|| {
-                    if next_lock {
-                        projection.cancel_native(None);
-                        if let Some(hub) = client.modal_hub.clone() {
-                            hub.cancel_for_view(view_token);
-                        }
-                    }
-                    last_lock_screen = next_lock;
-                    next_lock
-                });
-                if let Some(cmd) = renderer::live_state_update_command(css_diff, lock_diff) {
-                    send(write, cmd).await?;
-                }
+                push_live_theme_and_lock(
+                    client,
+                    next_css,
+                    next_lock,
+                    &mut last_theme_css,
+                    &mut last_lock_screen,
+                    &mut projection,
+                    view_token,
+                    &mut install_prompt_qa,
+                    fence.closed,
+                    write,
+                )
+                .await?;
             }
             out = async { match bridge_out.as_mut() { Some(rx) => rx.recv().await, None => std::future::pending().await } }, if bridge_view.alive => {
                 match out {
@@ -6652,6 +6760,41 @@ async fn serve<'a>(
             }
         }
     }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serve_fixture_for_test(
+    plugin: &Plugin,
+    info: Value,
+    client: &Client,
+    actions: &mut mpsc::Receiver<Action>,
+    write: &mpsc::Sender<Value>,
+    receive: &mut mpsc::Receiver<renderer::Event>,
+    hooks: RuntimeHooks,
+) -> R<()> {
+    let projection = services::tech::ViewLease::bind(&info, None, &plugin.name);
+    serve(
+        plugin,
+        None,
+        false,
+        false,
+        false,
+        None,
+        info,
+        client,
+        actions,
+        write,
+        receive,
+        None,
+        Prepared::Off,
+        None,
+        hooks,
+        projection,
+        false,
+        false,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -9314,5 +9457,479 @@ mod tests {
                 "{blocked}"
             );
         }
+    }
+
+    fn m31l_publish_visual_prefs(
+        ctx: &egui::Context,
+        reduced_motion: bool,
+        high_contrast: bool,
+        scale_pct: u8,
+        cache_css: bool,
+    ) -> String {
+        use super::super::super::theme_bridge::{
+            DeckySkinTheme, DeckyVisualPrefs, VISUAL_PREF_CACHE_KEY,
+        };
+        let prefs = DeckyVisualPrefs::new(
+            DeckySkinTheme::SteamGameMode,
+            reduced_motion,
+            high_contrast,
+            scale_pct,
+        );
+        let css = prefs.render_css_variables();
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique("aurora_decky_live_reduced_motion"), reduced_motion);
+            d.insert_temp(egui::Id::unique("aurora_decky_live_high_contrast"), high_contrast);
+            d.insert_temp(
+                egui::Id::unique("aurora_decky_live_scale_pct"),
+                prefs.clamped_ui_scale_pct(),
+            );
+            if cache_css {
+                d.insert_temp(egui::Id::unique(VISUAL_PREF_CACHE_KEY), prefs);
+                d.insert_temp(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY), css.clone());
+            } else {
+                // Simulate Odin secondary drawer wake-up invalidating cached CSS.
+                let _ = d.remove_temp::<String>(egui::Id::unique(native_modal::LIVE_THEME_CTX_KEY));
+            }
+        });
+        css
+    }
+
+    fn m31l_assert_theme_css(
+        css: &str,
+        reduced_motion: bool,
+        high_contrast: bool,
+        scale_pct: u8,
+    ) {
+        assert!(css.contains(&format!("--aurora-ui-scale-pct: {scale_pct}%;")), "{css}");
+        assert!(css.contains(&format!("font-size: {scale_pct}%;")), "{css}");
+        let contrast = if high_contrast {
+            "--decky-contrast: more;"
+        } else {
+            "--decky-contrast: normal;"
+        };
+        assert!(css.contains(contrast), "missing {contrast}");
+        assert_eq!(
+            css.contains("transition-duration: 0ms !important;"),
+            reduced_motion,
+            "reduced_motion={reduced_motion}"
+        );
+    }
+
+    fn m31l_fixture_plugin() -> Plugin {
+        Plugin {
+            name: "M31lThemeSyncFixture".into(),
+            version: Some("1.0.0".into()),
+            api_version: Some(1),
+            root: false,
+            status: super::super::super::inventory::Status::Loaded,
+            loaded_version: Some("1.0.0".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn m31l_live_theme_sync_on_mount_resume_and_running_prefs_change() {
+        for lang in [i18n::Lang::SimplifiedChinese, i18n::Lang::English] {
+            let ctx = egui::Context::default();
+            let boot_css = m31l_publish_visual_prefs(&ctx, false, false, 100, true);
+            m31l_assert_theme_css(&boot_css, false, false, 100);
+            let info = json!({
+                "themeCss": boot_css,
+                "lockScreenActive": false,
+                "language": lang.steam_name(),
+            });
+            let (events_tx, mut events_rx) = mpsc::channel(16);
+            let (actions_tx, mut actions_rx) = mpsc::channel(16);
+            let (write_tx, mut write_rx) = mpsc::channel(16);
+            let (recv_tx, mut recv_rx) = mpsc::channel(16);
+            let client = Client {
+                modal_hub: Some(native_modal::NativeModalHub::default()),
+                view_read_only: Arc::default(),
+                events: events_tx,
+                ctx: ctx.clone(),
+                frames: Arc::new(Mutex::new(None)),
+            };
+            let plugin = m31l_fixture_plugin();
+            let hooks = RuntimeHooks {
+                live_theme_css: Some(super::super::read_live_theme_css),
+                ..Default::default()
+            };
+            let task = tokio::spawn(async move {
+                serve_fixture_for_test(
+                    &plugin,
+                    info,
+                    &client,
+                    &mut actions_rx,
+                    &write_tx,
+                    &mut recv_rx,
+                    hooks,
+                )
+                .await
+            });
+
+            // Let serve() consume the initial t=0 interval tick while !mounted.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(write_rx.try_recv().is_err());
+
+            // (1) Startup window theme change: SyncLiveTheme must wait until
+            // mounted, and mounted must immediately emit update(themeCss) ahead
+            // of any subsequent Page action.
+            let mount_css = m31l_publish_visual_prefs(&ctx, true, true, 125, true);
+            m31l_assert_theme_css(&mount_css, true, true, 125);
+            actions_tx.send(Action::SyncLiveTheme).await.unwrap();
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+            assert!(write_rx.try_recv().is_err(), "{lang:?}: no update before mounted");
+
+            recv_tx
+                .send(renderer::Event::Message(json!({"type": "mounted", "alwaysRender": true})))
+                .await
+                .unwrap();
+            recv_tx
+                .send(renderer::Event::Frame(egui::ColorImage::filled(
+                    [2, 2],
+                    egui::Color32::BLACK,
+                )))
+                .await
+                .unwrap();
+            let notice = timeout(Duration::from_secs(2), events_rx.recv())
+                .await
+                .expect("alwaysRender notice")
+                .expect("events open");
+            assert!(matches!(notice, Notice::AlwaysRender(true)));
+            actions_tx
+                .send(Action::Page(json!({"action": "key", "data": "accept"})))
+                .await
+                .unwrap();
+            let mount_update = timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("immediate mount themeCss update")
+                .expect("write open");
+            let mount_sentinel = timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("post-mount sentinel")
+                .expect("write open");
+            assert_eq!(
+                mount_update,
+                json!({"action": "update", "data": {"themeCss": mount_css}}),
+                "{lang:?}: mounted must immediately push startup theme delta"
+            );
+            assert_eq!(mount_sentinel, json!({"action": "key", "data": "accept"}));
+            assert!(write_rx.try_recv().is_err());
+
+            // (2) always_render paused (visible=false): theme changed while hidden
+            // (including Odin cache invalidation) must push update(themeCss)
+            // strictly before visible(true).
+            actions_tx
+                .send(Action::Page(json!({"action": "visible", "data": false})))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false})
+            );
+
+            let resume_150_css = m31l_publish_visual_prefs(&ctx, false, true, 150, false);
+            m31l_assert_theme_css(&resume_150_css, false, true, 150);
+            actions_tx
+                .send(Action::Page(json!({"action": "visible", "data": true})))
+                .await
+                .unwrap();
+            let pre_show_update = timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("pre-visible themeCss update")
+                .expect("write open");
+            let show = timeout(Duration::from_secs(2), write_rx.recv())
+                .await
+                .expect("visible true after themeCss")
+                .expect("write open");
+            assert_eq!(
+                pre_show_update,
+                json!({"action": "update", "data": {"themeCss": resume_150_css}}),
+                "{lang:?}: update(themeCss) must precede visible(true)"
+            );
+            assert_eq!(show, json!({"action": "visible", "data": true}));
+            assert!(write_rx.try_recv().is_err());
+
+            // Pause and resume with no theme change: only visible(true) is emitted.
+            actions_tx
+                .send(Action::Page(json!({"action": "visible", "data": false})))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": false})
+            );
+            actions_tx
+                .send(Action::Page(json!({"action": "visible", "data": true})))
+                .await
+                .unwrap();
+            assert_eq!(
+                timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+                json!({"action": "visible", "data": true})
+            );
+            assert!(write_rx.try_recv().is_err());
+
+            // (3) Running visual_prefs transitions across 100%/125%/150%,
+            // high-contrast and reduced-motion push immediately via SyncLiveTheme,
+            // and unchanged sync emits zero duplicate packets.
+            for (rm, hc, scale) in [
+                (true, false, 125_u8),
+                (true, true, 150_u8),
+                (false, false, 100_u8),
+            ] {
+                let next_css = m31l_publish_visual_prefs(&ctx, rm, hc, scale, true);
+                m31l_assert_theme_css(&next_css, rm, hc, scale);
+                actions_tx.send(Action::SyncLiveTheme).await.unwrap();
+                actions_tx
+                    .send(Action::Page(json!({"action": "key", "data": "down"})))
+                    .await
+                    .unwrap();
+                let pushed = timeout(Duration::from_secs(2), write_rx.recv())
+                    .await
+                    .expect("immediate live theme update")
+                    .expect("write open");
+                let sentinel = timeout(Duration::from_secs(2), write_rx.recv())
+                    .await
+                    .expect("sentinel key")
+                    .expect("write open");
+                assert_eq!(
+                    pushed,
+                    json!({"action": "update", "data": {"themeCss": next_css}}),
+                    "{lang:?}: rm={rm} hc={hc} scale={scale}"
+                );
+                assert_eq!(sentinel, json!({"action": "key", "data": "down"}));
+
+                actions_tx.send(Action::SyncLiveTheme).await.unwrap();
+                actions_tx
+                    .send(Action::Page(json!({"action": "key", "data": "up"})))
+                    .await
+                    .unwrap();
+                let only_sentinel = timeout(Duration::from_secs(2), write_rx.recv())
+                    .await
+                    .expect("sentinel without duplicate update")
+                    .expect("write open");
+                assert_eq!(only_sentinel, json!({"action": "key", "data": "up"}));
+                assert!(write_rx.try_recv().is_err());
+            }
+
+            drop(actions_tx);
+            assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Ok(()));
+        }
+    }
+
+    #[tokio::test]
+    async fn m31l_mounted_without_theme_delta_emits_no_redundant_update() {
+        let ctx = egui::Context::default();
+        let boot_css = m31l_publish_visual_prefs(&ctx, false, false, 100, true);
+        let info = json!({"themeCss": boot_css, "lockScreenActive": false, "language": "schinese"});
+        let (events_tx, mut events_rx) = mpsc::channel(8);
+        let (actions_tx, mut actions_rx) = mpsc::channel(8);
+        let (write_tx, mut write_rx) = mpsc::channel(8);
+        let (recv_tx, mut recv_rx) = mpsc::channel(8);
+        let client = Client {
+            modal_hub: Some(native_modal::NativeModalHub::default()),
+            view_read_only: Arc::default(),
+            events: events_tx,
+            ctx,
+            frames: Arc::new(Mutex::new(None)),
+        };
+        let plugin = m31l_fixture_plugin();
+        let hooks = RuntimeHooks {
+            live_theme_css: Some(super::super::read_live_theme_css),
+            ..Default::default()
+        };
+        let task = tokio::spawn(async move {
+            serve_fixture_for_test(
+                &plugin,
+                info,
+                &client,
+                &mut actions_rx,
+                &write_tx,
+                &mut recv_rx,
+                hooks,
+            )
+            .await
+        });
+
+        recv_tx
+            .send(renderer::Event::Message(json!({"type": "mounted", "alwaysRender": true})))
+            .await
+            .unwrap();
+        recv_tx
+            .send(renderer::Event::Frame(egui::ColorImage::filled(
+                [2, 2],
+                egui::Color32::BLACK,
+            )))
+            .await
+            .unwrap();
+        assert!(matches!(
+            timeout(Duration::from_secs(2), events_rx.recv()).await.unwrap(),
+            Some(Notice::AlwaysRender(true))
+        ));
+        actions_tx
+            .send(Action::Page(json!({"action": "key", "data": "accept"})))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(2), write_rx.recv()).await.unwrap().unwrap(),
+            json!({"action": "key", "data": "accept"})
+        );
+        assert!(write_rx.try_recv().is_err());
+
+        drop(actions_tx);
+        assert_eq!(timeout(Duration::from_secs(2), task).await.unwrap().unwrap(), Ok(()));
+    }
+
+    #[tokio::test]
+    async fn m31l_live_theme_sync_helper_dedupes_and_cancels_native_modal_on_lock() {
+        let ctx = egui::Context::default();
+        let mut last_theme_css = m31l_publish_visual_prefs(&ctx, false, false, 100, true);
+        let mut last_lock_screen = false;
+        let hub = native_modal::NativeModalHub::default();
+        assert!(hub.bind_view(77));
+        let mut modal_rx = hub
+            .request(
+                77,
+                native_modal::NativeModalKind::CollectionSync {
+                    plugin_name: "M31lThemeSyncFixture".into(),
+                    name: "Local".into(),
+                    appid_count: 1,
+                },
+            )
+            .expect("modal armed");
+        assert!(hub.has_active());
+
+        let (events_tx, _events_rx) = mpsc::channel(8);
+        let (write_tx, mut write_rx) = mpsc::channel(8);
+        let client = Client {
+            modal_hub: Some(hub.clone()),
+            view_read_only: Arc::default(),
+            events: events_tx,
+            ctx: ctx.clone(),
+            frames: Arc::new(Mutex::new(None)),
+        };
+        let mut projection = services::tech::ViewLease::bind(&json!({}), None, "fixture");
+        let mut install_prompt_qa: Option<InstallPromptQa<'_>> = None;
+
+        // Unchanged state emits nothing and preserves active native modal.
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert!(write_rx.try_recv().is_err());
+        assert!(hub.has_active());
+        assert!(modal_rx.try_recv().is_err());
+
+        // Theme-only change emits themeCss only and keeps native modal active.
+        let css_125 = m31l_publish_visual_prefs(&ctx, true, true, 125, true);
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"themeCss": css_125}})
+        );
+        assert!(hub.has_active());
+
+        // Deduplicated on repeat.
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert!(write_rx.try_recv().is_err());
+
+        // Lock-screen activation + theme restore emits both fields and cancels modal.
+        let css_100 = m31l_publish_visual_prefs(&ctx, false, false, 100, true);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY), true);
+        });
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"themeCss": css_100, "lockScreenActive": true}})
+        );
+        assert!(!hub.has_active());
+        assert_eq!(modal_rx.try_recv().ok(), Some(native_modal::NativeModalOutcome::Cancelled));
+
+        // Repeat while locked is deduplicated; unlock emits lockScreenActive=false only.
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert!(write_rx.try_recv().is_err());
+
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(native_modal::LIVE_LOCK_CTX_KEY), false);
+        });
+        sync_live_theme_and_lock(
+            &client,
+            Some(super::super::read_live_theme_css),
+            &mut last_theme_css,
+            &mut last_lock_screen,
+            &mut projection,
+            77,
+            &mut install_prompt_qa,
+            false,
+            &write_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            write_rx.try_recv().unwrap(),
+            json!({"action": "update", "data": {"lockScreenActive": false}})
+        );
+        assert!(write_rx.try_recv().is_err());
     }
 }

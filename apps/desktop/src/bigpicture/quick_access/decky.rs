@@ -1064,6 +1064,36 @@ impl Panel {
         }
     }
 
+    fn publish_live_visual_state(
+        &mut self,
+        ctx: &egui::Context,
+        visual_prefs: theme_bridge::DeckyVisualPrefs,
+        live_lock_screen: bool,
+    ) {
+        let changed = ctx.data_mut(|d| {
+            let key = Id::unique(theme_bridge::VISUAL_PREF_CACHE_KEY);
+            let css_key = Id::unique(native_modal::LIVE_THEME_CTX_KEY);
+            let lock_key = Id::unique(native_modal::LIVE_LOCK_CTX_KEY);
+            let css_changed = d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs)
+                || d.get_temp_raw(egui::util::id_type_map::RawKey::new::<String>(css_key)).is_none();
+            if css_changed {
+                d.insert_temp(css_key, visual_prefs.render_css_variables());
+                d.insert_temp(key, visual_prefs);
+                d.insert_temp(Id::unique("aurora_decky_live_reduced_motion"), visual_prefs.reduced_motion);
+                d.insert_temp(Id::unique("aurora_decky_live_high_contrast"), visual_prefs.high_contrast);
+                d.insert_temp(Id::unique("aurora_decky_live_scale_pct"), visual_prefs.clamped_ui_scale_pct());
+            }
+            let lock_changed = d.get_temp::<bool>(lock_key).unwrap_or(false) != live_lock_screen;
+            d.insert_temp(lock_key, live_lock_screen);
+            css_changed || lock_changed
+        });
+        if changed
+            && let Some(host) = self.host.as_mut()
+        {
+            host.sync_live_theme();
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         rows: &mut DrawerRows<'_>,
@@ -1115,17 +1145,7 @@ impl Panel {
             .ctx()
             .data(|d| d.get_temp::<bool>(Id::unique(native_modal::LOCK_SCREEN_CTX_KEY)))
             .unwrap_or(self.lock_screen_active);
-        rows.ui.ctx().data_mut(|d| {
-            let key = Id::unique(theme_bridge::VISUAL_PREF_CACHE_KEY);
-            let css_key = Id::unique(native_modal::LIVE_THEME_CTX_KEY);
-            if d.get_temp::<theme_bridge::DeckyVisualPrefs>(key) != Some(visual_prefs)
-                || d.get_temp_raw(egui::util::id_type_map::RawKey::new::<String>(css_key)).is_none()
-            {
-                d.insert_temp(css_key, visual_prefs.render_css_variables());
-                d.insert_temp(key, visual_prefs);
-            }
-            d.insert_temp(Id::unique(native_modal::LIVE_LOCK_CTX_KEY), live_lock_screen);
-        });
+        self.publish_live_visual_state(rows.ui.ctx(), visual_prefs, live_lock_screen);
         if live_lock_screen { self.native_modals.suspend(); self.live_visit.retire(); live = LiveState::default(); }
         if self.status_toast.is_some_and(|(_, until)| Instant::now() >= until) {
             self.status_toast = None;

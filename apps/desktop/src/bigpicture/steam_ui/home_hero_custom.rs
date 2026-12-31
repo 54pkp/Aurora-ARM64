@@ -115,6 +115,30 @@ enum State {
     Ready(Option<Asset>),
 }
 
+fn keeps_uploaded_sample(
+    uploaded: usize,
+    handle: &egui::TextureHandle,
+    old_samples: &[Sample],
+    new_samples: &[Sample],
+) -> bool {
+    let Some((old, new)) = old_samples.get(uploaded).zip(new_samples.get(uploaded)) else {
+        return false;
+    };
+    if Arc::ptr_eq(&old.image, &new.image) {
+        return true;
+    }
+    // Keep an already presented higher-density poster on GPU for the exact
+    // same URI/digest while playback is still on frame 0. Once PTS advances
+    // past frame 0, render_sample uploads the budgeted animation frame.
+    if uploaded != 0 {
+        return false;
+    }
+    let current = handle.size();
+    current[0] >= new.image.size[0]
+        && current[1] >= new.image.size[1]
+        && current != new.image.size
+}
+
 fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
     if let State::Ready(Some(old)) = slot
         && let Some(new) = ready.as_mut()
@@ -127,10 +151,10 @@ fn replace_ready(slot: &mut State, mut ready: Option<Asset>) -> State {
         new.phase.last_scene_elapsed = None;
         new.gpu = old.gpu.take().map(|(uploaded, handle)| {
             // A cold progressive load shares the already presented first
-            // sample with the final clip. Avoid a redundant full-size upload.
+            // sample with the final clip, and a static-to-animated upgrade
+            // keeps a denser already-presented frame 0 until PTS advances.
             let uploaded = uploaded.filter(|&i| {
-                old.clip.samples.get(i).zip(new.clip.samples.get(i))
-                    .is_some_and(|(a, b)| Arc::ptr_eq(&a.image, &b.image))
+                keeps_uploaded_sample(i, &handle, &old.clip.samples, &new.clip.samples)
             });
             (uploaded, handle)
         });
@@ -2176,6 +2200,317 @@ mod tests {
         assert!(read(tmp.path(), 8, 42, true, &|| true, &|_| {}).is_none());
         assert!(read(tmp.path(), 7, 43, true, &|| true, &|_| {}).is_none());
         assert!(read(tmp.path(), 0, 42, true, &|| true, &|_| {}).is_none());
+    }
+
+    #[test]
+    fn w53_home_custom_hero_same_poster_retains_density_until_clip_advances() {
+        use super::super::{Art, Scene, SwitchLayer, art_mesh, home_scene_paint};
+        use std::cell::RefCell;
+
+        static POOL: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
+        let crc32 = |tag: &[u8; 4], data: &[u8]| -> u32 {
+            let mut crc = u32::MAX;
+            for &b in tag.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ ((0u32.wrapping_sub(crc & 1)) & 0xedb8_8320);
+                }
+            }
+            !crc
+        };
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(data);
+            out.extend_from_slice(&crc32(tag, data).to_be_bytes());
+        };
+        let encode_png = |img: &image::RgbaImage| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+            cursor.into_inner()
+        };
+        let extract_ihdr_idat = |png: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let (mut ihdr, mut idat, mut p) = (Vec::new(), Vec::new(), 8usize);
+            while p + 12 <= png.len() {
+                let n = u32::from_be_bytes(png[p..p + 4].try_into().unwrap()) as usize;
+                let tag = &png[p + 4..p + 8];
+                let data = &png[p + 8..p + 8 + n];
+                if tag == b"IHDR" {
+                    ihdr.extend_from_slice(data);
+                } else if tag == b"IDAT" {
+                    idat.extend_from_slice(data);
+                }
+                p += 12 + n;
+            }
+            (ihdr, idat)
+        };
+        let build_fctl = |seq: u32, w: u32, h: u32, delay_ms: u16| -> [u8; 26] {
+            let mut buf = [0u8; 26];
+            buf[0..4].copy_from_slice(&seq.to_be_bytes());
+            buf[4..8].copy_from_slice(&w.to_be_bytes());
+            buf[8..12].copy_from_slice(&h.to_be_bytes());
+            buf[20..22].copy_from_slice(&delay_ms.to_be_bytes());
+            buf[22..24].copy_from_slice(&1000u16.to_be_bytes());
+            buf
+        };
+
+        // Synthetic 1024x576, 60-frame APNG: frame 0 has 1000ms dwell and crisp
+        // 1px vertical / 8px horizontal grid lines; frames 1..59 are solid blue.
+        let (w, h, num_frames) = (1024u32, 576u32, 60u32);
+        let frame0 = image::RgbaImage::from_fn(w, h, |x, y| {
+            if x % 2 == 0 || y % 8 == 0 {
+                image::Rgba([244, 248, 255, 255])
+            } else {
+                image::Rgba([16, 24, 32, 255])
+            }
+        });
+        let frame1 = image::RgbaImage::from_pixel(w, h, image::Rgba([24, 96, 224, 255]));
+        let (ihdr, idat0) = extract_ihdr_idat(&encode_png(&frame0));
+        let (_, idat1) = extract_ihdr_idat(&encode_png(&frame1));
+
+        let mut apng = Vec::with_capacity(idat0.len() + idat1.len() * (num_frames as usize));
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_chunk(&mut apng, b"IHDR", &ihdr);
+        let mut actl = [0u8; 8];
+        actl[0..4].copy_from_slice(&num_frames.to_be_bytes());
+        push_chunk(&mut apng, b"acTL", &actl);
+        push_chunk(&mut apng, b"fcTL", &build_fctl(0, w, h, 1000));
+        push_chunk(&mut apng, b"IDAT", &idat0);
+        let mut seq = 1u32;
+        for _ in 1..num_frames {
+            push_chunk(&mut apng, b"fcTL", &build_fctl(seq, w, h, 100));
+            seq += 1;
+            let mut fdat = Vec::with_capacity(4 + idat1.len());
+            fdat.extend_from_slice(&seq.to_be_bytes());
+            fdat.extend_from_slice(&idat1);
+            push_chunk(&mut apng, b"fdAT", &fdat);
+            seq += 1;
+        }
+        push_chunk(&mut apng, b"IEND", &[]);
+
+        let root = tempfile::tempdir().unwrap();
+        let grid = root.path().join("userdata/7/config/grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let path = grid.join("42_hero.png");
+        std::fs::write(&path, &apng).unwrap();
+
+        let ctx = Context::default();
+        let mut textures = crate::test_textures::FrameTextures::default();
+        let key = (root.path().to_owned(), 7, 42);
+        let jobs = RefCell::new(VecDeque::<Box<dyn FnOnce() + Send>>::new());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let mut scene = Scene::default();
+
+        fn has_hero_mesh(shapes: &[egui::epaint::ClippedShape], id: egui::TextureId) -> bool {
+            fn visit(shape: &egui::Shape, id: egui::TextureId) -> bool {
+                match shape {
+                    egui::Shape::Mesh(mesh) => {
+                        mesh.texture_id == id
+                            && !mesh.vertices.is_empty()
+                            && !mesh.indices.is_empty()
+                            && mesh.vertices.iter().any(|v| v.color.a() > 0)
+                    }
+                    egui::Shape::Vec(children) => children.iter().any(|s| visit(s, id)),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|cs| visit(&cs.shape, id))
+        }
+
+        let assert_crisp_grid = |img: &egui::ColorImage| {
+            assert_eq!(img.size, [1024, 576], "poster must keep full 1024x576 density");
+            for y in [101usize, 289, 453] {
+                for x in [100usize, 512, 820] {
+                    let bright = img.pixels[y * 1024 + x];
+                    let dark = img.pixels[y * 1024 + (x + 1)];
+                    assert!(bright.r() > 220 && dark.r() < 40,
+                        "fine grid contrast lost at ({x}, {y}): bright={bright:?} dark={dark:?}");
+                }
+            }
+        };
+
+        let run_pass = |textures: &mut crate::test_textures::FrameTextures,
+            at: f64, paint: Option<Paint>, scene: &Scene,
+            inspect: &mut dyn FnMut(&crate::test_textures::FrameTextures, &egui::FullOutput, Option<(Art, Option<Duration>)>)| {
+            let mut drawn: Option<(Art, Option<Duration>)> = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(at),
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let Some(paint) = paint else { return; };
+                    let stage = home_scene_paint::big_art_stage(screen, screen.top(), screen.height(), 1.0);
+                    let res = frame_with_refresh_sample(
+                        ui.ctx(),
+                        key.clone(),
+                        paint,
+                        scene.custom_keep(),
+                        &POOL,
+                        |job| jobs.borrow_mut().push_back(job),
+                        |k, play, live, post, prior| read_version(&k.0, k.1, k.2, play, live, post, prior),
+                    );
+                    if let Ok(Some(Frame { uri, handle, next_frame })) = res {
+                        let art = Art {
+                            app: 42,
+                            uri,
+                            texture: egui::load::SizedTexture::from_handle(&handle),
+                            _owner: Some(handle),
+                        };
+                        if let Some(mesh) = art_mesh(
+                            &art,
+                            stage,
+                            stage,
+                            scene.active_zoom(at),
+                            1.0,
+                            SwitchLayer::SETTLED,
+                        ) {
+                            ui.painter().add(egui::Shape::mesh(mesh));
+                        }
+                        drawn = Some((art, next_frame));
+                    }
+                },
+            );
+            textures.with_frame(&mut out, |frame, output| inspect(frame, output, drawn));
+        };
+
+        // 1. Reduced Motion: cold static decode produces crisp 1024x576 poster.
+        scene.select(42, 0, 0.0);
+        run_pass(&mut textures, 0.0, Some(Paint::Still), &scene, &mut |_, _, drawn| {
+            assert!(drawn.is_none());
+        });
+        jobs.borrow_mut().pop_front().expect("static decode job")();
+
+        let mut poster_art = None;
+        run_pass(&mut textures, 0.0, Some(Paint::Still), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("static poster ready");
+            assert!(due.is_none());
+            assert!(has_hero_mesh(&output.shapes, art.texture.id));
+            assert_crisp_grid(frame.image(art.texture.id).expect("poster uploaded"));
+            poster_art = Some(art);
+        });
+        let poster_art = poster_art.unwrap();
+        let poster_id = poster_art.texture.id;
+        scene.present(Some(poster_art), false, 0.0, false);
+
+        // 2. Disable Reduced Motion: triggers 60-frame tail decode while keeping
+        // the exact crisp poster resident.
+        scene.sampled_motion = true;
+        let follow_1 = scene.custom_paint(42, 1.0, true);
+        run_pass(&mut textures, 1.0, Some(follow_1), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("resident poster during upgrade");
+            assert_eq!(art.texture.id, poster_id);
+            assert!(due.is_none());
+            assert!(!output.textures_delta.set.contains_key(&poster_id));
+            assert!(has_hero_mesh(&output.shapes, poster_id));
+            assert_crisp_grid(frame.image(poster_id).unwrap());
+        });
+        jobs.borrow_mut().pop_front().expect("animation upgrade job")();
+        assert_eq!(uploaded_frame(&ctx, &key), Some(0));
+
+        // 3. Tail decode finished, but PTS has not crossed 1000ms (100% & 150% UI):
+        // same GPU texture ID, no re-upload, full 1024x576 fine grid retained.
+        let follow_15 = scene.custom_paint(42, 1.5, true);
+        run_pass(&mut textures, 1.5, Some(follow_15), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("frame 0 after tail completion");
+            assert_eq!(art.texture.id, poster_id);
+            assert_eq!(due, Some(Duration::from_millis(1000)));
+            assert!(!output.textures_delta.set.contains_key(&poster_id));
+            assert!(has_hero_mesh(&output.shapes, poster_id));
+            assert_crisp_grid(frame.image(poster_id).unwrap());
+        });
+        ctx.set_pixels_per_point(1.5);
+        let follow_22 = scene.custom_paint(42, 2.2, true);
+        run_pass(&mut textures, 2.2, Some(follow_22), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("still frame 0 at 700ms elapsed");
+            assert_eq!(art.texture.id, poster_id);
+            assert!(due.is_some_and(|d| d > Duration::ZERO && d <= Duration::from_millis(301)));
+            assert!(!output.textures_delta.set.contains_key(&poster_id));
+            assert!(has_hero_mesh(&output.shapes, poster_id));
+            assert_crisp_grid(frame.image(poster_id).unwrap());
+        });
+
+        // 4. Immediately re-enable Reduced Motion before PTS advances: still crisp.
+        run_pass(&mut textures, 2.3, Some(Paint::Still), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("reduced motion returns crisp poster");
+            assert_eq!(art.texture.id, poster_id);
+            assert!(due.is_none());
+            assert!(!output.textures_delta.set.contains_key(&poster_id));
+            assert!(has_hero_mesh(&output.shapes, poster_id));
+            assert_crisp_grid(frame.image(poster_id).unwrap());
+        });
+
+        // 5. Resume motion and cross frame 0's 1000ms boundary -> switches to
+        // budgeted low-density (352x198) frame 1 on the same texture ID.
+        let follow_30 = scene.custom_paint(42, 3.0, true);
+        run_pass(&mut textures, 3.0, Some(follow_30), &scene, &mut |frame, output, drawn| {
+            let (art, _) = drawn.expect("resume anchor stays on frame 0");
+            assert_eq!(art.texture.id, poster_id);
+            assert!(!output.textures_delta.set.contains_key(&poster_id));
+            assert_crisp_grid(frame.image(poster_id).unwrap());
+        });
+        let follow_335 = scene.custom_paint(42, 3.35, true);
+        run_pass(&mut textures, 3.35, Some(follow_335), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("advanced to frame 1");
+            assert_eq!(art.texture.id, poster_id);
+            assert!(due.is_some());
+            assert!(output.textures_delta.set.contains_key(&poster_id));
+            assert!(has_hero_mesh(&output.shapes, poster_id));
+            let img = frame.image(poster_id).unwrap();
+            assert_eq!(img.size, [352, 198], "frame 1 uses budgeted animation density");
+            let px = img.pixels[99 * 352 + 176];
+            assert!(px.b() > 200 && px.r() < 40, "expected frame 1 blue pixel, got {px:?}");
+        });
+
+        // 6. Replace file on disk (different bytes/digest) -> new texture ID,
+        // and old poster_id is freed once no Art retains it.
+        let replacement = encode_png(&image::RgbaImage::from_pixel(
+            w,
+            h,
+            image::Rgba([24, 200, 64, 255]),
+        ));
+        std::fs::write(&path, &replacement).unwrap();
+        {
+            let cache = ctx.data(|d| d.get_temp::<CacheCell>(cache_id())).unwrap();
+            let mut guard = cache.lock().unwrap();
+            guard.entries.iter_mut().find(|e| e.key == key).unwrap().stamp =
+                Some(Instant::now() - VISIBLE_RECHECK - Duration::from_secs(1));
+        }
+        let follow_40 = scene.custom_paint(42, 4.0, true);
+        run_pass(&mut textures, 4.0, Some(follow_40), &scene, &mut |_, _, drawn| {
+            assert!(drawn.is_some());
+        });
+        jobs.borrow_mut().pop_front().expect("replacement decode job")();
+
+        let mut replacement_art = None;
+        let follow_41 = scene.custom_paint(42, 4.1, true);
+        run_pass(&mut textures, 4.1, Some(follow_41), &scene, &mut |frame, output, drawn| {
+            let (art, due) = drawn.expect("replacement static hero ready");
+            assert_ne!(art.texture.id, poster_id, "replaced file must allocate a fresh ID");
+            assert!(due.is_none());
+            assert!(has_hero_mesh(&output.shapes, art.texture.id));
+            let img = frame.image(art.texture.id).unwrap();
+            assert_eq!(img.size, [1024, 576]);
+            assert!(img.pixels[0].g() > 180 && img.pixels[0].r() < 40);
+            replacement_art = Some(art);
+        });
+        let replacement_art = replacement_art.unwrap();
+        let replacement_id = replacement_art.texture.id;
+        scene.present(Some(replacement_art), false, 4.1, false);
+        run_pass(&mut textures, 4.2, None, &scene, &mut |_, output, _| {
+            assert!(output.textures_delta.free.contains(&poster_id), "replaced old ID must be freed");
+        });
+        assert!(textures.image(poster_id).is_none());
+
+        // 7. Leave Home -> clear cache & scene frees the replacement ID too.
+        super::super::clear(&ctx);
+        scene = Scene::default();
+        run_pass(&mut textures, 4.3, None, &scene, &mut |_, output, _| {
+            assert!(output.textures_delta.free.contains(&replacement_id), "exit must free active ID");
+        });
+        assert!(textures.image(replacement_id).is_none());
     }
 }
 
