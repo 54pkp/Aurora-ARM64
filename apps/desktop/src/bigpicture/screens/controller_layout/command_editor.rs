@@ -33,6 +33,8 @@ pub(super) struct Draft {
     page: Page,
     focus: Option<Row>,
     painted_list_focus: Option<Row>,
+    painted_surface_focus: Option<Row>,
+    compact_status_surface: Option<bool>,
     discard_restore: Option<Row>,
     // A just-reached movement boundary remains a stable inert row until
     // leaving this subpage. The opposite direction needs deliberate navigation.
@@ -161,7 +163,7 @@ impl Draft {
         };
         let next_id=match &edit {NativeCommandEdit::Program(p)=>next_command_id(
             p.commands.iter().map(|c|c.id).max().unwrap_or(0), &p.commands, &[]),_=>1};
-        Some(Self{original:edit.clone(),edit,empty_edit,remembered_timings:Vec::new(),page:Page::List,focus:None,painted_list_focus:None,discard_restore:None,
+        Some(Self{original:edit.clone(),edit,empty_edit,remembered_timings:Vec::new(),page:Page::List,focus:None,painted_list_focus:None,painted_surface_focus:None,compact_status_surface:None,discard_restore:None,
             movement_boundary:None,save_failed:false,revision:1,next_id,before_first_paint:true,armed:false})
     }
     pub(super) fn revision(&self)->u64 {self.revision}
@@ -209,6 +211,17 @@ impl Draft {
         let label=format!("{} · {}", self.mode_label(), status);
         if self.save_failed {format!("{label} · {}",t!("Could not save controller settings."))}else{label}
     }
+    // Only the unsaved/retryable-denial status is essential when vertical
+    // space is short. Never abbreviate it into a claim that Save succeeded.
+    pub(super) fn critical_status_label(&self) -> Option<String> {
+        match (self.changed(), self.save_failed) {
+            (true, true) => Some(format!("{} · {}", t!("Not saved"),
+                t!("Could not save controller settings."))),
+            (true, false) => Some(t!("Not saved").into()),
+            (false, true) => Some(t!("Could not save controller settings.").into()),
+            (false, false) => None,
+        }
+    }
     #[cfg(test)]
     fn status_label_for(&self, live: bool, lang: i18n::Lang) -> String {
         let mode = match &self.edit {
@@ -250,7 +263,7 @@ impl Draft {
     }
     fn go(&mut self,page:Page,focus:Option<Row>) {
         self.page=page;self.focus=focus;
-        self.painted_list_focus=None;self.movement_boundary=None;
+        self.painted_list_focus=None;self.painted_surface_focus=None;self.movement_boundary=None;
         self.revision=self.revision.saturating_add(1);
         self.before_first_paint=true;
         self.armed=false;
@@ -259,10 +272,29 @@ impl Draft {
     // Only an index proven by the actual owned, visible dropdown is usable.
     // Do not change `focus`/selected: that would rekey the live menu signature.
     pub(super) fn remember_painted_focus(&mut self,row:Row) {
-        if self.page==Page::List && self.options().1.iter().any(|(actual,_)|*actual==row) {
-            self.painted_list_focus=Some(row);
+        if self.options().1.iter().any(|(actual,_)|*actual==row) {
+            self.painted_surface_focus=Some(row);
+            if self.page==Page::List {self.painted_list_focus=Some(row);}
         }
     }
+
+    // A headerless compact surface and the ordinary titled dropdown have
+    // different real signatures. Preserve only the exact previously painted
+    // row, and consume old input before either replacement surface can act.
+    pub(super) fn observe_status_layout(&mut self, compact:bool, actual:bool)->bool {
+        if !actual {return false;}
+        if self.compact_status_surface.replace(compact).is_some_and(|old|old!=compact) {
+            if let Some(row)=self.painted_surface_focus
+                && self.options().1.iter().any(|(actual,_)|*actual==row)
+            {
+                self.focus=Some(row);
+            }
+            self.retire_input();
+            return true;
+        }
+        false
+    }
+
     fn safe_list_focus(&self,preferred:Option<Row>)->Row {
         let candidates=[preferred,self.painted_list_focus,self.focus];
         for row in candidates.into_iter().flatten() {
@@ -565,51 +597,102 @@ pub(super) struct BannerLayout {
     pub(super) banner_band: egui::Rect,
     pub(super) text_rect: egui::Rect,
     pub(super) overlay_screen: egui::Rect,
+    pub(super) compact: bool,
     galley: std::sync::Arc<egui::Galley>,
 }
 
-/// Partition `view` into a top safe band for the command-draft status banner
-/// and a disjoint lower region for `sp_dropdown_overlay_owned` so neither the
-/// modal scrim nor a tall dropdown card (e.g. 17-item `Page::Target` at 150%)
-/// obscures the status text.
-pub(super) fn layout_status_banner(
+impl BannerLayout {
+    pub(super) fn dropdown_title<'a>(&self, original: &'a str) -> &'a str {
+        if self.compact { "" } else { original }
+    }
+}
+
+/// Partition the current visible surface into a passive status band and
+/// owned dropdown. Normally preserve the full titled card layout. At the
+/// one-row height floor, use its existing header budget for the critical
+/// status instead of clipping it away; never reserve space from that row.
+pub(super) fn layout_status_banner_with_priority(
     painter: &egui::Painter,
     view: egui::Rect,
     pad: f32,
     scale: f32,
     label: &str,
+    priority: Option<(&str, &str)>, // localized critical state, page title
     color: egui::Color32,
 ) -> BannerLayout {
-    use crate::bigpicture::{paint, steam_skin::SpMetrics};
-
+    use crate::bigpicture::{paint, steam_skin::SpMetrics, steam_ui::settings_paint};
+    // Keep the original owner viewport; clipping is evidence, not permission
+    // to move an otherwise occluded option into a newly actionable region.
     let s = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let text = settings_paint::text_scale_factor(settings_paint::native_text_scale_pct(painter.ctx()));
+    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
     let pad_x = pad.max(0.0).min(view.width().max(0.0) * 0.25);
     let pad_y = 10.0 * s;
     let max_width = (view.width() - 2.0 * pad_x).max(1.0);
-    // Preserve enough vertical room for the dropdown header, vertical padding,
-    // and at least one selectable row so `sp_dropdown_overlay_owned` stays open.
-    let row_h = paint::row_height(SpMetrics::FIELD_ROW_HEIGHT, s);
-    let min_overlay_h = ((64.0 * s + row_h) / 0.85).ceil().min(view.height().max(0.0));
-    let max_band_h = (view.height() - min_overlay_h).max(0.0);
-    let mut job = egui::text::LayoutJob::simple(
-        label.to_owned(),
-        ui::widgets::font(16.0 * s),
-        color,
-        max_width,
-    );
-    job.wrap.max_rows = 4;
-    job.wrap.overflow_character = Some('…');
-    let galley = painter.layout_job(job);
-    let band_h = (galley.size().y + pad_y * 2.0).min(max_band_h);
-    let split_y = (view.top() + band_h).clamp(view.top(), view.bottom());
+    let available_height = view.height().max(0.0);
+    // The normal primitive owns a 48*s title header, 16*s vertical padding,
+    // and a row. Reserve the same minimum normal height, including the
+    // accessibility header scale. The primitive caps larger title metrics.
+    let min_overlay_h = ((16.0 * s + 48.0 * s * text.max(1.0) + row_h) / 0.85)
+        .ceil().min(available_height);
+    let max_band_h = (available_height - min_overlay_h).max(0.0);
+    let layout = |value: &str, size: f32, width: f32, max_rows: usize| {
+        let mut job = egui::text::LayoutJob::simple(value.to_owned(),
+            ui::widgets::font(size), color, width);
+        job.wrap.max_rows = max_rows;
+        job.wrap.overflow_character = Some('…');
+        painter.layout_job(job)
+    };
+    let regular = layout(label, 16.0 * s * text, max_width, 4);
+    let regular_h = regular.size().y + 2.0 * pad_y;
+    let mut band = (regular, regular_h.min(max_band_h), pad_x, false);
+
+    if (band.0.elided || band.0.size().x > max_width || band.0.size().y > band.1) && view.is_positive()
+        && let Some((critical, page_title)) = priority
+    {
+        // Without a duplicate card title the shared primitive still owns
+        // 16*s vertical padding and an unchanged base selectable row.
+        let row_floor = ((16.0 * s + row_h) / 0.85).ceil();
+        let compact_h = (available_height - row_floor).max(0.0);
+        let compact_pad_x = (8.0 * s).min(view.width() * 0.1);
+        let compact_pad_y = 2.0 * s;
+        let compact_w = (view.width() - 2.0 * compact_pad_x).max(1.0);
+        // Honor the native text setting first. A compact label may use a
+        // smaller status style if needed, but never shrink option typography
+        // or hit geometry. Keep the actual page title too, especially the
+        // Discard question: a passive status must not hide consent context.
+        // If even the compact header cannot fit, preserve the ordinary card.
+        let with_title = format!("{critical}\n{page_title}");
+        for size in [16.0 * s * text, 14.0 * s * text, 16.0 * s, 14.0 * s, 13.0 * s] {
+            let candidate = layout(&with_title, size, compact_w, usize::MAX);
+            let needed = candidate.size().y + 2.0 * compact_pad_y;
+            let text_pos = egui::pos2(view.left()+compact_pad_x, view.top()+compact_pad_y);
+            let ink = candidate.rect.translate(text_pos.to_vec2());
+            if !candidate.elided && candidate.size().x <= compact_w && needed <= compact_h
+                && painter.clip_rect().contains_rect(ink)
+            {
+                band = (candidate, needed, compact_pad_x, true);
+                break;
+            }
+        }
+    }
+    let (galley, band_h, pad_x, compact) = band;
+    let split_y = if view.is_positive() {
+        (view.top()+band_h).clamp(view.top(),view.bottom())
+    }else{view.top()};
     let banner_band = egui::Rect::from_min_max(view.min, egui::pos2(view.right(), split_y));
     let text_top = banner_band.top() + ((banner_band.height() - galley.size().y) * 0.5).max(0.0);
-    let text_rect = egui::Rect::from_min_size(
-        egui::pos2(view.left() + pad_x, text_top),
-        galley.size(),
-    );
+    let text_rect = egui::Rect::from_min_size(egui::pos2(view.left() + pad_x, text_top), galley.size());
     let overlay_screen = egui::Rect::from_min_max(egui::pos2(view.left(), split_y), view.max);
-    BannerLayout { banner_band, text_rect, overlay_screen, galley }
+    BannerLayout { banner_band, text_rect, overlay_screen, compact, galley }
+}
+
+#[cfg(test)]
+fn layout_status_banner(
+    painter: &egui::Painter, view: egui::Rect, pad: f32, scale: f32,
+    label: &str, color: egui::Color32,
+) -> BannerLayout {
+    layout_status_banner_with_priority(painter, view, pad, scale, label, None, color)
 }
 
 /// Paint the top safe-band scrim behind the banner and render the status text
@@ -1254,37 +1337,58 @@ mod tests {
     }
 
     // Real owned dropdown and input-pass gate; all proposals remain local.
+    struct StatusPaint {
+        text: String,
+        bounds: egui::Rect,
+        clip: egui::Rect,
+        band: egui::Rect,
+        overlay: egui::Rect,
+        card: Option<egui::Rect>,
+        compact: bool,
+        elided: bool,
+    }
     struct DraftFrames {
         ctx:egui::Context,
         textures:crate::test_textures::FrameTextures,
         focus:crate::bigpicture::focus::Focus,
         now:f64,
         scale:f32,
+        screen_size:egui::Vec2,
+        text_pct:u8,
+        status:Option<StatusPaint>,
     }
     impl DraftFrames {
         fn new(scale:f32)->Self {
             let ctx=egui::Context::default();ui::install_fonts(&ctx);
             crate::bigpicture::paint::set_reduced_motion_ctx(&ctx,true);
-            Self{ctx,textures:Default::default(),focus:Default::default(),now:1.0,scale}
+            Self{ctx,textures:Default::default(),focus:Default::default(),now:1.0,scale,
+                screen_size:egui::vec2(900.0,500.0),text_pct:100,status:None}
         }
         fn frame(&mut self,d:&mut Draft,dir:Option<crate::bigpicture::focus::Dir>,confirm:bool,
             events:Vec<egui::Event>)->(Option<Row>,bool,Option<Row>,Option<egui::Rect>) {
             use crate::bigpicture::steam_ui::primitives::{sp_dropdown_overlay_owned,sp_dropdown_owned_visible_focus,SpDropdownOutcome};
             self.now+=0.05;
-            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(900.0,500.0));
-            let (title,rows,selected)=d.options();
-            let labels:Vec<_>=rows.iter().map(|(_,label)|label.as_str()).collect();
-            let owner=egui::Id::new(("w53-command-draft",d.revision()));
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,self.screen_size);
+            crate::bigpicture::steam_ui::settings_paint::publish_native_text_scale(&self.ctx,self.text_pct);
             let mut result=(None,false,None,None);
             let mut foreign_missing=false;
+            let mut expected_status=None;
             let scale=self.scale;
             let focus=&mut self.focus;
             let mut out=self.ctx.run_ui(egui::RawInput{screen_rect:Some(screen),time:Some(self.now),focused:true,events,..Default::default()},|ui| {
                 focus.begin(ui,dir,confirm);
+                let (mut title,mut rows,mut selected)=d.options();
+                let critical=d.critical_status_label();
+                let banner=layout_status_banner_with_priority(ui.painter(),screen,24.0*scale,scale,&d.status_label(false),
+                    critical.as_deref().map(|status|(status,title)),egui::Color32::WHITE);
+                let actual=ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard();
+                if d.observe_status_layout(banner.compact,actual){(title,rows,selected)=d.options();}
+                let title=banner.dropdown_title(title);
+                let labels:Vec<_>=rows.iter().map(|(_,label)|label.as_str()).collect();
+                let owner=egui::Id::new(("w53-command-draft",d.revision()));
                 let (neutral,pass)=raw_neutral(ui,!confirm);
-                let allow=d.allow_pass(ui.ctx().current_pass_index()==0&&!ui.ctx().will_discard(),neutral,pass);
+                let allow=d.allow_pass(actual,neutral,pass);
                 if !allow{focus.take_press();}
-                let banner=layout_status_banner(ui.painter(),screen,24.0*scale,scale,&d.status_label(false),egui::Color32::WHITE);
                 let outcome=sp_dropdown_overlay_owned(ui,focus,banner.overlay_screen,title,&labels,selected,scale,owner,egui::Id::new("opener"),false);
                 let observed=sp_dropdown_owned_visible_focus(ui,focus,owner,title,&labels,selected).map(|i|rows[i].0);
                 let foreign=sp_dropdown_owned_visible_focus(ui,focus,owner.with("foreign"),title,&labels,selected);
@@ -1293,9 +1397,26 @@ mod tests {
                 let picked=match outcome {SpDropdownOutcome::Selected(i) if allow=>Some(rows[i].0),_=>None};
                 result=(picked,allow,observed,hit);
                 paint_status_banner(ui,&banner,egui::Color32::WHITE);
+                expected_status=Some((banner.galley.job.text.clone(),banner.banner_band,banner.overlay_screen,banner.compact));
                 foreign_missing=foreign.is_none();
             });
-            self.textures.finish(&mut out);
+            let mut status=None;
+            self.textures.with_frame(&mut out,|_,output|{
+                if let Some((expected,band,overlay,compact))=&expected_status{
+                    let card=output.shapes.iter().find_map(|shape|match &shape.shape{
+                        egui::Shape::Rect(r) if r.fill==crate::bigpicture::steam_skin::SpPalette::GREYNEUTRAL_6=>Some(r.rect),
+                        _=>None,
+                    });
+                    status=output.shapes.iter().find_map(|shape|match &shape.shape{
+                        egui::Shape::Text(t) if t.galley.job.text==*expected=>Some(StatusPaint{
+                            text:t.galley.job.text.clone(),bounds:t.galley.rect.translate(t.pos.to_vec2()),
+                            clip:shape.clip_rect,band:*band,overlay:*overlay,card,compact:*compact,elided:t.galley.elided,
+                        }),
+                        _=>None,
+                    });
+                }
+            });
+            self.status=status;
             assert!(foreign_missing);
             result
         }
@@ -1369,6 +1490,16 @@ mod tests {
                 assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(20)));
                 frame.frame(&mut d,Some(Dir::Down),false,vec![]);
                 assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(30)));
+                // Short/normal refit must retain this same actually painted
+                // surviving row and consume the old confirm before Discard.
+                frame.screen_size=egui::vec2(420.0,198.0);
+                assert!(frame.frame(&mut d,None,true,vec![]).0.is_none());
+                frame.frame(&mut d,None,false,vec![]);
+                assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(30)));
+                frame.screen_size=egui::vec2(900.0,500.0);
+                assert!(frame.frame(&mut d,None,true,vec![]).0.is_none());
+                frame.frame(&mut d,None,false,vec![]);
+                assert_eq!(frame.frame(&mut d,None,false,vec![]).2,Some(Main(30)));
                 // Real painted focus overrides the original selected row.
                 assert!(d.back());
                 assert_eq!(d.options().1[d.options().2].0,Back);
@@ -1384,6 +1515,100 @@ mod tests {
                 let Decision::Save(NativeCommandEdit::Program(out))=d.choose(Save)else{panic!("explicit proposal")};
                 assert_eq!(out.commands.iter().map(|c|c.id).collect::<Vec<_>>(),vec![20,30]);
                 assert!(d.back());assert_eq!(d.choose(Cancel),Decision::Cancel);
+            });
+        }
+    }
+
+    #[test]
+    fn w53_command_short_view_keeps_dirty_denial_status_without_stale_confirm() {
+        use crate::bigpicture::focus::Dir;
+        use egui::{Event,Modifiers,PointerButton};
+        use Row::*;
+        for lang in [i18n::Lang::English,i18n::Lang::SimplifiedChinese] {
+            crate::builtin::with_language(lang,||{
+                // Effective Auto/manual scale samples are local paint inputs,
+                // not actual preference changes. Include enlarged text.
+                for (scale,text_pct) in [(1.5,100),(1.42,125),(1.5,150)] {
+                    for case in ["clean","dirty","retryable-denial"] {
+                        let mut d=Draft::new(None,Some(&three_commands())).unwrap();
+                        if case!="clean"{
+                            assert_eq!(d.choose(Main(20)),Decision::Continue);
+                            assert_eq!(d.choose(OpenSub(20,1)),Decision::Continue);
+                            assert_eq!(d.choose(EditTarget(Slot::Sub(20,1))),Decision::Continue);
+                            assert_eq!(d.choose(ChooseTarget(NativeTarget::Rb)),Decision::Continue);
+                            assert!(d.back()&&d.back());
+                            assert!(d.changed());
+                            if case=="retryable-denial" {d.save_failed();}
+                        }
+                        let original=d.original.clone();
+                        let edited=d.edit.clone();
+                        let mut frame=DraftFrames::new(scale);
+                        frame.text_pct=text_pct;
+                        let expected=d.critical_status_label();
+                        frame.frame(&mut d,None,false,vec![]);
+                        frame.frame(&mut d,Some(Dir::Down),false,vec![]);
+                        let normal=frame.frame(&mut d,None,false,vec![]);
+                        let row=normal.2.expect("fully visible owned row before resize");
+                        let rect=normal.3.expect("real prior selectable row rect");
+                        let normal_status=frame.status.as_ref().expect("normal persistent status");
+                        assert!(!normal_status.elided);
+                        if let Some(expected)=&expected {assert!(normal_status.text.contains(expected.as_str()));}
+                        let pointer=rect.center();
+                        let press=Event::PointerButton{pos:pointer,button:PointerButton::Primary,pressed:true,modifiers:Modifiers::NONE};
+                        let release=Event::PointerButton{pos:pointer,button:PointerButton::Primary,pressed:false,modifiers:Modifiers::NONE};
+                        assert!(frame.frame(&mut d,None,false,vec![Event::PointerMoved(pointer),press]).0.is_none());
+                        frame.screen_size=egui::vec2(420.0,198.0);
+                        // Old pointer release crosses the fitted geometry;
+                        // no choice or Save may be granted by that edge.
+                        assert!(frame.frame(&mut d,None,false,vec![release]).0.is_none());
+                        let settled=frame.frame(&mut d,None,false,vec![]);
+                        let hit=frame.frame(&mut d,None,false,vec![]);
+                        if case!="clean"{
+                            let status=frame.status.as_ref().expect("critical status actually painted");
+                            assert!(status.compact && !status.elided, "{case} {lang:?} {scale} {text_pct}");
+                            assert!(status.text.contains(expected.as_ref().unwrap().as_str()));
+                            assert!(status.text.contains(d.options().0));
+                            assert!(status.band.contains_rect(status.bounds) && status.clip.contains_rect(status.bounds));
+                            assert!(status.band.bottom()<=status.overlay.top());
+                            assert!(!status.card.expect("real dropdown card").intersects(status.bounds));
+                            assert_eq!(settled.2.or(hit.2),Some(row),"typed surviving row");
+                            assert_eq!(hit.2,Some(row));
+                            let active=hit.3.expect("real complete row");
+                            assert!(status.overlay.contains_rect(active) && !status.band.intersects(active));
+                            assert!(active.height()>=crate::bigpicture::paint::row_height(
+                                crate::bigpicture::steam_skin::SpMetrics::FIELD_ROW_HEIGHT,scale)-1.0);
+                            // Compact status is passive; only the exact live
+                            // dropdown choice can activate on a later A.
+                            assert_eq!(frame.frame(&mut d,None,true,vec![]).0,Some(row));
+                        }else{
+                            assert!(expected.is_none());
+                            assert!(frame.status.as_ref().is_none_or(|paint|
+                                !paint.text.contains(t!("Not saved")) && !paint.text.contains(t!("Could not save controller settings."))));
+                            assert!(!d.changed());
+                        }
+                        frame.screen_size=egui::vec2(900.0,500.0);
+                        // A held across replacement presentation must not choose
+                        // a new option, then a neutral pass re-arms.
+                        assert!(frame.frame(&mut d,None,true,vec![]).0.is_none());
+                        frame.frame(&mut d,None,false,vec![]);
+                        let restored=frame.frame(&mut d,None,false,vec![]);
+                        let full=frame.status.as_ref().expect("normal full banner restored");
+                        assert!(!full.compact && !full.elided && full.clip.contains_rect(full.bounds));
+                        if case!="clean"{
+                            assert_eq!(restored.2,Some(row));
+                            assert!(full.text.contains(expected.as_ref().unwrap().as_str()));
+                            let Decision::Save(proposal)=d.choose(Save) else {panic!("only explicit Save yields proposal");};
+                            assert_eq!(proposal,edited);
+                            assert!(d.back());
+                            assert_eq!(d.choose(Cancel),Decision::Cancel);
+                        }else{
+                            assert_eq!(d.choose(Save),Decision::Unchanged);
+                            assert!(!d.back());
+                        }
+                        assert_eq!(d.original,original);
+                        assert_eq!(d.edit,edited);
+                    }
+                }
             });
         }
     }
@@ -1555,5 +1780,18 @@ mod tests {
             assert_eq!(outcome, SpDropdownOutcome::Open);
             assert!(tiny_band.bottom() <= tiny_overlay.top());
         });
+        // The precise 420x198 floor now also has a real passive dirty label
+        // and a fully presented row, without borrowing the old modal title.
+        let mut short = DraftFrames::new(1.5);
+        short.screen_size = vec2(420.0, 198.0);
+        short.frame(&mut dirty_draft,None,false,vec![]);
+        let hit=short.frame(&mut dirty_draft,None,false,vec![]);
+        let banner=short.status.as_ref().expect("short status actually painted");
+        assert!(banner.compact && !banner.elided && banner.clip.contains_rect(banner.bounds));
+        assert!(banner.text.contains(t!("Not saved")) && banner.text.contains(dirty_draft.options().0));
+        assert!(banner.band.contains_rect(banner.bounds));
+        assert!(banner.overlay.contains_rect(hit.3.expect("complete owned row")));
+        assert!(hit.2.is_some());
+        assert!(!banner.card.expect("actual dropdown card").intersects(banner.bounds));
     }
 }
