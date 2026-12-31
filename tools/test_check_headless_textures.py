@@ -1668,6 +1668,25 @@ fn safe_ui_key(ui: &Ui) -> Id { Id::new((ui.clip_rect(), ui.layer_id())) }
             with self.subTest(tail=tail):
                 self.assertEqual(codes(prefix + tail + "}"), [])
 
+    def test_m32j_pre_finish_viewport_index_in_repaint_samples(self):
+        prefix = "fn sample() {\n let mut out=ctx.run_ui(raw, paint);\n"
+        guard = "crate::test_textures::finish_frame(&ctx, &mut out);"
+        root = "out.viewport_output[&egui::ViewportId::ROOT].repaint_delay"
+        for stmt in [f"let delay = {root};", f"last_delay = {root};", "let borrowed = &out.viewport_output[&id];"]:
+            with self.subTest(stmt=stmt):
+                fs = findings(prefix + stmt + "\n" + guard + "}")
+                self.assertEqual([(f.line, f.code) for f in fs], [(3, "panic-before-finish")])
+                self.assertIn("index into out.viewport_output", fs[0].detail)
+        for tail in [
+            guard + "let delay = " + root + ";",
+            "let optional = out.viewport_output.get(&id);" + guard,
+            "if out.viewport_output.contains_key(&id) {let delay=out.viewport_output[&id].repaint_delay;}" + guard,
+            "let unrelated = other.viewport_output[&id].repaint_delay;" + guard,
+            "textures.with_frame(&mut out, |_, output| {let delay=output.viewport_output[&id].repaint_delay;});",
+        ]:
+            with self.subTest(tail=tail):
+                self.assertEqual(codes(prefix + tail + "}"), [])
+
     def test_m32j_changed_file_cli_reports_and_clears_new_paths(self):
         # Unlike a clean real checkout, this exercises a nonempty changed-only
         # scan with the new diagnostics present, then fixed at the same base.
