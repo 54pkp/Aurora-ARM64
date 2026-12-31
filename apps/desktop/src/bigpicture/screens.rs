@@ -2754,6 +2754,91 @@ fn soundtrack_caption(label: &str) -> String {
         && !matches!(*c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).take(180).collect()
 }
 
+// A multi-disc catalogue needs at least two distinct, positive disc
+// numbers. Missing/zero values never imply a new disc or assign identity
+// according to list position.
+fn soundtrack_multiple_discs(discs:impl IntoIterator<Item=Option<u64>>)->bool {
+    let mut known=discs.into_iter().flatten().filter(|&n|n>0);
+    known.next().is_some_and(|first|known.any(|n|n!=first))
+}
+
+fn soundtrack_track_row_label(title:&str,disc:Option<u64>,track:Option<u32>,index:usize,multiple_discs:bool)->String {
+    let name=soundtrack_caption(title);
+    if let (true,Some(disc),Some(track))=(multiple_discs,disc.filter(|&n|n>0),track.filter(|&n|n>0)) {
+        // A short language-neutral disc/track number is first in the title
+        // lane, so the identity survives the existing long-title clipping.
+        format!("{disc}/{track:02}.  {name}")
+    } else {
+        // Preserve the historical row numbering for unnumbered/single-disc
+        // metadata; it is not an invented disc or a dispatch identity.
+        format!("{:02}.  {}",track.unwrap_or((index+1) as u32),name)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn m35l_ost_disc_metadata_label_distinguishes_verified_multidisc_rows() {
+    let multi=soundtrack_multiple_discs([Some(2),None,Some(1),Some(0),Some(2)]);
+    assert!(multi);
+    assert!(!soundtrack_multiple_discs([None,Some(0),None]));
+    assert!(!soundtrack_multiple_discs([None,Some(2),Some(2),Some(0)]));
+    assert!(soundtrack_multiple_discs([Some(1),Some(2)]));
+    let same="Synthetic placeholder";
+    let a=soundtrack_track_row_label(same,Some(1),Some(1),5,multi);
+    let b=soundtrack_track_row_label(same,Some(2),Some(1),0,multi);
+    assert_eq!(a,"1/01.  Synthetic placeholder");
+    assert_eq!(b,"2/01.  Synthetic placeholder");
+    assert_ne!(a,b);
+    assert_eq!(soundtrack_track_row_label(same,Some(2),Some(1),0,false),"01.  Synthetic placeholder");
+    assert_eq!(soundtrack_track_row_label(same,None,Some(1),4,multi),"01.  Synthetic placeholder");
+    assert_eq!(soundtrack_track_row_label(same,Some(0),Some(1),4,multi),"01.  Synthetic placeholder");
+    assert_eq!(soundtrack_track_row_label(same,Some(2),None,3,multi),"04.  Synthetic placeholder");
+    assert_eq!(soundtrack_track_row_label(same,Some(2),Some(0),3,multi),"00.  Synthetic placeholder");
+    let title=format!("A\n\u{202e}{}","synthetic".repeat(40));
+    let sanitized=soundtrack_caption(&title);
+    assert_eq!(sanitized.chars().count(),180);
+    assert_eq!(soundtrack_track_row_label(&title,Some(2),Some(4),0,multi),format!("2/04.  {sanitized}"));
+}
+
+#[cfg(test)]
+#[test]
+fn m35l_ost_disc_metadata_labels_reach_actual_visible_row_painter() {
+    use super::steam_ui::primitives::sp_row_info;
+    let ctx=egui::Context::default();
+    let mut textures=crate::test_textures::FrameTextures::default();
+    ui::install_fonts(&ctx);
+    let screen=Rect::from_min_size(pos2(0.0,0.0),vec2(1200.0,900.0));
+    let multi=soundtrack_multiple_discs([Some(2),Some(1)]);
+    for title in ["A","\u{7532}"] {
+        // Placeholder labels only: no media, track paths or player involved.
+        let first=soundtrack_track_row_label(title,Some(1),Some(1),1,multi);
+        let second=soundtrack_track_row_label(title,Some(2),Some(1),0,multi);
+        let long=soundtrack_track_row_label(&title.repeat(240),Some(2),Some(7),2,multi);
+        for scale in [1.0_f32,1.42,1.5] {
+            for width in [320.0_f32,600.0] {
+                let h=64.0*scale;
+                let rows=[Rect::from_min_size(pos2(20.0,20.0),vec2(width,h)),
+                    Rect::from_min_size(pos2(20.0,20.0+h),vec2(width,h)),
+                    Rect::from_min_size(pos2(20.0,20.0+2.0*h),vec2(width,h))];
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{
+                    for (row,label) in rows.iter().zip([&first,&second,&long]) {
+                        sp_row_info(ui.painter(),*row,label,"META",scale);
+                    }
+                });
+                textures.finish(&mut out);
+                for (i,label) in [&first,&second,&long].into_iter().enumerate() {
+                    let t=out.shapes.iter().find_map(|shape|match &shape.shape {
+                        egui::Shape::Text(t) if t.galley.job.text==*label && rows[i].contains(t.pos)=>Some(t),
+                        _=>None,
+                    }).expect("actual metadata row label was painted");
+                    if i<2 {assert!(!t.galley.elided,"short verified disc/track id should fit");}
+                }
+                assert!(long.starts_with("2/07.  "));
+            }
+        }
+    }
+}
+
 // The catalogue/grant is checked again by the actor, but the visible
 // detail must not admit a gesture against a stale owner or install either.
 fn soundtrack_detail_heading(detail: Option<&super::soundtrack::DetailReadback>) -> (&'static str, String) {
@@ -3295,12 +3380,14 @@ fn draw_soundtrack_tracks(
         );
     }
     let mut selected = None;
+    let multiple_discs=soundtrack_multiple_discs(album.tracks.iter().map(|track|
+        track.disc_number.filter(|&n|n>0).map(|n|n as u64)));
     for (index, track) in album.tracks.iter().enumerate() {
         let row = rect_at(y);
         y += row_h;
         let Ok(relative) = track.path.strip_prefix(&album.root_dir) else { continue; };
-        let name = soundtrack_caption(&track.title);
-        let label = format!("{:02}.  {}", track.track_number.unwrap_or((index + 1) as u32), name);
+        let label=soundtrack_track_row_label(&track.title,
+            track.disc_number.filter(|&n|n>0).map(|n|n as u64),track.track_number,index,multiple_discs);
         let mut format = track.format.extension().to_uppercase();
         if let Some((snapshot, clock, _)) = readback
             && clock.matches_track(&album.root_dir, &track.path) {
