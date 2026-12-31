@@ -20,6 +20,31 @@ use gap1a::rail::{
 /// module, not in a second renderer. Keep legacy entry points for callers shared by both skins.
 struct SettingsPageLayout;
 
+// Restrict the System reader to public build rows. The Device group can also
+// contain identifiers and diagnostic output that must never be announced.
+fn system_version_labels(lang: i18n::Lang) -> [&'static str; 4] {
+    [i18n::t!("Aurora version", @lang lang), i18n::t!("OS Version", @lang lang),
+        i18n::t!("Kernel", @lang lang), i18n::t!("Mesa Driver", @lang lang)]
+}
+
+pub(super) fn system_version_focus(focus: Option<egui::Id>, lang: i18n::Lang) -> bool {
+    focus.is_some_and(|id| system_version_labels(lang).into_iter()
+        .any(|label| id == egui::Id::unique(("bp-status", SYSTEM, label))))
+}
+
+#[test]
+fn w53_system_reader_scope_excludes_unfocused_private_and_cross_section_rows() {
+    for lang in [i18n::Lang::English, i18n::Lang::SimplifiedChinese] {
+        assert!(!system_version_focus(None, lang));
+        let id = |section, label: &str| Some(egui::Id::unique(("bp-status", section, label)));
+        assert!(!system_version_focus(id(SYSTEM, "Device serial"), lang));
+        for label in system_version_labels(lang) {
+            assert!(system_version_focus(id(SYSTEM, label), lang));
+            assert!(!system_version_focus(id(ACCOUNT, label), lang));
+        }
+    }
+}
+
 /// Snapshot of the page projection used to draw both skins. The page owns
 /// selection, scrolling and effect dispatch; the renderer reports real row bounds.
 struct SettingsRowPass {

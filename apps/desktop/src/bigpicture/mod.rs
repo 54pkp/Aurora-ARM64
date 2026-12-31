@@ -12861,7 +12861,9 @@ impl BigPicture {
                 && !self.in_game() && self.menu.is_none() && self.quick_access.is_none()
                 && ((self.page() == Page::Settings && (self.settings.is_section(settings::ACCESSIBILITY)
                     || self.settings.is_section(settings::DISPLAY)
-                    || (self.settings.is_section(settings::NOTIFICATIONS)
+                    || ((self.settings.is_section(settings::NOTIFICATIONS)
+                        || (self.settings.is_section(settings::SYSTEM)
+                            && settings::system_version_focus(self.focus.current, i18n::language())))
                         && !app.overlay.is_visible()
                         && !self.is_surface_pin_restricted(system::family_pin::RestrictedSurface::Settings))))
                     || Self::authenticated_voice_reader_page(self.page(), &app.state)),

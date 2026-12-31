@@ -2993,6 +2993,29 @@ fn inventory_gamepad_template() -> egui::Mesh {
     mesh
 }
 
+// Full wrapping is for version/build strings, not update or diagnostic
+// entries that may share the Device group.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn system_device_version_label(label: &str, lang: i18n::Lang) -> bool {
+    host::system_version_labels(lang).contains(&label)
+}
+
+// A visible read-only row may offer a public build label to the existing
+// retained-frame arbiter. The arbiter still owns page/visit admission and
+// actual announcement; this does not grant System a page scope.
+#[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
+fn offer_system_device_version(
+    ctx: &egui::Context, id: Id, device_version: bool, active_focus: bool,
+    rect: Rect, clip: Rect, label: &str, value: &str,
+) {
+    if device_version && active_focus && rect.is_positive() && clip.contains_rect(rect)
+        && !ctx.will_discard() && !value.trim().is_empty()
+    {
+        let spoken = format!("{label} · {value}");
+        crate::bigpicture::focus::offer_reader_label(ctx, id, true, &spoken);
+    }
+}
+
 impl SettingsPageLayout {
 
 
@@ -3155,30 +3178,6 @@ impl SettingsPageLayout {
             return Some((0.0, b));
         }
         Some((a, b))
-    }
-
-    // Full wrapping is for version/build strings, not update or diagnostic
-    // entries that may share the Device group.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn system_device_version_label(label: &str, lang: i18n::Lang) -> bool {
-        [t!("Aurora version", @lang lang), t!("OS Version", @lang lang),
-            t!("Kernel", @lang lang), t!("Mesa Driver", @lang lang)].contains(&label)
-    }
-
-    // A visible read-only row may offer a public build label to the existing
-    // retained-frame arbiter. The arbiter still owns page/visit admission and
-    // actual announcement; this does not grant System a page scope.
-    #[cfg(any(test, all(target_os = "linux", target_arch = "aarch64")))]
-    fn offer_system_device_version(
-        ctx: &egui::Context, id: Id, device_version: bool, active_focus: bool,
-        rect: Rect, clip: Rect, label: &str, value: &str,
-    ) {
-        if device_version && active_focus && rect.is_positive() && clip.contains_rect(rect)
-            && !ctx.will_discard() && !value.trim().is_empty()
-        {
-            let spoken = format!("{label} · {value}");
-            crate::bigpicture::focus::offer_reader_label(ctx, id, true, &spoken);
-        }
     }
 
     /// Compute adaptive height for a wrapped SteamOS `Row::Info` card (stacked
@@ -5029,7 +5028,6 @@ mod row_renderer {
         let mut textures = crate::test_textures::FrameTextures::default();
         let row = Rect::from_min_size(pos2(10.0, 20.0), vec2(280.0, 58.0));
         let clipped = Rect::from_min_max(row.min + vec2(0.0, 1.0), row.max);
-        let id = Id::unique("w53-focused-system-kernel");
         let zh = i18n::Lang::SimplifiedChinese;
         let zh_kernel = t!("Kernel", @lang zh);
         for (i, (label, value, active, clip, overlay, expected)) in [
@@ -5047,15 +5045,17 @@ mod row_renderer {
                 let ctx = ui.ctx();
                 let page = Scope { owner: 1, login: 1, visit: i.saturating_sub(2) as u64 + 1, layer: Layer::Page };
                 reader::begin(ctx, true);
-                reader::begin_layer(ctx, Some(page));
                 let lang = if value == "6.12.3" { zh } else { i18n::Lang::English };
+                let id = Id::unique(("bp-status", host::SYSTEM, label));
+                let scope = host::system_version_focus(Some(id), lang).then_some(page);
+                reader::begin_layer(ctx, scope);
                 offer_system_device_version(ctx, id, system_device_version_label(label, lang),
                     active, row, clip, label, value);
                 if overlay {
                     reader::begin_layer(ctx, Some(Scope { layer: Layer::Qam, ..page }));
                 }
                 let visible = (active && clip.contains_rect(row)).then_some(id);
-                let entered = reader::select_public(ctx, Some(page), Some(id), visible);
+                let entered = reader::select_public(ctx, scope, Some(id), visible);
                 let final_draw = reader::end(ctx, true);
                 effect = if final_draw == Effect::None { entered } else { final_draw };
             });
