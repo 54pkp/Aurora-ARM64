@@ -1,9 +1,40 @@
-//! Wrapper around the existing streaming Player. No clips are persisted,
-//! no external decoder/network is touched by the pure fixture tests.
+//! Wrapper around the existing streaming and verified-local `video::Player`.
+//! Local playback uses pinned regular descriptors verified by digest; no
+//! external decoder/network is touched by the pure fixture tests.
 use egui::{Align2,Color32,Context,Rect,Sense,Ui};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
+use std::sync::Arc;
 use tokio::runtime::Handle;
 use std::time::{Duration, Instant};
+
+static NEXT_LOCAL_TICKET: AtomicU64 = AtomicU64::new(1);
+
+fn next_local_ticket() -> u64 {
+    loop {
+        let ticket = NEXT_LOCAL_TICKET.fetch_add(1, Ordering::Relaxed);
+        if ticket != 0 {
+            return ticket;
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum PlaybackSource {
+    /// Verified locally cached owned startup movie (works offline).
+    Local {
+        clip: super::owned_cache::VerifiedClip,
+        /// Verified online URL fallback when local decoding is unavailable.
+        /// Always `None` while offline.
+        remote_fallback: Option<String>,
+    },
+    /// Verified online Steam CDN URL (never admitted while offline).
+    Remote(String),
+}
+
+impl PlaybackSource {
+    pub(super) fn local_only(&self) -> bool { matches!(self, Self::Local { remote_fallback: None, .. }) }
+}
 
 // A retained texture is not evidence that the playback clock is advancing.
 // Autoplay has no user-controlled pause. A stuck player must release ROOT.
@@ -42,13 +73,30 @@ fn startup_options() -> video::Options {
     video::Options { autoplay: true, muted: true, looping: false, ..Default::default() }
 }
 
+enum LocalState {
+    None,
+    Active {
+        lease: video::LocalPlayback,
+        allowed: Arc<AtomicBool>,
+        started_play: bool,
+    },
+}
+
 pub(super) enum Progress {Waiting,Playing,Ended,Failed}
 pub(super) struct Movie {
     probe:Option<Receiver<bool>>,
+    probe_started: bool,
     player:Option<video::Player>,
+    local: LocalState,
     // A decoder texture alone is not proof that this cover displayed anything.
     output: CoverOutput,
     clock:PlaybackClock,
+}
+
+impl Drop for Movie {
+    fn drop(&mut self) {
+        self.silence();
+    }
 }
 
 fn publish_probe_result(tx: SyncSender<bool>, supported: bool, wake: impl FnOnce()) {
@@ -69,7 +117,14 @@ pub(super) fn source(url: &str) -> Option<video::Source> {
 impl Movie {
     #[cfg(test)]
     pub(super) fn synthetic(presented: bool) -> Self {
-        let mut movie = Self { probe: None, player: None, output: CoverOutput::default(), clock: PlaybackClock::default() };
+        let mut movie = Self {
+            probe: None,
+            probe_started: true,
+            player: None,
+            local: LocalState::None,
+            output: CoverOutput::default(),
+            clock: PlaybackClock::default(),
+        };
         if presented {
             movie.record_painted_frame(Instant::now());
         }
@@ -81,7 +136,19 @@ impl Movie {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let mut movie = Self::synthetic(false);
         movie.probe = Some(rx);
+        movie.probe_started = true;
         (movie, tx)
+    }
+
+    pub(super) fn local_ready() -> Self {
+        Self {
+            probe: None,
+            probe_started: false,
+            player: None,
+            local: LocalState::None,
+            output: CoverOutput::default(),
+            clock: PlaybackClock::default(),
+        }
     }
 
     pub(super) fn take_probe(&mut self) -> Option<bool> {
@@ -94,7 +161,7 @@ impl Movie {
         }
     }
 
-    pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
+    fn spawn_probe(rt:&Handle,ctx:&Context)->Receiver<bool> {
         let (tx,rx)=std::sync::mpsc::sync_channel(1);
         let repaint=ctx.clone();
         rt.spawn_blocking(move || {
@@ -102,7 +169,18 @@ impl Movie {
                 repaint.request_repaint_of(egui::ViewportId::ROOT);
             });
         });
-        Self {probe:Some(rx),player:None,output:CoverOutput::default(),clock:PlaybackClock::default()}
+        rx
+    }
+
+    pub(super) fn probe(rt:&Handle,ctx:&Context)->Self {
+        Self {
+            probe: Some(Self::spawn_probe(rt, ctx)),
+            probe_started: true,
+            player: None,
+            local: LocalState::None,
+            output: CoverOutput::default(),
+            clock: PlaybackClock::default(),
+        }
     }
 
     #[cfg(test)]
@@ -112,6 +190,10 @@ impl Movie {
 
     pub(super) fn silence(&mut self) {
         if let Some(player) = self.player.as_mut() { player.set_muted(true); }
+        if let LocalState::Active { lease, allowed, .. } = &self.local {
+            allowed.store(false, Ordering::Release);
+            lease.cancel();
+        }
     }
 
     pub(super) fn stall_remaining(&self, now: Instant) -> Option<Duration> {
@@ -121,22 +203,105 @@ impl Movie {
     /// Audio follows the live cover paint, not the worker's first decoded frame.
     /// A retained texture from a previous paint is not an audible presentation.
     pub(super) fn finish_paint(&mut self, painted: bool, muted: bool, now: Instant) {
-        if painted { self.clock.last.get_or_insert((now, -1.0)); }
+        if painted {
+            self.clock.last.get_or_insert((now, -1.0));
+            if let LocalState::Active { lease, started_play, .. } = &mut self.local
+                && let Some(player) = self.player.as_mut()
+                && let Some(frame) = player.local_decoded_frame()
+                && lease.mark_view_frame(&frame)
+                && !*started_play
+            {
+                player.play();
+                *started_play = true;
+            }
+        }
         self.output.submit(painted, muted, |mute| {
             if let Some(player) = self.player.as_mut() { player.set_muted(mute); }
         });
     }
 
-    pub(super) fn advance(&mut self,rt:&Handle,ctx:&Context,url:&str)->Progress {
-        if self.player.is_none() {
-            match self.take_probe() {
-                Some(true) => {
-                    let Some(source)=source(url) else {return Progress::Failed;};
-                    self.player=Some(video::Player::new(rt,ctx,source,startup_options()));
-                }
-                Some(false) => return Progress::Failed,
-                None => return Progress::Waiting,
+    fn open_local_player(
+        ctx: &Context,
+        clip: &super::owned_cache::VerifiedClip,
+    ) -> Result<(video::Player, video::LocalPlayback, Arc<AtomicBool>), &'static str> {
+        if !clip.format.local_player_supported() {
+            return Err("Local startup movie decoder unavailable");
+        }
+        let file = clip
+            .open_verified_file()
+            .map_err(|_| "Cached startup movie file unavailable")?;
+        let allowed = Arc::new(AtomicBool::new(true));
+        let check_allowed = Arc::clone(&allowed);
+        let check_clip = clip.clone();
+        let ticket = next_local_ticket();
+        let local_file = video::LocalFile::new(file, clip.len, ticket, move |bytes| {
+            check_allowed.load(Ordering::Acquire) && check_clip.verify_bytes_digest(bytes)
+        })?;
+        match video::Player::new_local(ctx, local_file, startup_options()) {
+            Ok((player, lease)) => Ok((player, lease, allowed)),
+            Err(err) => {
+                allowed.store(false, Ordering::Release);
+                Err(err)
             }
+        }
+    }
+
+    fn ensure_remote_player(&mut self, rt: &Handle, ctx: &Context, url: &str) -> Progress {
+        if !self.probe_started {
+            self.probe = Some(Self::spawn_probe(rt, ctx));
+            self.probe_started = true;
+            return Progress::Waiting;
+        }
+        match self.take_probe() {
+            Some(true) => {
+                let Some(source) = source(url) else {
+                    return Progress::Failed;
+                };
+                self.player = Some(video::Player::new(rt, ctx, source, startup_options()));
+                Progress::Waiting
+            }
+            Some(false) => Progress::Failed,
+            None => Progress::Waiting,
+        }
+    }
+
+    pub(super) fn advance(&mut self, rt: &Handle, ctx: &Context, target: &PlaybackSource) -> Progress {
+        if self.player.is_none() {
+            match target {
+                PlaybackSource::Local { clip, remote_fallback } => {
+                    match Self::open_local_player(ctx, clip) {
+                        Ok((player, lease, allowed)) => {
+                            self.probe = None;
+                            self.player = Some(player);
+                            self.local = LocalState::Active {
+                                lease,
+                                allowed,
+                                started_play: false,
+                            };
+                        }
+                        Err(_) => {
+                            let Some(url) = remote_fallback.as_deref() else {
+                                return Progress::Failed;
+                            };
+                            let step = self.ensure_remote_player(rt, ctx, url);
+                            if self.player.is_none() {
+                                return step;
+                            }
+                        }
+                    }
+                }
+                PlaybackSource::Remote(url) => {
+                    let step = self.ensure_remote_player(rt, ctx, url);
+                    if self.player.is_none() {
+                        return step;
+                    }
+                }
+            }
+        }
+        if let LocalState::Active { lease, .. } = &self.local
+            && !lease.renew_visible()
+        {
+            return Progress::Failed;
         }
         let p=self.player.as_mut().unwrap();
         p.poll(ctx);
@@ -400,6 +565,49 @@ mod tests {
                 textures.finish(&mut frame);
             }
         }
+    }
+
+    #[test]
+    fn w52_m27q_offline_local_source_fails_closed_without_remote_probe() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let ctx = Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let missing_clip = super::super::owned_cache::VerifiedClip {
+            owner: 1001,
+            item_id: 7,
+            app_id: 42,
+            version: "items/42/missing.mp4".into(),
+            format: super::super::owned_cache::MediaFormat::Mp4,
+            source_url: "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/42/missing.mp4".into(),
+            name: "Synthetic".into(),
+            thumbnail: None,
+            path: dir.path().join("u-1001").join("clip-7-0000000000000000.mp4"),
+            len: 128,
+            sha256: "0".repeat(64),
+            cached_at_unix: 1,
+        };
+        let target = PlaybackSource::Local {
+            clip: missing_clip,
+            remote_fallback: None,
+        };
+        let mut movie = Movie::local_ready();
+        assert!(matches!(movie.advance(rt.handle(), &ctx, &target), Progress::Failed));
+        assert!(!movie.probe_started, "offline local failure must never probe remote fallback");
+
+        // Initial decoded frame from Player::new_local starts Paused before paint;
+        // it must wait for cover paint + play() rather than failing immediately.
+        let now = Instant::now();
+        let mut paused_start = Movie::synthetic(false);
+        assert!(matches!(
+            paused_start.sample(video::Status::Paused, true, None, now),
+            Progress::Waiting
+        ));
+        assert!(!paused_start.has_presented_frame());
+        paused_start.record_painted_frame(now);
+        assert!(matches!(
+            paused_start.sample(video::Status::Playing, true, Some(0.1), now + Duration::from_millis(50)),
+            Progress::Playing
+        ));
     }
 
     #[test]

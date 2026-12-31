@@ -9887,7 +9887,8 @@ mod columns {
             {
                 let state = &f.app.state;
                 let scope = (!f.app.demo && !f.app.exiting
-                    && state.phase == client::state::Phase::LoggedIn && state.online())
+                    && state.account != "demo" && state.steam_id != 0 && state.launch_epoch != 0
+                    && state.phase == client::state::Phase::LoggedIn)
                     .then_some((state.steam_id, state.launch_epoch, bp.page_focus_epoch, bp.page_since.to_bits()));
                 if let Some(target) = super::startup_movie_return_target(ticket, scope,
                     bp.focus.current, was, dir.is_some(), &list_rows)

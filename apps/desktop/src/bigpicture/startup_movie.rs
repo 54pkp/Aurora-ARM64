@@ -1,6 +1,8 @@
 //! Startup movie ownership and presentation are local to the actual launcher.
-//! Never use arbitrary URLs or cache a private movie to disk. The only
-//! admitted asset is the current authenticated owner's owned-item receipt.
+//! Never use arbitrary URLs or read another account's cached media. The only
+//! admitted assets are the current authenticated owner's owned-item receipts
+//! and integrity-verified copies cached for that exact owner/item/version.
+pub(crate) mod owned_cache;
 mod playback;
 
 use std::hash::{BuildHasher, Hash, Hasher};
@@ -20,10 +22,17 @@ const FAILED_SOURCE_COOLDOWN: Duration = Duration::from_secs(30);
 struct Scope { owner:u64, epoch:u64 }
 impl Scope {
     fn live(app:&SteamApp) -> Option<Self> {
-        let s=&app.state;
-        (!app.demo && s.phase==client::state::Phase::LoggedIn && s.online()
+        Self::from_state(&app.state, !app.demo && !app.exiting)
+    }
+
+    fn from_state(s: &client::State, permitted: bool) -> Option<Self> {
+        (permitted && s.phase==client::state::Phase::LoggedIn
             && s.account!="demo" && s.steam_id!=0 && s.launch_epoch!=0)
             .then_some(Self { owner:s.steam_id,epoch:s.launch_epoch })
+    }
+
+    fn login(self) -> owned_cache::LoginScope {
+        owned_cache::LoginScope { owner: self.owner, epoch: self.epoch }
     }
 }
 
@@ -111,6 +120,20 @@ fn choice_still_owned(items:&[ProfileItemChoice], picked:&Choice)->bool {
         && playable_url(item).as_ref()==Some(&picked.url)) && matching.next().is_none()
 }
 
+// A remote receipt is authoritative only in the current online login. A
+// disconnect can continue a local-only decoder, never an active remote route.
+fn current_choice(app: &SteamApp, scope: Scope, choice: &Choice) -> bool {
+    Scope::live(app) == Some(scope) && admitted_on_link(&app.state, scope, choice)
+}
+fn admitted_on_link(state: &client::State, scope: Scope, choice: &Choice) -> bool {
+    if state.online() {
+        state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice))
+    } else {
+        owned_cache::offline_clip_matching(scope.login(), choice.id, choice.app_id, &choice.url)
+            .is_some_and(|clip| clip.format.local_player_supported())
+    }
+}
+
 fn random_seed()->u64 {
     let mut hash=std::collections::hash_map::RandomState::new().build_hasher();
     Instant::now().hash(&mut hash);
@@ -184,13 +207,23 @@ impl PreviewReturn {
 
 /// Bind the originating authenticated settings view and its exact admitted
 /// catalog row. The captured URL is only a comparison witness; the player
-/// always selects a fresh validated resource from the current owned list.
+/// always selects a fresh validated resource from the current owned list
+/// (or the owner's verified local cache while offline).
 pub(crate) fn request_preview(ctx:&Context,owner:u64,epoch:u64,visit:u64,id:u64,app_id:model::AppId,url:&str,app:&SteamApp)->bool {
     let scope=Scope{owner,epoch};
     let choice=Choice{id,app_id,url:url.to_owned()};
-    if Scope::live(app)!=Some(scope)
-        || !app.state.owned_startup_movies().is_some_and(|items|choice_still_owned(items,&choice))
-    {return false;}
+    if Scope::live(app)!=Some(scope) {
+        return false;
+    }
+    let admitted = if app.state.online() {
+        app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, &choice))
+    } else {
+        owned_cache::offline_clip_matching(scope.login(), id, app_id, url)
+            .is_some_and(|clip| clip.format.local_player_supported())
+    };
+    if !admitted {
+        return false;
+    }
     enqueue_preview(ctx,scope,visit,choice,Prefs::from_app(app))
 }
 
@@ -286,6 +319,7 @@ struct Attempt {
     retiring: bool,
     preview:Option<Preview>,
     selected:Option<Choice>,
+    source: Option<playback::PlaybackSource>,
     player:Option<playback::Movie>,
 }
 
@@ -313,6 +347,7 @@ impl Attempt {
         self.retire_decoder();
         self.preview = None;
         self.selected = None;
+        self.source = None;
         self.retiring = true;
     }
 
@@ -444,7 +479,25 @@ impl Runtime {
         ctx.data_mut(|d|d.remove::<Preview>(preview_key()));
     }
 
+    /// Also runs when the root is not painting: never drain a prior-account
+    /// download or re-admit disk bytes behind the logout/account switch boundary.
+    pub(super) fn sync_movie_login(&mut self, ctx: &Context, state: &client::State, permitted: bool) -> bool {
+        let live = Scope::from_state(state, permitted);
+        self.check_login(ctx, live.map_or(0, |s| s.owner), live.map_or(0, |s| s.epoch));
+        if let Some(scope) = live {
+            owned_cache::observe_cm(scope.login(), state);
+            if !state.online() && self.active.as_ref().is_some_and(|a| {
+                a.source.as_ref().is_some_and(|s| !s.local_only()) ||
+                a.selected.as_ref().is_some_and(|c| !admitted_on_link(state, scope, c))
+            }) {
+                self.retire_cover(ctx);
+            }
+        }
+        live.is_some()
+    }
+
     pub(super) fn check_login(&mut self,ctx:&Context,owner:u64,epoch:u64) {
+        owned_cache::observe_login(owned_cache::LoginScope::new(owner, epoch));
         let next=Scope{owner,epoch};
         if self.handed_off_home != Some(next) { self.handed_off_home=None; }
         self.failed_sources.retain(|failed| failed.scope == next
@@ -512,11 +565,23 @@ impl Runtime {
         self.filter_runtime_return(ctx, safe_scope);
         if ctx.current_pass_index()!=0 || ctx.will_discard() {
             return self.prepare_replay(ctx, scope.filter(|_| safe), Prefs::from_app(app), preview_visit,
-                |choice| app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)));
+                |choice| {
+                    if app.state.online() {
+                        app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice))
+                    } else {
+                        scope.is_some_and(|live| owned_cache::offline_clip_matching(
+                            live.login(), choice.id, choice.app_id, &choice.url,
+                        ).is_some_and(|clip| clip.format.local_player_supported()))
+                    }
+                });
         }
         let owner = (app.state.phase == client::state::Phase::LoggedIn && app.state.steam_id != 0)
             .then_some(app.state.steam_id);
-        let launch = self.gate.admit_launch(owner, scope, safe && launch_home, interacted, Instant::now());
+        // A disconnected launch without an admitted offline clip still waits
+        // for the current CM, rather than consuming the bounded entry permit.
+        let launch_scope = scope.filter(|s| app.state.online() || (safe && self.gate.pending &&
+            owned_cache::offline_catalog(s.login()).iter().any(|clip| clip.format.local_player_supported())));
+        let launch = self.gate.admit_launch(owner, launch_scope, safe && launch_home, interacted, Instant::now());
         let last=self.gate.last_safe;
         if !safe || scope.is_none() {
             // An ordinary Guide drawer covers the movie but remains in the
@@ -551,19 +616,19 @@ impl Runtime {
             // same fallback even when no paid/owned movie was selected.
             if cause==Cause::Wake && prefs.owner==scope.owner {
                 self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-                    retiring:false,preview:None,selected:None,player:None});
+                    retiring:false,preview:None,selected:None,source:None,player:None});
                 self.suppress_legacy=true;
                 return true;
             }
             return false;
         }
         self.active=Some(Attempt{scope,cause,prefs,at:Instant::now(),
-            retiring:false,preview,selected:None,player:None});
+            retiring:false,preview,selected:None,source:None,player:None});
         if !cause.preview() {
             self.suppress_legacy = true;
             // One CM read at the admitted root entry, before decoder polling.
             // A pending/terminal actor receipt is shared, never duplicated.
-            if app.state.startup_movies_receipt().is_none() {
+            if app.state.online() && app.state.startup_movies_receipt().is_none() {
                 app.client.send(client::Command::LoadStartupMovies {
                     language: i18n::language().steam_name().to_owned(),
                 });
@@ -724,7 +789,7 @@ impl Runtime {
 
         let skip = cancel || cover.as_ref().is_some_and(|cover| cover.skip(ui, attempt.at));
         if !skip && !attempt.retiring && attempt.selected.as_ref().is_some_and(|choice|
-            !app.state.owned_startup_movies().is_some_and(|items| choice_still_owned(items, choice)))
+            !current_choice(app, attempt.scope, choice))
         {
             // Revocation is not a source/decoder failure even at the deadline.
             return self.finish(true);
@@ -736,10 +801,28 @@ impl Runtime {
         // visible frame. It must not probe a decoder or resurrect the intro.
         let Some(cover) = cover else { return self.finish(false); };
         let a=self.active.as_mut().unwrap();
-        // The renderer may not use a stale list after logout, reconnect or a
-        // changed owned-item response. Never retain or read a user movie URI
-        // from preference text; only the actor's current checked collection.
-        let items=app.state.owned_startup_movies();
+        let login = a.scope.login();
+        let online = app.state.online();
+        // Online mode reads the actor's current authenticated collection.
+        // Offline mode reads ONLY this owner's integrity-verified locally
+        // playable clips from the managed cache, never initiating network I/O.
+        let offline_clips = if online {
+            Vec::new()
+        } else {
+            owned_cache::offline_catalog(login)
+                .into_iter()
+                .filter(|clip| clip.format.local_player_supported())
+                .collect()
+        };
+        let offline_items: Vec<ProfileItemChoice> = offline_clips
+            .iter()
+            .map(owned_cache::VerifiedClip::to_profile_choice)
+            .collect();
+        let items: Option<&[ProfileItemChoice]> = if online {
+            app.state.owned_startup_movies()
+        } else {
+            Some(offline_items.as_slice())
+        };
         // A same-ID catalog replacement between the card click and this
         // frame is not permission to preview the new movie. In particular,
         // do not probe/start a decoder for a changed path/AppID.
@@ -756,12 +839,32 @@ impl Runtime {
                     failed_remaining(failures, a.scope, url, now).is_some())
                     else{return self.finish(true);};
                 if a.preview.as_ref().is_some_and(|preview|preview.choice!=choice) {return self.finish(true);}
-                a.selected=Some(choice);
-                // Existing FFmpeg capability check may spawn a process on
-                // first use. Probe once on a worker before constructing Player.
-                a.player=Some(playback::Movie::probe(app._rt.handle(),&ctx));
+                let resolved = if online {
+                    let item = items.iter().find(|item| item.id == choice.id && item.app_id == choice.app_id);
+                    let spec = item.and_then(|item| owned_cache::AssetSpec::from_item(a.scope.owner, item));
+                    let cached = spec.as_ref().and_then(|s| owned_cache::verified_clip(login, s));
+                    resolve_playback_source(&choice, cached, true)
+                } else {
+                    let clip = offline_clips
+                        .iter()
+                        .find(|clip| clip.item_id == choice.id && clip.app_id == choice.app_id && clip.source_url == choice.url)
+                        .cloned();
+                    resolve_playback_source(&choice, clip, false)
+                };
+                let Some((source, prefer_local)) = resolved else {
+                    return self.finish(true);
+                };
+                a.selected = Some(choice);
+                a.source = Some(source);
+                a.player = Some(if prefer_local {
+                    playback::Movie::local_ready()
+                } else {
+                    // Existing FFmpeg capability check may spawn a process on
+                    // first use. Probe once on a worker before constructing Player.
+                    playback::Movie::probe(app._rt.handle(), &ctx)
+                });
             } else {
-                if a.cause.preview() {return self.finish(true);}
+                if a.cause.preview() || !online {return self.finish(true);}
                 if app.state.startup_movies_receipt().is_some_and(|receipt|
                     matches!(receipt.status, model::StartupMovieStatus::Failed(_))) {
                     return self.finish(true);
@@ -772,8 +875,12 @@ impl Runtime {
         }
         if let Some(choice)=a.selected.as_ref() {
             if !items.is_some_and(|items|choice_still_owned(items,choice)){return self.finish(true);}
+            let Some(source) = a.source.as_ref() else { return self.finish(true); };
+            if !online && !source.local_only() {
+                return self.finish(true);
+            }
             let player=a.player.as_mut().expect("selected movie has its decoder attempt");
-            match player.advance(app._rt.handle(),&ctx,&choice.url) {
+            match player.advance(app._rt.handle(),&ctx,source) {
                 playback::Progress::Failed=>return self.finish_failed_source(Instant::now()),
                 playback::Progress::Ended=>return self.finish(false),
                 _=>{}
@@ -796,6 +903,35 @@ impl Runtime {
         let wake = a.player.as_ref().and_then(|p| p.stall_remaining(now)).map_or(hard, |stall| hard.min(stall));
         ctx.request_repaint_after_for(wake, egui::ViewportId::ROOT);
         FrameResult::Covered
+    }
+}
+
+/// Prefer a verified locally cached clip over remote streaming. While offline,
+/// only a locally decodable cached clip is admitted and no remote fallback exists.
+fn resolve_playback_source(
+    choice: &Choice,
+    cached: Option<owned_cache::VerifiedClip>,
+    online: bool,
+) -> Option<(playback::PlaybackSource, bool)> {
+    match cached {
+        Some(clip) => {
+            let local_ok = clip.format.local_player_supported();
+            if !online && !local_ok {
+                return None;
+            }
+            // Once a supported pinned local source is chosen, a loss of link
+            // must never hand the decoder an outstanding network fallback.
+            let remote_fallback = (online && !local_ok).then(|| choice.url.clone());
+            Some((
+                playback::PlaybackSource::Local {
+                    clip,
+                    remote_fallback,
+                },
+                local_ok,
+            ))
+        }
+        None if online => Some((playback::PlaybackSource::Remote(choice.url.clone()), false)),
+        None => None,
     }
 }
 
@@ -873,7 +1009,7 @@ mod tests {
         let make=|shown|Runtime {
             active:Some(Attempt{scope,cause:Cause::Launch,
                 prefs:Prefs{owner:12,id:9,shuffle:false,resume:false},
-                at:Instant::now(),retiring:false,preview:None,selected:None,
+                at:Instant::now(),retiring:false,preview:None,selected:None,source:None,
                 player:Some(playback::Movie::synthetic(shown))}),
             suppress_legacy:true,
             ..Default::default()
@@ -901,7 +1037,7 @@ mod tests {
         let scope=Scope{owner:12,epoch:4};
         let prefs=Prefs{owner:12,id:9,shuffle:false,resume:false};
         let preview=Preview{scope,visit:8,choice:Choice{id:9,app_id:10,url:"fixture".into()},prefs,frame:4};
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),retiring:false,preview:Some(preview),selected:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(9),at:Instant::now(),retiring:false,preview:Some(preview),selected:None,source:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{id:5,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{owner:13,..prefs},Some(8)));
@@ -962,7 +1098,7 @@ mod tests {
             (Attempt {
                 scope, cause: Cause::Preview(id), prefs, at, retiring: false,
                 preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame }),
-                selected: Some(choice), player: Some(player),
+                selected: Some(choice), source: None, player: Some(player),
             }, probe)
         };
         let (first, late_first) = make(17, "same.fixture.webm", 1);
@@ -1001,6 +1137,7 @@ mod tests {
                 retiring: false,
                 preview: None,
                 selected: None,
+                source: None,
                 player: shown.then(|| playback::Movie::synthetic(true)),
             }),
             suppress_legacy: true,
@@ -1021,7 +1158,7 @@ mod tests {
         assert!(!ticket.current(scope,prefs,Some(9),17));
         assert!(choice_still_owned(std::slice::from_ref(&item),&choice));
         assert!(!choice_still_owned(&[],&choice));
-        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),retiring:false,preview:Some(ticket),selected:None,player:None};
+        let attempt=Attempt{scope,prefs,cause:Cause::Preview(17),at:Instant::now(),retiring:false,preview:Some(ticket),selected:None,source:None,player:None};
         assert!(attempt.current(scope,prefs,Some(8)));
         assert!(!attempt.current(scope,Prefs{resume:false,..prefs},Some(8)));
         assert!(!attempt.current(scope,Prefs{shuffle:false,..prefs},Some(8)));
@@ -1438,6 +1575,75 @@ mod tests {
     }
 
     #[test]
+    fn w52_m27q_playback_prefers_verified_local_clip_and_fails_closed_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = owned_cache::AssetSpec::from_parts(
+            1001,
+            7,
+            42,
+            "items/42/intro.mp4",
+            "Intro",
+            None,
+        )
+        .unwrap();
+        let clip = owned_cache::commit_verified_bytes(
+            dir.path(),
+            &spec,
+            &owned_cache::synthetic_mp4(0x55),
+        )
+        .unwrap();
+        let choice = Choice {
+            id: 7,
+            app_id: 42,
+            url: spec.source_url.clone(),
+        };
+
+        // Online + cached -> Local with online fallback.
+        let (src_online_cached, prefer_local) =
+            resolve_playback_source(&choice, Some(clip.clone()), true).unwrap();
+        assert_eq!(prefer_local, clip.format.local_player_supported());
+        assert!(matches!(
+            src_online_cached,
+            playback::PlaybackSource::Local { ref remote_fallback, .. }
+                if remote_fallback.is_some() != prefer_local
+        ));
+
+        // Online + uncached -> Remote.
+        let (src_online_remote, prefer_local) = resolve_playback_source(&choice, None, true).unwrap();
+        assert!(!prefer_local);
+        assert!(matches!(src_online_remote, playback::PlaybackSource::Remote(_)));
+
+        // Offline + uncached -> None (fail closed, no remote stream).
+        assert!(resolve_playback_source(&choice, None, false).is_none());
+
+        // Offline + cached -> matches local_player_supported() with NO remote fallback.
+        let offline = resolve_playback_source(&choice, Some(clip.clone()), false);
+        if clip.format.local_player_supported() {
+            let (src, prefer) = offline.expect("local MP4 playable offline");
+            assert!(prefer);
+            assert!(matches!(
+                src,
+                playback::PlaybackSource::Local { remote_fallback: None, .. }
+            ));
+        } else {
+            assert!(offline.is_none());
+        }
+
+        // Switching login retires card readouts alongside runtime cover.
+        let ctx = Context::default();
+        owned_cache::publish_card_readout(
+            "startup-movie-0123456789abcdef-select-7".into(),
+            7,
+            owned_cache::CacheStatus::Downloaded,
+            None,
+        );
+        assert!(owned_cache::lookup_card_status("startup-movie-0123456789abcdef-select-7").is_some());
+        let mut rt = Runtime::default();
+        rt.check_login(&ctx, 0, 0);
+        assert!(owned_cache::lookup_card_status("startup-movie-0123456789abcdef-select-7").is_none());
+    }
+
+    #[test]
     fn w49_preview_default_or_other_owner_cannot_start_and_url_format_is_real() {
         let owner=Scope {owner:1,epoch:2};let next=Scope {owner:1,epoch:3};
         let preview=Preview{scope:owner,visit:41,choice:Choice{id:8,app_id:10,
@@ -1500,6 +1706,7 @@ mod tests {
             retiring: false,
             preview: Some(Preview { scope, visit: 8, choice: choice.clone(), prefs, frame: 1 }),
             selected: Some(choice.clone()),
+            source: None,
             player: Some(player),
         };
 
