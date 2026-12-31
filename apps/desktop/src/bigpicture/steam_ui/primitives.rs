@@ -3158,7 +3158,7 @@ pub(crate) fn sp_dropdown_overlay(
     selected: usize,
     scale: f32,
 ) -> SpDropdownOutcome {
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, None)
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, None, None)
 }
 
 /// Same picker and ownership as the legacy entry. A caller that has actually
@@ -3169,7 +3169,7 @@ pub(crate) fn sp_dropdown_overlay_with_backdrop(
     ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str],
     selected: usize, scale: f32, backdrop_painted: bool,
 ) -> SpDropdownOutcome {
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, backdrop_painted, None)
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, backdrop_painted, None, None)
 }
 
 /// Owner-scoped picker. Route Back here and keep drawing while Open, then
@@ -3217,7 +3217,21 @@ pub(crate) fn sp_dropdown_overlay_owned_with_choice_gate(
         }),
         false,
         None,
+        None,
     )
+}
+
+/// Owner-scoped picker with per-row admission. Preserve labels and indices
+/// for unavailable options, including an unavailable saved value. The mask
+/// participates in the session signature; it is never a runtime capability.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sp_dropdown_overlay_owned_with_enabled_rows(
+    ui: &Ui, focus: &mut Focus, screen: Rect, title: &str, options: &[&str],
+    enabled: &[bool], selected: usize, scale: f32, owner: Id, return_to: Id, back: bool,
+) -> SpDropdownOutcome {
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale,
+        Some(SpDropdownOwner { id:owner, return_to, back, block_choice:false }),
+        false, None, Some(enabled))
 }
 
 /// Keyboard Settings only: report the actual painted, clipped animated card
@@ -3229,7 +3243,7 @@ pub(crate) fn sp_dropdown_overlay_with_painted_rect(
     selected: usize, scale: f32, painted: &mut Option<Rect>,
 ) -> SpDropdownOutcome {
     *painted = None;
-    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, Some(painted))
+    dropdown_overlay(ui, focus, screen, title, options, selected, scale, None, false, Some(painted), None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3245,7 +3259,10 @@ fn dropdown_overlay(
     owner: Option<SpDropdownOwner>,
     backdrop_painted: bool,
     painted: Option<&mut Option<Rect>>,
+    enabled_rows: Option<&[bool]>,
 ) -> SpDropdownOutcome {
+    let row_enabled = |idx: usize| enabled_rows.is_none_or(|flags|
+        flags.len() == options.len() && flags.get(idx).copied() == Some(true));
     let ctx = ui.ctx();
     let frame = ctx.cumulative_frame_nr();
     let now = ui.input(|i| i.time);
@@ -3255,7 +3272,8 @@ fn dropdown_overlay(
         |scope| ui.id().with(("sp-dropdown-owned", scope.id)),
     );
     let previous = ctx.data(|data| data.get_temp::<SpDropdownSession>(key));
-    let signature = Id::new((title, options, selected));
+    let signature = enabled_rows.map_or_else(|| Id::new((title, options, selected)),
+        |flags| Id::new((title, options, selected, flags)));
     if previous
         .as_ref()
         .is_some_and(|state| state.finished && state.frame == frame)
@@ -3427,19 +3445,21 @@ fn dropdown_overlay(
         state.exit = Some((now, state.pose(now, false)));
         state.pointer = None;
     }
-    let clamped_sel = selected.min(options.len() - 1);
+    let wanted = selected.min(options.len() - 1);
+    let default = if row_enabled(wanted) { Some(wanted) } else { (0..options.len()).find(|&i| row_enabled(i)) };
+    let clamped_sel = default.unwrap_or(wanted);
     let had_valid_focus = focus
         .current
-        .is_some_and(|cur| (0..options.len()).any(|i| opt_id(i) == cur));
+        .is_some_and(|cur| (0..options.len()).any(|i| row_enabled(i) && opt_id(i) == cur));
     if state.exit.is_none() && (stale || !had_valid_focus || (fresh && owner.is_some())) {
-        focus.current = Some(opt_id(clamped_sel));
+        focus.current = default.map(|idx| opt_id(idx));
         focus.by_pointer = false;
     }
     if stale || (owner.is_some() && (fresh || !had_valid_focus)) {
         focus.take_press(); // opening A or A aimed at a removed option cannot select
     }
     let focused_idx = (0..options.len())
-        .find(|&i| Some(opt_id(i)) == focus.current)
+        .find(|&i| row_enabled(i) && Some(opt_id(i)) == focus.current)
         .unwrap_or(clamped_sel);
     let focused_top = row_offsets[focused_idx];
     let focused_bottom = row_offsets[focused_idx + 1];
@@ -3586,6 +3606,7 @@ fn dropdown_overlay(
             state.pointer = None;
         }
         if pressed && !refitted && !mixed && !wheel_event && focus.last_dir.is_none()
+            && !(enabled_rows.is_some() && stale)
             && let Some(origin) = origin.filter(|point| viewport.contains(*point))
         {
             let geometry = SpDropdownGeometry {
@@ -3596,7 +3617,7 @@ fn dropdown_overlay(
                 scroll_origin: state.scroll,
                 dragged: false,
                 option: (0..options.len()).find(|&idx| {
-                    geometry.selectable(idx) && geometry.hits(idx, origin)
+                    row_enabled(idx) && geometry.selectable(idx) && geometry.hits(idx, origin)
                 }),
                 in_list: entry_clip.contains(origin),
                 outside: !entry_card.contains(origin),
@@ -3654,7 +3675,7 @@ fn dropdown_overlay(
         if let Some(press) = state.pointer.as_mut() {
             if let Some(idx) = press.option {
                 let inside = |pos| geometry.hits(idx, pos);
-                if !geometry.selectable(idx) || !pointer.is_some_and(inside)
+                if !row_enabled(idx) || !geometry.selectable(idx) || !pointer.is_some_and(inside)
                     || !dropdown_pointer_stayed(ui, pressed, inside)
                 {
                     press.option = None;
@@ -3707,7 +3728,7 @@ fn dropdown_overlay(
         // A fresh controller press can select a visible row. Navigation+A,
         // wheel+A, a pointer gesture, a refit, or a repeat pass cannot do so.
         if process_input && confirm && !refitted && !awaiting_refit_paint
-            && !wheel_event && !pointer_flow
+            && !wheel_event && !pointer_flow && row_enabled(focused_idx)
         {
             if focus.last_dir.is_some() || !geometry.selectable(focused_idx) {
                 state.scroll =
@@ -3719,7 +3740,7 @@ fn dropdown_overlay(
             }
         }
         if released && !mixed && !wheel_event && !block_choice {
-            if let Some(idx) = state.pointer.and_then(|press| press.option) {
+            if let Some(idx) = state.pointer.and_then(|press| press.option).filter(|&idx| row_enabled(idx)) {
                 picked = Some(idx);
                 focus.current = Some(opt_id(idx));
                 focus.by_pointer = false;
@@ -3736,6 +3757,9 @@ fn dropdown_overlay(
             }
         }
         for idx in 0..options.len() {
+            // Keep unavailable rows in the painted/scrollable list but never
+            // register an interactive hit, focus item or confirm sound.
+            if !row_enabled(idx) { continue; }
             let row = geometry.row(idx);
             // Keep geometry registered for keyboard travel, but on the pointer
             // pass only the modal owner above may arbitrate a release.
@@ -3788,7 +3812,8 @@ fn dropdown_overlay(
             continue;
         }
         let is_selected = idx == selected;
-        let is_focused = state.focused == Some(opt_id(idx));
+        let enabled = row_enabled(idx);
+        let is_focused = enabled && state.focused == Some(opt_id(idx));
         if is_focused {
             // A slight inward settle never moves the registered option rect.
             let pill = row_rect.shrink2(vec2(
@@ -3808,7 +3833,9 @@ fn dropdown_overlay(
             row_p.rect_filled(row_rect, cr, tint(SpPalette::SURFACE_TRANSLUCENT_15));
         }
 
-        let ink = tint(if is_focused {
+        let ink = tint(if !enabled {
+            SpPalette::GREYNEUTRAL_11
+        } else if is_focused {
             SpPalette::FOCUS_INK
         } else if is_selected {
             SpPalette::HIGH_EMPHASIS
@@ -3835,7 +3862,9 @@ fn dropdown_overlay(
             item_p.galley(l_pos, lg, ink);
         }
         if is_selected {
-            let check_color = tint(if is_focused {
+            let check_color = tint(if !enabled {
+                SpPalette::GREYNEUTRAL_11
+            } else if is_focused {
                 SpPalette::FOCUS_INK
             } else {
                 SpPalette::BLUE_8
@@ -3872,7 +3901,7 @@ fn dropdown_overlay(
             *receipt = Some(clipped);
         }
     }
-    if let Some(idx) = picked {
+    if let Some(idx) = picked.filter(|&idx| row_enabled(idx)) {
         finish(state, focus, SpDropdownOutcome::Selected(idx))
     } else {
         ctx.data_mut(|data| data.insert_temp(key, state));
@@ -3906,6 +3935,8 @@ mod tests {
         // Record the actual live registration before leaving the render pass.
         focused_response: Option<(Id, Rect)>,
         shapes: Vec<egui::epaint::ClippedShape>,
+        row_ids: Vec<Id>,
+        row_rects: Vec<Rect>,
     }
 
     impl W07Picker {
@@ -3921,6 +3952,8 @@ mod tests {
                 return_to: Id::new("w07-return"),
                 focused_response: None,
                 shapes: Vec::new(),
+                row_ids: Vec::new(),
+                row_rects: Vec::new(),
             }
         }
 
@@ -3933,8 +3966,17 @@ mod tests {
             scale: f32,
             input: W07PickerInput,
         ) -> (SpDropdownOutcome, SpDropdownSession) {
+            self.frame_mask(owner,title,options,None,selected,scale,input)
+        }
+
+        fn frame_mask(
+            &mut self, owner:u8, title:&str, options:&[&str], enabled:Option<&[bool]>,
+            selected:usize, scale:f32, input:W07PickerInput,
+        )->(SpDropdownOutcome,SpDropdownSession) {
             let mut observed = None;
             let mut focused_response = None;
+            let mut row_ids = Vec::new();
+            let mut row_rects = Vec::new();
             let owner = Id::new(owner);
             self.now += input.elapsed.unwrap_or(0.05);
             let focus = &mut self.focus;
@@ -3949,10 +3991,14 @@ mod tests {
                     },
                     |ui| {
                         focus.begin(ui, input.dir, input.confirm);
-                        let outcome = sp_dropdown_overlay_owned(
-                            ui, focus, screen, title, options, selected, scale, owner, return_to,
-                            input.back,
-                        );
+                        let draw = |focus: &mut Focus| if let Some(enabled) = enabled {
+                            sp_dropdown_overlay_owned_with_enabled_rows(ui,focus,screen,title,options,
+                                enabled,selected,scale,owner,return_to,input.back)
+                        } else {
+                            sp_dropdown_overlay_owned(ui,focus,screen,title,options,selected,scale,
+                                owner,return_to,input.back)
+                        };
+                        let outcome = draw(focus);
                         let state = ui
                             .ctx()
                             .data(|data| {
@@ -3961,6 +4007,15 @@ mod tests {
                                 )
                             })
                             .expect("the owned picker saves its session");
+                        let instance = ui.id().with(("sp-dropdown-owned",owner)).with(state.generation);
+                        row_ids = (0..options.len()).map(|idx|instance.with(("option",idx))).collect();
+                        if let Some(rest)=state.owned_rest.as_ref() {
+                            let pose=state.pose(ui.input(|i| i.time),paint::is_reduced_motion_ctx(ui.ctx()));
+                            let list=rest.list.translate(vec2(0.0,(pose-1.0)*8.0*rest.scale));
+                            let geometry=SpDropdownGeometry {list,clip:list.intersect(rest.viewport),
+                                row_offsets:&rest.row_offsets,scroll:state.scroll};
+                            row_rects=(0..options.len()).map(|idx|geometry.row(idx).intersect(geometry.clip)).collect();
+                        }
                         // Read while this_pass contains the actual newly
                         // registered row. Only non-pointer Open passes
                         // provide the ordinary per-row response; pointer
@@ -3978,10 +4033,7 @@ mod tests {
                             // The same input drawn again in the same frame cannot emit a second terminal event.
                             focus.begin(ui, None, true);
                             assert_eq!(
-                                sp_dropdown_overlay_owned(
-                                    ui, focus, screen, title, options, selected, scale, owner,
-                                    return_to, input.back
-                                ),
+                                draw(focus),
                                 SpDropdownOutcome::Open
                             );
                         }
@@ -3991,6 +4043,8 @@ mod tests {
             self.textures.finish(&mut output);
             self.focused_response = focused_response;
             self.shapes = output.shapes;
+            self.row_ids = row_ids;
+            self.row_rects = row_rects;
             observed.expect("picker rendered")
         }
 
@@ -4015,6 +4069,89 @@ mod tests {
             assert!(rects.next().is_none(), "only one focused option gets the animated fill");
             pill
         }
+    }
+
+    #[test]
+    fn m34k_disabled_owned_picker_keeps_saved_label_and_never_selects_disabled_row() {
+        let confirm = ||W07PickerInput { confirm:true, ..Default::default() };
+        let disabled=[true,false,true];
+        for (scale,pct) in [(1.0,100u8),(1.42,125),(1.5,150)] {
+            for options in [["As Mouse","As Right Stick · Unavailable","Cancel"],
+                ["作为鼠标","作为右摇杆 · 不可用","取消"]] {
+                let mut picker=W07Picker::new(true);
+                picker.screen=Rect::from_min_size(Pos2::ZERO,vec2(780.,750.));
+                super::super::settings_paint::publish_native_text_scale(&picker.ctx,pct);
+                // Saved mode is now unavailable. Keep its label/selection
+                // mark but never grant default focus or an interactive hit.
+                let (open,_)=picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,confirm());
+                assert_eq!(open,SpDropdownOutcome::Open);
+                assert_eq!(picker.focus.current,Some(picker.row_ids[0]));
+                assert!(!picker.focus.exists(picker.row_ids[1]));
+                assert!(flatten_clipped_shapes(&picker.shapes).into_iter().any(|shape|
+                    matches!(shape,egui::Shape::Text(text) if text.galley.job.text==options[1] && !text.galley.elided)));
+                // Navigation crosses the unavailable row without making
+                // its logical focus or hit target eligible.
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,
+                    W07PickerInput {dir:Some(super::super::super::focus::Dir::Down),..Default::default()}).0,
+                    SpDropdownOutcome::Open);
+                assert_eq!(picker.focus.current,Some(picker.row_ids[2]));
+                // A stale controller target or Enter on the disabled item
+                // can neither close the picker nor confirm a replacement.
+                picker.focus.current=Some(picker.row_ids[1]);
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,confirm()).0,
+                    SpDropdownOutcome::Open);
+                picker.focus.current=Some(picker.row_ids[1]);
+                let enter=W07PickerInput {confirm:true,events:vec![egui::Event::Key {
+                    key:egui::Key::Enter,physical_key:Some(egui::Key::Enter),pressed:true,
+                    repeat:false,modifiers:egui::Modifiers::NONE
+                }],..Default::default()};
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,enter).0,
+                    SpDropdownOutcome::Open);
+                let _=picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,
+                    W07PickerInput {events:vec![egui::Event::Key {key:egui::Key::Enter,
+                        physical_key:Some(egui::Key::Enter),pressed:false,repeat:false,
+                        modifiers:egui::Modifiers::NONE}],..Default::default()});
+                assert!(picker.row_rects[1].is_positive());
+                let at=picker.row_rects[1].center();
+                let (open,press)=picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,w19_pointer(at,true,0.02));
+                assert_eq!(open,SpDropdownOutcome::Open);
+                assert!(press.pointer.is_some_and(|p|p.option.is_none()),
+                    "disabled pointer press must not own a selection/confirmation cue");
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,w19_pointer(at,false,0.02)).0,
+                    SpDropdownOutcome::Open);
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,confirm()).0,
+                    SpDropdownOutcome::Selected(0));
+                picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,Default::default());
+                assert_eq!(picker.frame_mask(3,"Gyro",&options,Some(&disabled),1,scale,
+                    W07PickerInput {back:true,..Default::default()}).0,SpDropdownOutcome::Cancelled);
+            }
+        }
+    }
+
+    #[test]
+    fn m34k_picker_capability_change_retires_pending_pointer_and_controller_input() {
+        let mut picker=W07Picker::new(true);
+        let options=["As Mouse","As Right Stick","Cancel"];
+        let available=[true,true,true];
+        let unavailable=[true,false,true];
+        let (_,first)=picker.frame_mask(5,"Gyro",&options,Some(&available),1,1.0,Default::default());
+        let at=picker.row_rects[1].center();
+        let (_,held)=picker.frame_mask(5,"Gyro",&options,Some(&available),1,1.0,w19_pointer(at,true,0.02));
+        assert!(held.pointer.is_some_and(|press|press.option==Some(1)));
+        let (open,changed)=picker.frame_mask(5,"Gyro",&options,Some(&unavailable),1,1.0,w19_pointer(at,false,0.02));
+        assert_eq!(open,SpDropdownOutcome::Open);
+        assert_ne!(first.generation,changed.generation);
+        assert_eq!(picker.focus.current,Some(picker.row_ids[0]));
+        let at=picker.row_rects[1].center();
+        picker.frame_mask(5,"Gyro",&options,Some(&unavailable),1,1.0,w19_pointer(at,true,0.02));
+        assert_eq!(picker.frame_mask(5,"Gyro",&options,Some(&available),1,1.0,w19_pointer(at,false,0.02)).0,
+            SpDropdownOutcome::Open,"restored capability cannot inherit old disabled pointer press");
+        assert_eq!(picker.frame_mask(5,"Gyro",&options,Some(&unavailable),1,1.0,
+            W07PickerInput {confirm:true,..Default::default()}).0,SpDropdownOutcome::Open);
+        assert_eq!(picker.frame_mask(5,"Gyro",&options,Some(&available),1,1.0,
+            W07PickerInput {confirm:true,..Default::default()}).0,SpDropdownOutcome::Open);
+        assert_eq!(picker.frame_mask(5,"Gyro",&options,Some(&available),1,1.0,
+            W07PickerInput {confirm:true,..Default::default()}).0,SpDropdownOutcome::Selected(1));
     }
 
     #[test]
