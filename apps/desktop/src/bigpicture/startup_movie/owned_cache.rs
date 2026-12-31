@@ -73,7 +73,7 @@ impl MediaFormat {
     /// via `aurora_local_codec`. WebM assets are still cached and integrity-
     /// verified on disk, falling back to verified HTTPS streaming while online.
     pub(crate) fn local_player_supported(self) -> bool {
-        self == Self::Mp4 && video::local_decode_available()
+        verified_status(self) == CacheStatus::Downloaded
     }
 }
 
@@ -82,7 +82,24 @@ pub(crate) enum CacheStatus {
     NotDownloaded,
     Downloading,
     Downloaded,
+    /// Verified bytes, but not locally decodable on this build.
+    CachedOnly,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfflineStatus { Unconfirmed, Missing, NoLocalDecoder, Playable }
+
+fn verified_readout(format: MediaFormat, local_decoder: bool) -> (CacheStatus, OfflineStatus) {
+    if format == MediaFormat::Mp4 && local_decoder {
+        (CacheStatus::Downloaded, OfflineStatus::Playable)
+    } else {
+        (CacheStatus::CachedOnly, OfflineStatus::NoLocalDecoder)
+    }
+}
+
+fn verified_status(format: MediaFormat) -> CacheStatus {
+    verified_readout(format, video::local_decode_available()).0
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -164,6 +181,43 @@ pub(crate) struct VerifiedClip {
     pub(crate) len: u64,
     pub(crate) sha256: String,
     pub(crate) cached_at_unix: u64,
+}
+
+// A cheap invalidation hint for repaint/readout only. Playback opens a pinned
+// descriptor and verifies the complete digest independently. An unavailable or
+// changed stamp never certifies a file; the next read must check the digest.
+#[derive(PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: SystemTime,
+    created: Option<SystemTime>,
+    #[cfg(unix)]
+    change: (u64, u64, i64, i64),
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || is_symlink_or_reparse(&meta) { return None; }
+    Some(FileStamp {
+        len: meta.len(), modified: meta.modified().ok()?, created: meta.created().ok(),
+        #[cfg(unix)]
+        change: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        },
+    })
+}
+
+type ClipStamp = (FileStamp, FileStamp);
+
+fn clip_stamp(root: &Path, key: &AssetKey, format: MediaFormat) -> Option<ClipStamp> {
+    let dir = owner_dir(root, key.owner);
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || is_symlink_or_reparse(&meta) { return None; }
+    Some((
+        file_stamp(&dir.join(receipt_filename(key.item_id, &key.version)))?,
+        file_stamp(&dir.join(media_filename(key.item_id, &key.version, format)))?,
+    ))
 }
 
 impl VerifiedClip {
@@ -684,6 +738,14 @@ pub(crate) fn commit_verified_bytes(
     spec: &AssetSpec,
     bytes: &[u8],
 ) -> Result<VerifiedClip, String> {
+    commit_downloaded_bytes(root, spec, bytes, None)
+}
+
+// A validated, immutable version is preserved unless this exact digest already
+// failed in the active local decoder. A user retry may replace that bad copy.
+fn commit_downloaded_bytes(
+    root: &Path, spec: &AssetSpec, bytes: &[u8], rejected_sha: Option<&str>,
+) -> Result<VerifiedClip, String> {
     let (canonical, format, canonical_url) = canonical_version(spec.app_id, &spec.source_url)
         .ok_or_else(|| "Unverified startup movie source URL".to_owned())?;
     if spec.owner == 0 || spec.item_id == 0 || canonical != spec.version || format != spec.format {
@@ -693,7 +755,8 @@ pub(crate) fn commit_verified_bytes(
 
     // Valid, immutable versions must not be replaced by a later response.
     // Failure to write a different/new receipt cannot damage the last good clip.
-    if let Some(existing) = inspect_verified_clip(root, spec) { return Ok(existing); }
+    if let Some(existing) = inspect_verified_clip(root, spec)
+        && rejected_sha != Some(existing.sha256.as_str()) { return Ok(existing); }
     let len = bytes.len() as u64;
     let sha256 = sha256_hex(bytes);
     let file_name = media_filename(spec.item_id, &spec.version, spec.format);
@@ -1086,6 +1149,7 @@ pub(crate) struct DownloadTicket {
     pub(crate) key: AssetKey,
     pub(crate) spec: AssetSpec,
     pub(crate) cancel: Arc<AtomicBool>,
+    rejected_sha: Option<String>,
 }
 
 struct InFlight {
@@ -1186,6 +1250,9 @@ pub(crate) struct CacheManager {
     in_flight: HashMap<AssetKey, InFlight>,
     failed: HashMap<AssetKey, String>,
     verified: HashMap<AssetKey, VerifiedClip>,
+    stamps: HashMap<AssetKey, ClipStamp>,
+    rejected: HashMap<AssetKey, String>,
+    inventory_confirmed: bool,
     offline_cache: Option<Vec<VerifiedClip>>,
     inventory: InventoryWitness,
     admitted: Option<Vec<VerifiedClip>>,
@@ -1200,6 +1267,9 @@ impl CacheManager {
             in_flight: HashMap::new(),
             failed: HashMap::new(),
             verified: HashMap::new(),
+            stamps: HashMap::new(),
+            rejected: HashMap::new(),
+            inventory_confirmed: false,
             offline_cache: None,
             inventory: InventoryWitness::default(),
             admitted: None,
@@ -1221,6 +1291,9 @@ impl CacheManager {
         self.in_flight.clear();
         self.failed.clear();
         self.verified.clear();
+        self.stamps.clear();
+        self.rejected.clear();
+        self.inventory_confirmed = false;
         self.offline_cache = None;
         self.inventory = InventoryWitness::default();
         self.admitted = None;
@@ -1237,19 +1310,40 @@ impl CacheManager {
             return None;
         }
         let key = spec.key();
-        if let Some(cached) = self.verified.get(&key) {
-            if cached.file_stat_matches()
-                && cached.app_id == spec.app_id
-                && cached.format == spec.format
-            {
-                return Some(cached.clone());
+        if self.rejected.contains_key(&key) { return None; }
+        let before = clip_stamp(&self.root, &key, spec.format);
+        // A decoder handoff must not accept even same-size bytes on stat alone.
+        let Some(clip) = inspect_verified_clip(&self.root, spec) else {
+            if let Some(previous) = self.verified.get(&key).cloned() {
+                self.reject_clip(scope, &previous);
             }
-            self.verified.remove(&key);
-            self.offline_cache = None;
-        }
-        let clip = inspect_verified_clip(&self.root, spec)?;
+            return None;
+        };
+        let after = clip_stamp(&self.root, &key, spec.format);
+        if before != after { return None; }
+        if let Some(stamp) = after { self.stamps.insert(key.clone(), stamp); }
+        else { self.stamps.remove(&key); }
         self.verified.insert(key, clip.clone());
         Some(clip)
+    }
+
+    fn fresh(&self, key: &AssetKey, clip: &VerifiedClip) -> bool {
+        self.stamps.get(key).is_some_and(|stamp|
+            clip_stamp(&self.root, key, clip.format).as_ref() == Some(stamp))
+    }
+
+    fn reject_clip(&mut self, scope: LoginScope, clip: &VerifiedClip) -> bool {
+        let key = AssetKey { owner:clip.owner, item_id:clip.item_id, version:clip.version.clone() };
+        // No late result may poison another owner's, epoch's or version's copy.
+        if self.scope != Some(scope) || scope.owner != clip.owner
+            || self.verified.get(&key) != Some(clip) { return false; }
+        self.verified.remove(&key);
+        self.stamps.remove(&key);
+        self.rejected.insert(key.clone(), clip.sha256.clone());
+        self.failed.insert(key, "Cached startup movie failed local verification or decoding".into());
+        self.offline_cache = None;
+        self.admitted = None;
+        true
     }
 
     pub(crate) fn status_of(&mut self, scope: LoginScope, spec: &AssetSpec) -> CacheStatus {
@@ -1260,10 +1354,11 @@ impl CacheManager {
         if self.in_flight.contains_key(&key) {
             return CacheStatus::Downloading;
         }
-        if self.verified_clip(scope, spec).is_some() {
-            return CacheStatus::Downloaded;
+        if self.verified.get(&key).is_some_and(|clip| self.fresh(&key, clip))
+            || self.verified_clip(scope, spec).is_some() {
+            return verified_status(spec.format);
         }
-        if self.failed.contains_key(&key) {
+        if self.failed.contains_key(&key) || self.rejected.contains_key(&key) {
             CacheStatus::Failed
         } else {
             CacheStatus::NotDownloaded
@@ -1302,6 +1397,7 @@ impl CacheManager {
             id,
             scope,
             generation: self.generation,
+            rejected_sha: self.rejected.get(&key).cloned(),
             key,
             spec,
             cancel,
@@ -1374,6 +1470,8 @@ impl CacheManager {
                     && clip.version == ticket.spec.version =>
             {
                 self.failed.remove(&ticket.key);
+                self.rejected.remove(&ticket.key);
+                self.stamps.remove(&ticket.key);
                 self.verified.insert(ticket.key, clip);
                 self.offline_cache = None;
                 self.admitted = None;
@@ -1407,7 +1505,7 @@ impl CacheManager {
                 if ticket.cancel.load(Ordering::Acquire) {
                     Err("Cancelled".to_owned())
                 } else {
-                    commit_verified_bytes(&root, &ticket.spec, &bytes)
+                    commit_downloaded_bytes(&root, &ticket.spec, &bytes, ticket.rejected_sha.as_deref())
                 }
             })
         };
@@ -1419,11 +1517,15 @@ impl CacheManager {
             return Vec::new();
         }
         if let Some(cached) = &self.offline_cache {
-            if cached.iter().all(|clip| clip.owner == scope.owner && clip.file_stat_matches()) {
+            if cached.iter().all(|clip| clip.owner == scope.owner
+                && file_matches_digest(&clip.path, clip.len, &clip.sha256)) {
                 return cached.clone();
             }
         }
-        let fresh = scan_offline_clips(&self.root, scope.owner);
+        let mut fresh = scan_offline_clips(&self.root, scope.owner);
+        fresh.retain(|clip| !self.rejected.contains_key(&AssetKey {
+            owner:clip.owner, item_id:clip.item_id, version:clip.version.clone(),
+        }));
         self.offline_cache = Some(fresh.clone());
         fresh
     }
@@ -1443,6 +1545,7 @@ impl CacheManager {
             }
         }
         self.prune_revoked(scope, &keys);
+        self.inventory_confirmed = terminal && items.is_some();
         self.inventory.update(generation, terminal, keys);
         self.admitted = None;
     }
@@ -1454,7 +1557,9 @@ impl CacheManager {
         // Pick the CM-selected version, not whichever same-item receipt on
         // disk has the newest wall clock. Old intact versions stay untouched.
         if let Some(cached) = &self.admitted
-            && cached.iter().all(|clip| clip.file_stat_matches()) { return cached.clone(); }
+            && cached.iter().all(|clip| self.fresh(&AssetKey {
+                owner:clip.owner, item_id:clip.item_id, version:clip.version.clone(),
+            }, clip)) { return cached.clone(); }
         let mut keys: Vec<_> = self.inventory.keys.iter().cloned().collect();
         keys.sort_by_key(|key| key.item_id);
         let mut admitted: Vec<_> = keys.into_iter().take(MAX_OFFLINE_ITEMS).filter_map(|key| {
@@ -1468,6 +1573,29 @@ impl CacheManager {
         admitted.sort_by_key(|clip| clip.item_id);
         self.admitted = Some(admitted.clone());
         admitted
+    }
+
+    fn offline_admits_source(&self, scope: LoginScope, item_id: u64, app_id: model::AppId, url: &str) -> bool {
+        self.scope == Some(scope) && self.inventory_confirmed && canonical_version(app_id, url)
+            .is_some_and(|(version, _, _)| self.inventory.admits(&AssetKey { owner:scope.owner, item_id, version }))
+    }
+
+    // Read only: no catalog refresh, network request, download, or decoder
+    // probe. Pending/failed/new-epoch inventory is not a negative cache result.
+    fn offline_status(&self, scope: LoginScope, item_id: u64) -> OfflineStatus {
+        if self.scope != Some(scope) || !self.inventory_confirmed { return OfflineStatus::Unconfirmed; }
+        let Some(key) = self.inventory.keys.iter().find(|key| key.item_id == item_id && key.owner == scope.owner)
+            else { return OfflineStatus::Missing; };
+        if self.rejected.contains_key(key) { return OfflineStatus::Missing; }
+        let classify = |clip: &VerifiedClip| verified_readout(clip.format, video::local_decode_available()).1;
+        if let Some(clip) = self.verified.get(key) && self.fresh(key, clip) { return classify(clip); }
+        let dir = owner_dir(&self.root, scope.owner);
+        let meta = std::fs::symlink_metadata(&dir).ok();
+        if !meta.is_some_and(|m| m.is_dir() && !is_symlink_or_reparse(&m)) { return OfflineStatus::Missing; }
+        read_receipt_file(&dir.join(receipt_filename(item_id, &key.version)), scope.owner)
+            .filter(|r| r.item_id == item_id && r.version == key.version)
+            .and_then(|r| clip_from_receipt(&dir, r, scope.owner))
+            .as_ref().map_or(OfflineStatus::Missing, classify)
     }
 
     pub(crate) fn offline_clip_matching(
@@ -1634,6 +1762,7 @@ pub(crate) fn observe_cm(scope: LoginScope, state: &client::State) {
             // The actor retired its login/receipt without producing a new one.
             manager.prune_revoked(scope, &HashSet::new());
             manager.inventory = InventoryWitness::default();
+            manager.inventory_confirmed = false;
             manager.admitted = None;
         }
     });
@@ -1648,6 +1777,22 @@ pub(crate) fn cancel_download(scope: LoginScope, key: &AssetKey) -> bool {
             .as_mut()
             .is_some_and(|manager| manager.cancel_download(scope, key))
     })
+}
+
+pub(crate) fn offline_status(scope: LoginScope, item_id: u64) -> OfflineStatus {
+    RUNTIME.with(|slot| slot.borrow().manager.as_ref()
+        .map_or(OfflineStatus::Unconfirmed, |m| m.offline_status(scope, item_id)))
+}
+
+pub(super) fn offline_admits_source(scope: LoginScope, item_id: u64, app_id: model::AppId, url: &str) -> bool {
+    RUNTIME.with(|slot| slot.borrow().manager.as_ref()
+        .is_some_and(|m| m.offline_admits_source(scope, item_id, app_id, url)))
+}
+
+pub(super) fn reject_local(scope: LoginScope, clip: &VerifiedClip) {
+    let rejected = RUNTIME.with(|slot| slot.borrow_mut().manager.as_mut()
+        .is_some_and(|m| m.reject_clip(scope, clip)));
+    if rejected { clear_card_readouts(); }
 }
 
 pub(crate) fn offline_catalog(scope: LoginScope) -> Vec<VerifiedClip> {
@@ -1704,11 +1849,12 @@ pub(crate) fn request_download(
                 } else {
                     let spec = worker_ticket.spec.clone();
                     let cancel = Arc::clone(&worker_ticket.cancel);
+                    let rejected_sha = worker_ticket.rejected_sha.clone();
                     tokio::task::spawn_blocking(move || {
                         if cancel.load(Ordering::Acquire) {
                             Err("Cancelled".to_owned())
                         } else {
-                            commit_verified_bytes(&root, &spec, &bytes)
+                            commit_downloaded_bytes(&root, &spec, &bytes, rejected_sha.as_deref())
                         }
                     })
                     .await
@@ -1732,6 +1878,20 @@ pub(crate) fn request_download(
     });
     ctx.request_repaint_of(egui::ViewportId::ROOT);
     true
+}
+
+#[cfg(test)]
+pub(super) fn with_fixture_inventory<T>(scope: LoginScope, items: &[model::ProfileItemChoice], run: impl FnOnce() -> T) -> T {
+    let dir = tempfile::tempdir().unwrap();
+    let mut manager = CacheManager::new(dir.path().to_owned());
+    manager.bind_login(Some(scope));
+    manager.observe_inventory(scope, 1, true, Some(items));
+    struct Reset(Option<CacheManager>);
+    impl Drop for Reset {
+        fn drop(&mut self) { RUNTIME.with(|slot| slot.borrow_mut().manager = self.0.take()); }
+    }
+    let _reset = Reset(RUNTIME.with(|slot| slot.borrow_mut().manager.replace(manager)));
+    run()
 }
 
 #[cfg(test)]
@@ -1914,9 +2074,9 @@ mod tests {
         assert!(mgr.begin_download(alice, v1_akamai.clone()).is_none(), "no duplicate job");
         let mp4_v1 = synthetic_mp4(0x11);
         assert!(mgr.execute_with_fetcher(ticket, |_, _| Ok(mp4_v1.clone())));
-        assert_eq!(mgr.status_of(alice, &v1_akamai), CacheStatus::Downloaded);
+        assert_eq!(mgr.status_of(alice, &v1_akamai), verified_status(MediaFormat::Mp4));
         // CDN mirror migration keeps exact canonical version hit.
-        assert_eq!(mgr.status_of(alice, &v1_fastly), CacheStatus::Downloaded);
+        assert_eq!(mgr.status_of(alice, &v1_fastly), verified_status(MediaFormat::Mp4));
         let clip_v1 = mgr.verified_clip(alice, &v1_akamai).unwrap();
         assert!(clip_v1.verify_bytes_digest(&mp4_v1));
         assert!(clip_v1.open_verified_file().is_ok());
@@ -1926,7 +2086,7 @@ mod tests {
         let t_fail = mgr.begin_download(alice, v2.clone()).unwrap();
         assert!(mgr.execute_with_fetcher(t_fail, |_, _| Ok(b"<html>502 bad gateway</html>".to_vec())));
         assert_eq!(mgr.status_of(alice, &v2), CacheStatus::Failed);
-        assert_eq!(mgr.status_of(alice, &v1_akamai), CacheStatus::Downloaded);
+        assert_eq!(mgr.status_of(alice, &v1_akamai), verified_status(MediaFormat::Mp4));
         assert_eq!(std::fs::read(&clip_v1.path).unwrap(), mp4_v1);
 
         // Failed commit on v1 itself with corrupt bytes never overwrites intact v1 on disk.
@@ -1939,7 +2099,7 @@ mod tests {
         assert_eq!(mgr.status_of(alice, &v2), CacheStatus::Downloading);
         let mp4_v2 = synthetic_mp4(0x22);
         assert!(mgr.execute_with_fetcher(t_retry, |_, _| Ok(mp4_v2.clone())));
-        assert_eq!(mgr.status_of(alice, &v2), CacheStatus::Downloaded);
+        assert_eq!(mgr.status_of(alice, &v2), verified_status(MediaFormat::Mp4));
         assert_eq!(std::fs::read(&clip_v1.path).unwrap(), mp4_v1);
 
         // Account switch immediately invalidates in-memory state and isolates disk readback.
@@ -2029,7 +2189,88 @@ mod tests {
         // Fresh retry after cancel commits valid WebM cleanly.
         let t3 = mgr.begin_download(alice, webm_spec.clone()).unwrap();
         assert!(mgr.execute_with_fetcher(t3, |_, _| Ok(synthetic_webm())));
-        assert_eq!(mgr.status_of(alice, &webm_spec), CacheStatus::Downloaded);
+        assert_eq!(mgr.status_of(alice, &webm_spec), CacheStatus::CachedOnly);
+    }
+
+    #[test]
+    fn m32i_verified_readouts_follow_format_and_decoder_capability_on_both_surfaces() {
+        let local = (CacheStatus::Downloaded, OfflineStatus::Playable);
+        let cache_only = (CacheStatus::CachedOnly, OfflineStatus::NoLocalDecoder);
+        assert_eq!(verified_readout(MediaFormat::Mp4, true), local);
+        assert_eq!(verified_readout(MediaFormat::Mp4, false), cache_only);
+        assert_eq!(verified_readout(MediaFormat::Webm, true), cache_only);
+        assert_eq!(verified_readout(MediaFormat::Webm, false), cache_only);
+    }
+
+    #[test]
+    fn m32i_real_cache_distinguishes_receipt_missing_decoder_and_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mgr = CacheManager::new(dir.path().to_owned());
+        let a = LoginScope::new(1001, 7).unwrap();
+        let b = LoginScope::new(1001, 8).unwrap();
+        mgr.bind_login(Some(a));
+        let mp4 = spec(a.owner, 7, 42, "items/42/play.mp4");
+        let webm = spec(a.owner, 8, 42, "items/42/cache.webm");
+        let m = commit_verified_bytes(dir.path(), &mp4, &synthetic_mp4(33)).unwrap();
+        let w = commit_verified_bytes(dir.path(), &webm, &synthetic_webm()).unwrap();
+        let items = [m.to_profile_choice(),w.to_profile_choice()];
+        assert_eq!(mgr.offline_status(a, 7), OfflineStatus::Unconfirmed);
+        assert_eq!(mgr.offline_status(a, 0), OfflineStatus::Unconfirmed);
+        mgr.observe_inventory(a, 1, false, None);
+        mgr.observe_inventory(a, 1, true, None); // failed, not known empty
+        assert_eq!(mgr.offline_status(a, 7), OfflineStatus::Unconfirmed);
+        mgr.observe_inventory(a, 2, true, Some(&items));
+        assert_eq!(mgr.offline_status(a, 0), OfflineStatus::Missing);
+        assert_eq!(mgr.offline_status(a, 99), OfflineStatus::Missing);
+        assert_eq!(mgr.offline_status(a, 8), OfflineStatus::NoLocalDecoder);
+        assert_eq!(mgr.status_of(a, &webm), CacheStatus::CachedOnly);
+        let local = video::local_decode_available();
+        assert_eq!(mgr.offline_status(a, 7), if local { OfflineStatus::Playable } else { OfflineStatus::NoLocalDecoder });
+        assert_eq!(mgr.status_of(a, &mp4), if local { CacheStatus::Downloaded } else { CacheStatus::CachedOnly });
+        assert_eq!(mgr.offline_status(b, 7), OfflineStatus::Unconfirmed);
+        mgr.observe_inventory(a, 3, true, Some(&[]));
+        assert_eq!(mgr.offline_status(a, 7), OfflineStatus::Missing);
+        assert!(inspect_verified_clip(dir.path(), &mp4).is_some(), "readout/revocation must not delete anything");
+    }
+
+    #[test]
+    fn m32i_same_length_corruption_and_decoder_rejection_are_retryable_not_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = LoginScope::new(1001, 7).unwrap();
+        let b = LoginScope::new(1001, 8).unwrap();
+        let mut mgr = CacheManager::new(dir.path().to_owned());
+        mgr.bind_login(Some(a));
+        let spec = spec(a.owner, 7, 42, "items/42/restore.mp4");
+        let original = synthetic_mp4(1);
+        let fixed = synthetic_mp4(2);
+        let clip = commit_verified_bytes(dir.path(), &spec, &original).unwrap();
+        mgr.observe_inventory(a, 1, true, Some(&[clip.to_profile_choice()]));
+        assert_eq!(mgr.admitted_offline_clips(a), vec![clip.clone()]);
+        let mut corrupt = original;
+        let last = corrupt.len()-1; corrupt[last] ^= 0x3f;
+        std::fs::write(&clip.path, corrupt).unwrap();
+        assert!(clip.file_stat_matches(), "a same-sized corrupt MP4 still passes the old length check");
+        assert!(mgr.verified_clip(a, &spec).is_none());
+        assert_eq!(mgr.status_of(a, &spec), CacheStatus::Failed);
+        assert_eq!(mgr.offline_status(a, 7), OfflineStatus::Missing);
+        assert!(mgr.offline_clip_matching(a, 7, 42, &spec.source_url).is_none());
+        let ticket = mgr.begin_download(a, spec.clone()).unwrap();
+        assert!(mgr.cancel_download(a, &spec.key()));
+        assert!(!mgr.execute_with_fetcher(ticket, |_,_| panic!("cancelled fetch")));
+        assert_eq!(mgr.status_of(a, &spec), CacheStatus::Failed);
+        let ticket = mgr.begin_download(a, spec.clone()).unwrap();
+        assert!(mgr.execute_with_fetcher(ticket, |_,_| Ok(fixed.clone())));
+        let repaired = mgr.verified_clip(a, &spec).unwrap();
+        assert!(repaired.verify_bytes_digest(&fixed));
+        assert!(!mgr.reject_clip(b, &repaired)); // stale login
+        assert!(!mgr.reject_clip(a, &clip)); // stale digest
+        assert!(mgr.reject_clip(a, &repaired)); // actual decoder rejected an intact copy
+        assert_eq!(mgr.status_of(a, &spec), CacheStatus::Failed);
+        assert!(mgr.admitted_offline_clips(a).is_empty());
+        let replacement = synthetic_mp4(3);
+        let ticket = mgr.begin_download(a, spec.clone()).unwrap();
+        assert!(mgr.execute_with_fetcher(ticket, |_,_| Ok(replacement.clone())));
+        assert!(mgr.verified_clip(a, &spec).unwrap().verify_bytes_digest(&replacement));
     }
 
     #[test]
