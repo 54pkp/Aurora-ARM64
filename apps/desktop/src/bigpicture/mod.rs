@@ -5775,7 +5775,7 @@ pub fn poll(app: &mut SteamApp, ctx: &egui::Context, visible: bool) -> bool {
             }
             DrawerPadRoute::Press(press) => {
                 if !native_back || press == Press::B {
-                    let fresh = matches!(_movement, Some((Dir::Left | Dir::Right, _, false)));
+                    let fresh = matches!(_movement, Some((Dir::Left | Dir::Right, _, false, _)));
                     bp.odin.push_unbridged_pad_press_with_direction(press, fresh);
                 }
                 ctx.request_repaint();
